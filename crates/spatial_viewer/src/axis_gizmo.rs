@@ -569,7 +569,7 @@ pub fn update_axis_gizmo_label_hover(
         &mut MeshMaterial3d<StandardMaterial>,
     )>,
 ) {
-    let ray = if pause_menu.paused || capture.pointer_over_ui {
+    let ray = if pause_menu.paused || capture.pointer_taken() {
         None
     } else {
         gizmo_cursor_ray(&windows, &camera)
@@ -656,7 +656,7 @@ pub fn update_axis_gizmo_hover(
     capture: Res<UiInputCapture>,
     mut axis_gizmo: ResMut<AxisGizmoState>,
 ) {
-    let hovered = if pause_menu.paused || capture.pointer_over_ui {
+    let hovered = if pause_menu.paused || capture.pointer_taken() {
         None
     } else {
         hovered_gizmo_face(&windows, &camera)

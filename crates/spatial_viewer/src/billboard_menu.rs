@@ -22,7 +22,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuSection,
-    FolderControls, PauseMenuState, RenderResolutionSettings,
+    FolderControls, PauseMenuState, RenderResolutionSettings, UiInputCapture,
 };
 
 use crate::arrangement_history::ArrangementHistory;
@@ -122,6 +122,7 @@ impl BillboardMenuTarget {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_billboard_menu(
     mut right_clicks: EventReader<WorldRightClick>,
+    ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,
     scene: Res<ExplorerScene>,
     window_query: Query<&Window, With<PrimaryWindow>>,
@@ -137,6 +138,10 @@ pub(crate) fn open_billboard_menu(
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
 ) {
     if right_clicks.read().count() == 0 {
+        return;
+    }
+    // A window in the world takes its own right clicks.
+    if ui_capture.pointer_over_live_window || ui_capture.pointer_over_live_window_bar {
         return;
     }
     let Ok(window) = window_query.get_single() else {
@@ -175,6 +180,7 @@ pub(crate) fn open_billboard_menu(
             ray_origin,
             ray_direction,
             billboard_hit.map(|hit| (hit.image_id, hit.distance)),
+            None,
         ),
     };
     if let Some(folder) = pressed_folder.and_then(|key| scene.folders.get(key)) {

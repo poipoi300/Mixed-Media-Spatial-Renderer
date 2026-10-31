@@ -47,6 +47,12 @@
 //! cube it was dropped in, or to none, and is remembered that way: out of
 //! every folder it stays where it was put while folders open and close
 //! around it, and in one it moves with that folder.
+//!
+//! Beside pictures and folders, any entity carrying [`Placeable`] is an item
+//! the same tools take whole (a live window by its bar): pressed, it
+//! selects as a picture does, and the selection moves it by its transform,
+//! turned along with a free drag so it keeps facing the player. Its owner
+//! hears when it starts and stops moving ([`PlaceableMoved`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -75,7 +81,7 @@ use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard,
 };
 use crate::point_cloud::PointCloud;
-use crate::video_controls::ray_rect_hit;
+use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
 
@@ -122,6 +128,98 @@ const WORLD_AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 /// Render layer for the gizmo and its overlay camera (0 is the scene, 1 the
 /// corner axis gizmo, 2 the presentation quad).
 const TRANSLATE_GIZMO_RENDER_LAYER: usize = 3;
+/// Width of the rim a placeable's highlight leaves visible around it, in
+/// world units (the rim a picture's highlight has).
+const PLACEABLE_HIGHLIGHT_RIM: f32 = crate::BILLBOARD_WORLD_SIZE * HIGHLIGHT_RIM_FRACTION;
+/// How far behind a placeable's plane its highlight sits: behind what the
+/// item draws just behind itself (a window's focus outline), in front of
+/// what holds it (the screen's panel).
+const PLACEABLE_HIGHLIGHT_DEPTH: f32 = 0.006;
+
+/// A world item the selection tools take whole: a press on its grab area
+/// selects it as one on a picture does, drags, the gizmo and the wheel move
+/// it, and it is highlighted, boxed and framed like a picture. The selection
+/// moves it by writing its `Transform`, so it must have no parent; what it
+/// is made of hangs under it as children.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placeable {
+    /// The area a press grabs it by, in its own plane (local XY, front +Z).
+    pub(crate) grab: Rect,
+    /// All of it, in the same plane: what is highlighted, boxed and fitted.
+    pub(crate) bounds: Rect,
+}
+
+impl Placeable {
+    /// The corners of its bounds, in the world.
+    pub(crate) fn world_corners(&self, pose: &GlobalTransform) -> [Vec3; 4] {
+        let Rect { min, max } = self.bounds;
+        [
+            Vec2::new(min.x, min.y),
+            Vec2::new(max.x, min.y),
+            Vec2::new(max.x, max.y),
+            Vec2::new(min.x, max.y),
+        ]
+        .map(|corner| pose.transform_point(corner.extend(0.0)))
+    }
+
+    /// The center of its bounds, in the world.
+    pub(crate) fn world_center(&self, pose: &GlobalTransform) -> Vec3 {
+        pose.transform_point(self.bounds.center().extend(0.0))
+    }
+}
+
+/// A placeable starting or stopping to move under the selection tools, for
+/// whatever owns it to follow (a live window leaves its screen as it starts,
+/// and docks if dropped on one).
+#[derive(Event, Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlaceableMoved {
+    /// It began moving under a press: a drag or a gizmo arrow.
+    Lifted(Entity),
+    /// The press that moved it ended. `followed_pointer` when it was a free
+    /// drag, which drops it where the pointer is.
+    Settled {
+        entity: Entity,
+        followed_pointer: bool,
+    },
+}
+
+/// Every placeable as the pointer sees it.
+pub(crate) type PlaceablePoses<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Placeable,
+        &'static GlobalTransform,
+        &'static InheritedVisibility,
+    ),
+>;
+
+/// A cursor ray landing on a placeable's grab area.
+#[derive(Clone, Copy, Debug)]
+struct PlaceableHit {
+    entity: Entity,
+    distance: f32,
+}
+
+/// The nearest shown placeable whose grab area is under the cursor ray.
+fn nearest_placeable_hit(
+    ray_origin: Vec3,
+    ray_direction: Vec3,
+    placeables: &PlaceablePoses,
+) -> Option<PlaceableHit> {
+    placeables
+        .iter()
+        .filter(|(_, _, _, visibility)| visibility.get())
+        .filter_map(|(entity, placeable, pose, _)| {
+            let local = ray_plane_hit(ray_origin, ray_direction, pose)?;
+            placeable.grab.contains(local).then(|| PlaceableHit {
+                entity,
+                distance: pose.transform_point(local.extend(0.0)).distance(ray_origin),
+            })
+        })
+        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+}
 /// Minimum on-screen length (render-target pixels) an arrow must project to
 /// before axis dragging responds; below this the axis points so directly
 /// at or away from the viewer that no meaningful drag direction exists.
@@ -133,6 +231,19 @@ struct PressState {
     /// Any selected item actually moved during this press, so the navigation
     /// targets need a rebuild on release.
     moved_any: bool,
+    /// The placeables moving with this press, once they have been told they
+    /// were lifted ([`PlaceableMoved::Lifted`]); told they settled on release.
+    lifted_placeables: Vec<Entity>,
+}
+
+impl PressState {
+    fn new(kind: PressKind) -> Self {
+        Self {
+            kind,
+            moved_any: false,
+            lifted_placeables: Vec::new(),
+        }
+    }
 }
 
 /// What a press on the selection grabbed.
@@ -146,6 +257,11 @@ enum Grabbed {
     /// A selected folder, by its cube (a click opens or closes it, as on any
     /// folder) or by its tag (a click leaves it as it is).
     Folder { key: FolderKey, click_toggles: bool },
+    /// A placeable, by its grab area: as a billboard.
+    Placeable {
+        entity: Entity,
+        release: ClickRelease,
+    },
 }
 
 enum PressKind {
@@ -186,6 +302,7 @@ enum PressKind {
         extend: bool,
         before_images: HashSet<usize>,
         before_folders: HashSet<FolderKey>,
+        before_placeables: HashSet<Entity>,
         accumulated_motion: f32,
         dragging: bool,
     },
@@ -213,8 +330,8 @@ enum PressKind {
     },
 }
 
-/// What a click (a quick, motionless release) on a billboard does to the
-/// selection.
+/// What a click (a quick, motionless release) on a billboard or placeable
+/// does to the selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClickRelease {
     Keep,
@@ -228,6 +345,8 @@ pub struct SelectionState {
     selected: HashSet<usize>,
     /// Folders selected to be moved.
     folders: HashSet<FolderKey>,
+    /// [`Placeable`] entities selected.
+    placeables: HashSet<Entity>,
     press: Option<PressState>,
 }
 
@@ -240,31 +359,59 @@ impl SelectionState {
         self.folders.contains(key)
     }
 
+    pub(crate) fn is_placeable_selected(&self, entity: Entity) -> bool {
+        self.placeables.contains(&entity)
+    }
+
     fn is_empty(&self) -> bool {
-        self.selected.is_empty() && self.folders.is_empty()
+        self.selected.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
     }
 
     /// Selects the folder and nothing else.
     pub(crate) fn select_only_folder(&mut self, key: FolderKey) {
-        self.selected.clear();
-        self.folders.clear();
+        self.clear();
         self.folders.insert(key);
     }
 
     /// Selects these images and nothing else.
     pub(crate) fn select_only_images(&mut self, image_ids: impl IntoIterator<Item = usize>) {
+        self.clear();
         self.selected = image_ids.into_iter().collect();
-        self.folders.clear();
     }
 
-    /// Selects these images and folders and nothing else.
+    /// Selects these images, folders and placeables and nothing else.
     fn select_only(
         &mut self,
         image_ids: impl IntoIterator<Item = usize>,
         folders: impl IntoIterator<Item = FolderKey>,
+        placeables: impl IntoIterator<Item = Entity>,
     ) {
         self.selected = image_ids.into_iter().collect();
         self.folders = folders.into_iter().collect();
+        self.placeables = placeables.into_iter().collect();
+    }
+
+    pub(crate) fn selected_placeables(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.placeables.iter().copied()
+    }
+
+    pub(crate) fn deselect_placeables(&mut self, entities: impl IntoIterator<Item = Entity>) {
+        for entity in entities {
+            self.placeables.remove(&entity);
+        }
+    }
+
+    /// Applies a press on a placeable, as [`Self::press_billboard`] does for
+    /// a picture.
+    fn press_placeable(&mut self, entity: Entity, extend: bool) -> ClickRelease {
+        if self.placeables.contains(&entity) {
+            return ClickRelease::Deselect;
+        }
+        if !extend {
+            self.clear();
+        }
+        self.placeables.insert(entity);
+        ClickRelease::Keep
     }
 
     /// Shift+click on a folder: adds it to the selection, or takes it out.
@@ -292,19 +439,33 @@ impl SelectionState {
             return ClickRelease::Deselect;
         }
         if !extend {
-            self.selected.clear();
-            self.folders.clear();
+            self.clear();
         }
         self.selected.insert(image_id);
         ClickRelease::Keep
     }
 
-    fn release_click(&mut self, image_id: usize, release: ClickRelease) {
-        match release {
-            ClickRelease::Keep => {}
-            ClickRelease::Deselect => {
+    /// Settles a click on what `grabbed` names: deselects it when the click
+    /// does, opens or closes a folder whose cube was clicked.
+    fn release_click(&mut self, grabbed: Grabbed, folder_view: &mut FolderViewState, now: f32) {
+        match grabbed {
+            Grabbed::Billboard {
+                image_id,
+                release: ClickRelease::Deselect,
+            } => {
                 self.selected.remove(&image_id);
             }
+            Grabbed::Placeable {
+                entity,
+                release: ClickRelease::Deselect,
+            } => {
+                self.placeables.remove(&entity);
+            }
+            Grabbed::Folder {
+                key,
+                click_toggles: true,
+            } => folder_view.toggle(&key, now),
+            Grabbed::Billboard { .. } | Grabbed::Placeable { .. } | Grabbed::Folder { .. } => {}
         }
     }
 
@@ -323,14 +484,14 @@ impl SelectionState {
         let had_any = !self.is_empty();
         self.selected.clear();
         self.folders.clear();
+        self.placeables.clear();
         had_any
     }
 
     /// A press on empty world clears the selection unless Shift extends it.
     fn press_empty(&mut self, extend: bool) {
         if !extend {
-            self.selected.clear();
-            self.folders.clear();
+            self.clear();
         }
     }
 
@@ -386,6 +547,7 @@ impl SelectionState {
         MovingSelection {
             images,
             folders: outermost,
+            placeables: self.placeables.clone(),
         }
     }
 }
@@ -395,6 +557,13 @@ struct MovingSelection {
     images: HashSet<usize>,
     /// Indices into the scene's folders.
     folders: Vec<usize>,
+    placeables: HashSet<Entity>,
+}
+
+impl MovingSelection {
+    fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
+    }
 }
 
 /// The camera a dragged billboard is re-faced toward.
@@ -465,11 +634,12 @@ impl TranslateGizmo {
 #[derive(Component)]
 pub struct SelectionHighlight;
 
-/// Highlight entities keyed by image id, plus the one mesh/material every
-/// highlight quad shares.
+/// Highlight entities keyed by image id and by placeable, plus the one
+/// mesh/material every highlight quad shares.
 #[derive(Resource, Default)]
 pub struct SelectionHighlights {
     by_image_id: HashMap<usize, Entity>,
+    by_placeable: HashMap<Entity, Entity>,
     mesh: Option<Handle<Mesh>>,
     material: Option<Handle<StandardMaterial>>,
 }
@@ -534,7 +704,21 @@ pub struct SelectionDragStores<'w> {
     navigation_targets: ResMut<'w, NavigationTargets>,
     catalog_load_task: ResMut<'w, CatalogLoadTask>,
     folder_view: ResMut<'w, FolderViewState>,
+    placeable_moves: EventWriter<'w, PlaceableMoved>,
 }
+
+/// Every placeable's transform, which the selection writes to move it.
+type PlaceableTransforms<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Transform,
+    (
+        With<Placeable>,
+        Without<MediaBillboard>,
+        Without<FolderShell>,
+        Without<FlyCamera>,
+    ),
+>;
 
 /// Every folder cube, which a dragged folder carries along directly.
 type FolderShellQuery<'w, 's> = Query<
@@ -572,14 +756,18 @@ pub struct SelectionDragQueries<'w, 's> {
         Query<'w, 's, (&'static MediaBillboard, &'static mut Transform), Without<FlyCamera>>,
     shells: FolderShellQuery<'w, 's>,
     video_strips: VideoStripHitQuery<'w, 's>,
+    placeable_poses: PlaceablePoses<'w, 's>,
+    placeable_transforms: PlaceableTransforms<'w, 's>,
 }
 
-/// Selects every picture the scene shows full size and every closed folder
-/// that shows, when the select-all key is pressed outside a menu and a drag.
+/// Selects every picture the scene shows full size, every closed folder
+/// that shows and every placeable that shows, when the select-all key is
+/// pressed outside a menu and a drag.
 pub(crate) fn select_everything_shown(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
     scene: Res<ExplorerScene>,
+    placeables: Query<(Entity, &InheritedVisibility), With<Placeable>>,
     mut selection: ResMut<SelectionState>,
 ) {
     if pause_menu.paused || selection.pressing() || !input.just_pressed(Action::SelectAll) {
@@ -597,7 +785,28 @@ pub(crate) fn select_everything_shown(
             .iter()
             .filter(|folder| folder.visible && !folder.open)
             .map(|folder| folder.key.clone()),
+        placeables
+            .iter()
+            .filter(|(_, visibility)| visibility.get())
+            .map(|(entity, _)| entity),
     );
+}
+
+/// Forgets selected placeables that are gone (a closed window), so nothing
+/// keeps acting on an entity that no longer exists.
+pub(crate) fn forget_vanished_placeables(
+    mut selection: ResMut<SelectionState>,
+    placeables: Query<(), With<Placeable>>,
+) {
+    if selection
+        .placeables
+        .iter()
+        .any(|entity| !placeables.contains(*entity))
+    {
+        selection
+            .placeables
+            .retain(|entity| placeables.contains(*entity));
+    }
 }
 
 /// Left-click selection and drag-to-move. A press over a billboard selects
@@ -656,6 +865,7 @@ pub fn handle_selection_and_drag(
             }
             let moving = selection.moving(&stores.scene.folders);
             let snap = billboard_controls.snap_to_grid;
+            let followed_pointer = matches!(press.kind, PressKind::Item { .. });
             if let PressKind::Item {
                 grabbed,
                 pressed_at_seconds,
@@ -665,24 +875,25 @@ pub fn handle_selection_and_drag(
             {
                 let held = real_time.elapsed_secs() - pressed_at_seconds >= CLICK_HOLD_SECONDS;
                 if !dragging && !held {
-                    match grabbed {
-                        Grabbed::Billboard { image_id, release } => {
-                            selection.release_click(image_id, release);
-                        }
-                        Grabbed::Folder {
-                            key,
-                            click_toggles: true,
-                        } => {
-                            stores.folder_view.toggle(&key, real_time.elapsed_secs());
-                        }
-                        Grabbed::Folder { .. } => {}
-                    }
+                    selection.release_click(
+                        grabbed,
+                        &mut stores.folder_view,
+                        real_time.elapsed_secs(),
+                    );
                 }
                 if press.moved_any && snap {
                     snap_images_to_grid(&moving.images, &mut stores, &mut queries, facing.axis);
                 }
             }
-            if press.moved_any {
+            for entity in press.lifted_placeables {
+                stores.placeable_moves.send(PlaceableMoved::Settled {
+                    entity,
+                    followed_pointer,
+                });
+            }
+            // Placeables are no part of the catalog's arrangement.
+            let arranged_moved = !(moving.images.is_empty() && moving.folders.is_empty());
+            if press.moved_any && arranged_moved {
                 stores.navigation_targets.replace_positions(
                     stores.scene.image_points.iter().map(|point| point.position),
                 );
@@ -751,16 +962,13 @@ pub fn handle_selection_and_drag(
                 else {
                     return;
                 };
-                selection.press = Some(PressState {
-                    kind: PressKind::GizmoAxis {
-                        axis_index,
-                        origin: gizmo.origin,
-                        last_cursor: cursor_position,
-                        raw_offset: 0.0,
-                        applied_offset: 0.0,
-                    },
-                    moved_any: false,
-                });
+                selection.press = Some(PressState::new(PressKind::GizmoAxis {
+                    axis_index,
+                    origin: gizmo.origin,
+                    last_cursor: cursor_position,
+                    raw_offset: 0.0,
+                    applied_offset: 0.0,
+                }));
                 return;
             }
         }
@@ -784,11 +992,15 @@ pub fn handle_selection_and_drag(
             return;
         }
         let extend = input.pressed(Action::AddToSelection);
-        // A folder's handle in front of every picture stands in for the
-        // folder, or closes it.
-        let handle = handles
-            .hit(ray_origin, ray_direction)
-            .filter(|handle| billboard_hit.is_none_or(|hit| handle.distance < hit.distance));
+        let placeable_hit =
+            nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
+                .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
+        // A folder's handle in front of every picture and placeable stands in
+        // for the folder, or closes it.
+        let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
+            billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
+                && placeable_hit.is_none_or(|hit| handle.distance < hit.distance)
+        });
         if let Some(FolderHandleHit {
             key,
             kind: FolderHandleKind::Close,
@@ -812,16 +1024,17 @@ pub fn handle_selection_and_drag(
                     ray_origin,
                     ray_direction,
                     billboard_hit.map(|hit| (hit.image_id, hit.distance)),
+                    placeable_hit.map(|hit| hit.distance),
                 )
                 .cloned(),
         };
-        let grabbed = match (pressed_folder, billboard_hit) {
-            (Some(folder), _) if extend => {
+        let grabbed = match (pressed_folder, placeable_hit, billboard_hit) {
+            (Some(folder), _, _) if extend => {
                 selection.toggle_folder(folder);
                 return;
             }
             // A tag selects its folder, ready to drag, and never opens it.
-            (Some(folder), _) if on_tag => {
+            (Some(folder), _, _) if on_tag => {
                 if !selection.is_folder_selected(&folder) {
                     selection.select_only_folder(folder.clone());
                 }
@@ -830,33 +1043,36 @@ pub fn handle_selection_and_drag(
                     click_toggles: false,
                 }
             }
-            (Some(folder), _) if selection.is_folder_selected(&folder) => Grabbed::Folder {
+            (Some(folder), _, _) if selection.is_folder_selected(&folder) => Grabbed::Folder {
                 key: folder,
                 click_toggles: true,
             },
-            (Some(folder), _) => {
+            (Some(folder), _, _) => {
                 stores.folder_view.toggle(&folder, real_time.elapsed_secs());
                 return;
             }
-            (None, Some(hit)) => Grabbed::Billboard {
+            // Only nearer than any picture, as filtered above.
+            (None, Some(hit), _) => Grabbed::Placeable {
+                entity: hit.entity,
+                release: selection.press_placeable(hit.entity, extend),
+            },
+            (None, None, Some(hit)) => Grabbed::Billboard {
                 image_id: hit.image_id,
                 release: selection.press_billboard(hit.image_id, extend),
             },
-            (None, None) => {
+            (None, None, None) => {
                 let Some(start) = window.cursor_position() else {
                     return;
                 };
-                selection.press = Some(PressState {
-                    kind: PressKind::Box {
-                        start,
-                        extend,
-                        before_images: selection.selected.clone(),
-                        before_folders: selection.folders.clone(),
-                        accumulated_motion: 0.0,
-                        dragging: false,
-                    },
-                    moved_any: false,
-                });
+                selection.press = Some(PressState::new(PressKind::Box {
+                    start,
+                    extend,
+                    before_images: selection.selected.clone(),
+                    before_folders: selection.folders.clone(),
+                    before_placeables: selection.placeables.clone(),
+                    accumulated_motion: 0.0,
+                    dragging: false,
+                }));
                 return;
             }
         };
@@ -870,18 +1086,15 @@ pub fn handle_selection_and_drag(
         ) else {
             return;
         };
-        selection.press = Some(PressState {
-            kind: PressKind::Item {
-                grabbed,
-                pressed_at_seconds: real_time.elapsed_secs(),
-                accumulated_motion: 0.0,
-                dragging: false,
-                drag_anchor_direction: anchor_direction,
-                last_cursor_direction: anchor_direction,
-                last_camera_position: camera_transform.translation,
-            },
-            moved_any: false,
-        });
+        selection.press = Some(PressState::new(PressKind::Item {
+            grabbed,
+            pressed_at_seconds: real_time.elapsed_secs(),
+            accumulated_motion: 0.0,
+            dragging: false,
+            drag_anchor_direction: anchor_direction,
+            last_cursor_direction: anchor_direction,
+            last_camera_position: camera_transform.translation,
+        }));
         return;
     }
 
@@ -935,7 +1148,7 @@ pub fn handle_selection_and_drag(
                 }
                 *dragging = true;
             }
-            if moving.images.is_empty() && moving.folders.is_empty() {
+            if moving.is_empty() {
                 return;
             }
 
@@ -1020,6 +1233,21 @@ pub fn handle_selection_and_drag(
                 );
                 press.moved_any = true;
             }
+            for &entity in &moving.placeables {
+                let Ok(mut transform) = queries.placeable_transforms.get_mut(entity) else {
+                    continue;
+                };
+                // Turned by the arc that carries it, so it keeps facing the
+                // player as a picture does.
+                transform.translation = dragged_to(transform.translation);
+                transform.rotation = (rotation * transform.rotation).normalize();
+                lift_placeable(
+                    entity,
+                    &mut press.lifted_placeables,
+                    &mut stores.placeable_moves,
+                );
+                press.moved_any = true;
+            }
         }
         PressKind::Box { .. } => {}
         PressKind::GizmoAxis {
@@ -1030,7 +1258,7 @@ pub fn handle_selection_and_drag(
             applied_offset,
         } => {
             mouse_motion.clear();
-            if moving.images.is_empty() && moving.folders.is_empty() {
+            if moving.is_empty() {
                 return;
             }
             let Some(cursor_position) = queries
@@ -1087,7 +1315,32 @@ pub fn handle_selection_and_drag(
                 shift_folder(folder, delta, &pose, &mut stores, &mut queries);
                 press.moved_any = true;
             }
+            for &entity in &moving.placeables {
+                let Ok(mut transform) = queries.placeable_transforms.get_mut(entity) else {
+                    continue;
+                };
+                transform.translation += delta;
+                lift_placeable(
+                    entity,
+                    &mut press.lifted_placeables,
+                    &mut stores.placeable_moves,
+                );
+                press.moved_any = true;
+            }
         }
+    }
+}
+
+/// Tells a placeable's owner it started moving, the first time it moves
+/// under a press.
+fn lift_placeable(
+    entity: Entity,
+    lifted: &mut Vec<Entity>,
+    moves: &mut EventWriter<PlaceableMoved>,
+) {
+    if !lifted.contains(&entity) {
+        lifted.push(entity);
+        moves.send(PlaceableMoved::Lifted(entity));
     }
 }
 
@@ -1120,8 +1373,9 @@ pub(crate) fn update_drop_targets(
 }
 
 /// Grows a box press into a box selection once it has moved far enough,
-/// and selects what the box holds: every full-size picture and closed
-/// folder whose center it covers, and every open folder it covers whole.
+/// and selects what the box holds: every full-size picture, closed folder
+/// and placeable whose center it covers, and every open folder it covers
+/// whole.
 fn box_select(
     selection: &mut SelectionState,
     motion: f32,
@@ -1136,6 +1390,7 @@ fn box_select(
                 extend,
                 before_images,
                 before_folders,
+                before_placeables,
                 accumulated_motion,
                 dragging,
             },
@@ -1171,11 +1426,20 @@ fn box_select(
             .world_to_viewport(camera_pose, point)
             .is_ok_and(|viewport| rect.contains(viewport / viewport_per_window))
     };
-    let (mut images, mut folders) = if *extend {
-        (before_images.clone(), before_folders.clone())
+    let (mut images, mut folders, mut placeables) = if *extend {
+        (
+            before_images.clone(),
+            before_folders.clone(),
+            before_placeables.clone(),
+        )
     } else {
-        (HashSet::new(), HashSet::new())
+        (HashSet::new(), HashSet::new(), HashSet::new())
     };
+    for (entity, placeable, pose, visibility) in &queries.placeable_poses {
+        if visibility.get() && covers(placeable.world_center(pose)) {
+            placeables.insert(entity);
+        }
+    }
     for (billboard, transform, visibility) in &queries.billboards {
         let full_size = stores
             .loading
@@ -1210,6 +1474,7 @@ fn box_select(
     }
     selection.selected = images;
     selection.folders = folders;
+    selection.placeables = placeables;
 }
 
 /// Writes a manually placed position into the billboard entity and every
@@ -1405,6 +1670,18 @@ type GizmoBillboardQuery<'w, 's> = Query<
         Without<FlyCamera>,
     ),
 >;
+/// Placeables have no parent, so their `Transform` is where they are now,
+/// not where they were last frame.
+type GizmoPlaceableQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Placeable, &'static Transform),
+    (
+        Without<TranslateGizmoRoot>,
+        Without<TranslateGizmoCamera>,
+        Without<FlyCamera>,
+    ),
+>;
 type GizmoRootQuery<'w, 's> = Query<
     'w,
     's,
@@ -1438,6 +1715,7 @@ pub fn sync_translate_gizmo(
     render_target: Res<SceneRenderTarget>,
     camera_query: GizmoCameraQuery,
     billboards: GizmoBillboardQuery,
+    placeables: GizmoPlaceableQuery,
     mut roots: GizmoRootQuery,
     mut overlay_cameras: GizmoOverlayCameraQuery,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1456,6 +1734,12 @@ pub fn sync_translate_gizmo(
     for folder in &selection.folders {
         if let Some(folder) = scene.folders.get(folder).filter(|folder| folder.visible) {
             centroid_sum += folder.center;
+            selected_count += 1;
+        }
+    }
+    for &entity in &selection.placeables {
+        if let Ok((placeable, transform)) = placeables.get(entity) {
+            centroid_sum += placeable.world_center(&GlobalTransform::from(*transform));
             selected_count += 1;
         }
     }
@@ -1750,10 +2034,12 @@ fn axis_screen_mapping(
     Some((screen_step / screen_length, probe_length / screen_length))
 }
 
-/// Keeps one highlight quad parented under every selected, loaded billboard:
-/// spawns quads for newly selected or freshly (re)loaded billboards, drops
-/// them on deselection, and forgets entries whose quad died with an evicted
-/// billboard so a later reload gets its highlight back.
+/// Keeps one highlight quad parented under every selected, loaded billboard
+/// and every selected placeable: spawns quads for newly selected or freshly
+/// (re)loaded billboards, drops them on deselection, and forgets entries
+/// whose quad died with an evicted billboard so a later reload gets its
+/// highlight back. A placeable's highlight follows its bounds as they
+/// change (a resized window).
 #[allow(clippy::too_many_arguments)]
 pub fn sync_selection_highlights(
     mut commands: Commands,
@@ -1763,8 +2049,20 @@ pub fn sync_selection_highlights(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     billboards: Query<(Entity, &MediaBillboard)>,
+    placeables: Query<&Placeable>,
     live_highlights: Query<(), With<SelectionHighlight>>,
+    mut highlight_transforms: Query<&mut Transform, With<SelectionHighlight>>,
 ) {
+    sync_placeable_highlights(
+        &mut commands,
+        &selection,
+        &mut highlights,
+        &mut meshes,
+        &mut materials,
+        &placeables,
+        &live_highlights,
+        &mut highlight_transforms,
+    );
     if selection.selected.is_empty() && highlights.by_image_id.is_empty() {
         return;
     }
@@ -1814,6 +2112,67 @@ pub fn sync_selection_highlights(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sync_placeable_highlights(
+    commands: &mut Commands,
+    selection: &SelectionState,
+    highlights: &mut SelectionHighlights,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    placeables: &Query<&Placeable>,
+    live_highlights: &Query<(), With<SelectionHighlight>>,
+    highlight_transforms: &mut Query<&mut Transform, With<SelectionHighlight>>,
+) {
+    if selection.placeables.is_empty() && highlights.by_placeable.is_empty() {
+        return;
+    }
+    highlights
+        .by_placeable
+        .retain(|_, highlight| live_highlights.contains(*highlight));
+    let deselected: Vec<Entity> = highlights
+        .by_placeable
+        .keys()
+        .filter(|entity| !selection.placeables.contains(entity))
+        .copied()
+        .collect();
+    for entity in deselected {
+        if let Some(highlight) = highlights.by_placeable.remove(&entity) {
+            commands.entity(highlight).despawn_recursive();
+        }
+    }
+    for &entity in &selection.placeables {
+        let Ok(placeable) = placeables.get(entity) else {
+            continue;
+        };
+        let pose = placeable_highlight_pose(placeable);
+        if let Some(&highlight) = highlights.by_placeable.get(&entity) {
+            if let Ok(mut transform) = highlight_transforms.get_mut(highlight) {
+                transform.set_if_neq(pose);
+            }
+            continue;
+        }
+        let (mesh, material) = highlights.shared_assets(meshes, materials);
+        let highlight = commands
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                pose,
+                SelectionHighlight,
+                Name::new("selection highlight"),
+            ))
+            .set_parent(entity)
+            .id();
+        highlights.by_placeable.insert(entity, highlight);
+    }
+}
+
+/// A placeable's highlight: its bounds grown by the rim, just behind it.
+fn placeable_highlight_pose(placeable: &Placeable) -> Transform {
+    let size = placeable.bounds.size() + Vec2::splat(PLACEABLE_HIGHLIGHT_RIM);
+    Transform::from_translation(placeable.bounds.center().extend(-PLACEABLE_HIGHLIGHT_DEPTH))
+        .with_scale(size.extend(1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1858,7 +2217,64 @@ mod tests {
 
     fn click(selection: &mut SelectionState, image_id: usize, extend: bool) {
         let release = selection.press_billboard(image_id, extend);
-        selection.release_click(image_id, release);
+        selection.release_click(
+            Grabbed::Billboard { image_id, release },
+            &mut FolderViewState::default(),
+            0.0,
+        );
+    }
+
+    fn click_placeable(selection: &mut SelectionState, entity: Entity, extend: bool) {
+        let release = selection.press_placeable(entity, extend);
+        selection.release_click(
+            Grabbed::Placeable { entity, release },
+            &mut FolderViewState::default(),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn placeables_select_as_pictures_do_and_share_the_selection() {
+        let window = Entity::from_raw(7);
+        let other = Entity::from_raw(8);
+        let mut selection = selection_of(&[1]);
+        click_placeable(&mut selection, window, false);
+        assert!(
+            selected_ids(&selection).is_empty(),
+            "a plain click replaces"
+        );
+        assert!(selection.is_placeable_selected(window));
+
+        click(&mut selection, 2, true);
+        click_placeable(&mut selection, other, true);
+        assert_eq!(selected_ids(&selection), [2]);
+        assert!(selection.is_placeable_selected(window) && selection.is_placeable_selected(other));
+
+        click_placeable(&mut selection, window, false);
+        assert!(
+            !selection.is_placeable_selected(window),
+            "a click deselects"
+        );
+        assert!(selection.is_placeable_selected(other));
+
+        selection.press_empty(false);
+        assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn a_placeable_is_grabbed_by_its_grab_area_and_bounded_by_its_bounds() {
+        let placeable = Placeable {
+            grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 0.5)),
+            bounds: Rect::new(-3.0, -0.25, 3.0, 4.0),
+        };
+        let pose = GlobalTransform::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(placeable.world_center(&pose), Vec3::new(10.0, 1.875, 0.0));
+        let corners = placeable.world_corners(&pose);
+        assert!(corners.contains(&Vec3::new(7.0, -0.25, 0.0)));
+        assert!(corners.contains(&Vec3::new(13.0, 4.0, 0.0)));
+        let highlight = placeable_highlight_pose(&placeable);
+        assert!(highlight.translation.z < 0.0, "the highlight sits behind");
+        assert!(highlight.scale.x > placeable.bounds.width());
     }
 
     fn selected_ids(selection: &SelectionState) -> Vec<usize> {

@@ -24,28 +24,30 @@ use spatial_viewer_ui::{
     handle_debug_buttons, handle_edit_buttons, handle_folder_buttons, handle_navigation_buttons,
     handle_pause_menu_buttons, handle_performance_buttons, handle_resolution_buttons,
     handle_search_buttons, handle_start_menu_buttons, handle_text_entry_keyboard,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair,
-    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
-    update_animation_panels, update_animation_text, update_audio_text,
-    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
-    update_control_button_colors, update_control_input_state, update_control_panels,
-    update_control_text, update_controls_sheet, update_controls_sheet_colors,
-    update_debug_button_colors, update_debug_panels, update_debug_text, update_edit_button_colors,
-    update_folder_button_colors, update_folder_panels, update_folder_text, update_hud_panels,
-    update_navigation_button_colors, update_navigation_panels, update_navigation_text,
-    update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
-    update_performance_button_colors, update_performance_panels, update_performance_text,
-    update_rename_prompt, update_resolution_button_colors, update_resolution_text,
-    update_search_button_colors, update_search_panels, update_search_text, update_selection_box,
-    update_start_button_colors, update_start_panels, update_start_text, update_typing_focus,
-    update_ui_input_capture, Action, AnimationSettings, AudioSettings, AxisGizmoState,
+    handle_window_picker_buttons, navigation_status, rebuild_control_widgets,
+    scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
+    update_animation_button_colors, update_animation_panels, update_animation_text,
+    update_audio_text, update_billboard_button_colors, update_billboard_panels,
+    update_billboard_text, update_control_button_colors, update_control_input_state,
+    update_control_panels, update_control_text, update_controls_sheet,
+    update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
+    update_debug_text, update_edit_button_colors, update_folder_button_colors,
+    update_folder_panels, update_folder_text, update_hud_panels, update_navigation_button_colors,
+    update_navigation_panels, update_navigation_text, update_pause_button_colors,
+    update_pause_panels, update_perf_graph_bars, update_performance_button_colors,
+    update_performance_panels, update_performance_text, update_rename_prompt,
+    update_resolution_button_colors, update_resolution_text, update_search_button_colors,
+    update_search_panels, update_search_text, update_selection_box, update_start_button_colors,
+    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
+    update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
+    update_window_picker_text, Action, AnimationSettings, AudioSettings, AxisGizmoState,
     BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
     BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
     ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, EditControls,
     FolderControls, HudVisibility, LookCrosshair, NavigationRequest, NavigationSettings,
     NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
     RenderResolutionSettings, SearchControls, SelectionBox, StartMenuState, TextEntry, TypingFocus,
-    UiInputCapture, ViewSettings,
+    UiInputCapture, ViewSettings, ViewerNotices,
 };
 
 mod arrangement_history;
@@ -65,7 +67,9 @@ mod fit_view;
 mod folder_labels;
 mod folders;
 mod image_loading;
+mod live_windows;
 mod load_sampling;
+mod log_file;
 mod manual_spacing;
 mod media_decode;
 mod media_probe;
@@ -124,9 +128,9 @@ use image_loading::{
     MediaBillboard, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use manual_spacing::{
-    handle_selection_and_drag, select_everything_shown, sync_selection_highlights,
-    sync_translate_gizmo, update_drop_targets, ImagePointIndex, SelectionHighlights,
-    SelectionState, TranslateGizmo, TranslateGizmoCamera,
+    forget_vanished_placeables, handle_selection_and_drag, select_everything_shown,
+    sync_selection_highlights, sync_translate_gizmo, update_drop_targets, ImagePointIndex,
+    PlaceableMoved, SelectionHighlights, SelectionState, TranslateGizmo, TranslateGizmoCamera,
 };
 use media_probe::{receive_media_probes, MediaProbes};
 use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSettings};
@@ -475,6 +479,8 @@ fn main() -> Result<()> {
         .init_non_send_resource::<ClipboardHandle>()
         .add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default())
         .init_resource::<SelectionState>()
+        .init_resource::<ViewerNotices>()
+        .add_event::<PlaceableMoved>()
         .init_resource::<SelectionHighlights>()
         .init_resource::<ImagePointIndex>()
         // Overwritten by setup_scene once the render device is known; present
@@ -485,6 +491,11 @@ fn main() -> Result<()> {
             DefaultPlugins
                 .set(TaskPoolPlugin {
                     task_pool_options: media_decode_task_pool_options(decode_budget),
+                })
+                .set(bevy::log::LogPlugin {
+                    filter: log_file::filter(),
+                    custom_layer: log_file::layer,
+                    ..default()
                 })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
@@ -520,6 +531,7 @@ fn main() -> Result<()> {
         )
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
+        .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
         // throttled internally and runs off the main thread.
@@ -589,7 +601,7 @@ fn main() -> Result<()> {
                     apply_search_typing,
                     handle_debug_buttons,
                     handle_performance_buttons,
-                    handle_pause_menu_buttons,
+                    (handle_pause_menu_buttons, handle_window_picker_buttons),
                     handle_resolution_buttons,
                     handle_audio_buttons,
                     handle_animation_buttons,
@@ -664,7 +676,12 @@ fn main() -> Result<()> {
                         release_slider_drag,
                         handle_video_strip_input,
                         handle_video_keyboard,
-                        (handle_selection_and_drag, select_everything_shown).chain(),
+                        (
+                            forget_vanished_placeables,
+                            handle_selection_and_drag,
+                            select_everything_shown,
+                        )
+                            .chain(),
                         update_drop_targets,
                         update_billboard_hover,
                         apply_folder_commands,
@@ -767,6 +784,8 @@ fn main() -> Result<()> {
                 update_audio_text,
                 update_animation_text,
                 update_start_text,
+                update_window_picker_text,
+                update_viewer_notices,
             )
                 .chain()
                 .after(face_billboards_to_camera)
@@ -789,6 +808,7 @@ fn main() -> Result<()> {
                 update_pause_panels,
                 update_animation_panels,
                 update_start_panels,
+                update_window_picker_panels,
                 update_perf_graph_bars,
                 update_rename_prompt,
                 update_controls_sheet,
@@ -819,6 +839,7 @@ fn main() -> Result<()> {
                 update_animation_button_colors,
                 update_controls_sheet_colors,
                 update_start_button_colors,
+                update_window_picker_button_colors,
             )
                 .chain()
                 .after(face_billboards_to_camera)
@@ -1205,19 +1226,23 @@ fn disable_camera_msaa(mut cameras: Query<&mut Msaa, With<Camera>>) {
 
 /// The per-frame GPU upload budget bounds image tile uploads. Video frames
 /// bypass it: they are written into their texture in place (see
-/// [`video_texture`]).
+/// [`video_texture`]). Live windows add one frame's worth of bytes each on
+/// top, so their frames are never deferred behind a tile: Bevy drops the
+/// previous GPU texture the moment a replacement is extracted, so a
+/// deferred frame renders as a blank billboard for a frame.
 fn enable_gpu_upload_budget_after_startup(
     mut startup_frames: Local<u8>,
+    live_window_frames: Res<live_windows::LiveWindowFrameBytes>,
     mut upload_budget: ResMut<RenderAssetBytesPerFrame>,
 ) {
-    if upload_budget.max_bytes.is_some() {
-        return;
-    }
-    if *startup_frames < 3 {
+    if upload_budget.max_bytes.is_none() && *startup_frames < 3 {
         *startup_frames += 1;
         return;
     }
-    *upload_budget = RenderAssetBytesPerFrame::new(BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME);
+    let max_bytes = BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME + live_window_frames.0;
+    if upload_budget.max_bytes != Some(max_bytes) {
+        *upload_budget = RenderAssetBytesPerFrame::new(max_bytes);
+    }
 }
 
 fn create_scene_render_target_image(size: UVec2) -> Image {
@@ -1507,6 +1532,7 @@ fn fly_camera_controls(
     mut navigation_settings: ResMut<NavigationSettings>,
     right_drag: Res<RightDragCursorState>,
     pause_menu: Res<PauseMenuState>,
+    ui_capture: Res<UiInputCapture>,
     selection: Res<SelectionState>,
     mut axis_gizmo: ResMut<AxisGizmoState>,
     mut query: FlyCameraTransformQuery,
@@ -1526,9 +1552,9 @@ fn fly_camera_controls(
     // field focused — the wheel scrolls that control and typed characters
     // edit it, so neither may drive the camera. While a manual-spacing drag
     // is live, the wheel adjusts the dragged selection's distance instead of
-    // the fly speed.
+    // the fly speed; over a window in the world, it scrolls the window.
     let panel_focused = input.controls.typing();
-    if panel_focused || selection.drag_active() {
+    if panel_focused || selection.drag_active() || ui_capture.pointer_over_live_window {
         input.mouse_wheel.clear();
     } else {
         for wheel in input.mouse_wheel.read() {
@@ -1594,6 +1620,7 @@ fn fly_camera_controls(
 /// crosshair, and shows it there again on release. A plain right click (no
 /// motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`) leaves the cursor untouched,
 /// as does a right press that starts over UI or while a menu is open.
+#[allow(clippy::too_many_arguments)]
 fn manage_right_drag_cursor(
     input: ControlInput,
     mut mouse_motion: EventReader<MouseMotion>,
@@ -1601,6 +1628,7 @@ fn manage_right_drag_cursor(
     pause_menu: Res<PauseMenuState>,
     mut state: ResMut<RightDragCursorState>,
     mut right_clicks: EventWriter<WorldRightClick>,
+    view_pointer: Res<live_windows::ViewPointer>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let Ok(mut window) = windows.get_single_mut() else {
@@ -1609,8 +1637,12 @@ fn manage_right_drag_cursor(
     let menu_open = pause_menu.paused || ui_capture.menu_open || ui_capture.context_menu_open;
     let center = view_center(&window);
 
+    // Over windows in the world too: the right button stays the viewer's
+    // there (a click without a drag is passed on to the window). Pressed
+    // over a window's content, the view was letting the pointer through, so
+    // its window has no cursor position of its own.
     if input.just_pressed(Action::Look) && !menu_open && !ui_capture.pointer_over_ui {
-        state.anchor = window.cursor_position();
+        state.anchor = window.cursor_position().or(view_pointer.0);
         state.accumulated_motion = 0.0;
     }
 
@@ -2046,6 +2078,7 @@ mod tests {
     fn gpu_upload_budget_activates_after_static_startup_assets() {
         let mut app = App::new();
         app.init_resource::<RenderAssetBytesPerFrame>()
+            .init_resource::<live_windows::LiveWindowFrameBytes>()
             .add_systems(Update, enable_gpu_upload_budget_after_startup);
 
         for _ in 0..3 {
@@ -2330,8 +2363,11 @@ mod tests {
         initialize(&mut world, handle_video_strip_input);
         initialize(&mut world, handle_video_keyboard);
         initialize(&mut world, reveal_hovered_videos);
+        initialize(&mut world, forget_vanished_placeables);
         initialize(&mut world, handle_selection_and_drag);
         initialize(&mut world, select_everything_shown);
+        initialize(&mut world, sync_selection_highlights);
+        initialize(&mut world, sync_translate_gizmo);
         initialize(&mut world, keep_control_bindings);
         initialize(&mut world, update_control_input_state);
         initialize(&mut world, handle_controls_sheet_buttons);
@@ -2377,6 +2413,12 @@ mod tests {
         initialize(&mut world, update_typing_focus);
         initialize(&mut world, spatial_viewer_ui::handle_search_buttons);
         initialize(&mut world, apply_search_typing);
+        initialize(&mut world, handle_window_picker_buttons);
+        initialize(&mut world, update_window_picker_text);
+        initialize(&mut world, update_window_picker_panels);
+        initialize(&mut world, update_viewer_notices);
+        initialize(&mut world, update_window_picker_button_colors);
+        live_windows::initialize_systems_for_test(&mut world);
     }
 
     pub(crate) fn test_scene() -> ExplorerScene {
