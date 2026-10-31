@@ -6,9 +6,11 @@ mod edit_panel;
 mod folder_panel;
 mod input_bindings;
 mod look_crosshair;
+mod notices;
 mod search_panel;
 mod selection_box;
 mod text_entry;
+mod windows_page;
 
 pub use animations_panel::{
     handle_animation_buttons, update_animation_button_colors, update_animation_panels,
@@ -41,7 +43,7 @@ pub use input_bindings::{
     capture_binding, update_control_input_state, update_typing_focus, Action, ActionCategory,
     ActionContext, BindingConflict, BindingEditor, BindingRefusal, BindingSlot, BindingSource,
     Chord, ControlBindings, ControlInput, ControlInputState, DefaultBinding, Gesture, HoldMode,
-    Input, Modifier, Modifiers, Slots, TypingFocus, SLOT_COUNT,
+    Input, Modifier, Modifiers, Slots, TypingFocus, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
 pub use search_panel::{
@@ -55,6 +57,11 @@ pub use text_entry::{
     handle_text_entry_keyboard, update_rename_prompt, RenamePromptPart, TextEntry, TextEntryBox,
     TextEntryTarget,
 };
+pub use windows_page::{
+    handle_window_picker_buttons, update_window_picker_button_colors, update_window_picker_panels,
+    update_window_picker_text, WindowPicker, WindowPickerEntry, WindowPlacement,
+    WINDOW_PICKER_ROWS,
+};
 
 use std::collections::{HashMap, VecDeque};
 
@@ -66,8 +73,11 @@ use control_panel::spawn_control_panel_pill;
 use controls_sheet::spawn_controls_sheet;
 use edit_panel::spawn_edit_pill;
 use folder_panel::spawn_folder_pill;
+use notices::spawn_viewer_notices;
+pub use notices::{update_viewer_notices, ViewerNotices};
 use search_panel::spawn_search_pill;
 use text_entry::spawn_rename_prompt;
+use windows_page::{spawn_window_keyboard_hint, spawn_windows_screen};
 
 const MIN_BASE_SPEED: f32 = 0.05;
 const MAX_BASE_SPEED: f32 = 5_000.0;
@@ -486,6 +496,7 @@ pub enum PauseScreen {
     CatalogOptions,
     Controls,
     Animations,
+    Windows,
 }
 
 #[derive(Resource, Default)]
@@ -511,13 +522,27 @@ pub struct UiInputCapture {
     /// press anywhere then belongs to it (outside it, the press dismisses
     /// it).
     pub context_menu_open: bool,
+    /// The cursor is over a window's content in the world (or a press began
+    /// there), which takes the pointer for its application the way a panel
+    /// does. Set after this snapshot is taken, by whoever owns those windows.
+    pub pointer_over_live_window: bool,
+    /// The cursor is over a window's bar: presses there are the world's (the
+    /// bar is the window's handle), but its right-click opens the window's
+    /// menu. Set with `pointer_over_live_window`.
+    pub pointer_over_live_window_bar: bool,
 }
 
 impl UiInputCapture {
     /// True when a click at the current cursor position belongs to the UI
     /// rather than the 3D world.
     pub fn blocks_world_clicks(&self) -> bool {
-        self.pointer_over_ui || self.menu_open || self.context_menu_open
+        self.pointer_taken() || self.menu_open || self.context_menu_open
+    }
+
+    /// The cursor is over something that takes the pointer from the scene:
+    /// a panel, or a window in the world.
+    pub fn pointer_taken(&self) -> bool {
+        self.pointer_over_ui || self.pointer_over_live_window
     }
 }
 
@@ -536,6 +561,9 @@ pub fn update_ui_input_capture(
     capture.menu_open = pause_menu.paused;
     // Each open right-click menu sets this again after this system runs.
     capture.context_menu_open = false;
+    // As is this, by whoever owns windows in the world.
+    capture.pointer_over_live_window = false;
+    capture.pointer_over_live_window_bar = false;
 }
 
 #[derive(Resource)]
@@ -678,6 +706,7 @@ pub enum ViewerUiButton {
     PauseCatalogOptions,
     PauseControls,
     PauseAnimations,
+    PauseWindows,
     PauseQuit,
     SetResolutionScaleFromSlider,
     SetAudioVolumeFromSlider,
@@ -692,6 +721,8 @@ pub enum ViewerUiButton {
     StartUseCurrentCatalog,
     StartResetLayout,
     StartRemoveFolder(usize),
+    RefreshWindowList,
+    PlaceWindow(usize, WindowPlacement),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -730,6 +761,11 @@ pub enum ViewerUiText {
     StartRoots,
     StartStatus,
     StartFolderPath(usize),
+    WindowListStatus,
+    WindowRowTitle(usize),
+    WindowRowExecutable(usize),
+    WindowKeyboardHint,
+    Notices,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -762,6 +798,10 @@ pub enum ViewerUiPanel {
     AnimationScaleFill,
     StartOverlay,
     StartFolderRow(usize),
+    PauseWindows,
+    WindowRow(usize),
+    WindowKeyboardHint,
+    Notices,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -1220,9 +1260,10 @@ impl PauseMenuState {
     pub fn back(&mut self) {
         match self.screen {
             PauseScreen::Main => self.resume(),
-            PauseScreen::Settings | PauseScreen::Controls | PauseScreen::Animations => {
-                self.screen = PauseScreen::Main
-            }
+            PauseScreen::Settings
+            | PauseScreen::Controls
+            | PauseScreen::Animations
+            | PauseScreen::Windows => self.screen = PauseScreen::Main,
             PauseScreen::CatalogOptions => self.screen = PauseScreen::Settings,
         }
     }
@@ -1245,6 +1286,10 @@ impl PauseMenuState {
 
     fn open_settings(&mut self) {
         self.screen = PauseScreen::Settings;
+    }
+
+    pub(crate) fn open_windows(&mut self) {
+        self.screen = PauseScreen::Windows;
     }
 
     fn open_catalog_options(&mut self) {
@@ -1600,6 +1645,8 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                         });
                 });
             spawn_rename_prompt(parent);
+            spawn_window_keyboard_hint(parent);
+            spawn_viewer_notices(parent);
             spawn_pause_overlay(parent);
             spawn_start_overlay(parent);
         });
@@ -2442,12 +2489,14 @@ fn spawn_pause_overlay(parent: &mut ChildBuilder) {
                     spawn_menu_title(menu, "Paused");
                     spawn_menu_button(menu, ViewerUiButton::PauseResume, "Resume");
                     spawn_menu_button(menu, ViewerUiButton::PauseSettings, "Settings");
+                    spawn_menu_button(menu, ViewerUiButton::PauseWindows, "Windows");
                     spawn_menu_button(menu, ViewerUiButton::PauseAnimations, "Animations");
                     spawn_menu_button(menu, ViewerUiButton::PauseControls, "Controls");
                     spawn_menu_button(menu, ViewerUiButton::PauseQuit, "Quit");
                 });
             spawn_controls_sheet(overlay);
             spawn_animations_screen(overlay);
+            spawn_windows_screen(overlay);
             overlay
                 .spawn(menu_panel(ViewerUiPanel::PauseSettings, 340.0))
                 .with_children(|settings| {
