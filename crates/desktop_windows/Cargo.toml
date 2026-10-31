@@ -1,0 +1,40 @@
+[package]
+name = "desktop_windows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# What the backends do that callers cannot see (handing the foreground back,
+# slow deliveries); the viewer shows it through Bevy's log.
+log = "0.4"
+# How callers name the host window passthrough serves (the version Bevy and
+# winit use).
+raw-window-handle = "0.6"
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Windows.Graphics.Capture: frame pool, dispatcher queue thread, resizes.
+windows-capture = "2.0.1"
+# The version windows-capture builds on, so both share one copy.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# The window_mirror example.
+bevy = { version = "0.15.3", default-features = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests build a real window to capture and type into.
+windows = { version = "0.62.2", features = ["Win32_System_LibraryLoader", "Win32_UI_Controls"] }
