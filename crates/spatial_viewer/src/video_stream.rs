@@ -5,8 +5,8 @@ use crossbeam_channel::{Receiver, TryRecvError};
 
 use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem};
 use crate::media_decode::{
-    video_decode_side, video_stream_arguments, DecodedImage, SubtitleBurn, VideoSource,
-    VideoTiming, DEFAULT_MAX_VIDEO_FPS,
+    video_decode_side, video_stream_arguments, DecodedImage, MediaLocation, SubtitleBurn,
+    VideoSource, VideoTiming, DEFAULT_MAX_VIDEO_FPS,
 };
 use crate::media_probe::MediaProbe;
 
@@ -51,6 +51,9 @@ struct ActiveVideoPlayback {
     /// `None` until the file's probe answers; nothing is decoded or shown
     /// before then, because every frame index depends on the rate.
     timing: Option<VideoTiming>,
+    /// Where frames are read from, settled with the timing: the file, or
+    /// the stream a streamed video's probe found.
+    location: Option<MediaLocation>,
     /// The picture stream the probe found, once it answered.
     video_stream_index: Option<usize>,
     /// Subtitles the running stream draws, and the shown frame carries.
@@ -174,17 +177,22 @@ impl VideoPlaybackState {
                     return;
                 }
                 // Only the frame size changed; the rest is the file's own.
-                Some((existing.timing, existing.video_stream_index))
+                Some((
+                    existing.timing,
+                    existing.location.clone(),
+                    existing.video_stream_index,
+                ))
             }
             _ => None,
         };
-        let (timing, video_stream_index) = known.unwrap_or_default();
+        let (timing, location, video_stream_index) = known.unwrap_or_default();
         self.active.insert(
             image_id,
             ActiveVideoPlayback {
                 path,
                 max_texture_side,
                 timing,
+                location,
                 video_stream_index,
                 subtitles: None,
                 stream: None,
@@ -281,16 +289,22 @@ impl VideoPlaybackState {
 }
 
 impl ActiveVideoPlayback {
-    /// The playback timing, settled from the file's probe the first time it
-    /// has answered.
+    /// The playback timing and where frames are read from, settled from the
+    /// file's probe the first time it has answered.
     fn resolve_timing(&mut self, probe: &MediaProbe, max_fps: f32) -> Option<VideoTiming> {
         if self.timing.is_none() {
             let video = match probe {
                 MediaProbe::Pending => return None,
-                MediaProbe::Ready(info) => info.video.as_ref(),
+                MediaProbe::Ready(info) => {
+                    self.location = Some(info.video_location(&self.path));
+                    info.video.as_ref()
+                }
                 // The rate is unknown: play at the cap, which ffmpeg
                 // resamples to, wasting only duplicate frames.
-                MediaProbe::Failed => None,
+                MediaProbe::Failed => {
+                    self.location = Some(MediaLocation::File(self.path.clone()));
+                    None
+                }
             };
             self.video_stream_index = video.map(|video| video.stream_index);
             self.timing = Some(VideoTiming::new(
@@ -352,7 +366,10 @@ impl ActiveVideoPlayback {
             format!("video-{image_id}"),
             video_stream_arguments(
                 &VideoSource {
-                    path: self.path.clone(),
+                    location: self
+                        .location
+                        .clone()
+                        .unwrap_or_else(|| MediaLocation::File(self.path.clone())),
                     video_stream_index: self.video_stream_index,
                     subtitles: self.subtitles,
                 },
@@ -475,6 +492,7 @@ mod tests {
             duration_seconds: None,
             size_bytes: None,
             start_seconds: 0.0,
+            playback: None,
         }))
     }
 

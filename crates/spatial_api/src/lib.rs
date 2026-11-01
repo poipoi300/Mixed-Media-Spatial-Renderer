@@ -2,7 +2,9 @@
 //!
 //! The contract is three endpoints — `GET /health`, `POST /catalog/stream`
 //! (NDJSON snapshots) and `POST /projection` (one snapshot) — and the
-//! control-panel schema in [`controls`]. Nothing here is specific to any
+//! control-panel schema in [`controls`]. A server with URL catalogs adds two
+//! more for the media it fetched from the web: `POST /media/stream` (where to
+//! play a streamed video from) and `POST /media/download` (save a copy). Nothing here is specific to any
 //! particular server: the viewer sends folder roots plus a map of control
 //! values, and receives points plus the panel that produced them.
 //!
@@ -27,6 +29,9 @@ use std::time::Duration;
 /// body read — not to the whole request, so a catalog stream may run for any
 /// length of time as long as the server keeps sending heartbeats inside it.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A download saves a whole video before it answers, which can take a
+/// while for a long one.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone)]
 pub struct SpatialApiClient {
@@ -58,6 +63,91 @@ pub struct ProjectionPoint {
     /// seed), aligned to `ProjectionPage::axis_labels`; `None` where an axis
     /// carries no value for this point.
     pub coordinate_labels: [Option<String>; 3],
+    /// Set for media a server fetched from the web for a URL catalog, which
+    /// the viewer offers to download.
+    #[serde(default)]
+    pub web: Option<WebMedia>,
+}
+
+/// Media a server fetched from the web.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebMedia {
+    /// Where it came from: an image's address, or the page or file a
+    /// video was found at.
+    pub source_url: String,
+    /// The video is not on disk: the point's `path` holds its thumbnail,
+    /// and it plays from where `POST /media/stream` says.
+    #[serde(default)]
+    pub streamed: bool,
+    /// For a link's preview (a thumbnail or hover clip of the page a link
+    /// opens), that page, which the viewer offers to open as the next
+    /// catalog.
+    #[serde(default)]
+    pub links_to: Option<String>,
+}
+
+/// Names a point's media by its `path`, which stays the same across
+/// snapshots while image ids may not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaStreamRequest {
+    pub path: String,
+}
+
+/// Where a streamed video plays from, good for a few hours: stream
+/// addresses expire, so the viewer asks again for a later session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaStream {
+    /// The picture, with the sound too unless `audio` is set.
+    pub video: MediaInput,
+    /// The sound, when the site serves it apart from the picture.
+    #[serde(default)]
+    pub audio: Option<MediaInput>,
+}
+
+/// One address a player reads, with the HTTP headers its server expects
+/// (a referrer, cookies, a user agent). A saved copy is a local path with no
+/// headers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MediaInput {
+    pub url: String,
+    #[serde(default)]
+    pub http_headers: Vec<(String, String)>,
+}
+
+impl MediaInput {
+    /// ffmpeg's (and ffprobe's) options for reading this input, to go
+    /// before its `-i`: the user agent apart, the other headers as one
+    /// block.
+    pub fn ffmpeg_options(&self) -> Vec<String> {
+        let mut options = Vec::new();
+        let mut headers = String::new();
+        for (name, value) in &self.http_headers {
+            if name.eq_ignore_ascii_case("User-Agent") {
+                options.extend(["-user_agent".to_owned(), value.clone()]);
+            } else {
+                headers.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        if !headers.is_empty() {
+            options.extend(["-headers".to_owned(), headers]);
+        }
+        options
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDownloadRequest {
+    pub path: String,
+    /// The folder to save into, which the server makes a subfolder per site
+    /// in; `None` keeps the copy in the server's catalog cache.
+    #[serde(default)]
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDownload {
+    /// The saved file.
+    pub saved_path: String,
 }
 
 /// Where a point sits among the points it is grouped with, for example every
@@ -102,6 +192,9 @@ pub struct ProjectionPage {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectionRequest {
     pub roots: Vec<String>,
+    /// Web pages to fetch media from, alongside the folder roots. A server
+    /// without URL support ignores the field.
+    pub url_catalogs: Vec<UrlCatalog>,
     pub control_values: ControlValues,
     pub activated: Option<String>,
     pub offset: usize,
@@ -114,6 +207,7 @@ impl ProjectionRequest {
     pub fn new(limit: usize) -> Self {
         Self {
             roots: Vec::new(),
+            url_catalogs: Vec::new(),
             control_values: ControlValues::new(),
             activated: None,
             offset: 0,
@@ -126,10 +220,88 @@ impl ProjectionRequest {
         self
     }
 
+    pub fn with_url_catalogs(mut self, url_catalogs: Vec<UrlCatalog>) -> Self {
+        self.url_catalogs = url_catalogs;
+        self
+    }
+
     pub fn with_controls(mut self, values: ControlValues, activated: Option<String>) -> Self {
         self.control_values = values;
         self.activated = activated;
         self
+    }
+}
+
+/// A web page, or a numbered run of them, whose media a server downloads and
+/// shows as a catalog.
+///
+/// The server fetches each page, follows links on the same site up to
+/// `search_depth` levels, downloads the images it finds, and hands the page
+/// and every media link to yt-dlp, which also covers stream formats such as
+/// HLS and DASH. Every field but `url` has a default, so a catalog saved by
+/// an older viewer still parses.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UrlCatalog {
+    /// The page to start from. A `*` stands for a page number: the server
+    /// tries `first_page`, then each following integer, and stops at the
+    /// first page that fails or shows nothing new, or after `page_limit`.
+    pub url: String,
+    /// How many levels of same-site links to follow from each page; 0
+    /// fetches only the page itself.
+    pub search_depth: u32,
+    /// The number tried first in place of the `*`.
+    pub first_page: u32,
+    /// The most numbered pages tried.
+    pub page_limit: u32,
+    /// Saves every video whole while fetching. Otherwise videos stream:
+    /// the fetch keeps only their thumbnails, and each plays from the web.
+    pub save_videos_to_disk: bool,
+    /// The tallest video yt-dlp picks, in pixels: the best format at or
+    /// below it, else the smallest there is. `None` (JSON `null`) takes the
+    /// best available.
+    pub max_video_height: Option<u32>,
+    /// The pages load more content as they are scrolled, so each is opened in
+    /// a headless browser and scrolled until it stops growing.
+    pub scroll_for_more: bool,
+    /// Shows the whole catalog as one folder, as a page browsed away from
+    /// does once a link on it was opened as the next catalog.
+    pub as_folder: bool,
+}
+
+impl UrlCatalog {
+    pub const DEFAULT_SEARCH_DEPTH: u32 = 0;
+    pub const DEFAULT_FIRST_PAGE: u32 = 1;
+    pub const DEFAULT_PAGE_LIMIT: u32 = 20;
+    pub const MAX_SEARCH_DEPTH: u32 = 5;
+    pub const MAX_PAGE_LIMIT: u32 = 1000;
+    pub const DEFAULT_MAX_VIDEO_HEIGHT: Option<u32> = Some(720);
+
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the URL carries a `*` for the page number.
+    pub fn is_paged(&self) -> bool {
+        self.url.contains('*')
+    }
+}
+
+impl Default for UrlCatalog {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            search_depth: Self::DEFAULT_SEARCH_DEPTH,
+            first_page: Self::DEFAULT_FIRST_PAGE,
+            page_limit: Self::DEFAULT_PAGE_LIMIT,
+            save_videos_to_disk: false,
+            max_video_height: Self::DEFAULT_MAX_VIDEO_HEIGHT,
+            scroll_for_more: false,
+            as_folder: false,
+        }
     }
 }
 
@@ -151,6 +323,11 @@ pub enum CatalogStreamEvent {
         roots: Vec<String>,
     },
     Error {
+        message: String,
+    },
+    /// What the server is doing before it has anything to show, such as
+    /// fetching a URL catalog's pages. Informational only.
+    Progress {
         message: String,
     },
     /// Sent while the server is busy with nothing new to report, so a slow
@@ -223,6 +400,57 @@ impl SpatialApiClient {
             .json()
     }
 
+    /// Where the streamed video at `path` plays from.
+    pub fn media_stream(&self, path: &str) -> Result<MediaStream, String> {
+        let request = MediaStreamRequest {
+            path: path.to_owned(),
+        };
+        self.post_for_answer("/media/stream", &request, READ_TIMEOUT)
+    }
+
+    /// Saves the web media at `path` into `directory`, or into the server's
+    /// cache for `None`, and answers once it is saved.
+    pub fn media_download(
+        &self,
+        path: &str,
+        directory: Option<&str>,
+    ) -> Result<MediaDownload, String> {
+        let request = MediaDownloadRequest {
+            path: path.to_owned(),
+            directory: directory.map(str::to_owned),
+        };
+        self.post_for_answer("/media/download", &request, DOWNLOAD_TIMEOUT)
+    }
+
+    /// Posts `body` and reads the answer, or the server's own message when it
+    /// refuses.
+    fn post_for_answer<T>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<T, String>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let response = self
+            .client
+            .post(format!("{}{}", self.base_url, path))
+            .timeout(timeout)
+            .json(body)
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().unwrap_or_default();
+            return Err(match server_message(&message) {
+                Some(message) => message,
+                None => format!("{status}"),
+            });
+        }
+        response.json().map_err(|error| error.to_string())
+    }
+
     fn get_json<T>(&self, path: &str) -> reqwest::Result<T>
     where
         T: for<'de> Deserialize<'de>,
@@ -241,6 +469,23 @@ pub struct CatalogSnapshot {
     #[serde(default)]
     pub panel: ControlPanel,
     pub projection: ProjectionPage,
+}
+
+/// The message in an error answer: FastAPI's `{"detail": ...}`, a plain
+/// `{"error": ...}`, or the body itself.
+fn server_message(body: &str) -> Option<String> {
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let from_json = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            ["detail", "error"]
+                .into_iter()
+                .find_map(|key| value.get(key)?.as_str().map(str::to_owned))
+        });
+    Some(from_json.unwrap_or_else(|| body.to_owned()))
 }
 
 #[cfg(test)]
@@ -304,6 +549,27 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_reads_the_user_agent_apart_from_the_other_headers() {
+        let input = MediaInput {
+            url: "https://cdn.example.com/v.mp4".to_owned(),
+            http_headers: vec![
+                ("User-Agent".to_owned(), "Agent/1".to_owned()),
+                ("Referer".to_owned(), "https://example.com/".to_owned()),
+                ("Cookie".to_owned(), "a=1".to_owned()),
+            ],
+        };
+        assert_eq!(
+            input.ffmpeg_options(),
+            [
+                "-user_agent",
+                "Agent/1",
+                "-headers",
+                "Referer: https://example.com/\r\nCookie: a=1\r\n"
+            ]
+        );
+    }
+
+    #[test]
     fn catalog_stream_passes_heartbeats_through_until_completion() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
@@ -335,6 +601,7 @@ mod tests {
                         }
                     }
                     CatalogStreamEvent::Error { .. } => "error",
+                    CatalogStreamEvent::Progress { .. } => "progress",
                     CatalogStreamEvent::Heartbeat => "heartbeat",
                 });
                 true

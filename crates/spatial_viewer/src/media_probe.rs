@@ -3,9 +3,14 @@
 //! thread. Playback needs it before anything decodes (the frame rate times
 //! every frame, and the default tracks pick what plays), and the context
 //! menu lists its tracks and file details.
+//!
+//! A video the catalog server streams from the web has only a thumbnail on
+//! disk. Its probe first asks the server where it plays from, probes that
+//! through the [`StreamRelay`], and carries the answer, so playback reads
+//! the stream through the relay too.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -15,7 +20,11 @@ use anyhow::{bail, Context, Result};
 use bevy::prelude::*;
 use serde::Deserialize;
 
+use spatial_api::SpatialApiClient;
+
 use crate::background_work::{spawn_background, CompletedWork};
+use crate::media_decode::MediaLocation;
+use crate::stream_relay::StreamRelay;
 
 /// Subtitle codecs libass can draw from their text. Image-based subtitles
 /// (Blu-ray PGS, DVD, DVB) need a different renderer.
@@ -32,6 +41,36 @@ pub struct MediaInfo {
     /// The file's first timestamp. Seeks count from it, while subtitle
     /// events are timed on the file's own clock, which starts here.
     pub start_seconds: f32,
+    /// Where a streamed video plays from; `None` for a file that plays
+    /// itself.
+    pub playback: Option<PlaybackLocations>,
+}
+
+/// Where a streamed video's picture and sound are read from: one address,
+/// or two when the site serves them apart. The sound tracks in
+/// [`MediaInfo`] are the `audio` location's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackLocations {
+    pub video: MediaLocation,
+    pub audio: MediaLocation,
+}
+
+impl MediaInfo {
+    /// Where the picture of the file at `path` is read from.
+    pub fn video_location(&self, path: &Path) -> MediaLocation {
+        self.playback.as_ref().map_or_else(
+            || MediaLocation::File(path.to_owned()),
+            |playback| playback.video.clone(),
+        )
+    }
+
+    /// Where the sound of the file at `path` is read from.
+    pub fn audio_location(&self, path: &Path) -> MediaLocation {
+        self.playback.as_ref().map_or_else(
+            || MediaLocation::File(path.to_owned()),
+            |playback| playback.audio.clone(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,9 +174,39 @@ impl MediaProbe {
 pub struct MediaProbes {
     probes: HashMap<PathBuf, MediaProbe>,
     completed: CompletedWork<(PathBuf, Result<MediaInfo, String>)>,
+    /// The paths that stand for streamed videos, and the server that says
+    /// where they play from.
+    streamed: HashSet<PathBuf>,
+    client: Option<SpatialApiClient>,
+    /// Started with the first streamed video.
+    relay: Option<StreamRelay>,
 }
 
 impl MediaProbes {
+    /// Takes up which of the catalog's paths are streamed videos. A probe of
+    /// such a path made before it was known to stream read the thumbnail,
+    /// so it is dropped and made again.
+    pub fn set_streamed(&mut self, client: SpatialApiClient, streamed: HashSet<PathBuf>) {
+        for path in &streamed {
+            let read_the_thumbnail = self
+                .probes
+                .get(path)
+                .and_then(MediaProbe::info)
+                .is_some_and(|info| info.playback.is_none());
+            if read_the_thumbnail {
+                self.probes.remove(path);
+            }
+        }
+        if !streamed.is_empty() && self.relay.is_none() {
+            match StreamRelay::start() {
+                Ok(relay) => self.relay = Some(relay),
+                Err(error) => eprintln!("Could not start the stream relay: {error}"),
+            }
+        }
+        self.streamed = streamed;
+        self.client = Some(client);
+    }
+
     /// Starts probing `path` unless it already was.
     pub fn request(&mut self, path: &Path) {
         if self.probes.contains_key(path) {
@@ -146,8 +215,17 @@ impl MediaProbes {
         self.probes.insert(path.to_owned(), MediaProbe::Pending);
         let completed = self.completed.clone();
         let path = path.to_owned();
+        let server = self
+            .client
+            .clone()
+            .zip(self.relay.clone())
+            .filter(|_| self.streamed.contains(&path));
         spawn_background(move || {
-            let result = probe_media(&path).map_err(|error| format!("{error:#}"));
+            let result = match server {
+                Some((client, relay)) => probe_stream(&client, &relay, &path),
+                None => probe_media(&MediaLocation::File(path.clone())),
+            }
+            .map_err(|error| format!("{error:#}"));
             completed.push((path, result));
         });
     }
@@ -179,7 +257,30 @@ pub fn receive_media_probes(mut probes: ResMut<MediaProbes>) {
     probes.receive();
 }
 
-fn probe_media(path: &Path) -> Result<MediaInfo> {
+/// Asks the server where the streamed video at `path` plays from, and
+/// probes it there through `relay`. Sound served apart from the picture is
+/// probed apart, and its tracks are the ones listed.
+fn probe_stream(client: &SpatialApiClient, relay: &StreamRelay, path: &Path) -> Result<MediaInfo> {
+    let stream = client
+        .media_stream(&path.to_string_lossy())
+        .map_err(|error| {
+            anyhow::anyhow!("the server could not say where it streams from: {error}")
+        })?;
+    let video = MediaLocation::of_input(&relay.relayed(&stream.video));
+    let mut info = probe_media(&video)?;
+    let audio = match &stream.audio {
+        Some(audio) => {
+            let audio = MediaLocation::of_input(&relay.relayed(audio));
+            info.audio_tracks = probe_media(&audio)?.audio_tracks;
+            audio
+        }
+        None => video.clone(),
+    };
+    info.playback = Some(PlaybackLocations { video, audio });
+    Ok(info)
+}
+
+fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -192,7 +293,7 @@ fn probe_media(path: &Path) -> Result<MediaInfo> {
             "-of",
             "json",
         ])
-        .arg(path)
+        .args(location.input_arguments())
         .output()
         .context("failed to start ffprobe from PATH")?;
     if !output.status.success() {
@@ -255,6 +356,7 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
             .start_time
             .and_then(|start| start.parse().ok())
             .unwrap_or(0.0),
+        playback: None,
     }
 }
 

@@ -21,12 +21,13 @@
 //! snapshot, so textures survive.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use spatial_api::{CatalogStreamEvent, ControlPanel, ProjectionPage};
+use spatial_api::{CatalogStreamEvent, ControlPanel, ProjectionPage, UrlCatalog};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
@@ -36,7 +37,7 @@ use spatial_viewer_ui::{
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
 use crate::axis_gizmo::AxisGizmoLabels;
-use crate::catalog_session::save_last_catalog_roots;
+use crate::catalog_session::{save_last_catalog_roots, save_last_url_catalogs};
 use crate::folders::{
     lay_out_points, BillboardGrowth, BillboardMotion, FolderLayoutInput, FolderScene,
     FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
@@ -156,11 +157,59 @@ pub(crate) struct CatalogLoadTask {
     /// What the user arranged by hand since this load began, laid out over
     /// every later snapshot of it and every folder change.
     arrangement: Arc<Mutex<ManualArrangement>>,
+    /// The URL catalogs the current catalog was loaded with. Control changes
+    /// send these rather than the screen's list: only a load fetches, so a
+    /// catalog added since has nothing to show until the next one.
+    loaded_url_catalogs: Vec<UrlCatalog>,
+    /// Set while a catalog load runs, to remember its URL catalogs for the
+    /// next launch once it completes.
+    url_catalogs_to_remember: Option<Vec<UrlCatalog>>,
+    /// Shared with the running catalog load's stream thread.
+    stream: Option<Arc<CatalogStreamControl>>,
+}
+
+/// What a catalog load's stream thread and the main thread share: whether
+/// the viewer gave the load up, and what the server last said it is doing.
+#[derive(Default)]
+pub(crate) struct CatalogStreamControl {
+    stopped: AtomicBool,
+    progress: Mutex<Option<String>>,
+}
+
+impl CatalogStreamControl {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn report_progress(&self, message: String) {
+        *self.progress.lock().expect("catalog progress lock") = Some(message);
+    }
+
+    fn take_progress(&self) -> Option<String> {
+        self.progress.lock().expect("catalog progress lock").take()
+    }
 }
 
 impl CatalogLoadTask {
     pub(crate) fn arrangement(&self) -> MutexGuard<'_, ManualArrangement> {
         self.arrangement.lock().expect("manual arrangement lock")
+    }
+
+    /// Gives up whatever is in flight: a catalog load's stream closes at its
+    /// next event or heartbeat, which cancels the load on the server, and a
+    /// pending relayout or control submission is dropped. What already
+    /// arrived stays on screen.
+    pub(crate) fn stop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.stop();
+        }
+        *self.receiver.get_mut().expect("catalog load task lock") = None;
+        self.pending_submit = None;
+        self.url_catalogs_to_remember = None;
     }
 
     /// No load or relayout is in flight.
@@ -245,10 +294,13 @@ pub(crate) struct FolderPickTask(pub Mutex<Option<Receiver<Option<String>>>>);
 #[derive(Resource, Default)]
 pub(crate) struct LastPickedFolder(pub Option<String>);
 
-/// Catalog roots saved by the previous session. Consumed once by
+/// The catalog sources saved by the previous session. Consumed once by
 /// `restore_last_catalog` on the first frame to kick off the initial load.
 #[derive(Resource, Default)]
-pub(crate) struct RestoredCatalogRoots(pub Vec<String>);
+pub(crate) struct RestoredCatalog {
+    pub roots: Vec<String>,
+    pub url_catalogs: Vec<UrlCatalog>,
+}
 
 /// Bundled so `poll_catalog_load_task` stays within Bevy's supported
 /// system-function parameter arity.
@@ -306,19 +358,23 @@ pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCl
         .collect()
 }
 
-/// First-frame hook: if the previous session saved catalog roots, put them
-/// in the start menu and request a load exactly as "Load selected" would,
-/// so the window opens on the last-used catalog without blocking startup.
+/// First-frame hook: if the previous session saved catalog sources, put
+/// them in the start menu and request a load exactly as "Load selected"
+/// would, so the window opens on the last-used catalog without blocking
+/// startup.
 pub(crate) fn restore_last_catalog(
-    mut restored: ResMut<RestoredCatalogRoots>,
+    mut restored: ResMut<RestoredCatalog>,
     mut start_menu: ResMut<StartMenuState>,
     mut pause_menu: ResMut<PauseMenuState>,
 ) {
-    if restored.0.is_empty() {
+    if restored.roots.is_empty() && restored.url_catalogs.is_empty() {
         return;
     }
-    for root in std::mem::take(&mut restored.0) {
+    for root in std::mem::take(&mut restored.roots) {
         start_menu.add_root(root);
+    }
+    for catalog in std::mem::take(&mut restored.url_catalogs) {
+        start_menu.add_url_catalog(catalog);
     }
     start_menu.request_load();
     // Show the catalog screen while the restore runs so the status line and
@@ -342,6 +398,12 @@ pub(crate) fn handle_start_menu_requests(
 ) {
     if start_menu.take_use_current_request() {
         pause_menu.back();
+    }
+
+    if start_menu.take_stop_load_request() && start_menu.loading {
+        catalog_load_task.stop();
+        start_menu.loading = false;
+        start_menu.set_status("Loading stopped; what arrived so far stays.");
     }
 
     if start_menu.take_clear_request() {
@@ -374,13 +436,13 @@ pub(crate) fn handle_start_menu_requests(
     if !start_menu.take_load_request() {
         return;
     }
-    if start_menu.roots.is_empty() {
-        start_menu.set_status("Add at least one folder first.");
+    if !start_menu.has_sources() {
+        start_menu.set_status("Add a folder or a URL catalog first.");
         return;
     }
-    if !catalog_load_task.is_idle() {
-        return;
-    }
+    // Loading again replaces a load still running, and whatever else is
+    // in flight: the new load lays everything out afresh.
+    catalog_load_task.stop();
 
     // Catalog reload + projection are blocking HTTP calls that can take
     // seconds; running them inline froze the whole app on "Load selected".
@@ -391,12 +453,17 @@ pub(crate) fn handle_start_menu_requests(
     let request = scene
         .projection_request()
         .with_roots(start_menu.roots.clone())
+        .with_url_catalogs(start_menu.url_catalogs.clone())
         .with_controls(controls.values().clone(), None);
     // A catalog opens with every folder closed, arranged as the user left
     // this view.
     folder_view.reset();
     arrangements.switch_view(
-        ArrangementStore::view_key(&start_menu.roots, controls.values()),
+        ArrangementStore::view_key(
+            &start_menu.roots,
+            &start_menu.url_catalogs,
+            controls.values(),
+        ),
         &mut catalog_load_task.arrangement(),
         &scene.projection,
         scene.folders.origin,
@@ -415,9 +482,12 @@ pub(crate) fn handle_start_menu_requests(
         &catalog_load_task.arrangement(),
     );
     let arrangement = catalog_load_task.arrangement.clone();
+    let stream = Arc::new(CatalogStreamControl::default());
+    catalog_load_task.stream = Some(stream.clone());
     std::thread::spawn(move || {
         let mut stable_positions = HashMap::new();
         let result = client.stream_catalog(&request, |event| match event {
+            _ if stream.stopped() => false,
             CatalogStreamEvent::Snapshot {
                 panel,
                 projection,
@@ -435,10 +505,16 @@ pub(crate) fn handle_start_menu_requests(
                 &input.with_arrangement(&arrangement.lock().expect("manual arrangement lock")),
             ),
             CatalogStreamEvent::Error { message } => sender.send(Err(message)).is_ok(),
+            CatalogStreamEvent::Progress { message } => {
+                stream.report_progress(message);
+                true
+            }
             CatalogStreamEvent::Heartbeat => true,
         });
         if let Err(error) = result {
-            let _ = sender.send(Err(error));
+            if !stream.stopped() {
+                let _ = sender.send(Err(error));
+            }
         }
     });
     *catalog_load_task
@@ -448,8 +524,17 @@ pub(crate) fn handle_start_menu_requests(
     catalog_load_task.first_snapshot = true;
     catalog_load_task.catalog = true;
     catalog_load_task.pending_submit = None;
+    catalog_load_task.loaded_url_catalogs = start_menu.url_catalogs.clone();
+    catalog_load_task.url_catalogs_to_remember = Some(start_menu.url_catalogs.clone());
     start_menu.loading = true;
-    start_menu.set_status("Loading catalog...");
+    let status = match start_menu.url_catalogs.len() {
+        0 => "Loading catalog...".to_owned(),
+        count => format!(
+            "Loading catalog; fetching {count} URL catalog{} can take minutes...",
+            if count == 1 { "" } else { "s" }
+        ),
+    };
+    start_menu.set_status(status);
 }
 
 /// Puts the catalog back as it first opened when "Reset layout" is pressed:
@@ -520,6 +605,14 @@ pub(crate) fn poll_catalog_load_task(
     mut assets: SceneReloadAssets,
     mut scene_queries: SceneReloadQueries,
 ) {
+    if let Some(progress) = catalog_load_task
+        .stream
+        .as_ref()
+        .and_then(|stream| stream.take_progress())
+    {
+        menu.start_menu
+            .set_status(format!("Loading catalog: {progress}"));
+    }
     let load_slot = catalog_load_task
         .receiver
         .get_mut()
@@ -563,6 +656,7 @@ pub(crate) fn poll_catalog_load_task(
                     .receiver
                     .get_mut()
                     .expect("catalog load task lock") = None;
+                catalog_load_task.stream = None;
                 menu.start_menu.loading = false;
             }
             // Preserve textures while coordinates move. A changed identity or
@@ -596,12 +690,15 @@ pub(crate) fn poll_catalog_load_task(
                 scene.projection.total,
                 complete,
             ));
-            if complete {
+            if complete && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
                 if let Some(roots) = roots {
-                    if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
-                        if let Err(error) = save_last_catalog_roots(&roots) {
-                            eprintln!("Failed to remember catalog roots: {error}");
-                        }
+                    if let Err(error) = save_last_catalog_roots(&roots) {
+                        eprintln!("Failed to remember catalog roots: {error}");
+                    }
+                }
+                if let Some(url_catalogs) = catalog_load_task.url_catalogs_to_remember.take() {
+                    if let Err(error) = save_last_url_catalogs(&url_catalogs) {
+                        eprintln!("Failed to remember URL catalogs: {error}");
                     }
                 }
             }
@@ -617,6 +714,8 @@ pub(crate) fn poll_catalog_load_task(
                 .receiver
                 .get_mut()
                 .expect("catalog load task lock") = None;
+            catalog_load_task.url_catalogs_to_remember = None;
+            catalog_load_task.stream = None;
             menu.start_menu.loading = false;
             controls.set_request_error(error.clone());
             menu.start_menu.set_status(error);
@@ -901,7 +1000,7 @@ pub(crate) fn apply_control_submit_requests(
     // A new projection starts from the origin, arranged as the user left
     // this view; folders that keep their key under it stay open.
     arrangements.switch_view(
-        ArrangementStore::view_key(&start_menu.roots, &submit.values),
+        ArrangementStore::view_key(&start_menu.roots, &task.loaded_url_catalogs, &submit.values),
         &mut task.arrangement(),
         &scene.projection,
         scene.folders.origin,
@@ -909,6 +1008,7 @@ pub(crate) fn apply_control_submit_requests(
     let request = scene
         .projection_request()
         .with_roots(start_menu.roots.clone())
+        .with_url_catalogs(task.loaded_url_catalogs.clone())
         .with_controls(submit.values, submit.activated);
     let client = scene.client.clone();
     let input = folder_view.layout_input(
@@ -1048,6 +1148,7 @@ mod tests {
                 media_type: "image".to_owned(),
                 duration_seconds: None,
                 coordinate_labels: [None, None, None],
+                web: None,
             })
             .collect();
         projection.total = points.len();
@@ -1105,7 +1206,7 @@ mod tests {
             first_snapshot: true,
             catalog: true,
             pending_submit: None,
-            arrangement: Arc::default(),
+            ..CatalogLoadTask::default()
         });
         app.init_resource::<InitialPlayerPlacement>();
         app.init_resource::<AxisGizmoLabels>();
@@ -1114,6 +1215,31 @@ mod tests {
             (poll_catalog_load_task, apply_folder_changes).chain(),
         );
         (app, camera, sender)
+    }
+
+    #[test]
+    fn stopping_a_load_closes_its_stream_and_shows_its_progress_no_more() {
+        let (_sender, receiver) = sync_channel(1);
+        let stream = Arc::new(CatalogStreamControl::default());
+        let mut task = CatalogLoadTask {
+            receiver: Mutex::new(Some(receiver)),
+            url_catalogs_to_remember: Some(Vec::new()),
+            stream: Some(stream.clone()),
+            ..CatalogLoadTask::default()
+        };
+        stream.report_progress("Reading https://site.example/".to_owned());
+        assert_eq!(
+            stream.take_progress().as_deref(),
+            Some("Reading https://site.example/")
+        );
+        assert_eq!(stream.take_progress(), None);
+
+        task.stop();
+
+        assert!(stream.stopped());
+        assert!(task.is_idle());
+        assert!(task.stream.is_none());
+        assert!(task.url_catalogs_to_remember.is_none());
     }
 
     #[test]

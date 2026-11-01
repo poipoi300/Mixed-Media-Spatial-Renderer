@@ -9,6 +9,7 @@ mod look_crosshair;
 mod search_panel;
 mod selection_box;
 mod text_entry;
+mod url_catalog_form;
 
 pub use animations_panel::{
     handle_animation_buttons, update_animation_button_colors, update_animation_panels,
@@ -55,11 +56,13 @@ pub use text_entry::{
     handle_text_entry_keyboard, update_rename_prompt, RenamePromptPart, TextEntry, TextEntryBox,
     TextEntryTarget,
 };
+pub use url_catalog_form::{apply_url_typing, Step, UrlCatalogNumber, START_MENU_URL_ROWS};
 
 use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use spatial_api::UrlCatalog;
 
 use animations_panel::spawn_animations_screen;
 use control_panel::spawn_control_panel_pill;
@@ -583,6 +586,43 @@ impl Default for ViewSettings {
     }
 }
 
+/// Where a right-click "Download" saves media fetched from the web.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DownloadDestination {
+    /// The user's Downloads folder, in a folder per site.
+    #[default]
+    DownloadsFolder,
+    /// The catalog server's own cache, beside what it fetched.
+    CatalogCache,
+    /// A folder the user chose, in a folder per site.
+    Folder(std::path::PathBuf),
+}
+
+/// App-wide download settings, from the pause-menu settings screen.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct DownloadSettings {
+    pub destination: DownloadDestination,
+    /// "Choose folder" was pressed: the viewer opens a folder dialog and
+    /// clears this.
+    pub choose_folder_requested: bool,
+}
+
+impl DownloadSettings {
+    /// One line naming where downloads go.
+    pub fn summary(&self) -> String {
+        match &self.destination {
+            DownloadDestination::DownloadsFolder => {
+                "Downloads save to your Downloads folder".to_owned()
+            }
+            DownloadDestination::CatalogCache => "Downloads save to the catalog cache".to_owned(),
+            DownloadDestination::Folder(folder) => format!(
+                "Downloads save to {}",
+                truncate_path_label(&folder.to_string_lossy(), 30)
+            ),
+        }
+    }
+}
+
 /// Whether the interface (panels, the axis gizmo, video control strips)
 /// is hidden, for a clear view of the scene. Menus the user opens still
 /// show. Not kept between sessions.
@@ -623,14 +663,21 @@ pub fn update_hud_panels(
 #[derive(Resource)]
 pub struct StartMenuState {
     pub roots: Vec<String>,
+    /// Web pages the next load fetches media from, alongside the roots.
+    pub url_catalogs: Vec<UrlCatalog>,
+    /// The URL catalog the form is writing; "Add URL catalog" lists it.
+    pub url_draft: UrlCatalog,
     pub status: String,
-    /// A catalog load is running on a background thread; interactive start
-    /// menu actions are disabled until it completes.
+    /// A catalog load is running on a background thread. The options stay
+    /// editable meanwhile: loading again replaces it, and stopping gives it
+    /// up.
     pub loading: bool,
-    /// A native folder picker dialog is open on a background thread.
+    /// A native folder picker dialog is open on a background thread; start
+    /// menu actions wait until it closes.
     pub picking_folder: bool,
     add_folder_requested: bool,
     load_requested: bool,
+    stop_load_requested: bool,
     use_current_requested: bool,
     clear_requested: bool,
     reset_layout_requested: bool,
@@ -683,15 +730,26 @@ pub enum ViewerUiButton {
     SetAudioVolumeFromSlider,
     ToggleRememberPlaybackPosition,
     ToggleRememberCamera,
+    SaveDownloadsToDownloadsFolder,
+    SaveDownloadsToCatalogCache,
+    ChooseDownloadFolder,
     ToggleAnimationsDisabled,
     ToggleAnimation(Animation),
     SetAnimationScaleFromSlider,
     StartAddFolder,
     StartClearFolders,
     StartLoadFolders,
+    StartStopLoad,
     StartUseCurrentCatalog,
     StartResetLayout,
     StartRemoveFolder(usize),
+    /// The URL box: a click starts typing into it.
+    StartEditUrl,
+    StepUrlNumber(UrlCatalogNumber, Step),
+    ToggleUrlSaveVideos,
+    ToggleUrlScrollForMore,
+    StartAddUrlCatalog,
+    StartRemoveUrlCatalog(usize),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -724,12 +782,19 @@ pub enum ViewerUiText {
     AudioVolumeSummary,
     RememberPlaybackPositionMark,
     RememberCameraMark,
+    DownloadDestinationSummary,
     AnimationsDisabledMark,
     AnimationScaleSummary,
     AnimationMark(Animation),
     StartRoots,
     StartStatus,
     StartFolderPath(usize),
+    StartUrlField,
+    StartUrlNumber(UrlCatalogNumber),
+    UrlSaveVideosMark,
+    UrlScrollForMoreMark,
+    StartUrlCatalogLabel(usize),
+    StartUrlCatalogsSummary,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -762,6 +827,9 @@ pub enum ViewerUiPanel {
     AnimationScaleFill,
     StartOverlay,
     StartFolderRow(usize),
+    /// The first page and page limit, shown once the URL has a `*`.
+    StartUrlPageOptions,
+    StartUrlCatalogRow(usize),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -1117,6 +1185,9 @@ impl AxisGizmoState {
 }
 
 impl BillboardControls {
+    /// Whether billboards grow on hover before the user has chosen.
+    pub const DEFAULT_GROW_ON_HOVER: bool = true;
+
     pub fn new(texture_budget_mib: u32, max_texture_side: u32) -> Self {
         Self {
             max_texture_side,
@@ -1124,7 +1195,7 @@ impl BillboardControls {
             billboards_pill_expanded: false,
             show_coordinates: false,
             snap_to_grid: false,
-            grow_on_hover: true,
+            grow_on_hover: Self::DEFAULT_GROW_ON_HOVER,
         }
     }
 
@@ -1357,11 +1428,14 @@ impl Default for StartMenuState {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
-            status: "Select folders or use the current catalog.".to_owned(),
+            url_catalogs: Vec::new(),
+            url_draft: UrlCatalog::default(),
+            status: "Select folders or URLs, or use the current catalog.".to_owned(),
             loading: false,
             picking_folder: false,
             add_folder_requested: false,
             load_requested: false,
+            stop_load_requested: false,
             use_current_requested: false,
             clear_requested: false,
             reset_layout_requested: false,
@@ -1384,14 +1458,61 @@ impl StartMenuState {
         }
     }
 
-    pub fn set_status(&mut self, status: impl Into<String>) {
-        self.status = status.into();
+    /// Lists `catalog` unless the same one already is; `false` if it was.
+    pub fn add_url_catalog(&mut self, catalog: UrlCatalog) -> bool {
+        if self.url_catalogs.contains(&catalog) {
+            return false;
+        }
+        self.url_catalogs.push(catalog);
+        true
     }
 
-    /// Interactive actions are ignored while a background load or folder
-    /// dialog is running.
-    pub fn busy(&self) -> bool {
-        self.loading || self.picking_folder
+    /// Whether a load has anything to load.
+    pub fn has_sources(&self) -> bool {
+        !self.roots.is_empty() || !self.url_catalogs.is_empty()
+    }
+
+    /// Lists the draft and clears its URL for the next one, keeping its
+    /// options, which neighbouring catalogs often share.
+    fn add_url_draft(&mut self) {
+        let Some(url) = url_catalog_form::normalized_url(&self.url_draft.url) else {
+            self.set_status("Type or paste a URL first.");
+            return;
+        };
+        let catalog = UrlCatalog {
+            url,
+            ..self.url_draft.clone()
+        };
+        if self.add_url_catalog(catalog) {
+            self.url_draft.url.clear();
+            self.set_status("URL catalog added.");
+        } else {
+            self.set_status("That URL catalog is already listed.");
+        }
+    }
+
+    /// Opens `url` as the next URL catalog and loads, as following a link
+    /// opens the next page: every catalog listed so far shows as one folder
+    /// from then on, and the new one takes the options of the last one
+    /// listed. A page listed already moves last and shows whole again.
+    /// A load already running is replaced.
+    pub fn open_linked_page(&mut self, url: &str) {
+        let options = self.url_catalogs.last().cloned().unwrap_or_default();
+        self.url_catalogs.retain(|catalog| catalog.url != url);
+        for catalog in &mut self.url_catalogs {
+            catalog.as_folder = true;
+        }
+        self.url_catalogs.push(UrlCatalog {
+            url: url.to_owned(),
+            as_folder: false,
+            ..options
+        });
+        self.set_status("Opening the linked page...");
+        self.request_load();
+    }
+
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
     }
 
     pub fn take_add_folder_request(&mut self) -> bool {
@@ -1409,6 +1530,13 @@ impl StartMenuState {
     pub fn take_load_request(&mut self) -> bool {
         let requested = self.load_requested;
         self.load_requested = false;
+        requested
+    }
+
+    /// Whether "Stop loading" was pressed since the last call.
+    pub fn take_stop_load_request(&mut self) -> bool {
+        let requested = self.stop_load_requested;
+        self.stop_load_requested = false;
         requested
     }
 
@@ -1721,6 +1849,7 @@ pub fn handle_pause_menu_buttons(
     mut pause_menu: ResMut<PauseMenuState>,
     mut playback_settings: ResMut<PlaybackSettings>,
     mut view_settings: ResMut<ViewSettings>,
+    mut download_settings: ResMut<DownloadSettings>,
     mut app_exit: EventWriter<AppExit>,
     interaction_query: ButtonInteractionQuery,
 ) {
@@ -1733,6 +1862,7 @@ pub fn handle_pause_menu_buttons(
             ViewerUiButton::PauseSettings => pause_menu.open_settings(),
             // Shared by the Settings panel's "Back" button and the catalog
             // options screen's back arrow: both just step back one level.
+            // The catalog options screen's close button is `PauseResume`.
             ViewerUiButton::PauseBack => pause_menu.back(),
             ViewerUiButton::PauseCatalogOptions => pause_menu.open_catalog_options(),
             ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
@@ -1742,6 +1872,15 @@ pub fn handle_pause_menu_buttons(
             }
             ViewerUiButton::ToggleRememberCamera => {
                 view_settings.remember_camera = !view_settings.remember_camera;
+            }
+            ViewerUiButton::SaveDownloadsToDownloadsFolder => {
+                download_settings.destination = DownloadDestination::DownloadsFolder;
+            }
+            ViewerUiButton::SaveDownloadsToCatalogCache => {
+                download_settings.destination = DownloadDestination::CatalogCache;
+            }
+            ViewerUiButton::ChooseDownloadFolder => {
+                download_settings.choose_folder_requested = true
             }
             ViewerUiButton::PauseQuit => {
                 app_exit.send(AppExit::Success);
@@ -1809,9 +1948,17 @@ pub fn handle_audio_buttons(
 
 pub fn handle_start_menu_buttons(
     mut start_menu: ResMut<StartMenuState>,
+    mut text_entry: ResMut<TextEntry>,
     interaction_query: ButtonInteractionQuery,
 ) {
-    if start_menu.busy() {
+    // Enter in the URL box adds the catalog, same as the button.
+    if let Some(typed) = text_entry.take_submitted(TextEntryTarget::CatalogUrl) {
+        start_menu.url_draft.url = typed;
+        if !start_menu.picking_folder {
+            start_menu.add_url_draft();
+        }
+    }
+    if start_menu.picking_folder {
         return;
     }
     for (interaction, button) in &interaction_query {
@@ -1822,9 +1969,35 @@ pub fn handle_start_menu_buttons(
             ViewerUiButton::StartAddFolder => start_menu.add_folder_requested = true,
             ViewerUiButton::StartClearFolders => start_menu.clear_requested = true,
             ViewerUiButton::StartLoadFolders => start_menu.load_requested = true,
+            ViewerUiButton::StartStopLoad => {
+                if start_menu.loading {
+                    start_menu.stop_load_requested = true;
+                }
+            }
             ViewerUiButton::StartUseCurrentCatalog => start_menu.use_current_requested = true,
             ViewerUiButton::StartResetLayout => start_menu.reset_layout_requested = true,
             ViewerUiButton::StartRemoveFolder(index) => start_menu.remove_requested = Some(*index),
+            ViewerUiButton::StartEditUrl => {
+                let typed = start_menu.url_draft.url.clone();
+                text_entry.begin(TextEntryTarget::CatalogUrl, &typed);
+            }
+            ViewerUiButton::StepUrlNumber(number, step) => {
+                url_catalog_form::step_number(&mut start_menu.url_draft, *number, *step);
+            }
+            ViewerUiButton::ToggleUrlSaveVideos => {
+                start_menu.url_draft.save_videos_to_disk =
+                    !start_menu.url_draft.save_videos_to_disk;
+            }
+            ViewerUiButton::ToggleUrlScrollForMore => {
+                start_menu.url_draft.scroll_for_more = !start_menu.url_draft.scroll_for_more;
+            }
+            ViewerUiButton::StartAddUrlCatalog => start_menu.add_url_draft(),
+            ViewerUiButton::StartRemoveUrlCatalog(index) => {
+                if *index < start_menu.url_catalogs.len() {
+                    start_menu.url_catalogs.remove(*index);
+                    start_menu.set_status("URL catalog removed.");
+                }
+            }
             _ => {}
         }
     }
@@ -1967,10 +2140,12 @@ pub fn update_audio_text(
     audio_settings: Res<AudioSettings>,
     playback_settings: Res<PlaybackSettings>,
     view_settings: Res<ViewSettings>,
+    download_settings: Res<DownloadSettings>,
     mut text_query: UiTextQuery,
 ) {
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
+            ViewerUiText::DownloadDestinationSummary => **text = download_settings.summary(),
             ViewerUiText::AudioVolumeSummary => {
                 **text = format!("Volume {:>4}", audio_settings.volume_label());
             }
@@ -1993,8 +2168,20 @@ pub fn update_audio_text(
     }
 }
 
-pub fn update_start_text(start_menu: Res<StartMenuState>, mut text_query: UiTextQuery) {
+pub fn update_start_text(
+    start_menu: Res<StartMenuState>,
+    text_entry: Res<TextEntry>,
+    mut text_query: UiTextQuery,
+) {
     for (mut text, text_kind) in &mut text_query {
+        if let Some(form_text) =
+            url_catalog_form::url_form_text(*text_kind, &start_menu, &text_entry)
+        {
+            if **text != form_text {
+                **text = form_text;
+            }
+            continue;
+        }
         match text_kind {
             ViewerUiText::StartRoots => {
                 **text = if start_menu.roots.is_empty() {
@@ -2158,7 +2345,12 @@ pub fn update_start_panels(
             ViewerUiPanel::StartFolderRow(row_index) => {
                 node.display = display_if(*row_index < start_menu.roots.len());
             }
-            _ => {}
+            other => {
+                if let Some(display) = url_catalog_form::url_form_panel_display(*other, &start_menu)
+                {
+                    node.display = display;
+                }
+            }
         }
     }
 }
@@ -2238,11 +2430,24 @@ pub fn update_pause_button_colors(
     pause_menu: Res<PauseMenuState>,
     playback_settings: Res<PlaybackSettings>,
     view_settings: Res<ViewSettings>,
+    download_settings: Res<DownloadSettings>,
     mut button_query: UiButtonColorQuery,
 ) {
     for (button, interaction, color) in &mut button_query {
         let active = match button {
             ViewerUiButton::PauseSettings => pause_menu.screen == PauseScreen::Settings,
+            ViewerUiButton::SaveDownloadsToDownloadsFolder => {
+                download_settings.destination == DownloadDestination::DownloadsFolder
+            }
+            ViewerUiButton::SaveDownloadsToCatalogCache => {
+                download_settings.destination == DownloadDestination::CatalogCache
+            }
+            ViewerUiButton::ChooseDownloadFolder => {
+                matches!(
+                    download_settings.destination,
+                    DownloadDestination::Folder(_)
+                )
+            }
             ViewerUiButton::ToggleRememberPlaybackPosition => playback_settings.remember_position,
             ViewerUiButton::ToggleRememberCamera => view_settings.remember_camera,
             ViewerUiButton::PauseResume
@@ -2281,11 +2486,32 @@ pub fn update_start_button_colors(
             | ViewerUiButton::StartLoadFolders
             | ViewerUiButton::StartUseCurrentCatalog
             | ViewerUiButton::StartResetLayout
-            | ViewerUiButton::StartRemoveFolder(_) => {
-                if start_menu.busy() {
+            | ViewerUiButton::StartRemoveFolder(_)
+            | ViewerUiButton::StepUrlNumber(..)
+            | ViewerUiButton::StartAddUrlCatalog
+            | ViewerUiButton::StartRemoveUrlCatalog(_) => {
+                if start_menu.picking_folder {
                     set_disabled_button_color(color);
                 } else {
                     set_button_color(color, false, interaction);
+                }
+            }
+            ViewerUiButton::ToggleUrlSaveVideos | ViewerUiButton::ToggleUrlScrollForMore => {
+                let checked = match button {
+                    ViewerUiButton::ToggleUrlSaveVideos => start_menu.url_draft.save_videos_to_disk,
+                    _ => start_menu.url_draft.scroll_for_more,
+                };
+                if start_menu.picking_folder {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, checked, interaction);
+                }
+            }
+            ViewerUiButton::StartStopLoad => {
+                if start_menu.loading && !start_menu.picking_folder {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
                 }
             }
             _ => {}
@@ -2476,6 +2702,15 @@ fn spawn_pause_overlay(parent: &mut ChildBuilder) {
                         ViewerUiText::RememberCameraMark,
                         "Remember camera position per catalog",
                     );
+                    spawn_text(settings, ViewerUiText::DownloadDestinationSummary);
+                    spawn_button_row(
+                        settings,
+                        &[
+                            (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
+                            (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
+                            (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
+                        ],
+                    );
                     spawn_menu_button(
                         settings,
                         ViewerUiButton::PauseCatalogOptions,
@@ -2574,33 +2809,77 @@ fn spawn_start_overlay(parent: &mut ChildBuilder) {
         ))
         .with_children(|overlay| {
             overlay
-                .spawn(menu_panel(ViewerUiPanel::StartOverlay, 460.0))
+                .spawn(menu_panel(ViewerUiPanel::StartOverlay, 900.0))
                 .with_children(|menu| {
                     spawn_menu_header_with_back(menu, "Mixed Media Spatial Renderer");
                     spawn_text(menu, ViewerUiText::StartStatus);
-                    for row_index in 0..START_MENU_FOLDER_ROWS {
-                        spawn_start_folder_row(menu, row_index);
-                    }
-                    spawn_text(menu, ViewerUiText::StartRoots);
-                    spawn_menu_button(menu, ViewerUiButton::StartAddFolder, "Add folder");
-                    spawn_menu_button(menu, ViewerUiButton::StartClearFolders, "Clear all folders");
-                    spawn_menu_button(
-                        menu,
-                        ViewerUiButton::StartLoadFolders,
-                        "Load selected folders",
-                    );
-                    spawn_menu_button(
-                        menu,
-                        ViewerUiButton::StartUseCurrentCatalog,
-                        "Use current catalog",
-                    );
-                    spawn_menu_button(
-                        menu,
-                        ViewerUiButton::StartResetLayout,
-                        "Reset layout (as first opened)",
-                    );
+                    // The two kinds of source side by side, so the screen
+                    // stays within a window's height.
+                    menu.spawn(Node {
+                        width: Val::Percent(100.0),
+                        align_items: AlignItems::FlexStart,
+                        column_gap: Val::Px(18.0),
+                        ..default()
+                    })
+                    .with_children(|sources| {
+                        sources.spawn(source_column()).with_children(|folders| {
+                            spawn_title(folders, "Folders");
+                            for row_index in 0..START_MENU_FOLDER_ROWS {
+                                spawn_start_folder_row(folders, row_index);
+                            }
+                            spawn_text(folders, ViewerUiText::StartRoots);
+                            spawn_menu_button(
+                                folders,
+                                ViewerUiButton::StartAddFolder,
+                                "Add folder",
+                            );
+                            spawn_menu_button(
+                                folders,
+                                ViewerUiButton::StartClearFolders,
+                                "Clear all folders",
+                            );
+                        });
+                        sources.spawn(source_column()).with_children(|urls| {
+                            spawn_title(urls, "URL catalogs");
+                            url_catalog_form::spawn_url_catalog_form(urls);
+                        });
+                    });
+                    menu.spawn(Node {
+                        width: Val::Percent(100.0),
+                        column_gap: Val::Px(10.0),
+                        ..default()
+                    })
+                    .with_children(|actions| {
+                        spawn_menu_button(
+                            actions,
+                            ViewerUiButton::StartLoadFolders,
+                            "Load selected sources",
+                        );
+                        spawn_menu_button(actions, ViewerUiButton::StartStopLoad, "Stop loading");
+                        spawn_menu_button(
+                            actions,
+                            ViewerUiButton::StartUseCurrentCatalog,
+                            "Use current catalog",
+                        );
+                        spawn_menu_button(
+                            actions,
+                            ViewerUiButton::StartResetLayout,
+                            "Reset layout (as first opened)",
+                        );
+                    });
                 });
         });
+}
+
+/// One half of the catalog options screen's sources.
+fn source_column() -> Node {
+    Node {
+        flex_grow: 1.0,
+        flex_basis: Val::Px(0.0),
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(10.0),
+        ..default()
+    }
 }
 
 /// One selectable folder line: the (tail-truncated) path plus a remove
@@ -2700,8 +2979,9 @@ pub(crate) fn spawn_menu_title(parent: &mut ChildBuilder, label: &str) {
     ));
 }
 
-/// A menu title with a back button pinned to the top right, for screens
-/// nested under another menu level.
+/// A menu title with a back button and a close button pinned to the top
+/// right, for screens nested under another menu level: back steps up one
+/// level, close returns to the world from wherever the menu is.
 fn spawn_menu_header_with_back(parent: &mut ChildBuilder, label: &str) {
     parent
         .spawn(Node {
@@ -2722,30 +3002,44 @@ fn spawn_menu_header_with_back(parent: &mut ChildBuilder, label: &str) {
                 TextColor(Color::srgb(0.96, 0.97, 0.99)),
             ));
             header
-                .spawn((
-                    Button,
-                    Node {
-                        width: Val::Px(30.0),
-                        height: Val::Px(30.0),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BorderRadius::all(Val::Px(8.0)),
-                    BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-                    BackgroundColor(button_color(false, false)),
-                    ViewerUiButton::PauseBack,
-                ))
-                .with_child((
-                    Text::new("<-"),
-                    TextFont {
-                        font_size: 15.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                ));
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|buttons| {
+                    spawn_header_icon_button(buttons, ViewerUiButton::PauseBack, "<-");
+                    spawn_header_icon_button(buttons, ViewerUiButton::PauseResume, "X");
+                });
         });
+}
+
+/// One small square button of a menu header, labelled with `glyph`.
+fn spawn_header_icon_button(parent: &mut ChildBuilder, action: ViewerUiButton, glyph: &str) {
+    parent
+        .spawn((
+            Button,
+            Node {
+                width: Val::Px(30.0),
+                height: Val::Px(30.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BorderRadius::all(Val::Px(8.0)),
+            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+            BackgroundColor(button_color(false, false)),
+            action,
+        ))
+        .with_child((
+            Text::new(glyph),
+            TextFont {
+                font_size: 15.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.94, 0.96, 0.98)),
+        ));
 }
 
 pub(crate) fn spawn_menu_button(parent: &mut ChildBuilder, action: ViewerUiButton, label: &str) {
@@ -3243,6 +3537,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_a_linked_page_folds_the_pages_before_it_and_loads() {
+        let mut start_menu = StartMenuState::default();
+        let first = UrlCatalog {
+            max_video_height: Some(1080),
+            ..UrlCatalog::new("https://site.example/watch?v=1")
+        };
+        start_menu.url_catalogs.push(first.clone());
+
+        start_menu.open_linked_page("https://site.example/watch?v=2");
+        let listed: Vec<(&str, bool, Option<u32>)> = start_menu
+            .url_catalogs
+            .iter()
+            .map(|catalog| {
+                (
+                    catalog.url.as_str(),
+                    catalog.as_folder,
+                    catalog.max_video_height,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("https://site.example/watch?v=1", true, Some(1080)),
+                ("https://site.example/watch?v=2", false, Some(1080)),
+            ]
+        );
+        assert!(start_menu.take_load_request());
+
+        // Going back to the first page moves it last and shows it whole.
+        start_menu.open_linked_page(&first.url);
+        let order: Vec<(&str, bool)> = start_menu
+            .url_catalogs
+            .iter()
+            .map(|catalog| (catalog.url.as_str(), catalog.as_folder))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("https://site.example/watch?v=2", true),
+                ("https://site.example/watch?v=1", false),
+            ]
+        );
+    }
+
+    #[test]
     fn speed_is_base_speed_without_cruise_pressure() {
         let settings = NavigationSettings::new(4.0, 10.0);
 
@@ -3386,10 +3726,12 @@ mod tests {
         app.insert_resource(PerformanceMetrics::default());
         app.insert_resource(PauseMenuState::default());
         app.insert_resource(ViewSettings::default());
+        app.init_resource::<DownloadSettings>();
         app.insert_resource(RenderResolutionSettings::default());
         app.insert_resource(AudioSettings::default());
         app.insert_resource(PlaybackSettings::default());
         app.insert_resource(StartMenuState::default());
+        app.init_resource::<TextEntry>();
         app.insert_resource(FolderControls::default());
         app.insert_resource(ControlBindings::default());
         app.init_resource::<AnimationSettings>();

@@ -1,6 +1,10 @@
-//! Finding the media files a shape arranges.
+//! Finding the media files a shape arranges: under the folder roots, and
+//! fetched from URL catalogs.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use url_catalog::{FetchedItem, MediaKind};
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "bmp", "webp", "gif"];
 const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "webm", "mov", "mkv", "m4v", "avi"];
@@ -8,11 +12,74 @@ const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "webm", "mov", "mkv", "m4v", "avi"];
 /// cannot hang the server.
 const MAX_FILES: usize = 200_000;
 const MAX_DEPTH: usize = 24;
+/// The level a file directly inside its root, or its first subfolder, has.
+const TOP_LEVEL: &str = "(top level)";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A file fetched for a URL catalog, as the media requests need it.
+#[derive(Debug, PartialEq)]
+pub struct WebItem {
+    pub item: FetchedItem,
+    /// The folder of the catalog it was fetched for.
+    pub catalog_directory: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaFile {
     pub path: PathBuf,
     pub is_video: bool,
+    /// Where the file came from, widest first, for the Folders shape: its
+    /// root, first subfolder and the rest of its folder path, or its URL
+    /// catalog, start page and the page it was found on.
+    pub levels: [String; 3],
+    /// Set for a file fetched for a URL catalog.
+    pub web: Option<Arc<WebItem>>,
+}
+
+impl MediaFile {
+    pub fn fetched(item: &FetchedItem, catalog_directory: &Path) -> Self {
+        Self {
+            path: item.path.clone(),
+            is_video: item.media_kind == MediaKind::Video,
+            levels: [
+                item.hierarchy.catalog.clone(),
+                item.hierarchy.page.clone(),
+                item.hierarchy.linked_page.clone(),
+            ],
+            web: Some(Arc::new(WebItem {
+                item: item.clone(),
+                catalog_directory: catalog_directory.to_owned(),
+            })),
+        }
+    }
+}
+
+/// A file's levels below `root`.
+fn folder_levels(root: &Path, file: &Path) -> [String; 3] {
+    let root_label = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    let folders: Vec<String> = file
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::parent)
+        .map(|relative| {
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let section = folders
+        .first()
+        .cloned()
+        .unwrap_or_else(|| TOP_LEVEL.to_owned());
+    let subsection = if folders.len() > 1 {
+        folders[1..].join("/")
+    } else {
+        TOP_LEVEL.to_owned()
+    };
+    [root_label, section, subsection]
 }
 
 /// Every image and video under `roots`, in a stable order.
@@ -23,19 +90,21 @@ pub struct MediaFile {
 pub fn collect_media(roots: &[String]) -> Vec<MediaFile> {
     let mut files = Vec::new();
     for root in roots {
-        walk(Path::new(root), 0, &mut files);
+        let root = Path::new(root);
+        walk(root, root, 0, &mut files);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    files.dedup();
+    // Overlapping roots find a file twice; it keeps the first root's levels.
+    files.dedup_by(|later, earlier| later.path == earlier.path);
     files
 }
 
-fn walk(directory: &Path, depth: usize, files: &mut Vec<MediaFile>) {
+fn walk(root: &Path, directory: &Path, depth: usize, files: &mut Vec<MediaFile>) {
     if depth > MAX_DEPTH || files.len() >= MAX_FILES {
         return;
     }
     if directory.is_file() {
-        push_media(directory, files);
+        push_media(root, directory, files);
         return;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -49,14 +118,14 @@ fn walk(directory: &Path, depth: usize, files: &mut Vec<MediaFile>) {
         match entry.file_type() {
             // Symlinks are not followed: a link back up the tree would
             // otherwise walk forever despite the depth bound.
-            Ok(file_type) if file_type.is_dir() => walk(&path, depth + 1, files),
-            Ok(file_type) if file_type.is_file() => push_media(&path, files),
+            Ok(file_type) if file_type.is_dir() => walk(root, &path, depth + 1, files),
+            Ok(file_type) if file_type.is_file() => push_media(root, &path, files),
             _ => {}
         }
     }
 }
 
-fn push_media(path: &Path, files: &mut Vec<MediaFile>) {
+fn push_media(root: &Path, path: &Path, files: &mut Vec<MediaFile>) {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
         return;
     };
@@ -68,6 +137,8 @@ fn push_media(path: &Path, files: &mut Vec<MediaFile>) {
     files.push(MediaFile {
         path: path.to_path_buf(),
         is_video,
+        levels: folder_levels(root, path),
+        web: None,
     });
 }
 
@@ -121,6 +192,18 @@ mod tests {
         assert_eq!(collect_media(&[root.to_string_lossy().into_owned()]), files);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn files_are_leveled_by_root_first_subfolder_and_the_rest() {
+        let root = Path::new("E:/media/shoots");
+        let levels = |file: &str| folder_levels(root, &root.join(file));
+        assert_eq!(levels("a.png"), ["shoots", TOP_LEVEL, TOP_LEVEL]);
+        assert_eq!(levels("2024/a.png"), ["shoots", "2024", TOP_LEVEL]);
+        assert_eq!(
+            levels("2024/may/beach/a.png"),
+            ["shoots", "2024", "may/beach"]
+        );
     }
 
     #[test]

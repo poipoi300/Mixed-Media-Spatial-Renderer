@@ -4,6 +4,8 @@
 //! produce the same coordinates, which is what makes the Randomize button
 //! reproducible from its seed rather than merely different each press.
 
+use crate::hierarchy::{hierarchy_placements, Placement};
+
 /// Deterministic xorshift64*, so a seed reproduces a layout exactly. Matching
 /// the generator style the viewer's performance harness already uses keeps
 /// this crate dependency-free.
@@ -62,10 +64,18 @@ pub enum Shape {
     Cube,
     Ring,
     Spiral,
+    /// Nested folders by where each file came from; see [`crate::hierarchy`].
+    Folders,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 4] = [Shape::Sphere, Shape::Cube, Shape::Ring, Shape::Spiral];
+    pub const ALL: [Shape; 5] = [
+        Shape::Sphere,
+        Shape::Cube,
+        Shape::Ring,
+        Shape::Spiral,
+        Shape::Folders,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -73,6 +83,7 @@ impl Shape {
             Shape::Cube => "cube",
             Shape::Ring => "ring",
             Shape::Spiral => "spiral",
+            Shape::Folders => "folders",
         }
     }
 
@@ -82,6 +93,7 @@ impl Shape {
             Shape::Cube => "Cube",
             Shape::Ring => "Ring",
             Shape::Spiral => "Spiral",
+            Shape::Folders => "Folders",
         }
     }
 
@@ -91,6 +103,7 @@ impl Shape {
             Shape::Cube => "cubic lattice, faces or solid",
             Shape::Ring => "single flat circle",
             Shape::Spiral => "rising helix",
+            Shape::Folders => "nested by source, page and linked page",
         }
     }
 
@@ -108,7 +121,7 @@ impl Shape {
             (Shape::Sphere, Fill::Volume) => Some("nested shells filling the ball"),
             (Shape::Cube, Fill::Surface) => Some("the six faces"),
             (Shape::Cube, Fill::Volume) => Some("solid lattice, a grid"),
-            (Shape::Ring | Shape::Spiral, _) => None,
+            (Shape::Ring | Shape::Spiral | Shape::Folders, _) => None,
         }
     }
 
@@ -120,6 +133,7 @@ impl Shape {
             Shape::Cube => ["Width", "Height", "Depth"],
             Shape::Ring => ["Ring X", "Ring Y", "Ring Z"],
             Shape::Spiral => ["Spiral X", "Rise", "Spiral Z"],
+            Shape::Folders => ["Source", "Section", "Subsection"],
         };
         labels.map(|label| Some(label.to_owned()))
     }
@@ -169,14 +183,32 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Positions for `count` items, in the order the caller holds them.
+    /// Where each item goes, given each item's three levels of origin in the
+    /// order the caller holds them, and the files' unshuffled levels, which
+    /// fix the order of the folders. Only [`Shape::Folders`] reads the levels
+    /// and groups its items; the geometric shapes place them by count.
+    pub fn placements(&self, levels: &[&[String; 3]], ranking: &[&[String; 3]]) -> Vec<Placement> {
+        if self.shape == Shape::Folders {
+            return hierarchy_placements(levels, ranking);
+        }
+        self.positions(levels.len())
+            .into_iter()
+            .map(|position| Placement {
+                position,
+                group: None,
+            })
+            .collect()
+    }
+
+    /// Positions for `count` items of a geometric shape, in the order the
+    /// caller holds them.
     ///
     /// Solid shapes list their surface first, so the images a `--limit`
     /// keeps when it truncates a catalog are the visible ones.
     ///
     /// Jitter is applied last and scaled to the shape's own size, so it
     /// loosens a lattice without turning it into noise.
-    pub fn positions(&self, count: usize) -> Vec<[f32; 3]> {
+    fn positions(&self, count: usize) -> Vec<[f32; 3]> {
         if count == 0 {
             return Vec::new();
         }
@@ -193,6 +225,7 @@ impl Layout {
             (Shape::Spiral, _) => (0..count)
                 .map(|index| spiral_point(index, count, radius))
                 .collect(),
+            (Shape::Folders, _) => unreachable!("`placements` lays folders out from their levels"),
         };
         if self.jitter {
             let mut rng = Rng::new(self.seed ^ 0x5DEE_CE66_D1CE);
@@ -348,6 +381,10 @@ fn cube_lattice_side(count: usize, fill: Fill) -> usize {
 mod tests {
     use super::*;
 
+    /// The shapes placed by geometry alone, which ignore where files came
+    /// from.
+    const GEOMETRIC_SHAPES: [Shape; 4] = [Shape::Sphere, Shape::Cube, Shape::Ring, Shape::Spiral];
+
     fn layout(shape: Shape) -> Layout {
         Layout {
             shape,
@@ -427,7 +464,10 @@ mod tests {
 
     #[test]
     fn fill_does_not_affect_other_shapes() {
-        for shape in Shape::ALL.into_iter().filter(|shape| !shape.has_fill()) {
+        for shape in GEOMETRIC_SHAPES
+            .into_iter()
+            .filter(|shape| !shape.has_fill())
+        {
             assert!(shape.fill_detail(Fill::Volume).is_none());
             assert_eq!(
                 volume(shape).positions(40),
@@ -448,7 +488,7 @@ mod tests {
 
     #[test]
     fn no_two_images_share_a_position() {
-        for shape in Shape::ALL {
+        for shape in GEOMETRIC_SHAPES {
             for fill in Fill::ALL {
                 for count in [2, 7, 30, 120, 500] {
                     let positions = Layout {
@@ -530,7 +570,7 @@ mod tests {
 
     #[test]
     fn every_shape_places_every_item_within_its_radius() {
-        for shape in Shape::ALL {
+        for shape in GEOMETRIC_SHAPES {
             let positions = layout(shape).positions(50);
             assert_eq!(positions.len(), 50, "{}", shape.id());
             for position in positions {
@@ -570,7 +610,7 @@ mod tests {
 
     #[test]
     fn one_item_and_no_items_are_both_handled() {
-        for shape in Shape::ALL {
+        for shape in GEOMETRIC_SHAPES {
             assert!(layout(shape).positions(0).is_empty());
             let single = layout(shape).positions(1);
             assert_eq!(single.len(), 1);

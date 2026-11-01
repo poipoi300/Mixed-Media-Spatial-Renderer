@@ -7,9 +7,10 @@
 //! file actions. Everything that changes is a per-file setting in
 //! [`MediaSettings`], so it applies whether or not the video is playing. On
 //! an image it offers the file actions alone. Either can put the billboard
-//! in a new folder. On a folder it offers to rename, move or delete the
-//! folder and whether it shows its tag, and on empty space to make an empty
-//! folder there.
+//! in a new folder. Media the catalog server fetched from the web also
+//! offers a download and its source address. On a folder it offers to
+//! rename, move or delete the folder and whether it shows its tag, and on
+//! empty space to make an empty folder there.
 
 use std::{
     path::{Path, PathBuf},
@@ -20,9 +21,10 @@ use std::{
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use spatial_api::WebMedia;
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuSection,
-    FolderControls, PauseMenuState, RenderResolutionSettings,
+    DownloadSettings, FolderControls, PauseMenuState, RenderResolutionSettings, StartMenuState,
 };
 
 use crate::arrangement_history::ArrangementHistory;
@@ -30,12 +32,13 @@ use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::MediaBillboard;
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit};
-use crate::media_decode::{still_frame_arguments, VideoSource};
+use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
 use crate::video_controls::{format_seconds_mmss, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
+use crate::web_media::{download_directory, DownloadState, MediaDownloads, WebMediaIndex};
 use crate::{ExplorerScene, FlyCamera};
 
 const VIDEO_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -65,6 +68,13 @@ pub(crate) enum BillboardMenuCommand {
     RevealInFileBrowser,
     OpenInDefaultApp,
     CopyPath,
+    /// Save a copy of web media where the settings say.
+    Download,
+    /// Show the saved copy in the file browser.
+    RevealDownload,
+    CopySourceAddress,
+    /// Open the page a link's preview opens as the next catalog.
+    OpenLinkedPage,
     Folder(FolderCommand),
 }
 
@@ -133,6 +143,8 @@ pub(crate) fn open_billboard_menu(
     folder_controls: Res<FolderControls>,
     mut probes: ResMut<MediaProbes>,
     media_settings: Res<MediaSettings>,
+    web_media: Res<WebMediaIndex>,
+    downloads: Res<MediaDownloads>,
     mut target: ResMut<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
 ) {
@@ -210,17 +222,18 @@ pub(crate) fn open_billboard_menu(
         return;
     };
     let path = billboard.path.clone();
-    let model = if billboard.is_video {
+    if billboard.is_video {
         probes.request(Path::new(&*path));
-        video_menu_model(
-            billboard.image_id,
-            &path,
-            probes.get(Path::new(&*path)),
-            &media_settings.video(&path),
-        )
-    } else {
-        image_menu_model(billboard.image_id, &path)
-    };
+    }
+    let model = billboard_menu_model(
+        billboard.image_id,
+        &path,
+        billboard.is_video,
+        &probes,
+        &media_settings,
+        &web_media,
+        &downloads,
+    );
     target.0 = Some(MenuTarget::Billboard {
         image_id: billboard.image_id,
         path,
@@ -232,11 +245,14 @@ pub(crate) fn open_billboard_menu(
 /// Keeps the open menu showing its video's current settings and tracks, and
 /// closes it once its billboard unloads, its folder is gone, or the pause
 /// menu opens.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_billboard_menu(
     pause_menu: Res<PauseMenuState>,
     scene: Res<ExplorerScene>,
     probes: Res<MediaProbes>,
     media_settings: Res<MediaSettings>,
+    web_media: Res<WebMediaIndex>,
+    downloads: Res<MediaDownloads>,
     billboards: Query<&MediaBillboard>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
@@ -277,13 +293,92 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     }
-    if *is_video {
-        menu.update(video_menu_model(
-            *image_id,
+    menu.update(billboard_menu_model(
+        *image_id,
+        path,
+        *is_video,
+        &probes,
+        &media_settings,
+        &web_media,
+        &downloads,
+    ));
+}
+
+/// A billboard's menu: a video's or an image's, with a section for web
+/// media.
+fn billboard_menu_model(
+    image_id: usize,
+    path: &Arc<str>,
+    is_video: bool,
+    probes: &MediaProbes,
+    media_settings: &MediaSettings,
+    web_media: &WebMediaIndex,
+    downloads: &MediaDownloads,
+) -> ContextMenuModel<BillboardMenuCommand> {
+    let mut model = if is_video {
+        video_menu_model(
+            image_id,
             path,
             probes.get(Path::new(&**path)),
             &media_settings.video(path),
+        )
+    } else {
+        image_menu_model(image_id, path)
+    };
+    if let Some(web) = web_media.get(Path::new(&**path)) {
+        model
+            .sections
+            .push(web_section(web, downloads.state(Path::new(&**path))));
+    }
+    model
+}
+
+/// What media fetched from the web offers: a download, which shows how it
+/// went, and its source address.
+fn web_section(
+    web: &WebMedia,
+    download: Option<&DownloadState>,
+) -> ContextMenuSection<BillboardMenuCommand> {
+    let action = |label: &str, command| ContextMenuItem::Action {
+        label: label.to_owned(),
+        command,
+    };
+    let what = if web.streamed { "video" } else { "file" };
+    let mut items = Vec::new();
+    if web.links_to.is_some() {
+        items.push(action(
+            "Open linked page",
+            BillboardMenuCommand::OpenLinkedPage,
         ));
+    }
+    items.extend(match download {
+        None => vec![action(
+            &format!("Download {what}"),
+            BillboardMenuCommand::Download,
+        )],
+        Some(DownloadState::Running) => vec![ContextMenuItem::Info {
+            label: "Download".to_owned(),
+            value: "Saving...".to_owned(),
+        }],
+        Some(DownloadState::Saved(_)) => vec![action(
+            "Show download in file browser",
+            BillboardMenuCommand::RevealDownload,
+        )],
+        Some(DownloadState::Failed(error)) => vec![
+            ContextMenuItem::Info {
+                label: "Download failed".to_owned(),
+                value: error.chars().take(80).collect(),
+            },
+            action("Try download again", BillboardMenuCommand::Download),
+        ],
+    });
+    items.push(action(
+        "Copy source address",
+        BillboardMenuCommand::CopySourceAddress,
+    ));
+    ContextMenuSection {
+        heading: Some("Web".to_owned()),
+        items,
     }
 }
 
@@ -293,6 +388,11 @@ pub(crate) fn apply_billboard_menu_commands(
     video_playback: Res<VideoPlaybackState>,
     probes: Res<MediaProbes>,
     mut media_settings: ResMut<MediaSettings>,
+    scene: Res<ExplorerScene>,
+    web_media: Res<WebMediaIndex>,
+    download_settings: Res<DownloadSettings>,
+    mut downloads: ResMut<MediaDownloads>,
+    mut start_menu: ResMut<StartMenuState>,
     mut clipboard: NonSendMut<ClipboardHandle>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
@@ -350,17 +450,43 @@ pub(crate) fn apply_billboard_menu_commands(
                     .unwrap_or(0.0);
                 let info = probes.info(Path::new(&**path));
                 let source = VideoSource {
-                    path: PathBuf::from(&**path),
+                    location: info.map_or_else(
+                        || MediaLocation::File(PathBuf::from(&**path)),
+                        |info| info.video_location(Path::new(&**path)),
+                    ),
                     video_stream_index: info
                         .and_then(|info| info.video.as_ref())
                         .map(|video| video.stream_index),
                     subtitles: info.and_then(|info| media_settings.video(path).subtitle_burn(info)),
                 };
-                save_frame(source, time_seconds);
+                save_frame(source, Path::new(&**path), time_seconds);
             }
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
+            BillboardMenuCommand::Download => downloads.start(
+                scene.client.clone(),
+                PathBuf::from(&**path),
+                download_directory(&download_settings.destination),
+            ),
+            BillboardMenuCommand::RevealDownload => {
+                if let Some(DownloadState::Saved(saved)) = downloads.state(Path::new(&**path)) {
+                    reveal_in_file_browser(&saved.to_string_lossy());
+                }
+            }
+            BillboardMenuCommand::CopySourceAddress => {
+                if let Some(web) = web_media.get(Path::new(&**path)) {
+                    clipboard.copy(&web.source_url);
+                }
+            }
+            BillboardMenuCommand::OpenLinkedPage => {
+                let linked = web_media
+                    .get(Path::new(&**path))
+                    .and_then(|web| web.links_to.as_deref());
+                if let Some(url) = linked {
+                    start_menu.open_linked_page(url);
+                }
+            }
             // Sent before a billboard target was required.
             BillboardMenuCommand::Folder(_) => {}
         }
@@ -741,13 +867,14 @@ fn file_size_label(bytes: u64) -> String {
 }
 
 /// Writes the frame at `time_seconds`, with the subtitles playback shows,
-/// to the screenshot directory, off the main thread.
-fn save_frame(source: VideoSource, time_seconds: f32) {
+/// to the screenshot directory, off the main thread. The picture is named
+/// after the file at `path`, which for a streamed video is its thumbnail.
+fn save_frame(source: VideoSource, path: &Path, time_seconds: f32) {
     let Some(directory) = screenshot_directory() else {
         eprintln!("No pictures directory to save the frame to");
         return;
     };
-    let stem = source.path.file_stem().map_or_else(
+    let stem = path.file_stem().map_or_else(
         || "frame".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     );
@@ -886,6 +1013,7 @@ mod tests {
             duration_seconds: Some(1441.5),
             size_bytes: Some(851_673_088),
             start_seconds: 0.0,
+            playback: None,
         }))
     }
 

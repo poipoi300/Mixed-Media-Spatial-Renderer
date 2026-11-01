@@ -1,12 +1,18 @@
-//! Remembers which catalog roots were loaded last so the next launch can
-//! restore them instead of opening a default catalog.
+//! Remembers which catalog roots and URL catalogs were loaded last so the
+//! next launch can restore them instead of opening a default catalog.
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use spatial_api::UrlCatalog;
+
+use crate::media_settings::read_state_file;
+
 const SESSION_DIRECTORY_NAME: &str = "spatial_viewer";
 const LAST_ROOTS_FILE_NAME: &str = "last_catalog_roots.txt";
+/// JSON, unlike the roots' plain lines, since a URL catalog has options.
+const LAST_URL_CATALOGS_FILE_NAME: &str = "last_url_catalogs.json";
 
 /// Per-user config file holding the last loaded catalog roots, one per line.
 /// `None` when the platform exposes no per-user config location.
@@ -45,6 +51,33 @@ pub fn save_last_catalog_roots(roots: &[String]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(&path, serialize_roots(roots))
+}
+
+/// URL catalogs loaded in the previous session; empty when none were, or
+/// the file cannot be read (an unparsable one is moved aside).
+pub fn load_last_url_catalogs() -> Vec<UrlCatalog> {
+    let Some(path) =
+        user_state_directory().map(|directory| directory.join(LAST_URL_CATALOGS_FILE_NAME))
+    else {
+        return Vec::new();
+    };
+    read_state_file(&path, "last URL catalogs")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Persists `url_catalogs` as the URL catalogs to restore on the next launch.
+pub fn save_last_url_catalogs(url_catalogs: &[UrlCatalog]) -> io::Result<()> {
+    let directory = user_state_directory().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no per-user config directory available",
+        )
+    })?;
+    fs::create_dir_all(&directory)?;
+    let contents = serde_json::to_string_pretty(url_catalogs).map_err(io::Error::other)?;
+    fs::write(directory.join(LAST_URL_CATALOGS_FILE_NAME), contents)
 }
 
 fn parse_roots(contents: &str) -> Vec<String> {

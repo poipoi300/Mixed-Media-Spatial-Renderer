@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Instant,
 };
 
@@ -16,6 +17,7 @@ use bevy::{
 };
 use image::{imageops::FilterType, Rgba, RgbaImage};
 use intel_tex_2::{bc7, RgbaSurface};
+use spatial_api::MediaInput;
 
 /// Default ceiling on the rate a video plays at; a source slower than this
 /// plays at its native rate.
@@ -345,11 +347,10 @@ pub fn video_stream_arguments(
         "2".to_owned(),
         "-ss".to_owned(),
         format!("{start_seconds:.6}"),
-        "-i".to_owned(),
     ]
     .map(OsString::from)
     .into();
-    arguments.push(source.path.as_os_str().to_owned());
+    arguments.extend(source.location.input_arguments());
     if let Some(stream_index) = source.video_stream_index {
         arguments.extend(["-map".into(), format!("0:{stream_index}").into()]);
     }
@@ -385,12 +386,9 @@ pub fn still_frame_arguments(
     time_seconds: f32,
     output: &Path,
 ) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = vec![
-        "-ss".into(),
-        format!("{:.6}", time_seconds.max(0.0)).into(),
-        "-i".into(),
-        source.path.as_os_str().to_owned(),
-    ];
+    let mut arguments: Vec<OsString> =
+        vec!["-ss".into(), format!("{:.6}", time_seconds.max(0.0)).into()];
+    arguments.extend(source.location.input_arguments());
     if let Some(stream_index) = source.video_stream_index {
         arguments.extend(["-map".into(), format!("0:{stream_index}").into()]);
     }
@@ -409,7 +407,9 @@ pub fn still_frame_arguments(
 /// starts at the file's first timestamp, so timestamps are shifted to that
 /// clock (less the subtitle delay) around it.
 fn subtitle_filters(source: &VideoSource, start_seconds: f32) -> Vec<String> {
-    let Some(subtitles) = source.subtitles else {
+    // The subtitles filter reads its track from a file; streams have none
+    // to draw.
+    let (Some(subtitles), MediaLocation::File(path)) = (source.subtitles, &source.location) else {
         return Vec::new();
     };
     let file_offset = start_seconds + subtitles.file_start_seconds - subtitles.delay_seconds;
@@ -417,17 +417,60 @@ fn subtitle_filters(source: &VideoSource, start_seconds: f32) -> Vec<String> {
         format!("setpts=PTS{}/TB", signed_seconds(file_offset)),
         format!(
             "subtitles=filename={}:si={}",
-            filter_graph_path(&source.path),
+            filter_graph_path(path),
             subtitles.track_kind_index
         ),
         format!("setpts=PTS{}/TB", signed_seconds(-file_offset)),
     ]
 }
 
-/// Which file, picture stream and subtitles a video decode reads.
+/// What a decode reads: a file on disk, or a stream on the web with the
+/// HTTP headers its server expects.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MediaLocation {
+    File(PathBuf),
+    Web(Arc<MediaInput>),
+}
+
+impl MediaLocation {
+    /// `input` as a location: a local path the server answered with is a
+    /// file, anything else a web address.
+    pub fn of_input(input: &MediaInput) -> Self {
+        let is_web = ["http://", "https://"].iter().any(|scheme| {
+            input
+                .url
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        });
+        if is_web {
+            Self::Web(Arc::new(input.clone()))
+        } else {
+            Self::File(PathBuf::from(&input.url))
+        }
+    }
+
+    /// ffmpeg's and ffprobe's arguments for reading this: a web stream's
+    /// header options, then `-i` and the input.
+    pub fn input_arguments(&self) -> Vec<OsString> {
+        match self {
+            Self::File(path) => vec!["-i".into(), path.as_os_str().to_owned()],
+            Self::Web(input) => {
+                let mut arguments: Vec<OsString> = input
+                    .ffmpeg_options()
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect();
+                arguments.extend(["-i".into(), OsString::from(&input.url)]);
+                arguments
+            }
+        }
+    }
+}
+
+/// Which input, picture stream and subtitles a video decode reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoSource {
-    pub path: PathBuf,
+    pub location: MediaLocation,
     /// The picture stream to decode, as ffmpeg's `-map 0:<index>` takes;
     /// `None` leaves the choice to ffmpeg.
     pub video_stream_index: Option<usize>,
@@ -1122,7 +1165,7 @@ mod tests {
     fn subtitles_are_drawn_on_the_file_clock_less_their_delay() {
         let timing = VideoTiming::new(Some(10.0), DEFAULT_MAX_VIDEO_FPS);
         let source = VideoSource {
-            path: PathBuf::from("a.mkv"),
+            location: MediaLocation::File(PathBuf::from("a.mkv")),
             video_stream_index: Some(0),
             subtitles: Some(SubtitleBurn {
                 track_kind_index: 2,

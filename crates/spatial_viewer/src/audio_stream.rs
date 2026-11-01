@@ -14,6 +14,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem};
+use crate::media_decode::MediaLocation;
 
 /// Audio is resampled by ffmpeg to one fixed layout so a sample count
 /// converts straight to playback time.
@@ -98,6 +99,9 @@ pub struct AudioPlaybackState {
 
 struct AudioEntry {
     path: PathBuf,
+    /// Where the sound is read from, once the file's probe said: the file,
+    /// or a streamed video's sound address. Until then, the file.
+    location: Option<MediaLocation>,
     /// Whether the chosen sound can play: the file has a track, and the
     /// chosen one is not `unplayable`. Settled by each sync.
     has_sound: bool,
@@ -211,6 +215,7 @@ impl AudioPlaybackState {
             image_id,
             AudioEntry {
                 path: path.into(),
+                location: None,
                 has_sound: true,
                 unplayable: None,
                 stream: None,
@@ -220,6 +225,24 @@ impl AudioPlaybackState {
                 gain: 1.0,
             },
         );
+    }
+
+    /// Takes up where each started video's sound is read from, as its probe
+    /// found. A location that changes ends the running stream, so the next
+    /// sync restarts it there.
+    pub fn follow_locations(
+        &mut self,
+        locations: impl IntoIterator<Item = (usize, MediaLocation)>,
+    ) {
+        for (image_id, location) in locations {
+            let Some(entry) = self.entries.get_mut(&image_id) else {
+                continue;
+            };
+            if entry.location.as_ref() != Some(&location) {
+                entry.location = Some(location);
+                entry.stream = None;
+            }
+        }
     }
 
     pub fn deactivate(&mut self, image_id: usize) {
@@ -402,7 +425,14 @@ fn restart_entry(
     let start_seconds = time_seconds - track.delay_seconds;
     let records = match spawn_ffmpeg_stream(
         format!("audio-{image_id}"),
-        audio_stream_arguments(&entry.path, start_seconds, track),
+        audio_stream_arguments(
+            &entry
+                .location
+                .clone()
+                .unwrap_or_else(|| MediaLocation::File(entry.path.clone())),
+            start_seconds,
+            track,
+        ),
         AUDIO_BLOCK_SAMPLES * 2,
         AUDIO_READ_AHEAD_BLOCKS,
         samples_from_le_bytes,
@@ -450,16 +480,15 @@ fn queue_held(sink: &Sink, source: StreamedAudioSource) {
 /// the same way: the sound stays on the file's timeline, which the picture
 /// follows too.
 fn audio_stream_arguments(
-    path: &std::path::Path,
+    location: &MediaLocation,
     start_seconds: f32,
     track: SoundTrack,
 ) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec![
         "-ss".into(),
         format!("{:.6}", start_seconds.max(0.0)).into(),
-        "-i".into(),
     ];
-    arguments.push(path.as_os_str().to_owned());
+    arguments.extend(location.input_arguments());
     if let Some(stream_index) = track.stream_index {
         arguments.extend(["-map".into(), format!("0:{stream_index}").into()]);
     }
@@ -650,6 +679,7 @@ mod tests {
             }),
             was_playing,
             awaiting_picture: false,
+            location: None,
             seek_generation,
             gain: 1.0,
         }
@@ -744,10 +774,14 @@ mod tests {
     #[test]
     fn stream_arguments_pick_the_track_and_lead_a_delay_with_silence() {
         let arguments = |start_seconds: f32, track: SoundTrack| -> Vec<String> {
-            audio_stream_arguments(std::path::Path::new("a.mkv"), start_seconds, track)
-                .into_iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect()
+            audio_stream_arguments(
+                &MediaLocation::File(PathBuf::from("a.mkv")),
+                start_seconds,
+                track,
+            )
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
         };
         let plain = arguments(3.0, TRACK);
         assert!(plain.windows(2).any(|pair| pair == ["-map", "0:1"]));

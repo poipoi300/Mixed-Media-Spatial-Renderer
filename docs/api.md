@@ -20,10 +20,68 @@ cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
 | `POST /catalog/stream` | NDJSON snapshots; a server may send exactly one |
 | `POST /projection` | one snapshot, for a control change |
 
-Both POSTs take the same body: the folder roots the start menu picked, every
-control value, and the id of the control the user activated (which is what
-distinguishes a button press from a value change). Nothing is kept per client,
-so a reconnect cannot desynchronize.
+Both POSTs take the same body: the folder roots the start menu picked, the URL
+catalogs it lists, every control value, and the id of the control the user
+activated (which is what distinguishes a button press from a value change).
+Nothing is kept per client, so a reconnect cannot desynchronize.
+
+**URL catalogs.** `url_catalogs` lists web pages to show beside the roots. A
+server without URL support ignores the field; one with it downloads their
+media during `/catalog/stream` (a `/projection` never fetches, since a fetch
+outlasts a request). Every field but `url` may be left out:
+
+```json
+{"url": "https://example.com/gallery/page/*", "search_depth": 1,
+ "first_page": 1, "page_limit": 20,
+ "save_videos_to_disk": false, "max_video_height": 720,
+ "scroll_for_more": false}
+```
+
+- `url`: the start page. A `*` stands for a page number: try `first_page`,
+  then each next integer, and stop at the first page that fails or shows
+  nothing new, or after `page_limit` pages.
+- `search_depth`: levels of same-site links to follow from each page; 0 reads
+  only the page.
+- `save_videos_to_disk`: save whole videos while fetching. Otherwise videos
+  stream: the fetch keeps their thumbnails, and each plays from the web.
+- `max_video_height`: the tallest video format to pick, for streaming and
+  saving, in pixels; `null` takes the best available. Defaults to 720.
+- `as_folder`: show the whole catalog as one folder, as the viewer does for
+  pages browsed away from.
+- `scroll_for_more`: the pages load more content as they scroll.
+
+`crates/url_catalog` implements all of it, as a library and as a command-line
+tool for servers in other languages, and `crates/shape_api` uses it. A fetch
+easily outlasts the viewer's 30-second read timeout, so a server streams
+heartbeats (`{"kind": "heartbeat"}`) while it has nothing new to send. It may
+also send `{"kind": "progress", "message": "..."}` to say what it is doing
+before anything can show; the viewer puts the message in the catalog screen's
+status line.
+
+**Web media.** A point a URL catalog fetched carries
+`"web": {"source_url": "...", "streamed": false, "links_to": null}`. The
+viewer offers such a point a download and its source address, and, when
+`links_to` names the page a link's preview opens, to open that page as the
+next catalog. A streamed video (`"streamed":
+true`) has only its thumbnail at `path`; `media_type`, `width`, `height` and
+`duration_seconds` describe the video. Two more endpoints act on web media,
+each naming the point by `path` and refusing (404) any path the server did
+not fetch:
+
+| Endpoint | Body | Answer |
+| --- | --- | --- |
+| `POST /media/stream` | `{"path": "..."}` | `{"video": {"url": "...", "http_headers": [["Referer", "..."]]}, "audio": null}` |
+| `POST /media/download` | `{"path": "...", "directory": "..."}` | `{"saved_path": "..."}` |
+
+`/media/stream` answers where the video plays from right now (stream
+addresses expire, so the viewer asks when it first plays one), with the
+headers its host expects; `audio` is set when the site serves sound apart
+from the picture. A video saved earlier answers with its local path and no
+headers. `/media/download` saves a copy under `directory`, in a folder per
+site, or in the server's catalog cache when `directory` is `null`, and
+answers once it is saved; a streamed video downloads whole. Errors answer
+with a non-2xx status and `{"error": "..."}` (or FastAPI's `{"detail":
+"..."}`).
 
 A snapshot answers with the points **and** the panel whose controls produced
 them, so the pill always describes what is on screen:

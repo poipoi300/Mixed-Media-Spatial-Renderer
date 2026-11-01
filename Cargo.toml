@@ -5,6 +5,7 @@ members = [
     "crates/spatial_viewer_ui",
     "crates/spatial_viewer",
     "crates/shape_api",
+    "crates/url_catalog",
 ]
 resolver = "2"
 

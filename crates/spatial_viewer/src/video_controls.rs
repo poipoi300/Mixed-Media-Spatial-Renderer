@@ -1006,6 +1006,11 @@ pub(crate) fn sync_video_audio(
 ) {
     audio_playback.set_master_volume(audio_settings.volume());
     let controls = &*controls_state;
+    audio_playback.follow_locations(controls.clocks.iter().filter_map(|(&image_id, clock)| {
+        let path = Path::new(&*clock.path);
+        let info = probes.info(path)?;
+        Some((image_id, info.audio_location(path)))
+    }));
     audio_playback.sync(controls.clocks.iter().map(|(&image_id, clock)| {
         let settings = media_settings.video(&clock.path);
         AudioClockSample {
@@ -1589,6 +1594,7 @@ mod tests {
             duration_seconds: None,
             size_bytes: None,
             start_seconds: 0.0,
+            playback: None,
         };
         let probe = MediaProbe::Ready(Arc::new(info));
         let mut settings = VideoFileSettings::default();
@@ -1617,6 +1623,7 @@ mod tests {
             duration_seconds: None,
             size_bytes: None,
             start_seconds: 0.0,
+            playback: None,
         }));
         assert_eq!(sound_choice(Some(&silent), &settings), SoundChoice::Silent);
     }

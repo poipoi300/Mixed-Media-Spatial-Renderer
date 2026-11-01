@@ -18,34 +18,34 @@ use bevy::window::{CursorGrabMode, PrimaryWindow, WindowResizeConstraints};
 use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::{
-    apply_search_typing, capture_binding, collect_performance_metrics, handle_animation_buttons,
-    handle_audio_buttons, handle_billboard_buttons, handle_control_buttons,
-    handle_control_dropdown_scroll, handle_control_keyboard, handle_controls_sheet_buttons,
-    handle_debug_buttons, handle_edit_buttons, handle_folder_buttons, handle_navigation_buttons,
-    handle_pause_menu_buttons, handle_performance_buttons, handle_resolution_buttons,
-    handle_search_buttons, handle_start_menu_buttons, handle_text_entry_keyboard,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair,
-    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
-    update_animation_panels, update_animation_text, update_audio_text,
-    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
-    update_control_button_colors, update_control_input_state, update_control_panels,
-    update_control_text, update_controls_sheet, update_controls_sheet_colors,
-    update_debug_button_colors, update_debug_panels, update_debug_text, update_edit_button_colors,
-    update_folder_button_colors, update_folder_panels, update_folder_text, update_hud_panels,
-    update_navigation_button_colors, update_navigation_panels, update_navigation_text,
-    update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
-    update_performance_button_colors, update_performance_panels, update_performance_text,
-    update_rename_prompt, update_resolution_button_colors, update_resolution_text,
-    update_search_button_colors, update_search_panels, update_search_text, update_selection_box,
-    update_start_button_colors, update_start_panels, update_start_text, update_typing_focus,
-    update_ui_input_capture, Action, AnimationSettings, AudioSettings, AxisGizmoState,
-    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
-    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, EditControls,
-    FolderControls, HudVisibility, LookCrosshair, NavigationRequest, NavigationSettings,
-    NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
-    RenderResolutionSettings, SearchControls, SelectionBox, StartMenuState, TextEntry, TypingFocus,
-    UiInputCapture, ViewSettings,
+    apply_search_typing, apply_url_typing, capture_binding, collect_performance_metrics,
+    handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
+    handle_control_buttons, handle_control_dropdown_scroll, handle_control_keyboard,
+    handle_controls_sheet_buttons, handle_debug_buttons, handle_edit_buttons,
+    handle_folder_buttons, handle_navigation_buttons, handle_pause_menu_buttons,
+    handle_performance_buttons, handle_resolution_buttons, handle_search_buttons,
+    handle_start_menu_buttons, handle_text_entry_keyboard, navigation_status,
+    rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box,
+    spawn_viewer_ui, toggle_hud, update_animation_button_colors, update_animation_panels,
+    update_animation_text, update_audio_text, update_billboard_button_colors,
+    update_billboard_panels, update_billboard_text, update_control_button_colors,
+    update_control_input_state, update_control_panels, update_control_text, update_controls_sheet,
+    update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
+    update_debug_text, update_edit_button_colors, update_folder_button_colors,
+    update_folder_panels, update_folder_text, update_hud_panels, update_navigation_button_colors,
+    update_navigation_panels, update_navigation_text, update_pause_button_colors,
+    update_pause_panels, update_perf_graph_bars, update_performance_button_colors,
+    update_performance_panels, update_performance_text, update_rename_prompt,
+    update_resolution_button_colors, update_resolution_text, update_search_button_colors,
+    update_search_panels, update_search_text, update_selection_box, update_start_button_colors,
+    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture, Action,
+    AnimationSettings, AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls,
+    BillboardFacingAxis, BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin,
+    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
+    DebugSettings, DownloadSettings, EditControls, FolderControls, HudVisibility, LookCrosshair,
+    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
+    PlaybackSettings, RenderResolutionSettings, SearchControls, SelectionBox, StartMenuState,
+    TextEntry, TypingFocus, UiInputCapture, ViewSettings,
 };
 
 mod arrangement_history;
@@ -74,11 +74,13 @@ use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
 mod performance;
 mod point_cloud;
 mod search;
+mod stream_relay;
 mod video_controls;
 mod video_stream;
 mod video_strip;
 mod video_strip_layout;
 mod video_texture;
+mod web_media;
 
 use arrangement_history::{apply_edit_requests, ArrangementHistory};
 use arrangement_store::{
@@ -99,10 +101,9 @@ use billboard_menu::{
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
     poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
-    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder,
-    RestoredCatalogRoots,
+    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
 };
-use catalog_session::load_last_catalog_roots;
+use catalog_session::{load_last_catalog_roots, load_last_url_catalogs};
 use cli::ViewerArgs;
 use controls_store::{keep_control_bindings, ControlsStore};
 use decode_budget::DecodeBudget;
@@ -338,25 +339,35 @@ fn main() -> Result<()> {
     let navigation_reference_distance = cell.max(BILLBOARD_WORLD_SIZE).max(1.0);
     let initial_view_distance = initial_camera_distance(cell, BILLBOARD_WORLD_SIZE);
     let axis_labels = projection.axis_labels.clone().map(axis_label);
-    let last_catalog_roots =
-        if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
-            serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
+    // A performance run names its roots and never fetches URLs.
+    let restored_catalog = if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
+        RestoredCatalog {
+            roots: serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
                 || format!("Performance run requires {}", performance::PERF_ROOTS_ENV),
             )?)
-            .context("Invalid performance catalog roots")?
-        } else {
-            load_last_catalog_roots()
-        };
+            .context("Invalid performance catalog roots")?,
+            url_catalogs: Vec::new(),
+        }
+    } else {
+        RestoredCatalog {
+            roots: load_last_catalog_roots(),
+            url_catalogs: load_last_url_catalogs(),
+        }
+    };
 
-    if last_catalog_roots.is_empty() {
+    if restored_catalog.roots.is_empty() && restored_catalog.url_catalogs.is_empty() {
         println!("No previous catalog to restore; open Catalog options to load one.");
     } else {
         println!(
-            "Restoring last catalog from {} root(s):",
-            last_catalog_roots.len()
+            "Restoring last catalog from {} root(s) and {} URL catalog(s):",
+            restored_catalog.roots.len(),
+            restored_catalog.url_catalogs.len()
         );
-        for root in &last_catalog_roots {
+        for root in &restored_catalog.roots {
             println!("  {root}");
+        }
+        for catalog in &restored_catalog.url_catalogs {
+            println!("  {}", catalog.url);
         }
     }
     let texture_side = if args.max_texture_side == 0 {
@@ -409,6 +420,7 @@ fn main() -> Result<()> {
             audio: AudioSettings::default(),
             animations: AnimationSettings::default(),
             view: ViewSettings::default(),
+            downloads: DownloadSettings::default(),
         }
     } else {
         MediaSettings::load()
@@ -418,9 +430,12 @@ fn main() -> Result<()> {
         .insert_resource(settings.playback)
         .insert_resource(settings.animations)
         .insert_resource(settings.view)
+        .insert_resource(settings.downloads)
         .init_resource::<HudVisibility>()
         .insert_resource(settings.media)
         .init_resource::<MediaProbes>()
+        .init_resource::<web_media::WebMediaIndex>()
+        .init_resource::<web_media::MediaDownloads>()
         .insert_resource(VideoPlaybackState::new(args.max_video_fps))
         .insert_resource(ExplorerScene {
             projection,
@@ -441,7 +456,7 @@ fn main() -> Result<()> {
             debug_probe_billboard: args.debug_probe_billboard,
         })
         .insert_resource(ControlPanelState::new(args.controls.clone()))
-        .insert_resource(RestoredCatalogRoots(last_catalog_roots))
+        .insert_resource(restored_catalog)
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
         .init_resource::<WithheldPlaceholders>()
@@ -539,6 +554,15 @@ fn main() -> Result<()> {
                 .after(ContextMenuSystems::Input)
                 .before(ContextMenuSystems::Render),
         )
+        .add_systems(
+            Update,
+            (
+                web_media::sync_web_media,
+                web_media::receive_media_downloads,
+                web_media::choose_download_folder,
+            )
+                .before(billboard_menu::apply_billboard_menu_commands),
+        )
         // Positions first, so the settings written on exit include them.
         .add_systems(
             Last,
@@ -593,7 +617,8 @@ fn main() -> Result<()> {
                     handle_resolution_buttons,
                     handle_audio_buttons,
                     handle_animation_buttons,
-                    handle_start_menu_buttons,
+                    // Typing reaches the URL draft before the buttons read it.
+                    (apply_url_typing, handle_start_menu_buttons).chain(),
                     (
                         handle_controls_sheet_buttons,
                         // After the sheet's buttons, so the click that begins
@@ -885,6 +910,7 @@ fn setup_scene(
     mut wall_materials: ResMut<Assets<FolderWallMaterial>>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    media_settings: Res<MediaSettings>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     let texture_encoding = detect_billboard_texture_encoding(render_device.as_deref());
@@ -942,13 +968,16 @@ fn setup_scene(
     ));
     commands.insert_resource(ImagePointIndex::new(&scene.image_points));
     commands.insert_resource(BillboardFacingSettings::default());
-    commands.insert_resource(BillboardControls::new(
-        scene.texture_budget_mib.clamp(
-            spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
-            spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
-        ),
-        scene.max_texture_side,
-    ));
+    commands.insert_resource(BillboardControls {
+        grow_on_hover: media_settings.grow_on_hover(),
+        ..BillboardControls::new(
+            scene.texture_budget_mib.clamp(
+                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
+                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
+            ),
+            scene.max_texture_side,
+        )
+    });
     commands.insert_resource(BillboardStats {
         entity_count: scene.image_points.len(),
         pending: scene.image_points.len(),
@@ -2289,6 +2318,10 @@ mod tests {
         app.init_resource::<FolderHandles>();
         app.init_resource::<ArrangementHistory>();
         app.init_resource::<FolderControls>();
+        app.init_resource::<web_media::WebMediaIndex>();
+        app.init_resource::<web_media::MediaDownloads>();
+        app.init_resource::<DownloadSettings>();
+        app.init_resource::<StartMenuState>();
         app.insert_resource(MediaSettings::in_memory());
         app.insert_resource(BillboardMenuTarget::video(7, PATH));
         app.init_non_send_resource::<ClipboardHandle>();

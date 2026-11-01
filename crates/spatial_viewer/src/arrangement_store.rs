@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use spatial_api::{ControlValues, ProjectionPage};
+use spatial_api::{ControlValues, ProjectionPage, UrlCatalog};
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement};
@@ -362,11 +362,24 @@ impl ArrangementStore {
         }
     }
 
-    /// Names the view `roots` shown under `values` give.
-    pub(crate) fn view_key(roots: &[String], values: &ControlValues) -> String {
+    /// Names the view `roots` and `url_catalogs` shown under `values` give.
+    /// A view of folders alone keeps the name it had before URL catalogs
+    /// existed, so arrangements kept then still open.
+    pub(crate) fn view_key(
+        roots: &[String],
+        url_catalogs: &[UrlCatalog],
+        values: &ControlValues,
+    ) -> String {
         let mut roots = roots.to_vec();
         roots.sort();
-        serde_json::to_string(&(roots, values)).expect("roots and control values encode")
+        if url_catalogs.is_empty() {
+            return serde_json::to_string(&(roots, values))
+                .expect("roots and control values encode");
+        }
+        let mut url_catalogs = url_catalogs.to_vec();
+        url_catalogs.sort_by(|left, right| left.url.cmp(&right.url));
+        serde_json::to_string(&(roots, url_catalogs, values))
+            .expect("roots, URL catalogs and control values encode")
     }
 
     /// Keeps the live arrangement for the view it belongs to, then starts
@@ -522,6 +535,7 @@ mod tests {
                     media_type: "image".to_owned(),
                     duration_seconds: None,
                     coordinate_labels: [None, None, None],
+                    web: None,
                 })
                 .collect(),
             ..default()
@@ -625,8 +639,35 @@ mod tests {
     fn view_keys_ignore_root_order() {
         let values = ControlValues::new();
         assert_eq!(
-            ArrangementStore::view_key(&["b".to_owned(), "a".to_owned()], &values),
-            ArrangementStore::view_key(&["a".to_owned(), "b".to_owned()], &values)
+            ArrangementStore::view_key(&["b".to_owned(), "a".to_owned()], &[], &values),
+            ArrangementStore::view_key(&["a".to_owned(), "b".to_owned()], &[], &values)
+        );
+    }
+
+    #[test]
+    fn url_catalogs_name_their_own_view_and_folders_keep_theirs() {
+        let values = ControlValues::new();
+        let roots = ["a".to_owned()];
+        let folders_only = ArrangementStore::view_key(&roots, &[], &values);
+        assert_eq!(
+            folders_only,
+            serde_json::to_string(&(roots.to_vec(), &values)).unwrap()
+        );
+        let one = UrlCatalog::new("https://one.example");
+        let two = UrlCatalog::new("https://two.example");
+        let with_urls = ArrangementStore::view_key(&roots, &[one.clone(), two.clone()], &values);
+        assert_ne!(with_urls, folders_only);
+        assert_eq!(
+            with_urls,
+            ArrangementStore::view_key(&roots, &[two, one.clone()], &values)
+        );
+        let deeper = UrlCatalog {
+            search_depth: 2,
+            ..one
+        };
+        assert_ne!(
+            ArrangementStore::view_key(&roots, &[deeper], &values),
+            ArrangementStore::view_key(&roots, &[UrlCatalog::new("https://one.example")], &values)
         );
     }
 }

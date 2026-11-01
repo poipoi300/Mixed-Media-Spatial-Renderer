@@ -12,6 +12,9 @@ use spatial_api::{
     ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, StatLine,
 };
 
+use spatial_api::UrlCatalog;
+
+use crate::hierarchy::PointGroup;
 use crate::media::{collect_media, MediaFile};
 use crate::shapes::{seed_from_text, Fill, Layout, Rng, Shape};
 
@@ -34,14 +37,19 @@ const RADIUS_STEP: f64 = 0.5;
 pub struct ProjectionPoint {
     pub image_id: usize,
     pub path: String,
-    /// In cubes. This server has no groups, so it sends no `group_index`
-    /// and the viewer's group gap never applies.
+    /// In cubes, with every group laid out whole.
     pub position: [f32; 3],
+    /// Only the Folders shape groups its points; the geometric shapes send
+    /// none, and the viewer uses `position` as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<PointGroup>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub media_type: &'static str,
     pub duration_seconds: Option<f32>,
     pub coordinate_labels: [Option<String>; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<spatial_api::WebMedia>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,16 +83,28 @@ pub struct Controls {
 impl Controls {
     /// Reads the submitted values, reporting anything it could not honor
     /// rather than silently substituting a default.
-    pub fn from_values(values: &ControlValues, activated: Option<&str>) -> Self {
+    ///
+    /// A catalog with URL catalogs opens on the Folders shape, nested by
+    /// catalog, page and linked page; one of folders alone, on the sphere.
+    pub fn from_values(
+        values: &ControlValues,
+        activated: Option<&str>,
+        has_url_catalogs: bool,
+    ) -> Self {
         let mut error = None;
+        let default_shape = if has_url_catalogs {
+            Shape::Folders
+        } else {
+            Shape::Sphere
+        };
 
         let shape_text = values
             .get(SHAPE_CONTROL)
             .map(ControlValue::as_text)
-            .unwrap_or_else(|| Shape::Sphere.id().to_owned());
+            .unwrap_or_else(|| default_shape.id().to_owned());
         let shape = Shape::from_id(&shape_text).unwrap_or_else(|| {
             error = Some(format!("Unknown shape '{shape_text}'."));
-            Shape::Sphere
+            default_shape
         });
 
         // Validated whatever the shape, so a bad value from `--control` is
@@ -145,23 +165,41 @@ impl Controls {
 #[derive(Default)]
 pub struct ServerState {
     pub roots: Vec<String>,
-    pub media: Vec<MediaFile>,
+    /// Files under the roots.
+    pub local_media: Vec<MediaFile>,
+    /// The URL catalogs `url_media` was fetched for.
+    pub url_catalogs: Vec<UrlCatalog>,
+    /// Files fetched from the URL catalogs, in crawl order.
+    pub url_media: Vec<MediaFile>,
+    /// What fetching the URL catalogs carried on past.
+    pub url_warnings: Vec<String>,
     pub shuffle_round: u64,
+    /// Counts URL catalog loads as they start. Loads run side by side, and
+    /// only the newest one's files may replace what the server shows.
+    pub latest_url_load: u64,
 }
 
 impl ServerState {
     /// Rescans when the roots changed; a reprojection reuses what it has.
-    pub fn ensure_media(&mut self, roots: &[String]) {
-        if !roots.is_empty() && roots != self.roots.as_slice() {
+    /// No roots also reuse it, unless the catalog is URL catalogs alone.
+    pub fn ensure_media(&mut self, roots: &[String], has_url_catalogs: bool) {
+        if roots != self.roots.as_slice() && (!roots.is_empty() || has_url_catalogs) {
             self.roots = roots.to_vec();
-            self.media = collect_media(roots);
+            self.local_media = collect_media(roots);
         }
+    }
+
+    /// Every file, folder roots first. A file's index here is its point's
+    /// image id, so fetched files appended later never renumber the rest.
+    pub fn media(&self) -> Vec<&MediaFile> {
+        self.local_media.iter().chain(&self.url_media).collect()
     }
 }
 
 /// Builds the snapshot for one request.
 pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) -> CatalogSnapshot {
-    let total = state.media.len();
+    let media = state.media();
+    let total = media.len();
     let shown = total.min(limit.max(1));
 
     // Which file lands in which slot is what Randomize changes; the slots
@@ -179,7 +217,11 @@ pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) ->
         jitter: controls.jitter,
         seed: controls.seed(),
     };
-    let positions = layout.positions(total);
+    // The levels follow the shuffled order, so Randomize reorders files
+    // within their folders.
+    let levels: Vec<&[String; 3]> = order.iter().map(|&index| &media[index].levels).collect();
+    let ranking: Vec<&[String; 3]> = media.iter().map(|file| &file.levels).collect();
+    let placements = layout.placements(&levels, &ranking);
     let axis_labels = controls.shape.axis_labels();
 
     let points = order
@@ -187,19 +229,37 @@ pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) ->
         .take(shown)
         .enumerate()
         .map(|(slot, &file_index)| {
-            let file = &state.media[file_index];
-            let position = positions[slot];
+            let file = media[file_index];
+            let placement = &placements[slot];
+            let coordinate_labels = if placement.group.is_some() {
+                file.levels.clone().map(Some)
+            } else {
+                placement.position.map(|axis| Some(format!("{axis:.1}")))
+            };
+            // A streamed video is known by what yt-dlp told of it; its
+            // file is only the thumbnail.
+            let stream = file.web.as_ref().and_then(|web| web.item.stream.as_ref());
             ProjectionPoint {
                 // Stable per file, not per slot, so the viewer keeps a
                 // decoded texture with its image across a reshuffle.
                 image_id: file_index,
                 path: file.path.to_string_lossy().into_owned(),
-                position,
-                width: None,
-                height: None,
+                position: placement.position,
+                group: placement.group.clone(),
+                width: stream.and_then(|stream| stream.width),
+                height: stream.and_then(|stream| stream.height),
                 media_type: if file.is_video { "video" } else { "image" },
-                duration_seconds: None,
-                coordinate_labels: position.map(|axis| Some(format!("{axis:.1}"))),
+                duration_seconds: stream.and_then(|stream| stream.duration_seconds),
+                coordinate_labels,
+                web: file.web.as_ref().map(|web| spatial_api::WebMedia {
+                    source_url: web
+                        .item
+                        .stream
+                        .as_ref()
+                        .map_or_else(|| web.item.media_url.clone(), |stream| stream.url.clone()),
+                    streamed: web.item.stream.is_some(),
+                    links_to: web.item.links_to.clone(),
+                }),
             }
         })
         .collect();
@@ -222,7 +282,7 @@ fn build_panel(
     shown: usize,
     total: usize,
 ) -> ControlPanel {
-    let videos = state.media.iter().filter(|file| file.is_video).count();
+    let videos = state.media().iter().filter(|file| file.is_video).count();
     let widgets = panel_widgets(controls, total);
     ControlPanel {
         revision: structural_revision(&widgets),
@@ -248,6 +308,14 @@ fn build_panel(
             StatLine {
                 label: "shuffles".to_owned(),
                 value: state.shuffle_round.to_string(),
+            },
+            StatLine {
+                label: "from URLs".to_owned(),
+                value: state.url_media.len().to_string(),
+            },
+            StatLine {
+                label: "URL warnings".to_owned(),
+                value: state.url_warnings.len().to_string(),
             },
         ],
         error: controls.error.clone(),
@@ -398,13 +466,19 @@ mod tests {
     fn state(count: usize) -> ServerState {
         ServerState {
             roots: vec!["fixture".to_owned()],
-            media: (0..count)
+            local_media: (0..count)
                 .map(|index| MediaFile {
                     path: PathBuf::from(format!("{index}.png")),
                     is_video: index % 5 == 4,
+                    levels: [
+                        "fixture".to_owned(),
+                        format!("{}", index % 3),
+                        "(top level)".to_owned(),
+                    ],
+                    web: None,
                 })
                 .collect(),
-            shuffle_round: 0,
+            ..ServerState::default()
         }
     }
 
@@ -413,7 +487,7 @@ mod tests {
             .iter()
             .map(|(id, value)| ((*id).to_owned(), value.clone()))
             .collect();
-        Controls::from_values(&values, activated)
+        Controls::from_values(&values, activated, false)
     }
 
     fn snapshot(state: &ServerState, controls: &Controls) -> CatalogSnapshot {
@@ -760,18 +834,65 @@ mod tests {
     #[test]
     fn media_is_rescanned_only_when_the_roots_change() {
         let mut state = ServerState::default();
-        state.ensure_media(&["Z:/missing".to_owned()]);
+        state.ensure_media(&["Z:/missing".to_owned()], false);
         assert_eq!(state.roots, vec!["Z:/missing".to_owned()]);
 
-        state.media = vec![MediaFile {
+        state.local_media = vec![MediaFile {
             path: PathBuf::from("kept.png"),
             is_video: false,
+            levels: Default::default(),
+            web: None,
         }];
         // Same roots: a reprojection reuses the scan.
-        state.ensure_media(&["Z:/missing".to_owned()]);
-        assert_eq!(state.media.len(), 1);
+        state.ensure_media(&["Z:/missing".to_owned()], false);
+        assert_eq!(state.local_media.len(), 1);
         // No roots (a plain reprojection) also reuses it.
-        state.ensure_media(&[]);
-        assert_eq!(state.media.len(), 1);
+        state.ensure_media(&[], false);
+        assert_eq!(state.local_media.len(), 1);
+        // A catalog of URLs alone has no folders.
+        state.ensure_media(&[], true);
+        assert!(state.local_media.is_empty());
+    }
+
+    #[test]
+    fn url_catalogs_open_on_folders_nested_by_origin() {
+        let mut state = state(3);
+        state.url_media = (0..4)
+            .map(|index| MediaFile {
+                path: PathBuf::from(format!("url{index}.jpg")),
+                is_video: false,
+                levels: [
+                    "example.com/*".to_owned(),
+                    format!("page {}", 1 + index / 2),
+                    "/".to_owned(),
+                ],
+                web: None,
+            })
+            .collect();
+        let controls = Controls::from_values(&ControlValues::new(), None, true);
+        assert_eq!(controls.shape, Shape::Folders);
+        let snapshot = build_snapshot(&state, &controls, 1000);
+
+        let points = &snapshot.projection.points;
+        assert_eq!(points.len(), 7);
+        assert!(points.iter().all(|point| point.group.is_some()));
+        // Fetched files follow the folder files, so their ids stay put as
+        // more arrive.
+        assert_eq!(points[3].image_id, 3);
+        assert_eq!(
+            points[5].coordinate_labels,
+            [
+                Some("example.com/*".to_owned()),
+                Some("page 2".to_owned()),
+                Some("/".to_owned())
+            ]
+        );
+        let page = |point: usize| points[point].group.as_ref().unwrap().index[1];
+        assert_eq!((page(3), page(5)), (page(4), page(6)));
+        assert_ne!(page(3), page(5));
+        assert_eq!(
+            snapshot.projection.axis_labels[0].as_deref(),
+            Some("Source")
+        );
     }
 }

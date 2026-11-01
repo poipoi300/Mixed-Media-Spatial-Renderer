@@ -1,18 +1,20 @@
 //! Typing outside the control panel: renaming a folder in a small prompt,
-//! the search box, and the controls sheet's filter.
+//! the search box, the controls sheet's filter, and a URL catalog's address.
 //!
 //! One [`TextEntry`] edits one piece of text at a time, for one
 //! [`TextEntryTarget`]. The viewer starts an edit, reads the text as it is
 //! typed ([`TextEntry::text`]) and takes what Enter submits
 //! ([`TextEntry::take_submitted`]). Escape ends an edit (see the viewer's
 //! escape handling), and so does a press anywhere outside the box it is
-//! typed into ([`TextEntryBox`]).
+//! typed into ([`TextEntryBox`]). Ctrl+V pastes the clipboard's text.
 
-use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
+/// Enough for any name or filter; URLs get [`MAX_URL_CHARS`].
 const MAX_CHARS: usize = 80;
+const MAX_URL_CHARS: usize = 2048;
 const PROMPT_WIDTH: f32 = 360.0;
 const PROMPT_Z_INDEX: i32 = 90;
 
@@ -28,12 +30,16 @@ pub enum TextEntryTarget {
     /// The controls sheet's filter. The text applies as it is typed; Enter
     /// ends the edit.
     ControlsFilter,
+    /// A URL catalog's address on the catalog options screen. The text
+    /// applies as it is typed; Enter submits it, adding the catalog, and
+    /// ends the edit.
+    CatalogUrl,
 }
 
 impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
-            Self::FolderName | Self::ControlsFilter => true,
+            Self::FolderName | Self::ControlsFilter | Self::CatalogUrl => true,
             Self::Search => false,
         }
     }
@@ -41,8 +47,15 @@ impl TextEntryTarget {
     /// Enter hands the text over, rather than only ending the edit.
     fn submits(self) -> bool {
         match self {
-            Self::FolderName | Self::Search => true,
+            Self::FolderName | Self::Search | Self::CatalogUrl => true,
             Self::ControlsFilter => false,
+        }
+    }
+
+    fn max_chars(self) -> usize {
+        match self {
+            Self::CatalogUrl => MAX_URL_CHARS,
+            Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }
 }
@@ -63,7 +76,7 @@ impl TextEntry {
     /// Starts editing `initial` for `target`, replacing any other edit.
     pub fn begin(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
-        self.text = initial.chars().take(MAX_CHARS).collect();
+        self.text = initial.chars().take(target.max_chars()).collect();
     }
 
     /// Ends the edit without submitting it.
@@ -97,8 +110,20 @@ impl TextEntry {
     }
 
     fn push(&mut self, character: char) {
-        if self.text.chars().count() < MAX_CHARS {
+        let Some(target) = self.editing else {
+            return;
+        };
+        if self.text.chars().count() < target.max_chars() {
             self.text.push(character);
+        }
+    }
+
+    /// Types `text` in, one line of it: a pasted line break would otherwise
+    /// end up inside a name or an address.
+    fn paste(&mut self, text: &str) {
+        let line = text.lines().next().unwrap_or_default().trim();
+        for character in line.chars().filter(|character| !character.is_control()) {
+            self.push(character);
         }
     }
 
@@ -117,14 +142,24 @@ impl TextEntry {
 
 /// Types into the edit in progress, and ends it when a press lands outside
 /// its box.
+///
+/// Ctrl is followed through the key events themselves, as every other key
+/// here is: whether it is held is read from its presses and releases even
+/// between edits, and forgotten when the window loses the keyboard.
 pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
     mut keyboard_events: EventReader<KeyboardInput>,
+    mut focus_lost: EventReader<KeyboardFocusLost>,
+    mut control_held: Local<bool>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     boxes: Query<(&Interaction, &TextEntryBox)>,
 ) {
+    if focus_lost.read().count() > 0 {
+        *control_held = false;
+    }
+    let events: Vec<&KeyboardInput> = keyboard_events.read().collect();
     let Some(editing) = entry.editing else {
-        keyboard_events.clear();
+        follow_control(&events, &mut control_held);
         return;
     };
     let pressed = [MouseButton::Left, MouseButton::Right]
@@ -135,11 +170,25 @@ pub fn handle_text_entry_keyboard(
         .any(|(interaction, text_box)| text_box.0 == editing && *interaction != Interaction::None);
     if pressed && !on_box {
         entry.cancel();
-        keyboard_events.clear();
+        follow_control(&events, &mut control_held);
         return;
     }
-    for event in keyboard_events.read() {
+    for event in events {
+        if event.logical_key == Key::Control {
+            *control_held = event.state.is_pressed();
+            continue;
+        }
         if !event.state.is_pressed() {
+            continue;
+        }
+        // A held Ctrl turns letters into shortcuts; only paste is one here.
+        if *control_held {
+            if is_letter(&event.logical_key, "v") {
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                    Ok(text) => entry.paste(&text),
+                    Err(error) => warn!("Could not paste: {error}"),
+                }
+            }
             continue;
         }
         match &event.logical_key {
@@ -159,6 +208,20 @@ pub fn handle_text_entry_keyboard(
             _ => {}
         }
     }
+}
+
+/// Keeps track of Ctrl through events that type nothing.
+fn follow_control(events: &[&KeyboardInput], control_held: &mut bool) {
+    for event in events {
+        if event.logical_key == Key::Control {
+            *control_held = event.state.is_pressed();
+        }
+    }
+}
+
+/// Whether `key` is the letter `letter` (lowercase), in either case.
+fn is_letter(key: &Key, letter: &str) -> bool {
+    matches!(key, Key::Character(characters) if characters.eq_ignore_ascii_case(letter))
 }
 
 /// The rename prompt's parts.
@@ -290,5 +353,33 @@ mod tests {
         entry.submit();
         assert!(!entry.is_active());
         assert_eq!(entry.take_submitted(TextEntryTarget::ControlsFilter), None);
+    }
+
+    #[test]
+    fn a_pasted_url_keeps_its_length_and_only_its_first_line() {
+        let mut entry = TextEntry::default();
+        let long_url = format!("https://example.com/{}", "a".repeat(200));
+        entry.begin(TextEntryTarget::CatalogUrl, "");
+        entry.paste(&format!("  {long_url}\nsecond line"));
+        assert_eq!(
+            entry.text(TextEntryTarget::CatalogUrl),
+            Some(long_url.as_str())
+        );
+        entry.submit();
+        assert!(!entry.is_active());
+        assert_eq!(
+            entry.take_submitted(TextEntryTarget::CatalogUrl).as_deref(),
+            Some(long_url.as_str())
+        );
+
+        // Names stay short however much is pasted.
+        entry.begin(TextEntryTarget::FolderName, "");
+        entry.paste(&long_url);
+        assert_eq!(
+            entry
+                .text(TextEntryTarget::FolderName)
+                .map(|text| text.chars().count()),
+            Some(MAX_CHARS)
+        );
     }
 }

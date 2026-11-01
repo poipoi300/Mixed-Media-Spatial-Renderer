@@ -22,6 +22,9 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
   The server decides whether changes apply immediately or as a form submission.
 - **Streaming loads.** The server can send the catalog as a series of
   snapshots, so the first files appear while the rest are still being scanned.
+- **URL catalogs.** Besides folders, a catalog can take web pages: the server
+  downloads their images and, through yt-dlp, their videos and streams, and
+  lays them out as folders by page.
 - **Built-in benchmarking.** Records frame times, decode pipeline counters and
   GPU pass timings for the catalog you have open, on your hardware.
 
@@ -32,6 +35,8 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
   [docs/design.md](docs/design.md) for why not DX12.
 - [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe` on `PATH`), for video
   only. Images work without it.
+- For URL catalogs only: [yt-dlp](https://github.com/yt-dlp/yt-dlp) on
+  `PATH`, and Chrome or Edge for pages that load more as they scroll.
 
 ## Quick start
 
@@ -45,8 +50,64 @@ cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
 ```
 
 On first launch the scene is empty. Press `Escape`, open **Settings >
-Catalog options**, and add one or more folders. The viewer remembers them and
-reloads them on the next launch.
+Catalog options**, and add one or more folders, URL catalogs, or both. The
+viewer remembers them and reloads them on the next launch. The options stay
+editable while a catalog loads: loading again replaces the running load, and
+**Stop loading** gives it up and keeps what already arrived.
+
+### URL catalogs
+
+On the right of **Catalog options**, click the URL box and type or paste
+(`Ctrl+V`) a page address, then press `Enter` or **Add URL catalog**. Each
+catalog keeps its own options:
+
+- **Search depth** follows links to other pages of the same site, that many
+  levels deep. 0 reads only the page itself.
+- A `*` in the URL stands for a page number, as in
+  `https://example.com/gallery/page/*`. The server tries **First page number**,
+  then each next number, and stops at the first page that fails or shows
+  nothing new, or after **Up to N pages**.
+- **Save videos to disk** downloads each video whole while fetching. Off,
+  videos stream: the fetch keeps only each one's thumbnail, length and size,
+  and a video plays straight from the web once you start it. Images always
+  download.
+- **Video quality** caps the resolution yt-dlp picks for streaming and for
+  saving, from 360p to 2160p or the best available; 720p by default. A video
+  offered only above the cap comes in its smallest format.
+- **Pages load more when scrolled** opens each page in a headless browser and
+  scrolls it until it stops growing, for infinite feeds.
+
+Pages and videos load with your browser's cookies, so sites you are signed in
+to show what they show you. The default is the
+[Zen browser](https://zen-browser.app/), a Firefox fork; pass
+`--cookies-from-browser firefox` to `shape_api` for Firefox, or any browser
+yt-dlp's `--cookies-from-browser` takes. Cookies only go to the
+site they belong to, and the crawl skips links that look like they sign you
+out or delete something. `shape_api` opens URL catalogs as nested **Folders**:
+one per catalog, page and linked page.
+
+Pages often show the pages they link to as tiles: a thumbnail, often with a
+clip that plays on hover, as on video sites and galleries. Each tile becomes
+one item, its clip when it has one, else its thumbnail, and a page's tiles
+form a folder of their own, "· linked pages", beside the page's own media.
+The page's own media below 360p (logos, small thumbnails, low-quality
+copies) form a third folder, "· low resolution", so the page's folder keeps
+what it is about.
+Downloads stay in a cache folder, so
+loading a catalog again only downloads what is new. Fetching takes a while;
+the files appear as they arrive.
+
+Right-click anything a URL catalog fetched for **Download**, which saves a
+copy (a streamed video downloads whole at the catalog's quality), and **Copy
+source address**. **Settings > Downloads save to** picks where copies go:
+your Downloads folder (the default), the catalog cache, or a folder you
+choose, each with a folder per site. A saved video plays from the copy from
+then on.
+
+A link's tile also offers **Open linked page**, which browses on: the page
+the link opens becomes the newest URL catalog, and every page before it
+folds into a single folder, so the trail stays at hand without crowding the
+new page. Opening a folded page again unfolds it.
 
 Always use `--release`. Debug builds are unoptimized and run far slower.
 
@@ -89,8 +150,9 @@ The panels along the edge of the window:
 - **View.** The server's controls and stats, plus a cutaway slider that hides
   everything closer than a given depth so you can see inside dense clusters.
 - **Billboards.** Loaded texture counts, the **Texture VRAM** budget, whether
-  billboards grow a little under the pointer, and whether they show their
-  coordinates, one line per axis in that axis's color.
+  billboards grow a little under the pointer (remembered between sessions),
+  and whether they show their coordinates, one line per axis in that axis's
+  color.
 - **Folders.** How many folders the scene has and how many are open, with
   **Open all** and **Close all**, and which parts of a folder show: its tag
   (a folder's right-click menu can override this for that folder), the

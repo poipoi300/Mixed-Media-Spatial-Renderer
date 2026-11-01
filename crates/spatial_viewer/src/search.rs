@@ -176,6 +176,7 @@ mod tests {
             media_type: "image".to_owned(),
             duration_seconds: None,
             coordinate_labels: [None, None, None],
+            web: None,
         };
         let projection = ProjectionPage {
             points: vec![

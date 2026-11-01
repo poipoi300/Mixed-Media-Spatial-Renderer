@@ -1,7 +1,7 @@
 //! Everything the viewer remembers about how to play a file — volume, mute,
 //! the chosen sound and subtitle tracks, their delays, speed, looping and
-//! where playback was left — plus the app-wide playback and animation
-//! settings, kept in one JSON file in the per-user state directory.
+//! where playback was left — plus the app-wide playback, animation and
+//! billboard settings, kept in one JSON file in the per-user state directory.
 //!
 //! Settings are keyed by file path, so they follow a file wherever a catalog
 //! puts it. A file whose settings are all defaults has no entry. Changes are
@@ -22,7 +22,8 @@ use std::{
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, AudioSettings, PlaybackSettings, ViewSettings,
+    Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
+    DownloadSettings, PlaybackSettings, ViewSettings,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -191,14 +192,46 @@ pub fn volume_gain(volume: f32) -> f32 {
 
 /// What the settings file holds. Files are sorted by path, so a save
 /// changes only the lines whose settings changed.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct SettingsFile {
     remember_playback_position: bool,
     remember_camera_position: bool,
     master_volume: f32,
     animations: SavedAnimations,
+    /// The billboards pill's "Grow on hover".
+    billboard_grow_on_hover: bool,
+    /// Where a web media download saves.
+    download_destination: SavedDownloadDestination,
     videos: BTreeMap<String, VideoFileSettings>,
+}
+
+/// [`DownloadDestination`] as the file holds it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedDownloadDestination {
+    #[default]
+    DownloadsFolder,
+    CatalogCache,
+    Folder(PathBuf),
+}
+
+impl SavedDownloadDestination {
+    fn of(destination: &DownloadDestination) -> Self {
+        match destination {
+            DownloadDestination::DownloadsFolder => Self::DownloadsFolder,
+            DownloadDestination::CatalogCache => Self::CatalogCache,
+            DownloadDestination::Folder(folder) => Self::Folder(folder.clone()),
+        }
+    }
+
+    fn destination(&self) -> DownloadDestination {
+        match self {
+            Self::DownloadsFolder => DownloadDestination::DownloadsFolder,
+            Self::CatalogCache => DownloadDestination::CatalogCache,
+            Self::Folder(folder) => DownloadDestination::Folder(folder.clone()),
+        }
+    }
 }
 
 impl Default for SettingsFile {
@@ -208,6 +241,8 @@ impl Default for SettingsFile {
             remember_camera_position: ViewSettings::default().remember_camera,
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
+            billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            download_destination: SavedDownloadDestination::default(),
             videos: BTreeMap::new(),
         }
     }
@@ -261,6 +296,7 @@ struct AppSettings {
     remember_camera_position: bool,
     master_volume: f32,
     animations: SavedAnimations,
+    download_destination: SavedDownloadDestination,
 }
 
 impl AppSettings {
@@ -269,12 +305,14 @@ impl AppSettings {
         audio: &AudioSettings,
         animations: &AnimationSettings,
         view: &ViewSettings,
+        downloads: &DownloadSettings,
     ) -> Self {
         Self {
             remember_playback_position: playback.remember_position,
             remember_camera_position: view.remember_camera,
             master_volume: audio.volume(),
             animations: SavedAnimations::of(animations),
+            download_destination: SavedDownloadDestination::of(&downloads.destination),
         }
     }
 }
@@ -286,11 +324,16 @@ pub struct LoadedSettings {
     pub audio: AudioSettings,
     pub animations: AnimationSettings,
     pub view: ViewSettings,
+    pub downloads: DownloadSettings,
 }
 
 #[derive(Resource)]
 pub struct MediaSettings {
     videos: HashMap<Arc<str>, VideoFileSettings>,
+    /// Whether billboards grow on hover. It lives in [`BillboardControls`],
+    /// which also holds state that is not saved, so this copy is how a change
+    /// to it is noticed (see [`save_media_settings`]).
+    grow_on_hover: bool,
     /// Where the settings are saved; `None` keeps them in memory only.
     file: Option<PathBuf>,
     /// When the first change since the last save happened.
@@ -321,6 +364,10 @@ impl MediaSettings {
             view: ViewSettings {
                 remember_camera: saved.remember_camera_position,
             },
+            downloads: DownloadSettings {
+                destination: saved.download_destination.destination(),
+                choose_folder_requested: false,
+            },
             media: Self::from_file(saved, file),
         }
     }
@@ -333,6 +380,7 @@ impl MediaSettings {
 
     fn from_file(saved: SettingsFile, file: Option<PathBuf>) -> Self {
         Self {
+            grow_on_hover: saved.billboard_grow_on_hover,
             videos: saved
                 .videos
                 .into_iter()
@@ -341,6 +389,19 @@ impl MediaSettings {
             file,
             unsaved_since: None,
             writer: SettingsWriter::new("media settings"),
+        }
+    }
+
+    /// Whether billboards grew on hover when the viewer last closed.
+    pub fn grow_on_hover(&self) -> bool {
+        self.grow_on_hover
+    }
+
+    /// Takes up the billboards' current hover setting, to save if it changed.
+    fn follow_grow_on_hover(&mut self, billboard_controls: &BillboardControls) {
+        if billboard_controls.grow_on_hover != self.grow_on_hover {
+            self.grow_on_hover = billboard_controls.grow_on_hover;
+            self.mark_changed();
         }
     }
 
@@ -375,6 +436,8 @@ impl MediaSettings {
             remember_camera_position: app.remember_camera_position,
             master_volume: app.master_volume,
             animations: app.animations,
+            billboard_grow_on_hover: self.grow_on_hover,
+            download_destination: app.download_destination,
             videos: self
                 .videos
                 .iter()
@@ -532,8 +595,11 @@ pub fn save_media_settings(
     audio_settings: Res<AudioSettings>,
     animation_settings: Res<AnimationSettings>,
     view_settings: Res<ViewSettings>,
+    download_settings: Res<DownloadSettings>,
+    billboard_controls: Res<BillboardControls>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
+    media_settings.follow_grow_on_hover(&billboard_controls);
     let edited = |changed: bool, added: bool| changed && !added;
     if edited(playback_settings.is_changed(), playback_settings.is_added())
         || edited(audio_settings.is_changed(), audio_settings.is_added())
@@ -542,6 +608,7 @@ pub fn save_media_settings(
             animation_settings.is_added(),
         )
         || edited(view_settings.is_changed(), view_settings.is_added())
+        || edited(download_settings.is_changed(), download_settings.is_added())
     {
         media_settings.mark_changed();
     }
@@ -551,27 +618,33 @@ pub fn save_media_settings(
             &audio_settings,
             &animation_settings,
             &view_settings,
+            &download_settings,
         )
     });
 }
 
 /// Writes whatever is unsaved before the app closes. Runs after whatever
 /// records last-moment state (see `remember_positions_on_exit`).
+#[allow(clippy::too_many_arguments)]
 pub fn save_media_settings_on_exit(
     mut exit: EventReader<AppExit>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
     animation_settings: Res<AnimationSettings>,
     view_settings: Res<ViewSettings>,
+    download_settings: Res<DownloadSettings>,
+    billboard_controls: Res<BillboardControls>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
     if exit.read().count() > 0 {
+        media_settings.follow_grow_on_hover(&billboard_controls);
         media_settings.save(
             AppSettings::of(
                 &playback_settings,
                 &audio_settings,
                 &animation_settings,
                 &view_settings,
+                &download_settings,
             ),
             true,
         );
@@ -649,9 +722,15 @@ mod tests {
             remember_camera_position: false,
             master_volume: 0.4,
             animations: SavedAnimations::of(&animations),
+            download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
         };
+        let mut billboards = BillboardControls::new(1024, 0);
+        billboards.grow_on_hover = false;
+        settings.follow_grow_on_hover(&billboards);
         let encoded = serde_json::to_string(&settings.snapshot(app)).expect("encodes");
         let decoded: SettingsFile = serde_json::from_str(&encoded).expect("decodes");
+        assert!(!decoded.billboard_grow_on_hover);
+        assert!(!MediaSettings::from_file(decoded.clone(), None).grow_on_hover());
         assert!(!decoded.remember_playback_position);
         assert!(!decoded.remember_camera_position);
         assert_eq!(decoded.master_volume, 0.4);
@@ -664,6 +743,7 @@ mod tests {
             serde_json::from_str(r#"{"videos": {"a.mp4": {"volume": 0.5}}}"#).expect("decodes");
         assert!(old.remember_playback_position);
         assert!(old.remember_camera_position);
+        assert!(old.billboard_grow_on_hover);
         assert_eq!(old.animations.settings(), AnimationSettings::default());
         let old = MediaSettings::from_file(old, None);
         assert_eq!(old.video("a.mp4").volume, 0.5);
@@ -683,6 +763,7 @@ mod tests {
             &AudioSettings::default(),
             &AnimationSettings::default(),
             &ViewSettings::default(),
+            &DownloadSettings::default(),
         );
         settings.save(app, true);
         assert!(settings.unsaved_since.is_none());
@@ -727,6 +808,7 @@ mod tests {
             &AudioSettings::default(),
             &AnimationSettings::default(),
             &ViewSettings::default(),
+            &DownloadSettings::default(),
         );
         settings.save(app.clone(), true);
         assert!(settings.unsaved_since.is_none());
