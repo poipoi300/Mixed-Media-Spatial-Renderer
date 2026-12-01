@@ -2727,6 +2727,7 @@ mod tests {
     fn point(image_id: usize, key: &str, index: [u32; 3], offset: [f32; 3]) -> ProjectionPoint {
         ProjectionPoint {
             image_id,
+            point_key: None,
             path: format!("{image_id}.png"),
             position: [0.0; 3],
             group: Some(PointGroup {
@@ -2741,6 +2742,8 @@ mod tests {
             coordinate_labels: [None, None, None],
             web: None,
             score: None,
+            status: Default::default(),
+            mutable_position: false,
         }
     }
 

@@ -168,6 +168,7 @@ mod tests {
     fn matches_are_file_names_holding_the_query_in_name_order() {
         let point = |image_id: usize, path: &str| ProjectionPoint {
             image_id,
+            point_key: None,
             path: path.to_owned(),
             position: [0.0; 3],
             group: None,
@@ -178,6 +179,8 @@ mod tests {
             coordinate_labels: [None, None, None],
             web: None,
             score: None,
+            status: Default::default(),
+            mutable_position: false,
         };
         let projection = ProjectionPage {
             points: vec![

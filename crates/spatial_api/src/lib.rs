@@ -2,7 +2,8 @@
 //!
 //! The contract is three endpoints — `GET /health`, `POST /catalog/stream`
 //! (NDJSON snapshots) and `POST /projection` (one snapshot) — and the
-//! control-panel schema in [`controls`]. A server with URL catalogs adds two
+//! control-panel schema in [`controls`]. Session servers add `POST /viewport`
+//! for camera and GPU yield reports. A server with URL catalogs adds two
 //! more for the media it fetched from the web: `POST /media/stream` (where to
 //! play a streamed video from) and `POST /media/download` (save a copy). Nothing here is specific to any
 //! particular server: the viewer sends folder roots plus a map of control
@@ -20,8 +21,8 @@ pub use controls::{
     ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, StatLine,
 };
 
-use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use reqwest::blocking::{Client, Response};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
@@ -33,20 +34,53 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// while for a long one.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
+pub const CAPABILITY_SESSION_VIEWPORT: &str = "session_viewport";
+pub const CAPABILITY_ROOTLESS: &str = "rootless";
+pub const CAPABILITY_POINT_KEYS: &str = "point_keys";
+pub const CAPABILITY_DELTA_STREAM: &str = "delta_stream";
+pub const CAPABILITY_ACTIVITY_EVENTS: &str = "activity_events";
+pub const CAPABILITY_GPU_YIELD_ACK: &str = "gpu_yield_ack";
+pub const CAPABILITY_TRAJECTORIES: &str = "trajectories";
+
 #[derive(Debug, Clone)]
 pub struct SpatialApiClient {
     base_url: String,
     client: Client,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointStatus {
+    #[default]
+    Ready,
+    Unexplored,
+    Queued,
+    Generating,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PointStatus {
+    fn is_ready(&self) -> bool {
+        *self == Self::Ready
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProjectionPoint {
     pub image_id: usize,
+    /// Identifies this image within a session. Required on delta upserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_key: Option<String>,
+    /// May be empty for a placeholder whose status differs from `Ready`.
     pub path: String,
     /// Cube center in cube units, with neighbouring cubes touching and
     /// every group laid out open. A viewer that lays groups out itself uses
@@ -69,6 +103,11 @@ pub struct ProjectionPoint {
     pub web: Option<WebMedia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
+    #[serde(default, skip_serializing_if = "PointStatus::is_ready")]
+    pub status: PointStatus,
+    /// The server can update this point's position within a coordinate revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutable_position: bool,
 }
 
 /// Media a server fetched from the web.
@@ -188,11 +227,9 @@ pub struct ProjectionPage {
 
 /// One request body, shared by `/catalog/stream` and `/projection`.
 ///
-/// Every control value travels on every request: the server holds no
-/// per-client state, so a reconnect or a retry cannot desynchronize. The
-/// `activated` id says which control the user just interacted with, which is
-/// what distinguishes a button press (same values, do something) from a
-/// dropdown change.
+/// Every control value travels on every request. Servers without session
+/// support keep no per-client state. The `activated` id names the control
+/// the user interacted with, even when its value did not change.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProjectionRequest {
@@ -204,6 +241,12 @@ pub struct ProjectionRequest {
     pub activated: Option<String>,
     pub offset: usize,
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stream_epoch: u64,
 }
 
 impl ProjectionRequest {
@@ -211,12 +254,8 @@ impl ProjectionRequest {
     /// a server has described its panel.
     pub fn new(limit: usize) -> Self {
         Self {
-            roots: Vec::new(),
-            url_catalogs: Vec::new(),
-            control_values: ControlValues::new(),
-            activated: None,
-            offset: 0,
             limit,
+            ..Self::default()
         }
     }
 
@@ -235,6 +274,21 @@ impl ProjectionRequest {
         self.activated = activated;
         self
     }
+
+    pub fn with_client_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.client_capabilities = capabilities;
+        self
+    }
+
+    pub fn with_session(mut self, session_id: impl Into<String>, stream_epoch: u64) -> Self {
+        self.session_id = Some(session_id.into());
+        self.stream_epoch = stream_epoch;
+        self
+    }
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// A web page, or a numbered run of them, whose media a server downloads and
@@ -310,13 +364,26 @@ impl Default for UrlCatalog {
     }
 }
 
-/// Each snapshot is a complete view of the records discovered so far, paired
-/// with the panel describing the controls that produced it. Coordinates may
-/// change between snapshots as more metadata is discovered. A server with
-/// nothing to stream may send a single `complete` snapshot.
-#[derive(Debug, Deserialize)]
+/// A polyline in server cube space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryPath {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub points: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 4]>,
+}
+
+/// An NDJSON record from `POST /catalog/stream`.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CatalogStreamEvent {
+    /// A full view of the records discovered so far and their control panel.
+    /// A finite stream ends with a snapshot whose `complete` flag is true.
     Snapshot {
         #[serde(default)]
         panel: ControlPanel,
@@ -326,6 +393,56 @@ pub enum CatalogStreamEvent {
         complete: bool,
         #[serde(default)]
         roots: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        stream_epoch: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        coord_revision: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trajectories: Vec<TrajectoryPath>,
+    },
+    Delta {
+        session_id: String,
+        stream_epoch: u64,
+        coord_revision: u64,
+        #[serde(default)]
+        upserts: Vec<ProjectionPoint>,
+        /// Point keys to remove.
+        #[serde(default)]
+        removals: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel: Option<ControlPanel>,
+        /// Leave unchanged when omitted, clear on null, and replace on a string.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_score_label_update",
+            skip_serializing_if = "Option::is_none"
+        )]
+        score_label: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trajectories: Option<Vec<TrajectoryPath>>,
+    },
+    Activity {
+        session_id: String,
+        stream_epoch: u64,
+        /// Monotonically increasing within `stream_epoch`, starting at 1.
+        seq: u64,
+        #[serde(default)]
+        busy_local_gpu: bool,
+        #[serde(default)]
+        local_gpu_shared: bool,
+        #[serde(default)]
+        evict_to_mib: Option<u32>,
+        #[serde(default)]
+        active_jobs: u32,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    SessionExpired {
+        session_id: String,
+        #[serde(default)]
+        reason: String,
     },
     Error {
         message: String,
@@ -339,6 +456,35 @@ pub enum CatalogStreamEvent {
     /// load never trips the read timeout. Receiving one also gives the
     /// callback a chance to cancel an idle stream.
     Heartbeat,
+    #[serde(other)]
+    Unknown,
+}
+
+fn deserialize_score_label_update<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// A camera and GPU yield report in the session's current coordinate frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportRequest {
+    pub session_id: String,
+    pub stream_epoch: u64,
+    pub coord_revision: u64,
+    pub position_cube: [f32; 3],
+    pub forward: [f32; 3],
+    pub speed: f32,
+    pub active: bool,
+    pub request_around_camera: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_point_key: Option<String>,
+    pub yield_ack_seq: u64,
+    pub yielded: bool,
+    pub effective_budget_bytes: u64,
 }
 
 impl SpatialApiClient {
@@ -370,7 +516,6 @@ impl SpatialApiClient {
             .send()
             .and_then(|response| response.error_for_status())
             .map_err(|error| format!("Catalog stream failed: {error}"))?;
-        let mut complete = false;
         for line in BufReader::new(response).lines() {
             let line = line.map_err(|error| format!("Catalog stream interrupted: {error}"))?;
             if line.trim().is_empty() {
@@ -378,20 +523,17 @@ impl SpatialApiClient {
             }
             let event: CatalogStreamEvent = serde_json::from_str(&line)
                 .map_err(|error| format!("Invalid catalog stream event: {error}"))?;
-            complete = matches!(&event, CatalogStreamEvent::Snapshot { complete: true, .. });
-            let failed = matches!(&event, CatalogStreamEvent::Error { .. });
-            if !receive(event) || failed {
+            let terminal = matches!(
+                &event,
+                CatalogStreamEvent::Snapshot { complete: true, .. }
+                    | CatalogStreamEvent::Error { .. }
+                    | CatalogStreamEvent::SessionExpired { .. }
+            );
+            if !receive(event) || terminal {
                 return Ok(());
             }
-            if complete {
-                break;
-            }
         }
-        if complete {
-            Ok(())
-        } else {
-            Err("Catalog stream ended before completion.".to_owned())
-        }
+        Err("Catalog stream ended before completion.".to_owned())
     }
 
     /// Reproject without rescanning the roots, for a control change against a
@@ -403,6 +545,14 @@ impl SpatialApiClient {
             .send()?
             .error_for_status()?
             .json()
+    }
+
+    /// Reports the viewer's camera and GPU yield state to a session server.
+    pub fn viewport(&self, request: &ViewportRequest) -> Result<(), String> {
+        let response = self.post("/viewport", request, READ_TIMEOUT)?;
+        // Drain any optional 2xx response body so keep-alive connections stay reusable.
+        let _ = response.bytes();
+        Ok(())
     }
 
     /// Where the streamed video at `path` plays from.
@@ -438,6 +588,17 @@ impl SpatialApiClient {
     where
         T: for<'de> Deserialize<'de>,
     {
+        self.post(path, body, timeout)?
+            .json()
+            .map_err(|error| error.to_string())
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<Response, String> {
         let response = self
             .client
             .post(format!("{}{}", self.base_url, path))
@@ -453,7 +614,7 @@ impl SpatialApiClient {
                 None => format!("{status}"),
             });
         }
-        response.json().map_err(|error| error.to_string())
+        Ok(response)
     }
 
     fn get_json<T>(&self, path: &str) -> reqwest::Result<T>
@@ -655,12 +816,120 @@ mod tests {
                     CatalogStreamEvent::Error { .. } => "error",
                     CatalogStreamEvent::Progress { .. } => "progress",
                     CatalogStreamEvent::Heartbeat => "heartbeat",
+                    _ => panic!("unexpected event: {event:?}"),
                 });
                 true
             })
             .unwrap();
         server.join().unwrap();
         assert_eq!(kinds, ["partial", "heartbeat", "complete"]);
+    }
+
+    #[test]
+    fn catalog_stream_forwards_session_events_and_stops_at_expiration_or_error() {
+        for terminal in [
+            r#"{"kind":"session_expired","session_id":"s1","reason":"idle"}"#,
+            r#"{"kind":"error","message":"unavailable"}"#,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client =
+                SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0; 8192];
+                let _request_bytes = socket.read(&mut buffer).unwrap();
+                let body = format!(
+                    "{}{}\n{}\n{}\n{terminal}\ninvalid JSON\n",
+                    snapshot(false),
+                    r#"{"kind":"delta","session_id":"s1","stream_epoch":2,"coord_revision":1}"#,
+                    r#"{"kind":"activity","session_id":"s1","stream_epoch":2,"seq":10}"#,
+                    r#"{"kind":"future_event","payload":{"example":true}}"#,
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let mut events = Vec::new();
+            client
+                .stream_catalog(&request(), |event| {
+                    events.push(event);
+                    true
+                })
+                .unwrap();
+            server.join().unwrap();
+
+            let [CatalogStreamEvent::Snapshot {
+                complete: false, ..
+            }, CatalogStreamEvent::Delta {
+                coord_revision: 1, ..
+            }, CatalogStreamEvent::Activity { seq: 10, .. }, CatalogStreamEvent::Unknown, last] =
+                events.as_slice()
+            else {
+                panic!("unexpected events: {events:?}");
+            };
+            assert_eq!(
+                serde_json::to_value(last).unwrap(),
+                serde_json::from_str::<serde_json::Value>(terminal).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_posts_the_report_and_accepts_an_empty_success_response() {
+        let request: ViewportRequest = serde_json::from_str(include_str!(
+            "../../../docs/fixtures/v1/wire/viewport_request.json"
+        ))
+        .unwrap();
+        for (status, body, expected) in [
+            ("204 No Content", "", Ok(())),
+            (
+                "409 Conflict",
+                r#"{"error":"stale coordinate revision"}"#,
+                Err("stale coordinate revision".to_owned()),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client =
+                SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), "POST /viewport HTTP/1.1");
+                let mut content_length = None;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut payload = vec![0; content_length.expect("request content length")];
+                reader.read_exact(&mut payload).unwrap();
+                let received: ViewportRequest = serde_json::from_slice(&payload).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                received
+            });
+
+            assert_eq!(client.viewport(&request), expected);
+            assert_eq!(server.join().unwrap(), request);
+        }
     }
 
     #[test]

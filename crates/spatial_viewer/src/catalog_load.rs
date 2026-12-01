@@ -493,6 +493,7 @@ pub(crate) fn handle_start_menu_requests(
                 projection,
                 complete,
                 roots,
+                ..
             } => prepare_loaded_catalog(
                 &sender,
                 &mut stable_positions,
@@ -509,7 +510,19 @@ pub(crate) fn handle_start_menu_requests(
                 stream.report_progress(message);
                 true
             }
-            CatalogStreamEvent::Heartbeat => true,
+            CatalogStreamEvent::SessionExpired { reason, .. } => {
+                let message = if reason.is_empty() {
+                    "Session expired.".to_owned()
+                } else {
+                    reason
+                };
+                let _ = sender.send(Err(message));
+                false
+            }
+            CatalogStreamEvent::Heartbeat
+            | CatalogStreamEvent::Delta { .. }
+            | CatalogStreamEvent::Activity { .. }
+            | CatalogStreamEvent::Unknown => true,
         });
         if let Err(error) = result {
             if !stream.stopped() {
@@ -1140,6 +1153,7 @@ mod tests {
             .iter()
             .map(|&(image_id, position)| spatial_api::ProjectionPoint {
                 image_id,
+                point_key: None,
                 position,
                 group: None,
                 path: format!("{image_id}.png"),
@@ -1150,6 +1164,8 @@ mod tests {
                 coordinate_labels: [None, None, None],
                 web: None,
                 score: None,
+                status: Default::default(),
+                mutable_position: false,
             })
             .collect();
         projection.total = points.len();

@@ -5,9 +5,8 @@ HTTP server describes. This is that contract. `crates/shape_api` is a complete,
 small reference implementation, and `crates/spatial_api` holds the shared
 wire types.
 
-Three endpoints drive the viewer. Any server that implements them can drive it;
-`crates/shape_api` is a complete one that arranges a folder of media into 3D
-shapes:
+Three endpoints define the base viewer API. The reference server in
+`crates/shape_api` arranges a folder of media into 3D shapes:
 
 ```powershell
 cargo run --release -p shape_api -- --port 8766
@@ -16,17 +15,18 @@ cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | `{"status": "ok"}` |
+| `GET /health` | `{"status": "ok"}` with optional `capabilities` |
 | `POST /catalog/stream` | NDJSON snapshots; a server may send exactly one |
 | `POST /projection` | one snapshot, for a control change |
 
 Both POSTs take the same body: the folder roots the start menu picked, the URL
 catalogs it lists, every control value, and the id of the control the user
 activated (which is what distinguishes a button press from a value change).
-Nothing is kept per client, so a reconnect cannot desynchronize. A failed
-projection request returns a non-2xx status with an `{"error": "..."}` body,
-so the viewer can preserve the current scene. A server can report a control it
-could not honor in `panel.error` while returning a valid fallback snapshot.
+Servers without `session_viewport` keep no per-client state, so a reconnect
+cannot desynchronize. A failed projection request returns a non-2xx status
+with an `{"error": "..."}` body, so the viewer can preserve the current scene.
+A server can report a control it could not honor in `panel.error` while
+returning a valid fallback snapshot.
 
 **URL catalogs.** `url_catalogs` lists web pages to show beside the roots. A
 server without URL support ignores the field; one with it downloads their
@@ -156,6 +156,116 @@ Two error paths, both needed: `panel.error` is the server rejecting the values
 it was sent (the scene stays as it was), while `{"kind": "error", "message":
 "..."}` ends a stream.
 
+## Session streams
+
+The server advertises supported extensions in the `capabilities` array from
+`GET /health`. The client advertises its own support in `client_capabilities`
+on the shared request body for `POST /catalog/stream` and `POST /projection`.
+An omitted array means no extensions. Ignore unknown capability names and use
+an extension when both sides advertise it.
+
+| Capability | Wire behavior |
+|---|---|
+| `session_viewport` | Keep a session across requests and accept `POST /viewport` |
+| `rootless` | Open a session with empty `roots` and `url_catalogs` |
+| `point_keys` | Identify points with session-stable keys |
+| `delta_stream` | Send incremental `delta` events |
+| `activity_events` | Report server work in `activity` events |
+| `gpu_yield_ack` | Acknowledge GPU yield through `POST /viewport` |
+| `trajectories` | Send paths in server cube space |
+
+### Sessions and fencing
+
+Open a session on `POST /catalog/stream` with `session_id` omitted and
+`stream_epoch` omitted or zero. The server assigns an opaque `session_id` and
+sends it in the first `snapshot`. Send back that ID and the latest accepted
+`stream_epoch` to resume the session or submit controls through
+`POST /projection`. The server advances the epoch when a new stream replaces
+the old one and sends a full snapshot to resynchronize it. In a session, the
+stream carries the authoritative scene, panel, and score label. A projection
+response can report a rejected control submission in `panel.error`.
+
+Each session `snapshot` includes `session_id`, `stream_epoch` and
+`coord_revision` alongside its usual fields. The coordinate revision
+identifies the server's current coordinate frame. A frame change starts with
+a full snapshot carrying a new revision. Apply deltas only when all three
+fields match the accepted snapshot. Discard stale snapshots and activity
+from earlier epochs. Viewport reports use the same three fields so the server
+can discard stale reports. An omitted epoch or coordinate revision on a
+snapshot decodes as zero.
+
+Session snapshots use `complete: false` to keep the stream open. During idle
+periods the server sends `heartbeat` events before the read timeout. A
+`session_expired` event carries the expired `session_id` and a `reason`.
+It ends the stream, and the client can open a new session without the expired
+ID. After a connection loss, the client can try to resume with its last
+accepted session ID and epoch. A finite stream still ends with a snapshot
+carrying `complete: true` or an `error` event. Ignore unknown event kinds
+and continue reading the stream.
+
+### Point identity and updates
+
+With `point_keys`, `image_id` and `point_key` have a one-to-one mapping for
+the life of the session, including across reconnects. Paths may change or be
+shared by multiple points. A placeholder keeps its ID and key when it becomes
+ready. Every `delta` upsert requires a `point_key`.
+
+A point's `status` defaults to `ready`. Other statuses are `unexplored`,
+`queued`, `generating`, and `failed`. Treat unfamiliar status strings as
+`unknown`. A point whose status differs from `ready` may carry an empty
+`path` and can be displayed without opening a media file.
+`mutable_position` defaults to `false`. A server can move a placeholder or
+a point with `mutable_position: true` within the same coordinate revision.
+Omit optional non-nullable fields (`status`, `mutable_position`, and snapshot
+`trajectories`) when unused rather than sending `null`.
+
+A `delta` requires the snapshot's fencing fields (`session_id`, `stream_epoch`,
+`coord_revision`) and carries the following optional updates.
+
+| Field | Effect |
+|---|---|
+| `upserts` | Insert or replace full points by `point_key` |
+| `removals` | Remove points by `point_key` |
+| `panel` | A panel object replaces the full panel. Omission or `null` retains it |
+| `score_label` | A string sets the label, `null` clears it, and omission retains it |
+| `trajectories` | An array replaces all paths, including `[]` to clear them. Omission or `null` retains them |
+
+A snapshot carries the full `trajectories` list, which defaults to empty.
+Each path has an `id`, optional `label`, and an ordered list of `points`
+as `[x, y, z]` triplets in server cube space. The points default to an empty
+list. `active` marks the current path and defaults to false. Optional
+`color` is an `[r, g, b, a]` array with components from 0 through 1.
+
+### Activity and viewport reporting
+
+An `activity` event requires `session_id`, `stream_epoch`, and `seq`.
+Its `seq` starts at `1` in each epoch and increases monotonically (`0` is
+reserved in `POST /viewport`'s `yield_ack_seq` to mean no acknowledgement yet).
+`busy_local_gpu` signals work on a local GPU, and `local_gpu_shared` indicates
+that the viewer also uses that GPU. Optional `evict_to_mib` requests a temporary
+texture budget in MiB. `active_jobs` is the number of jobs in progress, and
+optional `message` is display text.
+
+`POST /viewport` sends a JSON report and expects `204 No Content` (or any 2xx
+response, with optional body ignored) when accepted or silently discarded as
+stale, or `409 Conflict` with `{"error": "..."}` when the server rejects a stale
+revision or expired session. Include the current `session_id`, `stream_epoch`,
+and `coord_revision`, plus the following fields.
+
+| Field | Meaning |
+|---|---|
+| `position_cube` | Camera position as `[x, y, z]` in server cube space |
+| `forward` | Camera's unit direction vector in the same space |
+| `speed` | Camera speed in cubes per second |
+| `active` | Whether the viewer is active |
+| `request_around_camera` | Explicit request for work around the camera |
+| `nearest_point_key` | Optional key of the nearest point |
+| `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
+| `yielded` | Whether the viewer is currently yielding GPU resources |
+| `effective_budget_bytes` | Current effective viewer texture budget in bytes |
+
+The [v1 wire fixtures](fixtures/v1/wire/) include both finite and session
+payloads.
 
 ## Embedding search
 

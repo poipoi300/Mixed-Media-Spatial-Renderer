@@ -527,6 +527,7 @@ mod tests {
             points: (0..3)
                 .map(|image_id| ProjectionPoint {
                     image_id,
+                    point_key: None,
                     path: format!("image_{image_id}.png"),
                     position: [0.0; 3],
                     group: None,
@@ -537,6 +538,8 @@ mod tests {
                     coordinate_labels: [None, None, None],
                     web: None,
                     score: None,
+                    status: Default::default(),
+                    mutable_position: false,
                 })
                 .collect(),
             ..default()

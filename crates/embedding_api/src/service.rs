@@ -482,6 +482,7 @@ fn make_point(
 ) -> ProjectionPoint {
     ProjectionPoint {
         image_id,
+        point_key: None,
         path: path.to_owned(),
         position: position.map(|value| value as f32),
         group: None,
@@ -497,6 +498,8 @@ fn make_point(
         }),
         web: None,
         score,
+        status: Default::default(),
+        mutable_position: false,
     }
 }
 
