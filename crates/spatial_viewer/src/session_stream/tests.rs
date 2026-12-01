@@ -1,0 +1,826 @@
+use super::*;
+use crate::{
+    catalog_load::{
+        apply_control_submit_requests,
+        tests::{catalog_app, test_snapshot},
+    },
+    image_loading::make_test_resident,
+    tests::test_scene,
+};
+use spatial_api::PointStatus;
+use spatial_viewer_ui::StartMenuState;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    time::Instant,
+};
+
+fn session() -> SessionStreamTask {
+    SessionStreamTask::from_health(
+        HealthResponse {
+            status: "ok".to_owned(),
+            capabilities: advertise_capabilities(),
+        },
+        512,
+    )
+    .unwrap()
+}
+
+fn snapshot(epoch: u64, revision: u64, points: &[(usize, [f32; 3])]) -> CatalogStreamEvent {
+    let mut catalog = test_snapshot(points, false);
+    for point in &mut catalog.projection.points {
+        point.point_key = Some(format!("key-{}", point.image_id));
+    }
+    catalog.projection.score_label = Some("Stream scores".to_owned());
+    CatalogStreamEvent::Snapshot {
+        panel: ControlPanel {
+            revision: 10,
+            summary: "Stream panel".into(),
+            ..default()
+        },
+        projection: Box::new(catalog.projection),
+        complete: false,
+        roots: Vec::new(),
+        session_id: Some("session-1".to_owned()),
+        stream_epoch: epoch,
+        coord_revision: revision,
+        trajectories: Vec::new(),
+    }
+}
+
+fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
+    CatalogStreamEvent::Delta {
+        session_id: "session-1".to_owned(),
+        stream_epoch: epoch,
+        coord_revision: revision,
+        upserts: Vec::new(),
+        removals: Vec::new(),
+        panel: None,
+        score_label: None,
+        trajectories: None,
+    }
+}
+
+fn activity(epoch: u64, seq: u64, busy: bool, target: Option<u32>) -> CatalogStreamEvent {
+    CatalogStreamEvent::Activity {
+        session_id: "session-1".to_owned(),
+        stream_epoch: epoch,
+        seq,
+        busy_local_gpu: busy,
+        local_gpu_shared: true,
+        evict_to_mib: target,
+        active_jobs: u32::from(busy),
+        message: None,
+    }
+}
+
+fn session_app() -> App {
+    let (mut app, _, _finite_stream) = catalog_app();
+    app.world_mut().resource_mut::<CatalogLoadTask>().stop();
+    app.insert_resource(ArrangementStore::in_memory())
+        .init_resource::<ViewSettings>()
+        .init_resource::<TrajectoryPaths>()
+        .init_resource::<CameraFlight>()
+        .add_systems(
+            Update,
+            poll_session_stream.before(crate::folders::apply_folder_changes),
+        );
+    app
+}
+
+fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate> {
+    let (send, updates) = bounded(32);
+    let mut session = session();
+    session.stream = Some(StreamConnection {
+        cancel: CancelToken::new(),
+        updates,
+    });
+    session.source_request = Some(ProjectionRequest::new(10));
+    app.insert_resource(session);
+    send
+}
+
+fn send(send: &crossbeam_channel::Sender<StreamUpdate>, event: CatalogStreamEvent) {
+    send.send(StreamUpdate::Event(Box::new(event))).unwrap();
+}
+
+#[test]
+fn capabilities_gate_session_mode_and_allow_rootless_startup() {
+    for capabilities in [vec![], vec![CAPABILITY_ROOTLESS.to_owned()]] {
+        assert!(SessionStreamTask::from_health(
+            HealthResponse {
+                status: "ok".to_owned(),
+                capabilities,
+            },
+            512
+        )
+        .is_none());
+    }
+    let mut app = App::new();
+    let mut menu = StartMenuState::default();
+    assert!(!menu.has_sources());
+    menu.rootless = session().rootless();
+    assert!(menu.has_sources());
+    app.insert_resource(menu)
+        .init_resource::<crate::catalog_load::RestoredCatalog>()
+        .init_resource::<PauseMenuState>()
+        .add_systems(Update, crate::catalog_load::restore_last_catalog);
+    app.update();
+    assert!(app
+        .world_mut()
+        .resource_mut::<StartMenuState>()
+        .take_load_request());
+    app.update();
+    assert!(!app
+        .world_mut()
+        .resource_mut::<StartMenuState>()
+        .take_load_request());
+}
+
+#[test]
+fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let mut first = snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0; 3]), (3, [2.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { projection, .. } = &mut first {
+        projection.points[2].path.clear();
+        projection.points[2].status = PointStatus::Queued;
+    }
+    send(&stream, first);
+    send(&stream, activity(1, 5, true, Some(128)));
+    app.update();
+    let points = app.world().resource::<ExplorerScene>().image_points.clone();
+    assert_eq!(points[2].point_key.as_deref(), Some("key-3"));
+    assert_eq!(points[2].status, PointStatus::Queued);
+    assert!(!points[2].is_decodable());
+    let (keep, keep_texture) = make_test_resident(app.world_mut(), points[0].clone());
+    let (remove, remove_texture) = make_test_resident(app.world_mut(), points[1].clone());
+    let mut promote = delta(1, 1);
+    if let CatalogStreamEvent::Delta {
+        upserts,
+        score_label,
+        ..
+    } = &mut promote
+    {
+        let CatalogStreamEvent::Snapshot { mut projection, .. } = snapshot(1, 1, &[(3, [3.0; 3])])
+        else {
+            unreachable!()
+        };
+        upserts.append(&mut projection.points);
+        *score_label = Some(None);
+    }
+    send(&stream, promote);
+    app.update();
+    let state = app.world().resource::<ImageLoadingState>();
+    assert_eq!(state.loaded_entity(1), Some(keep));
+    assert_eq!(state.loaded_entity(2), Some(remove));
+    assert_eq!(state.pending_demand(), 1);
+    assert_eq!(
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .score_label,
+        None
+    );
+
+    send(&stream, snapshot(2, 1, &[(1, [0.0; 3]), (3, [3.0; 3])]));
+    send(&stream, activity(2, 1, false, None));
+    send(&stream, activity(1, 99, true, Some(0)));
+    send(&stream, snapshot(1, 99, &[(999, [0.0; 3])]));
+    app.update();
+
+    let state = app.world().resource::<ImageLoadingState>();
+    assert_eq!(state.loaded_entity(1), Some(keep));
+    assert!(state.loaded_entity(2).is_none());
+    assert!(app.world().get_entity(remove).is_err());
+    let images = app.world().resource::<Assets<Image>>();
+    assert!(images.contains(keep_texture));
+    assert!(!images.contains(remove_texture));
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.frame.as_ref().unwrap().epoch, 2);
+    assert_eq!(session.last_activity_seq, 1);
+    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+
+    let mut remove = delta(2, 1);
+    if let CatalogStreamEvent::Delta {
+        removals,
+        score_label,
+        ..
+    } = &mut remove
+    {
+        removals.push("key-3".to_owned());
+        *score_label = Some(Some("Updated scores".to_owned()));
+    }
+    send(&stream, remove);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.projection.points.len(), 1);
+    assert_eq!(
+        scene.projection.score_label.as_deref(),
+        Some("Updated scores")
+    );
+    assert_eq!(
+        app.world().resource::<ImageLoadingState>().loaded_entity(1),
+        Some(keep)
+    );
+    assert!(!app
+        .world()
+        .resource::<SessionStreamTask>()
+        .stable_positions
+        .contains_key(&StreamPointIdentity::Key("key-3".to_owned())));
+}
+
+#[test]
+fn coordinate_revision_releases_pins_and_deltas_require_all_fences() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let fresh = |revision, x| {
+        let mut event = snapshot(
+            1,
+            revision,
+            &[(1, [x, 0.0, 0.0]), (2, [x, 1.0, 0.0]), (3, [x, 2.0, 0.0])],
+        );
+        if let CatalogStreamEvent::Snapshot { projection, .. } = &mut event {
+            projection.points[1].mutable_position = true;
+            projection.points[2].status = PointStatus::Unexplored;
+        }
+        event
+    };
+    send(&stream, fresh(10, 1.0));
+    app.update();
+    send(&stream, fresh(10, 2.0));
+    let xs = |app: &App| {
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .iter()
+            .map(|point| point.position[0])
+            .collect::<Vec<_>>()
+    };
+    app.update();
+    assert_eq!(xs(&app), [1.0, 2.0, 2.0]);
+
+    send(&stream, fresh(11, 3.0));
+    app.update();
+    assert_eq!(xs(&app), [3.0, 3.0, 3.0]);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert!(
+        (scene.image_points[0].position.x - cube_to_world([3.0, 0.0, 0.0], scene).x).abs() < 0.001
+    );
+
+    for (id, epoch, revision) in [("other", 1, 11), ("session-1", 2, 11), ("session-1", 1, 10)] {
+        let mut stale = delta(epoch, revision);
+        if let CatalogStreamEvent::Delta {
+            session_id,
+            removals,
+            ..
+        } = &mut stale
+        {
+            *session_id = id.to_owned();
+            removals.push("key-1".to_owned());
+        }
+        send(&stream, stale);
+    }
+    send(&stream, CatalogStreamEvent::Heartbeat);
+    send(&stream, CatalogStreamEvent::Unknown);
+    send(&stream, activity(1, 0, true, Some(0)));
+    app.update();
+    assert_eq!(xs(&app), [3.0, 3.0, 3.0]);
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .last_activity_seq,
+        0
+    );
+}
+
+#[test]
+fn a_changed_loaded_path_uses_the_reset_fallback() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0; 3])]));
+    app.update();
+    let points = app.world().resource::<ExplorerScene>().image_points.clone();
+    let residents: Vec<_> = points
+        .into_iter()
+        .map(|point| make_test_resident(app.world_mut(), point))
+        .collect();
+    let mut event = snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { projection, .. } = &mut event {
+        projection.points[0].path = "replacement.png".to_owned();
+    }
+    send(&stream, event);
+    app.update();
+    for (entity, texture) in residents {
+        assert!(app.world().get_entity(entity).is_err());
+        assert!(!app.world().resource::<Assets<Image>>().contains(texture));
+    }
+    assert_eq!(app.world().resource::<BillboardStats>().pending, 2);
+}
+
+fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    (request, body)
+}
+
+fn reply(socket: &mut TcpStream, status: &str, body: &str) {
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn write_stream(socket: &mut TcpStream, events: &[CatalogStreamEvent], keep_open: bool) {
+    let mut body = String::new();
+    for event in events {
+        body.push_str(&serde_json::to_string(event).unwrap());
+        body.push('\n');
+    }
+    if keep_open {
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{body}", body.len() + 10_000).unwrap();
+    } else {
+        reply(socket, "200 OK", &body);
+    }
+}
+
+fn advance_until(app: &mut App, condition: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update();
+        if condition(app) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "session event did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let (done, handled) = bounded(1);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (route, body) = read_request(&mut stream);
+        assert!(route.starts_with("POST /catalog/stream"));
+        let request: ProjectionRequest = serde_json::from_slice(&body).unwrap();
+        assert!(request.session_id.is_none());
+        assert_eq!(request.stream_epoch, 0);
+        assert_eq!(request.client_capabilities, advertise_capabilities());
+        assert!(request.roots.is_empty());
+        assert!(request.url_catalogs.is_empty());
+        write_stream(&mut stream, &[snapshot(1, 1, &[(1, [0.0; 3])])], true);
+
+        for (status, response) in [
+            (
+                "200 OK",
+                r#"{"panel":{"summary":"HTTP panel","revision":900},"projection":{"points":[],"score_label":"HTTP scores"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"panel":{"error":"Control rejected","revision":901},"projection":{"points":[]}}"#,
+            ),
+            ("409 Conflict", r#"{"error":"Session request conflict"}"#),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (route, body) = read_request(&mut socket);
+            assert!(route.starts_with("POST /projection"));
+            let request: ProjectionRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request.session_id.as_deref(), Some("session-1"));
+            assert_eq!(request.stream_epoch, 1);
+            assert_eq!(request.client_capabilities, advertise_capabilities());
+            assert_eq!(request.activated.as_deref(), Some("record_waypoint"));
+            assert_eq!(
+                request.control_values.get("size"),
+                Some(&spatial_api::ControlValue::Number(4.0))
+            );
+            reply(&mut socket, status, response);
+        }
+        // Keep the stream open until the viewer has handled the responses.
+        handled.recv_timeout(Duration::from_secs(5)).unwrap();
+        writeln!(stream, "{{\"kind\":\"heartbeat\"}}").unwrap();
+    });
+
+    let mut app = session_app();
+    app.world_mut().resource_mut::<ExplorerScene>().client = client.clone();
+    let mut session = session();
+    session.start(client, ProjectionRequest::new(10), None);
+    app.insert_resource(session).add_systems(
+        Update,
+        apply_control_submit_requests.after(poll_session_stream),
+    );
+    advance_until(&mut app, |app| {
+        app.world().resource::<SessionStreamTask>().connected
+    });
+    let projection_generation = app.world().resource::<ExplorerScene>().folder_generation;
+    for expected in [
+        None,
+        Some("Control rejected"),
+        Some("Session request conflict"),
+    ] {
+        let mut controls = app.world_mut().resource_mut::<ControlPanelState>();
+        controls.set_value("size", spatial_api::ControlValue::Number(4.0));
+        controls.submit(Some("record_waypoint".to_owned()));
+        app.update();
+        assert!(app
+            .world()
+            .resource::<SessionStreamTask>()
+            .submission
+            .is_some());
+        advance_until(&mut app, |app| {
+            app.world()
+                .resource::<SessionStreamTask>()
+                .submission
+                .is_none()
+        });
+        let panel = app.world().resource::<ControlPanelState>();
+        assert_eq!(panel.panel().summary, "Stream panel");
+        assert_eq!(panel.error(), expected);
+        let scene = app.world().resource::<ExplorerScene>();
+        assert_eq!(
+            scene.projection.score_label.as_deref(),
+            Some("Stream scores")
+        );
+        assert_eq!(scene.folder_generation, projection_generation);
+        assert_eq!(scene.projection.points.len(), 1);
+    }
+    drop(app);
+    done.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        read_request(&mut first);
+        write_stream(
+            &mut first,
+            &[
+                snapshot(1, 1, &[(1, [0.0; 3])]),
+                activity(1, 9, true, Some(0)),
+            ],
+            false,
+        );
+        drop(first);
+
+        let (mut reconnect, _) = listener.accept().unwrap();
+        let (_, body) = read_request(&mut reconnect);
+        let request: ProjectionRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (request.session_id.as_deref(), request.stream_epoch),
+            (Some("session-1"), 1)
+        );
+        write_stream(
+            &mut reconnect,
+            &[CatalogStreamEvent::SessionExpired {
+                session_id: "session-1".to_owned(),
+                reason: "Expired fixture".to_owned(),
+            }],
+            false,
+        );
+        drop(reconnect);
+
+        let (mut fresh, _) = listener.accept().unwrap();
+        let (_, body) = read_request(&mut fresh);
+        let request: ProjectionRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (request.session_id.as_deref(), request.stream_epoch),
+            (None, 0)
+        );
+        let mut new = snapshot(1, 1, &[(9, [0.0; 3])]);
+        if let CatalogStreamEvent::Snapshot { session_id, .. } = &mut new {
+            *session_id = Some("session-2".to_owned());
+        }
+        write_stream(&mut fresh, &[new], false);
+    });
+    let mut app = session_app();
+    app.world_mut().resource_mut::<ExplorerScene>().client = client.clone();
+    let mut session = session();
+    session.start(client, ProjectionRequest::new(10), None);
+    app.insert_resource(session);
+
+    advance_until(&mut app, |app| {
+        let session = app.world().resource::<SessionStreamTask>();
+        !session.connected && session.frame.is_some()
+    });
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.gpu_policy(mib_bytes(6144)), (0, true));
+    assert_eq!(session.retry, 1);
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<SessionStreamTask>()
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.id == "session-2")
+    });
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.last_activity_seq, 0);
+    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(
+        app.world().resource::<ExplorerScene>().projection.points[0].image_id,
+        9
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn viewport_round_trips_cube_coordinates_and_preserves_coalesced_requests() {
+    let mut scene = test_scene();
+    scene.folders.origin = Vec3::new(10.0, -10.0, 5.0);
+    scene.billboard_world_size = 8.0;
+    let CatalogStreamEvent::Snapshot { projection, .. } =
+        snapshot(2, 3, &[(1, [-5.0; 3]), (2, [1.0, 2.0, 3.0])])
+    else {
+        unreachable!()
+    };
+    scene.projection = *projection;
+    let camera = Transform::from_translation(cube_to_world([1.0, 2.0, 3.0], &scene));
+    let report = ReportedState {
+        frame: SessionFrame {
+            id: "session-1".to_owned(),
+            epoch: 2,
+            coord_revision: 3,
+        },
+        ack: 5,
+        yielded: true,
+        budget: 0,
+        active: true,
+    };
+    let go = viewport_request(report.clone(), &scene, &camera, Vec3::X * 16.0, true);
+    assert_eq!(go.position_cube, [1.0, 2.0, 3.0]);
+    assert_eq!(go.forward, [0.0, 0.0, -1.0]);
+    assert_eq!(go.speed, 2.0);
+    assert_eq!(go.nearest_point_key.as_deref(), Some("key-2"));
+    let mut slot = ViewportSlot::default();
+    slot.replace(go);
+    let mut latest = report;
+    latest.active = false;
+    latest.ack = 6;
+    slot.replace(viewport_request(latest, &scene, &camera, Vec3::ZERO, false));
+    let report = slot.request.unwrap();
+    assert!(report.request_around_camera);
+    assert!(report.active);
+    assert_eq!(
+        (
+            report.yield_ack_seq,
+            report.yielded,
+            report.effective_budget_bytes
+        ),
+        (6, true, 0)
+    );
+}
+
+#[test]
+fn movement_throttles_and_a_stationary_period_requests_work_once() {
+    let mut cadence = ViewportCadence::default();
+    let pose = Transform::default();
+    let ms = Duration::from_millis;
+    assert!(!cadence.update_motion(ms(0), &pose, true, false));
+    assert!(!cadence.dwell_due(ms(399)));
+    assert!(cadence.dwell_due(ms(400)));
+    cadence.dwell_reported = true;
+    assert!(!cadence.dwell_due(ms(500)));
+    assert!(cadence.update_motion(
+        ms(501),
+        &pose.with_rotation(Quat::from_rotation_y(0.5)),
+        true,
+        false
+    ));
+    cadence.last_sent = Some(ms(501));
+    assert!(!cadence.movement_due(ms(750)));
+    assert!(cadence.movement_due(ms(751)));
+    assert!(!cadence.update_motion(ms(800), &pose, false, true));
+    assert!(!cadence.dwell_due(ms(1201)));
+}
+
+#[test]
+fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
+    use spatial_viewer_ui::{ControlBindings, ControlInputState, Input, TypingFocus};
+    let (mut app, _, _) = catalog_app();
+    app.world_mut().resource_mut::<CatalogLoadTask>().stop();
+    let mut session = session();
+    session.accept_frame(SessionFrame {
+        id: "session-1".to_owned(),
+        epoch: 1,
+        coord_revision: 1,
+    });
+    let slot = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
+    session.viewport = Some(ViewportSender(slot.clone()));
+    session.accept_activity("session-1", 1, 1, true, Some(0), None);
+    let menu = PauseMenuState {
+        paused: true,
+        ..default()
+    };
+    app.insert_resource(session)
+        .insert_resource(BillboardControls::new(6144, 0))
+        .insert_resource(menu)
+        .init_resource::<WinitSettings>()
+        .init_resource::<SessionHudState>()
+        .init_resource::<ControlBindings>()
+        .init_resource::<ControlInputState>()
+        .init_resource::<TypingFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(
+            Update,
+            (apply_session_gpu_policy, report_session_viewport).chain(),
+        );
+    app.update();
+
+    let take_report = || slot.0.lock().unwrap().request.take().unwrap();
+    let report = take_report();
+    assert_eq!(
+        (
+            report.yield_ack_seq,
+            report.yielded,
+            report.effective_budget_bytes
+        ),
+        (1, true, 0)
+    );
+    assert!(!report.active);
+    assert!(!report.request_around_camera);
+    let settings = app.world().resource::<WinitSettings>();
+    assert_eq!(
+        settings.focused_mode,
+        UpdateMode::reactive(Duration::from_millis(500))
+    );
+    assert_eq!(
+        app.world().resource::<SessionHudState>().status.as_deref(),
+        Some("GPU yield (shared device)")
+    );
+
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .accept_activity("session-1", 1, 2, false, None, None);
+    app.update();
+    let report = take_report();
+    assert_eq!(
+        (
+            report.yield_ack_seq,
+            report.yielded,
+            report.effective_budget_bytes
+        ),
+        (2, false, mib_bytes(512) as u64)
+    );
+    assert!(!report.active);
+    assert_eq!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        WinitSettings::game().focused_mode
+    );
+    assert!(app.world().resource::<SessionHudState>().status.is_none());
+
+    app.world_mut().resource_mut::<PauseMenuState>().resume();
+    for action in [Action::SessionGenerateHere, Action::ToggleGpuYield] {
+        let chords = app.world().resource::<ControlBindings>().slots(action);
+        let Input::Key(code) = chords[0].unwrap().input else {
+            panic!("expected key");
+        };
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(code);
+        app.update();
+        let report = take_report();
+        assert!(report.active);
+        assert_eq!(
+            report.request_around_camera,
+            action == Action::SessionGenerateHere
+        );
+        assert_eq!(report.yielded, action == Action::ToggleGpuYield);
+    }
+}
+
+#[test]
+fn trajectory_only_delta_replaces_the_overlay_without_rebuilding_the_scene() {
+    use crate::trajectories::{sync_trajectory_overlay, WaypointBead};
+    let mut app = session_app();
+    app.add_systems(Update, sync_trajectory_overlay.after(poll_session_stream));
+    let stream = install_test_stream(&mut app);
+    let path = TrajectoryPath {
+        id: "route".to_owned(),
+        label: None,
+        points: vec![[0.0; 3], [1.0; 3]],
+        active: true,
+        color: None,
+    };
+    let mut initial = snapshot(1, 1, &[(1, [0.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { trajectories, .. } = &mut initial {
+        trajectories.push(path);
+    }
+    send(&stream, initial);
+    app.update();
+    let generation = app.world().resource::<ExplorerScene>().folder_generation;
+    let beads = |app: &mut App| {
+        let world = app.world_mut();
+        world
+            .query_filtered::<Entity, With<WaypointBead>>()
+            .iter(world)
+            .collect::<Vec<_>>()
+    };
+    let initial_beads = beads(&mut app);
+    assert_eq!(initial_beads.len(), 2);
+
+    send(&stream, delta(1, 1));
+    app.update();
+    assert_eq!(beads(&mut app), initial_beads);
+    let mut clear = delta(1, 1);
+    if let CatalogStreamEvent::Delta { trajectories, .. } = &mut clear {
+        *trajectories = Some(Vec::new());
+    }
+    send(&stream, clear);
+    app.update();
+    assert!(beads(&mut app).is_empty());
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.folder_generation, generation);
+    assert_eq!(
+        scene.projection.score_label.as_deref(),
+        Some("Stream scores")
+    );
+}
+
+#[test]
+fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies_yield() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+
+    // Epoch 1 yields to 0 MiB while local GPU work runs.
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    send(&stream, activity(1, 1, true, Some(0)));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (0, true)
+    );
+
+    // Transport disconnect holds the lowered ceiling until a new epoch connects.
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .connected = false;
+    app.world_mut()
+        .resource_mut::<StartMenuState>()
+        .set_status("Session disconnected, reconnecting");
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (0, true)
+    );
+
+    // Epoch 2 reconnects after the server finished work (no Activity follows):
+    // server-driven yield clears back to the 512 MiB safe ceiling, and status resets.
+    send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
+    send(
+        &stream,
+        CatalogStreamEvent::Progress {
+            message: "Post-connect progress".to_owned(),
+        },
+    );
+    app.update();
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.connection_status, None);
+    assert_eq!(
+        app.world().resource::<StartMenuState>().status,
+        "Session connected."
+    );
+
+    // Epoch 3 reconnects while the server is still busy: snapshot + Activity(seq=1)
+    // arrive together and re-apply the lowered ceiling in the same update.
+    send(&stream, snapshot(3, 1, &[(1, [0.0; 3])]));
+    send(&stream, activity(3, 1, true, Some(128)));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (mib_bytes(128), true)
+    );
+}

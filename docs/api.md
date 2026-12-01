@@ -244,7 +244,10 @@ reserved in `POST /viewport`'s `yield_ack_seq` to mean no acknowledgement yet).
 `busy_local_gpu` signals work on a local GPU, and `local_gpu_shared` indicates
 that the viewer also uses that GPU. Optional `evict_to_mib` requests a temporary
 texture budget in MiB. `active_jobs` is the number of jobs in progress, and
-optional `message` is display text.
+optional `message` is display text. When a new stream epoch opens while local
+GPU work is still active, the server sends an `activity` event immediately after
+the initial resync `snapshot`; otherwise the viewer clears server-driven yield
+and restores its normal session ceiling.
 
 `POST /viewport` sends a JSON report and expects `204 No Content` (or any 2xx
 response, with optional body ignored) when accepted or silently discarded as
@@ -263,6 +266,21 @@ and `coord_revision`, plus the following fields.
 | `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
 | `yielded` | Whether the viewer is currently yielding GPU resources |
 | `effective_budget_bytes` | Current effective viewer texture budget in bytes |
+
+The viewer opens a rootless session on startup when the server offers it.
+The Billboards panel keeps its own texture budget. In session mode, the
+viewer also caps it at `--session-vram-budget-mib` (512 MiB by default).
+A shared-device activity request can temporarily lower this ceiling to zero.
+The viewer reports its actual ceiling and acknowledges the request after
+poster decodes have drained and the resident cache fits. A disconnected
+stream keeps the last enforced ceiling while it reconnects.
+
+The viewer reports camera motion at most four times per second. It requests
+work around the camera once per stationary period after 400 ms, or
+immediately when the **Request work around the camera** action is pressed
+(`G` by default). Session bindings also include manual GPU yield (`Y`),
+waypoint playback (`T`), next and previous waypoint (`.` and `,`), and
+waypoint recording (`B`) when the panel offers a `record_waypoint` control.
 
 The [v1 wire fixtures](fixtures/v1/wire/) include both finite and session
 payloads.

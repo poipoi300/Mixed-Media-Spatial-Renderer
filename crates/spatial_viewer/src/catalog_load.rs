@@ -1,7 +1,7 @@
 //! Loading a catalog and turning it into the live scene.
 //!
 //! A load runs on a background thread that streams NDJSON snapshots from the
-//! Python API; each snapshot is a complete view of everything discovered so
+//! API; each snapshot is a complete view of everything discovered so
 //! far, so coordinates move as dimension extents grow. Whatever can be
 //! derived without ECS or asset access (bounds, billboard points, the point
 //! cloud partition, the pending spatial index) is computed off-thread in
@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use spatial_api::{CatalogStreamEvent, ControlPanel, ProjectionPage, UrlCatalog};
+use bevy::winit::{EventLoopProxyWrapper, WakeUp};
+use spatial_api::{CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, UrlCatalog};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
@@ -48,6 +49,7 @@ use crate::image_loading::{
 use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState};
 use crate::point_cloud::{PointCloud, PointCloudLayout, PointCloudPoint, ViewBounds};
 use crate::scores::scored_point_color;
+use crate::session_stream::SessionStreamTask;
 use crate::{
     axis_label, billboard_axis_labels, drop_in_background, initial_camera_distance,
     navigation_speed, place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
@@ -247,7 +249,7 @@ impl CatalogLoadTask {
 /// the load.
 pub(crate) fn prepare_loaded_catalog(
     sender: &std::sync::mpsc::SyncSender<Result<PreparedProjection, String>>,
-    stable_positions: &mut HashMap<usize, [f32; 3]>,
+    stable_positions: &mut StablePositions,
     mut loaded: LoadedCatalog,
     input: &FolderLayoutInput,
 ) -> bool {
@@ -301,15 +303,16 @@ pub(crate) struct LastPickedFolder(pub Option<String>);
 pub(crate) struct RestoredCatalog {
     pub roots: Vec<String>,
     pub url_catalogs: Vec<UrlCatalog>,
+    pub rootless_started: bool,
 }
 
 /// Bundled so `poll_catalog_load_task` stays within Bevy's supported
 /// system-function parameter arity.
 #[derive(SystemParam)]
 pub(crate) struct CatalogMenuState<'w> {
-    start_menu: ResMut<'w, StartMenuState>,
-    pause_menu: ResMut<'w, PauseMenuState>,
-    initial_player_placement: ResMut<'w, InitialPlayerPlacement>,
+    pub(crate) start_menu: ResMut<'w, StartMenuState>,
+    pub(crate) pause_menu: ResMut<'w, PauseMenuState>,
+    pub(crate) initial_player_placement: ResMut<'w, InitialPlayerPlacement>,
 }
 
 /// Billboards with what a relayout moves them by: where and how large they
@@ -343,9 +346,9 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
 /// parameter arity.
 #[derive(SystemParam)]
 pub(crate) struct SceneReloadAssets<'w> {
-    meshes: ResMut<'w, Assets<Mesh>>,
-    materials: ResMut<'w, Assets<StandardMaterial>>,
-    images: ResMut<'w, Assets<Image>>,
+    pub(crate) meshes: ResMut<'w, Assets<Mesh>>,
+    pub(crate) materials: ResMut<'w, Assets<StandardMaterial>>,
+    pub(crate) images: ResMut<'w, Assets<Image>>,
 }
 
 pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCloudPoint> {
@@ -368,6 +371,13 @@ pub(crate) fn restore_last_catalog(
     mut start_menu: ResMut<StartMenuState>,
     mut pause_menu: ResMut<PauseMenuState>,
 ) {
+    if start_menu.rootless {
+        if !restored.rootless_started {
+            restored.rootless_started = true;
+            start_menu.request_load();
+        }
+        return;
+    }
     if restored.roots.is_empty() && restored.url_catalogs.is_empty() {
         return;
     }
@@ -396,12 +406,17 @@ pub(crate) fn handle_start_menu_requests(
     last_folder: Res<LastPickedFolder>,
     view_settings: Res<ViewSettings>,
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
+    mut session: Option<ResMut<SessionStreamTask>>,
+    proxy: Option<Res<EventLoopProxyWrapper<WakeUp>>>,
 ) {
     if start_menu.take_use_current_request() {
         pause_menu.back();
     }
 
     if start_menu.take_stop_load_request() && start_menu.loading {
+        if let Some(session) = session.as_deref_mut() {
+            session.stop();
+        }
         catalog_load_task.stop();
         start_menu.loading = false;
         start_menu.set_status("Loading stopped; what arrived so far stays.");
@@ -447,7 +462,6 @@ pub(crate) fn handle_start_menu_requests(
 
     // Catalog reload + projection are blocking HTTP calls that can take
     // seconds; running them inline froze the whole app on "Load selected".
-    let (sender, receiver) = sync_channel(1);
     let client = scene.client.clone();
     // A fresh load starts from whatever controls the panel currently holds,
     // so reloading a catalog keeps the view the user set up.
@@ -456,6 +470,13 @@ pub(crate) fn handle_start_menu_requests(
         .with_roots(start_menu.roots.clone())
         .with_url_catalogs(start_menu.url_catalogs.clone())
         .with_controls(controls.values().clone(), None);
+    if let Some(session) = session.as_deref_mut() {
+        session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
+        start_menu.loading = true;
+        start_menu.set_status("Connecting to session...");
+        return;
+    }
+    let (sender, receiver) = sync_channel(1);
     // A catalog opens with every folder closed, arranged as the user left
     // this view.
     folder_view.reset();
@@ -683,6 +704,9 @@ pub(crate) fn poll_catalog_load_task(
             };
             let complete = loaded.complete;
             let roots = loaded.roots.clone();
+            catalog_load_task
+                .arrangement()
+                .index_points(&loaded.projection, false);
             apply_projection_to_scene(
                 &mut commands,
                 &mut scene,
@@ -757,7 +781,12 @@ pub(crate) fn projection_preserves_billboards(
         .collect();
     previous.points.iter().all(|point| {
         next_by_id.get(&point.image_id).is_some_and(|next| {
-            point.path == next.path && point.coordinate_labels == next.coordinate_labels
+            let promotes_placeholder = (point.path.is_empty()
+                || point.status != PointStatus::Ready)
+                && next.status == PointStatus::Ready
+                && !next.path.is_empty();
+            promotes_placeholder
+                || (point.path == next.path && point.coordinate_labels == next.coordinate_labels)
         })
     })
 }
@@ -798,17 +827,34 @@ fn projection_updates_scores(previous: &ProjectionPage, next: &ProjectionPage) -
 /// Grouped images are laid out by the viewer from their group's slot, which
 /// a newly discovered value can shift: pinning them would stack two groups
 /// in one slot. They move instead, springing to their new places.
+#[derive(Hash, Eq, PartialEq)]
+pub(crate) enum StreamPointIdentity {
+    Key(String),
+    Id(usize),
+}
+
+impl StreamPointIdentity {
+    pub(crate) fn of(point: &spatial_api::ProjectionPoint) -> Self {
+        match &point.point_key {
+            Some(key) => Self::Key(key.clone()),
+            None => Self::Id(point.image_id),
+        }
+    }
+}
+
+pub(crate) type StablePositions = HashMap<StreamPointIdentity, [f32; 3]>;
+
 pub(crate) fn stabilize_streamed_projection_positions(
     projection: &mut ProjectionPage,
-    stable_positions: &mut HashMap<usize, [f32; 3]>,
+    stable_positions: &mut StablePositions,
 ) {
     for point in &mut projection.points {
-        if point.group.is_some() {
-            continue;
+        let identity = StreamPointIdentity::of(point);
+        if point.group.is_some() || point.status != PointStatus::Ready || point.mutable_position {
+            stable_positions.remove(&identity);
+        } else {
+            point.position = *stable_positions.entry(identity).or_insert(point.position);
         }
-        point.position = *stable_positions
-            .entry(point.image_id)
-            .or_insert(point.position);
     }
 }
 
@@ -836,13 +882,6 @@ pub(crate) fn apply_projection_to_scene(
     reset_billboards: bool,
     player_placement: Option<PlayerPlacement>,
 ) {
-    if reset_billboards {
-        for (entity, billboard) in scene_queries.billboards.iter() {
-            billboard.remove_assets(images, materials);
-            commands.entity(entity).despawn_recursive();
-        }
-    }
-
     let PreparedProjection {
         panel,
         projection,
@@ -867,7 +906,17 @@ pub(crate) fn apply_projection_to_scene(
     *gizmo_labels = AxisGizmoLabels {
         dimension_labels: axis_labels.clone(),
     };
+    let retired = if reset_billboards {
+        None
+    } else {
+        loading_state.update_points(image_points.clone())
+    };
+    let reset_billboards = retired.is_none();
     if reset_billboards {
+        for (entity, billboard) in scene_queries.billboards.iter() {
+            billboard.remove_assets(images, materials);
+            commands.entity(entity).despawn_recursive();
+        }
         *view_bounds = ViewBounds::default();
         loading_state.clear_staged_uploads(images, materials);
         loading_state.reset_with_pending(
@@ -876,18 +925,17 @@ pub(crate) fn apply_projection_to_scene(
             scene.image_concurrency,
             billboard_controls.max_texture_side,
         );
-    } else {
+    } else if let Some(retired) = retired {
         drop_in_background(pending_index);
-        // `projection_preserves_billboards` already vetted every identity.
-        let retired = loading_state
-            .update_points(image_points.clone())
-            .expect("a preserving snapshot keeps every billboard's identity");
         for billboard in retired {
             // Back into the folder that now hides it, from the size it is
             // drawn at, grown or part way through a move.
-            let target = folders
-                .folder_of(billboard.image_id)
-                .map_or(billboard.position, |folder| folder.center);
+            let Some(folder) = folders.folder_of(billboard.image_id) else {
+                billboard.surface_assets.remove(images, materials);
+                commands.entity(billboard.entity).despawn_recursive();
+                continue;
+            };
+            let target = folder.center;
             let drawn_scale = scene_queries
                 .billboard_motion
                 .get(billboard.entity)
@@ -946,6 +994,8 @@ pub(crate) fn apply_projection_to_scene(
     scene.axis_labels = axis_labels;
     commands.insert_resource(billboard_axis_labels(&projection.axis_labels));
     drop_in_background(std::mem::replace(&mut scene.projection, projection));
+    controls.projected_points = scene.projection.points.len();
+    controls.projected_total = scene.projection.total;
     if let Some(panel) = panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
         // A `--control` naming something this server does not publish would
@@ -1030,7 +1080,12 @@ pub(crate) fn apply_control_submit_requests(
     start_menu: Res<StartMenuState>,
     mut task: ResMut<CatalogLoadTask>,
     mut arrangements: ResMut<ArrangementStore>,
+    mut session: Option<ResMut<SessionStreamTask>>,
 ) {
+    if let Some(session) = session.as_deref_mut() {
+        session.poll_control_submissions(&scene, &mut controls);
+        return;
+    }
     // Keep only the newest submission and at most one request in flight, so
     // holding down a button cannot queue a backlog of reprojections.
     if let Some(submit) = controls.take_pending_submit() {
@@ -1163,7 +1218,7 @@ fn catalog_load_status(shown: usize, total: usize, complete: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1185,7 +1240,7 @@ mod tests {
     use spatial_viewer_ui::BillboardFacingSettings;
     use std::sync::mpsc::sync_channel;
 
-    fn test_snapshot(points: &[(usize, [f32; 3])], complete: bool) -> LoadedCatalog {
+    pub(crate) fn test_snapshot(points: &[(usize, [f32; 3])], complete: bool) -> LoadedCatalog {
         let mut projection = test_scene().projection;
         projection.points = points
             .iter()
@@ -1217,7 +1272,7 @@ mod tests {
 
     /// Everything `poll_catalog_load_task` and `apply_folder_changes` read,
     /// with a camera and a load task fed by the returned sender.
-    fn catalog_app() -> (
+    pub(crate) fn catalog_app() -> (
         App,
         Entity,
         std::sync::mpsc::SyncSender<Result<PreparedProjection, String>>,

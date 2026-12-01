@@ -2042,6 +2042,8 @@ mod tests {
         let points = vec![
             BillboardPoint {
                 image_id: 42,
+                point_key: None,
+                status: spatial_api::PointStatus::Ready,
                 path: "".into(),
                 position: Vec3::ZERO,
                 scale: 1.0,
@@ -2054,6 +2056,8 @@ mod tests {
             },
             BillboardPoint {
                 image_id: 7,
+                point_key: None,
+                status: spatial_api::PointStatus::Ready,
                 path: "".into(),
                 position: Vec3::ONE,
                 scale: 1.0,

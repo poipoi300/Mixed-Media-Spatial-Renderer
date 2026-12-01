@@ -2,7 +2,10 @@ use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -13,6 +16,8 @@ use spatial_viewer_ui::{
     BillboardCacheChurn, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
     BillboardStats, NavigationSettings, PauseMenuState,
 };
+
+use spatial_api::PointStatus;
 
 use crate::{
     axis_gizmo::{render_label_text_with_shadow, LabelShadow, LabelTextLine, AXIS_TEXT_COLORS},
@@ -177,6 +182,8 @@ impl BillboardSurfaceAssets {
 #[derive(Clone)]
 pub struct BillboardPoint {
     pub image_id: usize,
+    pub point_key: Option<Arc<str>>,
+    pub status: PointStatus,
     pub path: Arc<str>,
     pub position: Vec3,
     /// Size relative to a full billboard: below 1 for the small previews a
@@ -207,7 +214,7 @@ const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 3800;
 
 impl BillboardPoint {
     pub fn is_decodable(&self) -> bool {
-        !self.path.is_empty() && !self.is_query
+        self.status == PointStatus::Ready && !self.path.is_empty() && !self.is_query
     }
 
     /// VRAM this point's texture will occupy once resident.
@@ -250,14 +257,13 @@ pub struct BillboardLabelFont(pub Option<FontArc>);
 pub struct BillboardCoordinateLabel;
 
 #[derive(Component)]
-pub(crate) struct BillboardCoordinateLabelReady;
+pub(crate) struct BillboardCoordinateLabelReady([Option<Arc<str>>; 3]);
 
 /// A billboard whose point left the scene, handed back to the caller of
 /// [`ImageLoadingState::update_points`], which owns taking it off screen.
 pub struct RetiredBillboard {
     pub image_id: usize,
     pub entity: Entity,
-    pub position: Vec3,
     pub scale: f32,
     pub surface_assets: BillboardSurfaceAssets,
 }
@@ -271,8 +277,12 @@ pub struct ImageLoadingState {
     points_revision: u64,
     in_flight: HashMap<usize, InFlightLoad>,
     loaded: HashMap<usize, LoadedBillboardRecord>,
-    failed: HashSet<usize>,
+    failed: HashMap<usize, Arc<str>>,
     completed: CompletedWork<ImageLoadResult>,
+    decode_workers: Arc<AtomicUsize>,
+    effective_budget_override: Option<usize>,
+    gpu_yield: bool,
+    budget_draining: bool,
     /// VRAM ceiling for resident billboard textures, from the Billboards
     /// panel slider. Replaces a count cap: images differ ~100x in size, so a
     /// count cannot bound the memory that actually runs out.
@@ -332,7 +342,7 @@ struct ImageLoadResult {
     /// Set when the worker stopped early because the load was cancelled. The
     /// receiving system drops such results without recording a failure: the
     /// image did not fail to decode, it simply stopped being wanted.
-    cancelled: bool,
+    cancel: CancelToken,
     /// Set once the surface has been uploaded, which happens in a single
     /// step: unlike the tile grid this replaced, there is no partial state
     /// to carry across frames.
@@ -507,8 +517,12 @@ impl ImageLoadingState {
             points_revision: 0,
             in_flight: HashMap::new(),
             loaded: HashMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             completed: CompletedWork::default(),
+            decode_workers: Arc::default(),
+            effective_budget_override: None,
+            gpu_yield: false,
+            budget_draining: false,
             texture_budget_bytes,
             max_in_flight: max_in_flight.max(1),
             sample_seed: 0,
@@ -545,7 +559,9 @@ impl ImageLoadingState {
         self.failed.clear();
         self.evicted_ids.clear();
         self.completed = CompletedWork::default();
-        self.texture_budget_bytes = texture_budget_bytes;
+        self.texture_budget_bytes = self
+            .effective_budget_override
+            .unwrap_or(texture_budget_bytes);
         self.max_in_flight = max_in_flight.max(1);
         self.last_reported_completed = 0;
         self.last_upload_count = 0;
@@ -582,19 +598,15 @@ impl ImageLoadingState {
             }
         }
 
-        let identity_changed = |point: &BillboardPoint| {
-            points_by_id
-                .get(&point.image_id)
-                .is_some_and(|next| next.is_decodable() && next.path != point.path)
+        let has_changed_path = |point: &BillboardPoint| {
+            points_by_id.get(&point.image_id).is_some_and(|next| {
+                next.point_key == point.point_key && next.is_decodable() && next.path != point.path
+            })
         };
         if self
             .loaded
             .values()
-            .any(|record| identity_changed(&record.point))
-            || self
-                .in_flight
-                .values()
-                .any(|load| identity_changed(&load.point))
+            .any(|record| has_changed_path(&record.point))
         {
             return None;
         }
@@ -602,8 +614,13 @@ impl ImageLoadingState {
         self.any_scored = points_by_id.values().any(|point| point.score.is_some());
         points_by_id.retain(|_, point| point.is_decodable());
 
-        self.in_flight.retain(|image_id, load| {
-            let kept = points_by_id.contains_key(image_id);
+        let same_media = |point: &BillboardPoint| {
+            points_by_id
+                .get(&point.image_id)
+                .is_some_and(|next| next.point_key == point.point_key && next.path == point.path)
+        };
+        self.in_flight.retain(|_, load| {
+            let kept = same_media(&load.point);
             if !kept {
                 load.cancel.cancel();
             }
@@ -611,9 +628,9 @@ impl ImageLoadingState {
         });
         let gone: Vec<usize> = self
             .loaded
-            .keys()
-            .filter(|image_id| !points_by_id.contains_key(image_id))
-            .copied()
+            .values()
+            .filter(|record| !same_media(&record.point))
+            .map(|record| record.point.image_id)
             .collect();
         let retired = gone
             .into_iter()
@@ -621,7 +638,6 @@ impl ImageLoadingState {
             .map(|record| RetiredBillboard {
                 image_id: record.point.image_id,
                 entity: record.entity,
-                position: record.point.position,
                 scale: record.point.scale,
                 surface_assets: record.surface_assets,
             })
@@ -644,22 +660,44 @@ impl ImageLoadingState {
             points_by_id.remove(image_id);
         }
 
-        self.failed
-            .retain(|image_id| points_by_id.contains_key(image_id));
+        self.failed.retain(|image_id, path| {
+            points_by_id
+                .get(image_id)
+                .is_some_and(|point| point.path == *path)
+        });
         self.pending = SpatialPendingIndex::new(
             points_by_id
                 .into_values()
-                .filter(|point| !self.failed.contains(&point.image_id))
+                .filter(|point| !self.failed.contains_key(&point.image_id))
                 .collect(),
         );
         Some(retired)
+    }
+
+    fn discard_decode(
+        &mut self,
+        result: ImageLoadResult,
+        images: &mut Assets<Image>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        remove_uploaded_billboard_surface(&result.uploaded_surface, images, materials);
+        let id = result.point.image_id;
+        if self
+            .in_flight
+            .get(&id)
+            .is_some_and(|load| load.cancel.same_work(&result.cancel))
+        {
+            if let Some(load) = self.in_flight.remove(&id) {
+                self.return_to_pending(load.point);
+            }
+        }
     }
 
     fn return_to_pending(&mut self, point: BillboardPoint) {
         if !point.is_decodable()
             || self.loaded.contains_key(&point.image_id)
             || self.in_flight.contains_key(&point.image_id)
-            || self.failed.contains(&point.image_id)
+            || self.failed.contains_key(&point.image_id)
         {
             return;
         }
@@ -754,10 +792,54 @@ impl ImageLoadingState {
     }
 
     fn cache_over_limit(&self) -> bool {
-        // Never evict the last resident billboard: a budget smaller than one
-        // image would otherwise evict everything and re-decode forever,
-        // showing an empty view instead of one image.
-        self.loaded.len() > 1 && self.committed_texture_bytes() > self.texture_budget_bytes
+        // Finite catalogs keep one image even when it exceeds the slider.
+        if self.loaded.len() <= 1
+            && self.effective_budget_override.is_none()
+            && self.texture_budget_bytes != 0
+        {
+            return false;
+        }
+        let bytes = if self.uploads_paused() {
+            self.loaded
+                .values()
+                .map(|record| record.point.texture_bytes(self.texture_format))
+                .sum()
+        } else {
+            self.committed_texture_bytes()
+        };
+        bytes > self.texture_budget_bytes
+    }
+
+    pub(crate) fn set_session_gpu_policy(&mut self, budget: usize, yielding: bool) {
+        let paused_before = self.uploads_paused();
+        self.budget_draining = self
+            .effective_budget_override
+            .is_some_and(|previous| budget < previous)
+            || (self.budget_draining && !self.yield_complete());
+        self.effective_budget_override = Some(budget);
+        self.texture_budget_bytes = budget;
+        self.gpu_yield = yielding;
+        if self.uploads_paused() && !paused_before {
+            for load in self.in_flight.values_mut() {
+                load.cancel.cancel();
+                load.reserved_victims.clear();
+            }
+        }
+    }
+
+    pub(crate) fn uploads_paused(&self) -> bool {
+        self.gpu_yield || self.budget_draining
+    }
+
+    pub(crate) fn effective_texture_budget_bytes(&self) -> usize {
+        self.texture_budget_bytes
+    }
+
+    pub(crate) fn yield_complete(&self) -> bool {
+        self.in_flight.is_empty()
+            && self.decode_workers.load(AtomicOrdering::Acquire) == 0
+            && self.completed.is_empty()
+            && !self.cache_over_limit()
     }
 
     /// Cancels in-flight decodes for points the camera can no longer reach,
@@ -911,12 +993,19 @@ pub fn schedule_image_loads(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cloud: ResMut<PointCloud>,
 ) {
-    if pause_menu.paused {
+    if pause_menu.paused && state.effective_budget_override.is_none() {
         return;
     }
-
     state.texture_format = texture_encoding.format;
-    state.texture_budget_bytes = controls.texture_budget_bytes();
+    state.texture_budget_bytes = state
+        .effective_budget_override
+        .unwrap_or_else(|| controls.texture_budget_bytes());
+    if pause_menu.paused
+        && !state.uploads_paused()
+        && !(state.effective_budget_override.is_some() && state.cache_over_limit())
+    {
+        return;
+    }
 
     let view = scheduling_view(camera_query.get_single().ok(), &navigation);
 
@@ -939,6 +1028,10 @@ pub fn schedule_image_loads(
         &mut cloud,
         valuation,
     );
+
+    if pause_menu.paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
+        return;
+    }
 
     // Fill every free worker from ONE weighted sample over all candidates.
     //
@@ -1084,6 +1177,12 @@ pub fn receive_image_loads(
 ) {
     state.last_upload_count = 0;
     state.last_upload_bytes = 0;
+    if state.uploads_paused() || state.texture_budget_bytes == 0 {
+        while let Some(completed) = state.completed.pop_front() {
+            state.discard_decode(completed, &mut images, &mut materials);
+        }
+        return;
+    }
     if pause_menu.paused {
         return;
     }
@@ -1123,22 +1222,16 @@ pub fn receive_image_loads(
             state.encode_tally.add(&tally);
         }
 
-        // A cancelled decode stopped early on purpose: drop it without
-        // recording a failure, and let the point become schedulable again so
-        // a later pass can decode it at whatever quality it needs then.
-        if completed.cancelled {
-            if let Some(in_flight) = state.in_flight.remove(&completed.point.image_id) {
-                remove_uploaded_billboard_surface(
-                    &completed.uploaded_surface,
-                    &mut images,
-                    &mut materials,
-                );
-                state.return_to_pending(in_flight.point);
-            }
+        if completed.cancel.is_cancelled() {
+            state.discard_decode(completed, &mut images, &mut materials);
             continue;
         }
 
-        let Some(in_flight) = state.in_flight.get(&completed.point.image_id) else {
+        let Some(in_flight) = state
+            .in_flight
+            .get(&completed.point.image_id)
+            .filter(|load| load.cancel.same_work(&completed.cancel))
+        else {
             remove_uploaded_billboard_surface(
                 &completed.uploaded_surface,
                 &mut images,
@@ -1317,7 +1410,7 @@ pub fn receive_image_loads(
                     &mut images,
                     &mut materials,
                 );
-                state.failed.insert(point.image_id);
+                state.failed.insert(point.image_id, point.path.clone());
                 eprintln!("Failed to load image {}: {error}", point.image_id);
             }
         }
@@ -1367,12 +1460,13 @@ pub fn spawn_visible_coordinate_labels(
     label_font: Res<BillboardLabelFont>,
     axis_labels: Res<BillboardAxisLabels>,
     billboard_world_size: Res<BillboardWorldSize>,
-    ready: Query<(), With<BillboardCoordinateLabelReady>>,
+    ready: Query<(&BillboardCoordinateLabelReady, Option<&Children>)>,
+    labels: Query<(), With<BillboardCoordinateLabel>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if !controls.show_coordinates {
+    if !controls.show_coordinates || state.uploads_paused() {
         return;
     }
     let Some(font) = label_font.0.as_ref() else {
@@ -1382,7 +1476,11 @@ pub fn spawn_visible_coordinate_labels(
     let candidates = state
         .loaded
         .values()
-        .filter(|record| ready.get(record.entity).is_err())
+        .filter(|record| {
+            ready.get(record.entity).map_or(true, |(cached, _)| {
+                cached.0 != record.point.coordinate_labels
+            })
+        })
         .take(BILLBOARD_COORDINATE_LABEL_SPAWNS_PER_FRAME)
         .map(|record| {
             (
@@ -1393,10 +1491,17 @@ pub fn spawn_visible_coordinate_labels(
         })
         .collect::<Vec<_>>();
     for (entity, coordinate_labels, visible) in candidates {
+        if let Ok((_, Some(children))) = ready.get(entity) {
+            for &child in children {
+                if labels.get(child).is_ok() {
+                    commands.entity(child).despawn_recursive();
+                }
+            }
+        }
+        let lines = coordinate_label_lines(&axis_labels.0, &coordinate_labels);
         commands
             .entity(entity)
-            .insert(BillboardCoordinateLabelReady);
-        let lines = coordinate_label_lines(&axis_labels.0, &coordinate_labels);
+            .insert(BillboardCoordinateLabelReady(coordinate_labels));
         spawn_coordinate_label(
             &mut commands,
             &mut meshes,
@@ -1737,11 +1842,15 @@ fn start_image_load(
 
     let texture_format = state.texture_format;
     let completed = state.completed.clone();
+    let workers = state.decode_workers.clone();
+    workers.fetch_add(1, AtomicOrdering::Relaxed);
     spawn_background(move || {
         let outcome = decode_billboard_image(&point, texture_limit, video_still_seconds, &cancel);
-        let cancelled = cancel.is_cancelled();
         let result = match outcome {
-            Ok(decoded) => Ok(encode_billboard_surface(&decoded, texture_format)),
+            Ok(decoded) if !cancel.is_cancelled() => {
+                Ok(encode_billboard_surface(&decoded, texture_format))
+            }
+            Ok(_) => Err("Decode cancelled".to_owned()),
             Err(error) => Err(error.to_string()),
         };
         let encode_tally = result
@@ -1754,9 +1863,10 @@ fn start_image_load(
             encode_tally,
             encode_tally_counted: false,
             result,
-            cancelled,
+            cancel,
             uploaded_surface: None,
         });
+        workers.fetch_sub(1, AtomicOrdering::Release);
     });
 }
 
@@ -2527,6 +2637,44 @@ fn axis_vector(axis: BillboardFacingAxis) -> Vec3 {
 }
 
 #[cfg(test)]
+pub(crate) fn make_test_resident(
+    world: &mut World,
+    point: BillboardPoint,
+) -> (Entity, AssetId<Image>) {
+    let texture = world.resource_mut::<Assets<Image>>().add(Image::default());
+    let assets = BillboardSurfaceAssets {
+        texture_handle: Some(texture.clone()),
+        ..default()
+    };
+    let entity = world
+        .spawn((
+            Transform::from_translation(point.position).with_scale(Vec3::splat(point.scale)),
+            MediaBillboard {
+                image_id: point.image_id,
+                path: point.path.clone(),
+                is_video: false,
+                duration_seconds: None,
+                source_size: point.source_size,
+                texture_side: 64,
+                surface_assets: assets.clone(),
+            },
+        ))
+        .id();
+    let mut state = world.resource_mut::<ImageLoadingState>();
+    state.loaded.insert(
+        point.image_id,
+        LoadedBillboardRecord {
+            point,
+            entity,
+            texture_side: 64,
+            texture_limit: 64,
+            surface_assets: assets,
+        },
+    );
+    (entity, texture.id())
+}
+
+#[cfg(test)]
 mod tests {
     use spatial_viewer_ui::PlaybackSettings;
 
@@ -2730,6 +2878,8 @@ mod tests {
     fn test_point(image_id: usize, position: Vec3) -> BillboardPoint {
         BillboardPoint {
             image_id,
+            point_key: None,
+            status: PointStatus::Ready,
             path: format!("image-{image_id}.png").into(),
             position,
             scale: 1.0,
@@ -3502,6 +3652,143 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_have_distinct_colors_and_promote_after_previously_failing() {
+        let mut point = test_point(1, Vec3::ZERO);
+        point.point_key = Some("point".into());
+        let mut state = ImageLoadingState::new(vec![point.clone()], 16, 1, 0);
+        state.failed.insert(point.image_id, point.path.clone());
+        let mut colors = Vec::new();
+        for status in [
+            PointStatus::Unexplored,
+            PointStatus::Queued,
+            PointStatus::Generating,
+            PointStatus::Failed,
+            PointStatus::Unknown,
+        ] {
+            point.status = status;
+            assert!(!point.is_decodable());
+            assert!(state.update_points(vec![point.clone()]).unwrap().is_empty());
+            assert!(state.pending.is_empty());
+            let color = crate::scores::scored_point_color(&point, 1.0);
+            assert!(!colors.contains(&color));
+            colors.push(color);
+        }
+        point.status = PointStatus::Ready;
+        assert!(state.update_points(vec![point]).unwrap().is_empty());
+        assert!(state.failed.is_empty());
+        assert_eq!(state.pending.ids, HashSet::from([1]));
+    }
+
+    #[test]
+    fn paused_yield_drains_decodes_and_evicts_only_the_requested_shortfall() {
+        let mut app = App::new();
+        let controls = BillboardControls::new(6144, 0);
+        let pause_menu = PauseMenuState {
+            paused: true,
+            ..default()
+        };
+        app.insert_resource(ImageLoadingState::new(Vec::new(), 512 * 1024 * 1024, 2, 0))
+            .insert_resource(controls)
+            .insert_resource(pause_menu)
+            .insert_resource(BillboardMesh(Handle::default()))
+            .insert_resource(BillboardWorldSize(1.0))
+            .insert_resource(NavigationSettings::new(4.0, 10.0))
+            .insert_resource(DecodeBudget::new(2))
+            .insert_resource(MediaSettings::in_memory())
+            .init_resource::<ViewBounds>()
+            .init_resource::<BillboardTextureEncoding>()
+            .init_resource::<VideoControlsState>()
+            .init_resource::<PlaybackSettings>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<PointCloud>()
+            .add_systems(Update, (schedule_image_loads, receive_image_loads).chain());
+        let point = sized_point(1, Vec3::Z, 256);
+        let sibling = sized_point(2, Vec3::Z * 3.0, 256);
+        let (first, _) = make_test_resident(app.world_mut(), point.clone());
+        let (second, _) = make_test_resident(app.world_mut(), sibling);
+        let incoming = test_point(3, Vec3::Z * 4.0);
+        let cancel = CancelToken::new();
+        let staged = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let staged_id = staged.id();
+        let staged_material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let mut state = app.world_mut().resource_mut::<ImageLoadingState>();
+        state.in_flight.insert(
+            3,
+            InFlightLoad {
+                point: incoming.clone(),
+                texture_limit: 0,
+                cancel: cancel.clone(),
+                reserved_victims: vec![1],
+            },
+        );
+        state.completed.push(ImageLoadResult {
+            point: incoming,
+            texture_limit: 0,
+            cancel: cancel.clone(),
+            encode_tally: SurfaceEncodeTally::default(),
+            encode_tally_counted: false,
+            result: Err("Cancelled".to_owned()),
+            uploaded_surface: Some(UploadedBillboardSurface {
+                layout: BillboardSurfaceLayout {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                texture_handle: staged,
+                material_handle: staged_material,
+            }),
+        });
+        let single = point.texture_bytes(state.texture_format);
+        state.set_session_gpu_policy(single, true);
+        assert!(cancel.is_cancelled());
+        assert!(!state.yield_complete());
+        app.update();
+
+        let state = app.world().resource::<ImageLoadingState>();
+        assert!(state.yield_complete());
+        assert_eq!(state.in_flight_count(), 0);
+        assert_eq!(state.loaded.len(), 1);
+        assert_eq!(state.committed_texture_bytes(), single);
+        assert!(state.pending.ids.contains(&3));
+        assert!(!app.world().resource::<Assets<Image>>().contains(staged_id));
+        assert_eq!(
+            [first, second]
+                .into_iter()
+                .filter(|&e| app.world().get_entity(e).is_ok())
+                .count(),
+            1
+        );
+
+        app.world_mut()
+            .resource_mut::<ImageLoadingState>()
+            .set_session_gpu_policy(0, true);
+        app.update();
+        let state = app.world().resource::<ImageLoadingState>();
+        assert!(state.yield_complete());
+        assert_eq!(state.loaded.len(), 0);
+        assert_eq!(state.texture_budget_bytes, 0);
+
+        app.world_mut()
+            .resource_mut::<ImageLoadingState>()
+            .set_session_gpu_policy(512 * 1024 * 1024, false);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<ImageLoadingState>()
+                .texture_budget_bytes,
+            512 * 1024 * 1024
+        );
+    }
+
+    #[test]
     fn non_decodable_markers_never_enter_the_pending_index() {
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
         let image = test_point(1, Vec3::ZERO);
@@ -3871,12 +4158,13 @@ mod tests {
             );
         }
         let side = point.source_size.map_or(0, |size| size.max_element());
+        let cancel = CancelToken::new();
         state.in_flight.insert(
             point.image_id,
             InFlightLoad {
                 point: point.clone(),
                 texture_limit: 0,
-                cancel: CancelToken::new(),
+                cancel: cancel.clone(),
                 reserved_victims: Vec::new(),
             },
         );
@@ -3890,7 +4178,7 @@ mod tests {
                 surface: None,
                 encode_tally: SurfaceEncodeTally::default(),
             }),
-            cancelled: false,
+            cancel,
             uploaded_surface: None,
         });
         let mut pause_menu = PauseMenuState::default();

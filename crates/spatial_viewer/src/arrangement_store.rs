@@ -53,6 +53,8 @@ enum SavedPlacement {
 struct SavedArrangement {
     /// Where images stand, by path.
     images: BTreeMap<String, SavedPlacement>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    keyed_images: BTreeMap<String, SavedPlacement>,
     made_folders: Vec<u64>,
     folders: Vec<(SavedFolderKey, SavedPlacement)>,
     deleted_groups: Vec<String>,
@@ -64,6 +66,7 @@ struct SavedArrangement {
 impl SavedArrangement {
     fn is_empty(&self) -> bool {
         self.images.is_empty()
+            && self.keyed_images.is_empty()
             && self.made_folders.is_empty()
             && self.folders.is_empty()
             && self.deleted_groups.is_empty()
@@ -175,11 +178,13 @@ fn save_contents(
     let paths: HashMap<usize, &str> = projection
         .points
         .iter()
+        .filter(|point| point.point_key.is_none() && !point.path.is_empty())
         .map(|point| (point.image_id, point.path.as_str()))
         .collect();
     let mut images: BTreeMap<String, SavedPlacement> = contents
         .saved_placements
         .iter()
+        .filter(|(path, _)| !path.is_empty())
         .map(|(path, placement)| (path.to_string(), saved_placement(placement, origin)))
         .collect();
     for (image_id, placement) in contents.placements.iter() {
@@ -216,6 +221,11 @@ fn save_contents(
     tag_overrides.sort_by(|left, right| format!("{:?}", left.0).cmp(&format!("{:?}", right.0)));
     SavedArrangement {
         images,
+        keyed_images: contents
+            .keyed_placements
+            .iter()
+            .map(|(key, placement)| (key.to_string(), saved_placement(placement, origin)))
+            .collect(),
         made_folders: contents
             .made_folders
             .iter()
@@ -237,6 +247,15 @@ fn save_contents(
 fn live_contents(saved: &SavedArrangement, origin: Vec3) -> ArrangedContents {
     ArrangedContents {
         placements: Arc::default(),
+        keyed_placements: Arc::new(
+            saved
+                .keyed_images
+                .iter()
+                .map(|(key, placement)| {
+                    (Arc::from(key.as_str()), live_placement(placement, origin))
+                })
+                .collect(),
+        ),
         saved_placements: Arc::new(
             saved
                 .images
@@ -382,6 +401,16 @@ impl ArrangementStore {
             .expect("roots, URL catalogs and control values encode")
     }
 
+    pub(crate) fn session_view_key(
+        session_id: &str,
+        roots: &[String],
+        url_catalogs: &[UrlCatalog],
+        values: &ControlValues,
+    ) -> String {
+        let view = Self::view_key(roots, url_catalogs, values);
+        serde_json::to_string(&(session_id, view)).expect("session view key encodes")
+    }
+
     /// Keeps the live arrangement for the view it belongs to, then starts
     /// `view` arranged as it was kept. `projection` and `origin` are the
     /// scene's as the live arrangement was laid out in it; the new view
@@ -398,6 +427,18 @@ impl ArrangementStore {
         arrangement.start_view(live_contents(&saved, Vec3::ZERO), saved.folders_made);
         self.current_view = Some(view);
         self.kept_revision = Some(arrangement.revision());
+    }
+
+    pub(crate) fn end_view(
+        &mut self,
+        arrangement: &mut ManualArrangement,
+        projection: &ProjectionPage,
+        origin: Vec3,
+    ) {
+        self.keep(arrangement, projection, origin);
+        self.current_view = None;
+        self.kept_revision = None;
+        arrangement.start_view(ArrangedContents::default(), 0);
     }
 
     /// Keeps the live arrangement for its view, when it changed since it was
@@ -547,6 +588,77 @@ mod tests {
     }
 
     #[test]
+    fn keyed_placements_survive_shared_paths_empty_paths_and_new_ids() {
+        let mut store = ArrangementStore::in_memory();
+        let mut arrangement = ManualArrangement::default();
+        let values = ControlValues::new();
+        let first = ArrangementStore::session_view_key("one", &[], &[], &values);
+        let second = ArrangementStore::session_view_key("two", &[], &[], &values);
+        assert_ne!(first, second);
+        assert_eq!(
+            ArrangementStore::view_key(&["folder".to_owned()], &[], &values),
+            r#"[["folder"],{}]"#
+        );
+        let mut page = projection();
+        for (point, (key, path)) in page.points.iter_mut().zip([
+            ("one", "shared.png"),
+            ("two", "shared.png"),
+            ("three", ""),
+        ]) {
+            point.point_key = Some(key.to_owned());
+            point.path = path.to_owned();
+        }
+        store.switch_view(first.clone(), &mut arrangement, &page, Vec3::ZERO);
+        arrangement.index_points(&page, true);
+        for (id, position) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            arrangement.place(id, ManualPlacement::Loose(position));
+        }
+        // A point may be absent from the snapshot when its placement is saved.
+        let removed = page.points.pop().unwrap();
+        store.switch_view(second, &mut arrangement, &page, Vec3::ZERO);
+        assert!(arrangement.snapshot().contents.keyed_placements.is_empty());
+        store.switch_view(first, &mut arrangement, &page, Vec3::ZERO);
+        page.points.push(removed);
+        for point in &mut page.points {
+            point.image_id += 10;
+        }
+        page.points[2].path = "shared.png".to_owned();
+        arrangement.index_points(&page, true);
+        for (id, position) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            assert_eq!(
+                arrangement.placement(id + 10),
+                Some(&ManualPlacement::Loose(position))
+            );
+        }
+        assert!(arrangement.snapshot().contents.saved_placements.is_empty());
+    }
+
+    #[test]
+    fn unkeyed_session_placements_follow_nonempty_paths_only() {
+        let mut arrangement = ManualArrangement::default();
+        let mut page = projection();
+        page.points[1].path.clear();
+        arrangement.index_points(&page, true);
+        arrangement.place(0, ManualPlacement::Loose(Vec3::X));
+        arrangement.place(1, ManualPlacement::Loose(Vec3::Y));
+
+        page.points[0].image_id = 10;
+        page.points[1].image_id = 11;
+        arrangement.index_points(&page, true);
+        assert_eq!(
+            arrangement.placement(10),
+            Some(&ManualPlacement::Loose(Vec3::X))
+        );
+        assert_eq!(arrangement.placement(11), None);
+        let saved = save_contents(&arrangement.snapshot().contents, 0, &page, Vec3::ZERO);
+        assert_eq!(saved.images.len(), 1);
+        assert_eq!(
+            saved.images.get("image_0.png"),
+            Some(&SavedPlacement::Loose(Vec3::X.to_array()))
+        );
+    }
+
+    #[test]
     fn a_view_comes_back_as_it_was_left_and_another_starts_empty() {
         let mut store = ArrangementStore::in_memory();
         let mut arrangement = ManualArrangement::default();
@@ -600,6 +712,7 @@ mod tests {
     fn the_file_round_trips() {
         let saved = SavedArrangement {
             images: BTreeMap::from([("a.png".to_owned(), SavedPlacement::Loose([1.0, 2.0, 3.0]))]),
+            keyed_images: BTreeMap::new(),
             made_folders: vec![0],
             folders: vec![(
                 SavedFolderKey::Manual(0),

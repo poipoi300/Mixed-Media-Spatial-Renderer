@@ -1,0 +1,1046 @@
+//! Long-lived catalog sessions, fenced updates, and asynchronous viewport reports.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
+use bevy::{
+    ecs::system::SystemParam,
+    prelude::*,
+    winit::{EventLoopProxy, UpdateMode, WakeUp, WinitSettings},
+};
+use crossbeam_channel::{bounded, Receiver};
+use spatial_api::{
+    CatalogStreamEvent, ControlPanel, HealthResponse, ProjectionPage, ProjectionRequest,
+    SpatialApiClient, TrajectoryPath, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_DELTA_STREAM, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TRAJECTORIES,
+};
+use spatial_viewer_ui::{
+    Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
+    NavigationTargets, PauseMenuState, PendingSubmit, SessionHudState, ViewSettings,
+};
+
+use crate::{
+    arrangement_store::ArrangementStore,
+    axis_gizmo::AxisGizmoLabels,
+    background_work::CancelToken,
+    catalog_load::{
+        apply_projection_to_scene, stabilize_streamed_projection_positions, CatalogLoadTask,
+        CatalogMenuState, LoadedCatalog, PlayerPlacement, PreparedProjection, SceneReloadAssets,
+        SceneReloadQueries, StablePositions, StreamPointIdentity,
+    },
+    fit_view::{manual_camera_input, CameraFlight},
+    folders::FolderViewState,
+    image_loading::ImageLoadingState,
+    point_cloud::{PointCloud, ViewBounds},
+    trajectories::TrajectoryPaths,
+    ExplorerScene, FlyCamera,
+};
+
+const CAPABILITIES: [&str; 7] = [
+    CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_ROOTLESS,
+    CAPABILITY_POINT_KEYS,
+    CAPABILITY_DELTA_STREAM,
+    CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_TRAJECTORIES,
+];
+const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
+const MOVE_INTERVAL: Duration = Duration::from_millis(250);
+const DWELL_INTERVAL: Duration = Duration::from_millis(400);
+
+fn mib_bytes(mib: u32) -> usize {
+    (mib as usize).saturating_mul(1024 * 1024)
+}
+
+fn advertise_capabilities() -> Vec<String> {
+    CAPABILITIES.into_iter().map(str::to_owned).collect()
+}
+
+fn wake(proxy: &Option<EventLoopProxy<WakeUp>>) {
+    if let Some(proxy) = proxy {
+        let _ = proxy.send_event(WakeUp);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionFrame {
+    id: String,
+    epoch: u64,
+    coord_revision: u64,
+}
+
+impl SessionFrame {
+    fn matches(&self, id: &str, epoch: u64) -> bool {
+        self.id == id && self.epoch == epoch
+    }
+}
+
+enum StreamUpdate {
+    Event(Box<CatalogStreamEvent>),
+    Closed,
+}
+
+struct StreamConnection {
+    cancel: CancelToken,
+    updates: Receiver<StreamUpdate>,
+}
+
+impl Drop for StreamConnection {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct ControlRequest {
+    reply: Receiver<Result<Option<String>, String>>,
+    frame: SessionFrame,
+}
+
+#[derive(Resource)]
+pub(crate) struct SessionStreamTask {
+    capabilities: HashSet<String>,
+    safe_ceiling: usize,
+    source_request: Option<ProjectionRequest>,
+    proxy: Option<EventLoopProxy<WakeUp>>,
+    stream: Option<StreamConnection>,
+    viewport: Option<ViewportSender>,
+    retry: usize,
+    frame: Option<SessionFrame>,
+    stable_positions: StablePositions,
+    connected: bool,
+    reset_scene: bool,
+    connection_status: Option<String>,
+    activity_message: Option<String>,
+    pending_submit: Option<PendingSubmit>,
+    submission: Option<ControlRequest>,
+    last_activity_seq: u64,
+    yield_ack_seq: u64,
+    yielded: bool,
+    server_yield: bool,
+    server_budget: Option<usize>,
+    manual_yield: bool,
+    cadence: ViewportCadence,
+}
+
+impl SessionStreamTask {
+    pub(crate) fn from_health(health: HealthResponse, safe_ceiling_mib: u32) -> Option<Self> {
+        let capabilities: HashSet<_> = health
+            .capabilities
+            .into_iter()
+            .filter(|capability| CAPABILITIES.contains(&capability.as_str()))
+            .collect();
+        capabilities
+            .contains(CAPABILITY_SESSION_VIEWPORT)
+            .then(|| Self {
+                capabilities,
+                safe_ceiling: mib_bytes(safe_ceiling_mib),
+                source_request: None,
+                proxy: None,
+                stream: None,
+                viewport: None,
+                retry: 0,
+                frame: None,
+                stable_positions: HashMap::new(),
+                connected: false,
+                reset_scene: false,
+                connection_status: None,
+                activity_message: None,
+                pending_submit: None,
+                submission: None,
+                last_activity_seq: 0,
+                yield_ack_seq: 0,
+                yielded: false,
+                server_yield: false,
+                server_budget: None,
+                manual_yield: false,
+                cadence: ViewportCadence::default(),
+            })
+    }
+
+    pub(crate) fn rootless(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_ROOTLESS)
+    }
+
+    pub(crate) fn gpu_policy(&self, slider_budget: usize) -> (usize, bool) {
+        let normal = slider_budget.min(self.safe_ceiling);
+        let budget = self
+            .server_budget
+            .map_or(normal, |target| target.min(normal));
+        (budget, self.server_yield || self.manual_yield)
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        client: SpatialApiClient,
+        request: ProjectionRequest,
+        proxy: Option<EventLoopProxy<WakeUp>>,
+    ) {
+        self.stop();
+        if self.source_request.as_ref().is_some_and(|previous| {
+            previous.roots != request.roots || previous.url_catalogs != request.url_catalogs
+        }) {
+            self.reset_session();
+            self.reset_scene = true;
+        }
+        self.source_request = Some(request.with_client_capabilities(advertise_capabilities()));
+        self.proxy = proxy;
+        if self.viewport.is_none() {
+            self.viewport = Some(ViewportSender::start(client.clone()));
+        }
+        self.retry = 0;
+        self.connection_status = Some("Connecting to session...".to_owned());
+        self.connect(&client, Duration::ZERO);
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.stream = None;
+        self.connected = false;
+        self.submission = None;
+        self.pending_submit = None;
+        if let Some(viewport) = &self.viewport {
+            viewport.clear();
+        }
+        self.connection_status = Some("Session disconnected".to_owned());
+    }
+
+    fn connect(&mut self, client: &SpatialApiClient, delay: Duration) {
+        let Some(mut request) = self.source_request.clone() else {
+            return;
+        };
+        if let Some(frame) = &self.frame {
+            request = request.with_session(&frame.id, frame.epoch);
+        }
+        let client = client.clone();
+        let proxy = self.proxy.clone();
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (sender, updates) = bounded(32);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            if worker_cancel.is_cancelled() {
+                return;
+            }
+            let result = client.stream_catalog(&request, |event| {
+                if worker_cancel.is_cancelled() {
+                    return false;
+                }
+                let reading = sender.send(StreamUpdate::Event(Box::new(event))).is_ok();
+                wake(&proxy);
+                reading
+            });
+            if !worker_cancel.is_cancelled() {
+                if let Err(error) = result {
+                    debug!("{error}");
+                }
+                let _ = sender.send(StreamUpdate::Closed);
+                wake(&proxy);
+            }
+        });
+        self.stream = Some(StreamConnection { cancel, updates });
+    }
+
+    fn disconnect_and_retry(&mut self, client: &SpatialApiClient) {
+        self.stream = None;
+        self.connected = false;
+        if self.connection_status.as_deref() == Some("Connecting to session...")
+            || self.connection_status.is_none()
+        {
+            self.connection_status = Some("Session disconnected, reconnecting".to_owned());
+        }
+        let delay = Duration::from_millis(RECONNECT_DELAYS_MS[self.retry]);
+        self.retry = (self.retry + 1).min(RECONNECT_DELAYS_MS.len() - 1);
+        self.connect(client, delay);
+    }
+
+    fn reset_session(&mut self) {
+        self.frame = None;
+        self.stable_positions.clear();
+        self.last_activity_seq = 0;
+        self.yield_ack_seq = 0;
+        self.yielded = false;
+        self.server_yield = false;
+        self.server_budget = None;
+        self.activity_message = None;
+        self.pending_submit = None;
+        self.submission = None;
+        self.cadence = ViewportCadence::default();
+        if let Some(viewport) = &self.viewport {
+            viewport.clear();
+        }
+    }
+
+    fn accept_frame(&mut self, frame: SessionFrame) -> bool {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|accepted| accepted.id != frame.id || accepted.epoch > frame.epoch)
+        {
+            return false;
+        }
+        if self
+            .frame
+            .as_ref()
+            .is_none_or(|accepted| accepted.coord_revision != frame.coord_revision)
+        {
+            self.stable_positions.clear();
+        }
+        if self
+            .frame
+            .as_ref()
+            .is_none_or(|accepted| accepted.epoch != frame.epoch)
+        {
+            self.submission = None;
+            self.last_activity_seq = 0;
+            self.yield_ack_seq = 0;
+            self.yielded = false;
+            self.server_yield = false;
+            self.server_budget = None;
+            self.activity_message = None;
+        }
+        self.frame = Some(frame);
+        self.connection_status = None;
+        self.connected = true;
+        true
+    }
+
+    fn accept_activity(
+        &mut self,
+        id: &str,
+        epoch: u64,
+        seq: u64,
+        shared_busy: bool,
+        target_mib: Option<u32>,
+        message: Option<String>,
+    ) {
+        if !self.capabilities.contains(CAPABILITY_ACTIVITY_EVENTS)
+            || !self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.matches(id, epoch))
+            || seq <= self.last_activity_seq
+        {
+            return;
+        }
+        self.last_activity_seq = seq;
+        self.server_yield = shared_busy;
+        self.server_budget = target_mib.filter(|_| shared_busy).map(mib_bytes);
+        self.activity_message = message;
+    }
+
+    fn update_yield_ack(&mut self, loading: &ImageLoadingState) {
+        let yielding = (self.server_yield && self.last_activity_seq != 0) || self.manual_yield;
+        if !yielding || loading.yield_complete() {
+            if self.capabilities.contains(CAPABILITY_GPU_YIELD_ACK) {
+                self.yield_ack_seq = self.last_activity_seq;
+            }
+            self.yielded = yielding;
+        }
+    }
+
+    pub(crate) fn poll_control_submissions(
+        &mut self,
+        scene: &ExplorerScene,
+        controls: &mut ControlPanelState,
+    ) {
+        if let Some(submit) = controls.take_pending_submit() {
+            self.pending_submit = Some(submit);
+        }
+        if let Some(submission) = &self.submission {
+            match submission.reply.try_recv() {
+                Ok(result) => {
+                    if self.frame.as_ref().is_some_and(|frame| {
+                        frame.matches(&submission.frame.id, submission.frame.epoch)
+                    }) {
+                        match result {
+                            Ok(Some(error)) | Err(error) => controls.set_request_error(error),
+                            Ok(None) => {}
+                        }
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    controls.set_request_error("Session control request ended unexpectedly.");
+                }
+            }
+            self.submission = None;
+        }
+        if !self.connected {
+            return;
+        }
+        let (Some(frame), Some(source)) = (&self.frame, &self.source_request) else {
+            return;
+        };
+        let Some(submit) = self.pending_submit.take() else {
+            return;
+        };
+        let request = source
+            .clone()
+            .with_session(&frame.id, frame.epoch)
+            .with_controls(submit.values, submit.activated);
+        let client = scene.client.clone();
+        let proxy = self.proxy.clone();
+        let (send, reply) = bounded(1);
+        self.submission = Some(ControlRequest {
+            reply,
+            frame: frame.clone(),
+        });
+        std::thread::spawn(move || {
+            let result = client.session_projection_error(&request);
+            let _ = send.send(result);
+            wake(&proxy);
+        });
+    }
+
+    fn receive_updates(&mut self, scene: &ExplorerScene) -> SessionChanges {
+        let mut changes = SessionChanges {
+            clear_scene: std::mem::take(&mut self.reset_scene),
+            ..default()
+        };
+        // Limit work per frame while the server has a backlog.
+        for _ in 0..32 {
+            let Some(stream) = &self.stream else {
+                break;
+            };
+            let update = match stream.updates.try_recv() {
+                Ok(update) => update,
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => StreamUpdate::Closed,
+            };
+            let StreamUpdate::Event(event) = update else {
+                self.disconnect_and_retry(&scene.client);
+                break;
+            };
+            match *event {
+                CatalogStreamEvent::Snapshot {
+                    mut projection,
+                    panel,
+                    session_id: Some(id),
+                    stream_epoch: epoch,
+                    coord_revision,
+                    trajectories,
+                    ..
+                } => {
+                    let new_session = self.frame.is_none();
+                    if !self.accept_frame(SessionFrame {
+                        id,
+                        epoch,
+                        coord_revision,
+                    }) {
+                        continue;
+                    }
+                    self.retry = 0;
+                    changes.new_session |= new_session;
+                    changes.snapshot = true;
+                    let identities: HashSet<_> = projection
+                        .points
+                        .iter()
+                        .map(StreamPointIdentity::of)
+                        .collect();
+                    self.stable_positions
+                        .retain(|key, _| identities.contains(key));
+                    stabilize_streamed_projection_positions(
+                        &mut projection,
+                        &mut self.stable_positions,
+                    );
+                    changes.projection = Some(*projection);
+                    changes.panel = Some(panel);
+                    if self.capabilities.contains(CAPABILITY_TRAJECTORIES) {
+                        changes.trajectories = Some(trajectories);
+                    }
+                }
+                CatalogStreamEvent::Delta {
+                    session_id,
+                    stream_epoch,
+                    coord_revision,
+                    upserts,
+                    removals,
+                    panel,
+                    score_label,
+                    trajectories,
+                } if self.capabilities.contains(CAPABILITY_DELTA_STREAM)
+                    && self.frame.as_ref().is_some_and(|frame| {
+                        frame.matches(&session_id, stream_epoch)
+                            && frame.coord_revision == coord_revision
+                    }) =>
+                {
+                    if !upserts.is_empty() || !removals.is_empty() || score_label.is_some() {
+                        let projection = changes
+                            .projection
+                            .get_or_insert_with(|| scene.projection.clone());
+                        if !upserts.is_empty() || !removals.is_empty() {
+                            apply_delta(projection, upserts, removals, &mut self.stable_positions);
+                        }
+                        if let Some(label) = score_label {
+                            projection.score_label = label;
+                        }
+                    }
+                    if panel.is_some() {
+                        changes.panel = panel;
+                    }
+                    if self.capabilities.contains(CAPABILITY_TRAJECTORIES) && trajectories.is_some()
+                    {
+                        changes.trajectories = trajectories;
+                    }
+                }
+                CatalogStreamEvent::Activity {
+                    session_id,
+                    stream_epoch,
+                    seq,
+                    busy_local_gpu,
+                    local_gpu_shared,
+                    evict_to_mib,
+                    message,
+                    ..
+                } => {
+                    self.accept_activity(
+                        &session_id,
+                        stream_epoch,
+                        seq,
+                        busy_local_gpu && local_gpu_shared,
+                        evict_to_mib,
+                        message,
+                    );
+                }
+                CatalogStreamEvent::SessionExpired { session_id, reason }
+                    if self
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.id == session_id) =>
+                {
+                    self.reset_session();
+                    self.stream = None;
+                    self.connected = false;
+                    self.retry = 0;
+                    self.connection_status = Some(if reason.is_empty() {
+                        "Session expired. Opening a new session...".to_owned()
+                    } else {
+                        format!("Session expired. {reason}")
+                    });
+                    changes = SessionChanges {
+                        clear_scene: true,
+                        ..default()
+                    };
+                    self.connect(&scene.client, Duration::ZERO);
+                    break;
+                }
+                CatalogStreamEvent::Progress { message } => {
+                    if !self.connected {
+                        self.connection_status = Some(message);
+                    }
+                }
+                CatalogStreamEvent::Error { message } => {
+                    self.connection_status = Some(message);
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+}
+
+#[derive(Default)]
+struct SessionChanges {
+    projection: Option<ProjectionPage>,
+    panel: Option<ControlPanel>,
+    trajectories: Option<Vec<TrajectoryPath>>,
+    snapshot: bool,
+    new_session: bool,
+    clear_scene: bool,
+}
+
+fn apply_delta(
+    projection: &mut ProjectionPage,
+    upserts: Vec<spatial_api::ProjectionPoint>,
+    removals: Vec<String>,
+    stable_positions: &mut StablePositions,
+) {
+    let previous_count = projection.points.len();
+    let removed: HashSet<_> = removals.into_iter().collect();
+    projection.points.retain(|point| {
+        point
+            .point_key
+            .as_ref()
+            .is_none_or(|key| !removed.contains(key))
+    });
+    for key in removed {
+        stable_positions.remove(&StreamPointIdentity::Key(key));
+    }
+
+    // Own the index keys so pushing or replacing points cannot invalidate it.
+    let mut slots: HashMap<_, _> = projection
+        .points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| Some((point.point_key.clone()?, index)))
+        .collect();
+    for point in upserts {
+        let Some(key) = point.point_key.clone() else {
+            continue;
+        };
+        let slot = slots.entry(key).or_insert(projection.points.len());
+        if *slot == projection.points.len() {
+            projection.points.push(point);
+        } else {
+            projection.points[*slot] = point;
+        }
+    }
+    projection.total = projection
+        .total
+        .max(previous_count)
+        .saturating_sub(previous_count)
+        .saturating_add(projection.points.len());
+    stabilize_streamed_projection_positions(projection, stable_positions);
+}
+
+#[derive(SystemParam)]
+pub(crate) struct SessionSceneState<'w> {
+    catalog: ResMut<'w, CatalogLoadTask>,
+    arrangements: ResMut<'w, ArrangementStore>,
+    folder_view: ResMut<'w, FolderViewState>,
+    trajectories: ResMut<'w, TrajectoryPaths>,
+    flight: ResMut<'w, CameraFlight>,
+    view_settings: Res<'w, ViewSettings>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn poll_session_stream(
+    mut commands: Commands,
+    session: Option<ResMut<SessionStreamTask>>,
+    mut state: SessionSceneState,
+    mut scene: ResMut<ExplorerScene>,
+    mut menu: CatalogMenuState,
+    mut controls: ResMut<ControlPanelState>,
+    billboard_controls: Res<BillboardControls>,
+    mut loading: ResMut<ImageLoadingState>,
+    mut navigation: ResMut<NavigationSettings>,
+    mut targets: ResMut<NavigationTargets>,
+    mut stats: ResMut<BillboardStats>,
+    mut cloud: ResMut<PointCloud>,
+    mut view_bounds: ResMut<ViewBounds>,
+    mut gizmo_labels: ResMut<AxisGizmoLabels>,
+    mut assets: SceneReloadAssets,
+    mut queries: SceneReloadQueries,
+) {
+    let Some(mut session) = session else {
+        return;
+    };
+    let mut changes = session.receive_updates(&scene);
+    if changes.clear_scene {
+        state.arrangements.end_view(
+            &mut state.catalog.arrangement(),
+            &scene.projection,
+            scene.folders.origin,
+        );
+        state.folder_view.reset_to_first_open();
+        menu.initial_player_placement.positioned = false;
+        menu.initial_player_placement.remembered = None;
+        controls.reset_session();
+        changes
+            .projection
+            .get_or_insert_with(ProjectionPage::default);
+        changes.panel.get_or_insert_with(ControlPanel::default);
+        changes.trajectories.get_or_insert_with(Vec::new);
+        state.trajectories.reset();
+        state.flight.cancel();
+    }
+    if changes.new_session {
+        if let (Some(frame), Some(source)) = (&session.frame, &session.source_request) {
+            let view = ArrangementStore::session_view_key(
+                &frame.id,
+                &source.roots,
+                &source.url_catalogs,
+                &source.control_values,
+            );
+            state.arrangements.switch_view(
+                view,
+                &mut state.catalog.arrangement(),
+                &scene.projection,
+                scene.folders.origin,
+            );
+            state.folder_view.reset_to_first_open();
+            menu.initial_player_placement.positioned = false;
+            menu.initial_player_placement.remembered = state
+                .arrangements
+                .current_camera()
+                .filter(|_| state.view_settings.remember_camera);
+        }
+    }
+
+    if let Some(trajectories) = changes.trajectories {
+        state.trajectories.set_paths(trajectories);
+    }
+    if let Some(projection) = changes.projection {
+        // A relayout in flight holds the old projection. This layout already
+        // uses the latest folder state, so the old result can be discarded.
+        state.catalog.stop();
+        let mut arrangement = state.catalog.arrangement();
+        arrangement.index_points(&projection, true);
+        let input = state.folder_view.layout_input(
+            scene.billboard_world_size,
+            &scene.folders,
+            &arrangement,
+        );
+        drop(arrangement);
+        let placement = &mut menu.initial_player_placement;
+        let player_placement =
+            (!placement.positioned && !projection.points.is_empty()).then(|| {
+                placement.positioned = true;
+                placement
+                    .remembered
+                    .take()
+                    .map_or(PlayerPlacement::Initial, PlayerPlacement::Remembered)
+            });
+        let reset = changes.clear_scene
+            || changes.new_session
+            || projection.axis_labels != scene.projection.axis_labels;
+        let prepared = PreparedProjection::new(
+            LoadedCatalog {
+                projection,
+                panel: changes.panel.take(),
+                complete: false,
+                roots: None,
+            },
+            &input,
+        );
+        apply_projection_to_scene(
+            &mut commands,
+            &mut scene,
+            &mut controls,
+            &billboard_controls,
+            &mut loading,
+            &mut navigation,
+            &mut targets,
+            &mut stats,
+            &mut cloud,
+            &mut view_bounds,
+            &mut gizmo_labels,
+            &mut assets.meshes,
+            &mut assets.materials,
+            &mut assets.images,
+            &mut queries,
+            prepared,
+            reset,
+            player_placement,
+        );
+    }
+    if let Some(panel) = changes.panel {
+        controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
+    }
+    if changes.snapshot {
+        if menu.start_menu.loading {
+            menu.start_menu.loading = false;
+            menu.start_menu.set_status("Session connected.");
+            menu.pause_menu.resume();
+        } else if session.connection_status.is_none()
+            && menu.start_menu.status != "Session connected."
+        {
+            menu.start_menu.set_status("Session connected.");
+        }
+    }
+    if let Some(status) = &session.connection_status {
+        if &menu.start_menu.status != status {
+            menu.start_menu.set_status(status.clone());
+        }
+    }
+}
+
+pub(crate) fn apply_session_gpu_policy(
+    session: Option<ResMut<SessionStreamTask>>,
+    input: ControlInput,
+    pause: Res<PauseMenuState>,
+    controls: Res<BillboardControls>,
+    mut loading: ResMut<ImageLoadingState>,
+) {
+    let Some(mut session) = session else {
+        return;
+    };
+    if !pause.paused && input.just_pressed(Action::ToggleGpuYield) {
+        session.manual_yield = !session.manual_yield;
+    }
+    let (budget, yielding) = session.gpu_policy(controls.texture_budget_bytes());
+    loading.set_session_gpu_policy(budget, yielding);
+}
+
+#[derive(Default)]
+struct ViewportCadence {
+    pose: Option<Transform>,
+    still_since: Option<Duration>,
+    dwell_reported: bool,
+    last_sent: Option<Duration>,
+    last_state: Option<ReportedState>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReportedState {
+    frame: SessionFrame,
+    ack: u64,
+    yielded: bool,
+    budget: usize,
+    active: bool,
+}
+
+impl ViewportCadence {
+    fn update_motion(
+        &mut self,
+        now: Duration,
+        pose: &Transform,
+        active: bool,
+        camera_input: bool,
+    ) -> bool {
+        let moving = active
+            && (camera_input
+                || self.pose.is_some_and(|previous| {
+                    previous.translation.distance_squared(pose.translation) > 0.000001
+                        || previous.rotation.dot(pose.rotation).abs() < 1.0 - f32::EPSILON
+                }));
+        self.pose = Some(*pose);
+        if moving || !active {
+            self.still_since = None;
+            self.dwell_reported = false;
+        } else {
+            self.still_since.get_or_insert(now);
+        }
+        moving
+    }
+
+    fn dwell_due(&self, now: Duration) -> bool {
+        !self.dwell_reported
+            && self
+                .still_since
+                .is_some_and(|since| now - since >= DWELL_INTERVAL)
+    }
+
+    fn movement_due(&self, now: Duration) -> bool {
+        self.last_sent
+            .is_none_or(|sent| now - sent >= MOVE_INTERVAL)
+    }
+}
+
+pub(crate) fn cube_to_world(cube: [f32; 3], scene: &ExplorerScene) -> Vec3 {
+    Vec3::from_array(cube) * scene.billboard_world_size + scene.folders.origin
+}
+
+fn viewport_request(
+    report: ReportedState,
+    scene: &ExplorerScene,
+    camera: &Transform,
+    velocity: Vec3,
+    request_around_camera: bool,
+) -> ViewportRequest {
+    let position_cube = (camera.translation - scene.folders.origin) / scene.billboard_world_size;
+    let nearest_point_key = scene
+        .projection
+        .points
+        .iter()
+        .filter_map(|point| {
+            let key = point.point_key.as_ref()?;
+            Some((
+                key,
+                Vec3::from_array(point.position).distance_squared(position_cube),
+            ))
+        })
+        .min_by(|(left_key, left), (right_key, right)| {
+            left.total_cmp(right).then_with(|| left_key.cmp(right_key))
+        })
+        .map(|(key, _)| key.clone());
+    ViewportRequest {
+        session_id: report.frame.id,
+        stream_epoch: report.frame.epoch,
+        coord_revision: report.frame.coord_revision,
+        position_cube: position_cube.to_array(),
+        forward: camera
+            .rotation
+            .mul_vec3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z)
+            .to_array(),
+        speed: velocity.length() / scene.billboard_world_size.max(f32::EPSILON),
+        active: report.active,
+        request_around_camera,
+        nearest_point_key,
+        yield_ack_seq: report.ack,
+        yielded: report.yielded,
+        effective_budget_bytes: report.budget as u64,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_session_viewport(
+    session: Option<ResMut<SessionStreamTask>>,
+    time: Res<Time<Real>>,
+    scene: Res<ExplorerScene>,
+    loading: Res<ImageLoadingState>,
+    camera: Query<(&Transform, &FlyCamera)>,
+    input: ControlInput,
+    pause: Res<PauseMenuState>,
+    mut winit: Option<ResMut<WinitSettings>>,
+    mut hud: ResMut<SessionHudState>,
+) {
+    let Some(mut session) = session else {
+        return;
+    };
+    let Ok((camera, fly)) = camera.get_single() else {
+        return;
+    };
+    let now = time.elapsed();
+    let active = !pause.paused;
+    let moving = session
+        .cadence
+        .update_motion(now, camera, active, manual_camera_input(&input));
+    let budget = loading.effective_texture_budget_bytes();
+    let yielding = session.server_yield || session.manual_yield;
+    session.update_yield_ack(&loading);
+
+    if let Some(settings) = winit.as_deref_mut() {
+        let next = if yielding {
+            let mode = if moving {
+                UpdateMode::Reactive {
+                    wait: Duration::from_millis(33),
+                    react_to_device_events: false,
+                    react_to_user_events: true,
+                    react_to_window_events: false,
+                }
+            } else {
+                UpdateMode::reactive(Duration::from_millis(500))
+            };
+            WinitSettings {
+                focused_mode: mode,
+                unfocused_mode: mode,
+            }
+        } else {
+            WinitSettings::game()
+        };
+        if settings.focused_mode != next.focused_mode
+            || settings.unfocused_mode != next.unfocused_mode
+        {
+            *settings = next;
+        }
+    }
+    let status = session.connection_status.as_deref().or_else(|| {
+        if yielding {
+            Some(if session.manual_yield {
+                "GPU yield (manual)"
+            } else {
+                "GPU yield (shared device)"
+            })
+        } else {
+            session
+                .activity_message
+                .as_deref()
+                .filter(|message| !message.is_empty())
+        }
+    });
+    if hud.status.as_deref() != status {
+        hud.status = status.map(str::to_owned);
+    }
+
+    if !session.connected {
+        return;
+    }
+    let manual = active && input.just_pressed(Action::SessionGenerateHere);
+    let dwell = session.cadence.dwell_due(now);
+    let (Some(frame), Some(viewport)) = (&session.frame, &session.viewport) else {
+        return;
+    };
+    let transitioned = session.cadence.last_state.as_ref().is_none_or(|last| {
+        &last.frame != frame
+            || last.ack != session.yield_ack_seq
+            || last.yielded != session.yielded
+            || last.budget != budget
+            || last.active != active
+    });
+    if !(manual || dwell || transitioned || (moving && session.cadence.movement_due(now))) {
+        return;
+    }
+    let report = ReportedState {
+        frame: frame.clone(),
+        ack: session.yield_ack_seq,
+        yielded: session.yielded,
+        budget,
+        active,
+    };
+    viewport.send(viewport_request(
+        report.clone(),
+        &scene,
+        camera,
+        fly.velocity,
+        manual || dwell,
+    ));
+    session.cadence.last_state = Some(report);
+    session.cadence.last_sent = Some(now);
+    session.cadence.dwell_reported |= dwell;
+}
+
+#[derive(Default)]
+struct ViewportSlot {
+    request: Option<ViewportRequest>,
+    stopped: bool,
+}
+
+impl ViewportSlot {
+    fn replace(&mut self, mut request: ViewportRequest) {
+        if let Some(previous) = &self.request {
+            if previous.session_id == request.session_id && previous.request_around_camera {
+                request.request_around_camera = true;
+                request.active |= previous.active;
+            }
+        }
+        self.request = Some(request);
+    }
+}
+
+struct ViewportSender(Arc<(Mutex<ViewportSlot>, Condvar)>);
+
+impl ViewportSender {
+    fn start(client: SpatialApiClient) -> Self {
+        let shared = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            let (slot, ready) = &*worker;
+            loop {
+                let request = {
+                    let mut slot = ready
+                        .wait_while(slot.lock().unwrap(), |slot| {
+                            slot.request.is_none() && !slot.stopped
+                        })
+                        .unwrap();
+                    if slot.stopped {
+                        break;
+                    }
+                    slot.request.take()
+                };
+                if let Some(request) = request {
+                    if let Err(error) = client.viewport(&request) {
+                        debug!("Viewport report failed: {error}");
+                    }
+                }
+            }
+        });
+        Self(shared)
+    }
+
+    fn send(&self, request: ViewportRequest) {
+        let (slot, ready) = &*self.0;
+        slot.lock().unwrap().replace(request);
+        ready.notify_one();
+    }
+
+    fn clear(&self) {
+        self.0 .0.lock().unwrap().request = None;
+    }
+}
+
+impl Drop for ViewportSender {
+    fn drop(&mut self) {
+        let (slot, ready) = &*self.0;
+        slot.lock().unwrap().stopped = true;
+        ready.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests;

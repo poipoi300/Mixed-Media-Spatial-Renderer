@@ -246,6 +246,12 @@ pub(crate) enum ManualPlacement {
     InFolder { folder: FolderKey, offset: Vec3 },
 }
 
+#[derive(Debug)]
+enum PointPlacementKey {
+    Key(Arc<str>),
+    Path(Arc<str>),
+}
+
 /// What the user arranged by hand in one view: where they put images and
 /// folders, the folders they made, deleted and named.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -256,6 +262,8 @@ pub(crate) struct ArrangedContents {
     /// session, for images a snapshot may not hold yet. A placement by id
     /// wins over one by path.
     pub(crate) saved_placements: Arc<HashMap<Arc<str>, ManualPlacement>>,
+    /// Placements that follow a session point across path changes and resyncs.
+    pub(crate) keyed_placements: Arc<HashMap<Arc<str>, ManualPlacement>>,
     /// The folders the user made, in the order they made them. Each has a
     /// placement in `folder_placements`.
     pub(crate) made_folders: Arc<Vec<FolderKey>>,
@@ -272,12 +280,15 @@ pub(crate) struct ArrangedContents {
 }
 
 impl ArrangedContents {
-    /// Where the image with this id and path stands, if the user put it
-    /// somewhere.
-    fn placement_of(&self, image_id: usize, path: &str) -> Option<&ManualPlacement> {
-        self.placements
-            .get(&image_id)
-            .or_else(|| self.saved_placements.get(path))
+    fn placement_of(&self, point: &spatial_api::ProjectionPoint) -> Option<&ManualPlacement> {
+        if let Some(key) = &point.point_key {
+            return self.keyed_placements.get(key.as_str());
+        }
+        self.placements.get(&point.image_id).or_else(|| {
+            (!point.path.is_empty())
+                .then(|| self.saved_placements.get(point.path.as_str()))
+                .flatten()
+        })
     }
 }
 
@@ -288,6 +299,7 @@ impl ArrangedContents {
 #[derive(Debug, Default)]
 pub(crate) struct ManualArrangement {
     contents: ArrangedContents,
+    point_keys: HashMap<usize, PointPlacementKey>,
     /// Folders made so far, never lowered: a folder key stays unique across
     /// views and undos.
     folders_made: u64,
@@ -299,12 +311,43 @@ pub(crate) struct ManualArrangement {
 
 impl ManualArrangement {
     pub(crate) fn place(&mut self, image_id: usize, placement: ManualPlacement) {
-        Arc::make_mut(&mut self.contents.placements).insert(image_id, placement);
+        match self.point_keys.get(&image_id) {
+            Some(PointPlacementKey::Key(key)) => {
+                Arc::make_mut(&mut self.contents.keyed_placements).insert(key.clone(), placement);
+            }
+            Some(PointPlacementKey::Path(path)) => {
+                Arc::make_mut(&mut self.contents.saved_placements).insert(path.clone(), placement);
+            }
+            None => {
+                Arc::make_mut(&mut self.contents.placements).insert(image_id, placement);
+            }
+        }
         self.revision += 1;
     }
 
     pub(crate) fn placement(&self, image_id: usize) -> Option<&ManualPlacement> {
-        self.contents.placements.get(&image_id)
+        match self.point_keys.get(&image_id) {
+            Some(PointPlacementKey::Key(key)) => self.contents.keyed_placements.get(key),
+            Some(PointPlacementKey::Path(path)) => self.contents.saved_placements.get(path),
+            None => self.contents.placements.get(&image_id),
+        }
+    }
+
+    pub(crate) fn index_points(&mut self, projection: &ProjectionPage, session: bool) {
+        self.point_keys = projection
+            .points
+            .iter()
+            .filter_map(|point| {
+                let key = if let Some(key) = &point.point_key {
+                    PointPlacementKey::Key(Arc::from(key.as_str()))
+                } else if session && !point.path.is_empty() {
+                    PointPlacementKey::Path(Arc::from(point.path.as_str()))
+                } else {
+                    return None;
+                };
+                Some((point.image_id, key))
+            })
+            .collect();
     }
 
     pub(crate) fn place_folder(&mut self, key: FolderKey, placement: ManualPlacement) {
@@ -372,6 +415,7 @@ impl ManualArrangement {
     /// numbered below `folders_made`.
     pub(crate) fn start_view(&mut self, contents: ArrangedContents, folders_made: u64) {
         self.contents = contents;
+        self.point_keys.clear();
         self.folders_made = self.folders_made.max(folders_made);
         self.view += 1;
         self.revision += 1;
@@ -1086,7 +1130,7 @@ pub(crate) fn lay_out_points(
         .map(|(point_index, point)| {
             // A placement in a folder the scene no longer has falls back to
             // where the server put the image.
-            let manual = match arrangement.placement_of(point.image_id, &point.path) {
+            let manual = match arrangement.placement_of(point) {
                 Some(ManualPlacement::Loose(position)) => Some(Assignment::Loose(*position)),
                 Some(ManualPlacement::InFolder { folder, offset }) => {
                     folder_index.get(folder).map(|&folder| Assignment::Folder {
@@ -1356,6 +1400,8 @@ pub(crate) fn lay_out_points(
             Some(BillboardPoint {
                 image_id: point.image_id,
                 path: Arc::from(point.path.as_str()),
+                point_key: point.point_key.as_deref().map(Arc::from),
+                status: point.status,
                 position,
                 scale,
                 score: crate::scores::normalized_score(point.score),
@@ -2132,12 +2178,13 @@ pub(crate) fn animate_retiring_billboards(
     mut commands: Commands,
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
+    loading: Res<ImageLoadingState>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut retiring: Query<(Entity, &mut Transform, &mut RetiringBillboard)>,
 ) {
     let seconds = animation_step_seconds(&real_time, &animations);
-    let closes_gradually = animations.plays(Animation::FolderSlide);
+    let closes_gradually = animations.plays(Animation::FolderSlide) && !loading.uploads_paused();
     for (entity, mut transform, mut billboard) in &mut retiring {
         billboard.remaining_seconds -= seconds;
         if !closes_gradually || billboard.remaining_seconds <= 0.0 {

@@ -190,6 +190,14 @@ impl ControlPanelState {
         }
     }
 
+    pub fn reset_session(&mut self) {
+        *self = Self {
+            pill_expanded: self.pill_expanded,
+            slice_depth_cells: self.slice_depth_cells,
+            ..Self::new(self.initial_values.clone())
+        };
+    }
+
     pub fn panel(&self) -> &ControlPanel {
         &self.panel
     }

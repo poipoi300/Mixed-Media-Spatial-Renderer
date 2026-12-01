@@ -7,6 +7,8 @@ mod folder_panel;
 mod input_bindings;
 mod look_crosshair;
 mod score_hud;
+mod session_hud;
+pub use session_hud::{update_session_hud, SessionHudState};
 mod search_panel;
 mod selection_box;
 mod text_entry;
@@ -47,7 +49,8 @@ pub use input_bindings::{
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
 pub use score_hud::{
-    handle_score_buttons, update_score_hud, ScoreHudState, ScoreNavigationRequest,
+    handle_score_buttons, update_score_hud, ScoreHud, ScoreHudNavigation, ScoreHudState,
+    ScoreNavigationRequest,
 };
 pub use search_panel::{
     apply_search_typing, handle_search_buttons, update_search_button_colors, update_search_panels,
@@ -667,6 +670,7 @@ pub fn update_hud_panels(
 
 #[derive(Resource)]
 pub struct StartMenuState {
+    pub rootless: bool,
     pub roots: Vec<String>,
     /// Web pages the next load fetches media from, alongside the roots.
     pub url_catalogs: Vec<UrlCatalog>,
@@ -1453,6 +1457,7 @@ impl AudioSettings {
 impl Default for StartMenuState {
     fn default() -> Self {
         Self {
+            rootless: false,
             roots: Vec::new(),
             url_catalogs: Vec::new(),
             url_draft: UrlCatalog::default(),
@@ -1493,9 +1498,9 @@ impl StartMenuState {
         true
     }
 
-    /// Whether a load has anything to load.
+    /// Whether the selected sources suffice to open a catalog.
     pub fn has_sources(&self) -> bool {
-        !self.roots.is_empty() || !self.url_catalogs.is_empty()
+        self.rootless || !self.roots.is_empty() || !self.url_catalogs.is_empty()
     }
 
     /// Lists the draft and clears its URL for the next one, keeping its
@@ -1700,6 +1705,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                 ))
                 .with_children(|bounds| {
                     score_hud::spawn_score_hud(bounds);
+                    session_hud::spawn_session_hud(bounds);
                     // Right-hand columns align their pills to the right edge
                     // of the 16:9 frame so collapsed pills hug the frame
                     // instead of floating at a fixed column width.

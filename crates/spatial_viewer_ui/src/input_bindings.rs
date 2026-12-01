@@ -309,16 +309,18 @@ pub enum ActionCategory {
     Editing,
     Folders,
     Video,
+    Session,
     Interface,
 }
 
 impl ActionCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Movement,
         Self::Selection,
         Self::Editing,
         Self::Folders,
         Self::Video,
+        Self::Session,
         Self::Interface,
     ];
 
@@ -329,6 +331,7 @@ impl ActionCategory {
             Self::Editing => "Editing",
             Self::Folders => "Folders",
             Self::Video => "Video",
+            Self::Session => "Session",
             Self::Interface => "Interface",
         }
     }
@@ -466,6 +469,12 @@ actions! {
     PlayPause,
     SeekBack,
     SeekForward,
+    TrajectoryPlayPause,
+    TrajectoryNextWaypoint,
+    TrajectoryPrevWaypoint,
+    TrajectoryBookmark,
+    SessionGenerateHere,
+    ToggleGpuYield,
     PauseMenu,
     ShowControls,
     ToggleHud,
@@ -508,6 +517,12 @@ impl Action {
                 ActionCategory::Folders
             }
             Self::PlayPause | Self::SeekBack | Self::SeekForward => ActionCategory::Video,
+            Self::TrajectoryPlayPause
+            | Self::TrajectoryNextWaypoint
+            | Self::TrajectoryPrevWaypoint
+            | Self::TrajectoryBookmark
+            | Self::SessionGenerateHere
+            | Self::ToggleGpuYield => ActionCategory::Session,
             Self::PauseMenu | Self::ShowControls | Self::ToggleHud => ActionCategory::Interface,
         }
     }
@@ -548,6 +563,12 @@ impl Action {
             Self::PlayPause => "Play or pause the hovered, else the selected videos",
             Self::SeekBack => "Seek back 5 s",
             Self::SeekForward => "Seek forward 5 s",
+            Self::TrajectoryPlayPause => "Play or pause the trajectory",
+            Self::TrajectoryNextWaypoint => "Fly to the next waypoint",
+            Self::TrajectoryPrevWaypoint => "Fly to the previous waypoint",
+            Self::TrajectoryBookmark => "Record a waypoint",
+            Self::SessionGenerateHere => "Request work around the camera",
+            Self::ToggleGpuYield => "Toggle manual GPU yield",
             Self::PauseMenu => "Pause menu; steps back through menus",
             Self::ShowControls => "Show these controls",
             Self::ToggleHud => "Hide or show the interface",
@@ -639,6 +660,12 @@ impl Action {
             Self::PlayPause => own(Press, const { &[key(KeyCode::KeyK)] }),
             Self::SeekBack => own(Press, const { &[key(KeyCode::KeyJ)] }),
             Self::SeekForward => own(Press, const { &[key(KeyCode::KeyL)] }),
+            Self::TrajectoryPlayPause => own(Press, const { &[key(KeyCode::KeyT)] }),
+            Self::TrajectoryNextWaypoint => own(Press, const { &[key(KeyCode::Period)] }),
+            Self::TrajectoryPrevWaypoint => own(Press, const { &[key(KeyCode::Comma)] }),
+            Self::TrajectoryBookmark => own(Press, const { &[key(KeyCode::KeyB)] }),
+            Self::SessionGenerateHere => own(Press, const { &[key(KeyCode::KeyG)] }),
+            Self::ToggleGpuYield => own(Press, const { &[key(KeyCode::KeyY)] }),
             Self::PauseMenu => own(Press, const { &[key(KeyCode::Escape)] }),
             Self::ShowControls => own(Press, const { &[key(KeyCode::F1)] }),
             Self::ToggleHud => own(Press, const { &[key(KeyCode::KeyH)] }),
@@ -1209,6 +1236,28 @@ mod tests {
         );
         assert_eq!(Chord::from_saved("Ctrl+Nonsense"), None);
         assert_eq!(Chord::from_saved("Hyper+KeyA"), None);
+    }
+
+    #[test]
+    fn session_bindings_are_listed_and_rebindable() {
+        let bindings = ControlBindings::default();
+        let session = [
+            (Action::TrajectoryPlayPause, KeyCode::KeyT),
+            (Action::TrajectoryNextWaypoint, KeyCode::Period),
+            (Action::TrajectoryPrevWaypoint, KeyCode::Comma),
+            (Action::TrajectoryBookmark, KeyCode::KeyB),
+            (Action::SessionGenerateHere, KeyCode::KeyG),
+            (Action::ToggleGpuYield, KeyCode::KeyY),
+        ];
+        assert!(ActionCategory::ALL.contains(&ActionCategory::Session));
+        assert_eq!(ActionCategory::Session.title(), "Session");
+        for (action, code) in session {
+            assert_eq!(action.category(), ActionCategory::Session);
+            assert_eq!(bindings.slots(action), [Some(key(code)), None]);
+            assert!(action.rebindable());
+            assert_eq!(Action::from_key(action.key()), Some(action));
+        }
+        assert!(bindings.conflicts().is_empty());
     }
 
     #[test]

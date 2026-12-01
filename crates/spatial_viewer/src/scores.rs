@@ -37,9 +37,20 @@ fn score_ramp(score: f32) -> LinearRgba {
 }
 
 pub(crate) fn scored_point_color(point: &BillboardPoint, strength: f32) -> [f32; 4] {
-    if point.is_query {
-        return QUERY_MARKER.to_linear().to_f32_array();
-    }
+    use spatial_api::PointStatus;
+    let placeholder = match point.status {
+        PointStatus::Unexplored => Color::srgb(0.38, 0.47, 0.65),
+        PointStatus::Queued => Color::srgb(0.52, 0.82, 0.87),
+        PointStatus::Generating => Color::srgb(0.96, 0.67, 0.30),
+        PointStatus::Failed => Color::srgb(0.93, 0.40, 0.38),
+        PointStatus::Unknown => Color::srgb(0.65, 0.57, 0.73),
+        PointStatus::Ready if point.is_query => QUERY_MARKER,
+        PointStatus::Ready => return ready_point_color(point, strength),
+    };
+    placeholder.to_linear().to_f32_array()
+}
+
+fn ready_point_color(point: &BillboardPoint, strength: f32) -> [f32; 4] {
     let base = point_color(point.image_id);
     if strength == 0.0 {
         return base;

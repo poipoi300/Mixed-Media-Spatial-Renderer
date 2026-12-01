@@ -38,15 +38,15 @@ use spatial_viewer_ui::{
     update_performance_button_colors, update_performance_panels, update_performance_text,
     update_rename_prompt, update_resolution_button_colors, update_resolution_text,
     update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
-    update_selection_box, update_start_button_colors, update_start_panels, update_start_text,
-    update_typing_focus, update_ui_input_capture, Action, AnimationSettings, AudioSettings,
-    AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
+    update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
+    update_start_text, update_typing_focus, update_ui_input_capture, Action, AnimationSettings,
+    AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
     BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems,
     ControlInput, ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings,
     DownloadSettings, EditControls, FolderControls, HudVisibility, LookCrosshair,
     NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
     PlaybackSettings, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
-    StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
+    SessionHudState, StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
 };
 
 mod arrangement_history;
@@ -76,7 +76,9 @@ mod performance;
 mod point_cloud;
 mod scores;
 mod search;
+mod session_stream;
 mod stream_relay;
+mod trajectories;
 mod video_controls;
 mod video_stream;
 mod video_strip;
@@ -140,6 +142,10 @@ use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
 };
 use search::{run_search, SearchState};
+use session_stream::{
+    apply_session_gpu_policy, poll_session_stream, report_session_viewport, SessionStreamTask,
+};
+use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
     handle_video_keyboard, release_slider_drag, remember_playback_positions,
@@ -325,6 +331,9 @@ fn main() -> Result<()> {
         bail!("Viewer API returned non-ok status: {}", health.status);
     }
 
+    let session = SessionStreamTask::from_health(health, args.session_vram_budget_mib);
+    let rootless = session.as_ref().is_some_and(SessionStreamTask::rootless);
+
     // No catalog is loaded at startup: the scene starts empty and the last
     // used roots (if any) are loaded through the start menu's background
     // task once the app is running, so the window appears immediately.
@@ -346,22 +355,28 @@ fn main() -> Result<()> {
     let initial_view_distance = initial_camera_distance(cell, BILLBOARD_WORLD_SIZE);
     let axis_labels = projection.axis_labels.clone().map(axis_label);
     // A performance run names its roots and never fetches URLs.
-    let restored_catalog = if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
+    let restored_catalog = if rootless {
+        RestoredCatalog::default()
+    } else if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
         RestoredCatalog {
             roots: serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
                 || format!("Performance run requires {}", performance::PERF_ROOTS_ENV),
             )?)
             .context("Invalid performance catalog roots")?,
             url_catalogs: Vec::new(),
+            ..default()
         }
     } else {
         RestoredCatalog {
             roots: load_last_catalog_roots(),
             url_catalogs: load_last_url_catalogs(),
+            ..default()
         }
     };
 
-    if restored_catalog.roots.is_empty() && restored_catalog.url_catalogs.is_empty() {
+    if rootless {
+        println!("Opening a catalog session.");
+    } else if restored_catalog.roots.is_empty() && restored_catalog.url_catalogs.is_empty() {
         println!("No previous catalog to restore; open Catalog options to load one.");
     } else {
         println!(
@@ -375,6 +390,13 @@ fn main() -> Result<()> {
         for catalog in &restored_catalog.url_catalogs {
             println!("  {}", catalog.url);
         }
+    }
+    if let Some(session) = &session {
+        let (bytes, _) = session.gpu_policy(args.texture_budget_mib as usize * 1024 * 1024);
+        println!(
+            "Session texture VRAM ceiling: {} MiB",
+            bytes / (1024 * 1024)
+        );
     }
     let texture_side = if args.max_texture_side == 0 {
         "source".to_owned()
@@ -398,6 +420,9 @@ fn main() -> Result<()> {
     );
 
     let mut app = App::new();
+    if let Some(session) = session {
+        app.insert_resource(session);
+    }
     let measuring = args.benchmark_seconds.is_some()
         || std::env::var_os(performance::PERF_CONFIG_ENV).is_some();
     // Benchmark and harness runs neither follow nor change the user's
@@ -468,6 +493,8 @@ fn main() -> Result<()> {
         .init_resource::<WithheldPlaceholders>()
         .add_event::<FolderCommand>()
         .init_resource::<CatalogLoadTask>()
+        .init_resource::<TrajectoryPaths>()
+        .init_resource::<SessionHudState>()
         .init_resource::<InitialPlayerPlacement>()
         .init_resource::<FolderPickTask>()
         .init_resource::<LastPickedFolder>()
@@ -652,6 +679,7 @@ fn main() -> Result<()> {
                         apply_folder_requests,
                         apply_edit_requests,
                         poll_catalog_load_task,
+                        poll_session_stream,
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
@@ -685,6 +713,7 @@ fn main() -> Result<()> {
                     fly_camera_controls,
                     teleport_on_arrow_keys,
                     fit_selection_to_view,
+                    handle_trajectory_actions,
                     fly_camera_to_fit,
                     sync_axis_gizmo_camera,
                     refresh_axis_gizmo_labels,
@@ -718,9 +747,15 @@ fn main() -> Result<()> {
                     (
                         performance::stamp_stage("ui_and_camera"),
                         receive_media_probes,
-                        apply_video_playback_frame,
-                        performance::stamp_stage("video_frames"),
-                        schedule_image_loads,
+                        (
+                            apply_session_gpu_policy,
+                            apply_video_playback_frame.run_if(|loading: Res<ImageLoadingState>| {
+                                !loading.uploads_paused()
+                            }),
+                            performance::stamp_stage("video_frames"),
+                            schedule_image_loads,
+                        )
+                            .chain(),
                         performance::stamp_stage("schedule_image_loads"),
                         // Launching right after the spawn, so a revealed
                         // image never draws a frame at its final place.
@@ -734,6 +769,7 @@ fn main() -> Result<()> {
                             // move.
                             animate_billboards,
                             animate_retiring_billboards,
+                            report_session_viewport,
                             sync_folder_shells,
                             animate_folder_shells,
                             sync_folder_labels,
@@ -762,7 +798,7 @@ fn main() -> Result<()> {
                         performance::stamp_stage("labels_and_selection"),
                         apply_point_cloud_slice,
                         (update_score_point_colors, apply_point_cloud_edits).chain(),
-                        update_view_bounds,
+                        (update_view_bounds, sync_trajectory_overlay).chain(),
                         performance::stamp_stage("point_cloud"),
                     )
                         .chain(),
@@ -785,7 +821,7 @@ fn main() -> Result<()> {
                 // Reads input as actions, so after this frame's typing and
                 // capture state is settled: the key that ends a capture or an
                 // edit must not also reach the world or the pause menu.
-                .after(update_typing_focus),
+                .after(poll_session_stream),
         )
         .add_systems(
             Update,
@@ -794,7 +830,7 @@ fn main() -> Result<()> {
                 update_control_text,
                 update_billboard_text,
                 update_folder_text,
-                (update_search_text, update_score_hud).chain(),
+                (update_search_text, update_score_hud, update_session_hud).chain(),
                 update_debug_text,
                 update_performance_text,
                 update_resolution_text,
@@ -921,6 +957,7 @@ fn setup_scene(
     mut images: ResMut<Assets<Image>>,
     media_settings: Res<MediaSettings>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    session: Option<Res<SessionStreamTask>>,
 ) {
     let texture_encoding = detect_billboard_texture_encoding(render_device.as_deref());
     println!(
@@ -962,12 +999,18 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    commands.insert_resource(ImageLoadingState::new(
+    let slider_budget = scene.texture_budget_mib as usize * 1024 * 1024;
+    let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
-        scene.texture_budget_mib as usize * 1024 * 1024,
+        slider_budget,
         scene.image_concurrency,
         scene.max_texture_side,
-    ));
+    );
+    if let Some(session) = &session {
+        let (budget, yielding) = session.gpu_policy(slider_budget);
+        loading.set_session_gpu_policy(budget, yielding);
+    }
+    commands.insert_resource(loading);
     commands.insert_resource(NavigationSettings::new(
         scene.camera_speed,
         scene.navigation_reference_distance,
@@ -1002,7 +1045,9 @@ fn setup_scene(
     commands.insert_resource(PerformanceMetrics::default());
     commands.insert_resource(PauseMenuState::default());
     commands.insert_resource(render_resolution);
-    commands.insert_resource(StartMenuState::default());
+    let mut start_menu = StartMenuState::default();
+    start_menu.rootless = session.as_ref().is_some_and(|session| session.rootless());
+    commands.insert_resource(start_menu);
     commands.insert_resource(AxisGizmoState::default());
     commands.insert_resource(VideoControlsState::default());
     let label_font = load_label_font();

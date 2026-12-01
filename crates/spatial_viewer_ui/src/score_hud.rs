@@ -26,7 +26,15 @@ impl ScoreHudState {
     }
 
     fn display(&self) -> Display {
-        if self.has_scores || self.label.is_some() {
+        if self.has_scores {
+            Display::Flex
+        } else {
+            Display::None
+        }
+    }
+
+    fn navigation_display(&self) -> Display {
+        if self.has_scores && self.match_count > 0 {
             Display::Flex
         } else {
             Display::None
@@ -44,6 +52,9 @@ impl ScoreHudState {
 
 #[derive(Component)]
 pub struct ScoreHud;
+
+#[derive(Component)]
+pub struct ScoreHudNavigation;
 
 pub(crate) fn spawn_score_hud(parent: &mut ChildBuilder) {
     parent
@@ -73,12 +84,16 @@ pub(crate) fn spawn_score_hud(parent: &mut ChildBuilder) {
                 ))
                 .with_children(|pill| {
                     spawn_text(pill, ViewerUiText::ScoreLabel);
-                    pill.spawn(Node {
-                        flex_shrink: 0.0,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(6.0),
-                        ..default()
-                    })
+                    pill.spawn((
+                        ScoreHudNavigation,
+                        Node {
+                            display: Display::None,
+                            flex_shrink: 0.0,
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(6.0),
+                            ..default()
+                        },
+                    ))
                     .with_children(|navigation| {
                         spawn_text(navigation, ViewerUiText::ScoreCounter);
                         spawn_button(
@@ -114,13 +129,17 @@ pub fn handle_score_buttons(
 
 pub fn update_score_hud(
     hud: Res<ScoreHudState>,
-    mut panels: Query<&mut Node, With<ScoreHud>>,
+    mut panels: Query<&mut Node, (With<ScoreHud>, Without<ScoreHudNavigation>)>,
+    mut navigations: Query<&mut Node, (With<ScoreHudNavigation>, Without<ScoreHud>)>,
     mut texts: UiTextQuery,
     mut buttons: UiButtonColorQuery,
 ) {
     if hud.is_changed() {
         for mut node in &mut panels {
             node.display = hud.display();
+        }
+        for mut node in &mut navigations {
+            node.display = hud.navigation_display();
         }
         if hud.display() != Display::None {
             for (mut text, kind) in &mut texts {
@@ -137,7 +156,7 @@ pub fn update_score_hud(
             }
         }
     }
-    if hud.display() != Display::None {
+    if hud.navigation_display() != Display::None {
         for (button, interaction, color) in &mut buttons {
             if matches!(button, ViewerUiButton::NavigateScores(_)) {
                 if hud.match_count == 0 {
@@ -158,15 +177,20 @@ mod tests {
     fn hud_visibility_and_counter_follow_scores_and_label() {
         let mut hud = ScoreHudState::default();
         assert_eq!(hud.display(), Display::None);
+        assert_eq!(hud.navigation_display(), Display::None);
 
         hud.label = Some("Results".to_owned());
+        assert_eq!(hud.display(), Display::None);
+        assert_eq!(hud.navigation_display(), Display::None);
+
+        hud.has_scores = true;
         assert_eq!(hud.display(), Display::Flex);
-        assert_eq!(hud.counter(), "0 matches");
+        assert_eq!(hud.navigation_display(), Display::None);
 
         hud.label = None;
-        hud.has_scores = true;
         hud.match_count = 3;
         assert_eq!(hud.display(), Display::Flex);
+        assert_eq!(hud.navigation_display(), Display::Flex);
         assert_eq!(hud.counter(), "3 matches");
         hud.current_index = Some(0);
         assert_eq!(hud.counter(), "1 / 3");

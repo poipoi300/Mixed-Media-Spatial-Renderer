@@ -35,6 +35,30 @@ struct Flight {
     elapsed: f32,
 }
 
+impl CameraFlight {
+    pub(crate) fn is_active(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.flight = None;
+    }
+}
+
+pub(crate) fn manual_camera_input(input: &ControlInput) -> bool {
+    FLIGHT_ENDING_ACTIONS
+        .iter()
+        .any(|&action| input.pressed(action))
+        || [
+            Action::StepRight,
+            Action::StepLeft,
+            Action::StepUp,
+            Action::StepDown,
+        ]
+        .into_iter()
+        .any(|action| input.just_pressed(action))
+}
+
 /// Starts a flight that fits the selection to the view when the fit key is
 /// pressed, or everything the scene shows when the fit-all key is.
 #[allow(clippy::too_many_arguments)]

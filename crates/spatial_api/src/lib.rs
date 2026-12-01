@@ -547,6 +547,33 @@ impl SpatialApiClient {
             .json()
     }
 
+    /// Submits session controls, reading only the error from a successful reply.
+    pub fn session_projection_error(
+        &self,
+        request: &ProjectionRequest,
+    ) -> Result<Option<String>, String> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Reply {
+            panel: Option<PanelStatus>,
+        }
+
+        #[derive(Deserialize)]
+        struct PanelStatus {
+            error: Option<String>,
+        }
+
+        let body = self
+            .post("/projection", request, READ_TIMEOUT)?
+            .bytes()
+            .map_err(|error| error.to_string())?;
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let reply: Reply = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+        Ok(reply.panel.and_then(|panel| panel.error))
+    }
+
     /// Reports the viewer's camera and GPU yield state to a session server.
     pub fn viewport(&self, request: &ViewportRequest) -> Result<(), String> {
         let response = self.post("/viewport", request, READ_TIMEOUT)?;

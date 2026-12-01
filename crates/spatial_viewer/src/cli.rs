@@ -24,6 +24,7 @@ pub struct ViewerArgs {
     /// cap: catalog images differ ~100x in size, so a count cannot bound the
     /// memory that actually runs out.
     pub texture_budget_mib: u32,
+    pub session_vram_budget_mib: u32,
     pub image_concurrency: usize,
     pub max_texture_side: u32,
     /// Ceiling on video playback rate; a slower source plays at its native
@@ -39,13 +40,17 @@ pub struct ViewerArgs {
 
 impl ViewerArgs {
     pub fn parse() -> Result<Self> {
-        let mut args = std::env::args().skip(1);
+        Self::parse_args(std::env::args().skip(1))
+    }
+
+    fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut control_assignments: Vec<String> = Vec::new();
         let mut parsed = Self {
             api: "http://127.0.0.1:8765".to_owned(),
             controls: ControlValues::new(),
             limit: 10_000,
             texture_budget_mib: spatial_viewer_ui::DEFAULT_TEXTURE_BUDGET_MIB,
+            session_vram_budget_mib: 512,
             image_concurrency: 12,
             // Source resolution. Sizing every image down cost a visible
             // quality drop on 78% of on-screen billboards while saving only
@@ -64,6 +69,9 @@ impl ViewerArgs {
                 "--limit" => parsed.limit = parse_value(&flag, args.next())?,
                 "--texture-budget-mib" => {
                     parsed.texture_budget_mib = parse_value(&flag, args.next())?
+                }
+                "--session-vram-budget-mib" => {
+                    parsed.session_vram_budget_mib = parse_value(&flag, args.next())?
                 }
                 "--image-concurrency" => {
                     parsed.image_concurrency = parse_value(&flag, args.next())?
@@ -120,6 +128,8 @@ OPTIONS:
     --texture-budget-mib <MIB>
                           VRAM ceiling for resident billboard textures [default: 6144].
                           Adjustable at runtime from the Billboards panel
+    --session-vram-budget-mib <MIB>
+                          Safe texture VRAM ceiling for session streams [default: 512]
     --image-concurrency <COUNT>
                           Concurrent local media decode workers [default: 12]. Decode
                           threads contend with rendering: higher values raise decode
@@ -138,4 +148,29 @@ OPTIONS:
     -h, --help            Print help
 "
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ceiling_is_independent_of_the_slider() {
+        let defaults = ViewerArgs::parse_args(std::iter::empty()).unwrap();
+        assert_eq!(defaults.session_vram_budget_mib, 512);
+        assert_eq!(defaults.texture_budget_mib, 6144);
+        let custom = ViewerArgs::parse_args(
+            [
+                "--session-vram-budget-mib",
+                "0",
+                "--texture-budget-mib",
+                "1024",
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(custom.session_vram_budget_mib, 0);
+        assert_eq!(custom.texture_budget_mib, 1024);
+    }
 }
