@@ -241,6 +241,25 @@ impl PointCloud {
         self.epoch += 1;
     }
 
+    /// Updates vertex colors by image id, leaving chunk geometry and visibility intact.
+    pub fn update_colors(&mut self, colors: &[(usize, [f32; 4])]) {
+        for &(image_id, color) in colors {
+            let Some(&index) = self.id_to_index.get(&image_id) else {
+                continue;
+            };
+            let index = index as usize;
+            if self.colors[index] == color {
+                continue;
+            }
+            self.colors[index] = color;
+            let chunk = self.chunk_of_point[index] as usize;
+            if self.renders(index) && !self.chunk_dirty[chunk] {
+                self.chunk_dirty[chunk] = true;
+                self.dirty_queue.push(chunk as u32);
+            }
+        }
+    }
+
     /// Moves a single point (identified by its image id) to a new position.
     /// The point keeps its chunk membership; the chunk's AABB grows to keep
     /// covering it. A mesh rebake is queued (and the epoch bumped) only when
@@ -1029,6 +1048,36 @@ mod tests {
             .sum();
         assert_eq!(chunk_points, 4000);
         assert_eq!(cloud.point_count(), 4000);
+    }
+
+    #[test]
+    fn recoloring_rebakes_only_rendered_points_without_changing_visibility() {
+        let (mut world, mut cloud) = build_cloud(test_points(4000, 1.0));
+        let color = [0.1, 0.2, 0.3, 1.0];
+        let index = cloud.id_to_index[&17] as usize;
+        let chunk = cloud.chunk_of_point[index] as usize;
+        let epoch = cloud.epoch();
+        cloud.update_colors(&[(17, color), (17, color)]);
+        assert_eq!(cloud.dirty_queue, vec![chunk as u32]);
+        assert_eq!(cloud.epoch(), epoch);
+        let handle = cloud.chunks[chunk].mesh.clone();
+        let visible = cloud.chunks[chunk].visible_points;
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        bake_all_pending(&mut cloud, &mut meshes);
+        let mesh = meshes.get(&handle).unwrap();
+        let Some(bevy::render::mesh::VertexAttributeValues::Float32x4(colors)) =
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("expected vertex colors");
+        };
+        assert_eq!(colors.iter().filter(|&&value| value == color).count(), 24);
+        assert_eq!(cloud.chunks[chunk].visible_points, visible);
+
+        cloud.set_point_visible(17, false);
+        bake_all_pending(&mut cloud, &mut meshes);
+        cloud.update_colors(&[(17, point_color(17))]);
+        assert!(cloud.dirty_queue.is_empty());
+        assert_eq!(cloud.colors[index], point_color(17));
     }
 
     #[test]

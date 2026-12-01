@@ -6,6 +6,7 @@ mod edit_panel;
 mod folder_panel;
 mod input_bindings;
 mod look_crosshair;
+mod score_hud;
 mod search_panel;
 mod selection_box;
 mod text_entry;
@@ -45,6 +46,9 @@ pub use input_bindings::{
     Input, Modifier, Modifiers, Slots, TypingFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
+pub use score_hud::{
+    handle_score_buttons, update_score_hud, ScoreHudState, ScoreNavigationRequest,
+};
 pub use search_panel::{
     apply_search_typing, handle_search_buttons, update_search_button_colors, update_search_panels,
     update_search_text, SearchControls, SearchRequest,
@@ -190,6 +194,7 @@ pub struct BillboardControls {
     pub snap_to_grid: bool,
     /// The billboard under the pointer grows a little.
     pub grow_on_hover: bool,
+    pub score_strength: f32,
 }
 
 #[derive(Resource, Default)]
@@ -700,6 +705,9 @@ pub enum ViewerUiButton {
     ToggleBillboardCoordinates,
     ToggleBillboardGridSnap,
     ToggleBillboardHoverGrowth,
+    LowerScoreStrength,
+    RaiseScoreStrength,
+    NavigateScores(ScoreNavigationRequest),
     TextureLower,
     TextureHigher,
     SetTextureBudgetFromSlider,
@@ -766,6 +774,9 @@ pub enum ViewerUiText {
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
     BillboardTextureBudgetSummary,
+    BillboardScoreStrength,
+    ScoreLabel,
+    ScoreCounter,
     FolderSummary,
     FolderTagsMark,
     FolderCloseIconsMark,
@@ -1187,6 +1198,7 @@ impl AxisGizmoState {
 impl BillboardControls {
     /// Whether billboards grow on hover before the user has chosen.
     pub const DEFAULT_GROW_ON_HOVER: bool = true;
+    pub const DEFAULT_SCORE_STRENGTH: f32 = 0.85;
 
     pub fn new(texture_budget_mib: u32, max_texture_side: u32) -> Self {
         Self {
@@ -1196,12 +1208,26 @@ impl BillboardControls {
             show_coordinates: false,
             snap_to_grid: false,
             grow_on_hover: Self::DEFAULT_GROW_ON_HOVER,
+            score_strength: Self::DEFAULT_SCORE_STRENGTH,
         }
     }
 
     /// The VRAM ceiling in bytes, as the loader accounts for it.
     pub fn texture_budget_bytes(&self) -> usize {
         self.texture_budget_mib as usize * 1024 * 1024
+    }
+
+    pub fn score_strength(&self) -> f32 {
+        if self.score_strength.is_finite() {
+            self.score_strength.clamp(0.0, 1.0)
+        } else {
+            Self::DEFAULT_SCORE_STRENGTH
+        }
+    }
+
+    fn adjust_score_strength(&mut self, step: f32) {
+        self.score_strength =
+            ((self.score_strength() * 20.0).round() + step).clamp(0.0, 20.0) / 20.0;
     }
 
     fn lower_texture_limit(&mut self) {
@@ -1673,6 +1699,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                     HudPanels,
                 ))
                 .with_children(|bounds| {
+                    score_hud::spawn_score_hud(bounds);
                     // Right-hand columns align their pills to the right edge
                     // of the 16:9 frame so collapsed pills hug the frame
                     // instead of floating at a fixed column width.
@@ -1798,6 +1825,8 @@ pub fn handle_billboard_buttons(
             }
             ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.toggle_snap_to_grid(),
             ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.toggle_grow_on_hover(),
+            ViewerUiButton::LowerScoreStrength => billboard_controls.adjust_score_strength(-1.0),
+            ViewerUiButton::RaiseScoreStrength => billboard_controls.adjust_score_strength(1.0),
             ViewerUiButton::TextureLower => billboard_controls.lower_texture_limit(),
             ViewerUiButton::TextureHigher => billboard_controls.raise_texture_limit(),
             _ => {}
@@ -2053,6 +2082,12 @@ inview {:>5}/{:<5} textured",
                     billboard_stats.orientation_skipped,
                     billboard_stats.visible_textured,
                     billboard_stats.visible_billboards,
+                );
+            }
+            ViewerUiText::BillboardScoreStrength => {
+                **text = format!(
+                    "Score strength {:.0}%",
+                    billboard_controls.score_strength() * 100.0
                 );
             }
             ViewerUiText::BillboardTextureBudgetSummary => {
@@ -2394,7 +2429,10 @@ pub fn update_billboard_button_colors(
             ViewerUiButton::ToggleBillboardCoordinates => billboard_controls.show_coordinates,
             ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.snap_to_grid,
             ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.grow_on_hover,
-            ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher => false,
+            ViewerUiButton::TextureLower
+            | ViewerUiButton::TextureHigher
+            | ViewerUiButton::LowerScoreStrength
+            | ViewerUiButton::RaiseScoreStrength => false,
             _ => continue,
         };
         set_button_color(color, active, interaction);
@@ -3167,6 +3205,14 @@ fn spawn_billboards_pill(parent: &mut ChildBuilder) {
                             ),
                         ],
                     );
+                    spawn_text(expanded, ViewerUiText::BillboardScoreStrength);
+                    spawn_button_row(
+                        expanded,
+                        &[
+                            (ViewerUiButton::LowerScoreStrength, "-"),
+                            (ViewerUiButton::RaiseScoreStrength, "+"),
+                        ],
+                    );
                     spawn_title(expanded, "Cache and detail");
                     spawn_button_row(
                         expanded,
@@ -3525,6 +3571,8 @@ pub(crate) fn disabled_button_color() -> Color {
 
 fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> bool {
     match button {
+        ViewerUiButton::LowerScoreStrength => controls.score_strength() <= 0.0,
+        ViewerUiButton::RaiseScoreStrength => controls.score_strength() >= 1.0,
         ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher => {
             controls.max_texture_side == 0
         }

@@ -116,30 +116,60 @@ pub(crate) fn run_search(
         state.pending = None;
         return;
     }
-    if !shown.contains(&image_id) {
-        // Opens the folders it is in, once the scene knows them and as long
-        // as any of them is closed.
-        let enclosing: Vec<_> = scene
+    if focus_match(
+        image_id,
+        &scene,
+        &mut folder_view,
+        &mut flight,
+        &mut selection,
+        real_time.elapsed_secs(),
+        camera.get_single().ok(),
+    ) {
+        state.pending = None;
+    }
+}
+
+/// Flies to and selects `image_id`, returning `true` once focused or when
+/// focusing cannot proceed, and `false` only while waiting for an enclosing
+/// folder to finish opening.
+pub(crate) fn focus_match(
+    image_id: usize,
+    scene: &ExplorerScene,
+    folder_view: &mut FolderViewState,
+    flight: &mut CameraFlight,
+    selection: &mut SelectionState,
+    now_seconds: f32,
+    camera: Option<(&Transform, &Projection)>,
+) -> bool {
+    let Some(point) = scene
+        .image_points
+        .iter()
+        .find(|point| point.image_id == image_id && point.scale >= 1.0)
+    else {
+        // A folder preview also needs to open before the view can fly to
+        // the image's full-size position.
+        if let Some(index) = scene
             .folders
             .folder_of(image_id)
             .and_then(|folder| scene.folders.index_of(&folder.key))
-            .map(|index| scene.folders.ancestry_keys(index).cloned().collect())
-            .unwrap_or_default();
-        if enclosing.iter().any(|key| !folder_view.is_open(key)) {
-            folder_view.open_all(enclosing.iter(), real_time.elapsed_secs());
+        {
+            if scene
+                .folders
+                .ancestry_keys(index)
+                .any(|key| !folder_view.is_open(key))
+            {
+                folder_view.open_all(scene.folders.ancestry_keys(index), now_seconds);
+                return false;
+            }
+            if scene.folders.revision != folder_view.revision() {
+                return false;
+            }
         }
-        return;
-    }
-    let (Some(point), Ok((camera_transform, Projection::Perspective(perspective)))) = (
-        scene
-            .image_points
-            .iter()
-            .find(|point| point.image_id == image_id),
-        camera.get_single(),
-    ) else {
-        return;
+        return true;
     };
-    state.pending = None;
+    let Some((camera_transform, Projection::Perspective(perspective))) = camera else {
+        return true;
+    };
     let half = scene.billboard_world_size * 0.5;
     let right = camera_transform.rotation * Vec3::X * half;
     let up = camera_transform.rotation * Vec3::Y * half;
@@ -150,13 +180,14 @@ pub(crate) fn run_search(
         point.position - right + up,
     ];
     fly_to_fit(
-        &mut flight,
+        flight,
         camera_transform,
         perspective,
         &corners,
         scene.billboard_world_size,
     );
     selection.select_only_images([image_id]);
+    true
 }
 
 #[cfg(test)]
@@ -194,5 +225,23 @@ mod tests {
         // Folder names are not searched.
         assert_eq!(find_matches(&projection, "cats"), Vec::<usize>::new());
         assert!(find_matches(&projection, "").is_empty());
+    }
+
+    #[test]
+    fn focus_match_clears_unfocusable_targets_instead_of_spinning() {
+        let scene = crate::tests::test_scene();
+        let mut folders = FolderViewState::default();
+        let mut flight = CameraFlight::default();
+        let mut selection = SelectionState::default();
+        // Missing point with no enclosing folder resolves immediately.
+        assert!(focus_match(
+            999,
+            &scene,
+            &mut folders,
+            &mut flight,
+            &mut selection,
+            0.0,
+            None,
+        ));
     }
 }

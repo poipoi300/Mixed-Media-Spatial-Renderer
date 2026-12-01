@@ -46,7 +46,8 @@ use crate::image_loading::{
     BillboardPoint, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
 };
 use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState};
-use crate::point_cloud::{point_color, PointCloud, PointCloudLayout, PointCloudPoint, ViewBounds};
+use crate::point_cloud::{PointCloud, PointCloudLayout, PointCloudPoint, ViewBounds};
+use crate::scores::scored_point_color;
 use crate::{
     axis_label, billboard_axis_labels, drop_in_background, initial_camera_distance,
     navigation_speed, place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
@@ -353,7 +354,7 @@ pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCl
         .map(|point| PointCloudPoint {
             image_id: point.image_id,
             position: point.position,
-            color: point_color(point.image_id),
+            color: scored_point_color(point, 0.0),
         })
         .collect()
 }
@@ -674,8 +675,12 @@ pub(crate) fn poll_catalog_load_task(
             }
             // Preserve textures while coordinates move. A changed identity or
             // label contract requires recreating the outgoing billboards.
-            let reset = first_snapshot
-                || !projection_preserves_billboards(&scene.projection, &loaded.projection);
+            let reset = if first_snapshot {
+                catalog_load_task.catalog
+                    || !projection_updates_scores(&scene.projection, &loaded.projection)
+            } else {
+                !projection_preserves_billboards(&scene.projection, &loaded.projection)
+            };
             let complete = loaded.complete;
             let roots = loaded.roots.clone();
             apply_projection_to_scene(
@@ -755,6 +760,33 @@ pub(crate) fn projection_preserves_billboards(
             point.path == next.path && point.coordinate_labels == next.coordinate_labels
         })
     })
+}
+
+/// A controls submission may refresh score metadata on the current view.
+fn projection_updates_scores(previous: &ProjectionPage, next: &ProjectionPage) -> bool {
+    previous.axis_labels == next.axis_labels
+        && previous.points.len() == next.points.len()
+        && previous.points.iter().zip(&next.points).all(|(old, new)| {
+            old.image_id == new.image_id
+                && old.point_key == new.point_key
+                && old.position == new.position
+                && old.path == new.path
+                && old.group == new.group
+                && old.width == new.width
+                && old.height == new.height
+                && old.media_type == new.media_type
+                && old.duration_seconds == new.duration_seconds
+                && old.coordinate_labels == new.coordinate_labels
+                && old.web == new.web
+                && old.status == new.status
+                && old.mutable_position == new.mutable_position
+        })
+        && (previous.score_label != next.score_label
+            || previous
+                .points
+                .iter()
+                .zip(&next.points)
+                .any(|(old, new)| old.score != new.score))
 }
 
 /// A partial catalog does not yet know its final extents, so a freshly
@@ -870,7 +902,9 @@ pub(crate) fn apply_projection_to_scene(
                 ));
         }
         for (_, billboard) in scene_queries.billboards.iter() {
-            cloud.set_point_visible(billboard.image_id, false);
+            if loading_state.loaded_point(billboard.image_id).is_some() {
+                cloud.set_point_visible(billboard.image_id, false);
+            }
         }
         follow_loaded_points(commands, loading_state, &folders, cell, scene_queries);
     }
@@ -892,9 +926,13 @@ pub(crate) fn apply_projection_to_scene(
         navigation_settings.retarget_reference_distance(navigation_reference_distance);
         navigation_settings.status.effective_speed = navigation_settings.base_speed;
     }
+    let decodable = image_points
+        .iter()
+        .filter(|point| point.is_decodable())
+        .count();
     *billboard_stats = BillboardStats {
-        entity_count: image_points.len(),
-        pending: image_points.len(),
+        entity_count: decodable,
+        pending: decodable,
         ..default()
     };
 
@@ -1484,6 +1522,47 @@ mod tests {
         };
         assert_eq!(point(hidden).scale, FOLDER_PREVIEW_SCALE);
         assert_eq!(point(folder.previews[0]).position, dragged);
+    }
+
+    #[test]
+    fn score_only_snapshots_keep_billboard_identity() {
+        let previous = test_snapshot(&[(0, [0.0; 3])], true).projection;
+        let mut next = previous.clone();
+        next.score_label = Some("Scored matches".to_owned());
+        assert!(projection_updates_scores(&previous, &next));
+        next.points[0].score = Some(0.8);
+        assert!(projection_updates_scores(&previous, &next));
+        assert!(projection_preserves_billboards(&previous, &next));
+
+        next.points[0].position = [1.0; 3];
+        assert!(!projection_updates_scores(&previous, &next));
+    }
+
+    #[test]
+    fn billboard_stats_exclude_non_decodable_markers() {
+        let (mut app, _camera, sender) = catalog_app();
+        let mut snapshot = test_snapshot(
+            &[(0, [0.0; 3]), (1, [1.0, 0.0, 0.0]), (2, [2.0, 0.0, 0.0])],
+            true,
+        );
+        snapshot.projection.points[1].media_type = "query".to_owned();
+        snapshot.projection.points[1].path.clear();
+        snapshot.projection.points[2].path.clear();
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            snapshot,
+            &input,
+        ));
+        app.update();
+        let stats = app.world().resource::<BillboardStats>();
+        assert_eq!(stats.entity_count, 1);
+        assert_eq!(stats.pending, 1);
     }
 
     #[test]

@@ -92,10 +92,10 @@ const DRAG_DISTANCE_SCROLL_FACTOR: f32 = 1.12;
 /// Width of the accent rim a highlight quad leaves visible around the
 /// selected picture, as a fraction of the billboard's edge (split between
 /// opposite sides).
-const HIGHLIGHT_RIM_FRACTION: f32 = 0.03;
+pub(crate) const HIGHLIGHT_RIM_FRACTION: f32 = 0.03;
 /// How far behind the billboard plane (toward -Z in billboard-local space,
 /// away from the camera) the highlight quad sits to avoid z-fighting.
-const HIGHLIGHT_BEHIND_OFFSET_FACTOR: f32 = 0.02;
+pub(crate) const HIGHLIGHT_BEHIND_OFFSET_FACTOR: f32 = 0.02;
 /// Matches the point cloud's `SELECTED` palette entry.
 const HIGHLIGHT_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.9);
 /// Fraction of the camera distance the translate gizmo spans, keeping its
@@ -2045,6 +2045,8 @@ mod tests {
                 path: "".into(),
                 position: Vec3::ZERO,
                 scale: 1.0,
+                score: None,
+                is_query: false,
                 is_video: false,
                 duration_seconds: None,
                 source_size: None,
@@ -2055,6 +2057,8 @@ mod tests {
                 path: "".into(),
                 position: Vec3::ONE,
                 scale: 1.0,
+                score: None,
+                is_query: false,
                 is_video: false,
                 duration_seconds: None,
                 source_size: None,

@@ -1358,6 +1358,8 @@ pub(crate) fn lay_out_points(
                 path: Arc::from(point.path.as_str()),
                 position,
                 scale,
+                score: crate::scores::normalized_score(point.score),
+                is_query: point.media_type == "query",
                 is_video: point.media_type == "video",
                 duration_seconds: point.duration_seconds,
                 source_size: point

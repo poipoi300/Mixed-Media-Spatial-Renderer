@@ -454,6 +454,8 @@ actions! {
     SelectAll,
     FitSelection,
     FitAll,
+    NextScoreMatch,
+    PrevScoreMatch,
     ClearSelection,
     Undo,
     Redo,
@@ -498,6 +500,8 @@ impl Action {
             | Self::SelectAll
             | Self::FitSelection
             | Self::FitAll
+            | Self::NextScoreMatch
+            | Self::PrevScoreMatch
             | Self::ClearSelection => ActionCategory::Selection,
             Self::Undo | Self::Redo => ActionCategory::Editing,
             Self::OpenFolder | Self::CloseFolder | Self::DeleteFolder | Self::ContextMenu => {
@@ -532,6 +536,8 @@ impl Action {
             Self::SelectAll => "Select every image and closed folder shown",
             Self::FitSelection => "Fit the selection to the screen",
             Self::FitAll => "Fit everything to the screen",
+            Self::NextScoreMatch => "Fly to the next scored match",
+            Self::PrevScoreMatch => "Fly to the previous scored match",
             Self::ClearSelection => "Clear the selection, before the pause menu",
             Self::Undo => "Undo the last arrangement change",
             Self::Redo => "Redo",
@@ -613,6 +619,8 @@ impl Action {
             Self::SelectAll => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyA)] }),
             Self::FitSelection => own(Press, const { &[key(KeyCode::KeyF)] }),
             Self::FitAll => own(Press, const { &[double_tap(KeyCode::KeyF)] }),
+            Self::NextScoreMatch => own(Press, const { &[key(KeyCode::BracketRight)] }),
+            Self::PrevScoreMatch => own(Press, const { &[key(KeyCode::BracketLeft)] }),
             Self::ClearSelection => shared(Press, Self::PauseMenu),
             Self::Undo => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyZ)] }),
             Self::Redo => own(

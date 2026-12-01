@@ -182,6 +182,8 @@ pub struct BillboardPoint {
     /// Size relative to a full billboard: below 1 for the small previews a
     /// closed folder shows.
     pub scale: f32,
+    pub score: Option<f32>,
+    pub is_query: bool,
     pub is_video: bool,
     pub duration_seconds: Option<f32>,
     /// Source pixel dimensions, when the catalog knows them. Used to charge
@@ -204,6 +206,10 @@ pub struct BillboardPoint {
 const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 3800;
 
 impl BillboardPoint {
+    pub fn is_decodable(&self) -> bool {
+        !self.path.is_empty() && !self.is_query
+    }
+
     /// VRAM this point's texture will occupy once resident.
     ///
     /// Counts only the image rectangle, which is all the decode encodes: a
@@ -259,6 +265,7 @@ pub struct RetiredBillboard {
 #[derive(Resource)]
 pub struct ImageLoadingState {
     pending: SpatialPendingIndex,
+    any_scored: bool,
     /// Bumped whenever the point set is replaced or updated, so systems
     /// that derive per-billboard state from points know to refresh it.
     points_revision: u64,
@@ -449,11 +456,18 @@ const FAR_PROBE_SEED_SALT: u64 = 0x5eed_f00d_cafe_d00d;
 
 /// Pending-load spatial index for a whole point set, built ahead of a scene
 /// reset (on the catalog load thread) so the reset itself is O(1).
-pub struct PreparedPendingIndex(SpatialPendingIndex);
+pub struct PreparedPendingIndex {
+    index: SpatialPendingIndex,
+    any_scored: bool,
+}
 
 impl PreparedPendingIndex {
     pub fn new(points: Vec<BillboardPoint>) -> Self {
-        Self(SpatialPendingIndex::new(points))
+        let any_scored = points.iter().any(|point| point.score.is_some());
+        Self {
+            index: SpatialPendingIndex::new(points),
+            any_scored,
+        }
     }
 }
 
@@ -486,8 +500,10 @@ impl ImageLoadingState {
         max_in_flight: usize,
         _max_texture_side: u32,
     ) -> Self {
+        let pending = PreparedPendingIndex::new(points);
         Self {
-            pending: SpatialPendingIndex::new(points),
+            pending: pending.index,
+            any_scored: pending.any_scored,
             points_revision: 0,
             in_flight: HashMap::new(),
             loaded: HashMap::new(),
@@ -517,7 +533,8 @@ impl ImageLoadingState {
         max_in_flight: usize,
         _max_texture_side: u32,
     ) {
-        let outgoing_pending = std::mem::replace(&mut self.pending, pending.0);
+        let outgoing_pending = std::mem::replace(&mut self.pending, pending.index);
+        self.any_scored = pending.any_scored;
         self.points_revision += 1;
         let outgoing_in_flight = std::mem::take(&mut self.in_flight);
         let outgoing_loaded = std::mem::take(&mut self.loaded);
@@ -568,7 +585,7 @@ impl ImageLoadingState {
         let identity_changed = |point: &BillboardPoint| {
             points_by_id
                 .get(&point.image_id)
-                .is_some_and(|next| next.path != point.path)
+                .is_some_and(|next| next.is_decodable() && next.path != point.path)
         };
         if self
             .loaded
@@ -581,6 +598,9 @@ impl ImageLoadingState {
         {
             return None;
         }
+
+        self.any_scored = points_by_id.values().any(|point| point.score.is_some());
+        points_by_id.retain(|_, point| point.is_decodable());
 
         self.in_flight.retain(|image_id, load| {
             let kept = points_by_id.contains_key(image_id);
@@ -636,7 +656,8 @@ impl ImageLoadingState {
     }
 
     fn return_to_pending(&mut self, point: BillboardPoint) {
-        if self.loaded.contains_key(&point.image_id)
+        if !point.is_decodable()
+            || self.loaded.contains_key(&point.image_id)
             || self.in_flight.contains_key(&point.image_id)
             || self.failed.contains(&point.image_id)
         {
@@ -710,6 +731,10 @@ impl ImageLoadingState {
         if let Some(record) = self.loaded.get_mut(&image_id) {
             record.point.position = position;
         }
+    }
+
+    pub(crate) fn points_revision(&self) -> u64 {
+        self.points_revision
     }
 
     /// Where and how large a loaded billboard belongs, which its entity
@@ -794,7 +819,7 @@ impl ImageLoadingState {
                 .loaded
                 .values()
                 .filter(|record| !reserved.contains(&record.point.image_id))
-                .map(|record| valuation.of(record.point.position))
+                .map(|record| valuation.of_point(&record.point))
                 .fold(f32::INFINITY, f32::min)
                 * DisplacementBar::ToStart.value_ratio(),
             texture_format: self.texture_format,
@@ -808,7 +833,7 @@ impl ImageLoadingState {
         let mut valued = self
             .loaded
             .values()
-            .map(|record| (valuation.of(record.point.position), record.point.image_id))
+            .map(|record| (valuation.of_point(&record.point), record.point.image_id))
             .collect::<Vec<_>>();
         valued.sort_unstable_by(|left, right| {
             left.0
@@ -899,6 +924,7 @@ pub fn schedule_image_loads(
         view,
         bounds: &view_bounds,
         reference_distance: navigation.reference_distance,
+        any_scored: state.any_scored,
     };
 
     // Free workers held by decodes the camera has put out of reach before
@@ -1204,6 +1230,7 @@ pub fn receive_image_loads(
                     view,
                     bounds: &view_bounds,
                     reference_distance: navigation.reference_distance,
+                    any_scored: state.any_scored,
                 };
                 let victims = if state.cache_is_full_for(&point) {
                     let eviction_order = state.eviction_order(valuation);
@@ -1866,7 +1893,8 @@ fn billboard_surface_transform(
 }
 
 impl SpatialPendingIndex {
-    fn new(points: Vec<BillboardPoint>) -> Self {
+    fn new(mut points: Vec<BillboardPoint>) -> Self {
+        points.retain(BillboardPoint::is_decodable);
         let cell_size = pending_cell_size(&points);
         let mut index = Self {
             cell_size,
@@ -1894,7 +1922,7 @@ impl SpatialPendingIndex {
     }
 
     fn insert(&mut self, point: BillboardPoint) {
-        if !self.ids.insert(point.image_id) {
+        if !point.is_decodable() || !self.ids.insert(point.image_id) {
             return;
         }
         let cell = self.cell_for(point.position);
@@ -1963,6 +1991,7 @@ impl SpatialPendingIndex {
             view,
             bounds,
             reference_distance,
+            ..
         } = valuation;
         let minimum = Vec3::new(cell.x as f32, cell.y as f32, cell.z as f32) * self.cell_size;
         let maximum = minimum + Vec3::splat(self.cell_size);
@@ -1995,6 +2024,7 @@ impl SpatialPendingIndex {
             load_utility_at(nearest, best_alignment, reference_distance)
         };
         bound_from(view.position).max(bound_from(view.lookahead_position))
+            * valuation.max_score_multiplier()
     }
 
     /// Offers pending points to the sampler, walking cells in order of the
@@ -2068,7 +2098,7 @@ impl SpatialPendingIndex {
             if let Some(points) = self.cells.get(&cell) {
                 let offers_before = offers.len();
                 for (index, point) in points.iter().enumerate() {
-                    let value = valuation.of(point.position);
+                    let value = valuation.of_point(point);
                     if value <= 0.0 || !gate.admits(point, value) {
                         continue;
                     }
@@ -2124,7 +2154,7 @@ impl SpatialPendingIndex {
                 continue;
             }
             for (index, point) in points.iter().enumerate() {
-                let value = valuation.of(point.position);
+                let value = valuation.of_point(point);
                 if value <= 0.0 || !gate.admits(point, value) {
                     continue;
                 }
@@ -2155,7 +2185,7 @@ impl SpatialPendingIndex {
                     continue;
                 };
                 for (index, point) in points.iter().enumerate() {
-                    let value = valuation.of(point.position);
+                    let value = valuation.of_point(point);
                     if value <= 0.0 || !gate.admits(point, value) {
                         continue;
                     }
@@ -2334,8 +2364,8 @@ fn candidate_value(
     )
 }
 
-/// What a billboard is worth to the cache this frame: its
-/// [`candidate_value`].
+/// What a billboard is worth to the cache this frame, combining its
+/// spatial utility and any match score.
 ///
 /// Every cache decision reads this one number — which pending point to draw,
 /// which resident to evict, whether an arrival may displace a resident — so
@@ -2347,12 +2377,29 @@ struct Valuation<'a> {
     view: SchedulingView,
     bounds: &'a ViewBounds,
     reference_distance: f32,
+    any_scored: bool,
 }
 
 impl Valuation<'_> {
-    fn of(&self, position: Vec3) -> f32 {
-        candidate_value(position, self.view, self.bounds, self.reference_distance)
+    fn of_point(&self, point: &BillboardPoint) -> f32 {
+        candidate_value(
+            point.position,
+            self.view,
+            self.bounds,
+            self.reference_distance,
+        ) * score_priority_multiplier(point.score, self.any_scored)
     }
+
+    fn max_score_multiplier(&self) -> f32 {
+        score_priority_multiplier(Some(1.0), self.any_scored)
+    }
+}
+
+fn score_priority_multiplier(score: Option<f32>, any_scored: bool) -> f32 {
+    if !any_scored {
+        return 1.0;
+    }
+    crate::scores::normalized_score(score).map_or(1.0, |score| 1.0 + 15.0 * score)
 }
 
 /// Which pending points the cache could take this frame. See
@@ -2397,7 +2444,7 @@ fn replacement_improves_cache(
     valuation: Valuation,
     bar: DisplacementBar,
 ) -> bool {
-    valuation.of(candidate.position) > valuation.of(resident.point.position) * bar.value_ratio()
+    valuation.of_point(candidate) > valuation.of_point(&resident.point) * bar.value_ratio()
 }
 
 /// How clearly a candidate must beat the residents it would displace.
@@ -2668,6 +2715,7 @@ mod tests {
             view,
             bounds,
             reference_distance: 1.0,
+            any_scored: false,
         }
     }
 
@@ -2685,6 +2733,8 @@ mod tests {
             path: format!("image-{image_id}.png").into(),
             position,
             scale: 1.0,
+            score: None,
+            is_query: false,
             is_video: false,
             duration_seconds: None,
             source_size: None,
@@ -2706,6 +2756,7 @@ mod tests {
             view,
             bounds,
             reference_distance: navigation.reference_distance,
+            any_scored: false,
         };
         pending.offer_candidates(&mut reservoir, valuation, AdmissionGate::open(), seed);
         pending.take_candidates(reservoir.take())
@@ -2808,6 +2859,7 @@ mod tests {
             view,
             bounds: &bounds,
             reference_distance: 1.0,
+            any_scored: false,
         };
         let eviction_order = state.eviction_order(valuation);
         let mut drawing = Duration::ZERO;
@@ -3234,7 +3286,7 @@ mod tests {
             texture_limit: 0,
             surface_assets: BillboardSurfaceAssets::default(),
         };
-        let ratio = valuation.of(candidate.position) / valuation.of(resident.point.position);
+        let ratio = valuation.of_point(&candidate) / valuation.of_point(&resident.point);
         assert!(ratio > 1.0 && ratio < BILLBOARD_REPLACEMENT_START_VALUE_RATIO);
 
         assert!(!replacement_improves_cache(
@@ -3272,7 +3324,10 @@ mod tests {
                 forward,
                 lookahead_position: lookahead,
             };
-            let valuation = unit_valuation(view, &bounds);
+            let valuation = Valuation {
+                any_scored: true,
+                ..unit_valuation(view, &bounds)
+            };
             let cell = SpatialCell {
                 x: (unit() * 8.0) as i32 - 4,
                 y: (unit() * 8.0) as i32 - 4,
@@ -3282,7 +3337,9 @@ mod tests {
             let corner = Vec3::new(cell.x as f32, cell.y as f32, cell.z as f32) * index.cell_size;
             for _ in 0..20 {
                 let inside = corner + Vec3::new(unit(), unit(), unit()) * index.cell_size;
-                let value = valuation.of(inside);
+                let mut point = test_point(0, inside);
+                point.score = Some(1.0);
+                let value = valuation.of_point(&point);
                 assert!(
                     value <= bound * (1.0 + 1e-4),
                     "point worth {value} in a cell bounded at {bound}"
@@ -3441,6 +3498,245 @@ mod tests {
             texture_side: 512,
             texture_limit: 0,
             surface_assets: BillboardSurfaceAssets::default(),
+        }
+    }
+
+    #[test]
+    fn non_decodable_markers_never_enter_the_pending_index() {
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let image = test_point(1, Vec3::ZERO);
+        let mut query = test_point(2, Vec3::ONE);
+        query.is_query = true;
+        query.score = Some(1.0);
+        let mut empty = test_point(3, Vec3::Z);
+        empty.path = "".into();
+        let points = vec![image, query.clone(), empty.clone()];
+
+        let mut index = SpatialPendingIndex::new(points.clone());
+        index.insert(query.clone());
+        index.insert(empty.clone());
+        assert_eq!(index.ids, HashSet::from([1]));
+
+        let mut state = ImageLoadingState::new(points.clone(), 16, 1, 0);
+        assert!(state.any_scored);
+        assert_eq!(state.pending.ids, HashSet::from([1]));
+        assert!(state
+            .update_points(vec![query.clone(), empty.clone()])
+            .unwrap()
+            .is_empty());
+        assert!(state.any_scored);
+        state.return_to_pending(query.clone());
+        state.return_to_pending(empty);
+        assert!(state.pending.ids.is_empty());
+        state.reset_with_pending(PreparedPendingIndex::new(points), 16, 1, 0);
+        assert!(state.any_scored);
+        assert_eq!(state.pending.ids, HashSet::from([1]));
+        state.reset_with_pending(PreparedPendingIndex::new(Vec::new()), 16, 1, 0);
+        assert!(!state.any_scored);
+    }
+
+    #[test]
+    fn score_valuation_agrees_across_cache_decisions_and_stays_within_cell_bound() {
+        let bounds = ViewBounds::default();
+        let mut valuation = unit_valuation(stationary_view(Vec3::ZERO, Vec3::X), &bounds);
+        let mut highest = sized_point(1, Vec3::X, 512);
+        highest.score = Some(1.0);
+        let mut middle = sized_point(2, Vec3::X, 512);
+        middle.score = Some(0.5);
+        let plain = sized_point(3, Vec3::X, 512);
+        assert_eq!(valuation.of_point(&highest), valuation.of_point(&plain));
+        valuation.any_scored = true;
+        assert_eq!(
+            valuation.of_point(&highest),
+            valuation.of_point(&plain) * 16.0
+        );
+        assert_eq!(
+            valuation.of_point(&middle),
+            valuation.of_point(&plain) * 8.5
+        );
+
+        let mut state = ImageLoadingState::new(vec![highest.clone()], 0, 1, 0);
+        state.texture_budget_bytes = middle.texture_bytes(state.texture_format) * 2;
+        state.loaded.insert(2, resident_record(middle.clone()));
+        state.loaded.insert(3, resident_record(plain.clone()));
+        let cell = state.pending.cell_for(highest.position);
+        let bound = state.pending.cell_value_bound(cell, valuation);
+        assert!(bound >= valuation.of_point(&highest));
+        assert!(
+            state.pending.cell_value_bound(
+                cell,
+                Valuation {
+                    any_scored: false,
+                    ..valuation
+                }
+            ) < valuation.of_point(&highest)
+        );
+
+        let gate = state.admission_gate(valuation);
+        assert!(gate.admits(&highest, valuation.of_point(&highest)));
+        assert!(!gate.admits(&plain, valuation.of_point(&plain)));
+        let order = state.eviction_order(valuation);
+        assert_eq!(order, vec![3, 2]);
+        assert_eq!(
+            state.replacement_victims(&highest, valuation, &order, DisplacementBar::ToStart),
+            Some(vec![3])
+        );
+        assert_eq!(state.draw_load_candidates(valuation, 1)[0].image_id, 1);
+    }
+
+    #[test]
+    fn score_only_updates_keep_resident_surfaces_and_refresh_rims_and_dimming() {
+        use crate::scores::{sync_score_rims, ScoreRim, ScoreRimAssets};
+        use spatial_viewer_ui::ScoreHudState;
+
+        let mut app = App::new();
+        let mut controls = BillboardControls::new(64, 0);
+        controls.score_strength = 1.0;
+        app.insert_resource(controls)
+            .insert_resource(BillboardWorldSize(2.0))
+            .init_resource::<ScoreHudState>()
+            .init_resource::<ScoreRimAssets>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, sync_score_rims);
+
+        let mut first = test_point(1, Vec3::ZERO);
+        first.source_size = Some(UVec2::new(64, 32));
+        let mut second = test_point(2, Vec3::ONE);
+        let mut state = ImageLoadingState::new(vec![first.clone(), second.clone()], 1024, 1, 0);
+        let world = app.world_mut();
+        let mut billboards = Vec::new();
+        for point in [&first, &second] {
+            let texture = world.resource_mut::<Assets<Image>>().add(Image::default());
+            let material = world
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial {
+                    base_color_texture: Some(texture.clone()),
+                    ..default()
+                });
+            let surface = world.spawn_empty().id();
+            let surface_assets = BillboardSurfaceAssets {
+                entity: Some(surface),
+                texture_handle: Some(texture.clone()),
+                material_handle: Some(material.clone()),
+            };
+            let entity = world
+                .spawn(MediaBillboard {
+                    image_id: point.image_id,
+                    path: point.path.clone(),
+                    source_size: point.source_size,
+                    is_video: false,
+                    duration_seconds: None,
+                    texture_side: 64,
+                    surface_assets: surface_assets.clone(),
+                })
+                .add_child(surface)
+                .id();
+            state.loaded.insert(
+                point.image_id,
+                LoadedBillboardRecord {
+                    entity,
+                    surface_assets,
+                    ..resident_record(point.clone())
+                },
+            );
+            billboards.push((entity, surface, texture, material));
+        }
+        world.insert_resource(state);
+        app.update();
+        let mut rims = app
+            .world_mut()
+            .query_filtered::<(Entity, &Parent), With<ScoreRim>>();
+        assert!(rims.iter(app.world()).next().is_none());
+
+        first.score = Some(0.5);
+        let world = app.world_mut();
+        world.resource_mut::<ScoreHudState>().has_scores = true;
+        assert!(world
+            .resource_mut::<ImageLoadingState>()
+            .update_points(vec![first.clone(), second.clone()])
+            .unwrap()
+            .is_empty());
+        app.update();
+        let (rim_entity, parent) = rims.single(app.world());
+        assert_eq!(parent.get(), billboards[0].0);
+        let rim_transform = app.world().get::<Transform>(rim_entity).unwrap();
+        assert_eq!(
+            rim_transform.scale.y,
+            1.0 + 2.0 * crate::manual_spacing::HIGHLIGHT_RIM_FRACTION * 0.8
+        );
+        assert!(
+            rim_transform.translation.z
+                < -2.0 * crate::manual_spacing::HIGHLIGHT_BEHIND_OFFSET_FACTOR
+        );
+
+        let brightness = |world: &World, index: usize| {
+            world
+                .resource::<Assets<StandardMaterial>>()
+                .get(&billboards[index].3)
+                .unwrap()
+                .base_color
+        };
+        assert_eq!(brightness(app.world(), 0), Color::WHITE);
+        assert!((brightness(app.world(), 1).to_linear().red - 0.35).abs() < 1e-6);
+
+        second.score = first.score;
+        app.world_mut()
+            .resource_mut::<ImageLoadingState>()
+            .update_points(vec![first.clone(), second.clone()])
+            .unwrap();
+        app.update();
+        let world = app.world();
+        let material_handles = rims
+            .iter(world)
+            .map(|(entity, _)| {
+                world
+                    .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                    .unwrap()
+                    .0
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(material_handles.len(), 2);
+        assert_eq!(material_handles[0], material_handles[1]);
+        assert_eq!(brightness(world, 1), Color::WHITE);
+
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .score_strength = 0.0;
+        app.update();
+        assert!(rims.iter(app.world()).next().is_none());
+        assert_eq!(brightness(app.world(), 1), Color::WHITE);
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .score_strength = 1.0;
+        app.update();
+        assert_eq!(rims.iter(app.world()).count(), 2);
+
+        first.score = None;
+        second.score = None;
+        let world = app.world_mut();
+        world.resource_mut::<ScoreHudState>().has_scores = false;
+        world
+            .resource_mut::<ImageLoadingState>()
+            .update_points(vec![first, second])
+            .unwrap();
+        app.update();
+        let world = app.world();
+        assert!(rims.iter(world).next().is_none());
+        let state = world.resource::<ImageLoadingState>();
+        for (index, (entity, surface, texture, material)) in billboards.iter().enumerate() {
+            let record = &state.loaded[&(index + 1)];
+            assert_eq!(record.point.score, None);
+            assert_eq!(record.entity, *entity);
+            assert_eq!(record.surface_assets.entity, Some(*surface));
+            assert_eq!(record.surface_assets.texture_handle.as_ref(), Some(texture));
+            assert_eq!(
+                record.surface_assets.material_handle.as_ref(),
+                Some(material)
+            );
+            assert_eq!(brightness(world, index), Color::WHITE);
         }
     }
 

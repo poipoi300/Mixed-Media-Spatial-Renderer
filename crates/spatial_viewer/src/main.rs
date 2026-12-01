@@ -23,29 +23,30 @@ use spatial_viewer_ui::{
     handle_control_buttons, handle_control_dropdown_scroll, handle_control_keyboard,
     handle_controls_sheet_buttons, handle_debug_buttons, handle_edit_buttons,
     handle_folder_buttons, handle_navigation_buttons, handle_pause_menu_buttons,
-    handle_performance_buttons, handle_resolution_buttons, handle_search_buttons,
-    handle_start_menu_buttons, handle_text_entry_keyboard, navigation_status,
-    rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box,
-    spawn_viewer_ui, toggle_hud, update_animation_button_colors, update_animation_panels,
-    update_animation_text, update_audio_text, update_billboard_button_colors,
-    update_billboard_panels, update_billboard_text, update_control_button_colors,
-    update_control_input_state, update_control_panels, update_control_text, update_controls_sheet,
-    update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
-    update_debug_text, update_edit_button_colors, update_folder_button_colors,
-    update_folder_panels, update_folder_text, update_hud_panels, update_navigation_button_colors,
-    update_navigation_panels, update_navigation_text, update_pause_button_colors,
-    update_pause_panels, update_perf_graph_bars, update_performance_button_colors,
-    update_performance_panels, update_performance_text, update_rename_prompt,
-    update_resolution_button_colors, update_resolution_text, update_search_button_colors,
-    update_search_panels, update_search_text, update_selection_box, update_start_button_colors,
-    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture, Action,
-    AnimationSettings, AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls,
-    BillboardFacingAxis, BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin,
-    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
-    DebugSettings, DownloadSettings, EditControls, FolderControls, HudVisibility, LookCrosshair,
+    handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
+    handle_search_buttons, handle_start_menu_buttons, handle_text_entry_keyboard,
+    navigation_status, rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair,
+    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
+    update_animation_panels, update_animation_text, update_audio_text,
+    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
+    update_control_button_colors, update_control_input_state, update_control_panels,
+    update_control_text, update_controls_sheet, update_controls_sheet_colors,
+    update_debug_button_colors, update_debug_panels, update_debug_text, update_edit_button_colors,
+    update_folder_button_colors, update_folder_panels, update_folder_text, update_hud_panels,
+    update_navigation_button_colors, update_navigation_panels, update_navigation_text,
+    update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
+    update_performance_button_colors, update_performance_panels, update_performance_text,
+    update_rename_prompt, update_resolution_button_colors, update_resolution_text,
+    update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
+    update_selection_box, update_start_button_colors, update_start_panels, update_start_text,
+    update_typing_focus, update_ui_input_capture, Action, AnimationSettings, AudioSettings,
+    AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
+    BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems,
+    ControlInput, ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings,
+    DownloadSettings, EditControls, FolderControls, HudVisibility, LookCrosshair,
     NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
-    PlaybackSettings, RenderResolutionSettings, SearchControls, SelectionBox, StartMenuState,
-    TextEntry, TypingFocus, UiInputCapture, ViewSettings,
+    PlaybackSettings, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
+    StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
 };
 
 mod arrangement_history;
@@ -73,6 +74,7 @@ mod media_settings;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
 mod performance;
 mod point_cloud;
+mod scores;
 mod search;
 mod stream_relay;
 mod video_controls;
@@ -133,6 +135,9 @@ use media_probe::{receive_media_probes, MediaProbes};
 use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSettings};
 use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud, ViewBounds,
+};
+use scores::{
+    navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
 };
 use search::{run_search, SearchState};
 use video_controls::{
@@ -484,6 +489,9 @@ fn main() -> Result<()> {
         .init_resource::<SearchControls>()
         .init_resource::<EditControls>()
         .init_resource::<SearchState>()
+        .init_resource::<ScoreHudState>()
+        .init_resource::<ScoreMatches>()
+        .init_resource::<ScoreRimAssets>()
         .insert_resource(FolderControls::with_display(arrangements.folder_display()))
         .insert_resource(arrangements)
         .add_event::<WorldRightClick>()
@@ -610,7 +618,7 @@ fn main() -> Result<()> {
                     handle_billboard_buttons,
                     handle_folder_buttons,
                     handle_edit_buttons,
-                    handle_search_buttons,
+                    (handle_search_buttons, handle_score_buttons).chain(),
                     apply_search_typing,
                     handle_debug_buttons,
                     handle_performance_buttons,
@@ -697,7 +705,7 @@ fn main() -> Result<()> {
                         apply_folder_rename,
                         record_arrangement_history,
                         (remember_camera_pose, keep_arrangements).chain(),
-                        run_search,
+                        (run_search, navigate_scores).chain(),
                         reveal_hovered_videos,
                         sync_translate_gizmo,
                         advance_video_clocks,
@@ -750,10 +758,10 @@ fn main() -> Result<()> {
                         performance::stamp_stage("billboard_transforms"),
                         spawn_visible_coordinate_labels,
                         update_billboard_coordinate_label_visibility,
-                        sync_selection_highlights,
+                        (sync_selection_highlights, sync_score_rims).chain(),
                         performance::stamp_stage("labels_and_selection"),
                         apply_point_cloud_slice,
-                        apply_point_cloud_edits,
+                        (update_score_point_colors, apply_point_cloud_edits).chain(),
                         update_view_bounds,
                         performance::stamp_stage("point_cloud"),
                     )
@@ -786,7 +794,7 @@ fn main() -> Result<()> {
                 update_control_text,
                 update_billboard_text,
                 update_folder_text,
-                update_search_text,
+                (update_search_text, update_score_hud).chain(),
                 update_debug_text,
                 update_performance_text,
                 update_resolution_text,
@@ -979,9 +987,14 @@ fn setup_scene(
             scene.max_texture_side,
         )
     });
+    let decodable = scene
+        .image_points
+        .iter()
+        .filter(|point| point.is_decodable())
+        .count();
     commands.insert_resource(BillboardStats {
-        entity_count: scene.image_points.len(),
-        pending: scene.image_points.len(),
+        entity_count: decodable,
+        pending: decodable,
         ..default()
     });
     commands.insert_resource(DebugSettings::default());
