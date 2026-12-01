@@ -55,6 +55,22 @@ viewer remembers them and reloads them on the next launch. The options stay
 editable while a catalog loads: loading again replaces the running load, and
 **Stop loading** gives it up and keeps what already arrived.
 
+### Embedding layouts
+
+With a media-index v1 daemon running on Unix, start the embedding server and
+connect the viewer as above.
+
+```sh
+cargo run --locked --release -p embedding_api -- --port 8766
+```
+
+The socket defaults to `MEDIA_INDEX_SOCKET` or
+`$XDG_RUNTIME_DIR/media-index.sock`. Pass `--socket <PATH>` to override it.
+The server indexes the selected folders in batches and shows partial
+catalogs as files become available. Use the panel to choose PCA, text or
+mixed axes, and to highlight or filter search results or place a query
+marker. The embedding server works with local folders.
+
 ### URL catalogs
 
 On the right of **Catalog options**, click the URL box and type or paste
@@ -242,6 +258,7 @@ all control values. [docs/api.md](docs/api.md) describes the contract, and
 | `spatial_api` | HTTP client and wire schema shared by viewer and servers |
 | `spatial_geometry` | Engine-free geometry helpers |
 | `shape_api` | Reference server |
+| `embedding_api` | Embedding layout and search server |
 
 `tests/performance` holds a harness that runs several viewer processes
 against synthetic catalogs and compares frame-time statistics to a baseline.

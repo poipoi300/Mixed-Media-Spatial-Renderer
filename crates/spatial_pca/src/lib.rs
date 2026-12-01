@@ -81,6 +81,21 @@ impl PcaFrame {
         layout_space_id: LayoutSpaceId,
         vectors: &[impl AsRef<[f64]>],
     ) -> Result<Self, PcaError> {
+        Self::fit_vectors(layout_space_id, vectors)
+    }
+
+    /// Fits a frame to compact vectors, widening each row during normalization.
+    pub fn fit_f32(
+        layout_space_id: LayoutSpaceId,
+        vectors: &[impl AsRef<[f32]>],
+    ) -> Result<Self, PcaError> {
+        Self::fit_vectors(layout_space_id, vectors)
+    }
+
+    fn fit_vectors<T: Copy + Into<f64>>(
+        layout_space_id: LayoutSpaceId,
+        vectors: &[impl AsRef<[T]>],
+    ) -> Result<Self, PcaError> {
         if vectors.is_empty() {
             return Err(PcaError::EmptyCohort);
         }
@@ -165,10 +180,32 @@ impl PcaFrame {
         self.project_selected_axes(vectors, DEFAULT_AXES)
     }
 
+    /// Projects compact vectors onto the first three PCs with exact zero padding.
+    pub fn project_3d_f32(&self, vectors: &[impl AsRef<[f32]>]) -> Result<Vec<[f64; 3]>, PcaError> {
+        self.project_selected_axes_f32(vectors, DEFAULT_AXES)
+    }
+
     /// Projects a cohort onto zero-based PC indices using the fitted scale.
     pub fn project_selected_axes(
         &self,
         vectors: &[impl AsRef<[f64]>],
+        axes: [usize; 3],
+    ) -> Result<Vec<[f64; 3]>, PcaError> {
+        self.project_axes(vectors, axes)
+    }
+
+    /// Projects compact vectors onto zero-based PC indices using the fitted scale.
+    pub fn project_selected_axes_f32(
+        &self,
+        vectors: &[impl AsRef<[f32]>],
+        axes: [usize; 3],
+    ) -> Result<Vec<[f64; 3]>, PcaError> {
+        self.project_axes(vectors, axes)
+    }
+
+    fn project_axes<T: Copy + Into<f64>>(
+        &self,
+        vectors: &[impl AsRef<[T]>],
         axes: [usize; 3],
     ) -> Result<Vec<[f64; 3]>, PcaError> {
         self.validate_shape()?;
@@ -197,6 +234,18 @@ impl PcaFrame {
 
     /// Mean relative reconstruction error against the default three-PC subspace.
     pub fn residual_energy(&self, vectors: &[impl AsRef<[f64]>]) -> Result<f64, PcaError> {
+        self.residual_for(vectors)
+    }
+
+    /// Mean relative reconstruction error for compact vectors.
+    pub fn residual_energy_f32(&self, vectors: &[impl AsRef<[f32]>]) -> Result<f64, PcaError> {
+        self.residual_for(vectors)
+    }
+
+    fn residual_for<T: Copy + Into<f64>>(
+        &self,
+        vectors: &[impl AsRef<[T]>],
+    ) -> Result<f64, PcaError> {
         self.validate_shape()?;
         if vectors.is_empty() {
             return Err(PcaError::EmptyCohort);
@@ -240,7 +289,7 @@ impl PcaFrame {
         Ok(())
     }
 
-    fn center(&self, vector: &[f64]) -> Result<Vec<f64>, PcaError> {
+    fn center<T: Copy + Into<f64>>(&self, vector: &[T]) -> Result<Vec<f64>, PcaError> {
         let mut centered = normalize(vector, self.layout_space_id.dim)?;
         for (value, mean) in centered.iter_mut().zip(&self.mean) {
             *value -= mean;
@@ -248,7 +297,11 @@ impl PcaFrame {
         Ok(centered)
     }
 
-    fn transform(&self, vector: &[f64], axes: [usize; 3]) -> Result<[f64; 3], PcaError> {
+    fn transform<T: Copy + Into<f64>>(
+        &self,
+        vector: &[T],
+        axes: [usize; 3],
+    ) -> Result<[f64; 3], PcaError> {
         let centered = self.center(vector)?;
         Ok(self.scores(&centered, axes).map(|value| value * self.scale))
     }
@@ -305,35 +358,31 @@ pub fn quantile_type7(values: &[f64], probability: f64) -> Option<f64> {
     Some((1.0 - fraction) * sorted[lower] + fraction * sorted[upper])
 }
 
-fn normalize(vector: &[f64], dim: usize) -> Result<Vec<f64>, PcaError> {
+fn normalize<T: Copy + Into<f64>>(vector: &[T], dim: usize) -> Result<Vec<f64>, PcaError> {
     if vector.len() != dim {
         return Err(PcaError::DimensionMismatch {
             expected: dim,
             actual: vector.len(),
         });
     }
-    if vector.iter().any(|value| !value.is_finite()) {
+    let values = || vector.iter().copied().map(Into::into);
+    if values().any(|value| !value.is_finite()) {
         return Err(PcaError::NonFiniteVector);
     }
-    let largest = vector.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    let largest = values().map(f64::abs).fold(0.0, f64::max);
     if largest == 0.0 {
         return Ok(vec![0.0; dim]);
     }
 
     // Scaling before squaring keeps the norm usable for all finite inputs.
-    let scaled_norm = vector
-        .iter()
+    let scaled_norm = values()
         .map(|value| (value / largest).powi(2))
         .sum::<f64>()
         .sqrt();
     if largest < NORMALIZATION_FLOOR / scaled_norm {
-        return Ok(vector
-            .iter()
-            .map(|value| value / NORMALIZATION_FLOOR)
-            .collect());
+        return Ok(values().map(|value| value / NORMALIZATION_FLOOR).collect());
     }
-    Ok(vector
-        .iter()
+    Ok(values()
         .map(|value| (value / largest) / scaled_norm)
         .collect())
 }
