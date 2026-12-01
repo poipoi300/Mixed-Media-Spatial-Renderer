@@ -23,7 +23,10 @@ cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
 Both POSTs take the same body: the folder roots the start menu picked, the URL
 catalogs it lists, every control value, and the id of the control the user
 activated (which is what distinguishes a button press from a value change).
-Nothing is kept per client, so a reconnect cannot desynchronize.
+Nothing is kept per client, so a reconnect cannot desynchronize. A failed
+projection request returns a non-2xx status with an `{"error": "..."}` body,
+so the viewer can preserve the current scene. A server can report a control it
+could not honor in `panel.error` while returning a valid fallback snapshot.
 
 **URL catalogs.** `url_catalogs` lists web pages to show beside the roots. A
 server without URL support ignores the field; one with it downloads their
@@ -99,6 +102,13 @@ them, so the pill always describes what is on screen:
 server names its own axes, so the viewer needs no notion of what produced the
 layout.
 
+A point may carry an optional `"score"` from 0.0 through 1.0. Omitting it
+leaves that point unscored. A projection may also carry an optional
+`"score_label"` string, which the viewer shows in the HUD while scores are
+present. A synthetic query marker has `"media_type": "query"` and an empty
+`"path": ""`. Viewers without dedicated marker support should skip file
+decoding for this and other empty-path non-media markers.
+
 **Positions are in cubes.** Every image fills a 1×1×1 cube, and a server lays
 cubes out touching: neighbours one unit apart.
 
@@ -146,3 +156,16 @@ Two error paths, both needed: `panel.error` is the server rejecting the values
 it was sent (the scene stays as it was), while `{"kind": "error", "message":
 "..."}` ends a stream.
 
+
+## Embedding search
+
+The embedding server also provides `POST /search`. Send the folder roots
+and a text query, with an optional hit limit.
+
+```json
+{"roots": ["/media"], "query": "sunset", "limit": 50}
+```
+
+An omitted or zero `limit` uses 50. The response is an array of hits with
+`path` and `score`, plus `page`, `box` and `time_range` when supplied by
+the index. Scores range from 0.0 through 1.0.

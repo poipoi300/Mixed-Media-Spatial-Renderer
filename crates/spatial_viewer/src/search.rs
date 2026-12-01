@@ -177,6 +177,7 @@ mod tests {
             duration_seconds: None,
             coordinate_labels: [None, None, None],
             web: None,
+            score: None,
         };
         let projection = ProjectionPage {
             points: vec![

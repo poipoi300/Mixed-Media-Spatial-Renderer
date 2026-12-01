@@ -325,6 +325,7 @@ fn main() -> Result<()> {
     // task once the app is running, so the window appears immediately.
     let projection = ProjectionPage {
         axis_labels: [None, None, None],
+        score_label: None,
         offset: 0,
         limit: args.limit,
         total: 0,
@@ -2416,6 +2417,7 @@ mod tests {
         ExplorerScene {
             projection: spatial_api::ProjectionPage {
                 axis_labels: [None, None, None],
+                score_label: None,
                 offset: 0,
                 limit: 0,
                 total: 0,

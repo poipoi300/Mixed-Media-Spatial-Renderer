@@ -22,6 +22,7 @@ pub const SHAPE_CONTROL: &str = "shape";
 /// Only published while a shape with a fill choice is selected.
 pub const FILL_CONTROL: &str = "fill";
 pub const RADIUS_CONTROL: &str = "radius";
+pub const DEBUG_SCORES_CONTROL: &str = "debug_scores";
 pub const JITTER_CONTROL: &str = "jitter";
 pub const SEED_CONTROL: &str = "seed";
 pub const RANDOMIZE_CONTROL: &str = "randomize";
@@ -50,11 +51,15 @@ pub struct ProjectionPoint {
     pub coordinate_labels: [Option<String>; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<spatial_api::WebMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ProjectionPage {
     pub axis_labels: [Option<String>; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_label: Option<String>,
     pub offset: usize,
     pub limit: usize,
     pub total: usize,
@@ -73,6 +78,7 @@ pub struct Controls {
     pub fill: Fill,
     pub radius: f64,
     pub jitter: bool,
+    pub debug_scores: bool,
     pub seed_text: String,
     /// Bumped each time Randomize is pressed, so repeated presses keep
     /// producing new arrangements while the same seed still reproduces one.
@@ -139,6 +145,9 @@ impl Controls {
             fill,
             radius,
             jitter,
+            debug_scores: values
+                .get(DEBUG_SCORES_CONTROL)
+                .is_some_and(ControlValue::as_bool),
             seed_text,
             shuffle_round: 0,
             error,
@@ -251,6 +260,8 @@ pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) ->
                 media_type: if file.is_video { "video" } else { "image" },
                 duration_seconds: stream.and_then(|stream| stream.duration_seconds),
                 coordinate_labels,
+                score: (controls.debug_scores && file_index % 3 != 0)
+                    .then(|| ((file_index % 101) * 37 % 101) as f32 / 100.0),
                 web: file.web.as_ref().map(|web| spatial_api::WebMedia {
                     source_url: web
                         .item
@@ -268,6 +279,7 @@ pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) ->
         panel: build_panel(state, controls, shown, total),
         projection: ProjectionPage {
             axis_labels,
+            score_label: controls.debug_scores.then(|| "Debug scores".to_owned()),
             offset: 0,
             limit,
             total,
@@ -404,6 +416,14 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                 },
             ],
         },
+        ControlWidget::Toggle {
+            id: DEBUG_SCORES_CONTROL.to_owned(),
+            label: "Debug scores".to_owned(),
+            detail: None,
+            value: controls.debug_scores,
+            disabled: false,
+            submits: true,
+        },
         ControlWidget::Group {
             id: "arrangement".to_owned(),
             label: "Arrangement".to_owned(),
@@ -503,6 +523,54 @@ mod tests {
     }
 
     #[test]
+    fn debug_scores_are_opt_in_and_round_trip_through_the_viewer_contract() {
+        for enabled in [false, true] {
+            let state = state(12);
+            let values = [(DEBUG_SCORES_CONTROL, ControlValue::Bool(true))];
+            let controls = controls(if enabled { &values } else { &[] }, None);
+            let snapshot = snapshot(&state, &controls);
+            let widget = snapshot.panel.find(DEBUG_SCORES_CONTROL).unwrap();
+            assert!(widget.submits());
+            assert_eq!(widget.value(), Some(ControlValue::Bool(enabled)));
+
+            let wire = serde_json::to_value(&snapshot).unwrap();
+            assert_eq!(wire["projection"].get("score_label").is_some(), enabled);
+            let read: spatial_api::CatalogSnapshot = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                read.projection.score_label.as_deref(),
+                enabled.then_some("Debug scores")
+            );
+            for (index, point) in read.projection.points.iter().enumerate() {
+                let scored = enabled && point.image_id % 3 != 0;
+                assert_eq!(
+                    wire["projection"]["points"][index].get("score").is_some(),
+                    scored
+                );
+                assert_eq!(point.score.is_some(), scored);
+                if let Some(score) = point.score {
+                    assert!((0.0..=1.0).contains(&score));
+                }
+            }
+            let scores = |snapshot: CatalogSnapshot| {
+                snapshot
+                    .projection
+                    .points
+                    .iter()
+                    .map(|point| (point.image_id, point.score))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let reshuffled = ServerState {
+                shuffle_round: 1,
+                ..state
+            };
+            assert_eq!(
+                scores(snapshot),
+                scores(build_snapshot(&reshuffled, &controls, 1000))
+            );
+        }
+    }
+
+    #[test]
     fn the_panel_offers_a_shape_dropdown_and_a_randomize_button() {
         let snapshot = snapshot(&state(12), &controls(&[], None));
 
@@ -514,6 +582,7 @@ mod tests {
                 "layout",
                 "radius",
                 "jitter",
+                "debug_scores",
                 "arrangement",
                 "seed",
                 "randomize"
@@ -815,7 +884,7 @@ mod tests {
     fn an_empty_catalog_still_describes_its_controls() {
         let snapshot = snapshot(&state(0), &controls(&[], None));
 
-        assert_eq!(widget_ids(&snapshot.panel).len(), 8);
+        assert_eq!(widget_ids(&snapshot.panel).len(), 9);
         assert!(snapshot.projection.points.is_empty());
         assert!(
             snapshot.panel.find("randomize").unwrap().disabled(),

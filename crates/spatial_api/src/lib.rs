@@ -44,7 +44,7 @@ pub struct HealthResponse {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProjectionPoint {
     pub image_id: usize,
     pub path: String,
@@ -53,7 +53,7 @@ pub struct ProjectionPoint {
     /// `group` instead.
     pub position: [f32; 3],
     /// The group this point belongs to; `None` from a server without groups.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<PointGroup>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -65,8 +65,10 @@ pub struct ProjectionPoint {
     pub coordinate_labels: [Option<String>; 3],
     /// Set for media a server fetched from the web for a URL catalog, which
     /// the viewer offers to download.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
 }
 
 /// Media a server fetched from the web.
@@ -157,7 +159,7 @@ pub struct MediaDownload {
 /// and its points pack into a block of cubes centered on the slot. The
 /// viewer sizes every slot to what it currently shows there, so a closed
 /// folder takes one cube and an open one its whole block.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PointGroup {
     /// Names the group across snapshots, which the slot rank cannot do: a
     /// value discovered later shifts the ranks of everything after it.
@@ -169,13 +171,15 @@ pub struct PointGroup {
     pub offset: [f32; 3],
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProjectionPage {
     /// What each world axis represents, as the server names it. The gizmo and
     /// billboard coordinate labels render these directly, so the viewer needs
     /// no notion of what produced the layout.
     #[serde(default)]
     pub axis_labels: [Option<String>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_label: Option<String>,
     pub offset: usize,
     pub limit: usize,
     pub total: usize,
@@ -189,7 +193,8 @@ pub struct ProjectionPage {
 /// `activated` id says which control the user just interacted with, which is
 /// what distinguishes a button press (same values, do something) from a
 /// dropdown change.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ProjectionRequest {
     pub roots: Vec<String>,
     /// Web pages to fetch media from, alongside the folder roots. A server
@@ -464,7 +469,7 @@ impl SpatialApiClient {
 }
 
 /// The non-streaming form of a snapshot, returned by `/projection`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct CatalogSnapshot {
     #[serde(default)]
     pub panel: ControlPanel,
@@ -511,6 +516,53 @@ mod tests {
 
     fn request() -> ProjectionRequest {
         ProjectionRequest::new(100).with_roots(vec!["fixture".to_owned()])
+    }
+
+    #[test]
+    fn projection_scores_are_optional_per_point_and_page() {
+        let point = |image_id| {
+            serde_json::json!({
+                "image_id": image_id, "path": "a.png", "position": [0, 0, 0],
+                "media_type": "image", "coordinate_labels": [null, null, null]
+            })
+        };
+        let mut scored_point = point(0);
+        scored_point["score"] = serde_json::json!(0.75);
+        let mut other_scored_point = point(1);
+        other_scored_point["score"] = serde_json::json!(0.0);
+
+        for (points, label, expected) in [
+            (
+                [scored_point.clone(), other_scored_point],
+                Some("Matches"),
+                [Some(0.75), Some(0.0)],
+            ),
+            ([point(0), point(1)], None, [None, None]),
+            (
+                [scored_point, point(1)],
+                Some("Debug scores"),
+                [Some(0.75), None],
+            ),
+        ] {
+            let mut projection = serde_json::json!({
+                "offset": 0, "limit": 2, "total": 2, "points": points
+            });
+            if let Some(label) = label {
+                projection["score_label"] = serde_json::json!(label);
+            }
+            let snapshot: CatalogSnapshot =
+                serde_json::from_value(serde_json::json!({"projection": projection})).unwrap();
+            assert_eq!(snapshot.projection.score_label.as_deref(), label);
+            assert_eq!(
+                snapshot
+                    .projection
+                    .points
+                    .iter()
+                    .map(|point| point.score)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]
