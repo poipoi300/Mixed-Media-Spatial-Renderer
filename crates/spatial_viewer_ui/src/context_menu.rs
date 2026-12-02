@@ -25,6 +25,7 @@ use crate::{
 };
 
 const MENU_WIDTH: f32 = 300.0;
+const MENU_TITLE_MAX_CHARS: usize = 30;
 const SUBMENU_WIDTH: f32 = 280.0;
 /// Closest the menu comes to a window edge.
 const WINDOW_MARGIN: f32 = 8.0;
@@ -524,15 +525,21 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
             },
         ))
         .with_children(|panel| {
-            panel.spawn((
-                Text::new(open.model.title.clone()),
-                text_font(TITLE_FONT_SIZE),
-                TextColor(TEXT_COLOR),
-                Node {
+            panel
+                .spawn(Node {
+                    width: Val::Percent(100.0),
                     padding: UiRect::new(Val::Px(6.0), Val::Px(6.0), Val::Px(2.0), Val::Px(4.0)),
+                    overflow: Overflow::clip_x(),
                     ..default()
-                },
-            ));
+                })
+                .with_child((
+                    Text::new(crate::truncate_middle_label(
+                        &open.model.title,
+                        MENU_TITLE_MAX_CHARS,
+                    )),
+                    text_font(TITLE_FONT_SIZE),
+                    TextColor(TEXT_COLOR),
+                ));
             for (section_index, section) in open.model.sections.iter().enumerate() {
                 if let Some(heading) = &section.heading {
                     panel.spawn((
@@ -892,5 +899,37 @@ mod tests {
         assert!(!menu.is_open());
         assert_eq!(menu.take_activated(), [Command::Loop, Command::Speed(2)]);
         assert!(menu.take_activated().is_empty());
+    }
+
+    #[test]
+    fn long_menu_title_is_truncated_and_clipped_without_clipping_root_submenus() {
+        let mut world = World::new();
+        let mut long_model = model("1x");
+        long_model.title =
+            "01a32b3f4cb9b492c8a4945a24c1138335239a3155f6ebb5d4bacba1e5d5b3ca.png".to_owned();
+        let open = OpenContextMenu {
+            anchor: Vec2::ZERO,
+            placed_at: Some(Vec2::ZERO),
+            model: long_model,
+            submenu: None,
+            submenu_offset: None,
+        };
+        {
+            let mut commands = world.commands();
+            spawn_menu_widget(&mut commands, &open, 1, Vec2::new(1920.0, 1080.0));
+        }
+        world.flush();
+
+        let mut roots = world.query::<(&Node, &Children, &ContextMenuRoot<Command>)>();
+        let (root_node, root_children, _) = roots.single(&world);
+        assert_eq!(root_node.overflow, Overflow::DEFAULT);
+
+        let title_box = root_children[0];
+        let title_node = world.get::<Node>(title_box).expect("title box node");
+        assert_eq!(title_node.overflow, Overflow::clip_x());
+        let title_child = world.get::<Children>(title_box).expect("title text")[0];
+        let title_text = world.get::<Text>(title_child).expect("title text");
+        assert_eq!(title_text.0.chars().count(), MENU_TITLE_MAX_CHARS);
+        assert!(title_text.0.ends_with(".png"));
     }
 }

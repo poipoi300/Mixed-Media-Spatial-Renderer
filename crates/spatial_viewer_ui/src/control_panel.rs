@@ -28,7 +28,7 @@ use spatial_api::{ControlPanel, ControlValue, ControlValues, ControlWidget};
 use crate::{
     button_color, display_if, expanded_panel, header_button_color, pill_node, set_button_color,
     set_header_color, spawn_button_row, spawn_pill_button, spawn_text, spawn_title,
-    truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText, PILL_BUTTON_RADIUS,
 };
 
 /// Option rows the dropdown menu can show at once.
@@ -1192,6 +1192,7 @@ fn spawn_control_option_button(parent: &mut ChildBuilder, row_index: usize) {
                 justify_content: JustifyContent::FlexStart,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                overflow: Overflow::clip(),
                 ..default()
             },
             BorderRadius::all(Val::Px(6.0)),
@@ -1338,7 +1339,8 @@ fn spawn_value_row(
         .with_children(|column| {
             column
                 .spawn(Node {
-                    height: Val::Px(30.0),
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(30.0),
                     align_items: AlignItems::Center,
                     column_gap: Val::Px(8.0),
                     ..default()
@@ -1352,7 +1354,8 @@ fn spawn_value_row(
                         },
                         TextColor(Color::srgb(0.86, 0.90, 0.96)),
                         Node {
-                            width: Val::Px(56.0),
+                            width: Val::Px(74.0),
+                            flex_shrink: 0.0,
                             ..default()
                         },
                         ControlWidgetText {
@@ -1364,14 +1367,16 @@ fn spawn_value_row(
                         Button,
                         Node {
                             flex_grow: 1.0,
+                            min_width: Val::Px(0.0),
                             height: Val::Px(30.0),
                             padding: UiRect::horizontal(Val::Px(10.0)),
                             justify_content: JustifyContent::FlexStart,
                             align_items: AlignItems::Center,
                             border: UiRect::all(Val::Px(1.0)),
+                            overflow: Overflow::clip(),
                             ..default()
                         },
-                        BorderRadius::MAX,
+                        BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                         BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                         BackgroundColor(button_color(false, false)),
                         ControlWidgetButton {
@@ -1406,13 +1411,14 @@ fn spawn_action_button(parent: &mut ChildBuilder, control_id: &str, depth: usize
                     Node {
                         width: Val::Percent(100.0),
                         min_height: Val::Px(30.0),
-                        padding: UiRect::horizontal(Val::Px(10.0)),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
                         border: UiRect::all(Val::Px(1.0)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
-                    BorderRadius::MAX,
+                    BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                     BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                     BackgroundColor(button_color(false, false)),
                     ControlWidgetButton {
@@ -1442,7 +1448,8 @@ fn spawn_toggle_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
         .with_children(|column| {
             column
                 .spawn(Node {
-                    height: Val::Px(26.0),
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(26.0),
                     align_items: AlignItems::Center,
                     column_gap: Val::Px(8.0),
                     ..default()
@@ -1453,6 +1460,7 @@ fn spawn_toggle_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
                         Node {
                             width: Val::Px(20.0),
                             height: Val::Px(20.0),
+                            flex_shrink: 0.0,
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             border: UiRect::all(Val::Px(1.0)),
@@ -2063,5 +2071,47 @@ mod tests {
 
         let error = control_values_from_assignments(["shape"]).unwrap_err();
         assert!(error.contains("id=value"), "{error}");
+    }
+
+    #[test]
+    fn spawned_control_widgets_bound_buttons_and_allow_wrapping_rows() {
+        let mut world = World::new();
+        let root = world.spawn(Node::default()).id();
+        world.commands().entity(root).with_children(|parent| {
+            spawn_value_row(parent, "seed_binding", ControlAction::FocusText, 0);
+            spawn_action_button(parent, "branch", 0);
+            spawn_toggle_row(parent, "warm_start", 0);
+        });
+        world.flush();
+
+        let mut button_query = world.query::<(&Node, &BorderRadius, &ControlWidgetButton)>();
+        let mut seen_buttons = 0;
+        for (node, radius, widget_button) in button_query.iter(&world) {
+            seen_buttons += 1;
+            match widget_button.action {
+                ControlAction::FocusText | ControlAction::Activate => {
+                    assert_eq!(*radius, BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)));
+                    assert_eq!(node.overflow, Overflow::clip());
+                }
+                ControlAction::ToggleBool => {
+                    assert_eq!(node.flex_shrink, 0.0);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen_buttons, 3);
+
+        // Labelled rows must grow vertically when labels wrap rather than
+        // pinning a fixed height that overlaps adjacent controls.
+        let mut label_rows = world.query::<(&Parent, &ControlWidgetText)>();
+        for (parent, text) in label_rows.iter(&world) {
+            if matches!(text.role, ControlTextRole::Label)
+                && matches!(text.control_id.as_str(), "seed_binding" | "warm_start")
+            {
+                let row_node = world.get::<Node>(parent.get()).expect("row node");
+                assert_eq!(row_node.height, Val::Auto);
+                assert!(matches!(row_node.min_height, Val::Px(h) if h >= 26.0));
+            }
+        }
     }
 }

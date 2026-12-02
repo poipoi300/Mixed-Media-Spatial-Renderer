@@ -2654,6 +2654,24 @@ pub(crate) fn truncate_ui_label(label: &str, max_chars: usize) -> String {
     }
 }
 
+/// Truncates from the middle so both the leading identifier and trailing file
+/// extension stay visible (`01a32b3f...5b3ca.png`).
+pub(crate) fn truncate_middle_label(label: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() <= max_chars {
+        return label.to_owned();
+    }
+    if max_chars <= 3 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let budget = max_chars - 3;
+    let head = budget / 2;
+    let tail = budget - head;
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    format!("{prefix}...{suffix}")
+}
+
 /// Truncates from the front so the most specific trailing path components
 /// stay visible (`...\parent\folder`).
 fn truncate_path_label(path: &str, max_chars: usize) -> String {
@@ -3285,6 +3303,14 @@ fn spawn_performance_pill(parent: &mut ChildBuilder) {
         });
 }
 
+/// Fixed corner radius for pill containers: matches the collapsed capsule
+/// silhouette (`30px` header + `7px` padding -> `22px` concentric radius)
+/// without stretching into an ellipse as an expanded panel grows taller.
+pub(crate) const PILL_CORNER_RADIUS: f32 = 22.0;
+/// Fixed corner radius for `30px` pill buttons: full capsule on one line,
+/// rounded rectangle if wrapped.
+pub(crate) const PILL_BUTTON_RADIUS: f32 = 15.0;
+
 pub(crate) fn pill_node(
     width: f32,
     panel: ViewerUiPanel,
@@ -3304,9 +3330,10 @@ pub(crate) fn pill_node(
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(8.0),
             border: UiRect::all(Val::Px(1.0)),
+            overflow: Overflow::clip(),
             ..default()
         },
-        BorderRadius::MAX,
+        BorderRadius::all(Val::Px(PILL_CORNER_RADIUS)),
         BorderColor(Color::srgba(0.70, 0.76, 0.84, 0.55)),
         BackgroundColor(Color::srgba(0.03, 0.035, 0.045, 0.86)),
         panel,
@@ -3322,9 +3349,11 @@ pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
         Node {
             display: Display::None,
             width: Val::Percent(100.0),
+            min_width: Val::Px(0.0),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(8.0),
             padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+            overflow: Overflow::clip_x(),
             ..default()
         },
         panel,
@@ -3346,12 +3375,13 @@ pub(crate) fn spawn_pill_button(
             Node {
                 width: Val::Percent(100.0),
                 min_height: Val::Px(30.0),
-                padding: UiRect::horizontal(Val::Px(8.0)),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
                 ..default()
             },
-            BorderRadius::MAX,
+            BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
             BackgroundColor(header_button_color(false)),
             action,
         ))
@@ -3399,7 +3429,8 @@ pub(crate) fn spawn_checkbox_row_with_label(
 ) {
     parent
         .spawn(Node {
-            height: Val::Px(26.0),
+            width: Val::Percent(100.0),
+            min_height: Val::Px(26.0),
             align_items: AlignItems::Center,
             column_gap: Val::Px(8.0),
             ..default()
@@ -3410,6 +3441,7 @@ pub(crate) fn spawn_checkbox_row_with_label(
                 Node {
                     width: Val::Px(20.0),
                     height: Val::Px(20.0),
+                    flex_shrink: 0.0,
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     border: UiRect::all(Val::Px(1.0)),
@@ -3452,9 +3484,10 @@ pub(crate) fn spawn_button(parent: &mut ChildBuilder, action: ViewerUiButton, la
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                overflow: Overflow::clip(),
                 ..default()
             },
-            BorderRadius::MAX,
+            BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
             BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
             BackgroundColor(button_color(false, false)),
             action,
@@ -3908,5 +3941,27 @@ mod tests {
             targets.nearest_in_direction(Vec3::ZERO, Vec3::X, 1.5, |position| position.x > 6.0),
             Some(Vec3::new(12.0, 0.0, 0.0))
         );
+    }
+
+    #[test]
+    fn pill_node_uses_fixed_pixel_radius_and_clips_overflow() {
+        let (node, radius, ..) = pill_node(300.0, ViewerUiPanel::ControlPanelPill);
+        assert_eq!(radius, BorderRadius::all(Val::Px(PILL_CORNER_RADIUS)));
+        assert_eq!(node.overflow, Overflow::clip());
+        let (expanded, _) = expanded_panel(ViewerUiPanel::ControlPanelExpanded);
+        assert_eq!(expanded.overflow, Overflow::clip_x());
+        assert_eq!(expanded.min_width, Val::Px(0.0));
+    }
+
+    #[test]
+    fn truncate_middle_label_keeps_prefix_and_extension_within_limit() {
+        assert_eq!(truncate_middle_label("clip.mp4", 30), "clip.mp4");
+        let sha_png = "01a32b3f4cb9b492c8a4945a24c1138335239a3155f6ebb5d4bacba1e5d5b3ca.png";
+        let shortened = truncate_middle_label(sha_png, 30);
+        assert_eq!(shortened.chars().count(), 30);
+        assert!(shortened.starts_with("01a32b3f4cb9b"));
+        assert!(shortened.ends_with(".png"));
+        assert!(shortened.contains("..."));
+        assert_eq!(truncate_middle_label("abcdef", 3), "abc");
     }
 }
