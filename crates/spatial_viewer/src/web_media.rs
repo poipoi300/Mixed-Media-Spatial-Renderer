@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use bevy::prelude::*;
+use bevy::winit::{EventLoopProxyWrapper, WakeUp};
 use spatial_api::{SpatialApiClient, WebMedia};
 use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 
 use crate::background_work::CompletedWork;
-use crate::catalog_load::pick_folder_dialog;
+use crate::catalog_load::{pick_folder_dialog, FolderPickOutcome};
 use crate::media_probe::MediaProbes;
 use crate::ExplorerScene;
 
@@ -136,20 +137,40 @@ pub(crate) fn receive_media_downloads(mut downloads: ResMut<MediaDownloads>) {
     downloads.receive();
 }
 
+fn apply_download_folder_outcome(settings: &mut DownloadSettings, outcome: FolderPickOutcome) {
+    match outcome {
+        FolderPickOutcome::Selected(folder) => {
+            settings.destination = DownloadDestination::Folder(PathBuf::from(folder));
+            settings.dialog_error = None;
+        }
+        FolderPickOutcome::Cancelled => {
+            settings.dialog_error = None;
+        }
+        FolderPickOutcome::Unavailable(message) => {
+            settings.dialog_error = Some(message);
+        }
+    }
+}
+
 /// Opens a folder dialog when the settings screen's "Choose folder" is
 /// pressed, and makes the folder picked the download destination.
 pub(crate) fn choose_download_folder(
     mut settings: ResMut<DownloadSettings>,
-    mut dialog: Local<Option<Receiver<Option<String>>>>,
+    mut dialog: Local<Option<Receiver<FolderPickOutcome>>>,
+    proxy: Option<Res<EventLoopProxyWrapper<WakeUp>>>,
 ) {
     if settings.choose_folder_requested {
         settings.choose_folder_requested = false;
         if dialog.is_none() {
             let initial = download_directory(&settings.destination)
                 .map(|directory| directory.to_string_lossy().into_owned());
+            let wake_proxy = proxy.as_deref().map(|proxy| (**proxy).clone());
             let (sender, receiver) = channel();
             std::thread::spawn(move || {
                 let _ = sender.send(pick_folder_dialog(initial.as_deref()));
+                if let Some(wake_proxy) = wake_proxy {
+                    let _ = wake_proxy.send_event(WakeUp);
+                }
             });
             *dialog = Some(receiver);
         }
@@ -158,14 +179,15 @@ pub(crate) fn choose_download_folder(
         return;
     };
     match receiver.try_recv() {
-        Ok(picked) => {
+        Ok(outcome) => {
             *dialog = None;
-            if let Some(folder) = picked {
-                settings.destination = DownloadDestination::Folder(PathBuf::from(folder));
-            }
+            apply_download_folder_outcome(&mut settings, outcome);
         }
         Err(TryRecvError::Empty) => {}
-        Err(TryRecvError::Disconnected) => *dialog = None,
+        Err(TryRecvError::Disconnected) => {
+            *dialog = None;
+            settings.dialog_error = Some("Folder dialog failed.".to_owned());
+        }
     }
 }
 
@@ -183,5 +205,35 @@ mod tests {
         );
         let downloads = download_directory(&DownloadDestination::DownloadsFolder);
         assert!(downloads.is_some_and(|folder| folder.ends_with(DOWNLOADS_SUBFOLDER)));
+    }
+
+    #[test]
+    fn unavailable_folder_dialog_surfaces_error_and_keeps_destination() {
+        let mut settings = DownloadSettings {
+            destination: DownloadDestination::CatalogCache,
+            choose_folder_requested: false,
+            dialog_error: None,
+        };
+        apply_download_folder_outcome(
+            &mut settings,
+            FolderPickOutcome::Unavailable("No desktop file-chooser portal available.".to_owned()),
+        );
+        assert_eq!(settings.destination, DownloadDestination::CatalogCache);
+        assert!(settings
+            .summary()
+            .contains("Downloads save to the catalog cache"));
+        assert!(settings
+            .summary()
+            .contains("No desktop file-chooser portal available."));
+
+        apply_download_folder_outcome(
+            &mut settings,
+            FolderPickOutcome::Selected("/tmp/downloads".to_owned()),
+        );
+        assert_eq!(
+            settings.destination,
+            DownloadDestination::Folder(PathBuf::from("/tmp/downloads"))
+        );
+        assert_eq!(settings.dialog_error, None);
     }
 }

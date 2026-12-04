@@ -35,6 +35,13 @@ reqwest = { version = "0.11.27", default-features = false, features = ["blocking
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Freedesktop XDG Desktop Portal FileChooser: asks the desktop's configured
+# file chooser backend over D-Bus instead of hardcoding a dialog tool.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
+futures-lite = "2"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+
 [dev-dependencies]
 # Decodes BC7 back to RGBA so the round-trip test can measure real error
 # rather than assert that the encoder returned some bytes.

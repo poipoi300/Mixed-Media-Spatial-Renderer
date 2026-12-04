@@ -367,6 +367,7 @@ impl MediaSettings {
             downloads: DownloadSettings {
                 destination: saved.download_destination.destination(),
                 choose_folder_requested: false,
+                dialog_error: None,
             },
             media: Self::from_file(saved, file),
         }

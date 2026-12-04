@@ -613,12 +613,15 @@ pub struct DownloadSettings {
     /// "Choose folder" was pressed: the viewer opens a folder dialog and
     /// clears this.
     pub choose_folder_requested: bool,
+    /// Feedback when the folder dialog could not be opened or returned an
+    /// unusable location; shown alongside the unchanged destination.
+    pub dialog_error: Option<String>,
 }
 
 impl DownloadSettings {
-    /// One line naming where downloads go.
+    /// Names where downloads go, plus any folder-picker error below it.
     pub fn summary(&self) -> String {
-        match &self.destination {
+        let destination = match &self.destination {
             DownloadDestination::DownloadsFolder => {
                 "Downloads save to your Downloads folder".to_owned()
             }
@@ -627,6 +630,10 @@ impl DownloadSettings {
                 "Downloads save to {}",
                 truncate_path_label(&folder.to_string_lossy(), 30)
             ),
+        };
+        match self.dialog_error.as_deref() {
+            Some(error) => format!("{destination}\n{error}"),
+            None => destination,
         }
     }
 }
@@ -1910,12 +1917,15 @@ pub fn handle_pause_menu_buttons(
             }
             ViewerUiButton::SaveDownloadsToDownloadsFolder => {
                 download_settings.destination = DownloadDestination::DownloadsFolder;
+                download_settings.dialog_error = None;
             }
             ViewerUiButton::SaveDownloadsToCatalogCache => {
                 download_settings.destination = DownloadDestination::CatalogCache;
+                download_settings.dialog_error = None;
             }
             ViewerUiButton::ChooseDownloadFolder => {
-                download_settings.choose_folder_requested = true
+                download_settings.choose_folder_requested = true;
+                download_settings.dialog_error = None;
             }
             ViewerUiButton::PauseQuit => {
                 app_exit.send(AppExit::Success);
