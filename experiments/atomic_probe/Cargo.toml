@@ -1,0 +1,14 @@
+[package]
+name = "atomic_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wgpu = "27"
+pollster = "0.3"
+png = "0.17"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+spatial_splat = { path = "../../crates/spatial_splat" }
+
+[workspace]
