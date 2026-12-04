@@ -46,19 +46,35 @@ const DOUBLE_TAP_SECONDS: f64 = 0.3;
 pub struct TypingFocus {
     typing: bool,
     capturing: bool,
+    /// The keyboard belongs to a window in the world: even the keys that
+    /// end typing go to it, except the one that takes the keyboard back.
+    window_keyboard: bool,
+}
+
+/// Which window in the world has the keyboard, if one does, named for the
+/// hint that says so. Set by whoever owns those windows.
+#[derive(Resource, Default)]
+pub struct WindowKeyboardFocus {
+    pub holder: Option<String>,
 }
 
 pub fn update_typing_focus(
     control_panel: Res<ControlPanelState>,
     text_entry: Res<TextEntry>,
     editor: Res<BindingEditor>,
+    window_focus: Res<WindowKeyboardFocus>,
     mut focus: ResMut<TypingFocus>,
 ) {
-    let typing = control_panel.input_focused() || text_entry.is_active();
+    let window_keyboard = window_focus.holder.is_some();
+    let typing = control_panel.input_focused() || text_entry.is_active() || window_keyboard;
     let capturing = editor.holds_input();
-    if focus.typing != typing || focus.capturing != capturing {
+    if focus.typing != typing
+        || focus.capturing != capturing
+        || focus.window_keyboard != window_keyboard
+    {
         focus.typing = typing;
         focus.capturing = capturing;
+        focus.window_keyboard = window_keyboard;
     }
 }
 
@@ -74,7 +90,8 @@ impl Modifier {
     /// In the order chords name them.
     pub const ALL: [Self; 3] = [Self::Ctrl, Self::Shift, Self::Alt];
 
-    fn keys(self) -> [KeyCode; 2] {
+    /// Its left and right keys.
+    pub fn keys(self) -> [KeyCode; 2] {
         match self {
             Self::Ctrl => [KeyCode::ControlLeft, KeyCode::ControlRight],
             Self::Shift => [KeyCode::ShiftLeft, KeyCode::ShiftRight],
@@ -310,17 +327,19 @@ pub enum ActionCategory {
     Folders,
     Video,
     Session,
+    Windows,
     Interface,
 }
 
 impl ActionCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Movement,
         Self::Selection,
         Self::Editing,
         Self::Folders,
         Self::Video,
         Self::Session,
+        Self::Windows,
         Self::Interface,
     ];
 
@@ -332,6 +351,7 @@ impl ActionCategory {
             Self::Folders => "Folders",
             Self::Video => "Video",
             Self::Session => "Session",
+            Self::Windows => "Windows",
             Self::Interface => "Interface",
         }
     }
@@ -345,11 +365,19 @@ pub enum ActionContext {
     World,
     /// In menus and while typing too: the keys that leave them.
     Everywhere,
+    /// While a window in the world has the keyboard, when nothing else is
+    /// read from it.
+    WindowKeyboard,
 }
 
 impl ActionContext {
     fn overlaps(self, other: Self) -> bool {
-        self == other || self == Self::Everywhere || other == Self::Everywhere
+        match (self, other) {
+            (Self::WindowKeyboard, other) | (other, Self::WindowKeyboard) => {
+                other == Self::WindowKeyboard
+            }
+            _ => self == other || self == Self::Everywhere || other == Self::Everywhere,
+        }
     }
 }
 
@@ -475,6 +503,7 @@ actions! {
     TrajectoryBookmark,
     SessionGenerateHere,
     ToggleGpuYield,
+    ReleaseWindowKeyboard,
     PauseMenu,
     ShowControls,
     ToggleHud,
@@ -523,6 +552,7 @@ impl Action {
             | Self::TrajectoryBookmark
             | Self::SessionGenerateHere
             | Self::ToggleGpuYield => ActionCategory::Session,
+            Self::ReleaseWindowKeyboard => ActionCategory::Windows,
             Self::PauseMenu | Self::ShowControls | Self::ToggleHud => ActionCategory::Interface,
         }
     }
@@ -558,7 +588,7 @@ impl Action {
             Self::Redo => "Redo",
             Self::OpenFolder => "Open a closed folder",
             Self::CloseFolder => "Close an open folder, on a corner icon",
-            Self::DeleteFolder => "Delete the selected folders",
+            Self::DeleteFolder => "Delete the selected folders and windows",
             Self::ContextMenu => "Menu for what is under the pointer",
             Self::PlayPause => "Play or pause the hovered, else the selected videos",
             Self::SeekBack => "Seek back 5 s",
@@ -569,6 +599,7 @@ impl Action {
             Self::TrajectoryBookmark => "Record a waypoint",
             Self::SessionGenerateHere => "Request work around the camera",
             Self::ToggleGpuYield => "Toggle manual GPU yield",
+            Self::ReleaseWindowKeyboard => "Take the keyboard back from a window",
             Self::PauseMenu => "Pause menu; steps back through menus",
             Self::ShowControls => "Show these controls",
             Self::ToggleHud => "Hide or show the interface",
@@ -581,9 +612,16 @@ impl Action {
         matches!(self, Self::PauseMenu)
     }
 
+    /// Answers while a window in the world has the keyboard; every other
+    /// key goes to the window.
+    fn reads_while_window_has_keyboard(self) -> bool {
+        matches!(self, Self::ReleaseWindowKeyboard)
+    }
+
     pub fn context(self) -> ActionContext {
         match self {
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
+            Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
             _ => ActionContext::World,
         }
     }
@@ -666,6 +704,9 @@ impl Action {
             Self::TrajectoryBookmark => own(Press, const { &[key(KeyCode::KeyB)] }),
             Self::SessionGenerateHere => own(Press, const { &[key(KeyCode::KeyG)] }),
             Self::ToggleGpuYield => own(Press, const { &[key(KeyCode::KeyY)] }),
+            // A key applications almost never use alone, as virtual machines
+            // use it to take the keyboard back.
+            Self::ReleaseWindowKeyboard => own(Press, const { &[key(KeyCode::ControlRight)] }),
             Self::PauseMenu => own(Press, const { &[key(KeyCode::Escape)] }),
             Self::ShowControls => own(Press, const { &[key(KeyCode::F1)] }),
             Self::ToggleHud => own(Press, const { &[key(KeyCode::KeyH)] }),
@@ -1046,7 +1087,12 @@ impl InputReading<'_> {
         if self.focus.capturing {
             return false;
         }
-        let keys_stand_down = self.focus.typing && !action.reads_while_typing();
+        let reads_anyway = if self.focus.window_keyboard {
+            action.reads_while_window_has_keyboard()
+        } else {
+            action.reads_while_typing()
+        };
+        let keys_stand_down = self.focus.typing && !reads_anyway;
         let held = Modifiers::held(self.keys);
         self.bindings.chords(action).any(|chord| {
             !(keys_stand_down && chord.input.is_keyboard())

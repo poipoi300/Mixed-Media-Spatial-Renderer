@@ -19,12 +19,14 @@ use std::{
     thread,
 };
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_api::WebMedia;
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuSection,
     DownloadSettings, FolderControls, PauseMenuState, RenderResolutionSettings, StartMenuState,
+    UiInputCapture,
 };
 
 use crate::arrangement_history::ArrangementHistory;
@@ -124,6 +126,14 @@ impl BillboardMenuTarget {
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct BillboardMenuMedia<'w> {
+    probes: ResMut<'w, MediaProbes>,
+    settings: Res<'w, MediaSettings>,
+    web_media: Res<'w, WebMediaIndex>,
+    downloads: Res<'w, MediaDownloads>,
+}
+
 /// Opens the menu of what is under a right-click: a folder, as a left press
 /// there would find it (its cube while closed, its name, badge or close
 /// icons at any time); else a video's control strip, failing that the
@@ -132,6 +142,7 @@ impl BillboardMenuTarget {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_billboard_menu(
     mut right_clicks: EventReader<WorldRightClick>,
+    ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,
     scene: Res<ExplorerScene>,
     window_query: Query<&Window, With<PrimaryWindow>>,
@@ -141,14 +152,15 @@ pub(crate) fn open_billboard_menu(
     handles: Res<FolderHandles>,
     history: Res<ArrangementHistory>,
     folder_controls: Res<FolderControls>,
-    mut probes: ResMut<MediaProbes>,
-    media_settings: Res<MediaSettings>,
-    web_media: Res<WebMediaIndex>,
-    downloads: Res<MediaDownloads>,
+    mut media: BillboardMenuMedia,
     mut target: ResMut<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
 ) {
     if right_clicks.read().count() == 0 {
+        return;
+    }
+    // A window in the world takes its own right clicks.
+    if ui_capture.pointer_over_live_window || ui_capture.pointer_over_live_window_bar {
         return;
     }
     let Ok(window) = window_query.get_single() else {
@@ -187,6 +199,7 @@ pub(crate) fn open_billboard_menu(
             ray_origin,
             ray_direction,
             billboard_hit.map(|hit| (hit.image_id, hit.distance)),
+            None,
         ),
     };
     if let Some(folder) = pressed_folder.and_then(|key| scene.folders.get(key)) {
@@ -223,16 +236,16 @@ pub(crate) fn open_billboard_menu(
     };
     let path = billboard.path.clone();
     if billboard.is_video {
-        probes.request(Path::new(&*path));
+        media.probes.request(Path::new(&*path));
     }
     let model = billboard_menu_model(
         billboard.image_id,
         &path,
         billboard.is_video,
-        &probes,
-        &media_settings,
-        &web_media,
-        &downloads,
+        &media.probes,
+        &media.settings,
+        &media.web_media,
+        &media.downloads,
     );
     target.0 = Some(MenuTarget::Billboard {
         image_id: billboard.image_id,

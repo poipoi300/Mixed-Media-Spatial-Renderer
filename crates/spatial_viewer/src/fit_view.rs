@@ -6,8 +6,8 @@ use spatial_viewer_ui::{Action, Animation, AnimationSettings, ControlInput, Paus
 
 use crate::folders::BillboardHover;
 use crate::image_loading::{ImageLoadingState, MediaBillboard};
-use crate::manual_spacing::SelectionState;
-use crate::{ExplorerScene, FlyCamera};
+use crate::manual_spacing::{Placeable, SelectionState};
+use crate::{fly_camera_rotation, yaw_pitch_from_rotation, ExplorerScene, FlyCamera};
 
 const FLIGHT_SECONDS: f32 = 0.35;
 /// Flying by hand ends a flight.
@@ -32,6 +32,9 @@ pub(crate) struct CameraFlight {
 struct Flight {
     from: Vec3,
     to: Vec3,
+    /// From and to which way the camera turns along the way, for flights
+    /// that face something; fits keep the camera's direction.
+    turn: Option<(Quat, Quat)>,
     elapsed: f32,
 }
 
@@ -70,6 +73,7 @@ pub(crate) fn fit_selection_to_view(
     loading: Res<ImageLoadingState>,
     hover: Res<BillboardHover>,
     billboards: Query<&MediaBillboard>,
+    placeables: Query<(Entity, &Placeable, &GlobalTransform, &InheritedVisibility)>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
     mut flight: ResMut<CameraFlight>,
 ) {
@@ -135,7 +139,17 @@ pub(crate) fn fit_selection_to_view(
                 folder.center + half * sign
             })
         });
-    let corners: Vec<Vec3> = picture_corners.into_iter().chain(folder_corners).collect();
+    let placeable_corners = placeables
+        .iter()
+        .filter(|(entity, _, _, visibility)| {
+            visibility.get() && (everything || selection.is_placeable_selected(*entity))
+        })
+        .flat_map(|(_, placeable, pose, _)| placeable.world_corners(pose));
+    let corners: Vec<Vec3> = picture_corners
+        .into_iter()
+        .chain(folder_corners)
+        .chain(placeable_corners)
+        .collect();
     fly_to_fit(
         &mut flight,
         camera_transform,
@@ -165,6 +179,23 @@ pub(crate) fn fly_to_fit(
     flight.flight = Some(Flight {
         from: camera_transform.translation,
         to: center - camera_transform.forward() * distance,
+        turn: None,
+        elapsed: 0.0,
+    });
+}
+
+/// Starts a flight to `translation`, turning on the way to look along
+/// `rotation`.
+pub(crate) fn fly_to_pose(
+    flight: &mut CameraFlight,
+    camera_transform: &Transform,
+    translation: Vec3,
+    rotation: Quat,
+) {
+    flight.flight = Some(Flight {
+        from: camera_transform.translation,
+        to: translation,
+        turn: Some((camera_transform.rotation, rotation)),
         elapsed: 0.0,
     });
 }
@@ -202,7 +233,17 @@ pub(crate) fn fly_camera_to_fit(
     // Eases out, so the camera settles into the fitted view.
     let eased = 1.0 - (1.0 - progress).powi(3);
     transform.translation = active.from.lerp(active.to, eased);
+    if let Some((from, to)) = active.turn {
+        transform.rotation = from.slerp(to, eased);
+    }
     if progress >= 1.0 {
+        if active.turn.is_some() {
+            // Looking around continues from where the flight turned to.
+            let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
+            fly_camera.yaw = yaw;
+            fly_camera.pitch = pitch;
+            transform.rotation = fly_camera_rotation(yaw, pitch);
+        }
         flight.flight = None;
     }
 }

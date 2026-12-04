@@ -8,6 +8,7 @@ members = [
     "crates/shape_api",
     "crates/embedding_api",
     "crates/url_catalog",
+    "crates/desktop_windows",
 ]
 resolver = "2"
 

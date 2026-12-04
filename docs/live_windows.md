@@ -1,0 +1,175 @@
+# Live windows
+
+Other applications' windows can be brought into the world as live surfaces:
+captured continuously, shown at their own pixel size, and used directly with
+the mouse and keyboard. They are built into the viewer rather than described
+by the server: listing, capturing and driving windows all happen on the
+machine the viewer runs on, and windows are not catalog files.
+
+Capture and input go through the `desktop_windows` crate, which has one API
+over each operating system's facilities (Windows today; macOS and Linux
+return "unsupported" until their backends exist).
+
+## Interaction
+
+The content area belongs to the application; the viewer owns the bar under
+it and everything around it.
+
+- **Pointer, no mode.** Over a window's content, the pointer is the
+  application's: hover, clicks, drags and the wheel reach it as real input
+  (see Passthrough below). A press that starts there stays with it until
+  release, wherever the pointer goes. The right button stays the viewer's:
+  dragged, it looks around, over windows too, without taking the keyboard
+  from the application; a plain right-click is passed on to the
+  application. While looking around, a click on the window under the
+  crosshair reaches it, and the look goes on. Everywhere else the viewer's
+  controls work as usual: look, box-select, picking.
+- **The bar.** A slim bar under each window is the window's handle, and
+  the window is an item of the world like a picture: a click on the bar
+  selects it (Shift adds, a click on a selected one deselects), a drag
+  moves the selection, the wheel pushes and pulls it while dragging, the
+  gizmo moves it along an axis, and box select, select all, fit and delete
+  take it like any other item. A selected window has a yellow rim. A
+  right-click on the bar opens its menu: fit 1:1, pin here or dock to the
+  screen, delete. Deleting takes the window out of the world; the
+  application keeps running.
+- **Keyboard focus.** Clicking into a window gives it the keyboard, the
+  way clicking any window on the desktop does: the application becomes the
+  foreground window and gets every key from the system (typing, input
+  methods, shortcuts), Escape included. A tap of Right Ctrl (rebindable,
+  "Release the keyboard from a window"; it counts alone, whatever else is
+  held) or a click on the viewer outside the window gives the keyboard back.
+  An outline marks the focused window and a hint line names it. While
+  looking around, the keys are the viewer's (to fly), and the application
+  has them again when the look ends.
+- **Fit 1:1.** Flies the camera to where one window pixel is one screen
+  pixel, so text is as crisp as on the desktop.
+
+This rule (content belongs to the media, chrome to the viewer) is meant for
+every interactive media type to come, so none of them needs its own mode.
+
+## Placement
+
+Windows are added from the pause menu's **Windows** page, which lists the
+windows that can be captured. Each row offers:
+
+- **Pin ahead**: the window is placed in front of the camera, facing it,
+  at the distance where it shows 1:1 (or smaller, to fit the view).
+- **Add to screen**: the window is docked on the screen.
+
+Every window has an **anchor**:
+
+- **Docked**: in a slot on a screen, a flat panel that lays out its windows
+  in a row. The first window docked creates the screen in front of the
+  camera.
+- **Pinned**: free at a spot in the world.
+- *Later*: following the view, as a heads-up panel.
+
+Moving a docked window takes it off the screen and pins it where it ends
+up; dropping a dragged window on the screen docks it, in the slot under
+the pointer.
+
+Undo and redo cover windows along with everything else arranged by hand:
+adding, moving, docking and deleting a window are steps. Undoing a delete
+brings the window back if it is still open; if it has closed, a notice says
+so. A window closing on its own is not a step.
+
+In code, any entity with the `Placeable` component is such an item (the
+selection moves it by its transform); a window's root entity sits at the
+center of its bar and carries it, with the content hanging above.
+
+The screen is the first **place**: a persistent region of the room with its
+own transform. The catalog is meant to become another place later (and can
+then be scaled down into, say, a box beside the bed), so windows and places
+never depend on the catalog's layout, and a catalog reload never moves them.
+
+## Frame rate
+
+| Window state | Frames kept |
+|---|---|
+| Has keyboard focus | every frame (native rate) |
+| In view | 30 per second |
+| Out of view | none (paused) |
+
+Skipped frames are dropped before they are copied off the GPU, so paused and
+throttled windows cost close to nothing. A window that changed while paused
+is asked to repaint when it comes back into view, so it never shows a stale
+frame.
+
+## Passthrough
+
+Input is the user's own, not imitated. While the pointer is over a window's
+content, the viewer lets the pointer through (its window stops taking it),
+and the application's real window sits behind the viewer, lined up so the
+spot of the window under the pointer is the spot drawn there. Every pointer
+move lines it up again, at any scale and angle, so the application gets
+real input: hover, the wheel, drags, raw input. Sending imitated input
+instead (window messages) could not keep hover, scroll Chromium-based
+applications, or stop applications such as Steam taking the foreground on
+a click.
+
+- While the viewer or one of its windows has the keyboard, the viewer is
+  kept in front of every other window, and the window last used right
+  behind it. Both sit in the always-on-top band, which no ordinary window
+  can enter, and the order is asked for again every few milliseconds
+  without looking at what other windows did. A window that has the
+  keyboard sits at the top of the ordinary windows instead (its own place
+  as the active window). So does one about to be activated by a click:
+  activation brings a window to the top of its band, which, in the
+  always-on-top band, would be in front of the viewer. A click waits the
+  few milliseconds the move takes.
+- Once the keyboard goes to another application, the viewer and its window
+  go back behind it.
+- A press that lands off the window (the pointer crossed its edge between
+  two frames) is held back and replayed to the viewer once it takes the
+  pointer again. Nothing reaches what lies behind the viewer.
+- Right presses over the window are kept from it and handed to the
+  viewer's own input, so the keyboard stays where it is.
+- While looking around, the viewer holds the input wherever the keyboard
+  is: the pointer stays still, its motion still reaches the viewer (raw
+  mouse input is let through to it in the background), keys are kept from
+  the application and handed to the viewer, and a click on the window
+  under the crosshair is held for that window and sent once the viewer
+  lets the pointer through and has given up the mouse capture it took with
+  the right press (which would otherwise send the click to the viewer).
+  The right release then reaches the viewer through the hooks.
+- Chromium-based applications (Steam, Discord, browsers) stop drawing a
+  window they find covered by an opaque rectangular one. While it shows
+  windows, the viewer's window is cut to its rectangle less one corner
+  pixel, which Chromium does not count as covering.
+- Low-level hooks (`desktop_windows`) watch the pointer and keyboard for
+  this; they never wait on an application. Windows are moved and stacked
+  from a thread of their own, which may wait on a busy application.
+- An application's window is moved while it is used, and put back where it
+  was when it leaves the world or the viewer closes.
+
+Limits:
+
+- With the viewer in a window, the moved application window can show
+  around the viewer's edges, or on another monitor. Fullscreen hides it.
+- Moving onto a monitor with another display scale makes the application
+  rescale; the window follows.
+- Menus, dropdowns and dialogs an application opens are windows of their
+  own, which the viewer does not show yet; they open behind it.
+- If the viewer stops without closing (a crash), moved windows stay where
+  they were moved.
+- Windows of programs running with higher rights than the viewer cannot be
+  moved, so passthrough cannot line them up.
+- Another program's always-on-top window (Task Manager set on top) can sit
+  between the viewer and a window that has the keyboard, which is outside
+  the always-on-top band. Clicks where it lies go to it.
+- An application window that was always-on-top before the viewer used it
+  is no longer once the viewer lets it go.
+- Menus an application opens as always-on-top windows of their own show in
+  front of the viewer, until the viewer next puts a window in the band
+  (the user moves to another window, or comes back from another
+  application).
+
+## Not yet
+
+- Showing an application's menus and dialogs.
+- Remembering windows across restarts. Window ids do not survive a
+  restart, so slots will be keyed by executable and title and reattach when
+  the application is running again.
+- Several screens, and moving or resizing the screen itself.
+- macOS and Linux backends.

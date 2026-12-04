@@ -54,6 +54,7 @@ use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardSurfaceAssets, BillboardWorldSize,
     ImageLoadingState, MediaBillboard,
 };
+use crate::live_windows::WindowArrangement;
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
 use crate::point_cloud::PointCloud;
 use crate::{ExplorerScene, FlyCamera};
@@ -744,7 +745,8 @@ impl FolderScene {
     }
 
     /// The folder a press along the ray is on, given the nearest picture
-    /// the ray hits (image id and distance).
+    /// the ray hits (image id and distance) and how far the nearest other
+    /// thing that takes presses is (a placeable).
     ///
     /// A closed folder is a solid cube: pressing it presses it, but one of
     /// its previews takes a press on itself, as any picture does. An open
@@ -756,12 +758,18 @@ impl FolderScene {
         ray_origin: Vec3,
         ray_direction: Vec3,
         picture_hit: Option<(usize, f32)>,
+        other_hit_distance: Option<f32>,
     ) -> Option<&FolderKey> {
         // A preview is inside its own cube, which would otherwise always be
         // entered first.
         let preview_folder = picture_hit.and_then(|(image_id, _)| self.is_closed_preview(image_id));
+        let nearest_other = picture_hit
+            .map(|(_, distance)| distance)
+            .into_iter()
+            .chain(other_hit_distance)
+            .min_by(f32::total_cmp);
         let mut nearest: Option<(f32, Option<usize>)> =
-            picture_hit.map(|(_, distance)| (distance, None));
+            nearest_other.map(|distance| (distance, None));
         for (index, folder) in self.folders.iter().enumerate() {
             if !folder.visible || folder.open || preview_folder == Some(index) {
                 continue;
@@ -1601,10 +1609,11 @@ pub(crate) fn apply_folder_requests(
 pub(crate) fn record_arrangement_history(
     selection: Res<SelectionState>,
     task: Res<CatalogLoadTask>,
+    windows: Res<WindowArrangement>,
     mut history: ResMut<ArrangementHistory>,
 ) {
     if !selection.pressing() {
-        history.record(&task.arrangement());
+        history.record(&task.arrangement(), &windows);
     }
 }
 
@@ -1680,6 +1689,7 @@ pub(crate) fn apply_folder_commands(
     mut rename: ResMut<FolderRename>,
     mut text_entry: ResMut<TextEntry>,
     mut history: ResMut<ArrangementHistory>,
+    mut windows: ResMut<WindowArrangement>,
     loading: Res<ImageLoadingState>,
     scene: Res<ExplorerScene>,
     task: Res<CatalogLoadTask>,
@@ -1735,6 +1745,7 @@ pub(crate) fn apply_folder_commands(
             FolderCommand::Undo | FolderCommand::Redo => step_arrangement(
                 &mut history,
                 &mut task.arrangement(),
+                &mut windows,
                 &mut folder_view,
                 *command == FolderCommand::Undo,
             ),
@@ -2254,6 +2265,7 @@ pub(crate) fn update_billboard_hover(
                     ray_origin,
                     ray_direction,
                     picture_hit.map(|hit| (hit.image_id, hit.distance)),
+                    None,
                 )
                 .cloned(),
         };
@@ -3121,14 +3133,17 @@ mod tests {
         let origin = folder.center + Vec3::new(0.0, 0.0, 10.0 * CUBE);
         let toward = Vec3::NEG_Z;
         assert_eq!(
-            closed.folders.pressed_folder(origin, toward, None).cloned(),
+            closed
+                .folders
+                .pressed_folder(origin, toward, None, None)
+                .cloned(),
             Some(key("folder"))
         );
         // A picture in front of the folder takes the press.
         assert_eq!(
             closed
                 .folders
-                .pressed_folder(origin, toward, Some((9, 1.0))),
+                .pressed_folder(origin, toward, Some((9, 1.0)), None),
             None
         );
         // So does one of its previews, inside it, though its cube is
@@ -3139,13 +3154,13 @@ mod tests {
         assert_eq!(
             closed
                 .folders
-                .pressed_folder(origin, toward, Some((preview, inside))),
+                .pressed_folder(origin, toward, Some((preview, inside)), None),
             None
         );
         assert_eq!(
             closed
                 .folders
-                .pressed_folder(origin, toward, Some((9, inside)))
+                .pressed_folder(origin, toward, Some((9, inside)), None)
                 .cloned(),
             Some(key("folder"))
         );
@@ -3157,10 +3172,13 @@ mod tests {
         let inside = (enter + exit) * 0.5;
         assert_eq!(
             open.folders
-                .pressed_folder(origin, toward, Some((4, inside))),
+                .pressed_folder(origin, toward, Some((4, inside)), None),
             None
         );
-        assert_eq!(open.folders.pressed_folder(origin, toward, None), None);
+        assert_eq!(
+            open.folders.pressed_folder(origin, toward, None, None),
+            None
+        );
     }
 
     #[test]
@@ -3182,7 +3200,7 @@ mod tests {
         );
         let toward = Vec3::Z;
         assert_eq!(
-            folders.pressed_folder(origin, toward, None).cloned(),
+            folders.pressed_folder(origin, toward, None, None).cloned(),
             Some(key("behind"))
         );
         // A picture far behind the open folder takes the press too.
@@ -3191,7 +3209,7 @@ mod tests {
         assert_eq!(
             alone
                 .folders
-                .pressed_folder(origin, toward, Some((30, 1e4))),
+                .pressed_folder(origin, toward, Some((30, 1e4)), None),
             None
         );
     }
@@ -3285,7 +3303,7 @@ mod tests {
         let target = folders.get(&nested).unwrap().center;
         let origin = target - Vec3::Z * 10.0 * CUBE;
         assert_eq!(
-            folders.pressed_folder(origin, Vec3::Z, None).cloned(),
+            folders.pressed_folder(origin, Vec3::Z, None, None).cloned(),
             Some(nested)
         );
     }

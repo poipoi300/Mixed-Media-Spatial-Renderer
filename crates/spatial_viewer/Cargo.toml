@@ -17,6 +17,8 @@ dirs = "6"
 # video's frame stream can live in an ECS resource.
 crossbeam-channel = "0.5"
 bevy = { version = "0.15.3", default-features = true }
+# Other applications' windows: capture and input.
+desktop_windows = { path = "../desktop_windows" }
 spatial_api = { path = "../spatial_api" }
 spatial_geometry = { path = "../spatial_geometry" }
 spatial_viewer_ui = { path = "../spatial_viewer_ui" }
