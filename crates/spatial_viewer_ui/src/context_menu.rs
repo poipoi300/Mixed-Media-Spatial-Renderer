@@ -15,8 +15,8 @@
 use std::marker::PhantomData;
 
 use bevy::prelude::*;
-use bevy::transform::TransformSystem;
-use bevy::ui::{FocusPolicy, UiSystem};
+use bevy::transform::TransformSystems;
+use bevy::ui::{FocusPolicy, UiSystems};
 use bevy::window::PrimaryWindow;
 
 use crate::{
@@ -257,8 +257,8 @@ impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<
             .add_systems(
                 PostUpdate,
                 place_context_menu::<C>
-                    .after(UiSystem::Layout)
-                    .after(TransformSystem::TransformPropagate),
+                    .after(UiSystems::Layout)
+                    .after(TransformSystems::Propagate),
             );
     }
 }
@@ -381,13 +381,13 @@ fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
         if root.revision == menu.revision {
             current = true;
         } else {
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
         }
     }
     if current {
         return;
     }
-    let (Some(open), Ok(window)) = (menu.open.as_ref(), windows.get_single()) else {
+    let (Some(open), Ok(window)) = (menu.open.as_ref(), windows.single()) else {
         return;
     };
     spawn_menu_widget(&mut commands, open, menu.revision, window.size());
@@ -413,7 +413,7 @@ fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
     mut roots: Query<(&ComputedNode, &mut Node, &mut Visibility), With<ContextMenuRoot<C>>>,
     mut submenus: SubmenuPlacementQuery<C>,
 ) {
-    let (Some(open), Ok(window)) = (menu.open.as_mut(), windows.get_single()) else {
+    let (Some(open), Ok(window)) = (menu.open.as_mut(), windows.single()) else {
         return;
     };
     for (computed, mut node, mut visibility) in &mut roots {
@@ -509,10 +509,10 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
                 padding: UiRect::all(Val::Px(6.0)),
                 row_gap: Val::Px(1.0),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(BORDER_COLOR),
+            BorderColor::all(BORDER_COLOR),
             BackgroundColor(PANEL_COLOR),
             GlobalZIndex(MENU_Z_INDEX),
             visibility,
@@ -569,7 +569,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
 }
 
 fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
-    panel: &mut ChildBuilder,
+    panel: &mut ChildSpawnerCommands,
     item: &ContextMenuItem<C>,
     address: ItemAddress,
     open_submenu: Option<ItemAddress>,
@@ -584,9 +584,9 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
+                border_radius: BorderRadius::all(Val::Px(5.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(5.0)),
             BackgroundColor(Color::NONE),
             Interaction::default(),
             ContextMenuNode::<C>::default(),
@@ -690,7 +690,7 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                     Text::new(value.clone()),
                     text_font(ROW_FONT_SIZE),
                     TextColor(VALUE_COLOR),
-                    TextLayout::new_with_justify(JustifyText::Right),
+                    TextLayout::new_with_justify(Justify::Right),
                     Node {
                         max_width: Val::Px(MENU_WIDTH * 0.62),
                         ..default()
@@ -710,7 +710,7 @@ struct SubmenuPlacement {
 }
 
 fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
-    row: &mut ChildBuilder,
+    row: &mut ChildSpawnerCommands,
     options: &[ContextMenuOption<C>],
     placement: SubmenuPlacement,
 ) {
@@ -730,10 +730,10 @@ fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
             padding: UiRect::all(Val::Px(6.0)),
             row_gap: Val::Px(1.0),
             border: UiRect::all(Val::Px(1.0)),
+            border_radius: BorderRadius::all(Val::Px(8.0)),
             ..default()
         },
-        BorderRadius::all(Val::Px(8.0)),
-        BorderColor(BORDER_COLOR),
+        BorderColor::all(BORDER_COLOR),
         BackgroundColor(PANEL_COLOR),
         // Shown once fitted inside the window.
         if placement.fitted_offset.is_some() {
@@ -766,9 +766,9 @@ fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
                         min_height: Val::Px(ROW_MIN_HEIGHT),
                         padding: UiRect::horizontal(Val::Px(8.0)),
                         align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(Val::Px(5.0)),
                         ..default()
                     },
-                    BorderRadius::all(Val::Px(5.0)),
                     BackgroundColor(Color::NONE),
                     ContextMenuNode::<C>::default(),
                     ContextMenuButton {
@@ -782,7 +782,7 @@ fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
 }
 
 fn spawn_step_button<C: Clone + PartialEq + Send + Sync + 'static>(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     label: &str,
     command: &C,
     width: f32,
@@ -796,10 +796,10 @@ fn spawn_step_button<C: Clone + PartialEq + Send + Sync + 'static>(
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(5.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(5.0)),
-            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.55)),
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.55)),
             BackgroundColor(Color::NONE),
             ContextMenuNode::<C>::default(),
             ContextMenuButton {
@@ -813,7 +813,7 @@ fn spawn_step_button<C: Clone + PartialEq + Send + Sync + 'static>(
         .with_children(|button| spawn_label(button, label, TEXT_COLOR));
 }
 
-fn spawn_label(parent: &mut ChildBuilder, label: &str, color: Color) {
+fn spawn_label(parent: &mut ChildSpawnerCommands, label: &str, color: Color) {
     parent.spawn((Text::new(label), text_font(ROW_FONT_SIZE), TextColor(color)));
 }
 
@@ -921,7 +921,7 @@ mod tests {
         world.flush();
 
         let mut roots = world.query::<(&Node, &Children, &ContextMenuRoot<Command>)>();
-        let (root_node, root_children, _) = roots.single(&world);
+        let (root_node, root_children, _) = roots.single(&world).expect("context menu root");
         assert_eq!(root_node.overflow, Overflow::DEFAULT);
 
         let title_box = root_children[0];

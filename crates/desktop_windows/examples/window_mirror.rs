@@ -13,10 +13,10 @@
 //! case. Passthrough moves the real window behind the mirror while it is
 //! used; closing the mirror puts it back.
 
+use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
-use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::{PrimaryWindow, RawHandleWrapper};
+use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 use desktop_windows::{
     list_windows, CaptureOptions, FrameProjection, Passthrough, PassthroughAim, WindowCapture,
     WindowId,
@@ -104,7 +104,7 @@ fn start_passthrough(
     if passthrough.0.is_some() {
         return;
     }
-    let session = Passthrough::start(host.window_handle).expect("passthrough starts");
+    let session = Passthrough::start(host.get_window_handle()).expect("passthrough starts");
     session.set_guest_windows(&[mirror.window]);
     passthrough.0 = Some(session);
 }
@@ -119,7 +119,7 @@ fn show_latest_frame(
     };
     let size = UVec2::new(frame.width, frame.height);
     match images.get_mut(&sprite.image) {
-        Some(image) if size == mirror.frame_size => image.data = frame.pixels,
+        Some(image) if size == mirror.frame_size => image.data = Some(frame.pixels),
         // First frame, or the window was resized: a new texture.
         _ => {
             sprite.image = images.add(Image::new(
@@ -169,20 +169,21 @@ fn pass_the_pointer_through(
     mirror: Res<Mirror>,
     passthrough: Res<MirrorPassthrough>,
     buttons: Res<ButtonInput<MouseButton>>,
-    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     sprite: Single<&Sprite, With<MirrorSprite>>,
 ) {
+    let (window, mut cursor_options) = window.into_inner();
     let Some(session) = passthrough.0.as_ref() else {
         return;
     };
-    let pointer = if window.cursor_options.hit_test {
+    let pointer = if cursor_options.hit_test {
         window.physical_cursor_position()
     } else {
         session
             .pointer_on_host()
             .map(|[x, y]| Vec2::new(x as f32, y as f32))
     };
-    let rect = sprite_rect(&window, &sprite);
+    let rect = sprite_rect(window, &sprite);
     let over_mirror = pointer
         .zip(rect)
         .is_some_and(|(pointer, rect)| rect.contains(pointer));
@@ -202,8 +203,8 @@ fn pass_the_pointer_through(
     });
     let hit_test = aim.is_none();
     session.aim(aim);
-    if window.cursor_options.hit_test != hit_test {
-        window.cursor_options.hit_test = hit_test;
+    if cursor_options.hit_test != hit_test {
+        cursor_options.hit_test = hit_test;
     }
 }
 

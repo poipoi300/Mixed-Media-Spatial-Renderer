@@ -174,8 +174,7 @@ fn close_icon_image() -> Image {
         bevy::render::render_resource::TextureDimension::D2,
         rgba.into_raw(),
         bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-        bevy::render::render_asset::RenderAssetUsages::MAIN_WORLD
-            | bevy::render::render_asset::RenderAssetUsages::RENDER_WORLD,
+        bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -286,7 +285,7 @@ pub(crate) fn sync_folder_labels(
     tags: TagQuery,
     icons: CloseIconQuery,
 ) {
-    let (Some(font), Ok(camera)) = (font.0.as_ref(), camera.get_single()) else {
+    let (Some(font), Ok(camera)) = (font.0.as_ref(), camera.single()) else {
         return;
     };
     let cube_size = scene.billboard_world_size;
@@ -429,7 +428,7 @@ pub(crate) fn place_folder_handles(
     mut icons: PlacedIcons,
 ) {
     handles.placed.clear();
-    let Ok(camera) = camera.get_single() else {
+    let Ok(camera) = camera.single() else {
         return;
     };
     let cube_size = scene.billboard_world_size;

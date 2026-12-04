@@ -81,7 +81,7 @@ pub(crate) fn fit_selection_to_view(
     if pause_menu.paused || !(everything || input.just_pressed(Action::FitSelection)) {
         return;
     }
-    let Ok((camera_transform, Projection::Perspective(perspective))) = camera.get_single() else {
+    let Ok((camera_transform, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
     let cube_size = scene.billboard_world_size;
@@ -213,7 +213,7 @@ pub(crate) fn fly_camera_to_fit(
     let Some(active) = flight.flight.as_mut() else {
         return;
     };
-    let Ok((mut transform, mut fly_camera)) = camera.get_single_mut() else {
+    let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
         return;
     };
     if FLIGHT_ENDING_ACTIONS

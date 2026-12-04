@@ -23,7 +23,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
-    DownloadSettings, PlaybackSettings, ViewSettings,
+    DownloadSettings, ExperimentalSettings, PlaybackSettings, SplatQualityMode, ViewSettings,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -201,6 +201,8 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
+    /// Last selected Gaussian splat quality preset (`performance`, `quality`, or `ultra`).
+    splat_quality: String,
     /// Where a web media download saves.
     download_destination: SavedDownloadDestination,
     videos: BTreeMap<String, VideoFileSettings>,
@@ -242,6 +244,7 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            splat_quality: SplatQualityMode::default().label().to_owned(),
             download_destination: SavedDownloadDestination::default(),
             videos: BTreeMap::new(),
         }
@@ -334,6 +337,8 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
+    /// Remembered Gaussian splat sample-pass preset.
+    splat_quality: SplatQualityMode,
     /// Where the settings are saved; `None` keeps them in memory only.
     file: Option<PathBuf>,
     /// When the first change since the last save happened.
@@ -382,6 +387,7 @@ impl MediaSettings {
     fn from_file(saved: SettingsFile, file: Option<PathBuf>) -> Self {
         Self {
             grow_on_hover: saved.billboard_grow_on_hover,
+            splat_quality: SplatQualityMode::parse(&saved.splat_quality).unwrap_or_default(),
             videos: saved
                 .videos
                 .into_iter()
@@ -398,11 +404,31 @@ impl MediaSettings {
         self.grow_on_hover
     }
 
+    /// Remembered Gaussian splat sample-pass preset.
+    pub fn splat_quality(&self) -> SplatQualityMode {
+        self.splat_quality
+    }
+
+    /// Updates the remembered Gaussian splat preset and schedules a save if it
+    /// changed.
+    pub fn set_splat_quality(&mut self, mode: SplatQualityMode) {
+        if mode != self.splat_quality {
+            self.splat_quality = mode;
+            self.mark_changed();
+        }
+    }
+
     /// Takes up the billboards' current hover setting, to save if it changed.
     fn follow_grow_on_hover(&mut self, billboard_controls: &BillboardControls) {
         if billboard_controls.grow_on_hover != self.grow_on_hover {
             self.grow_on_hover = billboard_controls.grow_on_hover;
             self.mark_changed();
+        }
+    }
+
+    fn follow_splat_quality(&mut self, experimental: Option<&ExperimentalSettings>) {
+        if let Some(experimental) = experimental {
+            self.set_splat_quality(experimental.splat_quality);
         }
     }
 
@@ -438,6 +464,7 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
+            splat_quality: self.splat_quality.label().to_owned(),
             download_destination: app.download_destination,
             videos: self
                 .videos
@@ -591,6 +618,7 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Saves the settings shortly after they change, including the app-wide
 /// ones the pause menu edits.
+#[allow(clippy::too_many_arguments)]
 pub fn save_media_settings(
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
@@ -598,9 +626,11 @@ pub fn save_media_settings(
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
     billboard_controls: Res<BillboardControls>,
+    experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
     media_settings.follow_grow_on_hover(&billboard_controls);
+    media_settings.follow_splat_quality(experimental_settings.as_deref());
     let edited = |changed: bool, added: bool| changed && !added;
     if edited(playback_settings.is_changed(), playback_settings.is_added())
         || edited(audio_settings.is_changed(), audio_settings.is_added())
@@ -628,17 +658,19 @@ pub fn save_media_settings(
 /// records last-moment state (see `remember_positions_on_exit`).
 #[allow(clippy::too_many_arguments)]
 pub fn save_media_settings_on_exit(
-    mut exit: EventReader<AppExit>,
+    mut exit: MessageReader<AppExit>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
     animation_settings: Res<AnimationSettings>,
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
     billboard_controls: Res<BillboardControls>,
+    experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
     if exit.read().count() > 0 {
         media_settings.follow_grow_on_hover(&billboard_controls);
+        media_settings.follow_splat_quality(experimental_settings.as_deref());
         media_settings.save(
             AppSettings::of(
                 &playback_settings,
@@ -728,10 +760,16 @@ mod tests {
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
         settings.follow_grow_on_hover(&billboards);
+        settings.set_splat_quality(SplatQualityMode::Ultra);
         let encoded = serde_json::to_string(&settings.snapshot(app)).expect("encodes");
         let decoded: SettingsFile = serde_json::from_str(&encoded).expect("decodes");
         assert!(!decoded.billboard_grow_on_hover);
+        assert_eq!(decoded.splat_quality, "ultra");
         assert!(!MediaSettings::from_file(decoded.clone(), None).grow_on_hover());
+        assert_eq!(
+            MediaSettings::from_file(decoded.clone(), None).splat_quality(),
+            SplatQualityMode::Ultra
+        );
         assert!(!decoded.remember_playback_position);
         assert!(!decoded.remember_camera_position);
         assert_eq!(decoded.master_volume, 0.4);
@@ -745,8 +783,10 @@ mod tests {
         assert!(old.remember_playback_position);
         assert!(old.remember_camera_position);
         assert!(old.billboard_grow_on_hover);
+        assert_eq!(old.splat_quality, "quality");
         assert_eq!(old.animations.settings(), AnimationSettings::default());
         let old = MediaSettings::from_file(old, None);
+        assert_eq!(old.splat_quality(), SplatQualityMode::Quality);
         assert_eq!(old.video("a.mp4").volume, 0.5);
         assert!(old.video("a.mp4").looping);
     }

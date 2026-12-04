@@ -23,7 +23,7 @@ pub fn spawn_selection_box(commands: &mut Commands) {
             ..default()
         },
         BackgroundColor(FILL_COLOR),
-        BorderColor(EDGE_COLOR),
+        BorderColor::all(EDGE_COLOR),
         SelectionBoxNode,
     ));
 }

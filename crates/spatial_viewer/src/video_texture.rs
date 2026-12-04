@@ -18,18 +18,18 @@
 use std::collections::HashMap;
 
 use bevy::{
-    pbr::PreparedMaterial,
     prelude::*,
     render::{
+        erased_render_asset::prepare_erased_assets,
         render_asset::{prepare_assets, RenderAssets},
         render_resource::{
-            Extent3d, ImageCopyTexture, ImageDataLayout, Origin3d, TextureAspect, TextureDataOrder,
-            TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+            Extent3d, Origin3d, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+            TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
             TextureViewDescriptor,
         },
         renderer::{RenderDevice, RenderQueue},
         texture::{DefaultImageSampler, GpuImage},
-        MainWorld, Render, RenderApp, RenderSet,
+        MainWorld, Render, RenderApp, RenderSystems,
     },
 };
 
@@ -122,9 +122,9 @@ impl Plugin for VideoTexturePlugin {
             .add_systems(
                 Render,
                 write_video_frames
-                    .in_set(RenderSet::PrepareAssets)
+                    .in_set(RenderSystems::PrepareAssets)
                     .after(prepare_assets::<GpuImage>)
-                    .before(prepare_assets::<PreparedMaterial<StandardMaterial>>),
+                    .before(prepare_erased_assets::<MeshMaterial3d<StandardMaterial>>),
             );
     }
 }
@@ -155,14 +155,14 @@ fn write_video_frames(
         let id = upload.handle.id();
         if let Some(gpu_image) = gpu_images.get(id) {
             render_queue.write_texture(
-                ImageCopyTexture {
+                TexelCopyTextureInfo {
                     texture: &gpu_image.texture,
                     mip_level: 0,
                     origin: Origin3d::ZERO,
                     aspect: TextureAspect::All,
                 },
                 &upload.rgba,
-                ImageDataLayout {
+                TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(upload.side * 4),
                     rows_per_image: Some(upload.side),
@@ -193,9 +193,11 @@ fn write_video_frames(
                 texture,
                 texture_view,
                 texture_format: VIDEO_FRAME_FORMAT,
+                texture_view_format: None,
                 sampler: (**default_sampler).clone(),
-                size: UVec2::splat(upload.side),
+                size: extent,
                 mip_level_count: 1,
+                had_data: true,
             },
         );
     }

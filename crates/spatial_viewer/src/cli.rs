@@ -7,9 +7,35 @@
 
 use anyhow::{bail, Context, Result};
 use spatial_api::ControlValues;
-use spatial_viewer_ui::control_values_from_assignments;
+use spatial_viewer_ui::{
+    control_values_from_assignments, DlssFeature, DlssQuality, ExperimentalTonemapping,
+    SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, MAX_SPLAT_FILL_RADIUS, TONEMAPPING_NAMES,
+};
 
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
+
+/// Which renderer draws the catalog images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RendererKind {
+    /// BC7-textured camera-facing quads (default).
+    #[default]
+    Billboards,
+    /// Experimental stochastic Gaussian point splatting from precomputed
+    /// `.splat` sidecars.
+    Splats,
+}
+
+impl std::str::FromStr for RendererKind {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "billboards" | "billboard" => Ok(Self::Billboards),
+            "splats" | "splat" => Ok(Self::Splats),
+            other => bail!("Unknown renderer '{other}'; expected 'billboards' or 'splats'"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ViewerArgs {
@@ -36,6 +62,35 @@ pub struct ViewerArgs {
     /// finishes loading, then exit. `None` leaves benchmarking to the Debug
     /// pill button.
     pub benchmark_seconds: Option<u64>,
+    /// Capture the window to this path once the catalog has settled, then exit.
+    pub screenshot: Option<std::path::PathBuf>,
+    /// Initial image renderer (billboards by default; toggleable live from
+    /// Pause → Experimental).
+    pub renderer: RendererKind,
+    /// VRAM ceiling in MiB for the resident gaussian buffer when Gaussian
+    /// splats are enabled.
+    pub splat_budget_mib: u32,
+    /// Splat sample-pass preset (`performance`, `quality`, or `ultra`).
+    /// `None` uses the remembered setting from `media_settings.json`.
+    pub splat_quality: Option<SplatQualityMode>,
+    /// Gaussians budgeted per covered screen pixel (`None` keeps the default).
+    pub splat_lod: Option<f32>,
+    /// Interior hole-fill search radius in output pixels (`None` keeps the
+    /// default; `0` disables the fill).
+    pub splat_fill_radius: Option<u32>,
+    /// Sub-pixel Halton camera jitter (`None` keeps the default: enabled).
+    pub splat_jitter: Option<bool>,
+    /// Explicit temporal history blend override in `[0, 1)`.
+    pub splat_history_blend: Option<f32>,
+    /// Requested DLSS quality preset (`Off` by default).
+    pub dlss: DlssQuality,
+    /// Requested DLSS model (`SuperResolution` or `RayReconstruction`).
+    pub dlss_feature: DlssFeature,
+    /// Render the scene camera through an HDR (`Rgba16Float`) intermediate
+    /// target. Required for whole-view DLSS and Ray Reconstruction.
+    pub hdr: bool,
+    /// Tonemapping curve under `--hdr` (`None` leaves the default curve).
+    pub tonemapping: Option<ExperimentalTonemapping>,
 }
 
 impl ViewerArgs {
@@ -60,6 +115,18 @@ impl ViewerArgs {
             max_video_fps: DEFAULT_MAX_VIDEO_FPS,
             debug_probe_billboard: false,
             benchmark_seconds: None,
+            screenshot: None,
+            renderer: RendererKind::Billboards,
+            splat_budget_mib: DEFAULT_SPLAT_BUDGET_MIB,
+            splat_quality: None,
+            splat_lod: None,
+            splat_fill_radius: None,
+            splat_jitter: None,
+            splat_history_blend: None,
+            dlss: DlssQuality::Off,
+            dlss_feature: DlssFeature::SuperResolution,
+            hdr: false,
+            tonemapping: None,
         };
 
         while let Some(flag) = args.next() {
@@ -80,6 +147,84 @@ impl ViewerArgs {
                 "--max-video-fps" => parsed.max_video_fps = parse_value(&flag, args.next())?,
                 "--debug-probe-billboard" => parsed.debug_probe_billboard = true,
                 "--benchmark" => parsed.benchmark_seconds = Some(parse_value(&flag, args.next())?),
+                "--screenshot" => {
+                    parsed.screenshot = Some(std::path::PathBuf::from(required_value(
+                        &flag,
+                        args.next(),
+                    )?));
+                }
+                "--renderer" => parsed.renderer = parse_value(&flag, args.next())?,
+                "--splat-budget-mib" => {
+                    let value: u32 = parse_value(&flag, args.next())?;
+                    if value == 0 {
+                        bail!("--splat-budget-mib must be at least 1 MiB");
+                    }
+                    parsed.splat_budget_mib = value;
+                }
+                "--splat-quality" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.splat_quality = Some(SplatQualityMode::parse(&raw).with_context(|| {
+                        format!(
+                            "Invalid value '{raw}' for --splat-quality; expected performance, quality, or ultra"
+                        )
+                    })?);
+                }
+                "--splat-lod" => {
+                    let value: f32 = parse_value(&flag, args.next())?;
+                    if !(value.is_finite() && value > 0.0) {
+                        bail!("--splat-lod must be a positive number");
+                    }
+                    parsed.splat_lod = Some(value);
+                }
+                "--splat-fill-radius" => {
+                    let value: u32 = parse_value(&flag, args.next())?;
+                    if value > MAX_SPLAT_FILL_RADIUS {
+                        bail!(
+                            "--splat-fill-radius must be in 0..={MAX_SPLAT_FILL_RADIUS}, got {value}"
+                        );
+                    }
+                    parsed.splat_fill_radius = Some(value);
+                }
+                "--splat-jitter" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.splat_jitter = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => bail!("Invalid value '{raw}' for --splat-jitter; expected on or off"),
+                    });
+                }
+                "--splat-history-blend" => {
+                    let value: f32 = parse_value(&flag, args.next())?;
+                    if !(value.is_finite() && (0.0..1.0).contains(&value)) {
+                        bail!("--splat-history-blend must be in [0, 1)");
+                    }
+                    parsed.splat_history_blend = Some(value);
+                }
+                "--dlss" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.dlss = DlssQuality::parse(&raw).with_context(|| {
+                        format!(
+                            "Invalid value '{raw}' for --dlss; expected off, dlaa, auto, quality, balanced, performance, or ultra-performance"
+                        )
+                    })?;
+                }
+                "--dlss-feature" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.dlss_feature = DlssFeature::parse(&raw).with_context(|| {
+                        format!("Invalid value '{raw}' for --dlss-feature; expected sr or rr")
+                    })?;
+                }
+                "--hdr" => parsed.hdr = true,
+                "--tonemapping" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.tonemapping =
+                        Some(ExperimentalTonemapping::parse(&raw).with_context(|| {
+                            format!(
+                                "Invalid value '{raw}' for --tonemapping; expected one of: {}",
+                                TONEMAPPING_NAMES.join(", ")
+                            )
+                        })?);
+                }
                 "--help" | "-h" => {
                     print_help();
                     std::process::exit(0);
@@ -145,6 +290,38 @@ OPTIONS:
                           buffered 60 fps video)
     --benchmark <SECONDS> Benchmark the catalog for SECONDS once it loads, write the
                           JSON report, print its path, and exit
+    --screenshot <PATH>   Capture the window to PATH once the catalog has loaded,
+                          then exit
+
+EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
+    --renderer <KIND>     billboards (default) or splats. `splats` renders from
+                          precomputed .splat sidecars with stochastic gaussian point
+                          splatting; run splat_encode over the catalog first
+    --splat-budget-mib <MIB>
+                          VRAM ceiling for the resident gaussian buffer [default: 6144]
+    --splat-quality <MODE>
+                          performance, quality, or ultra. Sets how many sample passes
+                          each frame spends [default: remembered quality or quality]
+    --splat-lod <PER_PIXEL>
+                          Gaussians budgeted per covered screen pixel [default: 8]
+    --splat-fill-radius <N>
+                          Interior hole-fill search radius in output pixels; 0 disables
+                          hole filling [default: 8]
+    --splat-jitter <on|off>
+                          Sub-pixel Halton camera jitter [default: on]
+    --splat-history-blend <F>
+                          Temporal accumulation weight in [0, 1) [default: 0.9 natively,
+                          0 under DLSS]
+    --dlss <MODE>         NVIDIA DLSS mode: off, dlaa, auto, quality, balanced,
+                          performance, or ultra-performance. Requires a build with
+                          --features dlss on a supported RTX GPU [default: off]
+    --dlss-feature <sr|rr>
+                          DLSS model: sr (Super Resolution) or rr (Ray Reconstruction;
+                          requires whole-view HDR) [default: sr]
+    --hdr                 Render the scene through an HDR (Rgba16Float) target. Required
+                          for whole-view DLSS and Ray Reconstruction
+    --tonemapping <NAME>  Tonemapping curve under --hdr: none, reinhard,
+                          reinhard-luminance, aces, agx, somewhat-boring, tony, blender
     -h, --help            Print help
 "
     );
@@ -154,23 +331,86 @@ OPTIONS:
 mod tests {
     use super::*;
 
+    fn parse(args: &[&str]) -> Result<ViewerArgs> {
+        ViewerArgs::parse_args(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
     #[test]
     fn session_ceiling_is_independent_of_the_slider() {
-        let defaults = ViewerArgs::parse_args(std::iter::empty()).unwrap();
+        let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.session_vram_budget_mib, 512);
         assert_eq!(defaults.texture_budget_mib, 6144);
-        let custom = ViewerArgs::parse_args(
-            [
-                "--session-vram-budget-mib",
-                "0",
-                "--texture-budget-mib",
-                "1024",
-            ]
-            .map(str::to_owned)
-            .into_iter(),
-        )
+        assert_eq!(defaults.renderer, RendererKind::Billboards);
+        assert_eq!(defaults.dlss, DlssQuality::Off);
+        assert_eq!(defaults.dlss_feature, DlssFeature::SuperResolution);
+        assert!(!defaults.hdr);
+        let custom = parse(&[
+            "--session-vram-budget-mib",
+            "0",
+            "--texture-budget-mib",
+            "1024",
+        ])
         .unwrap();
         assert_eq!(custom.session_vram_budget_mib, 0);
         assert_eq!(custom.texture_budget_mib, 1024);
+    }
+
+    #[test]
+    fn experimental_splat_and_dlss_flags_parse() {
+        let args = parse(&[
+            "--renderer",
+            "splats",
+            "--splat-budget-mib",
+            "2048",
+            "--splat-quality",
+            "ultra",
+            "--splat-lod",
+            "12",
+            "--splat-fill-radius",
+            "4",
+            "--splat-jitter",
+            "off",
+            "--splat-history-blend",
+            "0.75",
+            "--dlss",
+            "quality",
+            "--dlss-feature",
+            "rr",
+            "--hdr",
+            "--tonemapping",
+            "none",
+            "--screenshot",
+            "shot.png",
+        ])
+        .unwrap();
+
+        assert_eq!(args.renderer, RendererKind::Splats);
+        assert_eq!(args.splat_budget_mib, 2048);
+        assert_eq!(args.splat_quality, Some(SplatQualityMode::Ultra));
+        assert_eq!(args.splat_lod, Some(12.0));
+        assert_eq!(args.splat_fill_radius, Some(4));
+        assert_eq!(args.splat_jitter, Some(false));
+        assert_eq!(args.splat_history_blend, Some(0.75));
+        assert_eq!(args.dlss, DlssQuality::Quality);
+        assert_eq!(args.dlss_feature, DlssFeature::RayReconstruction);
+        assert!(args.hdr);
+        assert_eq!(args.tonemapping, Some(ExperimentalTonemapping::None));
+        assert_eq!(args.screenshot, Some(std::path::PathBuf::from("shot.png")));
+    }
+
+    #[test]
+    fn invalid_experimental_flags_fail_loudly() {
+        assert!(parse(&["--renderer", "voxel"]).is_err());
+        assert!(parse(&["--splat-budget-mib", "0"]).is_err());
+        assert!(parse(&["--splat-quality", "extreme"]).is_err());
+        assert!(parse(&["--splat-lod", "0"]).is_err());
+        assert!(parse(&["--splat-fill-radius", "33"]).is_err());
+        assert!(parse(&["--splat-fill-radius", "4000000000"]).is_err());
+        assert!(parse(&["--splat-jitter", "maybe"]).is_err());
+        assert!(parse(&["--splat-history-blend", "1.0"]).is_err());
+        assert!(parse(&["--splat-history-blend", "-0.1"]).is_err());
+        assert!(parse(&["--dlss", "fast"]).is_err());
+        assert!(parse(&["--dlss-feature", "fg"]).is_err());
+        assert!(parse(&["--tonemapping", "filmic"]).is_err());
     }
 }

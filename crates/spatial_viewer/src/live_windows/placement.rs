@@ -112,11 +112,10 @@ pub(super) struct ViewPose<'w, 's> {
 
 impl ViewPose<'_, '_> {
     pub(super) fn geometry(&self) -> Option<ViewGeometry> {
-        let (transform, Projection::Perspective(perspective)) = self.camera.get_single().ok()?
-        else {
+        let (transform, Projection::Perspective(perspective)) = self.camera.single().ok()? else {
             return None;
         };
-        let window = self.window.get_single().ok()?;
+        let window = self.window.single().ok()?;
         Some(ViewGeometry {
             transform: *transform,
             tan_half_fov: (perspective.fov * 0.5).tan(),
@@ -269,7 +268,7 @@ pub(super) fn undock(window: Entity, screens: &mut Query<&mut LiveScreen>) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn follow_placeable_moves(
     mut commands: Commands,
-    mut moves: EventReader<PlaceableMoved>,
+    mut moves: MessageReader<PlaceableMoved>,
     assets: Res<LiveWindowAssets>,
     ray: PointerRay,
     view: ViewPose,
@@ -418,7 +417,7 @@ pub(super) fn layout_live_screens(
 ) {
     for (screen_entity, screen, screen_transform) in &screens {
         if screen.members.is_empty() && !selection.pressing() {
-            commands.entity(screen_entity).despawn_recursive();
+            commands.entity(screen_entity).despawn();
             continue;
         }
         let (members, geometries): (Vec<Entity>, Vec<WindowGeometry>) = screen

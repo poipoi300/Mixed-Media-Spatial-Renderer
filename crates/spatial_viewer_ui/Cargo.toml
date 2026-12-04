@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bevy = { version = "0.15.3", default-features = true }
+bevy = { version = "0.18.1", default-features = true }
 spatial_api = { path = "../spatial_api" }
 # Ctrl+V in text boxes, for pasting URLs.
 arboard = { version = "3", default-features = false }

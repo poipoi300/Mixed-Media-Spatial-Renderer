@@ -33,7 +33,7 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 # The window_mirror example.
-bevy = { version = "0.15.3", default-features = true }
+bevy = { version = "0.18.1", default-features = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The tests build a real window to capture and type into.

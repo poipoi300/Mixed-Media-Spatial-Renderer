@@ -3,6 +3,8 @@ members = [
     "crates/spatial_api",
     "crates/spatial_geometry",
     "crates/spatial_pca",
+    "crates/spatial_splat",
+    "crates/spatial_splat_encode",
     "crates/spatial_viewer_ui",
     "crates/spatial_viewer",
     "crates/shape_api",

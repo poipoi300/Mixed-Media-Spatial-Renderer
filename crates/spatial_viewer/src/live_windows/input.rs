@@ -22,7 +22,7 @@ use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, NativeKey};
 use bevy::input::mouse::MouseButtonInput;
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, RawHandleWrapper};
+use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 use desktop_windows::{
     FrameProjection, Passthrough, PassthroughAim, PassthroughEvent, PointerButton, ScanCode,
     WindowId,
@@ -124,10 +124,10 @@ pub(super) fn start_passthrough(
     if passthrough.session.is_some() || passthrough.start_failed {
         return;
     }
-    let Ok(host) = host.get_single() else {
+    let Ok(host) = host.single() else {
         return;
     };
-    match Passthrough::start(host.window_handle) {
+    match Passthrough::start(host.get_window_handle()) {
         Ok(session) => {
             session.set_reserved_buttons(&VIEWER_BUTTONS);
             passthrough.session = Some(session);
@@ -144,7 +144,7 @@ pub(super) fn start_passthrough(
 pub(super) struct PointerRay<'w, 's> {
     render_resolution: Res<'w, RenderResolutionSettings>,
     passthrough: Res<'w, LivePassthrough>,
-    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    window: Query<'w, 's, (&'static Window, &'static CursorOptions), With<PrimaryWindow>>,
     camera: Query<
         'w,
         's,
@@ -162,8 +162,8 @@ impl PointerRay<'_, '_> {
     /// view lets the pointer through, its window gets no pointer events, so
     /// the system's pointer is read instead.
     fn cursor(&self) -> Option<Vec2> {
-        let window = self.window.get_single().ok()?;
-        if window.cursor_options.hit_test {
+        let (window, cursor_options) = self.window.single().ok()?;
+        if cursor_options.hit_test {
             return window.cursor_position();
         }
         let [x, y] = self.passthrough.session()?.pointer_on_host()?;
@@ -176,16 +176,16 @@ impl PointerRay<'_, '_> {
     /// While the view lets the pointer through: the pointer in physical
     /// pixels of the view's window, as the interface lays itself out.
     fn passed_through_physical_cursor(&self) -> Option<Vec2> {
-        let window = self.window.get_single().ok()?;
-        if window.cursor_options.hit_test {
+        let (window, cursor_options) = self.window.single().ok()?;
+        if cursor_options.hit_test {
             return None;
         }
         Some(self.cursor()? * window.scale_factor())
     }
 
     fn ray_through(&self, camera_pose: &GlobalTransform) -> Option<(Vec3, Vec3)> {
-        let window = self.window.get_single().ok()?;
-        let (camera, _, _) = self.camera.get_single().ok()?;
+        let (window, _) = self.window.single().ok()?;
+        let (camera, _, _) = self.camera.single().ok()?;
         let render_position = cursor_to_render_target_position(
             window,
             self.cursor()?,
@@ -201,14 +201,14 @@ impl PointerRay<'_, '_> {
     /// The cursor ray through the camera pose the world was last drawn
     /// from, the space hit tests share with every part's global transform.
     fn drawn(&self) -> Option<(Vec3, Vec3)> {
-        let (_, pose, _) = self.camera.get_single().ok()?;
+        let (_, pose, _) = self.camera.single().ok()?;
         self.ray_through(pose)
     }
 
     /// The cursor ray through the camera's pose this frame, for moving
     /// things with the pointer without trailing a moving view.
     pub(super) fn current(&self) -> Option<(Vec3, Vec3)> {
-        let (_, _, transform) = self.camera.get_single().ok()?;
+        let (_, _, transform) = self.camera.single().ok()?;
         self.ray_through(&GlobalTransform::from(*transform))
     }
 }
@@ -310,7 +310,7 @@ pub(super) fn route_live_window_right_clicks(
     pause_menu: Res<PauseMenuState>,
     capture: Res<UiInputCapture>,
     ray: PointerRay,
-    mut right_clicks: EventReader<WorldRightClick>,
+    mut right_clicks: MessageReader<WorldRightClick>,
     pointer: Res<LiveWindowPointer>,
     windows: Query<&LiveWindow>,
     screens: Query<&LiveScreen>,
@@ -360,15 +360,15 @@ pub(super) fn deliver_passthrough_input(
     passthrough: Res<LivePassthrough>,
     host: Query<Entity, With<PrimaryWindow>>,
     mut selection: ResMut<SelectionState>,
-    mut buttons: EventWriter<MouseButtonInput>,
-    mut keys: EventWriter<KeyboardInput>,
-    mut focus_lost: EventReader<KeyboardFocusLost>,
+    mut buttons: MessageWriter<MouseButtonInput>,
+    mut keys: MessageWriter<KeyboardInput>,
+    mut focus_lost: MessageReader<KeyboardFocusLost>,
     mut reported: Local<ReportedKeys>,
 ) {
     let Some(session) = passthrough.session() else {
         return;
     };
-    let Ok(window) = host.get_single() else {
+    let Ok(window) = host.single() else {
         return;
     };
     let state = |pressed: bool| {
@@ -384,6 +384,7 @@ pub(super) fn deliver_passthrough_input(
         // layout, which the viewer cannot read; its controls go by key code.
         logical_key: Key::Unidentified(NativeKey::Windows(key.0 as u16)),
         state: state(pressed),
+        text: None,
         repeat: false,
         window,
     };
@@ -405,7 +406,7 @@ pub(super) fn deliver_passthrough_input(
             }
             PassthroughEvent::ReleaseKeyPressed => session.take_foreground(),
             PassthroughEvent::HostButton { button, pressed } => {
-                buttons.send(MouseButtonInput {
+                buttons.write(MouseButtonInput {
                     button: mouse_button(button),
                     state: state(pressed),
                     window,
@@ -428,7 +429,7 @@ pub(super) fn deliver_passthrough_input(
         reported.waiting = key_events;
         reported.press_held_again = true;
     } else {
-        keys.send_batch(key_events);
+        keys.write_batch(key_events);
     }
 }
 
@@ -478,9 +479,9 @@ pub(super) fn aim_live_window_pointer(
     windows: AimWindows,
     contents: Query<&GlobalTransform, With<LiveWindowContent>>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    mut host: Query<&mut Window, With<PrimaryWindow>>,
+    mut host: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
-    let Ok(mut host) = host.get_single_mut() else {
+    let Ok((host, mut cursor_options)) = host.single_mut() else {
         return;
     };
     let passthrough = &mut *passthrough;
@@ -516,7 +517,7 @@ pub(super) fn aim_live_window_pointer(
     let aim = target.and_then(|entity| {
         let (_, window) = windows.get(entity).ok()?;
         let content = contents.get(window.content).ok()?;
-        let (camera, camera_pose) = camera.get_single().ok()?;
+        let (camera, camera_pose) = camera.single().ok()?;
         Some(PassthroughAim {
             window: window.id,
             projection: frame_projection(
@@ -530,8 +531,8 @@ pub(super) fn aim_live_window_pointer(
     passthrough.aimed = aim.as_ref().and(target);
     let hit_test = !(through && aim.is_some());
     session.aim(aim);
-    if host.cursor_options.hit_test != hit_test {
-        host.cursor_options.hit_test = hit_test;
+    if cursor_options.hit_test != hit_test {
+        cursor_options.hit_test = hit_test;
     }
 }
 
@@ -543,8 +544,7 @@ fn frame_projection(
     content: &GlobalTransform,
     view_size: UVec2,
 ) -> FrameProjection {
-    let clip_from_local =
-        clip_from_view * camera_pose.compute_matrix().inverse() * content.compute_matrix();
+    let clip_from_local = clip_from_view * camera_pose.to_matrix().inverse() * content.to_matrix();
     // The quad is a unit square on its origin, y up; the frame runs from its
     // top left corner, y down.
     let across = clip_from_local * Vec4::new(1.0, 0.0, 0.0, 0.0);

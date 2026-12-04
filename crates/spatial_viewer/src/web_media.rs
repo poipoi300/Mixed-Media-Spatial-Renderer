@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use bevy::prelude::*;
-use bevy::winit::{EventLoopProxyWrapper, WakeUp};
+use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use spatial_api::{SpatialApiClient, WebMedia};
 use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 
@@ -157,7 +157,7 @@ fn apply_download_folder_outcome(settings: &mut DownloadSettings, outcome: Folde
 pub(crate) fn choose_download_folder(
     mut settings: ResMut<DownloadSettings>,
     mut dialog: Local<Option<Receiver<FolderPickOutcome>>>,
-    proxy: Option<Res<EventLoopProxyWrapper<WakeUp>>>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
     if settings.choose_folder_requested {
         settings.choose_folder_requested = false;
@@ -169,7 +169,7 @@ pub(crate) fn choose_download_folder(
             std::thread::spawn(move || {
                 let _ = sender.send(pick_folder_dialog(initial.as_deref()));
                 if let Some(wake_proxy) = wake_proxy {
-                    let _ = wake_proxy.send_event(WakeUp);
+                    let _ = wake_proxy.send_event(WinitUserEvent::WakeUp);
                 }
             });
             *dialog = Some(receiver);

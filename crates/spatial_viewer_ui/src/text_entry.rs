@@ -148,8 +148,8 @@ impl TextEntry {
 /// between edits, and forgotten when the window loses the keyboard.
 pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
-    mut keyboard_events: EventReader<KeyboardInput>,
-    mut focus_lost: EventReader<KeyboardFocusLost>,
+    mut keyboard_events: MessageReader<KeyboardInput>,
+    mut focus_lost: MessageReader<KeyboardFocusLost>,
     mut control_held: Local<bool>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     boxes: Query<(&Interaction, &TextEntryBox)>,
@@ -231,7 +231,7 @@ pub enum RenamePromptPart {
     Text,
 }
 
-pub(crate) fn spawn_rename_prompt(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -245,10 +245,10 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildBuilder) {
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.78, 0.84, 0.92, 0.60)),
+            BorderColor::all(Color::srgba(0.78, 0.84, 0.92, 0.60)),
             BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.97)),
             ZIndex(PROMPT_Z_INDEX),
             Interaction::default(),
@@ -273,10 +273,10 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildBuilder) {
                         padding: UiRect::horizontal(Val::Px(8.0)),
                         align_items: AlignItems::Center,
                         border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(6.0)),
                         ..default()
                     },
-                    BorderRadius::all(Val::Px(6.0)),
-                    BorderColor(Color::srgb(0.22, 0.68, 1.0)),
+                    BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
                     BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
                 ))
                 .with_child((

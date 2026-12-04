@@ -18,12 +18,10 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use ab_glyph::FontArc;
 use bevy::{
+    asset::RenderAssetUsages,
     math::primitives::Rectangle,
+    mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    render::{
-        mesh::{Indices, PrimitiveTopology},
-        render_asset::RenderAssetUsages,
-    },
 };
 
 use crate::axis_gizmo::{render_label_text, LabelTextLine};
@@ -190,6 +188,13 @@ impl PointCloud {
         self.set_point_flag(image_id, |cloud| &mut cloud.hidden, !visible);
     }
 
+    #[cfg(test)]
+    pub fn is_point_visible(&self, image_id: usize) -> bool {
+        self.id_to_index
+            .get(&image_id)
+            .is_some_and(|&index| !self.hidden[index as usize])
+    }
+
     /// Holds a single point back, or lets it show again, without touching
     /// whether its billboard hides it.
     pub fn set_point_withheld(&mut self, image_id: usize, withheld: bool) {
@@ -347,7 +352,7 @@ impl PointCloud {
         layout: PointCloudLayout,
     ) {
         for chunk in &self.chunks {
-            commands.entity(chunk.entity).despawn_recursive();
+            commands.entity(chunk.entity).despawn();
             meshes.remove(&chunk.mesh);
         }
         self.chunks.clear();
@@ -442,7 +447,7 @@ pub fn apply_point_cloud_edits(
     if cloud.dirty_queue.is_empty() {
         return;
     }
-    if let Ok(camera) = camera_query.get_single() {
+    if let Ok(camera) = camera_query.single() {
         cloud.prioritize_bakes_around(camera.translation);
     }
     let mut baked_points = 0;
@@ -466,7 +471,9 @@ pub fn apply_point_cloud_edits(
             &chunk.point_indices,
             cloud.point_size,
         );
-        meshes.insert(&chunk.mesh, mesh);
+        if let Err(error) = meshes.insert(&chunk.mesh, mesh) {
+            warn!("failed to replace point-cloud chunk mesh: {error}");
+        }
     }
 }
 
@@ -790,7 +797,7 @@ pub fn update_view_bounds(
     mut walls: WallQuery,
     mut wall_parts: WallPartQuery,
 ) {
-    let Ok(camera_transform) = camera_query.get_single() else {
+    let Ok(camera_transform) = camera_query.single() else {
         return;
     };
     let camera = camera_transform.translation;
@@ -976,7 +983,9 @@ mod tests {
                 &chunk.point_indices,
                 cloud.point_size,
             );
-            meshes.insert(&chunk.mesh, mesh);
+            if let Err(error) = meshes.insert(&chunk.mesh, mesh) {
+                warn!("failed to replace point-cloud chunk mesh: {error}");
+            }
         }
     }
 
@@ -1065,7 +1074,7 @@ mod tests {
         let mut meshes = world.resource_mut::<Assets<Mesh>>();
         bake_all_pending(&mut cloud, &mut meshes);
         let mesh = meshes.get(&handle).unwrap();
-        let Some(bevy::render::mesh::VertexAttributeValues::Float32x4(colors)) =
+        let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
             mesh.attribute(Mesh::ATTRIBUTE_COLOR)
         else {
             panic!("expected vertex colors");

@@ -504,7 +504,7 @@ pub(crate) fn remember_camera_pose(
     mut store: ResMut<ArrangementStore>,
     mut last_frame: Local<Option<SavedCamera>>,
 ) {
-    let Ok((transform, camera)) = camera.get_single() else {
+    let Ok((transform, camera)) = camera.single() else {
         return;
     };
     if !view_settings.remember_camera || !placement.settled() || scene.projection.points.is_empty()
@@ -547,7 +547,7 @@ pub(crate) fn keep_arrangements(
 
 /// Keeps and writes the live arrangement before the app closes.
 pub(crate) fn keep_arrangements_on_exit(
-    mut exit: EventReader<AppExit>,
+    mut exit: MessageReader<AppExit>,
     mut store: ResMut<ArrangementStore>,
     task: Res<CatalogLoadTask>,
     scene: Res<ExplorerScene>,

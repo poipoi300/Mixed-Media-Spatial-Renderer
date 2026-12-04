@@ -17,12 +17,12 @@ mod menu;
 mod placement;
 mod scan_codes;
 
-use bevy::input::InputSystem;
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::CameraUpdateSystems;
+use bevy::input::InputSystems;
 use bevy::prelude::*;
-use bevy::render::camera::CameraUpdateSystem;
-use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::transform::TransformSystem;
+use bevy::transform::TransformSystems;
 use desktop_windows::{FramePacing, WindowCapture, WindowId};
 use spatial_viewer_ui::{
     update_typing_focus, update_ui_input_capture, ContextMenuPlugin, ContextMenuSystems,
@@ -78,7 +78,7 @@ impl Plugin for LiveWindowsPlugin {
             )
             .add_systems(
                 PreUpdate,
-                input::deliver_passthrough_input.before(InputSystem),
+                input::deliver_passthrough_input.before(InputSystems),
             )
             .add_systems(
                 Update,
@@ -115,8 +115,8 @@ impl Plugin for LiveWindowsPlugin {
             .add_systems(
                 PostUpdate,
                 input::aim_live_window_pointer
-                    .after(TransformSystem::TransformPropagate)
-                    .after(CameraUpdateSystem),
+                    .after(TransformSystems::Propagate)
+                    .after(CameraUpdateSystems),
             );
     }
 }
@@ -399,7 +399,7 @@ fn remove_window(
         keyboard.focused = None;
     }
     pointer.forget(window);
-    commands.entity(window).despawn_recursive();
+    commands.entity(window).despawn();
 }
 
 /// Shows each window's newest frame and removes windows whose capture ended

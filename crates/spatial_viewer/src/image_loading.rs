@@ -1007,7 +1007,7 @@ pub fn schedule_image_loads(
         return;
     }
 
-    let view = scheduling_view(camera_query.get_single().ok(), &navigation);
+    let view = scheduling_view(camera_query.single().ok(), &navigation);
 
     let valuation = Valuation {
         view,
@@ -1112,7 +1112,7 @@ pub fn publish_image_loading_stats(
     stats.texture_bytes_used = state.committed_texture_bytes();
     stats.texture_budget_bytes = state.texture_budget_bytes;
 
-    let view = scheduling_view(camera_query.get_single().ok(), &navigation);
+    let view = scheduling_view(camera_query.single().ok(), &navigation);
     let (visible, textured) = visible_coverage_counts(&state, view, &navigation);
     stats.visible_billboards = visible;
     stats.visible_textured = textured;
@@ -1188,7 +1188,7 @@ pub fn receive_image_loads(
     }
 
     let frame_start = Instant::now();
-    let view = scheduling_view(camera_query.get_single().ok(), &navigation);
+    let view = scheduling_view(camera_query.single().ok(), &navigation);
     let mut uploaded_textures = 0;
     let mut uploaded_bytes = 0usize;
     let mut spawned_billboards = 0;
@@ -1298,7 +1298,7 @@ pub fn receive_image_loads(
                         completed.uploaded_surface,
                     );
                     if let Some(old_entity) = old_assets.entity {
-                        commands.entity(old_entity).despawn_recursive();
+                        commands.entity(old_entity).despawn();
                     }
                     old_assets.remove(&mut images, &mut materials);
                     if let Ok(mut billboard) = billboard_query.get_mut(entity) {
@@ -1494,7 +1494,7 @@ pub fn spawn_visible_coordinate_labels(
         if let Ok((_, Some(children))) = ready.get(entity) {
             for &child in children {
                 if labels.get(child).is_ok() {
-                    commands.entity(child).despawn_recursive();
+                    commands.entity(child).despawn();
                 }
             }
         }
@@ -1537,7 +1537,7 @@ pub fn face_billboards_to_camera(
         stats.orientation_skipped = billboard_query.iter().len();
         return;
     }
-    let Ok(camera_transform) = camera_query.get_single() else {
+    let Ok(camera_transform) = camera_query.single() else {
         return;
     };
 
@@ -1727,7 +1727,7 @@ pub fn update_billboard_coordinate_label_visibility(
     controls: Res<BillboardControls>,
     state: Res<ImageLoadingState>,
     billboards: Query<&MediaBillboard>,
-    mut labels: Query<(&Parent, &mut Visibility), With<BillboardCoordinateLabel>>,
+    mut labels: Query<(&ChildOf, &mut Visibility), With<BillboardCoordinateLabel>>,
     mut applied_points_revision: Local<Option<u64>>,
 ) {
     if !controls.is_changed() && *applied_points_revision == Some(state.points_revision) {
@@ -1736,7 +1736,7 @@ pub fn update_billboard_coordinate_label_visibility(
     *applied_points_revision = Some(state.points_revision);
     for (parent, mut label_visibility) in &mut labels {
         let full_size = billboards
-            .get(parent.get())
+            .get(parent.parent())
             .ok()
             .and_then(|billboard| state.loaded_point(billboard.image_id))
             .is_none_or(|point| labelled_at_scale(point.scale));
@@ -1808,7 +1808,7 @@ fn evict_loaded_billboard(
     let Some(record) = state.loaded.remove(&image_id) else {
         return;
     };
-    commands.entity(record.entity).despawn_recursive();
+    commands.entity(record.entity).despawn();
     record.surface_assets.remove(images, materials);
     cloud.set_point_visible(record.point.image_id, true);
     match cause {
@@ -3934,7 +3934,7 @@ mod tests {
         app.update();
         let mut rims = app
             .world_mut()
-            .query_filtered::<(Entity, &Parent), With<ScoreRim>>();
+            .query_filtered::<(Entity, &ChildOf), With<ScoreRim>>();
         assert!(rims.iter(app.world()).next().is_none());
 
         first.score = Some(0.5);
@@ -3946,8 +3946,8 @@ mod tests {
             .unwrap()
             .is_empty());
         app.update();
-        let (rim_entity, parent) = rims.single(app.world());
-        assert_eq!(parent.get(), billboards[0].0);
+        let (rim_entity, parent) = rims.single(app.world()).expect("score rim");
+        assert_eq!(parent.parent(), billboards[0].0);
         let rim_transform = app.world().get::<Transform>(rim_entity).unwrap();
         assert_eq!(
             rim_transform.scale.y,

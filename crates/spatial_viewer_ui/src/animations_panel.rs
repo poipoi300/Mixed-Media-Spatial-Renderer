@@ -194,7 +194,7 @@ type DimmableTextQuery<'w, 's> = Query<
     Or<(With<ViewerUiText>, With<DimmedWhileAnimationsDisabled>)>,
 >;
 
-pub(crate) fn spawn_animations_screen(overlay: &mut ChildBuilder) {
+pub(crate) fn spawn_animations_screen(overlay: &mut ChildSpawnerCommands) {
     overlay
         .spawn(menu_panel(ViewerUiPanel::PauseAnimations, 340.0))
         .with_children(|screen| {

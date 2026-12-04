@@ -63,7 +63,7 @@ impl WindowPicker {
     }
 }
 
-pub(crate) fn spawn_windows_screen(overlay: &mut ChildBuilder) {
+pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
     overlay
         .spawn(menu_panel(ViewerUiPanel::PauseWindows, 620.0))
         .with_children(|screen| {
@@ -79,7 +79,7 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildBuilder) {
 
 /// One window: its title and program, and the two ways to place it. Hidden
 /// while the list has no window for the row.
-fn spawn_window_row(parent: &mut ChildBuilder, row_index: usize) {
+fn spawn_window_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
         .spawn((
             Node {
@@ -91,10 +91,10 @@ fn spawn_window_row(parent: &mut ChildBuilder, row_index: usize) {
                 column_gap: Val::Px(8.0),
                 padding: UiRect::horizontal(Val::Px(8.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.35)),
+            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
             ViewerUiPanel::WindowRow(row_index),
         ))
@@ -139,9 +139,9 @@ fn spawn_window_row(parent: &mut ChildBuilder, row_index: usize) {
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
                         flex_shrink: 0.0,
+                        border_radius: BorderRadius::all(Val::Px(5.0)),
                         ..default()
                     },
-                    BorderRadius::all(Val::Px(5.0)),
                     BackgroundColor(Color::NONE),
                     ViewerUiButton::PlaceWindow(row_index, placement),
                 ))
@@ -160,7 +160,7 @@ fn spawn_window_row(parent: &mut ChildBuilder, row_index: usize) {
 /// The line naming the window that has the keyboard, at the top of the
 /// view. Shown even with the interface hidden: it is why keys do nothing
 /// else.
-pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -169,10 +169,10 @@ pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildBuilder) {
                 top: Val::Px(14.0),
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.36, 0.72, 1.0, 0.75)),
+            BorderColor::all(Color::srgba(0.36, 0.72, 1.0, 0.75)),
             BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.92)),
             ViewerUiPanel::WindowKeyboardHint,
         ))

@@ -120,7 +120,7 @@ pub(crate) fn handle_trajectory_actions(
     if step.is_none() && !advance {
         return;
     }
-    let Ok((camera, Projection::Perspective(perspective))) = camera.get_single() else {
+    let Ok((camera, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
     if let Some(point) = paths.step(step.unwrap_or(true)) {

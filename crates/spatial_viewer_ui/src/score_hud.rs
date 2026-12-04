@@ -56,7 +56,7 @@ pub struct ScoreHud;
 #[derive(Component)]
 pub struct ScoreHudNavigation;
 
-pub(crate) fn spawn_score_hud(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_score_hud(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -75,11 +75,11 @@ pub(crate) fn spawn_score_hud(parent: &mut ChildBuilder) {
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
                         column_gap: Val::Px(8.0),
                         align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(Val::Px(14.0)),
                         ..default()
                     },
                     FocusPolicy::Pass,
                     Interaction::None,
-                    BorderRadius::all(Val::Px(14.0)),
                     BackgroundColor(Color::srgba(0.08, 0.10, 0.13, 0.94)),
                 ))
                 .with_children(|pill| {

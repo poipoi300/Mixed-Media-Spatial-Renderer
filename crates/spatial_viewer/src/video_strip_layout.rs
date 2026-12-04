@@ -404,7 +404,7 @@ mod tests {
         // In picture-local space: flush with the bottom edge, centered,
         // no wider than the picture and just in front of it.
         let local = picture
-            .compute_matrix()
+            .to_matrix()
             .inverse()
             .transform_point3(placement.transform.translation);
         let local_units_per_strip_unit = placement.transform.scale.x / picture.scale.x;

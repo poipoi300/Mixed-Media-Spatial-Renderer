@@ -51,7 +51,7 @@ const MAX_DELAY_MS: i32 = 10_000;
 const SCREENSHOT_DIRECTORY_NAME: &str = "Mixed Media Spatial Renderer";
 
 /// A right press released over the world before it became a look-drag.
-#[derive(Event, Clone, Copy, Debug)]
+#[derive(Message, Clone, Copy, Debug)]
 pub(crate) struct WorldRightClick;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,7 +94,8 @@ pub(crate) struct ClipboardHandle(Option<arboard::Clipboard>);
 /// commands picked this frame act on the menu's target before a right-click
 /// may retarget it, and before the refresh redraws the menu with their
 /// effect.
-pub(crate) fn billboard_menu_systems() -> impl IntoSystemConfigs<()> {
+pub(crate) fn billboard_menu_systems(
+) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         apply_billboard_menu_commands,
         open_billboard_menu,
@@ -141,7 +142,7 @@ pub(crate) struct BillboardMenuMedia<'w> {
 /// there.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_billboard_menu(
-    mut right_clicks: EventReader<WorldRightClick>,
+    mut right_clicks: MessageReader<WorldRightClick>,
     ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,
     scene: Res<ExplorerScene>,
@@ -163,11 +164,11 @@ pub(crate) fn open_billboard_menu(
     if ui_capture.pointer_over_live_window || ui_capture.pointer_over_live_window_bar {
         return;
     }
-    let Ok(window) = window_query.get_single() else {
+    let Ok(window) = window_query.single() else {
         return;
     };
     let (Some(cursor), Ok((camera, camera_global))) =
-        (window.cursor_position(), camera_query.get_single())
+        (window.cursor_position(), camera_query.single())
     else {
         return;
     };
@@ -409,12 +410,12 @@ pub(crate) fn apply_billboard_menu_commands(
     mut clipboard: NonSendMut<ClipboardHandle>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
-    mut folder_commands: EventWriter<FolderCommand>,
+    mut folder_commands: MessageWriter<FolderCommand>,
 ) {
     for command in menu.take_activated() {
         // Folder commands name what they act on themselves.
         if let BillboardMenuCommand::Folder(folder_command) = command {
-            folder_commands.send(folder_command);
+            folder_commands.write(folder_command);
             continue;
         }
         let Some(MenuTarget::Billboard { image_id, path, .. }) = target.0.as_ref() else {

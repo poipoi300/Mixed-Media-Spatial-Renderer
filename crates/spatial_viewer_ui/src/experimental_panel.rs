@@ -1,0 +1,1059 @@
+//! The experimental features screen of the pause menu: opt-in Gaussian splat
+//! rendering and NVIDIA DLSS (Super Resolution and Ray Reconstruction), plus
+//! HDR and tonemapping controls.
+//!
+//! Both features default to off so the viewer keeps the standard BC7 billboard
+//! renderer with zero extra VRAM or GPU passes until opted into.
+
+use bevy::prelude::*;
+
+use crate::{
+    button_color, menu_panel, set_button_color, set_disabled_button_color, spawn_button_row,
+    spawn_checkbox_row, spawn_menu_button, spawn_menu_title, spawn_text, ButtonInteractionQuery,
+    UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    PILL_BUTTON_RADIUS,
+};
+
+pub const DEFAULT_SPLAT_BUDGET_MIB: u32 = 6144;
+pub const DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 8.0;
+pub const MIN_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 1.0;
+pub const MAX_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 24.0;
+const SPLAT_LOD_STEP: f32 = 1.0;
+
+pub const DEFAULT_SPLAT_FILL_RADIUS: u32 = 8;
+pub const MAX_SPLAT_FILL_RADIUS: u32 = 32;
+const SPLAT_FILL_STEP: u32 = 2;
+
+/// Tonemapping curves accepted by `--tonemapping` and the Experimental screen.
+pub const TONEMAPPING_NAMES: [&str; 8] = [
+    "none",
+    "reinhard",
+    "reinhard-luminance",
+    "aces",
+    "agx",
+    "somewhat-boring",
+    "tony",
+    "blender",
+];
+
+/// Sample pass preset for the stochastic Gaussian splat renderer.
+///
+/// Higher pass counts lower per-frame stochastic noise at the cost of image
+/// buffer VRAM and resolve time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplatQualityMode {
+    Performance,
+    #[default]
+    Quality,
+    Ultra,
+}
+
+impl SplatQualityMode {
+    pub const ALL: [Self; 3] = [Self::Performance, Self::Quality, Self::Ultra];
+
+    /// Independent stochastic sample passes averaged per pixel.
+    pub fn pass_count(self) -> u32 {
+        match self {
+            Self::Performance => 8,
+            Self::Quality => 16,
+            Self::Ultra => 32,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "performance",
+            Self::Quality => "quality",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Performance => "Perf (8)",
+            Self::Quality => "Quality (16)",
+            Self::Ultra => "Ultra (32)",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "performance" | "perf" => Some(Self::Performance),
+            "quality" => Some(Self::Quality),
+            "ultra" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+}
+
+/// How DLSS trades internal render resolution against image quality.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DlssQuality {
+    /// No DLSS upscaling or denoising.
+    #[default]
+    Off,
+    /// Full render resolution, denoising and antialiasing only.
+    Dlaa,
+    /// Let DLSS choose from the output resolution.
+    Auto,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl DlssQuality {
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Dlaa,
+        Self::Auto,
+        Self::Quality,
+        Self::Balanced,
+        Self::Performance,
+        Self::UltraPerformance,
+    ];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "dlaa" => Self::Dlaa,
+            "auto" => Self::Auto,
+            "quality" => Self::Quality,
+            "balanced" => Self::Balanced,
+            "performance" => Self::Performance,
+            "ultra-performance" | "ultraperformance" => Self::UltraPerformance,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Dlaa => "dlaa",
+            Self::Auto => "auto",
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+            Self::UltraPerformance => "ultra-performance",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Dlaa => "DLAA",
+            Self::Auto => "Auto",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Perf",
+            Self::UltraPerformance => "Ultra Perf",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// Which NVIDIA NGX model reconstructs the frame.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DlssFeature {
+    #[default]
+    SuperResolution,
+    RayReconstruction,
+}
+
+impl DlssFeature {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "sr" | "super-resolution" | "super_resolution" => Self::SuperResolution,
+            "rr" | "ray-reconstruction" | "ray_reconstruction" => Self::RayReconstruction,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SuperResolution => "Super Resolution",
+            Self::RayReconstruction => "Ray Reconstruction",
+        }
+    }
+
+    /// Fewest distinct jitter positions this model should cycle through.
+    ///
+    /// Super Resolution scales with the upscale ratio above this floor; Ray
+    /// Reconstruction recommends at least 32 phases at every ratio.
+    pub fn min_jitter_phases(self) -> u32 {
+        match self {
+            Self::SuperResolution => 8,
+            Self::RayReconstruction => 32,
+        }
+    }
+}
+
+/// Tonemapping curve used when the scene camera renders through an HDR target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExperimentalTonemapping {
+    /// Leave colours ungraded, matching the non-HDR path.
+    #[default]
+    None,
+    TonyMcMapface,
+    Reinhard,
+    ReinhardLuminance,
+    AcesFitted,
+    AgX,
+    SomewhatBoringDisplayTransform,
+    BlenderFilmic,
+}
+
+impl ExperimentalTonemapping {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::TonyMcMapface,
+        Self::Reinhard,
+        Self::ReinhardLuminance,
+        Self::AcesFitted,
+        Self::AgX,
+        Self::SomewhatBoringDisplayTransform,
+        Self::BlenderFilmic,
+    ];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "tony" => Self::TonyMcMapface,
+            "reinhard" => Self::Reinhard,
+            "reinhard-luminance" => Self::ReinhardLuminance,
+            "aces" => Self::AcesFitted,
+            "agx" => Self::AgX,
+            "somewhat-boring" => Self::SomewhatBoringDisplayTransform,
+            "blender" => Self::BlenderFilmic,
+            _ => return None,
+        })
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TonyMcMapface => "tony",
+            Self::Reinhard => "reinhard",
+            Self::ReinhardLuminance => "reinhard-luminance",
+            Self::AcesFitted => "aces",
+            Self::AgX => "agx",
+            Self::SomewhatBoringDisplayTransform => "somewhat-boring",
+            Self::BlenderFilmic => "blender",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::None => "None (ungraded)",
+            Self::TonyMcMapface => "TonyMcMapface",
+            Self::Reinhard => "Reinhard",
+            Self::ReinhardLuminance => "Reinhard Luminance",
+            Self::AcesFitted => "ACES Fitted",
+            Self::AgX => "AgX",
+            Self::SomewhatBoringDisplayTransform => "Somewhat Boring",
+            Self::BlenderFilmic => "Blender Filmic",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+/// Hardware capabilities and live runtime state reported by the viewer back to
+/// the Experimental screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExperimentalStatus {
+    /// True once the GPU device has been inspected for 64-bit atomics.
+    pub splat_probed: bool,
+    /// GPU supports `SHADER_INT64` and `SHADER_INT64_ATOMIC_MIN_MAX`.
+    pub splat_supported: bool,
+    /// Resident `.splat` images currently uploaded to the GPU.
+    pub splat_resident_images: usize,
+    /// Images in the current catalog that lacked a readable `.splat` sidecar.
+    pub splat_missing_sidecars: usize,
+    /// True when the viewer binary was compiled with `--features dlss`.
+    pub dlss_compiled: bool,
+    /// Negotiated GPU and NGX runtime support DLSS Super Resolution.
+    pub dlss_sr_supported: bool,
+    /// Negotiated GPU and NGX runtime support DLSS Ray Reconstruction.
+    pub dlss_rr_supported: bool,
+    /// Why DLSS cannot run on this build or device, when unavailable.
+    pub dlss_unavailable_reason: Option<String>,
+    /// Active DLSS resolutions `(render, upscaled, feature)` when driving.
+    pub dlss_active: Option<(UVec2, UVec2, DlssFeature)>,
+    /// Runtime error latched by the DLSS node if feature creation failed.
+    pub dlss_runtime_error: Option<String>,
+}
+
+/// Resolved DLSS routing derived from [`ExperimentalSettings`].
+///
+/// Computed in one place so the camera setup, splat pipeline, composite pass,
+/// DLSS render node, and UI status text can never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveDlss {
+    pub quality: DlssQuality,
+    pub feature: DlssFeature,
+    /// Upscale the entire 3D view (`ViewTarget` + prepasses) through DLSS.
+    pub view_upscaling: bool,
+    /// Upscale only the splat compute layer (splats on, DLSS on, HDR off).
+    pub layer_upscaling: bool,
+    /// Explanation when a requested mode or model had to fall back.
+    pub fallback_note: Option<&'static str>,
+}
+
+impl EffectiveDlss {
+    pub const OFF: Self = Self {
+        quality: DlssQuality::Off,
+        feature: DlssFeature::SuperResolution,
+        view_upscaling: false,
+        layer_upscaling: false,
+        fallback_note: None,
+    };
+
+    pub fn is_active(self) -> bool {
+        self.quality.is_enabled() && (self.view_upscaling || self.layer_upscaling)
+    }
+}
+
+/// Opt-in experimental rendering settings controlled from the Experimental
+/// screen and matching CLI flags.
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct ExperimentalSettings {
+    /// Draw catalog images with stochastic 2D Gaussian splats instead of BC7
+    /// billboard textures.
+    pub gaussian_splats: bool,
+    pub splat_quality: SplatQualityMode,
+    /// Target gaussians splatted per covered screen pixel.
+    pub splat_gaussians_per_pixel: f32,
+    /// Interior hole-fill radius in output pixels (0 disables fill).
+    pub splat_fill_radius: u32,
+    /// Apply sub-pixel Halton camera jitter.
+    pub splat_jitter: bool,
+    /// Explicit override for splat temporal history blend in `[0, 1)`.
+    /// `None` uses the automatic default (0.9 native, 0.0 under DLSS).
+    pub splat_history_blend_override: Option<f32>,
+    /// VRAM ceiling in MiB for the resident gaussian storage buffer.
+    pub splat_budget_mib: u32,
+    /// Requested DLSS preset (`Off` by default).
+    pub dlss_quality: DlssQuality,
+    /// Requested DLSS model (Super Resolution or Ray Reconstruction).
+    pub dlss_feature: DlssFeature,
+    /// Render the scene camera through an HDR (`Rgba16Float`) intermediate
+    /// target. Required for whole-view DLSS and Ray Reconstruction.
+    pub hdr: bool,
+    /// Tonemapping curve applied when `hdr` is enabled.
+    pub tonemapping: ExperimentalTonemapping,
+    /// Live hardware support and runtime status populated by the viewer.
+    pub status: ExperimentalStatus,
+}
+
+impl Default for ExperimentalSettings {
+    fn default() -> Self {
+        Self {
+            gaussian_splats: false,
+            splat_quality: SplatQualityMode::default(),
+            splat_gaussians_per_pixel: DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+            splat_fill_radius: DEFAULT_SPLAT_FILL_RADIUS,
+            splat_jitter: true,
+            splat_history_blend_override: None,
+            splat_budget_mib: DEFAULT_SPLAT_BUDGET_MIB,
+            dlss_quality: DlssQuality::Off,
+            dlss_feature: DlssFeature::SuperResolution,
+            hdr: false,
+            tonemapping: ExperimentalTonemapping::None,
+            status: ExperimentalStatus::default(),
+        }
+    }
+}
+
+impl ExperimentalSettings {
+    /// Whether Gaussian splatting can currently be enabled on this GPU.
+    pub fn splats_available(&self) -> bool {
+        !self.status.splat_probed || self.status.splat_supported
+    }
+
+    /// Whether Gaussian splatting is both opted into and supported by the GPU.
+    pub fn splats_active(&self) -> bool {
+        self.gaussian_splats && self.splats_available()
+    }
+
+    /// Whether DLSS Super Resolution is compiled in and supported by this GPU.
+    pub fn dlss_available(&self) -> bool {
+        self.status.dlss_compiled && self.status.dlss_sr_supported
+    }
+
+    /// Resolves the requested DLSS mode/model against build support, hardware
+    /// capabilities, and whether HDR whole-view upscaling is enabled.
+    pub fn effective_dlss(&self) -> EffectiveDlss {
+        if !self.dlss_quality.is_enabled() {
+            return EffectiveDlss::OFF;
+        }
+        if !self.dlss_available() {
+            return EffectiveDlss::OFF;
+        }
+        let splats = self.splats_active();
+        let (view_upscaling, layer_upscaling, path_note) = match (splats, self.hdr) {
+            (_, true) => (true, false, None),
+            (true, false) => (false, true, None),
+            (false, false) => {
+                return EffectiveDlss {
+                    quality: DlssQuality::Off,
+                    feature: DlssFeature::SuperResolution,
+                    view_upscaling: false,
+                    layer_upscaling: false,
+                    fallback_note: Some(
+                        "DLSS with billboards requires Whole-view HDR; enable HDR or turn DLSS off.",
+                    ),
+                };
+            }
+        };
+        let (feature, feature_note) = match self.dlss_feature {
+            DlssFeature::SuperResolution => (DlssFeature::SuperResolution, None),
+            DlssFeature::RayReconstruction if !view_upscaling => (
+                DlssFeature::SuperResolution,
+                Some("Ray Reconstruction needs Whole-view HDR; using Super Resolution."),
+            ),
+            DlssFeature::RayReconstruction if !self.status.dlss_rr_supported => (
+                DlssFeature::SuperResolution,
+                Some("Ray Reconstruction is unsupported on this device; using Super Resolution."),
+            ),
+            DlssFeature::RayReconstruction => (DlssFeature::RayReconstruction, None),
+        };
+        EffectiveDlss {
+            quality: self.dlss_quality,
+            feature,
+            view_upscaling,
+            layer_upscaling,
+            fallback_note: path_note.or(feature_note),
+        }
+    }
+
+    /// Human-readable reason DLSS is unavailable, if it cannot run.
+    pub fn dlss_unavailable_message(&self) -> String {
+        if let Some(reason) = self.status.dlss_unavailable_reason.as_deref() {
+            return reason.to_owned();
+        }
+        if !self.status.dlss_compiled {
+            return "Built without the 'dlss' Cargo feature (requires NVIDIA DLSS SDK, Vulkan SDK, and clang)."
+                .to_owned();
+        }
+        "No compatible NVIDIA RTX GPU or NGX DLSS runtime detected.".to_owned()
+    }
+
+    pub fn splat_status_summary(&self) -> String {
+        if self.status.splat_probed && !self.status.splat_supported {
+            return "Unavailable: GPU lacks 64-bit atomic min/max (SHADER_INT64_ATOMIC_MIN_MAX)."
+                .to_owned();
+        }
+        if !self.gaussian_splats {
+            return "Off (using standard BC7 billboards)".to_owned();
+        }
+        if self.status.splat_missing_sidecars > 0 {
+            format!(
+                "Active: {} resident, {} missing .splat sidecars (run splat_encode)",
+                self.status.splat_resident_images, self.status.splat_missing_sidecars
+            )
+        } else {
+            format!("Active: {} resident", self.status.splat_resident_images)
+        }
+    }
+
+    pub fn dlss_status_summary(&self) -> String {
+        if !self.dlss_available() {
+            let prefix = if self.dlss_quality.is_enabled() {
+                "Requested, unavailable: "
+            } else {
+                "Unavailable: "
+            };
+            return format!("{prefix}{}", self.dlss_unavailable_message());
+        }
+        if let Some(error) = self.status.dlss_runtime_error.as_deref() {
+            return format!("Fallback to native: {error}");
+        }
+        let effective = self.effective_dlss();
+        if let Some((render, upscaled, feature)) = self.status.dlss_active {
+            let scope = if effective.view_upscaling {
+                "whole view"
+            } else {
+                "splat layer"
+            };
+            let mut line = format!(
+                "Active: {} {} ({scope}) — {}x{} -> {}x{}",
+                feature.label(),
+                effective.quality.display_label(),
+                render.x,
+                render.y,
+                upscaled.x,
+                upscaled.y
+            );
+            if let Some(note) = effective.fallback_note {
+                line.push('\n');
+                line.push_str(note);
+            }
+            return line;
+        }
+        if let Some(note) = effective.fallback_note {
+            return note.to_owned();
+        }
+        if effective.is_active() {
+            return format!(
+                "Starting {} ({})...",
+                effective.feature.label(),
+                effective.quality.display_label()
+            );
+        }
+        let caps = if self.status.dlss_rr_supported {
+            "SR + RR"
+        } else {
+            "SR"
+        };
+        format!("Available ({caps}) — Off")
+    }
+
+    pub fn splat_tuning_summary(&self) -> String {
+        let fill = if self.splat_fill_radius == 0 {
+            "off".to_owned()
+        } else {
+            format!("{} px", self.splat_fill_radius)
+        };
+        format!(
+            "LOD: {:.0} gaussians/px  |  Hole fill: {fill}",
+            self.splat_gaussians_per_pixel
+        )
+    }
+
+    pub fn tonemapping_button_label(&self) -> String {
+        format!("Tonemapping: {}", self.tonemapping.display_label())
+    }
+
+    pub fn step_splat_lod(&mut self, delta: f32) {
+        self.splat_gaussians_per_pixel = (self.splat_gaussians_per_pixel + delta)
+            .clamp(MIN_SPLAT_GAUSSIANS_PER_PIXEL, MAX_SPLAT_GAUSSIANS_PER_PIXEL);
+    }
+
+    pub fn step_splat_fill_radius(&mut self, delta: i32) {
+        let next = (self.splat_fill_radius as i32 + delta).clamp(0, MAX_SPLAT_FILL_RADIUS as i32);
+        self.splat_fill_radius = next as u32;
+    }
+}
+
+fn spawn_section_heading(parent: &mut ChildSpawnerCommands, label: &str) {
+    parent.spawn((
+        Text::new(label),
+        TextFont {
+            font_size: 14.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.92, 0.95, 0.99)),
+    ));
+}
+
+fn spawn_dynamic_button(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    text_kind: ViewerUiText,
+) {
+    parent
+        .spawn((
+            Button,
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(32.0),
+                padding: UiRect::horizontal(Val::Px(10.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                overflow: Overflow::clip(),
+                border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
+                ..default()
+            },
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+            BackgroundColor(button_color(false, false)),
+            action,
+        ))
+        .with_child((
+            Text::new(""),
+            TextFont {
+                font_size: 12.0,
+                ..default()
+            },
+            TextColor(Color::srgb(0.94, 0.96, 0.98)),
+            text_kind,
+        ));
+}
+
+pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
+    overlay
+        .spawn(menu_panel(ViewerUiPanel::PauseExperimental, 460.0))
+        .with_children(|screen| {
+            spawn_menu_title(screen, "Experimental");
+            screen.spawn((
+                Text::new("Opt-in rendering features. Defaults stay on standard billboards."),
+                TextFont {
+                    font_size: 12.0,
+                    ..default()
+                },
+                TextColor(Color::srgba(0.74, 0.80, 0.88, 0.90)),
+            ));
+
+            spawn_section_heading(screen, "Gaussian Splats");
+            spawn_checkbox_row(
+                screen,
+                ViewerUiButton::ToggleGaussianSplats,
+                ViewerUiText::ExperimentalSplatsMark,
+                "Use Gaussian splat renderer (.splat sidecars)",
+            );
+            spawn_text(screen, ViewerUiText::ExperimentalSplatStatus);
+            spawn_button_row(
+                screen,
+                &[
+                    (
+                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Performance),
+                        SplatQualityMode::Performance.display_label(),
+                    ),
+                    (
+                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Quality),
+                        SplatQualityMode::Quality.display_label(),
+                    ),
+                    (
+                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Ultra),
+                        SplatQualityMode::Ultra.display_label(),
+                    ),
+                ],
+            );
+            spawn_text(screen, ViewerUiText::ExperimentalSplatTuning);
+            spawn_button_row(
+                screen,
+                &[
+                    (ViewerUiButton::LowerSplatLod, "LOD -"),
+                    (ViewerUiButton::RaiseSplatLod, "LOD +"),
+                    (ViewerUiButton::LowerSplatFillRadius, "Fill -"),
+                    (ViewerUiButton::RaiseSplatFillRadius, "Fill +"),
+                ],
+            );
+            spawn_checkbox_row(
+                screen,
+                ViewerUiButton::ToggleSplatJitter,
+                ViewerUiText::ExperimentalSplatJitterMark,
+                "Sub-pixel camera jitter",
+            );
+
+            spawn_section_heading(screen, "DLSS");
+            spawn_text(screen, ViewerUiText::ExperimentalDlssStatus);
+            spawn_button_row(
+                screen,
+                &[
+                    (ViewerUiButton::SetDlssQuality(DlssQuality::Off), "Off"),
+                    (ViewerUiButton::SetDlssQuality(DlssQuality::Dlaa), "DLAA"),
+                    (ViewerUiButton::SetDlssQuality(DlssQuality::Auto), "Auto"),
+                    (
+                        ViewerUiButton::SetDlssQuality(DlssQuality::Quality),
+                        "Quality",
+                    ),
+                ],
+            );
+            spawn_button_row(
+                screen,
+                &[
+                    (
+                        ViewerUiButton::SetDlssQuality(DlssQuality::Balanced),
+                        "Balanced",
+                    ),
+                    (
+                        ViewerUiButton::SetDlssQuality(DlssQuality::Performance),
+                        "Perf",
+                    ),
+                    (
+                        ViewerUiButton::SetDlssQuality(DlssQuality::UltraPerformance),
+                        "Ultra Perf",
+                    ),
+                ],
+            );
+            spawn_button_row(
+                screen,
+                &[
+                    (
+                        ViewerUiButton::SetDlssFeature(DlssFeature::SuperResolution),
+                        "Super Resolution",
+                    ),
+                    (
+                        ViewerUiButton::SetDlssFeature(DlssFeature::RayReconstruction),
+                        "Ray Reconstruction",
+                    ),
+                ],
+            );
+
+            spawn_section_heading(screen, "HDR & Tonemapping");
+            spawn_checkbox_row(
+                screen,
+                ViewerUiButton::ToggleExperimentalHdr,
+                ViewerUiText::ExperimentalHdrMark,
+                "Whole-view HDR target (Rgba16Float)",
+            );
+            spawn_dynamic_button(
+                screen,
+                ViewerUiButton::CycleExperimentalTonemapping,
+                ViewerUiText::ExperimentalTonemappingLabel,
+            );
+
+            spawn_menu_button(screen, ViewerUiButton::PauseBack, "Back");
+        });
+}
+
+pub fn handle_experimental_buttons(
+    mut settings: ResMut<ExperimentalSettings>,
+    mut notices: ResMut<ViewerNotices>,
+    interaction_query: ButtonInteractionQuery,
+) {
+    for (interaction, button) in &interaction_query {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *button {
+            ViewerUiButton::ToggleGaussianSplats => {
+                if !settings.splats_available() {
+                    notices.post(
+                        "Gaussian splats require GPU 64-bit atomic min/max support; staying on billboards.",
+                    );
+                } else {
+                    settings.gaussian_splats = !settings.gaussian_splats;
+                }
+            }
+            ViewerUiButton::SetSplatQuality(mode) if settings.splats_active() => {
+                settings.splat_quality = mode;
+            }
+            ViewerUiButton::LowerSplatLod if settings.splats_active() => {
+                settings.step_splat_lod(-SPLAT_LOD_STEP);
+            }
+            ViewerUiButton::RaiseSplatLod if settings.splats_active() => {
+                settings.step_splat_lod(SPLAT_LOD_STEP);
+            }
+            ViewerUiButton::LowerSplatFillRadius if settings.splats_active() => {
+                settings.step_splat_fill_radius(-(SPLAT_FILL_STEP as i32));
+            }
+            ViewerUiButton::RaiseSplatFillRadius if settings.splats_active() => {
+                settings.step_splat_fill_radius(SPLAT_FILL_STEP as i32);
+            }
+            ViewerUiButton::ToggleSplatJitter if settings.splats_active() => {
+                settings.splat_jitter = !settings.splat_jitter;
+            }
+            ViewerUiButton::SetDlssQuality(mode) => {
+                if mode == DlssQuality::Off {
+                    settings.dlss_quality = DlssQuality::Off;
+                    settings.status.dlss_runtime_error = None;
+                } else if !settings.dlss_available() {
+                    let reason = settings.dlss_unavailable_message();
+                    notices.post(format!("DLSS unavailable: {reason}"));
+                } else {
+                    settings.dlss_quality = mode;
+                    settings.status.dlss_runtime_error = None;
+                    // Whole-view HDR keeps meshes, billboards, and Ray
+                    // Reconstruction coherent when enabling DLSS from the UI.
+                    if !settings.hdr {
+                        settings.hdr = true;
+                    }
+                }
+            }
+            ViewerUiButton::SetDlssFeature(feature) => {
+                if !settings.dlss_available() {
+                    let reason = settings.dlss_unavailable_message();
+                    notices.post(format!("DLSS unavailable: {reason}"));
+                } else if feature == DlssFeature::RayReconstruction
+                    && !settings.status.dlss_rr_supported
+                {
+                    notices.post(
+                        "DLSS Ray Reconstruction is not supported on this device; using Super Resolution.",
+                    );
+                } else {
+                    settings.dlss_feature = feature;
+                    if feature == DlssFeature::RayReconstruction && !settings.hdr {
+                        settings.hdr = true;
+                    }
+                }
+            }
+            ViewerUiButton::ToggleExperimentalHdr => {
+                settings.hdr = !settings.hdr;
+                if !settings.hdr && settings.dlss_quality.is_enabled() && !settings.splats_active()
+                {
+                    // Billboards only upscale via the whole-view HDR path.
+                    settings.dlss_quality = DlssQuality::Off;
+                }
+            }
+            ViewerUiButton::CycleExperimentalTonemapping => {
+                settings.tonemapping = settings.tonemapping.next();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn update_experimental_text(settings: Res<ExperimentalSettings>, mut text_query: UiTextQuery) {
+    let mark = |checked: bool| if checked { "X" } else { "" }.to_owned();
+    for (mut text, text_kind) in &mut text_query {
+        match *text_kind {
+            ViewerUiText::ExperimentalSplatsMark => **text = mark(settings.splats_active()),
+            ViewerUiText::ExperimentalSplatStatus => **text = settings.splat_status_summary(),
+            ViewerUiText::ExperimentalSplatTuning => **text = settings.splat_tuning_summary(),
+            ViewerUiText::ExperimentalSplatJitterMark => **text = mark(settings.splat_jitter),
+            ViewerUiText::ExperimentalDlssStatus => **text = settings.dlss_status_summary(),
+            ViewerUiText::ExperimentalHdrMark => **text = mark(settings.hdr),
+            ViewerUiText::ExperimentalTonemappingLabel => {
+                **text = settings.tonemapping_button_label();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn update_experimental_button_colors(
+    settings: Res<ExperimentalSettings>,
+    mut button_query: UiButtonColorQuery,
+) {
+    let splats_available = settings.splats_available();
+    let splats_on = settings.splats_active();
+    let dlss_available = settings.dlss_available();
+    let effective_dlss = settings.effective_dlss();
+
+    for (button, interaction, color) in &mut button_query {
+        match *button {
+            ViewerUiButton::ToggleGaussianSplats => {
+                if !splats_available {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, splats_on, interaction);
+                }
+            }
+            ViewerUiButton::SetSplatQuality(mode) => {
+                if !splats_on {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, settings.splat_quality == mode, interaction);
+                }
+            }
+            ViewerUiButton::LowerSplatLod
+            | ViewerUiButton::RaiseSplatLod
+            | ViewerUiButton::LowerSplatFillRadius
+            | ViewerUiButton::RaiseSplatFillRadius => {
+                if !splats_on {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, false, interaction);
+                }
+            }
+            ViewerUiButton::ToggleSplatJitter => {
+                if !splats_on {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, settings.splat_jitter, interaction);
+                }
+            }
+            ViewerUiButton::SetDlssQuality(mode) => {
+                if !dlss_available && mode != DlssQuality::Off {
+                    set_disabled_button_color(color);
+                } else {
+                    let active = if dlss_available {
+                        effective_dlss.quality == mode
+                    } else {
+                        mode == DlssQuality::Off
+                    };
+                    set_button_color(color, active, interaction);
+                }
+            }
+            ViewerUiButton::SetDlssFeature(feature) => {
+                let supported = dlss_available
+                    && (feature == DlssFeature::SuperResolution
+                        || settings.status.dlss_rr_supported);
+                if !supported {
+                    set_disabled_button_color(color);
+                } else {
+                    let active = if effective_dlss.is_active() {
+                        effective_dlss.feature == feature
+                    } else {
+                        settings.dlss_feature == feature
+                    };
+                    set_button_color(color, active, interaction);
+                }
+            }
+            ViewerUiButton::ToggleExperimentalHdr => {
+                set_button_color(color, settings.hdr, interaction);
+            }
+            ViewerUiButton::CycleExperimentalTonemapping => {
+                if !settings.hdr {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, false, interaction);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_stay_on_standard_billboards_with_dlss_off() {
+        let settings = ExperimentalSettings::default();
+        assert!(!settings.gaussian_splats);
+        assert_eq!(settings.dlss_quality, DlssQuality::Off);
+        assert_eq!(settings.dlss_feature, DlssFeature::SuperResolution);
+        assert!(!settings.hdr);
+        assert_eq!(settings.tonemapping, ExperimentalTonemapping::None);
+        assert_eq!(settings.effective_dlss(), EffectiveDlss::OFF);
+    }
+
+    #[test]
+    fn quality_feature_and_tonemapping_parsers_round_trip() {
+        for mode in SplatQualityMode::ALL {
+            assert_eq!(SplatQualityMode::parse(mode.label()), Some(mode));
+        }
+        assert!(
+            SplatQualityMode::Performance.pass_count() < SplatQualityMode::Quality.pass_count()
+                && SplatQualityMode::Quality.pass_count() < SplatQualityMode::Ultra.pass_count()
+        );
+        for mode in DlssQuality::ALL {
+            assert_eq!(DlssQuality::parse(mode.label()), Some(mode));
+        }
+        assert_eq!(
+            DlssQuality::parse("ultraperformance"),
+            Some(DlssQuality::UltraPerformance)
+        );
+        assert_eq!(DlssFeature::parse("sr"), Some(DlssFeature::SuperResolution));
+        assert_eq!(
+            DlssFeature::parse("rr"),
+            Some(DlssFeature::RayReconstruction)
+        );
+        for name in TONEMAPPING_NAMES {
+            let parsed = ExperimentalTonemapping::parse(name).expect("known tonemapping");
+            assert_eq!(parsed.cli_name(), name);
+        }
+        assert_eq!(ExperimentalTonemapping::parse("bogus"), None);
+    }
+
+    #[test]
+    fn effective_dlss_handles_uncompiled_layer_whole_view_and_rr_fallbacks() {
+        // Without the dlss Cargo feature, DLSS stays off even when requested.
+        let mut settings = ExperimentalSettings {
+            gaussian_splats: true,
+            dlss_quality: DlssQuality::Quality,
+            hdr: true,
+            ..default()
+        };
+        assert_eq!(settings.effective_dlss(), EffectiveDlss::OFF);
+
+        // Enable build + SR support (no RR yet).
+        settings.status.dlss_compiled = true;
+        settings.status.dlss_sr_supported = true;
+
+        // Whole-view SR with splats + HDR.
+        let whole = settings.effective_dlss();
+        assert!(whole.view_upscaling);
+        assert!(!whole.layer_upscaling);
+        assert_eq!(whole.feature, DlssFeature::SuperResolution);
+
+        // Layer-only SR with splats + no HDR.
+        settings.hdr = false;
+        let layer = settings.effective_dlss();
+        assert!(!layer.view_upscaling);
+        assert!(layer.layer_upscaling);
+        assert_eq!(layer.feature, DlssFeature::SuperResolution);
+
+        // RR without HDR falls back to SR with an explanatory note.
+        settings.dlss_feature = DlssFeature::RayReconstruction;
+        let rr_no_hdr = settings.effective_dlss();
+        assert_eq!(rr_no_hdr.feature, DlssFeature::SuperResolution);
+        assert!(rr_no_hdr.fallback_note.is_some());
+
+        // RR with HDR but no RR device support falls back to SR.
+        settings.hdr = true;
+        let rr_unsupported = settings.effective_dlss();
+        assert_eq!(rr_unsupported.feature, DlssFeature::SuperResolution);
+        assert!(rr_unsupported.fallback_note.is_some());
+
+        // RR with HDR + RR device support runs RR on the whole view.
+        settings.status.dlss_rr_supported = true;
+        let rr_ok = settings.effective_dlss();
+        assert!(rr_ok.view_upscaling);
+        assert_eq!(rr_ok.feature, DlssFeature::RayReconstruction);
+        assert!(rr_ok.fallback_note.is_none());
+
+        // Billboards + DLSS without HDR reports why DLSS cannot run.
+        settings.gaussian_splats = false;
+        settings.hdr = false;
+        let billboard_no_hdr = settings.effective_dlss();
+        assert!(!billboard_no_hdr.is_active());
+        assert!(billboard_no_hdr.fallback_note.is_some());
+
+        // Billboards + DLSS + HDR runs whole-view DLSS.
+        settings.hdr = true;
+        let billboard_hdr = settings.effective_dlss();
+        assert!(billboard_hdr.view_upscaling);
+        assert_eq!(billboard_hdr.feature, DlssFeature::RayReconstruction);
+    }
+
+    #[test]
+    fn status_messages_explain_unavailability_and_active_resolutions() {
+        let mut settings = ExperimentalSettings::default();
+        assert!(settings.dlss_status_summary().contains("dlss"));
+        assert!(settings.splat_status_summary().contains("billboards"));
+
+        settings.status.splat_probed = true;
+        settings.status.splat_supported = false;
+        assert!(settings.splat_status_summary().contains("64-bit"));
+
+        settings.status.splat_supported = true;
+        settings.gaussian_splats = true;
+        settings.status.splat_resident_images = 12;
+        settings.status.splat_missing_sidecars = 4;
+        let splat_text = settings.splat_status_summary();
+        assert!(splat_text.contains("12 resident"));
+        assert!(splat_text.contains("splat_encode"));
+
+        settings.status.dlss_compiled = true;
+        settings.status.dlss_sr_supported = true;
+        settings.dlss_quality = DlssQuality::Quality;
+        settings.hdr = true;
+        settings.status.dlss_active = Some((
+            UVec2::new(800, 500),
+            UVec2::new(1600, 1000),
+            DlssFeature::SuperResolution,
+        ));
+        let dlss_text = settings.dlss_status_summary();
+        assert!(dlss_text.contains("800x500 -> 1600x1000"));
+        assert!(dlss_text.contains("whole view"));
+    }
+
+    #[test]
+    fn lod_and_fill_radius_step_within_bounds() {
+        let mut settings = ExperimentalSettings::default();
+        for _ in 0..40 {
+            settings.step_splat_lod(-SPLAT_LOD_STEP);
+            settings.step_splat_fill_radius(-(SPLAT_FILL_STEP as i32));
+        }
+        assert_eq!(
+            settings.splat_gaussians_per_pixel,
+            MIN_SPLAT_GAUSSIANS_PER_PIXEL
+        );
+        assert_eq!(settings.splat_fill_radius, 0);
+
+        for _ in 0..40 {
+            settings.step_splat_lod(SPLAT_LOD_STEP);
+            settings.step_splat_fill_radius(SPLAT_FILL_STEP as i32);
+        }
+        assert_eq!(
+            settings.splat_gaussians_per_pixel,
+            MAX_SPLAT_GAUSSIANS_PER_PIXEL
+        );
+        assert_eq!(settings.splat_fill_radius, MAX_SPLAT_FILL_RADIUS);
+    }
+}

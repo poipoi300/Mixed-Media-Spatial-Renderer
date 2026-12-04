@@ -15,8 +15,8 @@ use std::{
 };
 
 use bevy::{
-    app::AppExit, ecs::system::SystemParam, input::InputSystem, prelude::*,
-    transform::TransformSystem, ui::UiSystem,
+    app::AppExit, ecs::system::SystemParam, input::InputSystems, prelude::*,
+    transform::TransformSystems, ui::UiSystems,
 };
 use spatial_geometry::Bounds3;
 use spatial_viewer_ui::{
@@ -232,7 +232,7 @@ impl Plugin for PerformanceHarnessPlugin {
             .unwrap_or_else(|error| panic!("failed to create performance artifact: {error}"));
         app.insert_resource(harness)
             .init_resource::<FrameStageProbe>()
-            .add_systems(PreUpdate, drive_timeline.after(InputSystem))
+            .add_systems(PreUpdate, drive_timeline.after(InputSystems))
             // Telemetry runs at the end of PostUpdate so the stage probe has
             // seen the whole main-thread update, including transform
             // propagation and UI layout.
@@ -240,8 +240,8 @@ impl Plugin for PerformanceHarnessPlugin {
                 PostUpdate,
                 (stamp_stage("post_update"), collect_telemetry)
                     .chain()
-                    .after(TransformSystem::TransformPropagate)
-                    .after(UiSystem::Layout),
+                    .after(TransformSystems::Propagate)
+                    .after(UiSystems::Layout),
             );
     }
 }
@@ -689,7 +689,7 @@ fn drive_timeline(
     let grace = harness.config.assertion_grace_seconds.max(0.5);
     let expected_points = harness.config.expected_points;
     let camera_position = camera
-        .get_single()
+        .single()
         .ok()
         .map(|(transform, _)| transform.translation);
     let paused = pause_menu.as_ref().map(|value| value.paused);
@@ -698,7 +698,7 @@ fn drive_timeline(
         && !scene.image_points.is_empty()
     {
         harness.first_point_seen_while_streaming = true;
-        harness.camera_targeted_first_point = camera.get_single().is_ok_and(|(transform, _)| {
+        harness.camera_targeted_first_point = camera.single().is_ok_and(|(transform, _)| {
             let direction =
                 (scene.image_points[0].position - transform.translation).normalize_or_zero();
             transform.forward().as_vec3().dot(direction) > 0.999
@@ -891,7 +891,7 @@ fn drive_timeline(
                     }
                 }
                 ActionKind::ParkAtCentre { facing } => {
-                    let Ok((mut transform, mut fly_camera)) = camera.get_single_mut() else {
+                    let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
                         continue;
                     };
                     transform.translation = scene.bounds.center;
@@ -916,7 +916,7 @@ fn drive_timeline(
                     ));
                 }
                 ActionKind::Patrol { seconds } => {
-                    let Ok((mut transform, mut fly_camera)) = camera.get_single_mut() else {
+                    let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
                         continue;
                     };
                     let path = PatrolPath::new(&scene.bounds, patrol_row_spacing);
@@ -939,7 +939,7 @@ fn drive_timeline(
                 }
             },
             ActionStatus::Patrolling { started_at, until } => {
-                let Ok((mut transform, mut fly_camera)) = camera.get_single_mut() else {
+                let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
                     continue;
                 };
                 // Re-derive the path from the live bounds so a catalog that
@@ -1270,7 +1270,7 @@ fn collect_telemetry(
     video_playback: Option<Res<VideoPlaybackState>>,
     video_controls: Option<Res<VideoControlsState>>,
     camera: Query<&Transform, With<FlyCamera>>,
-    mut exit: EventWriter<AppExit>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     if harness.finished {
         return;
@@ -1352,7 +1352,7 @@ fn collect_telemetry(
         let summary = frame_summary(&interval);
         let worst_frame = harness.interval_worst_frame.take();
         let camera_position = camera
-            .get_single()
+            .single()
             .map(|transform| transform.translation.to_array())
             .ok();
         let heartbeat = json!({
@@ -1436,7 +1436,7 @@ fn collect_telemetry(
     });
     harness.emit(complete);
     harness.finished = true;
-    exit.send(if failures == 0 {
+    exit.write(if failures == 0 {
         AppExit::Success
     } else {
         AppExit::error()

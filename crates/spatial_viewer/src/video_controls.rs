@@ -865,7 +865,7 @@ pub(crate) fn release_slider_drag(
 pub(crate) fn reveal_hovered_videos(
     time: Res<Time>,
     right_drag: Res<RightDragCursorState>,
-    mut cursor_moved: EventReader<CursorMoved>,
+    mut cursor_moved: MessageReader<CursorMoved>,
     pause_menu: Res<PauseMenuState>,
     ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,
@@ -883,13 +883,13 @@ pub(crate) fn reveal_hovered_videos(
     if !pointer_moved || pause_menu.paused || ui_capture.blocks_world_clicks() {
         return;
     }
-    let Ok(window) = window_query.get_single() else {
+    let Ok(window) = window_query.single() else {
         return;
     };
     if cursor_over_axis_gizmo(window) {
         return;
     }
-    let Ok((camera, camera_global)) = camera_query.get_single() else {
+    let Ok((camera, camera_global)) = camera_query.single() else {
         return;
     };
     let Some((ray_origin, ray_direction)) =
@@ -1077,7 +1077,7 @@ pub(crate) fn remember_playback_positions(
 /// Records every started video's exact position as the app closes, before
 /// the settings are written (see `save_media_settings_on_exit`).
 pub(crate) fn remember_positions_on_exit(
-    mut exit: EventReader<AppExit>,
+    mut exit: MessageReader<AppExit>,
     controls_state: Res<VideoControlsState>,
     playback_settings: Res<PlaybackSettings>,
     mut media_settings: ResMut<MediaSettings>,
@@ -1161,7 +1161,7 @@ pub(crate) fn ray_plane_hit(
     ray_direction: Vec3,
     transform: &GlobalTransform,
 ) -> Option<Vec2> {
-    let inverse = transform.compute_matrix().inverse();
+    let inverse = transform.to_matrix().inverse();
     let local_origin = inverse.transform_point3(ray_origin);
     let local_direction = inverse.transform_vector3(ray_direction);
     if local_direction.z.abs() <= f32::EPSILON {

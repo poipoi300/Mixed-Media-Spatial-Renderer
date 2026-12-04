@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# NVIDIA DLSS Super Resolution & Ray Reconstruction. Off by default because
+# building it requires the NVIDIA DLSS SDK, the Vulkan SDK and clang on the
+# build machine (see ../../DLSS.md); a checkout without them still builds and
+# runs cleanly, and reports DLSS as unavailable when requested.
+dlss = ["dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
+
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1"
@@ -16,12 +23,22 @@ dirs = "6"
 # Already in the build through Bevy. Its receivers are `Sync`, so a playing
 # video's frame stream can live in an ECS resource.
 crossbeam-channel = "0.5"
-bevy = { version = "0.15.3", default-features = true }
+bevy = { version = "0.18.1", default-features = true }
+bytemuck = { version = "1", features = ["derive"] }
 # Other applications' windows: capture and input.
 desktop_windows = { path = "../desktop_windows" }
+# Pinned to the release built against wgpu 27, which is what Bevy 0.18.1 uses,
+# and against DLSS SDK v310.4.0. The three versions move together.
+dlss_wgpu = { version = "2", optional = true }
+futures-lite = "2"
 spatial_api = { path = "../spatial_api" }
 spatial_geometry = { path = "../spatial_geometry" }
+spatial_splat = { path = "../spatial_splat" }
 spatial_viewer_ui = { path = "../spatial_viewer_ui" }
+uuid = { version = "1", optional = true }
+# Matches the wgpu Bevy 0.18.1 resolves, so the device handed to
+# RenderCreation::Manual is the same type Bevy expects.
+wgpu = { version = "27", optional = true }
 image = { version = "0.24.9", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 # BC7 block compression for billboard textures: the GPU samples it natively
 # at 1 byte/px instead of 4. Ships prebuilt ISPC static libraries, so no
@@ -41,7 +58,6 @@ serde_json = "1"
 # Freedesktop XDG Desktop Portal FileChooser: asks the desktop's configured
 # file chooser backend over D-Bus instead of hardcoding a dialog tool.
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
-futures-lite = "2"
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [dev-dependencies]

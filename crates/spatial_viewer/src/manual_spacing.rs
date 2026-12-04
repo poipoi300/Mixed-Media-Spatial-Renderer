@@ -58,12 +58,12 @@ use std::collections::{HashMap, HashSet};
 
 use std::f32::consts::FRAC_PI_2;
 
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::{Cone, Cuboid, Rectangle};
 use bevy::prelude::*;
-use bevy::render::camera::{ClearColorConfig, RenderTarget};
-use bevy::render::view::RenderLayers;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardFacingAxis, BillboardFacingSettings, ControlInput,
@@ -171,7 +171,7 @@ impl Placeable {
 /// A placeable starting or stopping to move under the selection tools, for
 /// whatever owns it to follow (a live window leaves its screen as it starts,
 /// and docks if dropped on one).
-#[derive(Event, Clone, Copy, Debug, PartialEq)]
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PlaceableMoved {
     /// It began moving under a press: a drag or a gizmo arrow.
     Lifted(Entity),
@@ -704,7 +704,7 @@ pub struct SelectionDragStores<'w> {
     navigation_targets: ResMut<'w, NavigationTargets>,
     catalog_load_task: ResMut<'w, CatalogLoadTask>,
     folder_view: ResMut<'w, FolderViewState>,
-    placeable_moves: EventWriter<'w, PlaceableMoved>,
+    placeable_moves: MessageWriter<'w, PlaceableMoved>,
 }
 
 /// Every placeable's transform, which the selection writes to move it.
@@ -823,8 +823,8 @@ pub(crate) fn forget_vanished_placeables(
 pub fn handle_selection_and_drag(
     real_time: Res<Time<Real>>,
     input: ControlInput,
-    mut mouse_motion: EventReader<MouseMotion>,
-    mut mouse_wheel: EventReader<MouseWheel>,
+    mut mouse_motion: MessageReader<MouseMotion>,
+    mut mouse_wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
     ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,
@@ -886,7 +886,7 @@ pub fn handle_selection_and_drag(
                 }
             }
             for entity in press.lifted_placeables {
-                stores.placeable_moves.send(PlaceableMoved::Settled {
+                stores.placeable_moves.write(PlaceableMoved::Settled {
                     entity,
                     followed_pointer,
                 });
@@ -938,13 +938,13 @@ pub fn handle_selection_and_drag(
         if ui_capture.blocks_world_clicks() {
             return;
         }
-        let Ok(window) = queries.window.get_single() else {
+        let Ok(window) = queries.window.single() else {
             return;
         };
         if cursor_over_axis_gizmo(window) {
             return;
         }
-        let Ok((camera, camera_global, camera_transform)) = queries.camera.get_single() else {
+        let Ok((camera, camera_global, camera_transform)) = queries.camera.single() else {
             return;
         };
         let Some((ray_origin, ray_direction)) =
@@ -1119,7 +1119,7 @@ pub fn handle_selection_and_drag(
     let Some(press) = selection.press.as_mut() else {
         return;
     };
-    let Ok((camera, _, camera_transform)) = queries.camera.get_single() else {
+    let Ok((camera, _, camera_transform)) = queries.camera.single() else {
         return;
     };
     let camera_position = camera_transform.translation;
@@ -1170,7 +1170,7 @@ pub fn handle_selection_and_drag(
             // `Transform` — its `GlobalTransform` is only propagated in
             // PostUpdate, and anchoring to that lagged pose made the
             // selection stutter one frame behind view movement mid-drag.
-            let rotation = match queries.window.get_single().ok().and_then(|window| {
+            let rotation = match queries.window.single().ok().and_then(|window| {
                 cursor_world_ray(window, camera, &fresh_camera_pose, &render_resolution)
             }) {
                 Some((_, cursor_direction)) if cursor_direction != *last_cursor_direction => {
@@ -1263,7 +1263,7 @@ pub fn handle_selection_and_drag(
             }
             let Some(cursor_position) = queries
                 .window
-                .get_single()
+                .single()
                 .ok()
                 .and_then(|window| cursor_render_position(window, &render_resolution))
             else {
@@ -1336,11 +1336,11 @@ pub fn handle_selection_and_drag(
 fn lift_placeable(
     entity: Entity,
     lifted: &mut Vec<Entity>,
-    moves: &mut EventWriter<PlaceableMoved>,
+    moves: &mut MessageWriter<PlaceableMoved>,
 ) {
     if !lifted.contains(&entity) {
         lifted.push(entity);
-        moves.send(PlaceableMoved::Lifted(entity));
+        moves.write(PlaceableMoved::Lifted(entity));
     }
 }
 
@@ -1407,7 +1407,7 @@ fn box_select(
         *dragging = true;
     }
     let (Ok(window), Ok((camera, camera_pose, _))) =
-        (queries.window.get_single(), queries.camera.get_single())
+        (queries.window.single(), queries.camera.single())
     else {
         return;
     };
@@ -1562,7 +1562,7 @@ fn snap_images_to_grid(
     queries: &mut SelectionDragQueries,
     facing_axis: BillboardFacingAxis,
 ) {
-    let Ok((_, _, camera_transform)) = queries.camera.get_single() else {
+    let Ok((_, _, camera_transform)) = queries.camera.single() else {
         return;
     };
     let pose = DragPose::of(camera_transform, facing_axis);
@@ -1745,14 +1745,14 @@ pub fn sync_translate_gizmo(
     }
     if selected_count == 0 {
         if let Some(root) = gizmo.root.take() {
-            commands.entity(root).despawn_recursive();
+            commands.entity(root).despawn();
         }
         if let Some(camera) = gizmo.camera.take() {
-            commands.entity(camera).despawn_recursive();
+            commands.entity(camera).despawn();
         }
         return;
     }
-    let Ok((camera_transform, camera_projection)) = camera_query.get_single() else {
+    let Ok((camera_transform, camera_projection)) = camera_query.single() else {
         return;
     };
 
@@ -1820,10 +1820,10 @@ fn spawn_translate_gizmo_camera(
             Camera3d::default(),
             Camera {
                 order: -1,
-                target: RenderTarget::Image(render_target_image),
                 clear_color: ClearColorConfig::None,
                 ..default()
             },
+            RenderTarget::Image(render_target_image.into()),
             projection,
             Msaa::Off,
             camera_transform,
@@ -2079,7 +2079,7 @@ pub fn sync_selection_highlights(
         .collect();
     for image_id in deselected {
         if let Some(entity) = highlights.by_image_id.remove(&image_id) {
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
         }
     }
 
@@ -2104,9 +2104,9 @@ pub fn sync_selection_highlights(
                 Transform::from_xyz(0.0, 0.0, -billboard_size.0 * HIGHLIGHT_BEHIND_OFFSET_FACTOR)
                     .with_scale(size.extend(1.0)),
                 SelectionHighlight,
+                ChildOf(entity),
                 Name::new("selection highlight"),
             ))
-            .set_parent(entity)
             .id();
         highlights.by_image_id.insert(billboard.image_id, highlight);
     }
@@ -2137,7 +2137,7 @@ fn sync_placeable_highlights(
         .collect();
     for entity in deselected {
         if let Some(highlight) = highlights.by_placeable.remove(&entity) {
-            commands.entity(highlight).despawn_recursive();
+            commands.entity(highlight).despawn();
         }
     }
     for &entity in &selection.placeables {
@@ -2158,9 +2158,9 @@ fn sync_placeable_highlights(
                 MeshMaterial3d(material),
                 pose,
                 SelectionHighlight,
+                ChildOf(entity),
                 Name::new("selection highlight"),
             ))
-            .set_parent(entity)
             .id();
         highlights.by_placeable.insert(entity, highlight);
     }
@@ -2235,8 +2235,8 @@ mod tests {
 
     #[test]
     fn placeables_select_as_pictures_do_and_share_the_selection() {
-        let window = Entity::from_raw(7);
-        let other = Entity::from_raw(8);
+        let window = Entity::from_raw_u32(7).unwrap();
+        let other = Entity::from_raw_u32(8).unwrap();
         let mut selection = selection_of(&[1]);
         click_placeable(&mut selection, window, false);
         assert!(

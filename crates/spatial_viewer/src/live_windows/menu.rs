@@ -56,7 +56,8 @@ pub(super) fn window_menu_model(
 
 /// The commands picked this frame act on the menu's window before the menu
 /// is checked for a window that went away.
-pub(super) fn live_window_menu_systems() -> impl IntoSystemConfigs<()> {
+pub(super) fn live_window_menu_systems(
+) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         apply_live_window_menu_commands,
         delete_selected_windows,
@@ -120,7 +121,7 @@ fn apply_live_window_menu_commands(
         };
         match command {
             LiveWindowMenuCommand::FitOneToOne => {
-                let (Some(view), Ok(camera)) = (view.geometry(), camera.get_single()) else {
+                let (Some(view), Ok(camera)) = (view.geometry(), camera.single()) else {
                     continue;
                 };
                 // Square in front of the window, looking at its content, at

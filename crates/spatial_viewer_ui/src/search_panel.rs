@@ -45,7 +45,7 @@ impl SearchControls {
     }
 }
 
-pub(crate) fn spawn_search_pill(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_search_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(COLLAPSED_WIDTH, ViewerUiPanel::SearchPill))
         .with_children(|pill| {
@@ -66,10 +66,10 @@ pub(crate) fn spawn_search_pill(parent: &mut ChildBuilder) {
                                 padding: UiRect::horizontal(Val::Px(8.0)),
                                 align_items: AlignItems::Center,
                                 border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
-                            BorderRadius::all(Val::Px(6.0)),
-                            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.55)),
+                            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
                             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
                             ViewerUiButton::FocusSearch,
                             TextEntryBox(TextEntryTarget::Search),

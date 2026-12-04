@@ -32,12 +32,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::asset::embedded_asset;
+use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
-use bevy::render::mesh::MeshVertexBufferLayoutRef;
 use bevy::render::render_resource::{
-    AsBindGroup, Face, RenderPipelineDescriptor, ShaderRef, SpecializedMeshPipelineError,
+    AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
 };
+use bevy::shader::ShaderRef;
 use bevy::window::PrimaryWindow;
 use spatial_api::ProjectionPage;
 use spatial_geometry::{block_extent, SlotGrid};
@@ -1618,7 +1619,7 @@ pub(crate) fn record_arrangement_history(
 }
 
 /// A folder the user asked for from a right-click menu.
-#[derive(Event, Clone, Debug, PartialEq)]
+#[derive(Message, Clone, Debug, PartialEq)]
 pub(crate) enum FolderCommand {
     /// A new folder, closed, holding this image, or the whole selection
     /// when the image is part of it. It stands among them, in the folder
@@ -1682,7 +1683,7 @@ pub(crate) fn apply_folder_rename(
 /// key on the selected folders.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_folder_commands(
-    mut folder_commands: EventReader<FolderCommand>,
+    mut folder_commands: MessageReader<FolderCommand>,
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
     mut selection: ResMut<SelectionState>,
@@ -2040,7 +2041,7 @@ pub(crate) fn animate_billboards(
     let seconds = animation_step_seconds(&real_time, &animations);
     let rearranges = animations.plays(Animation::Rearranging);
     let grows_gradually = animations.plays(Animation::HoverGrowth);
-    let camera = camera.get_single().ok();
+    let camera = camera.single().ok();
     let settle_distance = cube_size.0 * 1e-3;
     for (entity, billboard, mut transform, mut motion, mut growth) in &mut billboards {
         let Some(point) = loading.loaded_point(billboard.image_id) else {
@@ -2200,7 +2201,7 @@ pub(crate) fn animate_retiring_billboards(
         billboard.remaining_seconds -= seconds;
         if !closes_gradually || billboard.remaining_seconds <= 0.0 {
             billboard.surface_assets.remove(&mut images, &mut materials);
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
             continue;
         }
         let (position, velocity) = POSITION_SPRING.advance(
@@ -2240,8 +2241,8 @@ pub(crate) fn update_billboard_hover(
         if pause_menu.paused || ui_capture.blocks_world_clicks() || selection.drag_active() {
             return None;
         }
-        let window = window.get_single().ok()?;
-        let (camera, camera_pose) = camera.get_single().ok()?;
+        let window = window.single().ok()?;
+        let (camera, camera_pose) = camera.single().ok()?;
         let (ray_origin, ray_direction) =
             cursor_world_ray(window, camera, camera_pose, &render_resolution)?;
         let picture_hit = nearest_billboard_hit(
@@ -2419,7 +2420,7 @@ impl Material for FolderWallMaterial {
     }
 
     fn specialize(
-        _pipeline: &MaterialPipeline<Self>,
+        _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
@@ -2551,7 +2552,7 @@ pub(crate) fn sync_folder_shells(
         if scene.folders.get(&shell.key).is_some() {
             existing.insert(shell.key.clone());
         } else {
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
         }
     }
     for folder in &scene.folders.folders {

@@ -13,10 +13,11 @@
 use std::collections::{HashMap, HashSet};
 
 use ab_glyph::FontArc;
+use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
 use bevy::math::primitives::Rectangle;
+use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
-use bevy::render::{mesh::PrimitiveTopology, render_asset::RenderAssetUsages};
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     Action, Animation, AnimationSettings, ControlInput, HudVisibility, PauseMenuState,
@@ -304,10 +305,10 @@ pub(crate) fn handle_video_strip_input(
     if pause_menu.paused {
         return;
     }
-    let Ok(window) = window_query.get_single() else {
+    let Ok(window) = window_query.single() else {
         return;
     };
-    let Ok((camera, camera_global)) = camera_query.get_single() else {
+    let Ok((camera, camera_global)) = camera_query.single() else {
         return;
     };
     let Some((ray_origin, ray_direction)) =
@@ -424,13 +425,14 @@ pub(crate) fn sync_video_strips(
     hud: Res<HudVisibility>,
 ) {
     let (Ok(window), Ok((camera, camera_transform, projection))) =
-        (window_query.get_single(), camera_query.get_single())
+        (window_query.single(), camera_query.single())
     else {
         return;
     };
     let near = match projection {
         Projection::Perspective(perspective) => perspective.near,
         Projection::Orthographic(orthographic) => orthographic.near,
+        Projection::Custom(_) => 0.1,
     };
     let mut wanted: HashMap<usize, _> = billboards
         .iter()
@@ -458,7 +460,7 @@ pub(crate) fn sync_video_strips(
 
     for (entity, root, mut transform, mut visibility, mut layout) in &mut roots {
         let Some((_, placement)) = wanted.remove(&root.image_id) else {
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
             continue;
         };
         match placement {

@@ -9,7 +9,7 @@ use std::{
 use bevy::{
     ecs::system::SystemParam,
     prelude::*,
-    winit::{EventLoopProxy, UpdateMode, WakeUp, WinitSettings},
+    winit::{EventLoopProxy, UpdateMode, WinitSettings, WinitUserEvent},
 };
 use crossbeam_channel::{bounded, Receiver};
 use spatial_api::{
@@ -61,9 +61,9 @@ fn advertise_capabilities() -> Vec<String> {
     CAPABILITIES.into_iter().map(str::to_owned).collect()
 }
 
-fn wake(proxy: &Option<EventLoopProxy<WakeUp>>) {
+fn wake(proxy: &Option<EventLoopProxy<WinitUserEvent>>) {
     if let Some(proxy) = proxy {
-        let _ = proxy.send_event(WakeUp);
+        let _ = proxy.send_event(WinitUserEvent::WakeUp);
     }
 }
 
@@ -106,7 +106,7 @@ pub(crate) struct SessionStreamTask {
     capabilities: HashSet<String>,
     safe_ceiling: usize,
     source_request: Option<ProjectionRequest>,
-    proxy: Option<EventLoopProxy<WakeUp>>,
+    proxy: Option<EventLoopProxy<WinitUserEvent>>,
     stream: Option<StreamConnection>,
     viewport: Option<ViewportSender>,
     retry: usize,
@@ -178,7 +178,7 @@ impl SessionStreamTask {
         &mut self,
         client: SpatialApiClient,
         request: ProjectionRequest,
-        proxy: Option<EventLoopProxy<WakeUp>>,
+        proxy: Option<EventLoopProxy<WinitUserEvent>>,
     ) {
         self.stop();
         if self.source_request.as_ref().is_some_and(|previous| {
@@ -883,7 +883,7 @@ pub(crate) fn report_session_viewport(
     let Some(mut session) = session else {
         return;
     };
-    let Ok((camera, fly)) = camera.get_single() else {
+    let Ok((camera, fly)) = camera.single() else {
         return;
     };
     let now = time.elapsed();

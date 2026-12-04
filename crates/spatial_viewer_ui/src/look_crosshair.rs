@@ -49,7 +49,7 @@ pub fn spawn_look_crosshair(commands: &mut Commands) {
                             ..default()
                         },
                         BackgroundColor(ARM_COLOR),
-                        BorderColor(EDGE_COLOR),
+                        BorderColor::all(EDGE_COLOR),
                     ));
                 }
             });

@@ -32,7 +32,7 @@ impl EditControls {
     }
 }
 
-pub(crate) fn spawn_edit_pill(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_edit_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(WIDTH, ViewerUiPanel::EditPill))
         .with_children(|pill| {

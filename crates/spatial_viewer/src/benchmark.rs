@@ -76,6 +76,7 @@ pub struct HeadlessBenchmark {
     /// Also gates the camera sweep, so the two stay in step.
     started: bool,
     quiet_frames: usize,
+    missing_sidecar_frames: usize,
     /// When the wait for a quiet loader began, so it can be given up on.
     waiting_since: Option<Instant>,
     /// Whether the run began on the timeout rather than on a quiet loader,
@@ -93,6 +94,7 @@ impl HeadlessBenchmark {
             duration: Duration::from_secs(seconds.max(1)),
             started: false,
             quiet_frames: 0,
+            missing_sidecar_frames: 0,
             waiting_since: None,
             settled_before_start: true,
             sweep_direction: 1.0,
@@ -104,6 +106,15 @@ impl HeadlessBenchmark {
 /// before the headless run treats the catalog as settled. A single quiet
 /// frame happens routinely between batches.
 const HEADLESS_SETTLE_FRAMES: usize = 30;
+
+/// Override for `HEADLESS_SETTLE_FRAMES`, for diagnosing a capture that fired
+/// before pipelines finished compiling.
+fn headless_settle_frames() -> usize {
+    std::env::var("VIEWER_SETTLE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(HEADLESS_SETTLE_FRAMES)
+}
 /// How long to wait for that quiet loader before starting anyway.
 ///
 /// A configuration whose decodes are expensive enough never goes quiet at
@@ -138,7 +149,7 @@ pub fn sweep_camera_for_headless_benchmark(
     if !headless.started || controls.phase != BenchmarkPhase::Recording {
         return;
     }
-    let Ok((mut transform, mut fly_camera)) = camera.get_single_mut() else {
+    let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
         return;
     };
 
@@ -186,6 +197,232 @@ fn normalized_or_forward(vector: Vec3) -> Vec3 {
     vector.try_normalize().unwrap_or(Vec3::NEG_Z)
 }
 
+/// Captures the window once the catalog has settled, then exits.
+///
+/// Shares the benchmark's settle logic deliberately: "the loader has gone
+/// quiet" is the same condition in both cases, and a screenshot taken before
+/// it would show a half-filled scene.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_headless_screenshot(
+    mut commands: Commands,
+    mut headless: ResMut<HeadlessScreenshot>,
+    stats: Res<BillboardStats>,
+    splat_active: Option<Res<crate::splat::SplatActive>>,
+    splat_stats: Option<Res<crate::splat::SplatStats>>,
+    mut camera: Query<(&mut Transform, &mut FlyCamera)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if headless.captured {
+        // The capture is copied back asynchronously, so exiting too eagerly
+        // races the readback and silently writes no file. Measured: 2 frames
+        // is enough without DLSS and is NOT enough with it.
+        headless.frames_since_capture += 1;
+        if headless.frames_since_capture > 30 {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    let waiting_since = *headless.waiting_since.get_or_insert_with(Instant::now);
+    let (anything_loaded, loader_quiet) =
+        settle_progress(&stats, splat_active.as_deref(), splat_stats.as_deref());
+    if no_usable_sidecars(splat_active.as_deref(), splat_stats.as_deref()) {
+        headless.missing_sidecar_frames += 1;
+        if headless.missing_sidecar_frames >= headless_settle_frames() {
+            eprintln!(
+                "screenshot aborted: no usable .splat sidecars found for this catalog \
+                 ({} missing/unreadable); run splat_encode over the catalog first",
+                splat_stats
+                    .as_deref()
+                    .map(|s| s.images_without_sidecars)
+                    .unwrap_or(0)
+            );
+            exit.write(AppExit::error());
+            return;
+        }
+    } else {
+        headless.missing_sidecar_frames = 0;
+    }
+    if !anything_loaded && waiting_since.elapsed() >= HEADLESS_SETTLE_TIMEOUT {
+        eprintln!(
+            "screenshot aborted: no catalog images loaded within {}s",
+            HEADLESS_SETTLE_TIMEOUT.as_secs()
+        );
+        exit.write(AppExit::error());
+        return;
+    }
+    headless.quiet_frames = if loader_quiet {
+        headless.quiet_frames + 1
+    } else {
+        0
+    };
+    let settled = headless.quiet_frames >= headless_settle_frames();
+    let gave_up = anything_loaded && waiting_since.elapsed() >= HEADLESS_SETTLE_TIMEOUT;
+    if !(settled || gave_up) && headless.frames_swept == 0 {
+        return;
+    }
+    // Sweep only AFTER the scene settles, so the pose at capture is the start
+    // pose plus exactly `frames` steps -- independent of how long loading took.
+    if let Some(sweep) = headless.sweep {
+        if headless.frames_swept < sweep.frames {
+            if let Ok((mut transform, mut fly_camera)) = camera.single_mut() {
+                sweep.step(&mut transform, &mut fly_camera);
+            }
+            headless.frames_swept += 1;
+            return;
+        }
+        // Then stand still, so a capture can show the same pose settled --
+        // the reference a mid-motion capture of that pose is judged against.
+        if headless.frames_held < headless.hold_frames {
+            headless.frames_held += 1;
+            return;
+        }
+    }
+    let path = headless.path.clone();
+    println!("screenshot: {}", path.display());
+    commands
+        .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+        .observe(bevy::render::view::screenshot::save_to_disk(path));
+    headless.captured = true;
+}
+
+/// Marker for a `--screenshot` run.
+#[derive(Resource)]
+pub struct HeadlessScreenshot {
+    path: std::path::PathBuf,
+    captured: bool,
+    frames_since_capture: usize,
+    quiet_frames: usize,
+    missing_sidecar_frames: usize,
+    waiting_since: Option<Instant>,
+    /// Camera motion to apply between settling and capturing, if any.
+    sweep: Option<ScreenshotSweep>,
+    frames_swept: u32,
+    /// Stationary frames between the end of the sweep and the capture, from
+    /// `VIEWER_SWEEP_HOLD_FRAMES` (default 0: capture mid-motion).
+    hold_frames: u32,
+    frames_held: u32,
+}
+
+impl HeadlessScreenshot {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            captured: false,
+            frames_since_capture: 0,
+            quiet_frames: 0,
+            missing_sidecar_frames: 0,
+            waiting_since: None,
+            sweep: ScreenshotSweep::from_env(),
+            frames_swept: 0,
+            hold_frames: std::env::var("VIEWER_SWEEP_HOLD_FRAMES")
+                .ok()
+                .map(|value| {
+                    value
+                        .parse()
+                        .expect("VIEWER_SWEEP_HOLD_FRAMES must be a frame count")
+                })
+                .unwrap_or(0),
+            frames_held: 0,
+        }
+    }
+}
+
+/// Moves the camera a fixed amount per frame before a `--screenshot` capture,
+/// putting deterministic frame-to-frame motion into the captured frame so
+/// temporal upscaling / motion vectors can be compared at identical poses.
+///
+/// Controlled via `VIEWER_SWEEP_SCREENSHOT=yaw:<degrees>` or `strafe:<units>`,
+/// `VIEWER_SWEEP_FRAMES` (default 60), and `VIEWER_SWEEP_HOLD_FRAMES` (default 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenshotSweep {
+    motion: SweepMotion,
+    frames: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SweepMotion {
+    /// Radians of yaw per frame.
+    Yaw(f32),
+    /// World units along the camera's right vector per frame.
+    Strafe(f32),
+}
+
+/// Frames of motion before the capture when `VIEWER_SWEEP_FRAMES` is unset.
+const DEFAULT_SWEEP_FRAMES: u32 = 60;
+
+impl ScreenshotSweep {
+    fn from_env() -> Option<Self> {
+        let spec = std::env::var("VIEWER_SWEEP_SCREENSHOT").ok()?;
+        let frames = std::env::var("VIEWER_SWEEP_FRAMES")
+            .ok()
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("VIEWER_SWEEP_FRAMES must be a frame count")
+            })
+            .unwrap_or(DEFAULT_SWEEP_FRAMES);
+        Some(Self::parse(&spec, frames).unwrap_or_else(|| {
+            panic!("VIEWER_SWEEP_SCREENSHOT must be yaw:<degrees> or strafe:<units>, got {spec}")
+        }))
+    }
+
+    fn parse(spec: &str, frames: u32) -> Option<Self> {
+        let (kind, amount) = spec.split_once(':')?;
+        let amount: f32 = amount.parse().ok()?;
+        let motion = match kind {
+            "yaw" => SweepMotion::Yaw(amount.to_radians()),
+            "strafe" => SweepMotion::Strafe(amount),
+            _ => return None,
+        };
+        Some(Self { motion, frames })
+    }
+
+    fn step(&self, transform: &mut Transform, fly_camera: &mut FlyCamera) {
+        match self.motion {
+            SweepMotion::Yaw(radians) => {
+                fly_camera.yaw += radians;
+                transform.rotation = crate::fly_camera_rotation(fly_camera.yaw, fly_camera.pitch);
+            }
+            SweepMotion::Strafe(units) => {
+                let right = transform.rotation * Vec3::X;
+                transform.translation += right * units;
+            }
+        }
+    }
+}
+
+fn settle_progress(
+    stats: &BillboardStats,
+    splat_active: Option<&crate::splat::SplatActive>,
+    splat_stats: Option<&crate::splat::SplatStats>,
+) -> (bool, bool) {
+    if splat_active.is_some_and(|active| active.0) {
+        if let Some(splat) = splat_stats {
+            return (
+                splat.resident_images > 0,
+                splat.resident_images > 0 && splat.loads_in_flight == 0,
+            );
+        }
+    }
+    (
+        stats.loaded > 0,
+        stats.loaded > 0 && stats.in_flight == 0 && stats.upload_queue == 0,
+    )
+}
+
+fn no_usable_sidecars(
+    splat_active: Option<&crate::splat::SplatActive>,
+    splat_stats: Option<&crate::splat::SplatStats>,
+) -> bool {
+    splat_active.is_some_and(|active| active.0)
+        && splat_stats.is_some_and(|splat| {
+            splat.resident_images == 0
+                && splat.loads_in_flight == 0
+                && splat.eligible_images > 0
+                && splat.images_without_sidecars >= splat.eligible_images
+        })
+}
+
 /// Starts the `--benchmark` run once the catalog has actually settled, and
 /// exits when its report is ready. Waiting for a quiet loader keeps the
 /// measurement about steady-state behaviour rather than about the initial
@@ -194,7 +431,9 @@ pub fn drive_headless_benchmark(
     mut headless: ResMut<HeadlessBenchmark>,
     mut controls: ResMut<BenchmarkControls>,
     stats: Res<BillboardStats>,
-    mut exit: EventWriter<AppExit>,
+    splat_active: Option<Res<crate::splat::SplatActive>>,
+    splat_stats: Option<Res<crate::splat::SplatStats>>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     if !headless.started {
         // `pending` never reaches zero on a real catalog: points behind the
@@ -204,14 +443,40 @@ pub fn drive_headless_benchmark(
         // Measuring from here means the run reflects steady-state flight
         // rather than the one-off initial fill.
         let waiting_since = *headless.waiting_since.get_or_insert_with(Instant::now);
-        let loader_quiet = stats.loaded > 0 && stats.in_flight == 0 && stats.upload_queue == 0;
+        let (anything_loaded, loader_quiet) =
+            settle_progress(&stats, splat_active.as_deref(), splat_stats.as_deref());
+        if no_usable_sidecars(splat_active.as_deref(), splat_stats.as_deref()) {
+            headless.missing_sidecar_frames += 1;
+            if headless.missing_sidecar_frames >= headless_settle_frames() {
+                eprintln!(
+                    "benchmark aborted: no usable .splat sidecars found for this catalog \
+                     ({} missing/unreadable); run splat_encode over the catalog first",
+                    splat_stats
+                        .as_deref()
+                        .map(|s| s.images_without_sidecars)
+                        .unwrap_or(0)
+                );
+                exit.write(AppExit::error());
+                return;
+            }
+        } else {
+            headless.missing_sidecar_frames = 0;
+        }
+        if !anything_loaded && waiting_since.elapsed() >= HEADLESS_SETTLE_TIMEOUT {
+            eprintln!(
+                "benchmark aborted: no catalog images loaded within {}s",
+                HEADLESS_SETTLE_TIMEOUT.as_secs()
+            );
+            exit.write(AppExit::error());
+            return;
+        }
         headless.quiet_frames = if loader_quiet {
             headless.quiet_frames + 1
         } else {
             0
         };
-        let settled = headless.quiet_frames >= HEADLESS_SETTLE_FRAMES;
-        let gave_up = stats.loaded > 0 && waiting_since.elapsed() >= HEADLESS_SETTLE_TIMEOUT;
+        let settled = headless.quiet_frames >= headless_settle_frames();
+        let gave_up = anything_loaded && waiting_since.elapsed() >= HEADLESS_SETTLE_TIMEOUT;
         if settled || gave_up {
             if gave_up && !settled {
                 headless.settled_before_start = false;
@@ -241,7 +506,7 @@ pub fn drive_headless_benchmark(
             Err(error) => eprintln!("benchmark report not written: {error}"),
         }
     }
-    exit.send(AppExit::Success);
+    exit.write(AppExit::Success);
 }
 
 struct ActiveRun {
@@ -295,6 +560,14 @@ struct PipelineAccumulator {
     /// every texture in memory, most of it behind the camera.
     visible_billboard_samples: u64,
     visible_textured_samples: u64,
+    /// Splat-renderer counters. Recorded only while Gaussian splats are active.
+    splat_frames: u64,
+    splat_visible_samples: u64,
+    splat_active_gaussians: u64,
+    peak_resident_splats: usize,
+    peak_resident_gaussians: u32,
+    splat_gaussian_capacity: u32,
+    splat_images_without_sidecars: usize,
     /// Final reading of the loader's cumulative tile-encode split. Cumulative
     /// since the catalog loaded, so the run's total is the last value seen
     /// rather than a sum over frames.
@@ -389,6 +662,8 @@ pub fn run_benchmark(
     time: Res<Time<Real>>,
     diagnostics: Res<DiagnosticsStore>,
     stats: Res<BillboardStats>,
+    splat_active: Option<Res<crate::splat::SplatActive>>,
+    splat_stats: Option<Res<crate::splat::SplatStats>>,
     billboard_controls: Res<BillboardControls>,
     navigation: Res<NavigationSettings>,
     scene: Res<ExplorerScene>,
@@ -404,6 +679,11 @@ pub fn run_benchmark(
     };
 
     sample_frame(active, &probe, &time, &diagnostics, &stats);
+    if active.frames_seen > BENCHMARK_WARMUP_FRAMES && splat_active.is_some_and(|active| active.0) {
+        if let Some(splat_stats) = splat_stats.as_deref() {
+            sample_splats(&mut active.pipeline, splat_stats);
+        }
+    }
 
     let elapsed = active.started.elapsed();
     controls.progress = (elapsed.as_secs_f32() / active.duration.as_secs_f32()).clamp(0.0, 1.0);
@@ -418,7 +698,7 @@ pub fn run_benchmark(
         &billboard_controls,
         &navigation,
         adapter.as_deref(),
-        camera.get_single().ok(),
+        camera.single().ok(),
     );
     controls.phase = BenchmarkPhase::Complete;
     controls.progress = 1.0;
@@ -506,14 +786,16 @@ fn sample_frame(
 }
 
 fn sample_hardware(hardware: &mut HardwareAccumulator, diagnostics: &DiagnosticsStore) {
-    if let Some(cpu) =
-        hardware.take_new_measurement(diagnostics, &SystemInformationDiagnosticsPlugin::CPU_USAGE)
-    {
+    if let Some(cpu) = hardware.take_new_measurement(
+        diagnostics,
+        &SystemInformationDiagnosticsPlugin::PROCESS_CPU_USAGE,
+    ) {
         hardware.cpu_samples.push(cpu);
     }
-    if let Some(memory) =
-        hardware.take_new_measurement(diagnostics, &SystemInformationDiagnosticsPlugin::MEM_USAGE)
-    {
+    if let Some(memory) = hardware.take_new_measurement(
+        diagnostics,
+        &SystemInformationDiagnosticsPlugin::PROCESS_MEM_USAGE,
+    ) {
         hardware.memory_samples.push(memory);
     }
     // Render-pass timings arrive as one diagnostic per pass. Their names are
@@ -619,11 +901,22 @@ fn finish_run(
             cache_churn.discarded_decodes,
         )
     };
+    let coverage_line = if pipeline.splat_frames > 0 {
+        let frames = pipeline.splat_frames.max(1) as f64;
+        format!(
+            "         {} of {:.0} in-view splat images resident, {:.1}M gaussians/frame",
+            pipeline.peak_resident_splats,
+            pipeline.splat_visible_samples as f64 / frames,
+            pipeline.splat_active_gaussians as f64 / frames / 1.0e6,
+        )
+    } else {
+        format!(
+            "         {:.0}% of {mean_visible:.0} in-view points textured{encode_line}{churn_line}",
+            visible_quality * 100.0
+        )
+    };
     let summary = format!(
-        "{fps:.0} fps  p95 {p95:.1} ms  p99 {p99:.1} ms
-\n         {:.0}% of {mean_visible:.0} in-view points textured{encode_line}{churn_line}
-\n         {bottleneck}",
-        visible_quality * 100.0
+        "{fps:.0} fps  p95 {p95:.1} ms  p99 {p99:.1} ms\n\n{coverage_line}\n\n         {bottleneck}"
     );
 
     let json = json!({
@@ -696,6 +989,7 @@ fn finish_run(
             },
         },
         "surface_encoding": surface_encoding_json(pipeline),
+        "splat": splat_json(pipeline),
         "worst_frames": active.worst_frames.iter().map(|frame| json!({
             "frame_ms": frame.frame_ms,
             "elapsed_seconds": frame.elapsed_seconds,
@@ -737,6 +1031,9 @@ fn diagnose_bottleneck(
     sampled_frames: usize,
     controls: &BillboardControls,
 ) -> &'static str {
+    if pipeline.splat_frames > 0 {
+        return diagnose_splat_bottleneck(pipeline, stages);
+    }
     let starved = pipeline.starved_frames as f64 / sampled_frames as f64;
     let busy = pipeline.decode_worker_busy_frames as f64 / sampled_frames as f64;
     let idle = pipeline.idle_frames as f64 / sampled_frames as f64;
@@ -840,6 +1137,58 @@ fn visible_coverage_fraction(pipeline: &PipelineAccumulator) -> f64 {
         return 0.0;
     }
     pipeline.visible_textured_samples as f64 / pipeline.visible_billboard_samples as f64
+}
+
+/// The splat renderer's own verdict.
+fn diagnose_splat_bottleneck(
+    pipeline: &PipelineAccumulator,
+    stages: &[BenchmarkStageRow],
+) -> &'static str {
+    let mean_visible = pipeline.splat_visible_samples as f64 / pipeline.splat_frames.max(1) as f64;
+    if pipeline.splat_images_without_sidecars > 0 && pipeline.peak_resident_splats == 0 {
+        return "no sidecars: run splat_encode over this catalog first";
+    }
+    if mean_visible < 1.0 {
+        return "INVALID: no splat images were in view; re-run pointing into the catalog";
+    }
+    if pipeline.peak_resident_gaussians >= pipeline.splat_gaussian_capacity {
+        return "gaussian budget: the buffer is full, so images evict each other";
+    }
+    if let Some(dominant) = stages.first() {
+        if dominant.share >= 0.30 {
+            return "main-thread stage: see the stage breakdown below";
+        }
+    }
+    "GPU: frame time is the splat passes themselves"
+}
+
+/// Records one frame of splat-renderer counters.
+fn sample_splats(pipeline: &mut PipelineAccumulator, stats: &crate::splat::SplatStats) {
+    pipeline.splat_frames += 1;
+    pipeline.splat_visible_samples += stats.visible_billboards as u64;
+    pipeline.splat_active_gaussians += stats.active_gaussians;
+    pipeline.peak_resident_splats = pipeline.peak_resident_splats.max(stats.resident_images);
+    pipeline.peak_resident_gaussians = pipeline
+        .peak_resident_gaussians
+        .max(stats.resident_gaussians);
+    pipeline.splat_gaussian_capacity = stats.gaussian_capacity;
+    pipeline.splat_images_without_sidecars = stats.images_without_sidecars;
+}
+
+fn splat_json(pipeline: &PipelineAccumulator) -> Value {
+    if pipeline.splat_frames == 0 {
+        return Value::Null;
+    }
+    let frames = pipeline.splat_frames as f64;
+    json!({
+        "frames": pipeline.splat_frames,
+        "peak_resident_images": pipeline.peak_resident_splats,
+        "mean_visible_billboards": pipeline.splat_visible_samples as f64 / frames,
+        "mean_active_gaussians": pipeline.splat_active_gaussians as f64 / frames,
+        "peak_resident_gaussians": pipeline.peak_resident_gaussians,
+        "gaussian_capacity": pipeline.splat_gaussian_capacity,
+        "images_without_sidecars": pipeline.splat_images_without_sidecars,
+    })
 }
 
 fn upload_rate_mib(pipeline: &PipelineAccumulator, duration: Duration) -> f64 {
@@ -1080,5 +1429,88 @@ mod tests {
         assert_eq!(summary["peak"], json!(30.0));
         assert_eq!(summary["median"], json!(20.0));
         assert_eq!(summary["samples"], json!(3));
+    }
+
+    #[test]
+    fn screenshot_sweep_parses_yaw_and_strafe_specs() {
+        assert_eq!(
+            ScreenshotSweep::parse("yaw:0.5", 45),
+            Some(ScreenshotSweep {
+                motion: SweepMotion::Yaw(0.5_f32.to_radians()),
+                frames: 45,
+            })
+        );
+        assert_eq!(
+            ScreenshotSweep::parse("strafe:-0.2", 30),
+            Some(ScreenshotSweep {
+                motion: SweepMotion::Strafe(-0.2),
+                frames: 30,
+            })
+        );
+        assert_eq!(ScreenshotSweep::parse("roll:1.0", 10), None);
+    }
+
+    #[test]
+    fn settle_progress_tracks_whichever_renderer_is_active() {
+        let billboards = BillboardStats {
+            loaded: 5,
+            in_flight: 0,
+            upload_queue: 0,
+            ..Default::default()
+        };
+        let splats = crate::splat::SplatStats {
+            resident_images: 0,
+            loads_in_flight: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            settle_progress(
+                &billboards,
+                Some(&crate::splat::SplatActive(false)),
+                Some(&splats),
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            settle_progress(
+                &billboards,
+                Some(&crate::splat::SplatActive(true)),
+                Some(&splats),
+            ),
+            (false, false)
+        );
+        assert!(!no_usable_sidecars(
+            Some(&crate::splat::SplatActive(true)),
+            Some(&splats),
+        ));
+        let partial_missing = crate::splat::SplatStats {
+            resident_images: 0,
+            loads_in_flight: 0,
+            eligible_images: 50,
+            images_without_sidecars: 24,
+            ..Default::default()
+        };
+        assert!(
+            !no_usable_sidecars(
+                Some(&crate::splat::SplatActive(true)),
+                Some(&partial_missing),
+            ),
+            "must not abort while untried eligible sidecars still await scheduling"
+        );
+        let all_missing = crate::splat::SplatStats {
+            resident_images: 0,
+            loads_in_flight: 0,
+            eligible_images: 12,
+            images_without_sidecars: 12,
+            ..Default::default()
+        };
+        assert!(no_usable_sidecars(
+            Some(&crate::splat::SplatActive(true)),
+            Some(&all_missing),
+        ));
+        assert!(!no_usable_sidecars(
+            Some(&crate::splat::SplatActive(false)),
+            Some(&all_missing),
+        ));
     }
 }

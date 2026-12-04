@@ -2,15 +2,12 @@ use std::{env, fs, path::PathBuf};
 
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use bevy::{
+    asset::RenderAssetUsages,
+    camera::{visibility::RenderLayers, RenderTarget},
     math::primitives::{Cuboid, Cylinder, Rectangle},
+    mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    render::{
-        camera::RenderTarget,
-        mesh::{Indices, PrimitiveTopology},
-        render_asset::RenderAssetUsages,
-        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
-        view::RenderLayers,
-    },
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     sprite::Anchor,
     window::PrimaryWindow,
 };
@@ -226,9 +223,9 @@ pub fn spawn_axis_gizmo_3d(
         Sprite {
             image: gizmo_target.clone(),
             custom_size: Some(Vec2::splat(GIZMO_CANVAS_MAX)),
-            anchor: Anchor::BottomLeft,
             ..default()
         },
+        Anchor::BOTTOM_LEFT,
         Transform::from_xyz(0.0, 0.0, GIZMO_CANVAS_Z),
         Visibility::Visible,
         RenderLayers::layer(PRESENTATION_RENDER_LAYER),
@@ -338,9 +335,9 @@ pub fn spawn_axis_gizmo_3d(
         Camera {
             order: -1,
             clear_color: ClearColorConfig::Custom(Color::NONE),
-            target: RenderTarget::Image(gizmo_target),
             ..default()
         },
+        RenderTarget::Image(gizmo_target.into()),
         Projection::from(PerspectiveProjection {
             fov: GIZMO_CAMERA_FOV_DEGREES.to_radians(),
             ..default()
@@ -495,7 +492,7 @@ pub fn update_axis_gizmo_viewport(
     mut canvases: Query<(&mut Sprite, &mut Transform, &mut Visibility), With<AxisGizmoCanvas>>,
 ) {
     let layout = windows
-        .get_single()
+        .single()
         .ok()
         .filter(|_| !hud.hidden)
         .and_then(|window| axis_gizmo_canvas_layout(window.resolution.size()));
@@ -513,7 +510,7 @@ pub fn update_axis_gizmo_viewport(
         camera.is_active = true;
     }
     let window_size = windows
-        .get_single()
+        .single()
         .map(|window| window.resolution.size())
         .unwrap_or(Vec2::ZERO);
     for (mut sprite, mut transform, mut visibility) in &mut canvases {
@@ -527,10 +524,10 @@ pub fn sync_axis_gizmo_camera(
     main_camera: Query<&Transform, (With<FlyCamera>, Without<AxisGizmoCamera>)>,
     mut gizmo_camera: Query<&mut Transform, With<AxisGizmoCamera>>,
 ) {
-    let Ok(main_transform) = main_camera.get_single() else {
+    let Ok(main_transform) = main_camera.single() else {
         return;
     };
-    let Ok(mut gizmo_transform) = gizmo_camera.get_single_mut() else {
+    let Ok(mut gizmo_transform) = gizmo_camera.single_mut() else {
         return;
     };
 
@@ -543,7 +540,7 @@ pub fn sync_axis_gizmo_labels(
     camera: Query<&Transform, (With<AxisGizmoCamera>, Without<AxisGizmoLabel>)>,
     mut labels: Query<(&AxisGizmoLabel, &mut Transform)>,
 ) {
-    let Ok(camera_transform) = camera.get_single() else {
+    let Ok(camera_transform) = camera.single() else {
         return;
     };
     let camera_backward = camera_transform.rotation.mul_vec3(Vec3::Z);
@@ -688,9 +685,9 @@ fn gizmo_cursor_ray(
     windows: &Query<&Window, With<PrimaryWindow>>,
     camera: &Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
 ) -> Option<Ray3d> {
-    let window = windows.get_single().ok()?;
+    let window = windows.single().ok()?;
     let cursor_position = window.cursor_position()?;
-    let (camera, camera_transform) = camera.get_single().ok()?;
+    let (camera, camera_transform) = camera.single().ok()?;
     if !camera.is_active {
         return None;
     }
@@ -1741,7 +1738,7 @@ mod tests {
     #[test]
     fn cursor_inside_canvas_maps_to_gizmo_texture() {
         let window = Window {
-            resolution: (1600.0, 1000.0).into(),
+            resolution: (1600u32, 1000u32).into(),
             ..default()
         };
 
@@ -1753,7 +1750,7 @@ mod tests {
     }
 
     fn mesh_positions(mesh: &Mesh) -> Vec<Vec3> {
-        let Some(bevy::render::mesh::VertexAttributeValues::Float32x3(positions)) =
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)
         else {
             panic!("expected float32x3 position attribute");

@@ -1,20 +1,24 @@
 use anyhow::{bail, Context, Result};
-use bevy::core::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::Rectangle;
 use bevy::prelude::*;
 use bevy::render::{
-    camera::RenderTarget,
-    render_asset::{RenderAssetBytesPerFrame, RenderAssetUsages},
+    render_asset::RenderAssetBytesPerFrame,
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     renderer::RenderDevice,
-    settings::{Backends, WgpuSettings},
-    view::RenderLayers,
+    settings::Backends,
+    view::Hdr,
     RenderPlugin,
 };
-use bevy::sprite::AlphaMode2d;
-use bevy::window::{CursorGrabMode, PrimaryWindow, WindowResizeConstraints};
+use bevy::sprite_render::AlphaMode2d;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResizeConstraints};
 use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::{
@@ -22,18 +26,19 @@ use spatial_viewer_ui::{
     handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
     handle_control_buttons, handle_control_dropdown_scroll, handle_control_keyboard,
     handle_controls_sheet_buttons, handle_debug_buttons, handle_edit_buttons,
-    handle_folder_buttons, handle_navigation_buttons, handle_pause_menu_buttons,
-    handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
-    handle_search_buttons, handle_start_menu_buttons, handle_text_entry_keyboard,
-    handle_window_picker_buttons, navigation_status, rebuild_control_widgets,
-    scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
+    handle_experimental_buttons, handle_folder_buttons, handle_navigation_buttons,
+    handle_pause_menu_buttons, handle_performance_buttons, handle_resolution_buttons,
+    handle_score_buttons, handle_search_buttons, handle_start_menu_buttons,
+    handle_text_entry_keyboard, handle_window_picker_buttons, navigation_status,
+    rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box,
+    spawn_viewer_ui, toggle_hud, update_animation_button_colors, update_animation_panels,
+    update_animation_text, update_audio_text, update_billboard_button_colors,
+    update_billboard_panels, update_billboard_text, update_control_button_colors,
+    update_control_input_state, update_control_panels, update_control_text, update_controls_sheet,
     update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
-    update_debug_text, update_edit_button_colors, update_folder_button_colors,
-    update_folder_panels, update_folder_text, update_hud_panels, update_navigation_button_colors,
+    update_debug_text, update_edit_button_colors, update_experimental_button_colors,
+    update_experimental_text, update_folder_button_colors, update_folder_panels,
+    update_folder_text, update_hud_panels, update_navigation_button_colors,
     update_navigation_panels, update_navigation_text, update_pause_button_colors,
     update_pause_panels, update_perf_graph_bars, update_performance_button_colors,
     update_performance_panels, update_performance_text, update_rename_prompt,
@@ -45,11 +50,12 @@ use spatial_viewer_ui::{
     Action, AnimationSettings, AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls,
     BillboardFacingAxis, BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin,
     ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
-    DebugSettings, DownloadSettings, EditControls, FolderControls, HudVisibility, LookCrosshair,
-    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
-    PlaybackSettings, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
-    SessionHudState, StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
-    ViewerNotices,
+    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
+    ExperimentalTonemapping, FolderControls, HudVisibility, LookCrosshair, NavigationRequest,
+    NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
+    RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox, SessionHudState,
+    StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 mod arrangement_history;
@@ -82,6 +88,7 @@ mod point_cloud;
 mod scores;
 mod search;
 mod session_stream;
+mod splat;
 mod stream_relay;
 mod trajectories;
 mod video_controls;
@@ -113,7 +120,7 @@ use catalog_load::{
     CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
 };
 use catalog_session::{load_last_catalog_roots, load_last_url_catalogs};
-use cli::ViewerArgs;
+use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
 use decode_budget::DecodeBudget;
 use fit_view::{fit_selection_to_view, fly_camera_to_fit, CameraFlight};
@@ -131,7 +138,7 @@ use image_loading::{
     publish_image_loading_stats, receive_image_loads, schedule_image_loads,
     spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
     BillboardAxisLabels, BillboardLabelFont, BillboardPoint, BillboardWorldSize, ImageLoadingState,
-    MediaBillboard, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+    MediaBillboard, PreparedPendingIndex, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use manual_spacing::{
     forget_vanished_placeables, handle_selection_and_drag, select_everything_shown,
@@ -263,6 +270,8 @@ fn media_decode_task_pool_options(decode_budget: usize) -> TaskPoolOptions {
             max_threads: decode_threads,
             // Ignored once min and max agree, but must stay in range.
             percent: 1.0,
+            on_thread_spawn: None,
+            on_thread_destroy: None,
         },
         ..default()
     }
@@ -320,8 +329,8 @@ type FlyCameraTransformQuery<'w, 's> =
 struct FlyCameraInput<'w, 's> {
     time: Res<'w, Time>,
     controls: ControlInput<'w>,
-    mouse_motion: EventReader<'w, 's, MouseMotion>,
-    mouse_wheel: EventReader<'w, 's, MouseWheel>,
+    mouse_motion: MessageReader<'w, 's, MouseMotion>,
+    mouse_wheel: MessageReader<'w, 's, MouseWheel>,
 }
 
 type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, With<FlyCamera>>;
@@ -449,7 +458,7 @@ fn main() -> Result<()> {
     // Loaded before the UI starts, so the settings screen opens on the
     // remembered values. Benchmark and harness runs neither follow nor
     // change the user's settings.
-    let settings = if measuring {
+    let mut settings = if measuring {
         media_settings::LoadedSettings {
             media: MediaSettings::in_memory(),
             playback: PlaybackSettings::default(),
@@ -461,7 +470,82 @@ fn main() -> Result<()> {
     } else {
         MediaSettings::load()
     };
+
+    // Create the render device before `DefaultPlugins` so NGX Vulkan instance
+    // and device extensions are registered when compiled with `--features dlss`.
+    let (render_creation, dlss_capability) =
+        splat::dlss::create_render_device(preferred_render_backends());
+
+    let splat_quality = args
+        .splat_quality
+        .unwrap_or_else(|| settings.media.splat_quality());
+    if args.splat_quality.is_some() && !measuring {
+        settings.media.set_splat_quality(splat_quality);
+    }
+    let gaussian_splats = args.renderer == RendererKind::Splats;
+    // Billboards only upscale via the whole-view HDR path; auto-enable HDR
+    // (ungraded by default) when `--dlss` is passed on the default renderer.
+    let hdr = args.hdr || (args.dlss.is_enabled() && !gaussian_splats);
+    let tonemapping = match args.tonemapping {
+        Some(curve) => curve,
+        None if args.hdr => ExperimentalTonemapping::TonyMcMapface,
+        None => ExperimentalTonemapping::None,
+    };
+    let experimental_settings = ExperimentalSettings {
+        gaussian_splats,
+        splat_quality,
+        splat_gaussians_per_pixel: args.splat_lod.unwrap_or(DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL),
+        splat_fill_radius: args.splat_fill_radius.unwrap_or(DEFAULT_SPLAT_FILL_RADIUS),
+        splat_jitter: args.splat_jitter.unwrap_or(true),
+        splat_history_blend_override: args.splat_history_blend,
+        splat_budget_mib: args.splat_budget_mib,
+        dlss_quality: args.dlss,
+        dlss_feature: args.dlss_feature,
+        hdr,
+        tonemapping,
+        status: ExperimentalStatus {
+            dlss_compiled: dlss_capability.compiled,
+            dlss_sr_supported: dlss_capability.super_resolution,
+            dlss_rr_supported: dlss_capability.ray_reconstruction,
+            dlss_unavailable_reason: dlss_capability.unavailable_reason.clone(),
+            ..default()
+        },
+    };
+
+    let mut startup_notices = ViewerNotices::default();
+    if args.dlss.is_enabled() && !dlss_capability.super_resolution {
+        let reason = experimental_settings.dlss_unavailable_message();
+        let message = format!(
+            "DLSS '{}' requested, but unavailable: {reason}",
+            args.dlss.label()
+        );
+        eprintln!("{message}");
+        startup_notices.post(message);
+    } else if let Some(note) = experimental_settings.effective_dlss().fallback_note {
+        eprintln!("{note}");
+        startup_notices.post(note);
+    }
+    if gaussian_splats {
+        println!(
+            "Renderer: experimental Gaussian splats ({} MiB budget, {} ({} passes), LOD {:.1}/px)",
+            experimental_settings.splat_budget_mib,
+            experimental_settings.splat_quality.label(),
+            experimental_settings.splat_quality.pass_count(),
+            experimental_settings.splat_gaussians_per_pixel,
+        );
+    }
+
+    let mut splat_settings =
+        splat::SplatSettings::default().with_budget_mib(experimental_settings.splat_budget_mib);
+    apply_experimental_to_splat_settings(&experimental_settings, &mut splat_settings);
+
+    if let Some(path) = args.screenshot.clone() {
+        app.insert_resource(benchmark::HeadlessScreenshot::new(path));
+    }
+
     app.insert_resource(ClearColor(Color::srgb(0.025, 0.027, 0.032)))
+        .insert_resource(dlss_capability)
+        .insert_resource(experimental_settings)
         .insert_resource(settings.audio)
         .insert_resource(settings.playback)
         .insert_resource(settings.animations)
@@ -496,7 +580,7 @@ fn main() -> Result<()> {
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
         .init_resource::<WithheldPlaceholders>()
-        .add_event::<FolderCommand>()
+        .add_message::<FolderCommand>()
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()
@@ -526,13 +610,13 @@ fn main() -> Result<()> {
         .init_resource::<ScoreRimAssets>()
         .insert_resource(FolderControls::with_display(arrangements.folder_display()))
         .insert_resource(arrangements)
-        .add_event::<WorldRightClick>()
+        .add_message::<WorldRightClick>()
         .init_resource::<BillboardMenuTarget>()
         .init_non_send_resource::<ClipboardHandle>()
         .add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default())
         .init_resource::<SelectionState>()
-        .init_resource::<ViewerNotices>()
-        .add_event::<PlaceableMoved>()
+        .insert_resource(startup_notices)
+        .add_message::<PlaceableMoved>()
         .init_resource::<SelectionHighlights>()
         .init_resource::<ImagePointIndex>()
         // Overwritten by setup_scene once the render device is known; present
@@ -552,7 +636,7 @@ fn main() -> Result<()> {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Mixed Media Spatial Renderer".to_owned(),
-                        resolution: (1600.0, 1000.0).into(),
+                        resolution: (1600u32, 1000u32).into(),
                         resize_constraints: WindowResizeConstraints {
                             min_width: MIN_WINDOW_WIDTH,
                             min_height: MIN_WINDOW_HEIGHT,
@@ -563,24 +647,14 @@ fn main() -> Result<()> {
                     ..default()
                 })
                 .set(RenderPlugin {
-                    render_creation: WgpuSettings {
-                        backends: Some(preferred_render_backends()),
-                        // NOTE: TEXTURE_COMPRESSION_BC is deliberately NOT
-                        // requested here even though billboard textures use
-                        // it. Bevy ORs `features` into the device request
-                        // unconditionally and unwraps the result, so naming
-                        // a feature the adapter lacks is a hard panic at
-                        // startup rather than the RGBA8 fallback we want.
-                        // Bevy's default `Functionality` priority already
-                        // enables every feature the adapter reports; the
-                        // fallback decision is made from the negotiated
-                        // device in `detect_billboard_texture_format`.
-                        ..default()
-                    }
-                    .into(),
+                    render_creation,
                     ..default()
                 }),
         )
+        .add_plugins(splat::SplatPlugin {
+            settings: splat_settings,
+            initially_active: gaussian_splats,
+        })
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -627,13 +701,13 @@ fn main() -> Result<()> {
         // consistent picture of whether the pointer belongs to the UI.
         .add_systems(
             PreUpdate,
-            update_ui_input_capture.after(bevy::ui::UiSystem::Focus),
+            update_ui_input_capture.after(bevy::ui::UiSystems::Focus),
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
         .add_systems(
             PreUpdate,
-            update_control_input_state.after(bevy::input::InputSystem),
+            update_control_input_state.after(bevy::input::InputSystems),
         )
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
@@ -665,7 +739,7 @@ fn main() -> Result<()> {
                     (handle_pause_menu_buttons, handle_window_picker_buttons),
                     handle_resolution_buttons,
                     handle_audio_buttons,
-                    handle_animation_buttons,
+                    (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (apply_url_typing, handle_start_menu_buttons).chain(),
                     (
@@ -764,6 +838,12 @@ fn main() -> Result<()> {
                         .chain(),
                     (
                         performance::stamp_stage("ui_and_camera"),
+                        (
+                            sync_experimental_settings,
+                            sync_renderer_handoff,
+                            sync_scene_camera_experimental_pipeline,
+                        )
+                            .chain(),
                         receive_media_probes,
                         (
                             apply_session_gpu_policy,
@@ -771,13 +851,17 @@ fn main() -> Result<()> {
                                 !loading.uploads_paused()
                             }),
                             performance::stamp_stage("video_frames"),
-                            schedule_image_loads,
+                            schedule_image_loads.run_if(billboards_active),
                         )
                             .chain(),
                         performance::stamp_stage("schedule_image_loads"),
                         // Launching right after the spawn, so a revealed
                         // image never draws a frame at its final place.
-                        (receive_image_loads, launch_revealed_images).chain(),
+                        (
+                            receive_image_loads.run_if(billboards_active),
+                            launch_revealed_images,
+                        )
+                            .chain(),
                         performance::stamp_stage("receive_image_loads"),
                         publish_image_loading_stats,
                         (
@@ -830,6 +914,8 @@ fn main() -> Result<()> {
                         )
                             .chain()
                             .run_if(resource_exists::<benchmark::HeadlessBenchmark>),
+                        benchmark::drive_headless_screenshot
+                            .run_if(resource_exists::<benchmark::HeadlessScreenshot>),
                     )
                         .chain(),
                 )
@@ -840,6 +926,12 @@ fn main() -> Result<()> {
                 // capture state is settled: the key that ends a capture or an
                 // edit must not also reach the world or the pause menu.
                 .after(poll_session_stream),
+        )
+        .configure_sets(
+            Update,
+            splat::SplatUpdateSet
+                .after(sync_scene_camera_experimental_pipeline)
+                .before(apply_point_cloud_edits),
         )
         .add_systems(
             Update,
@@ -854,6 +946,7 @@ fn main() -> Result<()> {
                 update_resolution_text,
                 update_audio_text,
                 update_animation_text,
+                update_experimental_text,
                 update_start_text,
                 update_window_picker_text,
                 update_viewer_notices,
@@ -908,6 +1001,7 @@ fn main() -> Result<()> {
                 update_pause_button_colors,
                 update_resolution_button_colors,
                 update_animation_button_colors,
+                update_experimental_button_colors,
                 update_controls_sheet_colors,
                 update_start_button_colors,
                 update_window_picker_button_colors,
@@ -922,11 +1016,13 @@ fn main() -> Result<()> {
         )
         .add_systems(
             PostUpdate,
-            performance::stamp_stage("update_end").before(TransformSystem::TransformPropagate),
-        )
-        .run();
+            performance::stamp_stage("update_end").before(TransformSystems::Propagate),
+        );
 
-    Ok(())
+    match app.run() {
+        AppExit::Success => Ok(()),
+        AppExit::Error(code) => anyhow::bail!("viewer exited with error code {code}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,6 +1066,7 @@ fn detect_billboard_texture_encoding(device: Option<&RenderDevice>) -> Billboard
 fn setup_scene(
     mut commands: Commands,
     scene: Res<ExplorerScene>,
+    experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -994,11 +1091,11 @@ fn setup_scene(
     let billboard_mesh_handle = billboard_mesh.0.clone();
     let render_resolution = RenderResolutionSettings::default();
     let window_size = windows
-        .get_single()
+        .single()
         .map(|window| window.resolution.physical_size())
         .unwrap_or_else(|_| UVec2::new(1600, 1000));
     let window_logical_size = windows
-        .get_single()
+        .single()
         .map(|window| window.resolution.size())
         .unwrap_or_else(|_| Vec2::new(1600.0, 1000.0));
     let render_target_image = images.add(create_scene_render_target_image(
@@ -1139,22 +1236,25 @@ fn setup_scene(
         );
         initial_player_placement.positioned = true;
     }
-    commands.spawn((
-        Camera3d::default(),
-        Camera {
-            order: -2,
-            target: RenderTarget::Image(render_target_image),
-            ..default()
-        },
-        Projection::from(PerspectiveProjection {
-            near: 0.1,
-            far: scene_camera_far_plane(bounds.max_extent),
-            ..default()
-        }),
-        Msaa::Off,
-        camera_transform,
-        fly_camera,
-    ));
+    let scene_camera = commands
+        .spawn((
+            Camera3d::default(),
+            Camera {
+                order: -2,
+                ..default()
+            },
+            RenderTarget::Image(render_target_image.into()),
+            Projection::from(PerspectiveProjection {
+                near: 0.1,
+                far: scene_camera_far_plane(bounds.max_extent),
+                ..default()
+            }),
+            Msaa::Off,
+            camera_transform,
+            fly_camera,
+        ))
+        .id();
+    apply_experimental_camera_pipeline_on_spawn(&mut commands, scene_camera, &experimental);
 
     commands.spawn((
         DirectionalLight {
@@ -1307,6 +1407,464 @@ fn render_backends_from_comma_list(value: &str) -> Backends {
         })
 }
 
+fn bevy_tonemapping(curve: ExperimentalTonemapping) -> Tonemapping {
+    match curve {
+        ExperimentalTonemapping::None => Tonemapping::None,
+        ExperimentalTonemapping::TonyMcMapface => Tonemapping::TonyMcMapface,
+        ExperimentalTonemapping::Reinhard => Tonemapping::Reinhard,
+        ExperimentalTonemapping::ReinhardLuminance => Tonemapping::ReinhardLuminance,
+        ExperimentalTonemapping::AcesFitted => Tonemapping::AcesFitted,
+        ExperimentalTonemapping::AgX => Tonemapping::AgX,
+        ExperimentalTonemapping::SomewhatBoringDisplayTransform => {
+            Tonemapping::SomewhatBoringDisplayTransform
+        }
+        ExperimentalTonemapping::BlenderFilmic => Tonemapping::BlenderFilmic,
+    }
+}
+
+fn apply_experimental_to_splat_settings(
+    experimental: &ExperimentalSettings,
+    splat_settings: &mut splat::SplatSettings,
+) {
+    splat_settings.pass_count = experimental.splat_quality.pass_count();
+    splat_settings.gaussians_per_pixel = experimental.splat_gaussians_per_pixel;
+    splat_settings.fill_radius = experimental.splat_fill_radius as i32;
+    splat_settings.jitter = experimental.splat_jitter;
+    splat_settings.history_blend_override = experimental.splat_history_blend_override;
+}
+
+fn billboards_active(splat_active: Res<splat::SplatActive>) -> bool {
+    !splat_active.0
+}
+
+fn apply_experimental_camera_pipeline_on_spawn(
+    commands: &mut Commands,
+    scene_camera: Entity,
+    experimental: &ExperimentalSettings,
+) {
+    let effective = experimental.effective_dlss();
+    let want_hdr = experimental.hdr || effective.view_upscaling;
+    let mut entity = commands.entity(scene_camera);
+    if experimental.splats_active() {
+        entity.insert(splat::composite::SplatCompositeCamera);
+    }
+    if want_hdr {
+        entity.insert((Hdr, bevy_tonemapping(experimental.tonemapping)));
+    }
+    if effective.view_upscaling {
+        entity.insert((
+            splat::composite::ViewUpscalingCamera,
+            DepthPrepass,
+            MotionVectorPrepass,
+        ));
+    }
+}
+
+#[derive(SystemParam)]
+struct ExperimentalSyncInputs<'w, 's> {
+    splat_capability: Res<'w, splat::SplatCapability>,
+    splat_stats: Res<'w, splat::SplatStats>,
+    dlss_state: Res<'w, splat::dlss::DlssState>,
+    dlss_runtime_error: Res<'w, splat::dlss::DlssRuntimeError>,
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    render_resolution: Option<Res<'w, RenderResolutionSettings>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplatLimitDecision {
+    /// Requested pass count fits as-is.
+    Fits(u32),
+    /// Waiting for DLSS to negotiate a smaller render resolution (or fail)
+    /// before downgrading or disabling splats; GPU allocation still clamps or
+    /// skips safely on the transition frame.
+    DeferForDlss { transient_passes: Option<u32> },
+    /// Even after DLSS negotiation (or without DLSS), downgrade to a smaller
+    /// preset / pass count that fits the device ceiling.
+    Downgrade {
+        preset: spatial_viewer_ui::SplatQualityMode,
+        passes: u32,
+    },
+    /// Even 1 pass exceeds the device ceiling with no pending DLSS reduction.
+    DisableSplats,
+}
+
+fn evaluate_splat_storage_limit(
+    requested: spatial_viewer_ui::SplatQualityMode,
+    buffer_pixels: u64,
+    capability: &splat::SplatCapability,
+    dlss_negotiating: bool,
+) -> SplatLimitDecision {
+    let want_passes = requested.pass_count();
+    if !capability.probed
+        || capability.max_storage_buffer_binding_size == 0
+        || capability.max_buffer_size == 0
+    {
+        return SplatLimitDecision::Fits(want_passes);
+    }
+    match splat::pipeline::clamped_pass_count(
+        want_passes,
+        buffer_pixels,
+        capability.max_storage_buffer_binding_size,
+        capability.max_buffer_size,
+    ) {
+        None if dlss_negotiating => SplatLimitDecision::DeferForDlss {
+            transient_passes: None,
+        },
+        None => SplatLimitDecision::DisableSplats,
+        Some(max_passes) if max_passes < want_passes && dlss_negotiating => {
+            SplatLimitDecision::DeferForDlss {
+                transient_passes: Some(max_passes),
+            }
+        }
+        Some(max_passes) if max_passes < want_passes => {
+            let preset = spatial_viewer_ui::SplatQualityMode::ALL
+                .into_iter()
+                .rev()
+                .find(|mode| mode.pass_count() <= max_passes)
+                .unwrap_or(spatial_viewer_ui::SplatQualityMode::Performance);
+            SplatLimitDecision::Downgrade {
+                preset,
+                passes: preset.pass_count().min(max_passes),
+            }
+        }
+        Some(_) => SplatLimitDecision::Fits(want_passes),
+    }
+}
+
+/// Whether DLSS is still negotiating `desired_attempt` in the render world.
+///
+/// Only a failure or active result recorded for `desired_attempt` itself
+/// settles negotiation, so an earlier runtime error from a different output
+/// size, quality preset, model, or scope never cancels a fresh request.
+fn is_dlss_negotiating(
+    effective_active: bool,
+    desired_attempt: splat::dlss::DlssAttemptKey,
+    dlss_state: &splat::dlss::DlssState,
+    runtime_error: &splat::dlss::DlssRuntimeError,
+) -> bool {
+    effective_active
+        && !runtime_error.failed_for(desired_attempt)
+        && !dlss_state.matches_attempt(desired_attempt)
+}
+
+/// Bridges the UI's [`ExperimentalSettings`] with the live splat and DLSS
+/// render resources, and mirrors hardware support and runtime status back to
+/// the Experimental screen.
+fn sync_experimental_settings(
+    inputs: ExperimentalSyncInputs,
+    mut experimental: ResMut<ExperimentalSettings>,
+    mut splat_active: ResMut<splat::SplatActive>,
+    mut splat_settings: ResMut<splat::SplatSettings>,
+    mut dlss_config: ResMut<splat::dlss::DlssConfig>,
+    mut notices: ResMut<ViewerNotices>,
+    mut last_pass_clamp_notice: Local<Option<(spatial_viewer_ui::SplatQualityMode, UVec2, u32)>>,
+) {
+    let dlss_active = inputs
+        .dlss_state
+        .active
+        .map(|res| (res.render, res.upscaled, res.feature));
+
+    // Only write through `ResMut` when a status field actually changed so we do
+    // not needlessly trigger change detection every frame.
+    let status = &experimental.status;
+    let status_changed = status.splat_probed != inputs.splat_capability.probed
+        || status.splat_supported != inputs.splat_capability.supported
+        || status.splat_resident_images != inputs.splat_stats.resident_images
+        || status.splat_missing_sidecars != inputs.splat_stats.images_without_sidecars
+        || status.dlss_active != dlss_active
+        || status.dlss_runtime_error != inputs.dlss_runtime_error.message;
+    if status_changed {
+        let status = &mut experimental.status;
+        status.splat_probed = inputs.splat_capability.probed;
+        status.splat_supported = inputs.splat_capability.supported;
+        status.splat_resident_images = inputs.splat_stats.resident_images;
+        status.splat_missing_sidecars = inputs.splat_stats.images_without_sidecars;
+        status.dlss_active = dlss_active;
+        status.dlss_runtime_error = inputs.dlss_runtime_error.message.clone();
+    }
+
+    if inputs.splat_capability.probed
+        && !inputs.splat_capability.supported
+        && experimental.gaussian_splats
+    {
+        experimental.gaussian_splats = false;
+        notices.post(
+            "Gaussian splats require GPU 64-bit atomic min/max support; staying on billboards.",
+        );
+    }
+
+    let mut want_splats = experimental.splats_active();
+    let window_size = inputs
+        .windows
+        .single()
+        .map(|window| window.resolution.physical_size())
+        .unwrap_or(UVec2::new(1600, 1000));
+    let target_size = inputs
+        .render_resolution
+        .as_deref()
+        .map(|settings| settings.target_size(window_size))
+        .unwrap_or(window_size);
+
+    let effective_before_limit = experimental.effective_dlss();
+    let desired_attempt = splat::dlss::DlssAttemptKey {
+        quality: effective_before_limit.quality,
+        feature: effective_before_limit.feature,
+        output_size: target_size,
+        view_upscaling: effective_before_limit.view_upscaling,
+    };
+    let dlss_negotiating = is_dlss_negotiating(
+        effective_before_limit.is_active(),
+        desired_attempt,
+        &inputs.dlss_state,
+        &inputs.dlss_runtime_error,
+    );
+
+    let mut want_passes = experimental.splat_quality.pass_count();
+    if want_splats {
+        let render_size = inputs.dlss_state.render_size(target_size);
+        let buffer_size = render_size * splat_settings.supersampling_factor.max(1);
+        let buffer_pixels = u64::from(buffer_size.x) * u64::from(buffer_size.y);
+        match evaluate_splat_storage_limit(
+            experimental.splat_quality,
+            buffer_pixels,
+            &inputs.splat_capability,
+            dlss_negotiating,
+        ) {
+            SplatLimitDecision::Fits(passes) => {
+                want_passes = passes;
+            }
+            SplatLimitDecision::DeferForDlss { transient_passes } => {
+                if let Some(passes) = transient_passes {
+                    want_passes = passes;
+                }
+            }
+            SplatLimitDecision::Downgrade { preset, passes } => {
+                let requested = experimental.splat_quality;
+                experimental.splat_quality = preset;
+                want_passes = passes;
+                let notice_key = (requested, buffer_size, passes);
+                if *last_pass_clamp_notice != Some(notice_key) {
+                    *last_pass_clamp_notice = Some(notice_key);
+                    notices.post(format!(
+                        "Splat quality {} ({} passes) exceeds this GPU's storage buffer limit at {}x{}; using {} passes.",
+                        requested.label(),
+                        requested.pass_count(),
+                        buffer_size.x,
+                        buffer_size.y,
+                        passes,
+                    ));
+                }
+            }
+            SplatLimitDecision::DisableSplats => {
+                let requested = experimental.splat_quality;
+                experimental.gaussian_splats = false;
+                want_splats = false;
+                let notice_key = (requested, buffer_size, 0);
+                if *last_pass_clamp_notice != Some(notice_key) {
+                    *last_pass_clamp_notice = Some(notice_key);
+                    notices.post(format!(
+                        "Gaussian splats exceed this GPU's storage buffer limit even at 1 pass \
+                         for {}x{}; falling back to billboards.",
+                        buffer_size.x, buffer_size.y,
+                    ));
+                }
+            }
+        }
+    }
+
+    if splat_active.0 != want_splats {
+        splat_active.0 = want_splats;
+    }
+
+    let want_fill = experimental.splat_fill_radius as i32;
+    if splat_settings.pass_count != want_passes
+        || splat_settings.gaussians_per_pixel != experimental.splat_gaussians_per_pixel
+        || splat_settings.fill_radius != want_fill
+        || splat_settings.jitter != experimental.splat_jitter
+        || splat_settings.history_blend_override != experimental.splat_history_blend_override
+    {
+        apply_experimental_to_splat_settings(&experimental, &mut splat_settings);
+        splat_settings.pass_count = want_passes;
+    }
+
+    let effective = experimental.effective_dlss();
+    let next_frame = if want_splats || effective.is_active() {
+        dlss_config.frame.wrapping_add(1)
+    } else {
+        dlss_config.frame
+    };
+    let next_config = splat::dlss::DlssConfig {
+        quality: effective.quality,
+        feature: effective.feature,
+        output_size: target_size,
+        view_upscaling: effective.view_upscaling,
+        jitter: experimental.splat_jitter,
+        frame: next_frame,
+    };
+    if dlss_config.quality != next_config.quality
+        || dlss_config.feature != next_config.feature
+        || dlss_config.output_size != next_config.output_size
+        || dlss_config.view_upscaling != next_config.view_upscaling
+        || dlss_config.jitter != next_config.jitter
+        || dlss_config.frame != next_config.frame
+    {
+        *dlss_config = next_config;
+    }
+}
+
+#[derive(SystemParam)]
+struct RendererHandoffParams<'w, 's> {
+    commands: Commands<'w, 's>,
+    scene: Res<'w, ExplorerScene>,
+    billboard_controls: Res<'w, BillboardControls>,
+    billboards: BillboardEntitiesQuery<'w, 's>,
+    loading_state: ResMut<'w, ImageLoadingState>,
+    images: ResMut<'w, Assets<Image>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    cloud: ResMut<'w, PointCloud>,
+    splat_residency: ResMut<'w, splat::SplatResidency>,
+    splat_queue: ResMut<'w, splat::systems::SplatLoadQueue>,
+    splat_points: ResMut<'w, splat::systems::SplatPointList>,
+    splat_stats: ResMut<'w, splat::SplatStats>,
+}
+
+/// Hands catalog images cleanly between the standard BC7 billboard renderer
+/// and the experimental Gaussian splat renderer when toggled at runtime.
+fn sync_renderer_handoff(
+    splat_active: Res<splat::SplatActive>,
+    mut last_active: Local<Option<bool>>,
+    mut params: RendererHandoffParams,
+) {
+    let active = splat_active.0;
+    let Some(previous) = *last_active else {
+        *last_active = Some(active);
+        return;
+    };
+    if previous == active {
+        return;
+    }
+    *last_active = Some(active);
+
+    if active {
+        for (entity, billboard) in params.billboards.iter() {
+            if billboard.image_id == usize::MAX {
+                continue;
+            }
+            billboard.remove_assets(&mut params.images, &mut params.materials);
+            params.cloud.set_point_visible(billboard.image_id, true);
+            params.commands.entity(entity).despawn();
+        }
+        params
+            .loading_state
+            .clear_staged_uploads(&mut params.images, &mut params.materials);
+        params.loading_state.reset_with_pending(
+            PreparedPendingIndex::new(params.scene.image_points.clone()),
+            params.billboard_controls.texture_budget_bytes(),
+            params.scene.image_concurrency,
+            params.billboard_controls.max_texture_side,
+        );
+    } else {
+        splat::systems::clear_splat_state(
+            &mut params.splat_residency,
+            &mut params.splat_queue,
+            &mut params.splat_points,
+            &mut params.splat_stats,
+            &mut params.cloud,
+        );
+        params.loading_state.reset_with_pending(
+            PreparedPendingIndex::new(params.scene.image_points.clone()),
+            params.billboard_controls.texture_budget_bytes(),
+            params.scene.image_concurrency,
+            params.billboard_controls.max_texture_side,
+        );
+    }
+}
+
+type ExperimentalCameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Has<splat::composite::SplatCompositeCamera>,
+        Has<splat::composite::ViewUpscalingCamera>,
+        Has<Hdr>,
+        Option<&'static Tonemapping>,
+        Has<DepthPrepass>,
+        Has<MotionVectorPrepass>,
+    ),
+    With<FlyCamera>,
+>;
+
+/// Keeps the scene camera's HDR, tonemapping, prepass, splat composite, and
+/// whole-view upscaling components synchronized with [`ExperimentalSettings`]
+/// at runtime. Only touches the `FlyCamera` (never gizmo overlay cameras).
+fn sync_scene_camera_experimental_pipeline(
+    mut commands: Commands,
+    experimental: Res<ExperimentalSettings>,
+    cameras: ExperimentalCameraQuery,
+) {
+    let want_splat_composite = experimental.splats_active();
+    let effective = experimental.effective_dlss();
+    let want_view_upscaling = effective.view_upscaling;
+    let want_hdr = experimental.hdr || want_view_upscaling;
+    let want_tonemapping = if want_hdr {
+        bevy_tonemapping(experimental.tonemapping)
+    } else {
+        Tonemapping::TonyMcMapface
+    };
+
+    for (
+        entity,
+        has_splat_composite,
+        has_view_upscaling,
+        has_hdr,
+        current_tonemapping,
+        has_depth_prepass,
+        has_motion_prepass,
+    ) in &cameras
+    {
+        let mut camera = commands.entity(entity);
+        if want_splat_composite != has_splat_composite {
+            if want_splat_composite {
+                camera.insert(splat::composite::SplatCompositeCamera);
+            } else {
+                camera.remove::<splat::composite::SplatCompositeCamera>();
+            }
+        }
+        if want_view_upscaling != has_view_upscaling {
+            if want_view_upscaling {
+                camera.insert(splat::composite::ViewUpscalingCamera);
+            } else {
+                camera.remove::<splat::composite::ViewUpscalingCamera>();
+            }
+        }
+        if want_hdr != has_hdr {
+            if want_hdr {
+                camera.insert(Hdr);
+            } else {
+                camera.remove::<Hdr>();
+            }
+        }
+        if current_tonemapping != Some(&want_tonemapping) {
+            camera.insert(want_tonemapping);
+        }
+        if want_view_upscaling != has_depth_prepass {
+            if want_view_upscaling {
+                camera.insert(DepthPrepass);
+            } else {
+                camera.remove::<DepthPrepass>();
+            }
+        }
+        if want_view_upscaling != has_motion_prepass {
+            if want_view_upscaling {
+                camera.insert(MotionVectorPrepass);
+            } else {
+                camera.remove::<MotionVectorPrepass>();
+            }
+        }
+    }
+}
+
 fn disable_camera_msaa(mut cameras: Query<&mut Msaa, With<Camera>>) {
     for mut msaa in &mut cameras {
         *msaa = Msaa::Off;
@@ -1368,6 +1926,7 @@ fn spawn_render_target_presentation(
         color: Color::WHITE,
         alpha_mode: AlphaMode2d::Opaque,
         texture: Some(image),
+        ..default()
     });
     commands.spawn((
         Mesh2d(mesh),
@@ -1394,7 +1953,7 @@ fn sync_render_target_presentation(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut canvases: Query<&mut Transform, With<RenderedSceneCanvas>>,
 ) {
-    let Ok(window) = windows.get_single() else {
+    let Ok(window) = windows.single() else {
         return;
     };
     let size = window.resolution.size();
@@ -1454,7 +2013,7 @@ fn set_scene_camera_far_plane(projection: &mut Projection, bounds_extent: f32) {
 }
 
 fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
-    let Ok(mut window) = windows.get_single_mut() else {
+    let Ok(mut window) = windows.single_mut() else {
         return;
     };
     let width = window.resolution.width();
@@ -1482,7 +2041,7 @@ fn toggle_pause_menu(
     mut query: Query<&mut FlyCamera>,
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
-        if let Ok(mut camera) = query.get_single_mut() {
+        if let Ok(mut camera) = query.single_mut() {
             camera.velocity = Vec3::ZERO;
         }
     };
@@ -1512,7 +2071,7 @@ fn toggle_pause_menu(
 /// Every camera rendering into the shared scene render target: the fly
 /// camera and the translate gizmo's overlay camera.
 type RenderTargetCameraQuery<'w, 's> =
-    Query<'w, 's, &'static mut Camera, Or<(With<FlyCamera>, With<TranslateGizmoCamera>)>>;
+    Query<'w, 's, &'static mut RenderTarget, Or<(With<FlyCamera>, With<TranslateGizmoCamera>)>>;
 
 #[allow(clippy::too_many_arguments)]
 fn apply_render_resolution_requests(
@@ -1525,7 +2084,7 @@ fn apply_render_resolution_requests(
     canvas_query: Query<&MeshMaterial2d<ColorMaterial>, With<RenderedSceneCanvas>>,
 ) {
     let _resolution_changed = settings.take_resolution_changed();
-    let Ok(window) = windows.get_single() else {
+    let Ok(window) = windows.single() else {
         return;
     };
     let size = settings.target_size(window.resolution.physical_size());
@@ -1552,10 +2111,10 @@ fn apply_render_resolution_requests(
     render_target.image = new_image.clone();
     // Both the scene camera and the gizmo overlay camera render into the
     // shared target, so both get repointed at the fresh image.
-    for mut camera in &mut camera_query {
-        camera.target = RenderTarget::Image(new_image.clone());
+    for mut camera_target in &mut camera_query {
+        *camera_target = RenderTarget::Image(new_image.clone().into());
     }
-    if let Ok(material_handle) = canvas_query.get_single() {
+    if let Ok(material_handle) = canvas_query.single() {
         if let Some(material) = color_materials.get_mut(&material_handle.0) {
             material.texture = Some(new_image);
         }
@@ -1571,7 +2130,7 @@ fn apply_navigation_ui_requests(
     let Some(request) = navigation.take_navigation_request() else {
         return;
     };
-    let Ok((mut transform, mut camera)) = query.get_single_mut() else {
+    let Ok((mut transform, mut camera)) = query.single_mut() else {
         return;
     };
     let forward = transform.rotation.mul_vec3(Vec3::NEG_Z);
@@ -1626,7 +2185,7 @@ fn fly_camera_controls(
     mut axis_gizmo: ResMut<AxisGizmoState>,
     mut query: FlyCameraTransformQuery,
 ) {
-    let Ok((mut transform, mut camera)) = query.get_single_mut() else {
+    let Ok((mut transform, mut camera)) = query.single_mut() else {
         return;
     };
 
@@ -1712,15 +2271,15 @@ fn fly_camera_controls(
 #[allow(clippy::too_many_arguments)]
 fn manage_right_drag_cursor(
     input: ControlInput,
-    mut mouse_motion: EventReader<MouseMotion>,
+    mut mouse_motion: MessageReader<MouseMotion>,
     ui_capture: Res<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
     mut state: ResMut<RightDragCursorState>,
-    mut right_clicks: EventWriter<WorldRightClick>,
+    mut right_clicks: MessageWriter<WorldRightClick>,
     view_pointer: Res<live_windows::ViewPointer>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
-    let Ok(mut window) = windows.get_single_mut() else {
+    let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
     let menu_open = pause_menu.paused || ui_capture.menu_open || ui_capture.context_menu_open;
@@ -1749,11 +2308,11 @@ fn manage_right_drag_cursor(
                 // mode changes within the same frame, so `Locked` captures
                 // this position rather than wherever the threshold crossed.
                 window.set_cursor_position(Some(center));
-                window.cursor_options.visible = false;
+                cursor_options.visible = false;
                 // `Locked` holds the cursor where it is on every platform;
                 // `Confined` with a hidden cursor happens to clip to the
                 // window's center on Windows only.
-                window.cursor_options.grab_mode = CursorGrabMode::Locked;
+                cursor_options.grab_mode = CursorGrabMode::Locked;
             }
         }
         if state.dragging {
@@ -1764,13 +2323,13 @@ fn manage_right_drag_cursor(
 
     mouse_motion.clear();
     if state.dragging {
-        window.cursor_options.visible = true;
-        window.cursor_options.grab_mode = CursorGrabMode::None;
+        cursor_options.visible = true;
+        cursor_options.grab_mode = CursorGrabMode::None;
         // Left where the crosshair was, over what it was hovering.
         window.set_cursor_position(Some(center));
     } else if state.anchor.is_some() && input.just_released(Action::Look) {
         // Released before the drag threshold: a click, not a look.
-        right_clicks.send(WorldRightClick);
+        right_clicks.write(WorldRightClick);
     }
     state.anchor = None;
     state.accumulated_motion = 0.0;
@@ -1867,7 +2426,7 @@ fn teleport_on_arrow_keys(
     }) else {
         return;
     };
-    let Ok((mut transform, mut camera)) = query.get_single_mut() else {
+    let Ok((mut transform, mut camera)) = query.single_mut() else {
         return;
     };
 
@@ -1957,7 +2516,7 @@ fn apply_axis_gizmo_requests(
     let Some((direction, up)) = orientation else {
         return;
     };
-    let Ok((mut transform, mut camera)) = query.get_single_mut() else {
+    let Ok((mut transform, mut camera)) = query.single_mut() else {
         return;
     };
 
@@ -1985,7 +2544,7 @@ fn apply_billboard_visibility(
 ) {
     let radius = controls.slice_depth_cells() * scene.billboard_world_size;
     let active = radius > 0.0;
-    let Ok(camera_transform) = camera_query.get_single() else {
+    let Ok(camera_transform) = camera_query.single() else {
         return;
     };
     let billboard_count = billboards.iter().len();
@@ -2047,7 +2606,7 @@ fn apply_point_cloud_slice(
     mut cloud: ResMut<PointCloud>,
     mut last_applied: Local<Option<(Vec3, f32, u64)>>,
 ) {
-    let Ok(camera_transform) = camera_query.get_single() else {
+    let Ok(camera_transform) = camera_query.single() else {
         return;
     };
     let camera = camera_transform.translation;
@@ -2323,7 +2882,7 @@ mod tests {
     #[test]
     fn cursor_to_render_target_position_scales_full_window() {
         let window = Window {
-            resolution: (1600.0, 1000.0).into(),
+            resolution: (1600u32, 1000u32).into(),
             ..default()
         };
         let render_size = UVec2::new(800, 500);
@@ -2418,8 +2977,8 @@ mod tests {
         app.insert_resource(MediaSettings::in_memory());
         app.insert_resource(BillboardMenuTarget::video(7, PATH));
         app.init_non_send_resource::<ClipboardHandle>();
-        app.add_event::<WorldRightClick>();
-        app.add_event::<FolderCommand>();
+        app.add_message::<WorldRightClick>();
+        app.add_message::<FolderCommand>();
         app.add_systems(
             Update,
             billboard_menu_systems()
@@ -2511,7 +3070,256 @@ mod tests {
         initialize(&mut world, update_window_picker_panels);
         initialize(&mut world, update_viewer_notices);
         initialize(&mut world, update_window_picker_button_colors);
+        initialize(&mut world, handle_experimental_buttons);
+        initialize(&mut world, update_experimental_text);
+        initialize(&mut world, update_experimental_button_colors);
+        initialize(&mut world, sync_experimental_settings);
+        initialize(&mut world, sync_renderer_handoff);
+        initialize(&mut world, sync_scene_camera_experimental_pipeline);
+        initialize(&mut world, benchmark::drive_headless_screenshot);
         live_windows::initialize_systems_for_test(&mut world);
+    }
+
+    #[test]
+    fn camera_experimental_pipeline_syncs_hdr_prepasses_and_markers_live() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(ExperimentalSettings {
+            status: ExperimentalStatus {
+                splat_probed: true,
+                splat_supported: true,
+                dlss_compiled: true,
+                dlss_sr_supported: true,
+                dlss_rr_supported: true,
+                ..default()
+            },
+            ..default()
+        });
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sensitivity: 0.0025,
+                    velocity: Vec3::ZERO,
+                    velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+                },
+            ))
+            .id();
+        app.add_systems(Update, sync_scene_camera_experimental_pipeline);
+
+        // Default: no splats, no DLSS, no HDR.
+        app.update();
+        assert!(app
+            .world()
+            .get::<splat::composite::SplatCompositeCamera>(camera)
+            .is_none());
+        assert!(app
+            .world()
+            .get::<splat::composite::ViewUpscalingCamera>(camera)
+            .is_none());
+        assert!(app.world().get::<Hdr>(camera).is_none());
+        assert!(app.world().get::<DepthPrepass>(camera).is_none());
+        assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
+
+        // Opt into splats + DLSS Quality + whole-view HDR.
+        {
+            let mut experimental = app.world_mut().resource_mut::<ExperimentalSettings>();
+            experimental.gaussian_splats = true;
+            experimental.hdr = true;
+            experimental.dlss_quality = spatial_viewer_ui::DlssQuality::Quality;
+            experimental.tonemapping = ExperimentalTonemapping::None;
+        }
+        app.update();
+        assert!(app
+            .world()
+            .get::<splat::composite::SplatCompositeCamera>(camera)
+            .is_some());
+        assert!(app
+            .world()
+            .get::<splat::composite::ViewUpscalingCamera>(camera)
+            .is_some());
+        assert!(app.world().get::<Hdr>(camera).is_some());
+        assert_eq!(
+            app.world().get::<Tonemapping>(camera),
+            Some(&Tonemapping::None)
+        );
+        assert!(app.world().get::<DepthPrepass>(camera).is_some());
+        assert!(app.world().get::<MotionVectorPrepass>(camera).is_some());
+
+        // Turn everything back off: camera cleanly returns to standard billboard path.
+        {
+            let mut experimental = app.world_mut().resource_mut::<ExperimentalSettings>();
+            experimental.gaussian_splats = false;
+            experimental.hdr = false;
+            experimental.dlss_quality = spatial_viewer_ui::DlssQuality::Off;
+        }
+        app.update();
+        assert!(app
+            .world()
+            .get::<splat::composite::SplatCompositeCamera>(camera)
+            .is_none());
+        assert!(app
+            .world()
+            .get::<splat::composite::ViewUpscalingCamera>(camera)
+            .is_none());
+        assert!(app.world().get::<Hdr>(camera).is_none());
+        assert!(app.world().get::<DepthPrepass>(camera).is_none());
+        assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
+    }
+
+    #[test]
+    fn storage_limit_defers_disabling_splats_while_dlss_is_negotiating_render_size() {
+        let cap_128mib = splat::SplatCapability {
+            probed: true,
+            supported: true,
+            max_storage_buffer_binding_size: 128 * 1024 * 1024,
+            max_buffer_size: 128 * 1024 * 1024,
+        };
+        let target_2560 = UVec2::new(2560, 1440);
+        let target_5760 = UVec2::new(5760, 3240);
+        let native_4k_150 = u64::from(target_5760.x) * u64::from(target_5760.y); // 142.4 MiB / pass > 128 MiB
+        let half_res_size = UVec2::new(2880, 1620);
+        let half_res = u64::from(half_res_size.x) * u64::from(half_res_size.y); // 35.6 MiB / pass -> fits 3 passes
+
+        let failed_2560_attempt = splat::dlss::DlssAttemptKey {
+            quality: spatial_viewer_ui::DlssQuality::Performance,
+            feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            output_size: target_2560,
+            view_upscaling: false,
+        };
+        let fresh_5760_layer_attempt = splat::dlss::DlssAttemptKey {
+            quality: spatial_viewer_ui::DlssQuality::Performance,
+            feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            output_size: target_5760,
+            view_upscaling: false,
+        };
+        let dlaa_5760_attempt = splat::dlss::DlssAttemptKey {
+            quality: spatial_viewer_ui::DlssQuality::Dlaa,
+            feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            output_size: target_5760,
+            view_upscaling: false,
+        };
+
+        // An earlier runtime error from 2560x1440 must NOT cancel negotiation
+        // when resizing to a fresh 5760x3240 layer-only DLSS request.
+        let mut stale_error = splat::dlss::DlssRuntimeError::default();
+        stale_error.set(
+            failed_2560_attempt,
+            "DLSS layer upscale failed at 2560x1440".to_owned(),
+        );
+        let negotiating_after_resize = is_dlss_negotiating(
+            true,
+            fresh_5760_layer_attempt,
+            &splat::dlss::DlssState::OFF,
+            &stale_error,
+        );
+        assert!(negotiating_after_resize);
+        assert_eq!(
+            evaluate_splat_storage_limit(
+                spatial_viewer_ui::SplatQualityMode::Quality,
+                native_4k_150,
+                &cap_128mib,
+                negotiating_after_resize,
+            ),
+            SplatLimitDecision::DeferForDlss {
+                transient_passes: None,
+            }
+        );
+
+        // Switching from an active native-size DLAA state at 5760x3240 to
+        // Performance at the same output size must also defer while Performance
+        // negotiates its smaller render size.
+        let active_dlaa_5760 = splat::dlss::DlssState::active_with(
+            splat::dlss::DlssResolutions {
+                render: target_5760,
+                upscaled: target_5760,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            },
+            dlaa_5760_attempt,
+        );
+        assert!(!is_dlss_negotiating(
+            true,
+            dlaa_5760_attempt,
+            &active_dlaa_5760,
+            &splat::dlss::DlssRuntimeError::default(),
+        ));
+        assert!(is_dlss_negotiating(
+            true,
+            fresh_5760_layer_attempt,
+            &active_dlaa_5760,
+            &splat::dlss::DlssRuntimeError::default(),
+        ));
+
+        // Once Performance settles at half resolution for 5760x3240, splats
+        // downgrade to 3 passes and stay enabled.
+        let active_perf_5760 = splat::dlss::DlssState::active_with(
+            splat::dlss::DlssResolutions {
+                render: half_res_size,
+                upscaled: target_5760,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            },
+            fresh_5760_layer_attempt,
+        );
+        let settled = is_dlss_negotiating(
+            true,
+            fresh_5760_layer_attempt,
+            &active_perf_5760,
+            &splat::dlss::DlssRuntimeError::default(),
+        );
+        assert!(!settled);
+        assert_eq!(
+            evaluate_splat_storage_limit(
+                spatial_viewer_ui::SplatQualityMode::Quality,
+                half_res,
+                &cap_128mib,
+                settled,
+            ),
+            SplatLimitDecision::Downgrade {
+                preset: spatial_viewer_ui::SplatQualityMode::Performance,
+                passes: 3,
+            }
+        );
+
+        // Once 5760x3240 itself fails (or DLSS is off), zero-fit falls back to
+        // billboards.
+        let mut current_error = splat::dlss::DlssRuntimeError::default();
+        current_error.set(
+            fresh_5760_layer_attempt,
+            "Failed to configure DLSS Super Resolution (Performance)".to_owned(),
+        );
+        let failed_current = is_dlss_negotiating(
+            true,
+            fresh_5760_layer_attempt,
+            &splat::dlss::DlssState::OFF,
+            &current_error,
+        );
+        assert!(!failed_current);
+        assert_eq!(
+            evaluate_splat_storage_limit(
+                spatial_viewer_ui::SplatQualityMode::Quality,
+                native_4k_150,
+                &cap_128mib,
+                failed_current,
+            ),
+            SplatLimitDecision::DisableSplats
+        );
+        assert!(!is_dlss_negotiating(
+            false,
+            fresh_5760_layer_attempt,
+            &splat::dlss::DlssState::OFF,
+            &splat::dlss::DlssRuntimeError::default(),
+        ));
+        current_error.clear();
+        assert!(!current_error.failed_for(fresh_5760_layer_attempt));
+        assert!(is_dlss_negotiating(
+            true,
+            fresh_5760_layer_attempt,
+            &splat::dlss::DlssState::OFF,
+            &current_error,
+        ));
     }
 
     pub(crate) fn test_scene() -> ExplorerScene {

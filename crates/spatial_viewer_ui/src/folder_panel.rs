@@ -76,7 +76,7 @@ impl FolderControls {
     }
 }
 
-pub(crate) fn spawn_folder_pill(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_folder_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(COLLAPSED_WIDTH, ViewerUiPanel::FolderPill))
         .with_children(|pill| {

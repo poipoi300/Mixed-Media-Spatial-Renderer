@@ -1,0 +1,27 @@
+[package]
+name = "spatial_splat_encode"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# Named distinctly from the package so the integration tests can `use` it
+# without colliding with the binary target.
+name = "spatial_splat_encode_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "splat_encode"
+path = "src/main.rs"
+
+[dependencies]
+spatial_splat = { path = "../spatial_splat" }
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+# Same decoder set the viewer already uses, so the encoder reads exactly the
+# files the catalog contains.
+image = { version = "0.24.9", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+pollster = "0.3"
+wgpu = { version = "27", features = ["wgsl"] }

@@ -39,7 +39,7 @@ impl ViewerNotices {
     }
 }
 
-pub(crate) fn spawn_viewer_notices(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_viewer_notices(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -48,10 +48,10 @@ pub(crate) fn spawn_viewer_notices(parent: &mut ChildBuilder) {
                 top: Val::Px(52.0),
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.95, 0.70, 0.30, 0.75)),
+            BorderColor::all(Color::srgba(0.95, 0.70, 0.30, 0.75)),
             BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.92)),
             ViewerUiPanel::Notices,
         ))

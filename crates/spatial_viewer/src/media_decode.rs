@@ -8,12 +8,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bevy::{
+    asset::RenderAssetUsages,
     math::URect,
     prelude::*,
-    render::{
-        render_asset::RenderAssetUsages,
-        render_resource::{Extent3d, TextureDimension, TextureFormat},
-    },
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use image::{imageops::FilterType, Rgba, RgbaImage};
 use intel_tex_2::{bc7, RgbaSurface};
@@ -585,7 +583,7 @@ fn billboard_surface_image(
     format: BillboardTextureFormat,
 ) -> Image {
     let mut image = Image {
-        data,
+        data: Some(data),
         ..Default::default()
     };
     image.texture_descriptor.dimension = TextureDimension::D2;

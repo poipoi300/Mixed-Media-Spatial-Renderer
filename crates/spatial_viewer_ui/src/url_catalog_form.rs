@@ -146,7 +146,7 @@ pub(crate) fn options_summary(catalog: &UrlCatalog) -> String {
 }
 
 /// The text box, the steppers, the checkboxes, the add button and the list.
-pub(crate) fn spawn_url_catalog_form(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_url_catalog_form(parent: &mut ChildSpawnerCommands) {
     spawn_url_field(parent);
     spawn_stepper_row(
         parent,
@@ -204,7 +204,7 @@ pub(crate) fn spawn_url_catalog_form(parent: &mut ChildBuilder) {
     spawn_text(parent, ViewerUiText::StartUrlCatalogsSummary);
 }
 
-fn spawn_url_field(parent: &mut ChildBuilder) {
+fn spawn_url_field(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Button,
@@ -215,10 +215,10 @@ fn spawn_url_field(parent: &mut ChildBuilder) {
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
                 overflow: Overflow::clip(),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgb(0.22, 0.68, 1.0)),
+            BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
             ViewerUiButton::StartEditUrl,
             TextEntryBox(TextEntryTarget::CatalogUrl),
@@ -234,7 +234,11 @@ fn spawn_url_field(parent: &mut ChildBuilder) {
         ));
 }
 
-fn spawn_stepper_row(parent: &mut ChildBuilder, label: ViewerUiText, number: UrlCatalogNumber) {
+fn spawn_stepper_row(
+    parent: &mut ChildSpawnerCommands,
+    label: ViewerUiText,
+    number: UrlCatalogNumber,
+) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -265,7 +269,7 @@ fn spawn_stepper_row(parent: &mut ChildBuilder, label: ViewerUiText, number: Url
 }
 
 /// One listed URL catalog: its URL and options, and a remove button.
-fn spawn_url_catalog_row(parent: &mut ChildBuilder, row_index: usize) {
+fn spawn_url_catalog_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
         .spawn((
             Node {
@@ -277,10 +281,10 @@ fn spawn_url_catalog_row(parent: &mut ChildBuilder, row_index: usize) {
                 column_gap: Val::Px(8.0),
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.35)),
+            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
             ViewerUiPanel::StartUrlCatalogRow(row_index),
         ))
@@ -301,9 +305,9 @@ fn spawn_url_catalog_row(parent: &mut ChildBuilder, row_index: usize) {
                     height: Val::Px(22.0),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(Val::Px(5.0)),
                     ..default()
                 },
-                BorderRadius::all(Val::Px(5.0)),
                 BackgroundColor(button_color(false, false)),
                 ViewerUiButton::StartRemoveUrlCatalog(row_index),
             ))

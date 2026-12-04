@@ -123,7 +123,7 @@ pub(crate) fn run_search(
         &mut flight,
         &mut selection,
         real_time.elapsed_secs(),
-        camera.get_single().ok(),
+        camera.single().ok(),
     ) {
         state.pending = None;
     }

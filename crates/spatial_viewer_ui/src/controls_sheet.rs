@@ -105,7 +105,7 @@ pub enum ControlsSheetScrollbar {
     Thumb,
 }
 
-pub(crate) fn spawn_controls_sheet(overlay: &mut ChildBuilder) {
+pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
     let mut panel = menu_panel(ViewerUiPanel::PauseControls, SHEET_WIDTH);
     panel.0.max_width = Val::Percent(96.0);
     panel.0.height = Val::Percent(90.0);
@@ -135,10 +135,10 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildBuilder) {
                     padding: UiRect::horizontal(Val::Px(8.0)),
                     align_items: AlignItems::Center,
                     border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
                     ..default()
                 },
-                BorderRadius::all(Val::Px(6.0)),
-                BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.55)),
+                BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
                 BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
                 ControlsSheetButton::Filter,
                 TextEntryBox(TextEntryTarget::ControlsFilter),
@@ -216,9 +216,9 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildBuilder) {
                             width: Val::Px(SCROLLBAR_WIDTH),
                             height: Val::Percent(100.0),
                             flex_shrink: 0.0,
+                            border_radius: BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                             ..default()
                         },
-                        BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                         BackgroundColor(Color::srgba(0.78, 0.84, 0.92, 0.10)),
                         Interaction::default(),
                         FocusPolicy::Block,
@@ -229,9 +229,9 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildBuilder) {
                         Node {
                             position_type: PositionType::Absolute,
                             width: Val::Percent(100.0),
+                            border_radius: BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                             ..default()
                         },
-                        BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                         BackgroundColor(Color::srgba(0.78, 0.84, 0.92, 0.55)),
                         ControlsSheetScrollbar::Thumb,
                     ));
@@ -274,7 +274,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildBuilder) {
     ));
 }
 
-fn spawn_category(list: &mut ChildBuilder, category: ActionCategory) {
+fn spawn_category(list: &mut ChildSpawnerCommands, category: ActionCategory) {
     list.spawn((
         Text::new(category.title()),
         TextFont {
@@ -306,7 +306,7 @@ fn spawn_category(list: &mut ChildBuilder, category: ActionCategory) {
     }
 }
 
-fn spawn_row(row: &mut ChildBuilder, action: Action) {
+fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
     let own_row = action.rebindable() || action.shares_with().is_none();
     row.spawn((
         Text::new(action.description()),
@@ -395,7 +395,7 @@ fn cell_node(width: f32) -> Node {
 }
 
 fn spawn_cell_button(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     button: ControlsSheetButton,
     text: Text,
     text_kind: Option<ControlsSheetText>,
@@ -409,10 +409,10 @@ fn spawn_cell_button(
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..node
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.55)),
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.55)),
             BackgroundColor(crate::button_color(false, false)),
             button,
         ))
@@ -541,7 +541,7 @@ type ListQuery<'w, 's> =
 /// scrollbar while the list is taller than its window, its thumb over the
 /// part in view.
 pub fn scroll_controls_sheet(
-    mut wheel: EventReader<MouseWheel>,
+    mut wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
     mut lists: ListQuery,
     contents: Query<&ComputedNode, With<ControlsSheetListContent>>,
@@ -560,8 +560,7 @@ pub fn scroll_controls_sheet(
         })
         .sum();
     let showing = pause_menu.paused && pause_menu.screen == PauseScreen::Controls;
-    let (Ok((window, mut position)), Ok(content)) = (lists.get_single_mut(), contents.get_single())
-    else {
+    let (Ok((window, mut position)), Ok(content)) = (lists.single_mut(), contents.single()) else {
         return;
     };
     let view = ListView::of(window, content);
@@ -574,11 +573,11 @@ pub fn scroll_controls_sheet(
         });
     let offset = match dragged_to {
         Some(cursor) if showing => view.offset_at(cursor.y),
-        _ if showing => (position.offset_y - pixels).clamp(0.0, view.max_offset),
-        _ => position.offset_y,
+        _ if showing => (position.y - pixels).clamp(0.0, view.max_offset),
+        _ => position.y,
     };
-    if position.offset_y != offset {
-        position.offset_y = offset;
+    if position.y != offset {
+        position.y = offset;
     }
     for (mut node, part, _, _) in &mut scrollbars {
         match part {

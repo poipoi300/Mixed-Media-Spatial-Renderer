@@ -11,7 +11,7 @@ pub struct SessionPill;
 #[derive(Component)]
 pub struct SessionPillText;
 
-pub(crate) fn spawn_session_hud(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -28,10 +28,10 @@ pub(crate) fn spawn_session_hud(parent: &mut ChildBuilder) {
                         display: Display::None,
                         max_width: Val::Percent(60.0),
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                        border_radius: BorderRadius::all(Val::Px(14.0)),
                         ..default()
                     },
                     FocusPolicy::Pass,
-                    BorderRadius::all(Val::Px(14.0)),
                     BackgroundColor(Color::srgba(0.08, 0.10, 0.13, 0.90)),
                 ))
                 .with_child((

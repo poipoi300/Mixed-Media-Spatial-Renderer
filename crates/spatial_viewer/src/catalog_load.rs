@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::winit::{EventLoopProxyWrapper, WakeUp};
+use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use spatial_api::{CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, UrlCatalog};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
@@ -416,7 +416,7 @@ pub(crate) fn handle_start_menu_requests(
     view_settings: Res<ViewSettings>,
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut session: Option<ResMut<SessionStreamTask>>,
-    proxy: Option<Res<EventLoopProxyWrapper<WakeUp>>>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
     if start_menu.take_use_current_request() {
         pause_menu.back();
@@ -454,7 +454,7 @@ pub(crate) fn handle_start_menu_requests(
         std::thread::spawn(move || {
             let _ = sender.send(pick_folder_dialog(initial_directory.as_deref()));
             if let Some(wake_proxy) = wake_proxy {
-                let _ = wake_proxy.send_event(WakeUp);
+                let _ = wake_proxy.send_event(WinitUserEvent::WakeUp);
             }
         });
         *pick_slot = Some(receiver);
@@ -929,7 +929,7 @@ pub(crate) fn apply_projection_to_scene(
     if reset_billboards {
         for (entity, billboard) in scene_queries.billboards.iter() {
             billboard.remove_assets(images, materials);
-            commands.entity(entity).despawn_recursive();
+            commands.entity(entity).despawn();
         }
         *view_bounds = ViewBounds::default();
         loading_state.clear_staged_uploads(images, materials);
@@ -946,7 +946,7 @@ pub(crate) fn apply_projection_to_scene(
             // drawn at, grown or part way through a move.
             let Some(folder) = folders.folder_of(billboard.image_id) else {
                 billboard.surface_assets.remove(images, materials);
-                commands.entity(billboard.entity).despawn_recursive();
+                commands.entity(billboard.entity).despawn();
                 continue;
             };
             let target = folder.center;
@@ -1026,7 +1026,7 @@ pub(crate) fn apply_projection_to_scene(
     }
 
     if let (Some(placement), Ok((mut transform, mut camera))) =
-        (player_placement, scene_queries.camera.get_single_mut())
+        (player_placement, scene_queries.camera.single_mut())
     {
         match placement {
             PlayerPlacement::Initial => {
@@ -1048,7 +1048,7 @@ pub(crate) fn apply_projection_to_scene(
             ),
         }
     }
-    if let Ok(mut camera_projection) = scene_queries.camera_projection.get_single_mut() {
+    if let Ok(mut camera_projection) = scene_queries.camera_projection.single_mut() {
         set_scene_camera_far_plane(&mut camera_projection, scene.bounds.max_extent);
     }
 }

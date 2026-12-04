@@ -161,7 +161,7 @@ pub(crate) fn navigate_scores(
             &mut flight,
             &mut selection,
             real_time.elapsed_secs(),
-            camera.get_single().ok(),
+            camera.single().ok(),
         ) {
             state.pending = None;
         }
@@ -253,7 +253,7 @@ type RimQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static Parent,
+        &'static ChildOf,
         &'static mut MeshMaterial3d<StandardMaterial>,
         &'static mut Transform,
     ),
@@ -285,7 +285,7 @@ pub(crate) fn sync_score_rims(
 
     if refresh {
         for (rim, parent, _, _) in &rims {
-            if !billboards.contains(parent.get()) {
+            if !billboards.contains(parent.parent()) {
                 commands.entity(rim).despawn();
             }
         }
@@ -342,9 +342,13 @@ pub(crate) fn sync_score_rims(
                 old_transform.set_if_neq(transform);
             }
         } else {
-            commands
-                .spawn((ScoreRim, Mesh3d(mesh), MeshMaterial3d(material), transform))
-                .set_parent(entity);
+            commands.spawn((
+                ScoreRim,
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                transform,
+                ChildOf(entity),
+            ));
         }
     }
 }

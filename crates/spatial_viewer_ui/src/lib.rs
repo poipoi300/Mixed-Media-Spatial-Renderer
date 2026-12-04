@@ -3,6 +3,7 @@ mod context_menu;
 mod control_panel;
 mod controls_sheet;
 mod edit_panel;
+mod experimental_panel;
 mod folder_panel;
 mod input_bindings;
 mod look_crosshair;
@@ -43,6 +44,12 @@ pub use controls_sheet::{
     update_controls_sheet_colors, ControlsSheetState,
 };
 pub use edit_panel::{handle_edit_buttons, update_edit_button_colors, EditControls, EditRequest};
+pub use experimental_panel::{
+    handle_experimental_buttons, update_experimental_button_colors, update_experimental_text,
+    DlssFeature, DlssQuality, EffectiveDlss, ExperimentalSettings, ExperimentalStatus,
+    ExperimentalTonemapping, SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, DEFAULT_SPLAT_FILL_RADIUS,
+    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_SPLAT_FILL_RADIUS, TONEMAPPING_NAMES,
+};
 pub use input_bindings::{
     capture_binding, update_control_input_state, update_typing_focus, Action, ActionCategory,
     ActionContext, BindingConflict, BindingEditor, BindingRefusal, BindingSlot, BindingSource,
@@ -82,6 +89,7 @@ use animations_panel::spawn_animations_screen;
 use control_panel::spawn_control_panel_pill;
 use controls_sheet::spawn_controls_sheet;
 use edit_panel::spawn_edit_pill;
+use experimental_panel::spawn_experimental_screen;
 use folder_panel::spawn_folder_pill;
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
@@ -508,6 +516,7 @@ pub enum PauseScreen {
     Controls,
     Animations,
     Windows,
+    Experimental,
 }
 
 #[derive(Resource, Default)]
@@ -557,7 +566,7 @@ impl UiInputCapture {
     }
 }
 
-/// Runs in `PreUpdate` after `UiSystem::Focus` so every `Update` system sees
+/// Runs in `PreUpdate` after `UiSystems::Focus` so every `Update` system sees
 /// a consistent snapshot of this frame's UI pointer ownership.
 pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
@@ -773,7 +782,19 @@ pub enum ViewerUiButton {
     PauseControls,
     PauseAnimations,
     PauseWindows,
+    PauseExperimental,
     PauseQuit,
+    ToggleGaussianSplats,
+    SetSplatQuality(SplatQualityMode),
+    LowerSplatLod,
+    RaiseSplatLod,
+    LowerSplatFillRadius,
+    RaiseSplatFillRadius,
+    ToggleSplatJitter,
+    SetDlssQuality(DlssQuality),
+    SetDlssFeature(DlssFeature),
+    ToggleExperimentalHdr,
+    CycleExperimentalTonemapping,
     SetResolutionScaleFromSlider,
     SetAudioVolumeFromSlider,
     ToggleRememberPlaybackPosition,
@@ -839,6 +860,13 @@ pub enum ViewerUiText {
     AnimationsDisabledMark,
     AnimationScaleSummary,
     AnimationMark(Animation),
+    ExperimentalSplatsMark,
+    ExperimentalSplatStatus,
+    ExperimentalSplatTuning,
+    ExperimentalSplatJitterMark,
+    ExperimentalDlssStatus,
+    ExperimentalHdrMark,
+    ExperimentalTonemappingLabel,
     StartRoots,
     StartStatus,
     StartFolderPath(usize),
@@ -880,6 +908,7 @@ pub enum ViewerUiPanel {
     PauseSettings,
     PauseControls,
     PauseAnimations,
+    PauseExperimental,
     ResolutionScaleFill,
     AudioVolumeFill,
     AnimationScaleFill,
@@ -1371,7 +1400,8 @@ impl PauseMenuState {
             PauseScreen::Settings
             | PauseScreen::Controls
             | PauseScreen::Animations
-            | PauseScreen::Windows => self.screen = PauseScreen::Main,
+            | PauseScreen::Windows
+            | PauseScreen::Experimental => self.screen = PauseScreen::Main,
             PauseScreen::CatalogOptions => self.screen = PauseScreen::Settings,
         }
     }
@@ -1739,7 +1769,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                 ..default()
             },
             BackgroundColor(Color::NONE),
-            TargetCamera(ui_camera),
+            UiTargetCamera(ui_camera),
         ))
         .with_children(|parent| {
             parent
@@ -1939,7 +1969,7 @@ pub fn handle_pause_menu_buttons(
     mut playback_settings: ResMut<PlaybackSettings>,
     mut view_settings: ResMut<ViewSettings>,
     mut download_settings: ResMut<DownloadSettings>,
-    mut app_exit: EventWriter<AppExit>,
+    mut app_exit: MessageWriter<AppExit>,
     interaction_query: ButtonInteractionQuery,
 ) {
     for (interaction, button) in &interaction_query {
@@ -1956,6 +1986,7 @@ pub fn handle_pause_menu_buttons(
             ViewerUiButton::PauseCatalogOptions => pause_menu.open_catalog_options(),
             ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
             ViewerUiButton::PauseAnimations => pause_menu.screen = PauseScreen::Animations,
+            ViewerUiButton::PauseExperimental => pause_menu.screen = PauseScreen::Experimental,
             ViewerUiButton::ToggleRememberPlaybackPosition => {
                 playback_settings.remember_position = !playback_settings.remember_position;
             }
@@ -1975,7 +2006,7 @@ pub fn handle_pause_menu_buttons(
                 download_settings.dialog_error = None;
             }
             ViewerUiButton::PauseQuit => {
-                app_exit.send(AppExit::Success);
+                app_exit.write(AppExit::Success);
             }
             _ => {}
         }
@@ -2419,6 +2450,10 @@ pub fn update_pause_panels(
                 node.display =
                     display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Animations);
             }
+            ViewerUiPanel::PauseExperimental => {
+                node.display =
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental);
+            }
             ViewerUiPanel::ResolutionScaleFill => {
                 node.width = Val::Percent(render_resolution.slider_percent());
             }
@@ -2556,6 +2591,7 @@ pub fn update_pause_button_colors(
             | ViewerUiButton::PauseCatalogOptions
             | ViewerUiButton::PauseControls
             | ViewerUiButton::PauseAnimations
+            | ViewerUiButton::PauseExperimental
             | ViewerUiButton::PauseQuit => false,
             _ => continue,
         };
@@ -2759,7 +2795,7 @@ fn compact_u128(value: u128) -> String {
     }
 }
 
-fn spawn_pause_overlay(parent: &mut ChildBuilder) {
+fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -2790,11 +2826,13 @@ fn spawn_pause_overlay(parent: &mut ChildBuilder) {
                     spawn_menu_button(menu, ViewerUiButton::PauseWindows, "Windows");
                     spawn_menu_button(menu, ViewerUiButton::PauseAnimations, "Animations");
                     spawn_menu_button(menu, ViewerUiButton::PauseControls, "Controls");
+                    spawn_menu_button(menu, ViewerUiButton::PauseExperimental, "Experimental");
                     spawn_menu_button(menu, ViewerUiButton::PauseQuit, "Quit");
                 });
             spawn_controls_sheet(overlay);
             spawn_animations_screen(overlay);
             spawn_windows_screen(overlay);
+            spawn_experimental_screen(overlay);
             overlay
                 .spawn(menu_panel(ViewerUiPanel::PauseSettings, 340.0))
                 .with_children(|settings| {
@@ -2845,7 +2883,7 @@ fn spawn_pause_overlay(parent: &mut ChildBuilder) {
 /// A settings row made of a value label above a draggable slider whose fill
 /// panel is resized each frame from the setting it displays.
 pub(crate) fn spawn_settings_slider(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     summary: ViewerUiText,
     slider: ViewerUiButton,
     fill: ViewerUiPanel,
@@ -2869,10 +2907,10 @@ pub(crate) fn spawn_settings_slider(
                 justify_content: JustifyContent::FlexStart,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.55)),
+            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
             BackgroundColor(button_color(false, false)),
             RelativeCursorPosition::default(),
             slider,
@@ -2884,9 +2922,9 @@ pub(crate) fn spawn_settings_slider(
                         width: Val::Percent(100.0),
                         height: Val::Px(8.0),
                         position_type: PositionType::Relative,
+                        border_radius: BorderRadius::MAX,
                         ..default()
                     },
-                    BorderRadius::MAX,
                     BackgroundColor(Color::srgba(0.06, 0.075, 0.095, 0.95)),
                 ))
                 .with_children(|track| {
@@ -2896,9 +2934,9 @@ pub(crate) fn spawn_settings_slider(
                             left: Val::Px(0.0),
                             height: Val::Px(8.0),
                             width: Val::Percent(60.0),
+                            border_radius: BorderRadius::MAX,
                             ..default()
                         },
-                        BorderRadius::MAX,
                         BackgroundColor(Color::srgb(0.22, 0.68, 1.0)),
                         fill,
                     ));
@@ -2906,7 +2944,7 @@ pub(crate) fn spawn_settings_slider(
         });
 }
 
-fn spawn_start_overlay(parent: &mut ChildBuilder) {
+fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -3005,7 +3043,7 @@ fn source_column() -> Node {
 
 /// One selectable folder line: the (tail-truncated) path plus a remove
 /// button, hidden while the row has no folder to show.
-fn spawn_start_folder_row(parent: &mut ChildBuilder, row_index: usize) {
+fn spawn_start_folder_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
         .spawn((
             Node {
@@ -3017,10 +3055,10 @@ fn spawn_start_folder_row(parent: &mut ChildBuilder, row_index: usize) {
                 column_gap: Val::Px(8.0),
                 padding: UiRect::horizontal(Val::Px(8.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.35)),
+            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
             ViewerUiPanel::StartFolderRow(row_index),
         ))
@@ -3041,9 +3079,9 @@ fn spawn_start_folder_row(parent: &mut ChildBuilder, row_index: usize) {
                     height: Val::Px(22.0),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(Val::Px(5.0)),
                     ..default()
                 },
-                BorderRadius::all(Val::Px(5.0)),
                 BackgroundColor(button_color(false, false)),
                 ViewerUiButton::StartRemoveFolder(row_index),
             ))
@@ -3063,7 +3101,6 @@ pub(crate) fn menu_panel(
     width: f32,
 ) -> (
     Node,
-    BorderRadius,
     BorderColor,
     BackgroundColor,
     ViewerUiPanel,
@@ -3078,10 +3115,10 @@ pub(crate) fn menu_panel(
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(10.0),
             border: UiRect::all(Val::Px(1.0)),
+            border_radius: BorderRadius::all(Val::Px(8.0)),
             ..default()
         },
-        BorderRadius::all(Val::Px(8.0)),
-        BorderColor(Color::srgba(0.78, 0.84, 0.92, 0.60)),
+        BorderColor::all(Color::srgba(0.78, 0.84, 0.92, 0.60)),
         BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.96)),
         panel,
         Interaction::default(),
@@ -3089,7 +3126,7 @@ pub(crate) fn menu_panel(
     )
 }
 
-pub(crate) fn spawn_menu_title(parent: &mut ChildBuilder, label: &str) {
+pub(crate) fn spawn_menu_title(parent: &mut ChildSpawnerCommands, label: &str) {
     parent.spawn((
         Text::new(label),
         TextFont {
@@ -3103,7 +3140,7 @@ pub(crate) fn spawn_menu_title(parent: &mut ChildBuilder, label: &str) {
 /// A menu title with a back button and a close button pinned to the top
 /// right, for screens nested under another menu level: back steps up one
 /// level, close returns to the world from wherever the menu is.
-fn spawn_menu_header_with_back(parent: &mut ChildBuilder, label: &str) {
+fn spawn_menu_header_with_back(parent: &mut ChildSpawnerCommands, label: &str) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -3136,7 +3173,11 @@ fn spawn_menu_header_with_back(parent: &mut ChildBuilder, label: &str) {
 }
 
 /// One small square button of a menu header, labelled with `glyph`.
-fn spawn_header_icon_button(parent: &mut ChildBuilder, action: ViewerUiButton, glyph: &str) {
+fn spawn_header_icon_button(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    glyph: &str,
+) {
     parent
         .spawn((
             Button,
@@ -3146,10 +3187,10 @@ fn spawn_header_icon_button(parent: &mut ChildBuilder, action: ViewerUiButton, g
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
             BackgroundColor(button_color(false, false)),
             action,
         ))
@@ -3163,7 +3204,11 @@ fn spawn_header_icon_button(parent: &mut ChildBuilder, action: ViewerUiButton, g
         ));
 }
 
-pub(crate) fn spawn_menu_button(parent: &mut ChildBuilder, action: ViewerUiButton, label: &str) {
+pub(crate) fn spawn_menu_button(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    label: &str,
+) {
     parent
         .spawn((
             Button,
@@ -3174,10 +3219,10 @@ pub(crate) fn spawn_menu_button(parent: &mut ChildBuilder, action: ViewerUiButto
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
             BackgroundColor(button_color(false, false)),
             action,
         ))
@@ -3191,7 +3236,7 @@ pub(crate) fn spawn_menu_button(parent: &mut ChildBuilder, action: ViewerUiButto
         ));
 }
 
-fn spawn_header(parent: &mut ChildBuilder, label: &str) {
+fn spawn_header(parent: &mut ChildSpawnerCommands, label: &str) {
     parent.spawn((
         Text::new(label),
         TextFont {
@@ -3202,7 +3247,7 @@ fn spawn_header(parent: &mut ChildBuilder, label: &str) {
     ));
 }
 
-fn spawn_speed_pill(parent: &mut ChildBuilder) {
+fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::NavigationPill))
         .with_children(|pill| {
@@ -3234,7 +3279,7 @@ fn spawn_speed_pill(parent: &mut ChildBuilder) {
         });
 }
 
-fn spawn_billboards_pill(parent: &mut ChildBuilder) {
+fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(190.0, ViewerUiPanel::BillboardsPill))
         .with_children(|pill| {
@@ -3314,7 +3359,7 @@ fn spawn_billboards_pill(parent: &mut ChildBuilder) {
         });
 }
 
-fn spawn_debug_pill(parent: &mut ChildBuilder) {
+fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::DebugPill))
         .with_children(|pill| {
@@ -3340,7 +3385,7 @@ fn spawn_debug_pill(parent: &mut ChildBuilder) {
         });
 }
 
-fn spawn_performance_pill(parent: &mut ChildBuilder) {
+fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::PerformancePill))
         .with_children(|pill| {
@@ -3375,7 +3420,6 @@ pub(crate) fn pill_node(
     panel: ViewerUiPanel,
 ) -> (
     Node,
-    BorderRadius,
     BorderColor,
     BackgroundColor,
     ViewerUiPanel,
@@ -3390,10 +3434,10 @@ pub(crate) fn pill_node(
             row_gap: Val::Px(8.0),
             border: UiRect::all(Val::Px(1.0)),
             overflow: Overflow::clip(),
+            border_radius: BorderRadius::all(Val::Px(PILL_CORNER_RADIUS)),
             ..default()
         },
-        BorderRadius::all(Val::Px(PILL_CORNER_RADIUS)),
-        BorderColor(Color::srgba(0.70, 0.76, 0.84, 0.55)),
+        BorderColor::all(Color::srgba(0.70, 0.76, 0.84, 0.55)),
         BackgroundColor(Color::srgba(0.03, 0.035, 0.045, 0.86)),
         panel,
         // Panels join UI focus so `UiInputCapture` sees the cursor over them
@@ -3423,7 +3467,7 @@ pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
 // borderless and transparent — otherwise a collapsed pill shows two nested
 // outlines.
 pub(crate) fn spawn_pill_button(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     text_kind: ViewerUiText,
     font_size: f32,
@@ -3438,9 +3482,9 @@ pub(crate) fn spawn_pill_button(
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 overflow: Overflow::clip(),
+                border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
             BackgroundColor(header_button_color(false)),
             action,
         ))
@@ -3455,7 +3499,10 @@ pub(crate) fn spawn_pill_button(
         ));
 }
 
-pub(crate) fn spawn_button_row(parent: &mut ChildBuilder, buttons: &[(ViewerUiButton, &str)]) {
+pub(crate) fn spawn_button_row(
+    parent: &mut ChildSpawnerCommands,
+    buttons: &[(ViewerUiButton, &str)],
+) {
     parent
         .spawn(Node {
             height: Val::Px(30.0),
@@ -3470,7 +3517,7 @@ pub(crate) fn spawn_button_row(parent: &mut ChildBuilder, buttons: &[(ViewerUiBu
 }
 
 pub(crate) fn spawn_checkbox_row(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     mark_text: ViewerUiText,
     label: &str,
@@ -3480,7 +3527,7 @@ pub(crate) fn spawn_checkbox_row(
 
 /// A checkbox row whose label text also carries `label_bundle`.
 pub(crate) fn spawn_checkbox_row_with_label(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     mark_text: ViewerUiText,
     label: &str,
@@ -3504,10 +3551,10 @@ pub(crate) fn spawn_checkbox_row_with_label(
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
                     ..default()
                 },
-                BorderRadius::all(Val::Px(4.0)),
-                BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+                BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                 BackgroundColor(button_color(false, false)),
                 action,
             ))
@@ -3532,7 +3579,7 @@ pub(crate) fn spawn_checkbox_row_with_label(
         });
 }
 
-pub(crate) fn spawn_button(parent: &mut ChildBuilder, action: ViewerUiButton, label: &str) {
+pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiButton, label: &str) {
     parent
         .spawn((
             Button,
@@ -3544,10 +3591,10 @@ pub(crate) fn spawn_button(parent: &mut ChildBuilder, action: ViewerUiButton, la
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
                 overflow: Overflow::clip(),
+                border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-            BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
             BackgroundColor(button_color(false, false)),
             action,
         ))
@@ -3561,7 +3608,7 @@ pub(crate) fn spawn_button(parent: &mut ChildBuilder, action: ViewerUiButton, la
         ));
 }
 
-fn spawn_caption(parent: &mut ChildBuilder, label: &str) {
+fn spawn_caption(parent: &mut ChildSpawnerCommands, label: &str) {
     parent.spawn((
         Text::new(label),
         TextFont {
@@ -3572,7 +3619,7 @@ fn spawn_caption(parent: &mut ChildBuilder, label: &str) {
     ));
 }
 
-pub(crate) fn spawn_title(parent: &mut ChildBuilder, label: &str) {
+pub(crate) fn spawn_title(parent: &mut ChildSpawnerCommands, label: &str) {
     parent.spawn((
         Text::new(label),
         TextFont {
@@ -3583,7 +3630,7 @@ pub(crate) fn spawn_title(parent: &mut ChildBuilder, label: &str) {
     ));
 }
 
-pub(crate) fn spawn_text(parent: &mut ChildBuilder, text_kind: ViewerUiText) {
+pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiText) {
     parent.spawn((
         Text::new(""),
         TextFont {
@@ -3595,7 +3642,7 @@ pub(crate) fn spawn_text(parent: &mut ChildBuilder, text_kind: ViewerUiText) {
     ));
 }
 
-fn spawn_graph(parent: &mut ChildBuilder, count: usize, bar: fn(usize) -> PerfGraphBar) {
+fn spawn_graph(parent: &mut ChildSpawnerCommands, count: usize, bar: fn(usize) -> PerfGraphBar) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -3881,6 +3928,7 @@ mod tests {
         app.insert_resource(FolderControls::default());
         app.insert_resource(ControlBindings::default());
         app.init_resource::<AnimationSettings>();
+        app.init_resource::<ExperimentalSettings>();
         app.add_systems(
             Update,
             (
@@ -3893,6 +3941,7 @@ mod tests {
                 update_resolution_text,
                 update_start_text,
                 update_animation_text,
+                update_experimental_text,
             )
                 .chain(),
         );
@@ -3925,6 +3974,7 @@ mod tests {
                 update_resolution_button_colors,
                 update_start_button_colors,
                 update_animation_button_colors,
+                update_experimental_button_colors,
             )
                 .chain(),
         );
@@ -4004,8 +4054,11 @@ mod tests {
 
     #[test]
     fn pill_node_uses_fixed_pixel_radius_and_clips_overflow() {
-        let (node, radius, ..) = pill_node(300.0, ViewerUiPanel::ControlPanelPill);
-        assert_eq!(radius, BorderRadius::all(Val::Px(PILL_CORNER_RADIUS)));
+        let (node, ..) = pill_node(300.0, ViewerUiPanel::ControlPanelPill);
+        assert_eq!(
+            node.border_radius,
+            BorderRadius::all(Val::Px(PILL_CORNER_RADIUS))
+        );
         assert_eq!(node.overflow, Overflow::clip());
         let (expanded, _) = expanded_panel(ViewerUiPanel::ControlPanelExpanded);
         assert_eq!(expanded.overflow, Overflow::clip_x());

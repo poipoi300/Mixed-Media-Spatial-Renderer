@@ -917,7 +917,7 @@ pub fn handle_control_buttons(
 /// keypress cannot both close a control and open the pause menu.
 pub fn handle_control_keyboard(
     mut state: ResMut<ControlPanelState>,
-    mut keyboard_events: EventReader<bevy::input::keyboard::KeyboardInput>,
+    mut keyboard_events: MessageReader<bevy::input::keyboard::KeyboardInput>,
 ) {
     use bevy::input::keyboard::Key;
 
@@ -949,7 +949,7 @@ pub fn handle_control_keyboard(
 /// of adjusting navigation speed.
 pub fn handle_control_dropdown_scroll(
     mut state: ResMut<ControlPanelState>,
-    mut wheel_events: EventReader<bevy::input::mouse::MouseWheel>,
+    mut wheel_events: MessageReader<bevy::input::mouse::MouseWheel>,
     mut scroll_accumulator: Local<f32>,
 ) {
     use bevy::input::mouse::MouseScrollUnit;
@@ -988,12 +988,12 @@ pub fn rebuild_control_widgets(
     if state.rendered_revision == Some(state.panel.revision) {
         return;
     }
-    let Ok(root) = root_query.get_single() else {
+    let Ok(root) = root_query.single() else {
         return;
     };
     state.rendered_revision = Some(state.panel.revision);
     let widgets = state.panel.widgets.clone();
-    commands.entity(root).despawn_descendants();
+    commands.entity(root).despawn_related::<Children>();
     commands.entity(root).with_children(|parent| {
         for widget in &widgets {
             spawn_widget(parent, widget, 0);
@@ -1117,7 +1117,7 @@ pub fn update_control_button_colors(
 
 /// The panel pill: a static shell whose widget root is filled from the
 /// server's schema by [`rebuild_control_widgets`].
-pub(crate) fn spawn_control_panel_pill(parent: &mut ChildBuilder) {
+pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(218.0, ViewerUiPanel::ControlPanelPill))
         .with_children(|pill| {
@@ -1153,7 +1153,7 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildBuilder) {
         });
 }
 
-fn spawn_control_dropdown_menu(parent: &mut ChildBuilder) {
+fn spawn_control_dropdown_menu(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Node {
@@ -1163,10 +1163,10 @@ fn spawn_control_dropdown_menu(parent: &mut ChildBuilder) {
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(6.0),
                 border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(8.0)),
-            BorderColor(Color::srgba(0.70, 0.76, 0.84, 0.42)),
+            BorderColor::all(Color::srgba(0.70, 0.76, 0.84, 0.42)),
             BackgroundColor(Color::srgba(0.045, 0.052, 0.068, 0.94)),
             ViewerUiPanel::ControlDropdown,
             Interaction::default(),
@@ -1180,7 +1180,7 @@ fn spawn_control_dropdown_menu(parent: &mut ChildBuilder) {
         });
 }
 
-fn spawn_control_option_button(parent: &mut ChildBuilder, row_index: usize) {
+fn spawn_control_option_button(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
         .spawn((
             Button,
@@ -1193,10 +1193,10 @@ fn spawn_control_option_button(parent: &mut ChildBuilder, row_index: usize) {
                 align_items: AlignItems::Center,
                 border: UiRect::all(Val::Px(1.0)),
                 overflow: Overflow::clip(),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
-            BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.55)),
+            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
             BackgroundColor(button_color(false, false)),
             ViewerUiButton::SelectControlDropdownOption(row_index),
             ViewerUiPanel::ControlDropdownOption(row_index),
@@ -1212,7 +1212,7 @@ fn spawn_control_option_button(parent: &mut ChildBuilder, row_index: usize) {
         ));
 }
 
-fn spawn_widget(parent: &mut ChildBuilder, widget: &ControlWidget, depth: usize) {
+fn spawn_widget(parent: &mut ChildSpawnerCommands, widget: &ControlWidget, depth: usize) {
     match widget {
         ControlWidget::Group {
             id,
@@ -1233,7 +1233,7 @@ fn spawn_widget(parent: &mut ChildBuilder, widget: &ControlWidget, depth: usize)
 }
 
 fn spawn_group(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     group_id: &str,
     collapsible: bool,
     children: &[ControlWidget],
@@ -1263,7 +1263,7 @@ fn spawn_group(
     });
 }
 
-fn spawn_group_header(parent: &mut ChildBuilder, group_id: &str, collapsible: bool) {
+fn spawn_group_header(parent: &mut ChildSpawnerCommands, group_id: &str, collapsible: bool) {
     if !collapsible {
         parent.spawn((
             Text::new(""),
@@ -1289,9 +1289,9 @@ fn spawn_group_header(parent: &mut ChildBuilder, group_id: &str, collapsible: bo
                 justify_content: JustifyContent::FlexStart,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderRadius::all(Val::Px(6.0)),
             BackgroundColor(header_button_color(false)),
             ControlWidgetButton {
                 control_id: group_id.to_owned(),
@@ -1329,7 +1329,7 @@ fn spawn_group_header(parent: &mut ChildBuilder, group_id: &str, collapsible: bo
 /// A label beside a button showing the control's value — shared by select
 /// (which opens the dropdown) and text (which takes keyboard focus).
 fn spawn_value_row(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     control_id: &str,
     action: ControlAction,
     depth: usize,
@@ -1374,10 +1374,10 @@ fn spawn_value_row(
                             align_items: AlignItems::Center,
                             border: UiRect::all(Val::Px(1.0)),
                             overflow: Overflow::clip(),
+                            border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                             ..default()
                         },
-                        BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-                        BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+                        BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                         BackgroundColor(button_color(false, false)),
                         ControlWidgetButton {
                             control_id: control_id.to_owned(),
@@ -1401,7 +1401,7 @@ fn spawn_value_row(
         });
 }
 
-fn spawn_action_button(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
+fn spawn_action_button(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
     parent
         .spawn(indented_column(depth))
         .with_children(|column| {
@@ -1416,10 +1416,10 @@ fn spawn_action_button(parent: &mut ChildBuilder, control_id: &str, depth: usize
                         align_items: AlignItems::Center,
                         border: UiRect::all(Val::Px(1.0)),
                         overflow: Overflow::clip(),
+                        border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
                         ..default()
                     },
-                    BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-                    BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+                    BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                     BackgroundColor(button_color(false, false)),
                     ControlWidgetButton {
                         control_id: control_id.to_owned(),
@@ -1442,7 +1442,7 @@ fn spawn_action_button(parent: &mut ChildBuilder, control_id: &str, depth: usize
         });
 }
 
-fn spawn_toggle_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
+fn spawn_toggle_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
     parent
         .spawn(indented_column(depth))
         .with_children(|column| {
@@ -1464,10 +1464,10 @@ fn spawn_toggle_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
                             ..default()
                         },
-                        BorderRadius::all(Val::Px(4.0)),
-                        BorderColor(Color::srgba(0.7, 0.76, 0.84, 0.75)),
+                        BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
                         BackgroundColor(button_color(false, false)),
                         ControlWidgetButton {
                             control_id: control_id.to_owned(),
@@ -1503,7 +1503,7 @@ fn spawn_toggle_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
         });
 }
 
-fn spawn_slider_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
+fn spawn_slider_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
     parent
         .spawn(indented_column(depth))
         .with_children(|column| {
@@ -1554,10 +1554,10 @@ fn spawn_slider_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
                         justify_content: JustifyContent::FlexStart,
                         align_items: AlignItems::Center,
                         border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(8.0)),
                         ..default()
                     },
-                    BorderRadius::all(Val::Px(8.0)),
-                    BorderColor(Color::srgba(0.64, 0.70, 0.78, 0.55)),
+                    BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
                     BackgroundColor(button_color(false, false)),
                     RelativeCursorPosition::default(),
                     ControlWidgetButton {
@@ -1572,9 +1572,9 @@ fn spawn_slider_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
                                 width: Val::Percent(100.0),
                                 height: Val::Px(8.0),
                                 position_type: PositionType::Relative,
+                                border_radius: BorderRadius::MAX,
                                 ..default()
                             },
-                            BorderRadius::MAX,
                             BackgroundColor(Color::srgba(0.06, 0.075, 0.095, 0.95)),
                         ))
                         .with_children(|track| {
@@ -1584,9 +1584,9 @@ fn spawn_slider_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
                                     left: Val::Px(0.0),
                                     height: Val::Px(8.0),
                                     width: Val::Percent(0.0),
+                                    border_radius: BorderRadius::MAX,
                                     ..default()
                                 },
-                                BorderRadius::MAX,
                                 BackgroundColor(Color::srgb(0.22, 0.68, 1.0)),
                                 ControlWidgetPanel {
                                     control_id: control_id.to_owned(),
@@ -1601,7 +1601,7 @@ fn spawn_slider_row(parent: &mut ChildBuilder, control_id: &str, depth: usize) {
 
 /// The server's secondary line. Always spawned; it renders empty when the
 /// widget has no detail, so a server adding one needs no structural change.
-fn spawn_widget_detail(parent: &mut ChildBuilder, control_id: &str) {
+fn spawn_widget_detail(parent: &mut ChildSpawnerCommands, control_id: &str) {
     parent.spawn((
         Text::new(""),
         TextFont {
@@ -2084,13 +2084,16 @@ mod tests {
         });
         world.flush();
 
-        let mut button_query = world.query::<(&Node, &BorderRadius, &ControlWidgetButton)>();
+        let mut button_query = world.query::<(&Node, &ControlWidgetButton)>();
         let mut seen_buttons = 0;
-        for (node, radius, widget_button) in button_query.iter(&world) {
+        for (node, widget_button) in button_query.iter(&world) {
             seen_buttons += 1;
             match widget_button.action {
                 ControlAction::FocusText | ControlAction::Activate => {
-                    assert_eq!(*radius, BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)));
+                    assert_eq!(
+                        node.border_radius,
+                        BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS))
+                    );
                     assert_eq!(node.overflow, Overflow::clip());
                 }
                 ControlAction::ToggleBool => {
@@ -2103,12 +2106,12 @@ mod tests {
 
         // Labelled rows must grow vertically when labels wrap rather than
         // pinning a fixed height that overlaps adjacent controls.
-        let mut label_rows = world.query::<(&Parent, &ControlWidgetText)>();
+        let mut label_rows = world.query::<(&ChildOf, &ControlWidgetText)>();
         for (parent, text) in label_rows.iter(&world) {
             if matches!(text.role, ControlTextRole::Label)
                 && matches!(text.control_id.as_str(), "seed_binding" | "warm_start")
             {
-                let row_node = world.get::<Node>(parent.get()).expect("row node");
+                let row_node = world.get::<Node>(parent.parent()).expect("row node");
                 assert_eq!(row_node.height, Val::Auto);
                 assert!(matches!(row_node.min_height, Val::Px(h) if h >= 26.0));
             }

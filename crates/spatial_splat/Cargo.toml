@@ -1,0 +1,15 @@
+[package]
+name = "spatial_splat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# fp16 storage for gaussian parameters: the whole point of the format is that a
+# gaussian costs 18 bytes, and f32 would make it 36.
+half = { version = "2", features = ["bytemuck"] }
+# `extern_crate_alloc` provides `pod_collect_to_vec`, which copies the record
+# array out of an unaligned disk buffer; an 18-byte record cannot be cast in
+# place from bytes read off disk.
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
