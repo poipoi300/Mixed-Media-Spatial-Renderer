@@ -45,10 +45,11 @@ pub use controls_sheet::{
 };
 pub use edit_panel::{handle_edit_buttons, update_edit_button_colors, EditControls, EditRequest};
 pub use experimental_panel::{
-    handle_experimental_buttons, update_experimental_button_colors, update_experimental_text,
-    DlssFeature, DlssQuality, EffectiveDlss, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, DEFAULT_SPLAT_FILL_RADIUS,
-    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_SPLAT_FILL_RADIUS, TONEMAPPING_NAMES,
+    handle_experimental_buttons, scroll_experimental_screen, update_experimental_button_colors,
+    update_experimental_text, DlssFeature, DlssQuality, EffectiveDlss, ExperimentalSettings,
+    ExperimentalStatus, ExperimentalTonemapping, SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_SPLAT_FILL_RADIUS,
+    TONEMAPPING_NAMES,
 };
 pub use input_bindings::{
     capture_binding, update_control_input_state, update_typing_focus, Action, ActionCategory,

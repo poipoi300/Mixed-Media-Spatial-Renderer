@@ -30,11 +30,12 @@ use spatial_viewer_ui::{
     handle_pause_menu_buttons, handle_performance_buttons, handle_resolution_buttons,
     handle_score_buttons, handle_search_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, navigation_status,
-    rebuild_control_widgets, scroll_controls_sheet, spawn_look_crosshair, spawn_selection_box,
-    spawn_viewer_ui, toggle_hud, update_animation_button_colors, update_animation_panels,
-    update_animation_text, update_audio_text, update_billboard_button_colors,
-    update_billboard_panels, update_billboard_text, update_control_button_colors,
-    update_control_input_state, update_control_panels, update_control_text, update_controls_sheet,
+    rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
+    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
+    update_animation_button_colors, update_animation_panels, update_animation_text,
+    update_audio_text, update_billboard_button_colors, update_billboard_panels,
+    update_billboard_text, update_control_button_colors, update_control_input_state,
+    update_control_panels, update_control_text, update_controls_sheet,
     update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
     update_debug_text, update_edit_button_colors, update_experimental_button_colors,
     update_experimental_text, update_folder_button_colors, update_folder_panels,
@@ -739,7 +740,12 @@ fn main() -> Result<()> {
                     (handle_pause_menu_buttons, handle_window_picker_buttons),
                     handle_resolution_buttons,
                     handle_audio_buttons,
-                    (handle_animation_buttons, handle_experimental_buttons).chain(),
+                    (
+                        handle_animation_buttons,
+                        handle_experimental_buttons,
+                        scroll_experimental_screen,
+                    )
+                        .chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (apply_url_typing, handle_start_menu_buttons).chain(),
                     (
@@ -3071,6 +3077,7 @@ mod tests {
         initialize(&mut world, update_viewer_notices);
         initialize(&mut world, update_window_picker_button_colors);
         initialize(&mut world, handle_experimental_buttons);
+        initialize(&mut world, scroll_experimental_screen);
         initialize(&mut world, update_experimental_text);
         initialize(&mut world, update_experimental_button_colors);
         initialize(&mut world, sync_experimental_settings);
