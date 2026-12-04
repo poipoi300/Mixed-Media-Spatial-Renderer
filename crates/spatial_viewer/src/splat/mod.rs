@@ -1047,9 +1047,9 @@ fn prepare_composite_bind_group(
         *uniform_buffer = None;
         return;
     }
-    if !resources
+    if resources
         .as_deref()
-        .is_some_and(|res| res.bind_groups.is_some())
+        .is_none_or(|res| res.bind_groups.is_none())
     {
         commands.remove_resource::<composite::SplatCompositeBindGroup>();
         return;

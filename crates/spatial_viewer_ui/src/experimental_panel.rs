@@ -887,18 +887,22 @@ pub fn update_experimental_text(settings: Res<ExperimentalSettings>, mut text_qu
     }
 }
 
+pub type ExperimentalScrollListQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ComputedNode, &'static mut ScrollPosition),
+    (
+        With<ExperimentalScrollList>,
+        Without<ExperimentalScrollContent>,
+    ),
+>;
+
 /// Scrolls the Experimental screen body with the mouse wheel when a short
 /// viewport requires scrolling, and resets to the top when closed.
 pub fn scroll_experimental_screen(
     mut wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
-    mut lists: Query<
-        (&ComputedNode, &mut ScrollPosition),
-        (
-            With<ExperimentalScrollList>,
-            Without<ExperimentalScrollContent>,
-        ),
-    >,
+    mut lists: ExperimentalScrollListQuery,
     contents: Query<&ComputedNode, With<ExperimentalScrollContent>>,
 ) {
     let pixels: f32 = wheel
