@@ -200,7 +200,8 @@ those colors when an axis changes. Optional `axes.x_label`, `axes.y_label`,
 and `axes.z_label` colors must maintain 6.5:1 contrast against the gizmo halo
 on both poles. A rejected label color produces a warning and keeps the base
 label, or a label derived from the new axis color when that axis also
-changes. An `axes.neg_label_lift` that leaves no readable negative label is
+changes to a different color. A base label that an accepted
+`axes.neg_label_lift` makes unreadable is also replaced by a derived one. An `axes.neg_label_lift` that leaves no readable negative label is
 rejected with a warning.
 
 ### Sessions and fencing

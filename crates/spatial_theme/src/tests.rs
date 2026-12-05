@@ -750,3 +750,24 @@ fn a_mistyped_preset_after_a_valid_base_warns() {
     assert_eq!(result.theme.preset_id, CLASSIC_PRESET_ID);
     assert_eq!(result.warnings, ["Unknown theme preset \"clasic\"."]);
 }
+
+/// A server repeating the axis color already in force keeps the user's label.
+#[test]
+fn repeated_axis_color_keeps_the_user_label() {
+    let user: UserThemeFile = serde_json::from_value(json!({
+        "base": "classic",
+        "axes": {"x": "#600000", "x_label": "#ffaaaa"}
+    }))
+    .unwrap();
+    let user = user.resolve(None);
+    assert_eq!(user.theme.axes.labels[0], Rgba::hex(0xffaaaa));
+
+    for axes in [
+        json!({"x": "#600000"}),
+        json!({"x": "#600000", "x_label": "#444444"}),
+    ] {
+        let spec: ThemeSpec = serde_json::from_value(json!({ "axes": axes })).unwrap();
+        let result = ThemeRegistry::resolve_over(&user.theme, &spec);
+        assert_eq!(result.theme.axes.labels[0], Rgba::hex(0xffaaaa), "{axes}");
+    }
+}

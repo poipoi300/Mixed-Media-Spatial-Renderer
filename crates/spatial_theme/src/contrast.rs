@@ -578,7 +578,7 @@ mod tests {
     }
 
     /// Endpoint bounds alone reject a readable hue gradient; subdividing it
-    /// recovers the true minimum.
+    /// tightens the bound enough to prove it clears the minimum.
     #[test]
     fn subdividing_an_srgb_gradient_tightens_its_bound() {
         let gradient = Gradient::new(Rgba::hex(0xff0000), Rgba::hex(0x00ff00));

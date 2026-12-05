@@ -228,6 +228,7 @@ fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<
     .into_iter()
     .enumerate()
     {
+        let base_axis = axes.colors[index];
         color(&mut axes.colors[index], axis);
         if let Some(label) = label.map(Rgba::from) {
             if contrast::axis_label_is_readable(label, axes) {
@@ -238,9 +239,11 @@ fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<
                 "{field} needs 6.5:1 contrast on the gizmo halo. Using the base or derived label color."
             ));
         }
-        // A new axis color gets a label derived from it; otherwise the base
-        // label stays unless a lift change made it unreadable.
-        if axis.is_none() && contrast::axis_label_is_readable(axes.labels[index], axes) {
+        // A changed axis color gets a label derived from it; otherwise the
+        // base label stays unless a lift change made it unreadable.
+        if axes.colors[index] == base_axis
+            && contrast::axis_label_is_readable(axes.labels[index], axes)
+        {
             continue;
         }
         match contrast::derive_axis_label(axes.colors[index], axes) {
