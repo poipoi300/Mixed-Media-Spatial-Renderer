@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use ab_glyph::FontArc;
+use crate::label_font::LabelFont;
 use bevy::{
     asset::RenderAssetUsages,
     math::primitives::Rectangle,
@@ -690,7 +690,7 @@ pub fn spawn_boundary_walls(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    font: Option<&FontArc>,
+    font: Option<&LabelFont>,
 ) {
     let quad = meshes.add(Rectangle::new(1.0, 1.0));
     let backdrop_material = materials.add(StandardMaterial {

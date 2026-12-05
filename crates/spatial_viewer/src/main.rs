@@ -23,7 +23,7 @@ use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::{
     apply_search_typing, apply_url_typing, capture_binding, collect_performance_metrics,
-    handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
+    fit_hud_right_column, handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
     handle_control_buttons, handle_control_dropdown_scroll, handle_control_keyboard,
     handle_controls_sheet_buttons, handle_debug_buttons, handle_edit_buttons,
     handle_experimental_buttons, handle_folder_buttons, handle_navigation_buttons,
@@ -69,6 +69,8 @@ mod billboard_menu;
 mod catalog_load;
 mod catalog_session;
 mod cli;
+mod label_font;
+use label_font::load_label_font;
 mod controls_store;
 mod decode_budget;
 mod ffmpeg_pipe;
@@ -106,7 +108,7 @@ use arrangement_store::{
 use audio_stream::AudioPlaybackState;
 use axis_gizmo::{
     axis_gizmo_generic_up_vector, axis_gizmo_up_vector, axis_gizmo_view_direction,
-    handle_axis_gizmo_clicks, load_label_font, refresh_axis_gizmo_labels, spawn_axis_gizmo_3d,
+    handle_axis_gizmo_clicks, refresh_axis_gizmo_labels, spawn_axis_gizmo_3d,
     sync_axis_gizmo_camera, sync_axis_gizmo_labels, update_axis_gizmo_face_highlight,
     update_axis_gizmo_hover, update_axis_gizmo_label_hover, update_axis_gizmo_viewport,
 };
@@ -750,6 +752,7 @@ fn main() -> Result<()> {
                         handle_animation_buttons,
                         handle_experimental_buttons,
                         scroll_experimental_screen,
+                        fit_hud_right_column,
                     )
                         .chain(),
                     // Typing reaches the URL draft before the buttons read it.
@@ -1181,7 +1184,7 @@ fn setup_scene(
     commands.insert_resource(start_menu);
     commands.insert_resource(AxisGizmoState::default());
     commands.insert_resource(VideoControlsState::default());
-    let label_font = load_label_font();
+    let label_font = Some(load_label_font());
     spawn_boundary_walls(
         &mut commands,
         &mut meshes,

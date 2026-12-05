@@ -935,9 +935,7 @@ pub(crate) fn apply_projection_to_scene(
     let axis_labels = projection.axis_labels.clone().map(axis_label);
 
     cloud.rebuild_from_layout(commands, meshes, materials, point_cloud_layout);
-    *gizmo_labels = AxisGizmoLabels {
-        dimension_labels: axis_labels.clone(),
-    };
+    *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
     let retired = if reset_billboards {
         None
     } else {

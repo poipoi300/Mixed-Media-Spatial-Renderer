@@ -5,6 +5,11 @@ mod controls_sheet;
 mod edit_panel;
 mod experimental_panel;
 mod folder_panel;
+mod hud_frame;
+pub use hud_frame::{
+    fit_hud_right_column, hud_gizmo_rect, hud_right_column_max_height, hud_safe_frame,
+    HudRightColumn, HUD_GIZMO_MAX, HUD_INSET, HUD_MAX_ASPECT,
+};
 mod input_bindings;
 mod look_crosshair;
 mod notices;
@@ -1776,12 +1781,12 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
             parent
                 .spawn((
                     Node {
+                        // Resolves to `hud_safe_frame`: full height, width
+                        // capped at `HUD_MAX_ASPECT` of it. Keep the two in step.
                         position_type: PositionType::Relative,
-                        width: Val::VMin(177.7778),
-                        height: Val::VMin(100.0),
+                        width: Val::Vh(100.0 * HUD_MAX_ASPECT),
+                        height: Val::Percent(100.0),
                         max_width: Val::Percent(100.0),
-                        max_height: Val::Percent(100.0),
-                        aspect_ratio: Some(16.0 / 9.0),
                         ..default()
                     },
                     HudPanels,
@@ -1793,19 +1798,31 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                     // of the 16:9 frame so collapsed pills hug the frame
                     // instead of floating at a fixed column width.
                     bounds
-                        .spawn(Node {
-                            position_type: PositionType::Absolute,
-                            top: Val::Px(18.0),
-                            right: Val::Px(18.0),
-                            width: Val::Px(300.0),
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::FlexEnd,
-                            row_gap: Val::Px(8.0),
-                            ..default()
-                        })
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                top: Val::Px(HUD_INSET),
+                                right: Val::Px(HUD_INSET),
+                                width: Val::Px(300.0),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::FlexEnd,
+                                row_gap: Val::Px(8.0),
+                                // Height capped above the gizmo by
+                                // `fit_hud_right_column`.
+                                overflow: Overflow::scroll_y(),
+                                ..default()
+                            },
+                            ScrollPosition::default(),
+                            RelativeCursorPosition::default(),
+                            HudRightColumn,
+                        ))
                         .with_children(|menus| {
                             spawn_header(menus, "Navigation");
                             spawn_speed_pill(menus);
+                            // The bottom-right corner belongs to the axis gizmo.
+                            spawn_header(menus, "Developer");
+                            spawn_debug_pill(menus);
+                            spawn_performance_pill(menus);
                         });
                     bounds
                         .spawn(Node {
@@ -1825,22 +1842,6 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             spawn_folder_pill(view);
                             spawn_search_pill(view);
                             spawn_edit_pill(view);
-                        });
-                    bounds
-                        .spawn(Node {
-                            position_type: PositionType::Absolute,
-                            bottom: Val::Px(18.0),
-                            right: Val::Px(18.0),
-                            width: Val::Px(300.0),
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::FlexEnd,
-                            row_gap: Val::Px(8.0),
-                            ..default()
-                        })
-                        .with_children(|developer| {
-                            spawn_header(developer, "Developer");
-                            spawn_debug_pill(developer);
-                            spawn_performance_pill(developer);
                         });
                 });
             spawn_rename_prompt(parent);

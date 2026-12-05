@@ -26,7 +26,8 @@ pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
                     SessionPill,
                     Node {
                         display: Display::None,
-                        max_width: Val::Percent(60.0),
+                        // Narrow enough to stay clear of the bottom-right gizmo.
+                        max_width: Val::Percent(40.0),
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
                         border_radius: BorderRadius::all(Val::Px(14.0)),
                         ..default()

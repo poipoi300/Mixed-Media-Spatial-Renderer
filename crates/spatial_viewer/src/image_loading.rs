@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ab_glyph::FontArc;
+use crate::label_font::LabelFont;
 use bevy::{math::primitives::Rectangle, prelude::*};
 use spatial_geometry::normalized_or;
 use spatial_viewer_ui::{
@@ -249,7 +249,7 @@ pub struct BillboardAxisLabels(pub [Option<String>; 3]);
 /// axis gizmo and video control labels. `None` when the bundled font failed
 /// to load, in which case no coordinate labels are rendered.
 #[derive(Resource)]
-pub struct BillboardLabelFont(pub Option<FontArc>);
+pub struct BillboardLabelFont(pub Option<LabelFont>);
 
 /// Marker for a billboard's coordinate-text child entity, toggled by the
 /// "Show coordinates" checkbox.
@@ -1659,7 +1659,7 @@ fn spawn_coordinate_label(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    font: &FontArc,
+    font: &LabelFont,
     billboard_entity: Entity,
     lines: &[(usize, String)],
     billboard_world_size: f32,

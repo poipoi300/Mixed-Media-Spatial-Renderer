@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ab_glyph::FontArc;
+use crate::label_font::LabelFont;
 use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
 use bevy::math::primitives::Rectangle;
@@ -60,7 +60,7 @@ const FILL_Z: f32 = 2.0;
 const KNOB_Z: f32 = 3.0;
 
 #[derive(Resource, Default)]
-pub(crate) struct VideoControlsFont(pub Option<FontArc>);
+pub(crate) struct VideoControlsFont(pub Option<LabelFont>);
 
 /// Root of one video's strip; its `StripLayout` sits alongside.
 #[derive(Component)]
@@ -713,7 +713,7 @@ fn part_transform(
     }
 }
 
-fn render_time_label(font: &FontArc, text: &str) -> crate::axis_gizmo::RenderedLabelText {
+fn render_time_label(font: &LabelFont, text: &str) -> crate::axis_gizmo::RenderedLabelText {
     render_label_text(
         font,
         &[LabelTextLine {
@@ -731,7 +731,7 @@ fn spawn_video_strip(
     commands: &mut Commands,
     strip_assets: &VideoStripAssets,
     label_assets: &mut StripLabelAssets,
-    font: Option<&FontArc>,
+    font: Option<&LabelFont>,
     image_id: usize,
     duration_seconds: f32,
     placement: Option<StripPlacement>,

@@ -1,0 +1,202 @@
+//! The frame HUD elements anchor to, shared by the Bevy UI panels and the
+//! elements drawn outside it (the axis gizmo), so every corner element sits in
+//! the same corner on any window shape.
+
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::prelude::*;
+use bevy::ui::RelativeCursorPosition;
+use bevy::window::PrimaryWindow;
+
+const WHEEL_LINE_PIXELS: f32 = 28.0;
+
+/// The top-right pill column, kept above the axis gizmo.
+#[derive(Component)]
+pub struct HudRightColumn;
+
+/// The widest the HUD frame gets, as width over height. On a wider window the
+/// frame is centered with the extra width left empty; on a narrower one it
+/// fills the window.
+pub const HUD_MAX_ASPECT: f32 = 16.0 / 9.0;
+
+/// The HUD frame inside a window, in window pixels with the origin top-left:
+/// the full window height, and the window width capped at [`HUD_MAX_ASPECT`],
+/// centered horizontally.
+///
+/// This is the rect the `HudPanels` UI node resolves to (full height, width
+/// `Vh`-sized and capped at `100%`), so code positioning things by hand
+/// matches the UI pills on landscape and portrait windows alike.
+pub fn hud_safe_frame(window_size: Vec2) -> Rect {
+    let width = window_size.x.min(window_size.y * HUD_MAX_ASPECT);
+    let left = (window_size.x - width) * 0.5;
+    Rect::new(left, 0.0, left + width, window_size.y)
+}
+
+/// The inset every corner element keeps from the frame edge.
+pub const HUD_INSET: f32 = 18.0;
+/// The largest the axis gizmo gets, in window pixels.
+pub const HUD_GIZMO_MAX: f32 = 340.0;
+const HUD_GIZMO_MIN: f32 = 220.0;
+const HUD_GIZMO_FRACTION: f32 = 0.28;
+
+/// The square the axis gizmo occupies: the bottom-right corner of
+/// [`hud_safe_frame`], [`HUD_INSET`] in, sized to the frame height. `None`
+/// when the window is too small to fit it.
+pub fn hud_gizmo_rect(window_size: Vec2) -> Option<Rect> {
+    if window_size.x <= f32::EPSILON || window_size.y <= f32::EPSILON {
+        return None;
+    }
+    let frame = hud_safe_frame(window_size);
+    let size = (frame.height() * HUD_GIZMO_FRACTION)
+        .round()
+        .clamp(HUD_GIZMO_MIN, HUD_GIZMO_MAX);
+    if frame.width() <= size + HUD_INSET * 2.0 || frame.height() <= size + HUD_INSET * 2.0 {
+        return None;
+    }
+    let max = frame.max - Vec2::splat(HUD_INSET);
+    Some(Rect::from_corners(max - Vec2::splat(size), max))
+}
+
+/// The tallest the top-right column may grow, from its top inset to just
+/// above the gizmo, so an expanded pill never covers it.
+pub fn hud_right_column_max_height(window_size: Vec2) -> f32 {
+    const GAP: f32 = 8.0;
+    let bottom =
+        hud_gizmo_rect(window_size).map_or(window_size.y - HUD_INSET, |gizmo| gizmo.min.y - GAP);
+    (bottom - HUD_INSET).max(0.0)
+}
+
+/// Caps the top-right column's height above the gizmo for the current
+/// window, and scrolls it with the wheel while the pointer is over it, so an
+/// expanded pill neither covers the gizmo nor gets cut off.
+pub fn fit_hud_right_column(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut columns: Query<
+        (
+            &mut Node,
+            &ComputedNode,
+            &mut ScrollPosition,
+            &RelativeCursorPosition,
+        ),
+        With<HudRightColumn>,
+    >,
+) {
+    let pixels: f32 = wheel
+        .read()
+        .map(|event| match event.unit {
+            MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
+            MouseScrollUnit::Pixel => event.y,
+        })
+        .sum();
+    let (Ok(window), Ok((mut node, computed, mut scroll, cursor))) =
+        (windows.single(), columns.single_mut())
+    else {
+        return;
+    };
+    let max_height = Val::Px(hud_right_column_max_height(window.resolution.size()));
+    if node.max_height != max_height {
+        node.max_height = max_height;
+    }
+    let scale = computed.inverse_scale_factor();
+    let max_scroll = ((computed.content_size.y - computed.size().y) * scale).max(0.0);
+    let delta = if cursor.cursor_over() { pixels } else { 0.0 };
+    let y = (scroll.y - delta).clamp(0.0, max_scroll);
+    if scroll.y != y {
+        scroll.y = y;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_fills_windows_up_to_sixteen_nine_and_centers_wider_ones() {
+        for size in [
+            Vec2::new(1600.0, 900.0),
+            Vec2::new(1440.0, 900.0),
+            Vec2::new(1000.0, 1000.0),
+            Vec2::new(700.0, 1000.0),
+        ] {
+            assert_eq!(hud_safe_frame(size), Rect::new(0.0, 0.0, size.x, size.y));
+        }
+        assert_eq!(
+            hud_safe_frame(Vec2::new(2560.0, 1080.0)),
+            Rect::new(320.0, 0.0, 2240.0, 1080.0)
+        );
+    }
+
+    fn column_app(cursor_over: bool) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_message::<MouseWheel>();
+        app.add_systems(Update, fit_hud_right_column);
+        app.world_mut().spawn((
+            Window {
+                resolution: (960u32, 540u32).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        // An expanded column 600px tall shown in 276px.
+        let column = app
+            .world_mut()
+            .spawn((
+                Node::default(),
+                ComputedNode {
+                    size: Vec2::new(300.0, 276.0),
+                    content_size: Vec2::new(300.0, 600.0),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                RelativeCursorPosition {
+                    cursor_over,
+                    normalized: None,
+                },
+                HudRightColumn,
+            ))
+            .id();
+        (app, column)
+    }
+
+    fn wheel_down(app: &mut App, lines: f32) {
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: -lines,
+            window: Entity::PLACEHOLDER,
+        });
+    }
+
+    /// An expanded pill at the smallest window scrolls inside a column that
+    /// ends above the gizmo, instead of covering it.
+    #[test]
+    fn the_column_is_capped_above_the_gizmo_and_scrolls_when_hovered() {
+        let (mut app, column) = column_app(true);
+        wheel_down(&mut app, 100.0);
+        app.update();
+        let world = app.world();
+        assert_eq!(
+            world.get::<Node>(column).unwrap().max_height,
+            Val::Px(276.0)
+        );
+        // Scrolled to the end and no further: 600 - 276.
+        assert_eq!(world.get::<ScrollPosition>(column).unwrap().y, 324.0);
+    }
+
+    #[test]
+    fn the_wheel_elsewhere_leaves_the_column_alone() {
+        let (mut app, column) = column_app(false);
+        wheel_down(&mut app, 3.0);
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(column).unwrap().y, 0.0);
+    }
+
+    #[test]
+    fn the_right_column_stops_above_the_gizmo() {
+        // 960x540: gizmo is 220px from y=302 to 522.
+        let window = Vec2::new(960.0, 540.0);
+        let gizmo = hud_gizmo_rect(window).unwrap();
+        assert_eq!(gizmo, Rect::new(722.0, 302.0, 942.0, 522.0));
+        assert_eq!(hud_right_column_max_height(window), 302.0 - 8.0 - 18.0);
+    }
+}

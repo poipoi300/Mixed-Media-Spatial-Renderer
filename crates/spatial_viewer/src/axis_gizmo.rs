@@ -1,5 +1,3 @@
-use std::{env, fs, path::PathBuf};
-
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use bevy::{
     asset::RenderAssetUsages,
@@ -13,11 +11,11 @@ use bevy::{
 };
 use image::{Rgba, RgbaImage};
 use spatial_viewer_ui::{
-    Action, AxisGizmoFace, AxisGizmoState, ControlInput, HudVisibility, PauseMenuState,
-    UiInputCapture,
+    hud_gizmo_rect, Action, AxisGizmoFace, AxisGizmoState, ControlInput, HudVisibility,
+    PauseMenuState, UiInputCapture, HUD_GIZMO_MAX,
 };
 
-use super::{BillboardLabelFont, FlyCamera, PRESENTATION_RENDER_LAYER};
+use super::{label_font::LabelFont, BillboardLabelFont, FlyCamera, PRESENTATION_RENDER_LAYER};
 
 const GIZMO_RENDER_LAYER: usize = 1;
 // Camera pulled back far enough that the axis labels at
@@ -26,11 +24,6 @@ const GIZMO_RENDER_LAYER: usize = 1;
 const GIZMO_CAMERA_DISTANCE: f32 = 6.4;
 const GIZMO_CAMERA_FOV_DEGREES: f32 = 44.0;
 const GIZMO_TEXTURE_SIZE: u32 = 512;
-const GIZMO_CANVAS_MIN: f32 = 220.0;
-const GIZMO_CANVAS_MAX: f32 = 340.0;
-const GIZMO_CANVAS_FRACTION: f32 = 0.28;
-/// Matches the 18px inset the UI pills use inside the 16:9 frame.
-const GIZMO_CANVAS_MARGIN: f32 = 18.0;
 const GIZMO_CANVAS_Z: f32 = 10.0;
 /// Half-extent of the invisible cube that the clickable face/edge/corner
 /// hit regions are laid out on. The rendered core is a sphere (see
@@ -217,7 +210,7 @@ pub fn spawn_axis_gizmo_3d(
     commands.spawn((
         Sprite {
             image: gizmo_target.clone(),
-            custom_size: Some(Vec2::splat(GIZMO_CANVAS_MAX)),
+            custom_size: Some(Vec2::splat(HUD_GIZMO_MAX)),
             ..default()
         },
         Anchor::BOTTOM_LEFT,
@@ -321,9 +314,7 @@ pub fn spawn_axis_gizmo_3d(
             Name::new(format!("axis gizmo {} label", face_label(face))),
         ));
     }
-    commands.insert_resource(AxisGizmoLabels {
-        dimension_labels: axis_labels.clone(),
-    });
+    commands.insert_resource(AxisGizmoLabels::new(axis_labels.clone(), None));
 
     commands.spawn((
         Camera3d::default(),
@@ -352,6 +343,30 @@ pub fn spawn_axis_gizmo_3d(
 #[derive(Resource, Default)]
 pub struct AxisGizmoLabels {
     pub dimension_labels: [String; 3],
+    /// `[negative, positive]` end labels per axis, where the server sends
+    /// them; an axis without them shows its dimension label at both ends.
+    pub pole_labels: [Option<[String; 2]>; 3],
+}
+
+impl AxisGizmoLabels {
+    pub fn new(
+        dimension_labels: [String; 3],
+        pole_labels: Option<[Option<[String; 2]>; 3]>,
+    ) -> Self {
+        Self {
+            dimension_labels,
+            pole_labels: pole_labels.unwrap_or_default(),
+        }
+    }
+
+    /// The text the label at `face` shows.
+    fn face_text(&self, face: AxisGizmoFace) -> &str {
+        let axis = axis_index(face);
+        match &self.pole_labels[axis] {
+            Some(poles) => &poles[usize::from(is_positive_face(face))],
+            None => &self.dimension_labels[axis],
+        }
+    }
 }
 
 /// Rasterizes at most one stale gizmo label per frame. A label is stale
@@ -372,12 +387,11 @@ pub fn refresh_axis_gizmo_labels(
         return;
     };
     let Some((entity, mut label)) = labels.iter_mut().find(|(_, label)| {
-        label.rendered_dimension_label.as_deref()
-            != Some(labels_text.dimension_labels[axis_index(label.face)].as_str())
+        label.rendered_dimension_label.as_deref() != Some(labels_text.face_text(label.face))
     }) else {
         return;
     };
-    let full_dimension_label = labels_text.dimension_labels[axis_index(label.face)].clone();
+    let full_dimension_label = labels_text.face_text(label.face).to_owned();
     let variants = build_gizmo_label_variants(
         &mut meshes,
         &mut materials,
@@ -426,7 +440,7 @@ fn build_gizmo_label_variants(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    font: &FontArc,
+    font: &LabelFont,
     face: AxisGizmoFace,
     full_dimension_label: &str,
 ) -> AxisGizmoLabelVariants {
@@ -445,7 +459,7 @@ fn build_gizmo_label_variants(
             LabelTextLine {
                 text: axis_label,
                 font_size: GIZMO_AXIS_LABEL_FONT_SIZE,
-                color: axis_color_rgba(face),
+                color: axis_label_text_rgba(face),
             },
             LabelTextLine {
                 text: &dimension_label,
@@ -465,7 +479,7 @@ fn build_gizmo_label_variants(
             LabelTextLine {
                 text: axis_label,
                 font_size: GIZMO_AXIS_LABEL_FONT_SIZE * GIZMO_LABEL_HOVER_SCALE,
-                color: axis_color_rgba(face),
+                color: axis_label_text_rgba(face),
             },
             LabelTextLine {
                 text: full_dimension_label,
@@ -775,7 +789,7 @@ fn build_gizmo_label_variant(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    font: &FontArc,
+    font: &LabelFont,
     lines: &[LabelTextLine<'_>],
     world_height: f32,
     max_world_width: f32,
@@ -837,7 +851,7 @@ fn shadow_passes(shadow: LabelShadow) -> &'static [(f32, f32, u8)] {
 }
 
 pub(crate) fn render_label_text(
-    font: &FontArc,
+    font: &LabelFont,
     lines: &[LabelTextLine<'_>],
     world_height: f32,
     max_world_width: f32,
@@ -852,7 +866,7 @@ pub(crate) fn render_label_text(
 }
 
 pub(crate) fn render_label_text_with_shadow(
-    font: &FontArc,
+    font: &LabelFont,
     lines: &[LabelTextLine<'_>],
     world_height: f32,
     max_world_width: f32,
@@ -876,7 +890,7 @@ pub(crate) fn render_label_text_with_shadow(
         .iter()
         .map(|line| {
             let scale = PxScale::from(line.font_size);
-            let scaled_font = font.as_scaled(scale);
+            let scaled_font = font.primary().as_scaled(scale);
             let line_height = (scaled_font.height() + scaled_font.line_gap())
                 .ceil()
                 .max(1.0);
@@ -927,7 +941,7 @@ pub(crate) fn render_label_text_with_shadow(
     let mut baseline_cursor = GIZMO_LABEL_PADDING as f32;
 
     for (text, scale, line_height, color) in &render_lines {
-        let scaled_font = font.as_scaled(*scale);
+        let scaled_font = font.primary().as_scaled(*scale);
         let baseline = baseline_cursor + scaled_font.ascent();
         let pixel_width = line_width(font, *scale, text);
         let x = (rgba.width() as f32 - pixel_width) * 0.5;
@@ -956,7 +970,7 @@ pub(crate) fn render_label_text_with_shadow(
 /// A tag `world_height` tall: `badge` on a filled pill, then `spans` of
 /// text in their own colors, on the dark halo labels carry.
 pub(crate) fn render_tag(
-    font: &FontArc,
+    font: &LabelFont,
     badge: &str,
     spans: &[(&str, [u8; 4])],
     font_size: f32,
@@ -965,7 +979,7 @@ pub(crate) fn render_tag(
     badge_color: [u8; 4],
 ) -> RenderedLabelText {
     let scale = PxScale::from(font_size);
-    let scaled_font = font.as_scaled(scale);
+    let scaled_font = font.primary().as_scaled(scale);
     let height = (scaled_font.height() * 1.45).ceil().max(2.0);
     let radius = height * 0.5;
     let badge_text_width = line_width(font, scale, badge);
@@ -1039,7 +1053,7 @@ pub(crate) fn render_tag(
 #[allow(clippy::too_many_arguments)]
 fn draw_shadowed_text_line(
     image: &mut RgbaImage,
-    font: &FontArc,
+    font: &LabelFont,
     scale: PxScale,
     text: &str,
     x: f32,
@@ -1063,25 +1077,28 @@ fn draw_shadowed_text_line(
 
 fn draw_text_line(
     image: &mut RgbaImage,
-    font: &FontArc,
+    font: &LabelFont,
     scale: PxScale,
     text: &str,
     mut x: f32,
     baseline: f32,
     color: [u8; 4],
 ) {
-    let scaled_font = font.as_scaled(scale);
-    let mut previous = None;
+    let mut previous: Option<(&FontArc, GlyphId)> = None;
     for character in text.chars() {
-        let glyph_id = scaled_font.glyph_id(character);
-        if let Some(previous_id) = previous {
-            x += scaled_font.kern(previous_id, glyph_id);
+        let (glyph_font, glyph_id) = font.resolve(character);
+        let scaled_font = glyph_font.as_scaled(scale);
+        // Kerning pairs only exist within one font.
+        if let Some((previous_font, previous_id)) = previous {
+            if std::ptr::eq(previous_font, glyph_font) {
+                x += scaled_font.kern(previous_id, glyph_id);
+            }
         }
         let glyph = glyph_id.with_scale_and_position(scale, point(x, baseline));
         x += scaled_font.h_advance(glyph_id);
-        previous = Some(glyph_id);
+        previous = Some((glyph_font, glyph_id));
 
-        let Some(outlined) = font.outline_glyph(glyph) else {
+        let Some(outlined) = glyph_font.outline_glyph(glyph) else {
             continue;
         };
         let bounds = outlined.px_bounds();
@@ -1132,17 +1149,19 @@ pub(crate) fn blend_label_pixel(
     pixel[3] = (output_alpha * 255.0).round() as u8;
 }
 
-fn line_width(font: &FontArc, scale: PxScale, text: &str) -> f32 {
-    let scaled_font = font.as_scaled(scale);
+fn line_width(font: &LabelFont, scale: PxScale, text: &str) -> f32 {
     let mut width = 0.0;
-    let mut previous: Option<GlyphId> = None;
+    let mut previous: Option<(&FontArc, GlyphId)> = None;
     for character in text.chars() {
-        let glyph_id = scaled_font.glyph_id(character);
-        if let Some(previous_id) = previous {
-            width += scaled_font.kern(previous_id, glyph_id);
+        let (glyph_font, glyph_id) = font.resolve(character);
+        let scaled_font = glyph_font.as_scaled(scale);
+        if let Some((previous_font, previous_id)) = previous {
+            if std::ptr::eq(previous_font, glyph_font) {
+                width += scaled_font.kern(previous_id, glyph_id);
+            }
         }
         width += scaled_font.h_advance(glyph_id);
-        previous = Some(glyph_id);
+        previous = Some((glyph_font, glyph_id));
     }
     width.max(1.0)
 }
@@ -1226,62 +1245,12 @@ fn wrap_text_to_pixel_width(
     lines
 }
 
-pub(crate) fn load_label_font() -> Option<FontArc> {
-    for path in gizmo_font_candidates() {
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        match FontArc::try_from_vec(bytes) {
-            Ok(font) => return Some(font),
-            Err(error) => eprintln!("Failed to load gizmo font {}: {error}", path.display()),
-        }
-    }
-    eprintln!(
-        "No gizmo font found. Set SPATIAL_VIEWER_GIZMO_FONT to a TrueType/OpenType font path."
-    );
-    None
-}
-
-fn gizmo_font_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path) = env::var_os("SPATIAL_VIEWER_GIZMO_FONT") {
-        paths.push(PathBuf::from(path));
-    }
-    paths.extend([
-        PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
-        PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
-        PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-    ]);
-    paths
-}
-
+/// The gizmo shares the HUD frame's bottom-right corner with the UI pills.
 fn axis_gizmo_canvas_layout(window_size: Vec2) -> Option<AxisGizmoCanvasLayout> {
-    if window_size.x <= f32::EPSILON || window_size.y <= f32::EPSILON {
-        return None;
-    }
-    // Anchor inside the largest 16:9 rect centered in the window — the same
-    // frame the UI pills use — so the gizmo respects the 16:9 convention
-    // instead of drifting to the raw window corner.
-    let frame_height = window_size.y.min(window_size.x * 9.0 / 16.0);
-    let frame_width = frame_height * 16.0 / 9.0;
-    let frame_top_left = (window_size - Vec2::new(frame_width, frame_height)) * 0.5;
-    let size = (frame_height * GIZMO_CANVAS_FRACTION)
-        .round()
-        .clamp(GIZMO_CANVAS_MIN, GIZMO_CANVAS_MAX);
-    let margin = GIZMO_CANVAS_MARGIN;
-    if frame_width <= size + margin * 2.0 || frame_height <= size + margin * 2.0 {
-        return None;
-    }
+    let rect = hud_gizmo_rect(window_size)?;
     Some(AxisGizmoCanvasLayout {
-        top_left: Vec2::new(
-            frame_top_left.x + margin,
-            frame_top_left.y + frame_height - size - margin,
-        ),
-        size,
+        top_left: rect.min,
+        size: rect.width(),
     })
 }
 
@@ -1474,6 +1443,17 @@ pub(crate) const AXIS_TEXT_COLORS: [[u8; 4]; 3] = [
     [138, 178, 255, 255],
 ];
 
+/// The `+X`..`-Z` marker text color: the lightened axis text color, a shade
+/// dimmer on negative ends, still readable over the label halo.
+fn axis_label_text_rgba(face: AxisGizmoFace) -> [u8; 4] {
+    let [red, green, blue, alpha] = AXIS_TEXT_COLORS[axis_index(face)];
+    if is_positive_face(face) {
+        return [red, green, blue, alpha];
+    }
+    let dim = |channel: u8| (f32::from(channel) * 0.9).round() as u8;
+    [dim(red), dim(green), dim(blue), alpha]
+}
+
 fn axis_color(face: AxisGizmoFace) -> Color {
     let base = match axis_index(face) {
         0 => Vec3::new(0.95, 0.18, 0.24),
@@ -1486,21 +1466,6 @@ fn axis_color(face: AxisGizmoFace) -> Color {
         base.y * multiplier,
         base.z * multiplier,
     )
-}
-
-fn axis_color_rgba(face: AxisGizmoFace) -> [u8; 4] {
-    let (red, green, blue): (f32, f32, f32) = match axis_index(face) {
-        0 => (242.0, 46.0, 61.0),
-        1 => (51.0, 235.0, 92.0),
-        _ => (51.0, 122.0, 255.0),
-    };
-    let multiplier = if is_positive_face(face) { 1.0 } else { 0.72 };
-    [
-        (red * multiplier).round() as u8,
-        (green * multiplier).round() as u8,
-        (blue * multiplier).round() as u8,
-        255,
-    ]
 }
 
 fn axis_material(color: Color, alpha: f32) -> StandardMaterial {
@@ -1720,28 +1685,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canvas_is_bottom_left_inside_sixteen_nine_frame() {
-        // 1600x1000 window holds a 1600x900 frame centered vertically, so
-        // the canvas hugs the frame's bottom-left corner, not the window's.
-        let layout = axis_gizmo_canvas_layout(Vec2::new(1600.0, 1000.0)).expect("layout");
+    fn each_end_shows_its_own_pole_label_when_the_server_sends_them() {
+        let labels = AxisGizmoLabels {
+            dimension_labels: ["dark ↔ bright".into(), "Seed".into(), "None".into()],
+            pole_labels: [Some(["dark".into(), "bright".into()]), None, None],
+        };
+        assert_eq!(labels.face_text(AxisGizmoFace::NegativeX), "dark");
+        assert_eq!(labels.face_text(AxisGizmoFace::PositiveX), "bright");
+        assert_eq!(labels.face_text(AxisGizmoFace::NegativeY), "Seed");
+        assert_eq!(labels.face_text(AxisGizmoFace::PositiveY), "Seed");
+    }
 
-        assert_eq!(layout.top_left.x, 18.0);
-        assert_eq!(layout.top_left.y, 680.0);
-        assert_eq!(layout.size, 252.0);
+    /// Relative luminance per WCAG, for contrast checks.
+    fn luminance([red, green, blue, _]: [u8; 4]) -> f32 {
+        let linear = |channel: u8| {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+
+    /// Every axis marker, negative ends included, reads at 6.5:1 or better
+    /// against the near-black halo labels are drawn on.
+    #[test]
+    fn axis_markers_contrast_with_the_label_halo() {
+        let halo = luminance([8, 10, 14, 255]);
+        for face in signed_faces() {
+            let contrast = (luminance(axis_label_text_rgba(face)) + 0.05) / (halo + 0.05);
+            assert!(contrast >= 6.5, "{face:?}: {contrast:.2}");
+        }
+    }
+
+    /// The canvas hugs the bottom-right corner of the HUD frame, 18px in,
+    /// on wide, 16:9, 16:10, square and ultrawide windows alike.
+    #[test]
+    fn canvas_sits_bottom_right_in_the_hud_frame() {
+        for (window, top_left, size) in [
+            (Vec2::new(1600.0, 900.0), Vec2::new(1330.0, 630.0), 252.0),
+            (Vec2::new(1440.0, 900.0), Vec2::new(1170.0, 630.0), 252.0),
+            (Vec2::new(1000.0, 1000.0), Vec2::new(702.0, 702.0), 280.0),
+            // A 1920px frame centered in the window: its right edge is 2240.
+            (Vec2::new(2560.0, 1080.0), Vec2::new(1920.0, 760.0), 302.0),
+        ] {
+            let layout = axis_gizmo_canvas_layout(window).expect("layout");
+            assert_eq!((layout.top_left, layout.size), (top_left, size), "{window}");
+        }
     }
 
     #[test]
     fn cursor_inside_canvas_maps_to_gizmo_texture() {
         let window = Window {
-            resolution: (1600u32, 1000u32).into(),
+            resolution: (1000u32, 1000u32).into(),
             ..default()
         };
 
+        // Canvas spans 702..982 on both axes; its center is texture center.
         assert_eq!(
-            cursor_in_canvas(&window, Vec2::new(144.0, 806.0)),
+            cursor_in_canvas(&window, Vec2::new(842.0, 842.0)),
             Some(Vec2::splat(256.0))
         );
-        assert_eq!(cursor_in_canvas(&window, Vec2::new(17.0, 806.0)), None);
+        assert_eq!(cursor_in_canvas(&window, Vec2::new(701.0, 842.0)), None);
+        assert_eq!(cursor_in_canvas(&window, Vec2::new(842.0, 983.0)), None);
     }
 
     fn mesh_positions(mesh: &Mesh) -> Vec<Vec3> {
