@@ -6,6 +6,7 @@ mod edit_panel;
 mod experimental_panel;
 mod folder_panel;
 mod hud_frame;
+pub mod hud_style;
 pub use hud_frame::{
     fit_hud_right_column, hud_gizmo_rect, hud_right_column_max_height, hud_safe_frame,
     HudRightColumn, HUD_GIZMO_MAX, HUD_INSET, HUD_MAX_ASPECT,

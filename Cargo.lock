@@ -6224,7 +6224,10 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "bevy",
+ "serde_json",
  "spatial_api",
+ "spatial_theme",
+ "tempfile",
 ]
 
 [[package]]
