@@ -2220,9 +2220,14 @@ fn fly_camera_controls(
     // field focused — the wheel scrolls that control and typed characters
     // edit it, so neither may drive the camera. While a manual-spacing drag
     // is live, the wheel adjusts the dragged selection's distance instead of
-    // the fly speed; over a window in the world, it scrolls the window.
+    // the fly speed; over a window in the world, it scrolls the window, and
+    // over a HUD slider it moves the slider.
     let panel_focused = input.controls.typing();
-    if panel_focused || selection.drag_active() || ui_capture.pointer_over_live_window {
+    if panel_focused
+        || selection.drag_active()
+        || ui_capture.pointer_over_live_window
+        || ui_capture.pointer_over_wheel_control
+    {
         input.mouse_wheel.clear();
     } else {
         for wheel in input.mouse_wheel.read() {
