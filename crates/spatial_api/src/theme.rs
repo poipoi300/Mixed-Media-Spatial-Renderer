@@ -159,43 +159,29 @@ fn deserialize_lenient_color<'de, D: Deserializer<'de>>(
     Ok(ThemeColor::parse(&text).ok())
 }
 
-fn deserialize_lenient_unit_f32<'de, D: Deserializer<'de>>(
+/// Preserve numbers for range validation when applying the theme.
+fn deserialize_lenient_f32<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f32>, D::Error> {
-    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    let Some(serde_json::Value::Number(num)) = raw else {
-        return Ok(None);
-    };
-    let Some(value) = num.as_f64() else {
-        return Ok(None);
-    };
-    Ok((0.0..=1.0).contains(&value).then_some(value as f32))
-}
-
-fn deserialize_lenient_px<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<f32>, D::Error> {
-    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    let Some(serde_json::Value::Number(num)) = raw else {
-        return Ok(None);
-    };
-    let Some(value) = num.as_f64() else {
-        return Ok(None);
-    };
-    Ok((0.0..=48.0).contains(&value).then_some(value as f32))
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(raw.as_f64().map(|value| value as f32))
 }
 
 fn deserialize_lenient_dot_rows<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u8>, D::Error> {
-    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    let Some(serde_json::Value::Number(num)) = raw else {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Number(number) = raw else {
         return Ok(None);
     };
-    let Some(value) = num.as_u64() else {
-        return Ok(None);
-    };
-    Ok((1..=8).contains(&value).then_some(value as u8))
+    // Zero preserves the presence of a number outside the field's integer
+    // representation. The resolver rejects it along with any invalid count.
+    Ok(Some(
+        number
+            .as_u64()
+            .and_then(|rows| u8::try_from(rows).ok())
+            .unwrap_or(0),
+    ))
 }
 
 /// Deserializes an optional [`MeterDisplayStyle`], ignoring non-string wire
@@ -259,13 +245,11 @@ impl MeterDisplayStyle {
 /// Partial or complete theme description that an API server may attach to a
 /// [`crate::ControlPanel`], or that a user may load from a JSON theme file.
 ///
-/// Any omitted field inherits from the base viewer preset (named by `preset`
-/// when recognized, otherwise the viewer's active theme).
+/// Omitted or invalid fields inherit from the viewer's selected base theme.
+/// Numeric ranges are checked when the viewer applies the spec.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThemeSpec {
-    /// Named viewer-owned preset (e.g. `"basalt_tungsten"`,
-    /// `"basalt_vermilion"`, `"obsidian_tungsten"`, `"carbon_volt"`,
-    /// `"abyssal_verdigris"`).
+    /// Named viewer-owned preset (`"basalt_tungsten"` or `"classic"`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -397,7 +381,7 @@ pub struct ThemeSurfaceSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_unit_f32"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub chassis_alpha: Option<f32>,
     #[serde(
@@ -451,19 +435,19 @@ pub struct ThemeSurfaceSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_unit_f32"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub grain_strength: Option<f32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_unit_f32"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub perforation_strength: Option<f32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_px"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub chamfer_px: Option<f32>,
     #[serde(
@@ -481,13 +465,13 @@ pub struct ThemeSurfaceSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_px"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub corner_radius_px: Option<f32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_px"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub control_radius_px: Option<f32>,
 }
@@ -613,7 +597,7 @@ pub struct ThemeMeterSpec {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_px"
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub dot_pitch_px: Option<f32>,
     #[serde(
@@ -650,10 +634,31 @@ pub struct ThemeAxesSpec {
         deserialize_with = "deserialize_lenient_color"
     )]
     pub z: Option<ThemeColor>,
+    /// Optional X label color, subject to contrast against the gizmo halo.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lenient_unit_f32"
+        deserialize_with = "deserialize_lenient_color"
+    )]
+    pub x_label: Option<ThemeColor>,
+    /// Optional Y label color, subject to contrast against the gizmo halo.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_color"
+    )]
+    pub y_label: Option<ThemeColor>,
+    /// Optional Z label color, subject to contrast against the gizmo halo.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_color"
+    )]
+    pub z_label: Option<ThemeColor>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_f32"
     )]
     pub neg_label_lift: Option<f32>,
 }
@@ -716,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_spec_ignores_invalid_wire_colors_and_ranges() {
+    fn theme_spec_keeps_numbers_for_range_validation() {
         let json = r##"{
             "preset": "basalt_tungsten",
             "hardware": { "accent": "#ff4633", "glow": "not-a-color" },
@@ -729,14 +734,29 @@ mod tests {
         assert_eq!(hw.accent, Some(ThemeColor::rgb(255, 70, 51)));
         assert_eq!(hw.glow, None);
         let surf = spec.surface.unwrap();
-        assert_eq!(surf.chassis_alpha, None);
-        assert_eq!(surf.chamfer_px, None);
+        assert_eq!(surf.chassis_alpha, Some(1.8));
+        assert_eq!(surf.chamfer_px, Some(-4.0));
         assert_eq!(surf.corner_radius_px, Some(14.0));
-        assert_eq!(surf.control_radius_px, None);
+        assert_eq!(surf.control_radius_px, Some(49.0));
         let meter = spec.meter.unwrap();
         assert_eq!(meter.lit, Some(ThemeColor::rgb(142, 197, 217)));
-        assert_eq!(meter.dot_rows, None);
+        assert_eq!(meter.dot_rows, Some(9));
         assert_eq!(meter.style, Some(MeterDisplayStyle::Unknown));
+    }
+
+    #[test]
+    fn dot_rows_retains_invalid_numbers_and_ignores_other_types() {
+        for (value, expected) in [
+            (serde_json::json!(-1), Some(0)),
+            (serde_json::json!(2.5), Some(0)),
+            (serde_json::json!(256), Some(0)),
+            (serde_json::json!("4"), None),
+            (serde_json::json!(4), Some(4)),
+        ] {
+            let spec: ThemeMeterSpec =
+                serde_json::from_value(serde_json::json!({"dot_rows": value})).unwrap();
+            assert_eq!(spec.dot_rows, expected);
+        }
     }
 
     #[test]
@@ -753,6 +773,10 @@ mod tests {
                 dot_rows: Some(4),
                 dot_pitch_px: Some(5.0),
                 style: Some(MeterDisplayStyle::Matrix),
+                ..Default::default()
+            }),
+            axes: Some(ThemeAxesSpec {
+                x_label: Some(ThemeColor::rgb(255, 180, 170)),
                 ..Default::default()
             }),
             ..Default::default()
