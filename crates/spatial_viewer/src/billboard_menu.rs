@@ -834,11 +834,15 @@ fn file_details(info: &MediaInfo) -> Vec<ContextMenuItem<BillboardMenuCommand>> 
     items
 }
 
+/// The last path component, splitting on both `/` and `\` so a path reported
+/// by a server on another OS still shows its bare file name.
 fn file_name(path: &str) -> String {
-    Path::new(path).file_name().map_or_else(
-        || path.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_owned()
 }
 
 /// `1x`, `0.75x`.
