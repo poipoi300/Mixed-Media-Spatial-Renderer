@@ -4,8 +4,13 @@
 //! `shaders/hud_common.wgsl`: the shader draws with it and hit tests use it,
 //! so a click inside a cut corner misses the surface it can see is not there.
 //! Keep the two in step.
+//!
+//! Corners larger than half the node's shorter side are clamped. Uniforms
+//! carry the [`CornerShape::fit`] shape, so the outline, the chamfer glow
+//! ([`CornerShape::chamfer_line`]) and hit tests all use the same cut.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec4};
+use bevy::ui::{BorderRadius, Val};
 
 /// Corners in the order shape arrays use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,22 +65,73 @@ impl CornerShape {
         self
     }
 
+    /// The shape a node of `size` draws: radii and cuts clamped to half its
+    /// shorter side and the softening to half of each cut, as the shader
+    /// does. Every derived measurement starts from this.
+    pub fn fit(&self, size: Vec2) -> Self {
+        let limit = (size.min_element() * 0.5).max(0.0);
+        let chamfers = self.chamfers.map(|cut| cut.clamp(0.0, limit));
+        let largest_cut = chamfers.into_iter().fold(0.0, f32::max);
+        Self {
+            radii: self.radii.map(|radius| radius.clamp(0.0, limit)),
+            chamfers,
+            soften: self.soften.clamp(0.0, largest_cut * 0.5),
+        }
+    }
+
     /// Signed distance from the outline of a node of `size`; negative inside.
     /// `point` is relative to the node's upper-left corner.
     pub fn distance(&self, size: Vec2, point: Vec2) -> f32 {
+        let fitted = self.fit(size);
         let half = size * 0.5;
         let centered = point - half;
         let corner = corner_at(centered);
-        let limit = half.min_element().max(0.0);
-        let radius = self.radii[corner].clamp(0.0, limit);
-        let chamfer = self.chamfers[corner].clamp(0.0, limit);
+        let radius = fitted.radii[corner];
+        let chamfer = fitted.chamfers[corner];
         let local = centered.abs();
         if chamfer <= 0.0 {
             return rounded_corner_distance(local, half, radius);
         }
-        let soften = self.soften.clamp(0.0, chamfer * 0.5);
+        let soften = fitted.soften.min(chamfer * 0.5);
         let cut = (chamfer - soften * (2.0 - std::f32::consts::SQRT_2)).max(0.0);
         chamfered_corner_distance(local, half - soften, cut) - soften
+    }
+
+    /// End points of the 45° cut at `corner` of a node of `size`, in the
+    /// order the shader's glow runs along it, or `None` when the corner is
+    /// not cut. CPU twin of `chamfer_segment` in `hud_common.wgsl`, fed with
+    /// the fitted cut.
+    pub fn chamfer_line(&self, size: Vec2, corner: Corner) -> Option<(Vec2, Vec2)> {
+        let cut = self.fit(size).chamfers[corner.index()];
+        if cut <= 0.0 {
+            return None;
+        }
+        Some(match corner {
+            Corner::TopLeft => (Vec2::new(0.0, cut), Vec2::new(cut, 0.0)),
+            Corner::TopRight => (Vec2::new(size.x - cut, 0.0), Vec2::new(size.x, cut)),
+            Corner::BottomRight => (
+                Vec2::new(size.x, size.y - cut),
+                Vec2::new(size.x - cut, size.y),
+            ),
+            Corner::BottomLeft => (Vec2::new(cut, size.y), Vec2::new(0.0, size.y - cut)),
+        })
+    }
+
+    /// Smallest rounded box holding the shape: each cut corner becomes a
+    /// radius as long as the cut, which lies entirely outside the cut line.
+    /// Give it to the node so Bevy's shadows, outlines and hit tests cover
+    /// the visible surface; shape-aware hit tests then trim the corners.
+    pub fn border_radius(&self) -> BorderRadius {
+        let corner = |index: usize| {
+            let cut = self.chamfers[index];
+            Val::Px(if cut > 0.0 { cut } else { self.radii[index] })
+        };
+        BorderRadius {
+            top_left: corner(Corner::TopLeft.index()),
+            top_right: corner(Corner::TopRight.index()),
+            bottom_right: corner(Corner::BottomRight.index()),
+            bottom_left: corner(Corner::BottomLeft.index()),
+        }
     }
 
     /// Whether `point`, relative to the upper-left corner of a node of
@@ -85,12 +141,12 @@ impl CornerShape {
     }
 
     /// Per-corner arrays packed for a shader uniform.
-    pub(crate) fn radii_vec(&self) -> bevy::math::Vec4 {
+    pub(crate) fn radii_vec(&self) -> Vec4 {
         self.radii.into()
     }
 
     /// Per-corner cuts packed for a shader uniform.
-    pub(crate) fn chamfers_vec(&self) -> bevy::math::Vec4 {
+    pub(crate) fn chamfers_vec(&self) -> Vec4 {
         self.chamfers.into()
     }
 }
@@ -203,6 +259,65 @@ mod tests {
         let on_cut = Vec2::new(SIZE.x - 11.0, 11.0);
         assert!(soft.distance(SIZE, on_cut).abs() < 1e-3);
         assert!(soft.distance(SIZE, Vec2::new(150.0, 0.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compact_panels_glow_along_the_clamped_cut() {
+        // A 22 px cut on a 30 px tall panel clamps to 15 px. The glow line's
+        // ends and middle must sit on the outline, not inside the face.
+        let size = Vec2::new(220.0, 30.0);
+        let shape = CornerShape::rounded(26.0).with_chamfer(Corner::TopRight, 22.0, 2.5);
+        let fitted = shape.fit(size);
+        assert_eq!(fitted.chamfers[Corner::TopRight.index()], 15.0);
+        assert_eq!(fitted.radii[Corner::TopLeft.index()], 15.0);
+        let (start, end) = shape
+            .chamfer_line(size, Corner::TopRight)
+            .expect("cut corner");
+        assert_eq!(start, Vec2::new(205.0, 0.0));
+        assert_eq!(end, Vec2::new(220.0, 15.0));
+        let middle = (start + end) * 0.5;
+        assert!(shape.distance(size, middle).abs() < 1e-3);
+        assert!(shape.chamfer_line(size, Corner::TopLeft).is_none());
+        // Fitting is idempotent, so a fitted uniform draws the same outline.
+        assert_eq!(fitted.fit(size), fitted);
+        for point in [middle, Vec2::new(210.0, 4.0), Vec2::new(110.0, 15.0)] {
+            assert_eq!(shape.distance(size, point), fitted.distance(size, point));
+        }
+    }
+
+    #[test]
+    fn border_radius_holds_the_whole_surface() {
+        let shape = CornerShape::rounded(26.0).with_chamfer(Corner::TopRight, 22.0, 2.5);
+        let radius = shape.border_radius();
+        assert_eq!(radius.top_right, Val::Px(22.0));
+        assert_eq!(radius.top_left, Val::Px(26.0));
+        let px = |value: Val| match value {
+            Val::Px(px) => px,
+            _ => f32::NAN,
+        };
+        let bevy_box = CornerShape {
+            radii: [
+                px(radius.top_left),
+                px(radius.top_right),
+                px(radius.bottom_right),
+                px(radius.bottom_left),
+            ],
+            ..CornerShape::default()
+        };
+        // Every visible point is inside the rounded box Bevy hit-tests and
+        // shadows with, so trimming Bevy's hits never loses surface.
+        for x in 0..=60 {
+            for y in 0..=24 {
+                let point = Vec2::new(x as f32 * 5.0, y as f32 * 5.0);
+                if shape.contains(SIZE, point) {
+                    assert!(bevy_box.contains(SIZE, point), "{point}");
+                }
+            }
+        }
+        // And the cut corner itself is trimmed: Bevy's box holds it, the
+        // surface does not.
+        let corner = Vec2::new(SIZE.x - 8.0, 8.0);
+        assert!(bevy_box.contains(SIZE, corner) && !shape.contains(SIZE, corner));
     }
 
     #[test]
