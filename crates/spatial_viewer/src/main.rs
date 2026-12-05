@@ -21,7 +21,7 @@ use bevy::sprite_render::AlphaMode2d;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResizeConstraints};
 use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
-use spatial_viewer_ui::hud_style::{HudThemePlugin, USER_THEME_FILE_NAME};
+use spatial_viewer_ui::hud_style::{HudStylePlugin, USER_THEME_FILE_NAME};
 use spatial_viewer_ui::{
     apply_search_typing, apply_url_typing, capture_binding, collect_performance_metrics,
     fit_hud_right_column, handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
@@ -665,7 +665,7 @@ fn main() -> Result<()> {
             settings: splat_settings,
             initially_active: gaussian_splats,
         })
-        .add_plugins(HudThemePlugin {
+        .add_plugins(HudStylePlugin {
             user_theme_path: catalog_session::user_state_directory()
                 .map(|directory| directory.join(USER_THEME_FILE_NAME)),
         })
