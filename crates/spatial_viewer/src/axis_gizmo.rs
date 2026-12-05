@@ -59,11 +59,6 @@ const GIZMO_AXIS_CAP_HALF_EXTENT: f32 = 0.18;
 const GIZMO_ROD_RADIUS: f32 = 0.045;
 const GIZMO_LABEL_DISTANCE: f32 = 1.56;
 const GIZMO_LABEL_WORLD_HEIGHT: f32 = 0.58;
-/// Generic "large but sane" width cap for labels rendered outside the gizmo
-/// (e.g. the video controls time label), which aren't bound by the gizmo
-/// camera's view frustum. Axis gizmo labels use `gizmo_label_safe_half_extent`
-/// instead, since a fixed constant can't account for the gizmo orbiting.
-pub(crate) const GIZMO_LABEL_MAX_WORLD_WIDTH: f32 = 2.3;
 /// Scale applied to a label's world size while the cursor hovers it. A
 /// hovered label's font size always matches this scale exactly — long text
 /// wraps onto more lines (see `wrap_text_to_pixel_width`) rather than
@@ -1945,6 +1940,7 @@ mod tests {
     /// render target's edge instead of being scaled down to fit.
     #[test]
     fn gizmo_label_safe_half_extent_is_smaller_than_old_unsafe_caps() {
+        const GIZMO_LABEL_MAX_WORLD_WIDTH: f32 = 2.3;
         let axis_extent = gizmo_label_safe_half_extent(GIZMO_LABEL_DISTANCE) * 2.0;
 
         assert!(axis_extent > 0.0 && axis_extent < GIZMO_LABEL_MAX_WORLD_WIDTH);
