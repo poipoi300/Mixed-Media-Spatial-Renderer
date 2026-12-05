@@ -704,3 +704,49 @@ fn custom_light_halo_rejects_an_unreadable_negative_label_lift() {
     assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
     assert!(result.warnings[0].contains("axes.neg_label_lift"));
 }
+
+/// A server label the guard rejects falls back to the label underneath it,
+/// not to one derived from the unchanged axis color.
+#[test]
+fn rejected_server_label_keeps_the_user_label() {
+    let user: UserThemeFile = serde_json::from_value(json!({
+        "base": "classic",
+        "axes": {"x_label": "#ffaaaa"}
+    }))
+    .unwrap();
+    let user = user.resolve(None);
+    assert!(user.warnings.is_empty(), "{:?}", user.warnings);
+    assert_eq!(user.theme.axes.labels[0], Rgba::hex(0xffaaaa));
+
+    let spec: ThemeSpec = serde_json::from_value(json!({"axes": {"x_label": "#444444"}})).unwrap();
+    let result = ThemeRegistry::resolve_over(&user.theme, &spec);
+    assert_eq!(result.theme.axes.labels[0], Rgba::hex(0xffaaaa));
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings[0].contains("axes.x_label"));
+}
+
+/// A halo no label can read on keeps the base label and says so, instead of
+/// silently using an unreadable derived color.
+#[test]
+fn an_unreadable_halo_keeps_the_base_label_with_a_warning() {
+    let mut base = Theme::default();
+    base.axes.label_backdrop = Rgba::hex(0x777777);
+    let spec: ThemeSpec = serde_json::from_value(json!({"axes": {"x": "#600000"}})).unwrap();
+    let result = ThemeRegistry::resolve_over(&base, &spec);
+    assert_eq!(result.theme.axes.colors[0], Rgba::hex(0x600000));
+    assert_eq!(result.theme.axes.labels[0], base.axes.labels[0]);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("axes.x_label has no readable color")));
+}
+
+/// Every unrecognized preset id is reported, even after a recognized one.
+#[test]
+fn a_mistyped_preset_after_a_valid_base_warns() {
+    let file: UserThemeFile =
+        serde_json::from_value(json!({"base": "classic", "preset": "clasic"})).unwrap();
+    let result = file.resolve(None);
+    assert_eq!(result.theme.preset_id, CLASSIC_PRESET_ID);
+    assert_eq!(result.warnings, ["Unknown theme preset \"clasic\"."]);
+}

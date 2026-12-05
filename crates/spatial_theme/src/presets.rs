@@ -63,7 +63,9 @@ fn basalt_tungsten() -> Theme {
         neg_axis_scale: 0.34,
         label_backdrop: hex(0x09090b).with_alpha(0.74),
     };
-    axis_tokens.labels = axes.map(|axis| derive_axis_label(axis, &axis_tokens));
+    // Preset halos are dark, so a derived label always exists; the preset
+    // tests check every label is readable.
+    axis_tokens.labels = axes.map(|axis| derive_axis_label(axis, &axis_tokens).unwrap_or(axis));
 
     Theme {
         preset_id: DEFAULT_PRESET_ID,

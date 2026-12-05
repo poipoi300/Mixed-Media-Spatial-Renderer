@@ -496,9 +496,11 @@ pub(crate) fn axis_label_is_readable(label: Rgba, axes: &AxisTokens) -> bool {
     axis_label_contrast(label, axes) >= AXIS_LABEL_MIN
 }
 
-pub(crate) fn derive_axis_label(axis: Rgba, axes: &AxisTokens) -> Rgba {
+/// The color closest to `axis` that reads at 6.5:1 on the gizmo halo, mixed
+/// toward white or black; `None` when neither extreme is readable there.
+pub(crate) fn derive_axis_label(axis: Rgba, axes: &AxisTokens) -> Option<Rgba> {
     if axis_label_is_readable(axis, axes) {
-        return axis;
+        return Some(axis);
     }
     let white = Rgba::hex(0xffffff);
     let black = Rgba::hex(0);
@@ -525,7 +527,7 @@ pub(crate) fn derive_axis_label(axis: Rgba, axes: &AxisTokens) -> Rgba {
             low = amount;
         }
     }
-    candidate(high)
+    Some(candidate(high)).filter(|label| axis_label_is_readable(*label, axes))
 }
 
 #[cfg(test)]
@@ -573,6 +575,17 @@ mod tests {
         let gradient = Backdrop::BLACK.gradient(Gradient::new(red, green), 1.0);
         assert!(gradient.linear_contrast(ink) >= PRIMARY_MIN);
         assert!(gradient.contrast(ink, PRIMARY_MIN) < PRIMARY_MIN);
+    }
+
+    /// Endpoint bounds alone reject a readable hue gradient; subdividing it
+    /// recovers the true minimum.
+    #[test]
+    fn subdividing_an_srgb_gradient_tightens_its_bound() {
+        let gradient = Gradient::new(Rgba::hex(0xff0000), Rgba::hex(0x00ff00));
+        let backdrop = Backdrop::BLACK.gradient(gradient, 1.0);
+        let ink = Rgba::hex(0);
+        assert!(backdrop.srgb_contrast(ink, SUPPORTING_MIN, 0) < SUPPORTING_MIN);
+        assert!(backdrop.contrast(ink, SUPPORTING_MIN) >= SUPPORTING_MIN);
     }
 
     #[test]

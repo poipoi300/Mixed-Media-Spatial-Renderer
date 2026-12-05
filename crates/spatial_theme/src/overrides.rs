@@ -43,16 +43,16 @@ impl ThemeRegistry {
         spec: Option<&ThemeSpec>,
     ) -> ResolvedTheme {
         let mut warnings = Vec::new();
-        let base = candidates
-            .into_iter()
-            .flatten()
-            .find_map(|id| {
-                Self::get(id).or_else(|| {
-                    warnings.push(format!("Unknown theme preset {id:?}."));
-                    None
-                })
-            })
-            .unwrap_or_default();
+        let mut base = None;
+        for id in candidates.into_iter().flatten() {
+            match Self::get(id) {
+                Some(theme) => {
+                    base.get_or_insert(theme);
+                }
+                None => warnings.push(format!("Unknown theme preset {id:?}.")),
+            }
+        }
+        let base = base.unwrap_or_default();
         let theme = if let Some(spec) = spec {
             let resolved = Self::resolve_over(&base, spec);
             warnings.extend(resolved.warnings);
@@ -235,14 +235,19 @@ fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<
                 continue;
             }
             warnings.push(format!(
-                "{field} needs 6.5:1 contrast on the gizmo halo. Deriving the label color."
+                "{field} needs 6.5:1 contrast on the gizmo halo. Using the base or derived label color."
             ));
         }
-        if axis.is_some()
-            || label.is_some()
-            || !contrast::axis_label_is_readable(axes.labels[index], axes)
-        {
-            axes.labels[index] = contrast::derive_axis_label(axes.colors[index], axes);
+        // A new axis color gets a label derived from it; otherwise the base
+        // label stays unless a lift change made it unreadable.
+        if axis.is_none() && contrast::axis_label_is_readable(axes.labels[index], axes) {
+            continue;
+        }
+        match contrast::derive_axis_label(axes.colors[index], axes) {
+            Some(derived) => axes.labels[index] = derived,
+            None => warnings.push(format!(
+                "{field} has no readable color on the gizmo halo. Keeping the base label color."
+            )),
         }
     }
 }
