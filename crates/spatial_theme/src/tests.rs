@@ -684,3 +684,23 @@ fn inherited_wells_and_keys_limit_tray_overrides() {
     }
     assert_readable(&result.theme);
 }
+
+#[test]
+fn custom_light_halo_rejects_an_unreadable_negative_label_lift() {
+    let mut base = Theme::default();
+    base.axes.label_backdrop = Rgba::hex(0xffffff);
+    base.axes.labels = [Rgba::hex(0); 3];
+    assert!(axis_label_is_readable(base.axes.labels[0], &base.axes));
+
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "axes": {"x": "#600000", "neg_label_lift": 1.0}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve_over(&base, &spec);
+    let axes = result.theme.axes;
+    assert_eq!(axes.neg_label_lift, base.axes.neg_label_lift);
+    assert_eq!(axes.colors[0], Rgba::hex(0x600000));
+    assert!(axis_label_is_readable(axes.labels[0], &axes));
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings[0].contains("axes.neg_label_lift"));
+}

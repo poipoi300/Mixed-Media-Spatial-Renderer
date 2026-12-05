@@ -202,6 +202,7 @@ fn apply_meter(meter: &mut MeterTokens, tokens: &ThemeMeterSpec, warnings: &mut 
 }
 
 fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<String>) {
+    let base_lift = axes.neg_label_lift;
     number(
         &mut axes.neg_label_lift,
         tokens.neg_label_lift,
@@ -209,6 +210,16 @@ fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<
         "axes.neg_label_lift",
         warnings,
     );
+    if axes.neg_label_lift != base_lift
+        && ![Rgba::hex(0), Rgba::hex(0xffffff)]
+            .into_iter()
+            .any(|label| contrast::axis_label_is_readable(label, axes))
+    {
+        axes.neg_label_lift = base_lift;
+        warnings.push(
+            "axes.neg_label_lift prevents readable negative labels. Using base theme lift.".into(),
+        );
+    }
     for (index, (axis, label, field)) in [
         (tokens.x, tokens.x_label, "axes.x_label"),
         (tokens.y, tokens.y_label, "axes.y_label"),
