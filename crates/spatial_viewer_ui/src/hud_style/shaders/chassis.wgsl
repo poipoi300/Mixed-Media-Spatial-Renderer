@@ -41,7 +41,10 @@ fn body(p: vec2<f32>, uv: vec2<f32>, size: vec2<f32>, scale: f32) -> vec4<f32> {
     let t = clamp(uv.y / max(m.shape.z, 0.001), 0.0, 1.0);
     let fill = mix(m.fill_top, m.fill_bottom, t);
     var color = vec4(fill.rgb * fill.a, fill.a);
-    color = over(color, with_alpha(m.grain_tint, m.inset.w * grain(p)));
+    // Grain costs four hashes per pixel; skip it when the theme turns it off.
+    if m.inset.w > 0.0 {
+        color = over(color, with_alpha(m.grain_tint, m.inset.w * grain(p)));
+    }
     if m.inset.z > 0.0 {
         let shifted = shape_distance(p - vec2(0.0, m.inset.x), size);
         color = over(color, vec4(0.0, 0.0, 0.0, m.inset.z * (1.0 - soft_edge(shifted, m.inset.y))));
@@ -76,6 +79,8 @@ fn grille(p: vec2<f32>, scale: f32) -> vec4<f32> {
 }
 
 // Accent line along the chamfer with a soft halo; returns premultiplied.
+// The uniform's cuts are already fitted to the node, so the line is the
+// silhouette's cut even when a compact node clamps it.
 fn chamfer_glow(p: vec2<f32>, size: vec2<f32>, scale: f32) -> vec4<f32> {
     let corner = i32(m.glow.x);
     if m.glow.x < 0.0 {
