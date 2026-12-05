@@ -407,14 +407,42 @@ pub struct TypeTokens {
     pub display_weight: u16,
 }
 
-/// A timing value with a portable CSS easing name or curve string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Renderer-independent transition easing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub enum Easing {
+    /// Constant rate of change.
+    Linear,
+    /// Cubic Bézier control points in x1, y1, x2, y2 order.
+    CubicBezier(f32, f32, f32, f32),
+    /// Discrete steps with jumps at the start or end of each interval.
+    Steps {
+        /// Number of steps.
+        count: u32,
+        /// Jump at the start of each interval when true.
+        jump_start: bool,
+    },
+}
+
+impl Easing {
+    /// Standard smooth ease curve.
+    pub const EASE: Self = Self::CubicBezier(0.25, 0.1, 0.25, 1.0);
+    /// Standard ease-in curve.
+    pub const EASE_IN: Self = Self::CubicBezier(0.42, 0.0, 1.0, 1.0);
+    /// Standard ease-out curve.
+    pub const EASE_OUT: Self = Self::CubicBezier(0.0, 0.0, 0.58, 1.0);
+    /// Standard ease-in-out curve.
+    pub const EASE_IN_OUT: Self = Self::CubicBezier(0.42, 0.0, 0.58, 1.0);
+}
+
+/// Duration and easing for one transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct Transition {
     /// Duration of the transition.
     pub duration: Duration,
-    /// Easing name or CSS curve syntax.
-    pub easing: &'static str,
+    /// Curve that maps time to transition progress.
+    pub easing: Easing,
 }
 
 /// HUD motion timings.

@@ -7,8 +7,9 @@ use spatial_api::{
 };
 
 use crate::{
-    contrast::contrast_by_surface, Rgba, Theme, ThemeRegistry, UserThemeError, UserThemeFile,
-    CLASSIC_PRESET_ID, DEFAULT_PRESET_ID,
+    contrast::{axis_label_is_readable, contrast_by_surface},
+    Easing, Rgba, Theme, ThemeRegistry, UserThemeError, UserThemeFile, CLASSIC_PRESET_ID,
+    DEFAULT_PRESET_ID,
 };
 
 #[test]
@@ -35,6 +36,7 @@ fn presets_are_complete_and_readable() {
                 assert!(value.is_finite() && value >= 0.0, "{path}: {value}");
             }
             Value::String(value) => assert!(!value.is_empty(), "{path} is empty"),
+            Value::Bool(_) => {}
             value => panic!("{path} has unexpected value {value}"),
         }
     }
@@ -68,10 +70,10 @@ fn presets_are_complete_and_readable() {
 }
 
 fn assert_readable(theme: &Theme) {
-    for (surface, primary, muted) in contrast_by_surface(theme) {
+    for (surface, primary, secondary, muted) in contrast_by_surface(theme) {
         assert!(
-            primary >= 4.5 && muted >= 3.0,
-            "{} {surface}: primary {primary}, muted {muted}",
+            primary >= 4.5 && secondary >= 3.0 && muted >= 3.0,
+            "{} {surface}: primary {primary}, secondary {secondary}, muted {muted}",
             theme.preset_id
         );
     }
@@ -99,7 +101,7 @@ fn every_wire_token_merges_into_its_resolved_role() {
             "segment_1": "#8bc", "segment_2": "#7ab", "segment_3": "#69a",
             "dot_pitch_px": 5.0, "dot_rows": 3, "style": "segmented"
         },
-        "axes": { "x": "#f12", "y": "#1f2", "z": "#12f", "neg_label_lift": 0.4 },
+        "axes": { "x": "#f12", "y": "#1f2", "z": "#12f", "x_label": "#faa", "y_label": "#afa", "z_label": "#aaf", "neg_label_lift": 0.4 },
         "status": { "live": "#c22", "warning": "#fc4", "error": "#f44", "ok": "#4f4" }
     }))
     .unwrap();
@@ -154,6 +156,9 @@ fn every_wire_token_merges_into_its_resolved_role() {
         (theme.axes.colors[0], "#f12"),
         (theme.axes.colors[1], "#1f2"),
         (theme.axes.colors[2], "#12f"),
+        (theme.axes.labels[0], "#faa"),
+        (theme.axes.labels[1], "#afa"),
+        (theme.axes.labels[2], "#aaf"),
         (theme.status.live, "#c22"),
         (theme.status.warning, "#fc4"),
         (theme.status.error, "#f44"),
@@ -172,7 +177,6 @@ fn every_wire_token_merges_into_its_resolved_role() {
     assert_eq!(theme.meter.matrix.dot_rows, 3);
     assert_eq!(theme.meter.style, MeterDisplayStyle::Segmented);
     assert_eq!(theme.axes.neg_label_lift, 0.4);
-    assert_eq!(theme.axes.labels, theme.axes.colors);
     assert_eq!(theme.section.dirty, theme.status.warning);
     assert_eq!(theme.section.applied, theme.status.ok);
     assert_eq!(theme.section.error, theme.status.error);
@@ -229,7 +233,20 @@ fn invalid_server_values_fall_back_after_snapshot_decode() {
     let spec = snapshot.panel.theme.unwrap();
     let mut expected = Theme::default();
     expected.meter.matrix.lit = Rgba::hex(0xbbccdd);
-    assert_eq!(ThemeRegistry::resolve(None, Some(&spec)).theme, expected);
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    assert_eq!(result.theme, expected);
+    for field in [
+        "surface.chassis_alpha",
+        "surface.control_radius_px",
+        "surface.chamfer_px",
+        "meter.dot_pitch_px",
+        "meter.dot_rows",
+    ] {
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(field)));
+    }
 }
 
 #[test]
@@ -268,11 +285,11 @@ fn contrast_guard_restores_transparent_ink_and_offending_surface_only() {
 }
 
 #[test]
-fn contrast_guard_evaluates_alpha_against_the_backdrop() {
+fn contrast_guard_keeps_readable_translucent_tray() {
     let preset = Theme::default();
     let spec = ThemeSpec {
         surface: Some(ThemeSurfaceSpec {
-            tray_top: Some(ThemeColor::rgba(255, 255, 255, 5)),
+            tray_top: Some(ThemeColor::rgba(255, 255, 255, 3)),
             ..Default::default()
         }),
         ..Default::default()
@@ -280,7 +297,7 @@ fn contrast_guard_evaluates_alpha_against_the_backdrop() {
     let result = ThemeRegistry::resolve(None, Some(&spec));
     assert_eq!(
         result.theme.surface.tray.top,
-        Rgba::hex(0xffffff).with_alpha(5.0 / 255.0)
+        Rgba::hex(0xffffff).with_alpha(3.0 / 255.0)
     );
     assert_eq!(result.theme.ink, preset.ink);
     assert!(result.warnings.is_empty());
@@ -374,4 +391,296 @@ fn classic_matches_current_hud_and_gizmo_colors() {
     );
     assert_eq!(theme.axes.neg_axis_scale, 0.72);
     assert_eq!(theme.axes.neg_label_scale, 0.90);
+}
+
+#[test]
+fn light_hud_palette_keeps_dark_ink_with_dark_meter_glass() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "void": {"background_top": "#fff", "background_bottom": "#fafafa"},
+        "surface": {
+            "chassis_top": "#fafafa", "chassis_bottom": "#eee",
+            "tray_top": "#fff", "tray_bottom": "#fafafa",
+            "well_top": "#eee", "well_bottom": "#ddd",
+            "key_top": "#fff", "key_bottom": "#eee"
+        },
+        "ink": {"primary": "#111", "secondary": "#444", "muted": "#555"}
+    }))
+    .unwrap();
+
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let theme = result.theme;
+    for (actual, expected) in [
+        (theme.void.background.top, 0xffffff),
+        (theme.void.background.bottom, 0xfafafa),
+        (theme.surface.chassis.top, 0xfafafa),
+        (theme.surface.chassis.bottom, 0xeeeeee),
+        (theme.surface.tray.top, 0xffffff),
+        (theme.surface.tray.bottom, 0xfafafa),
+        (theme.surface.sunken.top, 0xeeeeee),
+        (theme.surface.sunken.bottom, 0xdddddd),
+        (theme.surface.raised.top, 0xffffff),
+        (theme.surface.raised.bottom, 0xeeeeee),
+        (theme.ink.primary, 0x111111),
+        (theme.ink.secondary, 0x444444),
+        (theme.ink.muted, 0x555555),
+    ] {
+        assert_eq!(actual, Rgba::hex(expected));
+    }
+    assert_eq!(theme.meter.matrix, Theme::default().meter.matrix);
+    assert_readable(&theme);
+}
+
+#[test]
+fn translucent_tray_is_checked_over_its_chassis() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "surface": {
+            "chassis_top": "#333", "chassis_bottom": "#333",
+            "tray_top": "#ffffff07", "tray_bottom": "#ffffff07"
+        }
+    }))
+    .unwrap();
+
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    assert_eq!(result.theme.surface.chassis.top, Rgba::hex(0x333333));
+    assert_eq!(result.theme.surface.chassis.bottom, Rgba::hex(0x333333));
+    assert_eq!(result.theme.surface.tray, Theme::default().surface.tray);
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    assert!(result.warnings[0].contains("surface.tray_top"));
+    assert!(result.warnings[1].contains("surface.tray_bottom"));
+    assert_readable(&result.theme);
+}
+
+#[test]
+fn dark_axis_override_derives_readable_label() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "preset": "classic", "axes": {"x": "#600000"}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    let axes = result.theme.axes;
+    assert_eq!(axes.colors[0], Rgba::hex(0x600000));
+    assert_ne!(axes.labels[0], axes.colors[0]);
+    assert!(axis_label_is_readable(axes.labels[0], &axes));
+    let classic = ThemeRegistry::get(CLASSIC_PRESET_ID).unwrap();
+    assert_eq!(axes.labels[1..], classic.axes.labels[1..]);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[test]
+fn translucent_white_ink_fails_srgb_blending() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "ink": {"primary": "#ffffff4d"}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    assert_eq!(result.theme.ink.primary, Theme::default().ink.primary);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("ink.primary")));
+}
+
+#[test]
+fn unknown_file_base_falls_through_to_known_preset() {
+    let file: UserThemeFile =
+        serde_json::from_value(json!({"base": "nope", "preset": "classic"})).unwrap();
+    let result = file.resolve(None);
+
+    assert_eq!(result.theme.preset_id, CLASSIC_PRESET_ID);
+    assert_eq!(result.warnings, ["Unknown theme preset \"nope\"."]);
+}
+
+#[test]
+fn invalid_user_file_number_warns_and_inherits() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        file.path(),
+        br#"{"surface":{"chassis_alpha":1.5,"chamfer_px":6,"grain_strength":"strong"}}"#,
+    )
+    .unwrap();
+    let result = UserThemeFile::load(file.path(), Some(CLASSIC_PRESET_ID)).unwrap();
+    let classic = ThemeRegistry::get(CLASSIC_PRESET_ID).unwrap();
+
+    assert_eq!(
+        result.theme.surface.chassis_alpha,
+        classic.surface.chassis_alpha
+    );
+    assert_eq!(
+        result.theme.surface.grain_strength,
+        classic.surface.grain_strength
+    );
+    assert_eq!(result.theme.shape.chamfer_px, 6.0);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings[0].contains("surface.chassis_alpha"));
+}
+
+#[test]
+fn basalt_muted_ink_meets_three_to_one() {
+    let mut theme = Theme::default();
+    for (surface, _, _, muted) in contrast_by_surface(&theme) {
+        assert!(muted >= 3.0, "{surface}: muted {muted}");
+    }
+    theme.ink.muted = Rgba::hex(0x5b5f69);
+    assert!(contrast_by_surface(&theme).any(|(_, _, _, muted)| muted < 3.0));
+}
+
+#[test]
+fn unreadable_secondary_ink_is_restored() {
+    let spec: ThemeSpec = serde_json::from_value(json!({"ink": {"secondary": "#333"}})).unwrap();
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    assert_eq!(result.theme.ink.secondary, Theme::default().ink.secondary);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("ink.secondary")));
+    assert_readable(&result.theme);
+}
+
+#[test]
+fn matrix_guard_checks_lit_inks_and_preserves_unlit_dots() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "meter": {"lit": "#111", "core": "#141414", "unlit": "#111"}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve(None, Some(&spec));
+    let base = Theme::default().meter.matrix;
+    let matrix = result.theme.meter.matrix;
+
+    assert_eq!(matrix.lit, base.lit);
+    assert_eq!(matrix.core, base.core);
+    assert_eq!(matrix.unlit, Rgba::hex(0x111111));
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    for field in ["meter.lit", "meter.core"] {
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(field)));
+    }
+}
+
+#[test]
+fn explicit_axis_labels_must_contrast_with_the_halo() {
+    let spec: ThemeSpec = serde_json::from_value(json!({
+        "axes": {"x": "#600000", "x_label": "#444", "y_label": "#aea"}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve(Some(CLASSIC_PRESET_ID), Some(&spec));
+    let axes = result.theme.axes;
+    assert!(axis_label_is_readable(axes.labels[0], &axes));
+    assert_eq!(axes.labels[1], Rgba::hex(0xaaeeaa));
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(result.warnings[0].contains("axes.x_label"));
+}
+
+#[test]
+fn server_spec_layers_over_user_theme_and_restores_user_tokens() {
+    let file: UserThemeFile = serde_json::from_value(json!({
+        "base": "classic", "name": "User theme", "ink": {"primary": "#def"},
+        "surface": {"tray_top": "#123", "tray_bottom": "#123"},
+        "axes": {"x_label": "#faa"}
+    }))
+    .unwrap();
+    let user = file.resolve(None);
+    assert!(user.warnings.is_empty(), "{:?}", user.warnings);
+    let server: ThemeSpec = serde_json::from_value(json!({
+        "preset": "basalt_tungsten", "ink": {"primary": "#000"},
+        "surface": {"tray_top": "#fff", "control_radius_px": 8}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve_over(&user.theme, &server);
+    let mut expected = user.theme;
+    expected.shape.control_radius_px = 8.0;
+
+    assert_eq!(result.theme, expected);
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    for field in ["ink.primary", "surface.tray_top"] {
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(field)));
+    }
+    assert_readable(&result.theme);
+}
+
+#[test]
+fn motion_presets_use_typed_easing_curves() {
+    let basalt = Theme::default().motion;
+    let classic = ThemeRegistry::get(CLASSIC_PRESET_ID).unwrap().motion;
+
+    assert_eq!(
+        basalt.press.easing,
+        Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)
+    );
+    assert_eq!(
+        basalt.panel_open.easing,
+        Easing::CubicBezier(0.2, 0.8, 0.2, 1.0)
+    );
+    assert_eq!(
+        basalt.live_pulse.easing,
+        Easing::CubicBezier(0.42, 0.0, 0.58, 1.0)
+    );
+    assert_eq!(
+        basalt.pending_blink.easing,
+        Easing::Steps {
+            count: 2,
+            jump_start: true
+        }
+    );
+    assert_eq!(classic.press.easing, Easing::Linear);
+}
+
+#[test]
+fn preset_axis_labels_reach_six_point_five_to_one() {
+    for id in ThemeRegistry::IDS {
+        let axes = ThemeRegistry::get(id).unwrap().axes;
+        for (index, label) in axes.labels.into_iter().enumerate() {
+            assert!(axis_label_is_readable(label, &axes), "{id}, axis {index}");
+            let quantized = Rgba(label.0.map(|channel| (channel * 255.0).round() / 255.0));
+            assert!(
+                axis_label_is_readable(quantized, &axes),
+                "{id}, quantized axis {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn documented_preset_ids_resolve() {
+    let ids = ["basalt_tungsten", "classic"];
+    assert_eq!(ThemeRegistry::IDS, ids);
+    for id in ids {
+        let spec: ThemeSpec = serde_json::from_value(json!({"preset": id})).unwrap();
+        let result = ThemeRegistry::resolve(None, Some(&spec));
+        assert_eq!(result.theme.preset_id, id);
+        assert!(result.warnings.is_empty());
+    }
+}
+
+#[test]
+fn inherited_wells_and_keys_limit_tray_overrides() {
+    let user: ThemeSpec = serde_json::from_value(json!({
+        "surface": {
+            "well_top": "#ffffff03", "well_bottom": "#ffffff03",
+            "key_top": "#ffffff03", "key_bottom": "#ffffff03"
+        }
+    }))
+    .unwrap();
+    let user = ThemeRegistry::resolve(None, Some(&user));
+    assert!(user.warnings.is_empty(), "{:?}", user.warnings);
+
+    let server: ThemeSpec = serde_json::from_value(json!({
+        "surface": {"tray_top": "#333", "tray_bottom": "#333"}
+    }))
+    .unwrap();
+    let result = ThemeRegistry::resolve_over(&user.theme, &server);
+    assert_eq!(result.theme, user.theme);
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    for field in ["surface.tray_top", "surface.tray_bottom"] {
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(field)));
+    }
+    assert_readable(&result.theme);
 }

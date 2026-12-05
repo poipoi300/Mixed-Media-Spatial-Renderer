@@ -8,7 +8,7 @@ use crate::{ResolvedTheme, ThemeRegistry};
 /// JSON file containing a flat theme spec and an optional base preset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserThemeFile {
-    /// Base preset identifier. This takes precedence over the spec's preset.
+    /// Base preset identifier. When recognized, it takes precedence over the spec's preset.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -36,8 +36,14 @@ impl UserThemeFile {
 
     /// Resolve parsed file tokens with the same rules as server overrides.
     pub fn resolve(&self, active_preset: Option<&str>) -> ResolvedTheme {
-        let base = self.base.as_deref().or(self.overrides.preset.as_deref());
-        ThemeRegistry::resolve_with_base(active_preset, base, Some(&self.overrides))
+        ThemeRegistry::resolve_from_presets(
+            [
+                self.base.as_deref(),
+                self.overrides.preset.as_deref(),
+                active_preset,
+            ],
+            Some(&self.overrides),
+        )
     }
 }
 

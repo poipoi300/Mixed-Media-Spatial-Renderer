@@ -1,6 +1,9 @@
-use spatial_api::{MeterDisplayStyle, ThemeColor, ThemeDomainSpec, ThemeSpec};
+use spatial_api::{
+    MeterDisplayStyle, ThemeAxesSpec, ThemeColor, ThemeDomainSpec, ThemeMeterSpec, ThemeSpec,
+    ThemeSurfaceSpec,
+};
 
-use crate::{contrast, AccentTokens, Rgba, Theme, ThemeRegistry};
+use crate::{contrast, AccentTokens, AxisTokens, MeterTokens, Rgba, Theme, ThemeRegistry};
 
 /// Resolved theme and diagnostics callers can log or display.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,35 +21,45 @@ impl ThemeRegistry {
     /// active preset or the default. Missing overrides inherit from the
     /// selected preset.
     pub fn resolve(active_preset: Option<&str>, spec: Option<&ThemeSpec>) -> ResolvedTheme {
-        Self::resolve_with_base(
-            active_preset,
-            spec.and_then(|spec| spec.preset.as_deref()),
+        Self::resolve_from_presets(
+            [spec.and_then(|spec| spec.preset.as_deref()), active_preset],
             spec,
         )
     }
 
-    pub(crate) fn resolve_with_base(
-        active_preset: Option<&str>,
-        requested_preset: Option<&str>,
+    /// Apply a layer to an already resolved theme, restoring rejected tokens
+    /// from that theme. The supplied base takes precedence over `spec.preset`.
+    /// Supply a readable base to retain the contrast guarantees on fallback.
+    pub fn resolve_over(base: &Theme, spec: &ThemeSpec) -> ResolvedTheme {
+        let mut warnings = Vec::new();
+        let mut theme = base.clone();
+        apply_spec(&mut theme, spec, &mut warnings);
+        contrast::guard(&mut theme, base, &mut warnings);
+        ResolvedTheme { theme, warnings }
+    }
+
+    pub(crate) fn resolve_from_presets<const N: usize>(
+        candidates: [Option<&str>; N],
         spec: Option<&ThemeSpec>,
     ) -> ResolvedTheme {
         let mut warnings = Vec::new();
-        let mut lookup = |id: &str| {
-            let preset = Self::get(id);
-            if preset.is_none() {
-                warnings.push(format!("Unknown theme preset {id:?}."));
-            }
-            preset
-        };
-        let preset = requested_preset
-            .and_then(&mut lookup)
-            .or_else(|| active_preset.and_then(lookup))
+        let base = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|id| {
+                Self::get(id).or_else(|| {
+                    warnings.push(format!("Unknown theme preset {id:?}."));
+                    None
+                })
+            })
             .unwrap_or_default();
-        let mut theme = preset.clone();
-        if let Some(spec) = spec {
-            apply_spec(&mut theme, spec, &mut warnings);
-            contrast::guard(&mut theme, &preset, &mut warnings);
-        }
+        let theme = if let Some(spec) = spec {
+            let resolved = Self::resolve_over(&base, spec);
+            warnings.extend(resolved.warnings);
+            resolved.theme
+        } else {
+            base
+        };
         ResolvedTheme { theme, warnings }
     }
 }
@@ -66,62 +79,7 @@ fn apply_spec(theme: &mut Theme, spec: &ThemeSpec, warnings: &mut Vec<String>) {
         color(&mut theme.void.orbital_arc, tokens.orbital_arc);
     }
     if let Some(tokens) = &spec.surface {
-        let surface = &mut theme.surface;
-        color(&mut surface.chassis.top, tokens.chassis_top);
-        color(&mut surface.chassis.bottom, tokens.chassis_bottom);
-        color(&mut surface.tray.top, tokens.tray_top);
-        color(&mut surface.tray.bottom, tokens.tray_bottom);
-        color(&mut surface.sunken.top, tokens.well_top);
-        color(&mut surface.sunken.bottom, tokens.well_bottom);
-        color(&mut surface.raised.top, tokens.key_top);
-        color(&mut surface.raised.bottom, tokens.key_bottom);
-        color(&mut theme.border.specular, tokens.specular);
-        color(&mut theme.border.subtle, tokens.border_subtle);
-        color(
-            &mut theme.shape.chamfer_glow_start,
-            tokens.chamfer_glow_start,
-        );
-        color(&mut theme.shape.chamfer_glow_end, tokens.chamfer_glow_end);
-        for (target, source, maximum, field) in [
-            (
-                &mut surface.chassis_alpha,
-                tokens.chassis_alpha,
-                1.0,
-                "surface.chassis_alpha",
-            ),
-            (
-                &mut surface.grain_strength,
-                tokens.grain_strength,
-                1.0,
-                "surface.grain_strength",
-            ),
-            (
-                &mut theme.grille.opacity,
-                tokens.perforation_strength,
-                1.0,
-                "surface.perforation_strength",
-            ),
-            (
-                &mut theme.shape.chamfer_px,
-                tokens.chamfer_px,
-                48.0,
-                "surface.chamfer_px",
-            ),
-            (
-                &mut theme.shape.corner_radius_px,
-                tokens.corner_radius_px,
-                48.0,
-                "surface.corner_radius_px",
-            ),
-            (
-                &mut theme.shape.control_radius_px,
-                tokens.control_radius_px,
-                48.0,
-                "surface.control_radius_px",
-            ),
-        ] {
-            number(target, source, maximum, field, warnings);
-        }
+        apply_surface(theme, tokens, warnings);
     }
     if let Some(tokens) = &spec.ink {
         color(&mut theme.ink.primary, tokens.primary);
@@ -136,56 +94,10 @@ fn apply_spec(theme: &mut Theme, spec: &ThemeSpec, warnings: &mut Vec<String>) {
         apply_domain(&mut theme.search.domain, tokens);
     }
     if let Some(tokens) = &spec.meter {
-        let meter = &mut theme.meter;
-        color(&mut meter.matrix.lit, tokens.lit);
-        color(&mut meter.matrix.core, tokens.core);
-        color(&mut meter.matrix.unlit, tokens.unlit);
-        color(&mut meter.cursor, tokens.cursor);
-        color(&mut meter.cursor_tip, tokens.cursor_tip);
-        color(&mut meter.ramp[0], tokens.segment_1);
-        color(&mut meter.ramp[1], tokens.segment_2);
-        color(&mut meter.ramp[2], tokens.segment_3);
-        let pitch = tokens.dot_pitch_px.filter(|pitch| {
-            if *pitch <= 0.0 {
-                warnings.push("Ignoring meter.dot_pitch_px. Expected a positive pitch.".into());
-                return false;
-            }
-            true
-        });
-        number(
-            &mut meter.matrix.dot_pitch_px,
-            pitch,
-            48.0,
-            "meter.dot_pitch_px",
-            warnings,
-        );
-        if let Some(rows) = tokens.dot_rows {
-            if (1..=8).contains(&rows) {
-                meter.matrix.dot_rows = rows;
-            } else {
-                warnings.push("Ignoring meter.dot_rows. Expected 1..=8.".into());
-            }
-        }
-        if let Some(style) = tokens.style {
-            if style == MeterDisplayStyle::Unknown {
-                warnings.push("Ignoring unrecognized meter.style.".into());
-            } else {
-                meter.style = style;
-            }
-        }
+        apply_meter(&mut theme.meter, tokens, warnings);
     }
     if let Some(tokens) = &spec.axes {
-        for (index, source) in [tokens.x, tokens.y, tokens.z].into_iter().enumerate() {
-            color(&mut theme.axes.colors[index], source);
-            color(&mut theme.axes.labels[index], source);
-        }
-        number(
-            &mut theme.axes.neg_label_lift,
-            tokens.neg_label_lift,
-            1.0,
-            "axes.neg_label_lift",
-            warnings,
-        );
+        apply_axes(&mut theme.axes, tokens, warnings);
     }
     if let Some(tokens) = &spec.status {
         color(&mut theme.status.live, tokens.live);
@@ -195,6 +107,132 @@ fn apply_spec(theme: &mut Theme, spec: &ThemeSpec, warnings: &mut Vec<String>) {
         color(&mut theme.section.dirty, tokens.warning);
         color(&mut theme.section.applied, tokens.ok);
         color(&mut theme.section.error, tokens.error);
+    }
+}
+
+fn apply_surface(theme: &mut Theme, tokens: &ThemeSurfaceSpec, warnings: &mut Vec<String>) {
+    let surface = &mut theme.surface;
+    color(&mut surface.chassis.top, tokens.chassis_top);
+    color(&mut surface.chassis.bottom, tokens.chassis_bottom);
+    color(&mut surface.tray.top, tokens.tray_top);
+    color(&mut surface.tray.bottom, tokens.tray_bottom);
+    color(&mut surface.sunken.top, tokens.well_top);
+    color(&mut surface.sunken.bottom, tokens.well_bottom);
+    color(&mut surface.raised.top, tokens.key_top);
+    color(&mut surface.raised.bottom, tokens.key_bottom);
+    color(&mut theme.border.specular, tokens.specular);
+    color(&mut theme.border.subtle, tokens.border_subtle);
+    color(
+        &mut theme.shape.chamfer_glow_start,
+        tokens.chamfer_glow_start,
+    );
+    color(&mut theme.shape.chamfer_glow_end, tokens.chamfer_glow_end);
+    for (target, source, maximum, field) in [
+        (
+            &mut surface.chassis_alpha,
+            tokens.chassis_alpha,
+            1.0,
+            "surface.chassis_alpha",
+        ),
+        (
+            &mut surface.grain_strength,
+            tokens.grain_strength,
+            1.0,
+            "surface.grain_strength",
+        ),
+        (
+            &mut theme.grille.opacity,
+            tokens.perforation_strength,
+            1.0,
+            "surface.perforation_strength",
+        ),
+        (
+            &mut theme.shape.chamfer_px,
+            tokens.chamfer_px,
+            48.0,
+            "surface.chamfer_px",
+        ),
+        (
+            &mut theme.shape.corner_radius_px,
+            tokens.corner_radius_px,
+            48.0,
+            "surface.corner_radius_px",
+        ),
+        (
+            &mut theme.shape.control_radius_px,
+            tokens.control_radius_px,
+            48.0,
+            "surface.control_radius_px",
+        ),
+    ] {
+        number(target, source, maximum, field, warnings);
+    }
+}
+
+fn apply_meter(meter: &mut MeterTokens, tokens: &ThemeMeterSpec, warnings: &mut Vec<String>) {
+    color(&mut meter.matrix.lit, tokens.lit);
+    color(&mut meter.matrix.core, tokens.core);
+    color(&mut meter.matrix.unlit, tokens.unlit);
+    color(&mut meter.cursor, tokens.cursor);
+    color(&mut meter.cursor_tip, tokens.cursor_tip);
+    color(&mut meter.ramp[0], tokens.segment_1);
+    color(&mut meter.ramp[1], tokens.segment_2);
+    color(&mut meter.ramp[2], tokens.segment_3);
+    if let Some(pitch) = tokens.dot_pitch_px {
+        if pitch > 0.0 && pitch <= 48.0 {
+            meter.matrix.dot_pitch_px = pitch;
+        } else {
+            warnings.push("Ignoring meter.dot_pitch_px. Expected a pitch in (0, 48].".into());
+        }
+    }
+    if let Some(rows) = tokens.dot_rows {
+        if (1..=8).contains(&rows) {
+            meter.matrix.dot_rows = rows;
+        } else {
+            warnings.push("Ignoring meter.dot_rows. Expected 1..=8.".into());
+        }
+    }
+    if let Some(style) = tokens.style {
+        if style == MeterDisplayStyle::Unknown {
+            warnings.push("Ignoring unrecognized meter.style.".into());
+        } else {
+            meter.style = style;
+        }
+    }
+}
+
+fn apply_axes(axes: &mut AxisTokens, tokens: &ThemeAxesSpec, warnings: &mut Vec<String>) {
+    number(
+        &mut axes.neg_label_lift,
+        tokens.neg_label_lift,
+        1.0,
+        "axes.neg_label_lift",
+        warnings,
+    );
+    for (index, (axis, label, field)) in [
+        (tokens.x, tokens.x_label, "axes.x_label"),
+        (tokens.y, tokens.y_label, "axes.y_label"),
+        (tokens.z, tokens.z_label, "axes.z_label"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        color(&mut axes.colors[index], axis);
+        if let Some(label) = label.map(Rgba::from) {
+            if contrast::axis_label_is_readable(label, axes) {
+                axes.labels[index] = label;
+                continue;
+            }
+            warnings.push(format!(
+                "{field} needs 6.5:1 contrast on the gizmo halo. Deriving the label color."
+            ));
+        }
+        if axis.is_some()
+            || label.is_some()
+            || !contrast::axis_label_is_readable(axes.labels[index], axes)
+        {
+            axes.labels[index] = contrast::derive_axis_label(axes.colors[index], axes);
+        }
     }
 }
 

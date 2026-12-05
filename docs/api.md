@@ -179,9 +179,24 @@ an extension when both sides advertise it.
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
 
 A theme override in `panel.theme` can select a viewer preset with `preset`.
-Omitted and invalid fields inherit their values from the selected theme.
-Opacity and strength values must be in 0–1, pixel sizes in 0–48, meter dot
-pitch greater than zero, and meter dot rows in 1–8.
+Built-in choices are `basalt_tungsten` and `classic`. The viewer can also apply
+server overrides over an already resolved user theme. Omitted and invalid
+fields inherit from the chosen base. Numeric overrides outside their allowed
+ranges produce warnings during resolution. Opacity and strength values must
+be in 0–1, pixel sizes in 0–48, meter dot pitch in (0, 48], and meter dot rows
+in 1–8.
+
+The contrast guard uses the lower WCAG ratio under premultiplied linear-light
+and sRGB compositing and gradient interpolation. It also checks gradient
+interiors, using conservative bounds for sRGB where the ratio varies.
+General text is checked on HUD surfaces. The numeric readout and active
+matrix colors are checked on the display glass over a black backing.
+
+`axes.x`, `axes.y`, and `axes.z` set the axis colors. Labels are derived from
+those colors when an axis changes. Optional `axes.x_label`, `axes.y_label`,
+and `axes.z_label` colors must maintain 6.5:1 contrast against the gizmo halo
+on both poles. A rejected label color produces a warning and is replaced by
+a derived color.
 
 ### Sessions and fencing
 

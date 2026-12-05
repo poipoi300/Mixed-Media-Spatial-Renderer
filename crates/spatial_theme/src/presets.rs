@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use spatial_api::MeterDisplayStyle;
 
-use crate::tokens::*;
+use crate::{contrast::derive_axis_label, tokens::*};
 
 /// Identifier of the default viewer preset.
 pub const DEFAULT_PRESET_ID: &str = "basalt_tungsten";
@@ -37,7 +37,7 @@ const fn hex(rgb: u32) -> Rgba {
     Rgba::hex(rgb)
 }
 
-const fn transition(ms: u64, easing: &'static str) -> Transition {
+const fn transition(ms: u64, easing: Easing) -> Transition {
     Transition {
         duration: Duration::from_millis(ms),
         easing,
@@ -55,6 +55,15 @@ fn basalt_tungsten() -> Theme {
     let ice = hex(0x8ec5d9);
     let ice_core = hex(0xd2f1fc);
     let axes = [vermilion, hex(0x4ce098), hex(0x5e9aff)];
+    let mut axis_tokens = AxisTokens {
+        colors: axes,
+        labels: axes,
+        neg_label_lift: 0.15,
+        neg_label_scale: 1.0,
+        neg_axis_scale: 0.34,
+        label_backdrop: hex(0x09090b).with_alpha(0.74),
+    };
+    axis_tokens.labels = axes.map(|axis| derive_axis_label(axis, &axis_tokens));
 
     Theme {
         preset_id: DEFAULT_PRESET_ID,
@@ -77,6 +86,7 @@ fn basalt_tungsten() -> Theme {
         ink: InkTokens {
             primary: ink,
             secondary: hex(0x8f949f),
+            // Raised from the prototype's #5b5f69 to meet 3:1 contrast.
             muted: hex(0x777c87),
             disabled: hex(0x5b5f69),
             inverse: hex(0x20160d),
@@ -166,14 +176,7 @@ fn basalt_tungsten() -> Theme {
             error: vermilion_rim,
             ok: axes[1],
         },
-        axes: AxisTokens {
-            colors: axes,
-            labels: axes,
-            neg_label_lift: 0.15,
-            neg_label_scale: 1.0,
-            neg_axis_scale: 0.34,
-            label_backdrop: hex(0x09090b).with_alpha(0.74),
-        },
+        axes: axis_tokens,
         spacing: SpacingTokens {
             xs_px: 3.0,
             sm_px: 6.0,
@@ -198,13 +201,19 @@ fn basalt_tungsten() -> Theme {
             display_weight: 900,
         },
         motion: MotionTokens {
-            press: transition(100, "ease"),
-            feedback: transition(120, "ease"),
-            panel_open: transition(300, "cubic-bezier(.2,.8,.2,1)"),
-            panel_close: transition(260, "ease"),
-            hud_fade: transition(280, "ease"),
-            live_pulse: transition(1600, "ease-in-out"),
-            pending_blink: transition(1200, "steps(2,start)"),
+            press: transition(100, Easing::EASE),
+            feedback: transition(120, Easing::EASE),
+            panel_open: transition(300, Easing::CubicBezier(0.2, 0.8, 0.2, 1.0)),
+            panel_close: transition(260, Easing::EASE),
+            hud_fade: transition(280, Easing::EASE),
+            live_pulse: transition(1600, Easing::EASE_IN_OUT),
+            pending_blink: transition(
+                1200,
+                Easing::Steps {
+                    count: 2,
+                    jump_start: true,
+                },
+            ),
         },
         responsive: ResponsiveTokens {
             compact_max_width_px: 1180.0,
@@ -382,13 +391,13 @@ fn classic() -> Theme {
             ..shared.typography
         },
         motion: MotionTokens {
-            press: transition(0, "linear"),
-            feedback: transition(0, "linear"),
-            panel_open: transition(0, "linear"),
-            panel_close: transition(0, "linear"),
-            hud_fade: transition(0, "linear"),
-            live_pulse: transition(0, "linear"),
-            pending_blink: transition(0, "linear"),
+            press: transition(0, Easing::Linear),
+            feedback: transition(0, Easing::Linear),
+            panel_open: transition(0, Easing::Linear),
+            panel_close: transition(0, Easing::Linear),
+            hud_fade: transition(0, Easing::Linear),
+            live_pulse: transition(0, Easing::Linear),
+            pending_blink: transition(0, Easing::Linear),
         },
         responsive: shared.responsive,
     }
