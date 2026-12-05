@@ -9,6 +9,7 @@ use spatial_api::MeterDisplayStyle;
 use spatial_theme::Theme;
 
 use super::color::{srgb, srgb_scaled};
+use super::interaction::HudInteraction;
 use super::material::{HudMaterialSpec, NodeMetrics};
 
 /// Most per-column values one display holds.
@@ -64,7 +65,8 @@ pub struct DotMatrix {
     pub fill: MatrixFill,
     /// Needle position in 0..=1, drawn over the LEDs.
     pub marker: Option<f32>,
-    /// Needle glow boost in 0..=1, for hover, drag and focus.
+    /// Extra needle glow in 0..=1. Hover, drag and focus on a
+    /// [`HudInteraction`] node raise it to 1 on their own.
     pub emphasis: f32,
     /// Space above and below the glass, where needle caps overhang.
     pub overhang: f32,
@@ -241,18 +243,34 @@ impl UiMaterial for DotMatrixMaterial {
 impl HudMaterialSpec for DotMatrix {
     type Material = DotMatrixMaterial;
 
-    fn material(&self, theme: &Theme, node: NodeMetrics) -> DotMatrixMaterial {
+    fn material(
+        &self,
+        theme: &Theme,
+        node: NodeMetrics,
+        state: HudInteraction,
+    ) -> DotMatrixMaterial {
         DotMatrixMaterial {
-            uniform: dot_matrix_uniform(self, theme, node),
+            uniform: dot_matrix_uniform(self, theme, node, state),
         }
     }
 }
 
-/// Map a display spec and the theme onto shader parameters.
+/// Needle glow: the spec's, raised to full while the slider is engaged.
+fn emphasis(matrix: &DotMatrix, state: HudInteraction) -> f32 {
+    if state.engaged() {
+        1.0
+    } else {
+        matrix.emphasis.clamp(0.0, 1.0)
+    }
+}
+
+/// Map a display spec, its interaction state and the theme onto shader
+/// parameters.
 pub fn dot_matrix_uniform(
     matrix: &DotMatrix,
     theme: &Theme,
     node: NodeMetrics,
+    state: HudInteraction,
 ) -> DotMatrixUniform {
     let overhang = matrix.overhang.clamp(0.0, node.size.y * 0.5);
     let glass = Vec2::new(node.size.x, node.size.y - 2.0 * overhang);
@@ -297,7 +315,7 @@ pub fn dot_matrix_uniform(
         ),
         frame: Vec4::new(overhang, MATRIX_PAD.x, MATRIX_PAD.y, 0.0),
         state: Vec4::new(mode, lit as f32, count as f32, node.scale),
-        marker: Vec4::new(marker, matrix.emphasis.clamp(0.0, 1.0), 0.0, 0.0),
+        marker: Vec4::new(marker, emphasis(matrix, state), 0.0, 0.0),
         levels,
     }
 }
@@ -340,7 +358,12 @@ mod tests {
     #[test]
     fn slider_uniform_reserves_the_needle_overhang() {
         let theme = Theme::default();
-        let uniform = dot_matrix_uniform(&DotMatrix::slider(0.25), &theme, node(280.0, 38.0));
+        let uniform = dot_matrix_uniform(
+            &DotMatrix::slider(0.25),
+            &theme,
+            node(280.0, 38.0),
+            HudInteraction::default(),
+        );
         assert_eq!(uniform.frame.x, NEEDLE_OVERHANG_PX);
         // Glass is 24 px tall: four rows of 4.5 px cells after padding.
         assert!((uniform.cells.y - 4.5).abs() < 1e-5);
@@ -405,6 +428,7 @@ mod tests {
             &DotMatrix::levels(levels),
             &Theme::default(),
             node(200.0, 18.0),
+            HudInteraction::default(),
         );
         assert_eq!(uniform.state.x, 1.0);
         assert_eq!(uniform.state.z, MAX_LEVEL_COLUMNS as f32);
@@ -416,6 +440,20 @@ mod tests {
         let layout = MatrixLayout::new(&theme, Vec2::new(280.0, 24.0));
         assert_eq!(layout.rows, 1);
         assert!(layout.dot.x > layout.cell.x);
+    }
+
+    #[test]
+    fn engaged_sliders_glow_their_needle() {
+        let theme = Theme::default();
+        let slider = DotMatrix::slider(0.5);
+        let calm = dot_matrix_uniform(&slider, &theme, node(200.0, 38.0), default());
+        assert_eq!(calm.marker.y, 0.0);
+        let focused = HudInteraction {
+            focused: true,
+            ..default()
+        };
+        let lit = dot_matrix_uniform(&slider, &theme, node(200.0, 38.0), focused);
+        assert_eq!(lit.marker.y, 1.0);
     }
 
     #[test]

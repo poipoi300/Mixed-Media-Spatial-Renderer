@@ -1,10 +1,23 @@
 //! Keeps each styled node's UI material in step with its spec component,
-//! its layout size, the window scale factor and the theme.
+//! its layout size, the window scale factor, its interaction state and the
+//! theme.
+//!
+//! # Ownership
+//!
+//! The sync owns only what it creates. The first time it sees a spec on a
+//! node without a `MaterialNode` of the spec's material, it adds one and
+//! records the handle in [`HudMaterialOwner`]. It updates that handle in
+//! place afterwards, and removes the `MaterialNode` (and the box shadow it
+//! added, if any) when the spec component goes away. A `MaterialNode` the
+//! app attached itself is never written or removed.
+
+use std::marker::PhantomData;
 
 use bevy::prelude::*;
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use spatial_theme::Theme;
 
+use super::interaction::HudInteraction;
 use super::theme::HudTheme;
 
 /// Size and scale factor of the node a material draws.
@@ -33,22 +46,56 @@ pub trait HudMaterialSpec: Component {
     /// Material the spec renders with.
     type Material: UiMaterial + PartialEq;
 
-    /// Material for this spec under `theme`, for a node with `node` metrics.
-    fn material(&self, theme: &Theme, node: NodeMetrics) -> Self::Material;
+    /// Material for this spec under `theme`, for a node with `node` metrics
+    /// in the momentary interaction `state`.
+    fn material(&self, theme: &Theme, node: NodeMetrics, state: HudInteraction) -> Self::Material;
+
+    /// Shadows and glows the node casts. Specs that return `Some` own the
+    /// node's [`BoxShadow`]; the default leaves it to the app.
+    fn box_shadow(&self, _theme: &Theme, _state: HudInteraction) -> Option<BoxShadow> {
+        None
+    }
+
+    /// Corner radii for the node's own `border_radius`, so Bevy's shadows,
+    /// outlines and hit tests follow the silhouette. Specs that return
+    /// `Some` own the field; the default leaves it to the app.
+    fn border_radius(&self, _theme: &Theme) -> Option<BorderRadius> {
+        None
+    }
 }
 
-/// A styled node: its spec, layout and current material, if any.
+/// The material and shadow the sync created for spec `S` on this node.
+#[derive(Component, Debug)]
+pub struct HudMaterialOwner<S: HudMaterialSpec> {
+    material: AssetId<S::Material>,
+    shadow: bool,
+    spec: PhantomData<fn() -> S>,
+}
+
+impl<S: HudMaterialSpec> HudMaterialOwner<S> {
+    /// The material asset the sync created.
+    pub fn material(&self) -> AssetId<S::Material> {
+        self.material
+    }
+}
+
+/// A styled node: its spec, layout, interaction, material and ownership.
 type StyledNode<S> = (
     Entity,
     Ref<'static, S>,
     Ref<'static, ComputedNode>,
+    Option<Ref<'static, HudInteraction>>,
     Option<&'static MaterialNode<<S as HudMaterialSpec>::Material>>,
+    Option<&'static HudMaterialOwner<S>>,
+    Option<&'static BoxShadow>,
 );
 
 /// Create or update the material of every spec whose inputs changed.
 ///
 /// Runs after layout so a node's first material already has its size, and
-/// writes an asset only when its parameters differ.
+/// before Bevy turns queued asset changes into events, so the renderer sees
+/// a new or changed material in the frame that caused it. Writes an asset
+/// only when its parameters differ.
 pub fn sync_hud_materials<S: HudMaterialSpec>(
     mut commands: Commands,
     theme: Res<HudTheme>,
@@ -56,26 +103,101 @@ pub fn sync_hud_materials<S: HudMaterialSpec>(
     nodes: Query<StyledNode<S>>,
 ) {
     let theme_changed = theme.is_changed();
-    for (entity, spec, node, handle) in &nodes {
-        let stale = theme_changed || spec.is_changed() || node.is_changed();
-        if !stale && handle.is_some() {
+    for (entity, spec, node, state, handle, owner, shadow) in &nodes {
+        let state_changed = state.as_ref().is_some_and(DetectChanges::is_changed);
+        let stale = theme_changed || spec.is_changed() || node.is_changed() || state_changed;
+        let owned = match (handle, owner) {
+            (Some(handle), Some(owner)) => handle.id() == owner.material,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !owned || (!stale && handle.is_some()) {
             continue;
         }
-        let material = spec.material(&theme, NodeMetrics::of(&node));
-        let id = handle.map(|handle| handle.id());
-        match id.and_then(|id| materials.get(id)) {
-            Some(old) if *old == material => {}
-            // Only `get_mut` marks the asset changed, so take it once the
-            // parameters are known to differ.
-            Some(_) => {
-                if let Some(old) = id.and_then(|id| materials.get_mut(id)) {
-                    *old = material;
-                }
+        let state = state.map_or_else(HudInteraction::default, |state| *state);
+        let material = spec.material(&theme, NodeMetrics::of(&node), state);
+        let box_shadow = spec.box_shadow(&theme, state);
+        let mut entity = commands.entity(entity);
+        if let Some(box_shadow) = &box_shadow {
+            if shadow != Some(box_shadow) {
+                entity.insert(box_shadow.clone());
             }
+        }
+        match handle.map(|handle| handle.id()) {
+            Some(id) => update_material(&mut materials, id, material),
             None => {
-                commands
-                    .entity(entity)
-                    .insert(MaterialNode(materials.add(material)));
+                let handle = materials.add(material);
+                entity.insert((
+                    HudMaterialOwner::<S> {
+                        material: handle.id(),
+                        shadow: box_shadow.is_some(),
+                        spec: PhantomData,
+                    },
+                    MaterialNode(handle),
+                ));
+            }
+        }
+    }
+}
+
+/// Replace the asset's parameters if they differ. Only `get_mut` marks the
+/// asset changed, so it is taken once the parameters are known to differ.
+fn update_material<M: UiMaterial + PartialEq>(
+    materials: &mut Assets<M>,
+    id: AssetId<M>,
+    material: M,
+) {
+    if materials.get(id).is_some_and(|old| *old == material) {
+        return;
+    }
+    if let Some(old) = materials.get_mut(id) {
+        *old = material;
+    }
+}
+
+/// A node that lost its spec: its material, if any, and what the sync owns.
+type ReleasedNode<S> = (
+    Option<&'static MaterialNode<<S as HudMaterialSpec>::Material>>,
+    &'static HudMaterialOwner<S>,
+);
+
+/// Remove what the sync created when a node loses its spec `S`. Runs before
+/// [`sync_hud_materials`], so a spec swapped for another in one frame
+/// leaves only the new spec's material.
+pub fn release_hud_materials<S: HudMaterialSpec>(
+    mut commands: Commands,
+    mut removed: RemovedComponents<S>,
+    nodes: Query<ReleasedNode<S>, Without<S>>,
+) {
+    for entity in removed.read() {
+        let Ok((handle, owner)) = nodes.get(entity) else {
+            continue;
+        };
+        let mut entity = commands.entity(entity);
+        entity.remove::<HudMaterialOwner<S>>();
+        if handle.is_some_and(|handle| handle.id() == owner.material) {
+            entity.remove::<MaterialNode<S::Material>>();
+        }
+        if owner.shadow {
+            entity.remove::<BoxShadow>();
+        }
+    }
+}
+
+/// Give each spec's node the corner radii its silhouette needs. Runs before
+/// layout, which resolves them, and writes only when they differ.
+pub fn sync_hud_corners<S: HudMaterialSpec>(
+    theme: Res<HudTheme>,
+    mut nodes: Query<(Ref<S>, &mut Node)>,
+) {
+    let theme_changed = theme.is_changed();
+    for (spec, mut node) in &mut nodes {
+        if !theme_changed && !spec.is_changed() {
+            continue;
+        }
+        if let Some(radius) = spec.border_radius(&theme) {
+            if node.border_radius != radius {
+                node.border_radius = radius;
             }
         }
     }

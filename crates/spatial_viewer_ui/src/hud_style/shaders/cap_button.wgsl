@@ -13,6 +13,7 @@ struct CapButton {
     geometry: vec4<f32>,
     shadow: vec4<f32>,
     params: vec4<f32>,
+    extra: vec4<f32>,
 }
 
 @group(1) @binding(0) var<uniform> m: CapButton;
@@ -89,7 +90,7 @@ fn cap(q: vec2<f32>, size: vec2<f32>, scale: f32, base: vec4<f32>) -> vec4<f32> 
     let reach = clamp((min(size.x, size.y) * 0.5 - length(q)) / 8.0, 0.0, 1.0);
     let halo = soft_edge(d, 18.0) * reach;
     color = over(color, vec4(m.ring.rgb, m.params.z * halo));
-    let ring = coverage(d - 1.0, scale) * (1.0 - coverage(d, scale));
+    let ring = coverage(d - m.extra.x, scale) * (1.0 - coverage(d, scale));
     color = over(color, with_alpha(m.ring, ring));
     let inside = coverage(d, scale);
     if inside > 0.0 {

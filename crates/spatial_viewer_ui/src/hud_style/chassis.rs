@@ -1,13 +1,15 @@
-//! Machined chassis surfaces: panels, the dock, section trays, wells and
-//! raised keys, drawn by one shader.
+//! Machined chassis surfaces: panels, the dock, section trays, wells,
+//! raised keys and translucent floating chips, drawn by one shader.
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
+use bevy::ui::UiGlobalTransform;
 use bevy::ui_render::prelude::UiMaterial;
 use spatial_theme::{Gradient, Theme};
 
 use super::color::{srgb, srgb_with_alpha};
+use super::interaction::{HudHitShape, HudInteraction};
 use super::material::{HudMaterialSpec, NodeMetrics};
 use super::shape::{Corner, CornerShape};
 
@@ -27,6 +29,8 @@ pub enum ChassisSurface {
     Well,
     /// Raised neutral key.
     Raised,
+    /// Translucent chip or overlay floating over the scene.
+    Floating,
 }
 
 /// Perforated speaker-grille area inside a chassis node.
@@ -40,10 +44,13 @@ pub struct GrilleRegion {
 }
 
 /// A themed chassis surface. Spawn it on a UI node; the HUD style plugin
-/// adds and maintains its [`ChassisMaterial`].
+/// adds and maintains its [`ChassisMaterial`] and sets the node's
+/// `border_radius` to the smallest rounded box holding the silhouette, so
+/// Bevy's shadows and outlines follow it.
 ///
 /// The material draws inside the node only. Give the node a
-/// [`chassis_drop_shadow`] for the lift shadow under floating surfaces.
+/// [`chassis_drop_shadow`] or [`floating_drop_shadow`] for the lift shadow
+/// under floating surfaces.
 #[derive(Component, Debug, Clone, PartialEq)]
 #[require(Node)]
 pub struct Chassis {
@@ -53,8 +60,12 @@ pub struct Chassis {
     pub chamfer: Option<Corner>,
     /// Draw the accent glow along the chamfer.
     pub glow: bool,
-    /// Optional speaker-grille perforation.
+    /// Optional speaker-grille perforation. A [`GrilleSlot`] child keeps it
+    /// over its own laid-out rect.
     pub grille: Option<GrilleRegion>,
+    /// Corner radius in logical pixels instead of the theme's, such as a
+    /// pill radius for chips. Clamped to the node like any radius.
+    pub radius: Option<f32>,
 }
 
 impl Chassis {
@@ -83,12 +94,19 @@ impl Chassis {
         Self::plain(ChassisSurface::Raised)
     }
 
+    /// A translucent overlay with the theme's popover radius. Chips take a
+    /// pill radius with [`Chassis::with_radius`].
+    pub const fn floating() -> Self {
+        Self::plain(ChassisSurface::Floating)
+    }
+
     const fn chamfered(surface: ChassisSurface) -> Self {
         Self {
             surface,
             chamfer: Some(Corner::TopRight),
             glow: true,
             grille: None,
+            radius: None,
         }
     }
 
@@ -98,7 +116,15 @@ impl Chassis {
             chamfer: None,
             glow: false,
             grille: None,
+            radius: None,
         }
+    }
+
+    /// The same chassis with its corners rounded by `radius` instead of the
+    /// theme's radius.
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
     }
 
     /// The same chassis with a grille over `rect`.
@@ -119,7 +145,8 @@ impl Chassis {
         self
     }
 
-    /// Outline under `theme`, for drawing and hit tests.
+    /// Outline under `theme`, for drawing and hit tests. Fit it to the
+    /// node's size with [`CornerShape::fit`] for measurements.
     pub fn shape(&self, theme: &Theme) -> CornerShape {
         let shape = &theme.shape;
         let (radius, chamfer) = match self.surface {
@@ -127,8 +154,9 @@ impl Chassis {
             ChassisSurface::Dock => (shape.dock_radius_px, shape.dock_chamfer_px),
             ChassisSurface::Tray => (theme.section.radius_px, 0.0),
             ChassisSurface::Well | ChassisSurface::Raised => (shape.control_radius_px, 0.0),
+            ChassisSurface::Floating => (shape.popover_radius_px, 0.0),
         };
-        let rounded = CornerShape::rounded(radius);
+        let rounded = CornerShape::rounded(self.radius.unwrap_or(radius));
         match self.chamfer {
             Some(corner) if chamfer > 0.0 => {
                 rounded.with_chamfer(corner, chamfer, CHAMFER_SOFTEN_PX)
@@ -144,17 +172,92 @@ impl Chassis {
     }
 }
 
-/// The lift shadow the design puts under floating chassis surfaces. Bevy
-/// draws it as a rounded box, so it is a few pixels off under a chamfer.
-pub fn chassis_drop_shadow() -> BoxShadow {
-    let shadow = |alpha, y, blur| ShadowStyle {
-        color: Color::srgba(0.0, 0.0, 0.0, alpha),
-        x_offset: Val::Px(0.0),
+impl HudHitShape for Chassis {
+    fn hit(&self, theme: &Theme, size: Vec2, point: Vec2) -> bool {
+        self.contains(theme, size, point)
+    }
+}
+
+/// Bevy's shadow blur for a CSS blur radius. CSS blurs with a Gaussian of
+/// half the radius as its standard deviation; Bevy takes the deviation.
+pub fn css_blur(radius: f32) -> Val {
+    Val::Px(radius * 0.5)
+}
+
+/// A shadow of `color` offset `y` pixels down, blurred like a CSS shadow
+/// with blur radius `blur`.
+pub fn css_shadow(color: Color, y: f32, blur: f32) -> ShadowStyle {
+    ShadowStyle {
+        color,
+        x_offset: Val::ZERO,
         y_offset: Val::Px(y),
-        spread_radius: Val::Px(0.0),
-        blur_radius: Val::Px(blur),
-    };
-    BoxShadow(vec![shadow(0.5, 18.0, 26.0), shadow(0.55, 3.0, 4.0)])
+        spread_radius: Val::ZERO,
+        blur_radius: css_blur(blur),
+    }
+}
+
+/// A black drop shadow `y` pixels down with CSS blur radius `blur`.
+pub(crate) fn drop_shadow(alpha: f32, y: f32, blur: f32) -> ShadowStyle {
+    css_shadow(Color::srgba(0.0, 0.0, 0.0, alpha), y, blur)
+}
+
+/// The lift shadow the design puts under the main panels and the dock. Bevy
+/// draws it under the node's rounded box, which the chassis sets to the
+/// smallest one holding its silhouette.
+pub fn chassis_drop_shadow() -> BoxShadow {
+    BoxShadow(vec![
+        drop_shadow(0.5, 18.0, 26.0),
+        drop_shadow(0.55, 3.0, 4.0),
+    ])
+}
+
+/// The softer shadow under floating chips and overlays.
+pub fn floating_drop_shadow() -> BoxShadow {
+    BoxShadow(vec![drop_shadow(0.45, 6.0, 16.0)])
+}
+
+/// Marks a child node whose laid-out rect is the speaker grille of the
+/// nearest [`Chassis`] above it, so the grille follows a responsive layout.
+/// The slot owns that chassis's `grille`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+#[require(Node)]
+pub struct GrilleSlot {
+    /// Width of the soft fade at the left and right ends, as a fraction of
+    /// the slot's width (0 for hard ends).
+    pub edge_fade: f32,
+}
+
+/// Upper-left corner of a laid-out node, in physical pixels.
+fn node_origin(node: &ComputedNode, transform: &UiGlobalTransform) -> Vec2 {
+    transform.translation - node.size() * 0.5
+}
+
+/// Point each slot's chassis grille at the slot's laid-out rect. Runs after
+/// layout and before the material sync, which draws the result.
+pub fn place_grille_slots(
+    slots: Query<(&GrilleSlot, &ComputedNode, &UiGlobalTransform, &ChildOf)>,
+    parents: Query<&ChildOf>,
+    mut chassis: Query<(&mut Chassis, &ComputedNode, &UiGlobalTransform)>,
+) {
+    for (slot, node, transform, parent) in &slots {
+        let owner = std::iter::once(parent.parent())
+            .chain(parents.iter_ancestors(parent.parent()))
+            .find(|entity| chassis.contains(*entity));
+        let Some(Ok((mut chassis, frame, frame_transform))) =
+            owner.map(|owner| chassis.get_mut(owner))
+        else {
+            continue;
+        };
+        let scale = node.inverse_scale_factor();
+        let min = (node_origin(node, transform) - node_origin(frame, frame_transform)) * scale;
+        let region = GrilleRegion {
+            rect: Rect::from_corners(min, min + node.size() * scale),
+            edge_fade: slot.edge_fade,
+        };
+        if chassis.grille != Some(region) {
+            chassis.grille = Some(region);
+        }
+    }
 }
 
 /// Shader parameters for [`ChassisMaterial`]. Colors are sRGB with
@@ -215,14 +318,26 @@ impl UiMaterial for ChassisMaterial {
 impl HudMaterialSpec for Chassis {
     type Material = ChassisMaterial;
 
-    fn material(&self, theme: &Theme, node: NodeMetrics) -> ChassisMaterial {
+    fn material(
+        &self,
+        theme: &Theme,
+        node: NodeMetrics,
+        _state: HudInteraction,
+    ) -> ChassisMaterial {
         ChassisMaterial {
             uniform: chassis_uniform(self, theme, node),
         }
     }
+
+    fn border_radius(&self, theme: &Theme) -> Option<BorderRadius> {
+        Some(self.shape(theme).border_radius())
+    }
 }
 
-/// Fill, inner lines and inner shadow of one surface.
+/// Fill, inner lines and inner shadow of one surface. `alpha` scales the
+/// fill as the theme's contrast guard assumes for that surface: the main
+/// chassis by `chassis_alpha`, floating surfaces by `translucent_alpha`, and
+/// trays, wells and keys not at all.
 struct SurfaceLook {
     fill: Gradient,
     alpha: f32,
@@ -252,9 +367,17 @@ fn surface_look(surface: ChassisSurface, theme: &Theme) -> SurfaceLook {
     match surface {
         ChassisSurface::Panel | ChassisSurface::Dock => chassis(theme.surface.chassis),
         ChassisSurface::Raised => SurfaceLook {
+            alpha: 1.0,
             gradient_end: 1.0,
             bottom_line: black(0.5),
             ..chassis(theme.surface.raised)
+        },
+        ChassisSurface::Floating => SurfaceLook {
+            alpha: theme.surface.translucent_alpha,
+            gradient_end: 1.0,
+            bottom_line: Vec4::ZERO,
+            outline: Vec4::ZERO,
+            ..chassis(theme.surface.chassis)
         },
         ChassisSurface::Tray => SurfaceLook {
             fill: theme.surface.tray,
@@ -282,7 +405,7 @@ fn surface_look(surface: ChassisSurface, theme: &Theme) -> SurfaceLook {
 /// Map a chassis spec and the theme onto shader parameters.
 pub fn chassis_uniform(chassis: &Chassis, theme: &Theme, node: NodeMetrics) -> ChassisUniform {
     let look = surface_look(chassis.surface, theme);
-    let shape = chassis.shape(theme);
+    let shape = chassis.shape(theme).fit(node.size);
     let glow_corner = chassis
         .chamfer
         .filter(|corner| chassis.glow && shape.chamfers[corner.index()] > 0.0);
@@ -399,5 +522,68 @@ mod tests {
         let uniform = chassis_uniform(&Chassis::dock(), &theme, NODE);
         assert!((uniform.fill_top.w - 0.4).abs() < 1e-6);
         assert_eq!(uniform.radii.x, theme.shape.dock_radius_px);
+    }
+
+    #[test]
+    fn each_surface_takes_the_opacity_the_contrast_guard_assumes() {
+        // Classic's chassis is translucent; its keys, trays and wells are
+        // not, and floating chips use the translucent alpha.
+        let theme = ThemeRegistry::get(CLASSIC_PRESET_ID).expect("classic preset");
+        let surface = &theme.surface;
+        assert!(surface.chassis_alpha < 1.0);
+        let fill_alpha = |chassis: Chassis| chassis_uniform(&chassis, &theme, NODE).fill_top.w;
+        let expected = [
+            (
+                Chassis::panel(),
+                surface.chassis.top.0[3] * surface.chassis_alpha,
+            ),
+            (
+                Chassis::dock(),
+                surface.chassis.top.0[3] * surface.chassis_alpha,
+            ),
+            (Chassis::raised(), surface.raised.top.0[3]),
+            (Chassis::tray(), surface.tray.top.0[3]),
+            (Chassis::well(), surface.sunken.top.0[3]),
+            (
+                Chassis::floating(),
+                surface.chassis.top.0[3] * surface.translucent_alpha,
+            ),
+        ];
+        for (chassis, alpha) in expected {
+            let surface_kind = chassis.surface;
+            assert!(
+                (fill_alpha(chassis) - alpha).abs() < 1e-6,
+                "{surface_kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn floating_surfaces_take_a_radius_override() {
+        let theme = Theme::default();
+        let chip = Chassis::floating().with_radius(999.0);
+        let size = Vec2::new(120.0, 24.0);
+        let uniform = chassis_uniform(&chip, &theme, NodeMetrics { size, scale: 1.0 });
+        // Fitted to the node: a pill.
+        assert_eq!(uniform.radii, Vec4::splat(12.0));
+        assert_eq!(uniform.bottom_line, Vec4::ZERO);
+        let overlay = Chassis::floating().shape(&theme);
+        assert_eq!(overlay.radii[0], theme.shape.popover_radius_px);
+    }
+
+    #[test]
+    fn compact_panels_carry_the_clamped_cut() {
+        let theme = Theme::default();
+        let size = Vec2::new(220.0, 30.0);
+        let uniform = chassis_uniform(&Chassis::panel(), &theme, NodeMetrics { size, scale: 2.0 });
+        // The glow reads its cut from this uniform, so it follows the 15 px
+        // outline rather than the theme's 22 px.
+        assert_eq!(uniform.chamfers.y, 15.0);
+        assert_eq!(uniform.glow.x, Corner::TopRight.index() as f32);
+        let line = Chassis::panel()
+            .shape(&theme)
+            .chamfer_line(size, Corner::TopRight)
+            .expect("cut");
+        assert_eq!(line.0, Vec2::new(size.x - uniform.chamfers.y, 0.0));
     }
 }
