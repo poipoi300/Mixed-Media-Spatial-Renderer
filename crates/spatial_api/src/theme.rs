@@ -169,10 +169,7 @@ fn deserialize_lenient_unit_f32<'de, D: Deserializer<'de>>(
     let Some(value) = num.as_f64() else {
         return Ok(None);
     };
-    if !value.is_finite() {
-        return Ok(None);
-    }
-    Ok(Some((value as f32).clamp(0.0, 1.0)))
+    Ok((0.0..=1.0).contains(&value).then_some(value as f32))
 }
 
 fn deserialize_lenient_px<'de, D: Deserializer<'de>>(
@@ -185,10 +182,7 @@ fn deserialize_lenient_px<'de, D: Deserializer<'de>>(
     let Some(value) = num.as_f64() else {
         return Ok(None);
     };
-    if !value.is_finite() || value < 0.0 {
-        return Ok(None);
-    }
-    Ok(Some((value as f32).min(48.0)))
+    Ok((0.0..=48.0).contains(&value).then_some(value as f32))
 }
 
 fn deserialize_lenient_dot_rows<'de, D: Deserializer<'de>>(
@@ -201,10 +195,7 @@ fn deserialize_lenient_dot_rows<'de, D: Deserializer<'de>>(
     let Some(value) = num.as_u64() else {
         return Ok(None);
     };
-    if value == 0 {
-        return Ok(None);
-    }
-    Ok(Some(value.min(8) as u8))
+    Ok((1..=8).contains(&value).then_some(value as u8))
 }
 
 /// Deserializes an optional [`MeterDisplayStyle`], ignoring non-string wire
@@ -725,12 +716,12 @@ mod tests {
     }
 
     #[test]
-    fn theme_spec_ignores_invalid_wire_colors_and_clamps_ranges() {
+    fn theme_spec_ignores_invalid_wire_colors_and_ranges() {
         let json = r##"{
             "preset": "basalt_tungsten",
             "hardware": { "accent": "#ff4633", "glow": "not-a-color" },
-            "surface": { "chassis_alpha": 1.8, "chamfer_px": -4.0, "corner_radius_px": 14.0 },
-            "meter": { "lit": "#8ec5d9", "dot_rows": 0, "style": "future_oscilloscope" }
+            "surface": { "chassis_alpha": 1.8, "chamfer_px": -4.0, "corner_radius_px": 14.0, "control_radius_px": 49.0 },
+            "meter": { "lit": "#8ec5d9", "dot_rows": 9, "style": "future_oscilloscope" }
         }"##;
         let spec: ThemeSpec = serde_json::from_str(json).unwrap();
         assert_eq!(spec.preset.as_deref(), Some("basalt_tungsten"));
@@ -738,9 +729,10 @@ mod tests {
         assert_eq!(hw.accent, Some(ThemeColor::rgb(255, 70, 51)));
         assert_eq!(hw.glow, None);
         let surf = spec.surface.unwrap();
-        assert_eq!(surf.chassis_alpha, Some(1.0));
+        assert_eq!(surf.chassis_alpha, None);
         assert_eq!(surf.chamfer_px, None);
         assert_eq!(surf.corner_radius_px, Some(14.0));
+        assert_eq!(surf.control_radius_px, None);
         let meter = spec.meter.unwrap();
         assert_eq!(meter.lit, Some(ThemeColor::rgb(142, 197, 217)));
         assert_eq!(meter.dot_rows, None);

@@ -6178,6 +6178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial_theme"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spatial_api",
+ "tempfile",
+]
+
+[[package]]
 name = "spatial_viewer"
 version = "0.1.0"
 dependencies = [

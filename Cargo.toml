@@ -5,6 +5,7 @@ members = [
     "crates/spatial_pca",
     "crates/spatial_splat",
     "crates/spatial_splat_encode",
+    "crates/spatial_theme",
     "crates/spatial_viewer_ui",
     "crates/spatial_viewer",
     "crates/shape_api",

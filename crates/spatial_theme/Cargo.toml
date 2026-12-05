@@ -1,0 +1,14 @@
+[package]
+name = "spatial_theme"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+spatial_api = { path = "../spatial_api" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

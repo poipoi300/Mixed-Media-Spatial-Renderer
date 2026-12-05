@@ -178,6 +178,11 @@ an extension when both sides advertise it.
 | `axis_pole_labels` | Send per-end axis labels in `projection.axis_pole_labels` |
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
 
+A theme override in `panel.theme` can select a viewer preset with `preset`.
+Omitted and invalid fields inherit their values from the selected theme.
+Opacity and strength values must be in 0–1, pixel sizes in 0–48, meter dot
+pitch greater than zero, and meter dot rows in 1–8.
+
 ### Sessions and fencing
 
 Open a session on `POST /catalog/stream` with `session_id` omitted and
