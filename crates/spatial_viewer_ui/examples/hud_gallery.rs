@@ -1,20 +1,27 @@
-//! HUD style gallery: every themed primitive over an animated backdrop.
+//! HUD style gallery: every themed primitive, in every state, over an
+//! animated backdrop.
 //!
 //! ```sh
 //! cargo run -p spatial_viewer_ui --example hud_gallery -- [--preset classic]
 //!     [--theme path/to/theme.json] [--scale 2]
 //! ```
 //!
-//! Press `T` to switch presets live.
+//! Press `T` to switch presets live. Specimens show fixed states; the
+//! "Live" tray and the dock respond to the pointer and keyboard. The layout
+//! wraps to the window's logical size and scales down when it still does
+//! not fit.
 
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use bevy::window::WindowResolution;
+use bevy::window::{PrimaryWindow, WindowResolution};
 use spatial_theme::{Theme, ThemeRegistry, CLASSIC_PRESET_ID, DEFAULT_PRESET_ID};
 use spatial_viewer_ui::hud_style::{
-    chassis_drop_shadow, ui_color, CapAccent, CapButton, CapLed, CapState, Chassis, ColumnLevel,
-    DotMatrix, HudFonts, HudStylePlugin, HudTheme, TextRole, NEEDLE_OVERHANG_PX,
+    chassis_drop_shadow, ui_color, CapButton, CapLed, Chassis, ColumnLevel, DotMatrix,
+    EngravedLabel, GrilleSlot, HudAccent, HudActivated, HudDisabled, HudFonts, HudInputSystems,
+    HudInteraction, HudKey, HudKeyLabel, HudKeyPip, HudSegment, HudSegmented, HudSlider,
+    HudSliderInput, HudStylePlugin, HudTheme, HudToggle, LabelInk, LampTone, StatusLamp, TextRole,
+    NEEDLE_OVERHANG_PX,
 };
 
 /// Command-line options.
@@ -54,7 +61,6 @@ struct Ink {
 enum Tone {
     Primary,
     Secondary,
-    Label,
     Readout,
     Lit,
 }
@@ -65,6 +71,35 @@ struct Drift {
     origin: Vec2,
     phase: f32,
 }
+
+/// A specimen held in one interaction state, whatever the pointer does.
+#[derive(Component, Clone, Copy)]
+struct Pinned(HudInteraction);
+
+/// The node holding every panel, measured to fit the window.
+#[derive(Component)]
+struct GalleryContent;
+
+/// A readout showing a live slider's value.
+#[derive(Component)]
+struct SliderReadout(Entity);
+
+/// A lamp lit while a live toggle is on.
+#[derive(Component)]
+struct ToggleLamp(Entity);
+
+/// The UI scale being tried for the current window size.
+#[derive(Resource, Default)]
+struct Fit {
+    window: Vec2,
+}
+
+/// Space around the gallery, in logical pixels.
+const MARGIN: f32 = 20.0;
+/// Smallest UI scale the fit tries.
+const MIN_SCALE: f32 = 0.3;
+/// Step between the scales the fit tries.
+const SCALE_STEP: f32 = 0.05;
 
 fn main() {
     let options = Options::parse();
@@ -85,8 +120,21 @@ fn main() {
             user_theme_path: options.theme.clone(),
         })
         .insert_resource(options)
+        .init_resource::<Fit>()
         .add_systems(Startup, (apply_preset, spawn_gallery).chain())
-        .add_systems(Update, (drift, toggle_preset, restyle_text))
+        .add_systems(PreUpdate, pin_states.after(HudInputSystems))
+        .add_systems(
+            Update,
+            (
+                drift,
+                toggle_preset,
+                restyle_text,
+                fit_gallery,
+                engage_caps,
+                show_slider_values,
+                light_toggle_lamps,
+            ),
+        )
         .run();
 }
 
@@ -114,11 +162,45 @@ fn toggle_preset(keys: Res<ButtonInput<KeyCode>>, mut theme: ResMut<HudTheme>) {
     }
 }
 
+/// Hold specimens in their pinned state after the input systems ran.
+fn pin_states(mut specimens: Query<(&Pinned, &mut HudInteraction)>) {
+    for (pinned, mut state) in &mut specimens {
+        state.set_if_neq(pinned.0);
+    }
+}
+
+/// Try smaller UI scales until the gallery fits the window, starting over
+/// at full size whenever the window's logical size changes.
+fn fit_gallery(
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut ui_scale: ResMut<UiScale>,
+    mut fit: ResMut<Fit>,
+    content: Single<(&ComputedNode, &Children), With<GalleryContent>>,
+    nodes: Query<&ComputedNode>,
+) {
+    let size = Vec2::new(window.width(), window.height());
+    if size != fit.window {
+        fit.window = size;
+        ui_scale.0 = 1.0;
+        return;
+    }
+    let (node, children) = *content;
+    let units = |node: &ComputedNode| node.size() * node.inverse_scale_factor();
+    let available = size / ui_scale.0 - Vec2::splat(2.0 * MARGIN);
+    let widest = nodes
+        .iter_many(children)
+        .map(|child| units(child).x)
+        .fold(0.0, f32::max);
+    let overflows = units(node).y > available.y + 0.5 || widest > available.x + 0.5;
+    if overflows && ui_scale.0 > MIN_SCALE {
+        ui_scale.0 = (ui_scale.0 - SCALE_STEP).max(MIN_SCALE);
+    }
+}
+
 fn tone_color(theme: &Theme, tone: Tone) -> Color {
     ui_color(match tone {
         Tone::Primary => theme.ink.primary,
         Tone::Secondary => theme.ink.secondary,
-        Tone::Label => theme.section.header,
         Tone::Readout => theme.meter.matrix.readout,
         Tone::Lit => theme.search.highlight,
     })
@@ -127,18 +209,54 @@ fn tone_color(theme: &Theme, tone: Tone) -> Color {
 fn restyle_text(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
-    mut texts: Query<(&Ink, &mut TextFont, &mut TextColor)>,
+    mut texts: Query<(Ref<Ink>, &mut TextFont, &mut TextColor)>,
     mut backdrop: Query<&mut BackgroundGradient, Without<Drift>>,
 ) {
-    if !theme.is_changed() {
-        return;
-    }
     for (ink, mut font, mut color) in &mut texts {
-        *font = fonts.text_font(&theme, ink.role);
-        color.0 = tone_color(&theme, ink.tone);
+        if theme.is_changed() || ink.is_added() {
+            *font = fonts.text_font(&theme, ink.role);
+            color.0 = tone_color(&theme, ink.tone);
+        }
     }
-    for mut gradient in &mut backdrop {
-        *gradient = void_gradient(&theme);
+    if theme.is_changed() {
+        for mut gradient in &mut backdrop {
+            *gradient = void_gradient(&theme);
+        }
+    }
+}
+
+/// A live cap switches when activated.
+fn engage_caps(mut activated: MessageReader<HudActivated>, mut caps: Query<&mut CapButton>) {
+    for HudActivated { entity } in activated.read() {
+        if let Ok(mut cap) = caps.get_mut(*entity) {
+            cap.engaged = !cap.engaged;
+        }
+    }
+}
+
+fn show_slider_values(
+    mut input: MessageReader<HudSliderInput>,
+    mut readouts: Query<(&SliderReadout, &mut Text)>,
+) {
+    for HudSliderInput { entity, value } in input.read() {
+        for (readout, mut text) in &mut readouts {
+            if readout.0 == *entity {
+                text.0 = format!("{value:.0}");
+            }
+        }
+    }
+}
+
+fn light_toggle_lamps(
+    toggles: Query<&HudToggle>,
+    mut lamps: Query<(&ToggleLamp, &mut StatusLamp)>,
+) {
+    for (source, mut lamp) in &mut lamps {
+        if let Ok(toggle) = toggles.get(source.0) {
+            if lamp.lit != toggle.on {
+                lamp.lit = toggle.on;
+            }
+        }
     }
 }
 
@@ -159,33 +277,6 @@ fn text(commands: &mut ChildSpawnerCommands, value: &str, role: TextRole, tone: 
     ));
 }
 
-/// Uppercase label with the design's letter tracking: Bevy text has no
-/// letter spacing, so each glyph is its own node.
-fn engraved(commands: &mut ChildSpawnerCommands, value: &str, tracking: f32) {
-    commands
-        .spawn(Node {
-            column_gap: Val::Px(tracking),
-            ..default()
-        })
-        .with_children(|row| {
-            for glyph in value.chars() {
-                row.spawn((
-                    Text::new(glyph.to_string()),
-                    TextFont::default(),
-                    TextColor::default(),
-                    TextShadow {
-                        offset: Vec2::new(0.0, 1.0),
-                        color: Color::srgba(0.0, 0.0, 0.0, 0.8),
-                    },
-                    Ink {
-                        role: TextRole::Label,
-                        tone: Tone::Label,
-                    },
-                ));
-            }
-        });
-}
-
 fn spawn_gallery(mut commands: Commands, theme: Res<HudTheme>) {
     commands.spawn(Camera2d);
     commands
@@ -193,23 +284,38 @@ fn spawn_gallery(mut commands: Commands, theme: Res<HudTheme>) {
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
+                padding: UiRect::all(Val::Px(MARGIN)),
+                align_items: AlignItems::FlexEnd,
                 ..default()
             },
             void_gradient(&theme),
         ))
         .with_children(|root| {
             spawn_backdrop(root);
-            root.spawn(Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(20.0),
-                bottom: Val::Px(20.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(14.0),
-                ..default()
-            })
-            .with_children(|stack| {
-                spawn_panel(stack, theme.typography.uppercase_tracking_px);
-                spawn_dock(stack);
+            root.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: AlignItems::FlexEnd,
+                    align_content: AlignContent::FlexEnd,
+                    column_gap: Val::Px(14.0),
+                    row_gap: Val::Px(14.0),
+                    ..default()
+                },
+                GalleryContent,
+            ))
+            .with_children(|content| {
+                content
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(14.0),
+                        ..default()
+                    })
+                    .with_children(|stack| {
+                        spawn_panel(stack);
+                        spawn_dock(stack);
+                    });
+                spawn_controls_panel(content);
             });
         });
 }
@@ -255,64 +361,85 @@ fn drift(time: Res<Time>, mut cards: Query<(&Drift, &mut Node)>) {
 }
 
 const PANEL_WIDTH: f32 = 724.0;
+const CONTROLS_WIDTH: f32 = 560.0;
 
-fn spawn_panel(stack: &mut ChildSpawnerCommands, tracking: f32) {
-    let grille = Rect::new(250.0, 19.0, PANEL_WIDTH - 110.0, 33.0);
-    stack
-        .spawn((
-            Node {
-                width: Val::Px(PANEL_WIDTH),
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::new(Val::Px(14.0), Val::Px(14.0), Val::Px(12.0), Val::Px(12.0)),
-                row_gap: Val::Px(10.0),
-                border_radius: BorderRadius::all(Val::Px(26.0)),
-                ..default()
-            },
-            Chassis::panel().with_grille(grille, 0.15),
-            chassis_drop_shadow(),
-        ))
-        .with_children(|panel| {
-            panel
-                .spawn(Node {
-                    height: Val::Px(28.0),
-                    align_items: AlignItems::Center,
-                    padding: UiRect::left(Val::Px(8.0)),
+/// A panel heading: an engraved title and a grille filling the rest.
+fn panel_head(panel: &mut ChildSpawnerCommands, title: &str) {
+    panel
+        .spawn(Node {
+            height: Val::Px(28.0),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(14.0),
+            padding: UiRect::left(Val::Px(8.0)),
+            ..default()
+        })
+        .with_children(|head| {
+            head.spawn(EngravedLabel::new(title));
+            head.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    height: Val::Px(14.0),
+                    margin: UiRect::right(Val::Px(48.0)),
                     ..default()
-                })
-                .with_children(|head| engraved(head, "AXIS & SEARCH PATCHBAY", tracking));
-            panel
-                .spawn(Node {
-                    column_gap: Val::Px(14.0),
-                    ..default()
-                })
-                .with_children(|grid| {
-                    spawn_axes_tray(grid, tracking);
-                    spawn_search_tray(grid, tracking);
-                });
-            panel
-                .spawn(Node {
-                    column_gap: Val::Px(10.0),
-                    padding: UiRect::left(Val::Px(8.0)),
-                    ..default()
-                })
-                .with_children(|foot| {
-                    text(
-                        foot,
-                        "Glyphs ↔ é ü 日本 — …",
-                        TextRole::Body,
-                        Tone::Secondary,
-                    );
-                    text(foot, "↔ é ü 日本 — …", TextRole::Mono, Tone::Secondary);
-                    text(foot, "↔ é ü — 0.9", TextRole::Label, Tone::Secondary);
-                });
+                },
+                GrilleSlot { edge_fade: 0.15 },
+            ));
         });
 }
 
+fn panel<'a>(stack: &'a mut ChildSpawnerCommands, width: f32) -> EntityCommands<'a> {
+    stack.spawn((
+        Node {
+            width: Val::Px(width),
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::new(Val::Px(14.0), Val::Px(14.0), Val::Px(12.0), Val::Px(12.0)),
+            row_gap: Val::Px(10.0),
+            ..default()
+        },
+        Chassis::panel(),
+        chassis_drop_shadow(),
+    ))
+}
+
+fn spawn_panel(stack: &mut ChildSpawnerCommands) {
+    panel(stack, PANEL_WIDTH).with_children(|panel| {
+        panel_head(panel, "Axis & search patchbay");
+        panel
+            .spawn(Node {
+                column_gap: Val::Px(14.0),
+                ..default()
+            })
+            .with_children(|grid| {
+                spawn_axes_tray(grid);
+                spawn_search_tray(grid);
+            });
+        panel
+            .spawn(Node {
+                column_gap: Val::Px(10.0),
+                padding: UiRect::left(Val::Px(8.0)),
+                ..default()
+            })
+            .with_children(|foot| {
+                text(
+                    foot,
+                    "Glyphs ↔ é ü 日本 — …",
+                    TextRole::Body,
+                    Tone::Secondary,
+                );
+                text(foot, "↔ é ü 日本 — …", TextRole::Mono, Tone::Secondary);
+                text(foot, "↔ é ü — 0.9", TextRole::Label, Tone::Secondary);
+            });
+    });
+}
+
+/// A section tray. Trays that grow share their row by `grow` alone; the
+/// others keep their content size.
 fn tray<'a>(grid: &'a mut ChildSpawnerCommands, grow: f32) -> EntityCommands<'a> {
+    let basis = if grow > 0.0 { Val::Px(0.0) } else { Val::Auto };
     grid.spawn((
         Node {
             flex_grow: grow,
-            flex_basis: Val::Px(0.0),
+            flex_basis: basis,
             flex_direction: FlexDirection::Column,
             padding: UiRect::all(Val::Px(12.0)),
             row_gap: Val::Px(10.0),
@@ -322,24 +449,21 @@ fn tray<'a>(grid: &'a mut ChildSpawnerCommands, grow: f32) -> EntityCommands<'a>
     ))
 }
 
-fn spawn_axes_tray(grid: &mut ChildSpawnerCommands, tracking: f32) {
+fn row<'a>(parent: &'a mut ChildSpawnerCommands, gap: f32) -> EntityCommands<'a> {
+    parent.spawn(Node {
+        column_gap: Val::Px(gap),
+        row_gap: Val::Px(gap),
+        flex_wrap: FlexWrap::Wrap,
+        align_items: AlignItems::Center,
+        ..default()
+    })
+}
+
+fn spawn_axes_tray(grid: &mut ChildSpawnerCommands) {
     tray(grid, 1.2).with_children(|tray| {
-        engraved(tray, "AXES", tracking);
-        tray.spawn(Node {
-            column_gap: Val::Px(8.0),
-            align_items: AlignItems::Center,
-            ..default()
-        })
-        .with_children(|row| {
-            row.spawn((
-                Node {
-                    padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
-                    border_radius: BorderRadius::all(Val::Px(11.0)),
-                    ..default()
-                },
-                Chassis::raised(),
-            ))
-            .with_children(|key| text(key, "PCA 3D", TextRole::Control, Tone::Primary));
+        tray.spawn(EngravedLabel::new("Axes").with_ink(LabelInk::Header));
+        row(tray, 8.0).with_children(|row| {
+            spawn_key(row, "PCA 3D", HudKey::raised(), None);
             row.spawn((
                 Node {
                     flex_grow: 1.0,
@@ -359,12 +483,7 @@ fn spawn_axes_tray(grid: &mut ChildSpawnerCommands, tracking: f32) {
 }
 
 fn labelled_meter(tray: &mut ChildSpawnerCommands, label: &str, matrix: DotMatrix, value: &str) {
-    tray.spawn(Node {
-        column_gap: Val::Px(10.0),
-        align_items: AlignItems::Center,
-        ..default()
-    })
-    .with_children(|row| {
+    row(tray, 10.0).with_children(|row| {
         row.spawn(Node {
             width: Val::Px(40.0),
             ..default()
@@ -415,44 +534,324 @@ fn spark_meter() -> DotMatrix {
     DotMatrix::levels(levels)
 }
 
-fn spawn_search_tray(grid: &mut ChildSpawnerCommands, tracking: f32) {
+fn spawn_search_tray(grid: &mut ChildSpawnerCommands) {
     tray(grid, 1.0).with_children(|tray| {
-        engraved(tray, "SEMANTIC SEARCH", tracking);
-        fader(tray, "Cutaway slice", "2.0 cells", DotMatrix::slider(0.25));
-        let mut hovered = DotMatrix::slider(0.48);
-        hovered.emphasis = 1.0;
-        fader(tray, "Top K", "25", hovered);
+        tray.spawn(EngravedLabel::new("Semantic search").with_ink(LabelInk::Header));
+        fader(
+            tray,
+            "Cutaway slice",
+            HudSlider::new(0.0, 8.0, 0.5, 2.0),
+            None,
+        );
+        let hovered = HudInteraction {
+            hovered: true,
+            ..default()
+        };
+        fader(
+            tray,
+            "Top K",
+            HudSlider::new(0.0, 50.0, 1.0, 25.0),
+            Some(hovered),
+        );
     });
 }
 
-fn fader(tray: &mut ChildSpawnerCommands, label: &str, value: &str, slider: DotMatrix) {
+/// A labelled slider with a value readout; pinned to `state` if given.
+fn fader(
+    tray: &mut ChildSpawnerCommands,
+    label: &str,
+    slider: HudSlider,
+    state: Option<HudInteraction>,
+) {
     tray.spawn(Node {
         flex_direction: FlexDirection::Column,
         row_gap: Val::Px(7.0 - NEEDLE_OVERHANG_PX),
         ..default()
     })
     .with_children(|fader| {
-        fader
+        let head = fader
             .spawn(Node {
                 justify_content: JustifyContent::SpaceBetween,
                 ..default()
             })
-            .with_children(|head| {
-                text(head, label, TextRole::Control, Tone::Secondary);
-                text(head, value, TextRole::Mono, Tone::Readout);
-            });
-        fader.spawn((
+            .id();
+        let mut display = fader.spawn((
             Node {
                 height: Val::Px(24.0 + 2.0 * NEEDLE_OVERHANG_PX),
                 ..default()
             },
             slider,
+            DotMatrix::slider(slider.fraction()),
         ));
+        if let Some(state) = state {
+            display.insert(Pinned(state));
+        }
+        let display = display.id();
+        fader.commands().entity(head).with_children(|head| {
+            text(head, label, TextRole::Control, Tone::Secondary);
+            head.spawn((
+                Text::new(format!("{:.0}", slider.value)),
+                TextFont::default(),
+                TextColor::default(),
+                Ink {
+                    role: TextRole::Mono,
+                    tone: Tone::Readout,
+                },
+                SliderReadout(display),
+            ));
+        });
     });
 }
 
+/// A key with a label, pinned to `state` if given.
+fn spawn_key(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    key: HudKey,
+    state: Option<HudInteraction>,
+) -> Entity {
+    spawn_key_with(parent, label, key, state, false)
+}
+
+/// A key with a label and, if `pip`, a selection lamp before it.
+fn spawn_key_with(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    key: HudKey,
+    state: Option<HudInteraction>,
+    pip: bool,
+) -> Entity {
+    let mut entity = parent.spawn((
+        Node {
+            height: Val::Px(26.0),
+            padding: UiRect::horizontal(Val::Px(12.0)),
+            column_gap: Val::Px(7.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        key,
+    ));
+    entity.with_children(|key| {
+        if pip {
+            key.spawn((
+                Node {
+                    width: Val::Px(4.0),
+                    height: Val::Px(4.0),
+                    ..default()
+                },
+                HudKeyPip,
+            ));
+        }
+        key.spawn((Text::new(label), HudKeyLabel));
+    });
+    pin(&mut entity, state);
+    entity.id()
+}
+
+/// Pin a specimen, or disable it when the pinned state says so.
+fn pin(entity: &mut EntityCommands, state: Option<HudInteraction>) {
+    match state {
+        Some(state) if state.disabled => {
+            entity.insert(HudDisabled);
+        }
+        Some(state) => {
+            entity.insert(Pinned(state));
+        }
+        None => {}
+    }
+}
+
+/// The states every interactive specimen row shows, with captions.
+fn states() -> [(&'static str, HudInteraction); 5] {
+    let state = |hovered, pressed, focused, disabled| HudInteraction {
+        hovered,
+        pressed,
+        focused,
+        disabled,
+    };
+    [
+        ("Idle", state(false, false, false, false)),
+        ("Hover", state(true, false, false, false)),
+        ("Press", state(true, true, false, false)),
+        ("Focus", state(false, false, true, false)),
+        ("Off", state(false, false, false, true)),
+    ]
+}
+
+fn spawn_controls_panel(content: &mut ChildSpawnerCommands) {
+    panel(content, CONTROLS_WIDTH).with_children(|panel| {
+        panel_head(panel, "Control primitives");
+        tray(panel, 0.0).with_children(|tray| {
+            tray.spawn(EngravedLabel::new("Keys").with_ink(LabelInk::Header));
+            spawn_key_row(tray, HudKey::flat());
+            spawn_key_row(tray, HudKey::raised());
+            row(tray, 6.0).with_children(|row| {
+                for (accent, name) in [
+                    (HudAccent::Hardware, "Select"),
+                    (HudAccent::Search, "Copper"),
+                ] {
+                    let selected = HudKey::flat().with_accent(accent).with_selected(true);
+                    for (caption, state) in states() {
+                        let label = format!("{name} {caption}");
+                        if matches!(caption, "Idle" | "Hover" | "Off") {
+                            spawn_key(row, &label, selected, Some(state));
+                        }
+                    }
+                }
+            });
+        });
+        tray(panel, 0.0).with_children(spawn_switch_tray);
+        tray(panel, 0.0).with_children(spawn_live_tray);
+    });
+}
+
+fn spawn_key_row(tray: &mut ChildSpawnerCommands, key: HudKey) {
+    row(tray, 6.0).with_children(|row| {
+        for (caption, state) in states() {
+            spawn_key(row, caption, key, Some(state));
+        }
+    });
+}
+
+fn spawn_segmented(
+    parent: &mut ChildSpawnerCommands,
+    labels: &[&str],
+    group: HudSegmented,
+) -> Entity {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::all(Val::Px(3.0)),
+                column_gap: Val::Px(3.0),
+                ..default()
+            },
+            group,
+        ))
+        .with_children(|seg| {
+            for (index, label) in labels.iter().enumerate() {
+                let key = spawn_key_with(seg, label, HudKey::flat(), None, true);
+                seg.commands().entity(key).insert(HudSegment(index));
+            }
+        })
+        .id()
+}
+
+fn spawn_switch_tray(tray: &mut ChildSpawnerCommands) {
+    tray.spawn(EngravedLabel::new("Segments, switches, lamps").with_ink(LabelInk::Header));
+    row(tray, 10.0).with_children(|row| {
+        spawn_segmented(
+            row,
+            &["PCA 3D", "Pick PCs", "Text Axes"],
+            HudSegmented {
+                selected: 2,
+                accent: HudAccent::Hardware,
+            },
+        );
+        spawn_segmented(
+            row,
+            &["Highlight", "Filter", "Place"],
+            HudSegmented {
+                selected: 0,
+                accent: HudAccent::Search,
+            },
+        );
+    });
+    row(tray, 14.0).with_children(|row| {
+        for on in [false, true] {
+            for (caption, state) in states() {
+                captioned(row, caption, |cell| {
+                    let mut toggle = cell.spawn((toggle_node(), HudToggle { on, ..default() }));
+                    pin(&mut toggle, Some(state));
+                });
+            }
+        }
+    });
+    row(tray, 12.0).with_children(|row| {
+        let tones = [
+            (LampTone::Hardware, "HW"),
+            (LampTone::Search, "SRCH"),
+            (LampTone::Highlight, "SEL"),
+            (LampTone::Live, "LIVE"),
+            (LampTone::Info, "INFO"),
+            (LampTone::Ok, "OK"),
+            (LampTone::Warning, "WARN"),
+            (LampTone::Error, "ERR"),
+        ];
+        for (tone, caption) in tones {
+            captioned(row, caption, |cell| {
+                cell.spawn(Node {
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|pair| {
+                    for lit in [true, false] {
+                        pair.spawn((lamp_node(), StatusLamp { tone, lit }));
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn toggle_node() -> Node {
+    Node {
+        width: Val::Px(38.0),
+        height: Val::Px(20.0),
+        ..default()
+    }
+}
+
+fn lamp_node() -> Node {
+    Node {
+        width: Val::Px(6.0),
+        height: Val::Px(6.0),
+        ..default()
+    }
+}
+
+/// A specimen above a small engraved caption.
+fn captioned(
+    row: &mut ChildSpawnerCommands,
+    caption: &str,
+    specimen: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    row.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        row_gap: Val::Px(6.0),
+        ..default()
+    })
+    .with_children(|cell| {
+        specimen(cell);
+        cell.spawn(EngravedLabel::new(caption).with_ink(LabelInk::Muted));
+    });
+}
+
+fn spawn_live_tray(tray: &mut ChildSpawnerCommands) {
+    tray.spawn(EngravedLabel::new("Live").with_ink(LabelInk::Header));
+    row(tray, 12.0).with_children(|row| {
+        spawn_segmented(
+            row,
+            &["One", "Two", "Three"],
+            HudSegmented {
+                selected: 0,
+                accent: HudAccent::Hardware,
+            },
+        );
+        let toggle = row.spawn((toggle_node(), HudToggle::default())).id();
+        row.spawn((lamp_node(), StatusLamp::default(), ToggleLamp(toggle)));
+        spawn_key(row, "Apply", HudKey::raised(), None);
+    });
+    fader(
+        tray,
+        "Live slider",
+        HudSlider::new(0.0, 100.0, 1.0, 40.0),
+        None,
+    );
+}
+
 fn spawn_dock(stack: &mut ChildSpawnerCommands) {
-    let grille = Rect::new(272.0, 22.0, 296.0, 74.0);
     stack
         .spawn((
             Node {
@@ -461,45 +860,68 @@ fn spawn_dock(stack: &mut ChildSpawnerCommands) {
                 align_items: AlignItems::Center,
                 padding: UiRect::horizontal(Val::Px(14.0)),
                 column_gap: Val::Px(14.0),
-                border_radius: BorderRadius::all(Val::Px(44.0)),
                 ..default()
             },
-            Chassis::dock().with_grille(grille, 0.0),
+            Chassis::dock(),
             chassis_drop_shadow(),
         ))
         .with_children(|dock| {
             spawn_readout(dock);
-            dock.spawn(Node {
-                width: Val::Px(30.0),
+            dock.spawn((
+                Node {
+                    width: Val::Px(26.0),
+                    height: Val::Px(52.0),
+                    ..default()
+                },
+                GrilleSlot::default(),
+            ));
+            let hover = HudInteraction {
+                hovered: true,
                 ..default()
-            });
+            };
+            let off = HudInteraction {
+                disabled: true,
+                ..default()
+            };
+            let cap = |engaged, accent, led| CapButton {
+                engaged,
+                open: false,
+                accent,
+                led,
+            };
+            let menu = CapButton {
+                open: true,
+                ..default()
+            };
             let caps = [
                 (
                     "Billboards",
                     "#",
-                    CapState::Pressed,
-                    CapAccent::Hardware,
-                    Some(CapLed::On),
+                    cap(true, HudAccent::Hardware, Some(CapLed::On)),
+                    None,
                 ),
                 (
                     "Folders",
                     "/",
-                    CapState::Hover,
-                    CapAccent::Hardware,
-                    Some(CapLed::Off),
+                    cap(false, HudAccent::Hardware, Some(CapLed::Off)),
+                    Some(hover),
                 ),
                 (
                     "Search",
                     "?",
-                    CapState::Pressed,
-                    CapAccent::Search,
-                    Some(CapLed::On),
+                    cap(true, HudAccent::Search, Some(CapLed::On)),
+                    None,
                 ),
-                ("Undo", "<", CapState::Disabled, CapAccent::Hardware, None),
-                ("Menu", "=", CapState::Idle, CapAccent::Hardware, None),
+                (
+                    "Undo",
+                    "<",
+                    cap(false, HudAccent::Hardware, None),
+                    Some(off),
+                ),
+                ("Menu", "=", menu, None),
             ];
-            for (label, icon, state, accent, led) in caps {
-                spawn_cap(dock, label, icon, CapButton { state, accent, led });
+            for (label, icon, cap, state) in caps {
+                spawn_cap(dock, label, icon, cap, state);
             }
         });
 }
@@ -512,10 +934,9 @@ fn spawn_readout(dock: &mut ChildSpawnerCommands) {
             align_items: AlignItems::Center,
             padding: UiRect::horizontal(Val::Px(16.0)),
             column_gap: Val::Px(12.0),
-            border_radius: BorderRadius::all(Val::Px(22.0)),
             ..default()
         },
-        Chassis::well(),
+        Chassis::well().with_radius(22.0),
     ))
     .with_children(|well| {
         text(well, "19.2", TextRole::Display, Tone::Readout);
@@ -525,13 +946,19 @@ fn spawn_readout(dock: &mut ChildSpawnerCommands) {
         })
         .with_children(|units| {
             text(units, "u/s", TextRole::Mono, Tone::Primary);
-            text(units, "CRUISE", TextRole::Label, Tone::Secondary);
+            units.spawn(EngravedLabel::new("Cruise"));
         });
         text(well, "52 fps", TextRole::Mono, Tone::Lit);
     });
 }
 
-fn spawn_cap(dock: &mut ChildSpawnerCommands, label: &str, icon: &str, cap: CapButton) {
+fn spawn_cap(
+    dock: &mut ChildSpawnerCommands,
+    label: &str,
+    icon: &str,
+    cap: CapButton,
+    state: Option<HudInteraction>,
+) {
     dock.spawn(Node {
         width: Val::Px(66.0),
         flex_direction: FlexDirection::Column,
@@ -540,7 +967,7 @@ fn spawn_cap(dock: &mut ChildSpawnerCommands, label: &str, icon: &str, cap: CapB
         ..default()
     })
     .with_children(|unit| {
-        unit.spawn((
+        let mut seat = unit.spawn((
             Node {
                 width: Val::Px(52.0),
                 height: Val::Px(52.0),
@@ -549,8 +976,9 @@ fn spawn_cap(dock: &mut ChildSpawnerCommands, label: &str, icon: &str, cap: CapB
                 ..default()
             },
             cap,
-        ))
-        .with_children(|seat| text(seat, icon, TextRole::Title, Tone::Primary));
+        ));
+        seat.with_children(|seat| text(seat, icon, TextRole::Title, Tone::Primary));
+        pin(&mut seat, state);
         text(unit, label, TextRole::Control, Tone::Primary);
     });
 }
