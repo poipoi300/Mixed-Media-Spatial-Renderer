@@ -45,6 +45,7 @@ fn snapshot(epoch: u64, revision: u64, points: &[(usize, [f32; 3])]) -> CatalogS
         stream_epoch: epoch,
         coord_revision: revision,
         trajectories: Vec::new(),
+        applied_submit_seq: 0,
     }
 }
 
@@ -58,6 +59,7 @@ fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
         panel: None,
         score_label: None,
         trajectories: None,
+        applied_submit_seq: 0,
     }
 }
 
@@ -378,6 +380,76 @@ fn advance_until(app: &mut App, condition: impl Fn(&App) -> bool) {
     }
 }
 
+/// A session snapshot whose panel holds one slider, `size`.
+fn sized_snapshot(size: f64, applied_submit_seq: u64) -> CatalogStreamEvent {
+    let CatalogStreamEvent::Snapshot {
+        projection,
+        complete,
+        roots,
+        session_id,
+        stream_epoch,
+        coord_revision,
+        trajectories,
+        ..
+    } = snapshot(1, 1, &[(1, [0.0; 3])])
+    else {
+        unreachable!("snapshot() builds a snapshot");
+    };
+    let panel = serde_json::from_value(serde_json::json!({
+        "revision": 10,
+        "widgets": [{"kind": "slider", "id": "size", "label": "Size", "value": size,
+            "minimum": 0.0, "maximum": 10.0, "step": 1.0, "submits": false}],
+    }))
+    .unwrap();
+    CatalogStreamEvent::Snapshot {
+        panel,
+        projection,
+        complete,
+        roots,
+        session_id,
+        stream_epoch,
+        coord_revision,
+        trajectories,
+        applied_submit_seq,
+    }
+}
+
+/// With `submit_seq`, a submitted value stays shown until a snapshot reports
+/// the submit applied, and that snapshot's value (here normalized) wins.
+#[test]
+fn applied_submit_seq_settles_submits_from_the_stream() {
+    let mut app = session_app();
+    let send_event = install_test_stream(&mut app);
+    send(&send_event, sized_snapshot(1.0, 0));
+    app.update();
+
+    let seq = {
+        let mut controls = app.world_mut().resource_mut::<ControlPanelState>();
+        controls.set_value("size", spatial_api::ControlValue::Number(4.4));
+        controls.submit(Some("size".to_owned()));
+        controls.take_pending_submit().unwrap().seq
+    };
+    let size = |app: &App| {
+        app.world()
+            .resource::<ControlPanelState>()
+            .value("size")
+            .cloned()
+    };
+
+    // A snapshot from before the server applied the submit.
+    send(&send_event, sized_snapshot(1.0, seq - 1));
+    app.update();
+    assert_eq!(size(&app), Some(spatial_api::ControlValue::Number(4.4)));
+
+    send(&send_event, sized_snapshot(4.0, seq));
+    app.update();
+    assert_eq!(size(&app), Some(spatial_api::ControlValue::Number(4.0)));
+    assert!(!app
+        .world()
+        .resource::<ControlPanelState>()
+        .is_edited("size"));
+}
+
 #[test]
 fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -414,6 +486,7 @@ fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
             assert_eq!(request.stream_epoch, 1);
             assert_eq!(request.client_capabilities, advertise_capabilities());
             assert_eq!(request.activated.as_deref(), Some("record_waypoint"));
+            assert!(request.submit_seq > 0, "session submits carry submit_seq");
             assert_eq!(
                 request.control_values.get("size"),
                 Some(&spatial_api::ControlValue::Number(4.0))
@@ -823,4 +896,24 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
             .gpu_policy(mib_bytes(6144)),
         (mib_bytes(128), true)
     );
+}
+
+#[test]
+fn viewer_advertises_v2_panel_theme_and_pole_label_capabilities_on_all_paths() {
+    let standalone = test_scene().projection_request();
+    let session_caps = advertise_capabilities();
+    for cap in [
+        spatial_api::CAPABILITY_PANEL_V2,
+        spatial_api::CAPABILITY_THEME_SPEC,
+        spatial_api::CAPABILITY_AXIS_POLE_LABELS,
+    ] {
+        assert!(
+            standalone.has_capability(cap),
+            "standalone request missing {cap}"
+        );
+        assert!(
+            session_caps.iter().any(|entry| entry == cap),
+            "session capabilities missing {cap}"
+        );
+    }
 }

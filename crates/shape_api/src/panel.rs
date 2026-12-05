@@ -5,11 +5,10 @@
 //! viewer renders them at all is the point — it renders whatever a server
 //! describes.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
 use serde::Serialize;
 use spatial_api::{
-    ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, StatLine,
+    structural_revision, ButtonVariant, ControlOption, ControlPanel, ControlValue, ControlValues,
+    ControlWidget, GroupStyle, MeterDisplayStyle, PanelLayoutHint, StatLine, WidgetAccent,
 };
 
 use spatial_api::UrlCatalog;
@@ -205,8 +204,21 @@ impl ServerState {
     }
 }
 
-/// Builds the snapshot for one request.
+/// Convenience wrapper for unit tests and legacy v1 callers without capability
+/// negotiation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) -> CatalogSnapshot {
+    build_snapshot_for_capabilities(state, controls, limit, false)
+}
+
+/// Builds the snapshot for one request, selecting the v2 compact layout when
+/// the viewer advertises `panel_layout_v2`.
+pub fn build_snapshot_for_capabilities(
+    state: &ServerState,
+    controls: &Controls,
+    limit: usize,
+    panel_v2: bool,
+) -> CatalogSnapshot {
     let media = state.media();
     let total = media.len();
     let shown = total.min(limit.max(1));
@@ -276,7 +288,7 @@ pub fn build_snapshot(state: &ServerState, controls: &Controls, limit: usize) ->
         .collect();
 
     CatalogSnapshot {
-        panel: build_panel(state, controls, shown, total),
+        panel: build_panel(state, controls, shown, total, panel_v2),
         projection: ProjectionPage {
             axis_labels,
             score_label: controls.debug_scores.then(|| "Debug scores".to_owned()),
@@ -293,13 +305,23 @@ fn build_panel(
     controls: &Controls,
     shown: usize,
     total: usize,
+    panel_v2: bool,
 ) -> ControlPanel {
     let videos = state.media().iter().filter(|file| file.is_video).count();
-    let widgets = panel_widgets(controls, total);
+    let widgets = if panel_v2 {
+        panel_widgets_v2(controls, total)
+    } else {
+        panel_widgets(controls, total)
+    };
     ControlPanel {
         revision: structural_revision(&widgets),
         title: "Shape".to_owned(),
         summary: format!("{}  {shown} pts", shape_description(controls)),
+        layout_hint: if panel_v2 {
+            PanelLayoutHint::Compact
+        } else {
+            PanelLayoutHint::Standard
+        },
         stats: vec![
             StatLine {
                 label: "shape".to_owned(),
@@ -331,6 +353,8 @@ fn build_panel(
             },
         ],
         error: controls.error.clone(),
+        clear_drafts: false,
+        theme: None,
         widgets,
     }
 }
@@ -368,6 +392,10 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             .collect(),
         disabled: false,
         submits: true,
+        searchable: false,
+        compact: false,
+        placeholder: None,
+        submit_action: None,
     }];
     if controls.shape.has_fill() {
         let shape = controls.shape;
@@ -386,6 +414,10 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                 .collect(),
             disabled: false,
             submits: true,
+            searchable: false,
+            compact: false,
+            placeholder: None,
+            submit_action: None,
         });
     }
     widgets.extend([
@@ -394,6 +426,11 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             label: "Layout".to_owned(),
             detail: None,
             collapsible: true,
+            default_collapsed: false,
+            style: GroupStyle::Default,
+            accent: WidgetAccent::None,
+            header_widget: None,
+            submit_action: None,
             children: vec![
                 ControlWidget::Slider {
                     id: RADIUS_CONTROL.to_owned(),
@@ -405,6 +442,10 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     step: RADIUS_STEP,
                     disabled: false,
                     submits: true,
+                    unit: None,
+                    editable: false,
+                    submit_action: None,
+                    meter_style: None,
                 },
                 ControlWidget::Toggle {
                     id: JITTER_CONTROL.to_owned(),
@@ -413,6 +454,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     value: controls.jitter,
                     disabled: false,
                     submits: true,
+                    submit_action: None,
                 },
             ],
         },
@@ -423,12 +465,18 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             value: controls.debug_scores,
             disabled: false,
             submits: true,
+            submit_action: None,
         },
         ControlWidget::Group {
             id: "arrangement".to_owned(),
             label: "Arrangement".to_owned(),
             detail: None,
             collapsible: true,
+            default_collapsed: false,
+            style: GroupStyle::Default,
+            accent: WidgetAccent::None,
+            header_widget: None,
+            submit_action: None,
             children: vec![
                 ControlWidget::Text {
                     id: SEED_CONTROL.to_owned(),
@@ -439,6 +487,11 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     // A form field: editing the seed alone changes
                     // nothing until Randomize submits it.
                     submits: false,
+                    placeholder: None,
+                    prefix: None,
+                    clearable: false,
+                    submit_on_enter: false,
+                    submit_action: None,
                 },
                 ControlWidget::Button {
                     id: RANDOMIZE_CONTROL.to_owned(),
@@ -447,6 +500,9 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     // Nothing to shuffle without images.
                     disabled: total == 0,
                     submits: true,
+                    variant: ButtonVariant::Secondary,
+                    icon: None,
+                    compact: false,
                 },
             ],
         },
@@ -454,28 +510,137 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
     widgets
 }
 
-/// A revision derived from the widget structure: kinds, ids, nesting, and
-/// whether a group collapses — what the viewer spawns entities from.
-///
-/// The viewer rebuilds its widget entities whenever this changes, so it must
-/// move exactly when the structure does. Deriving it rather than bumping a
-/// counter by hand keeps that true as the fill dropdown comes and goes, and
-/// leaves values, labels and options (which the viewer reads live) out of it.
-fn structural_revision(widgets: &[ControlWidget]) -> u64 {
-    fn hash_widgets(widgets: &[ControlWidget], hasher: &mut DefaultHasher) {
-        widgets.len().hash(hasher);
-        for widget in widgets {
-            std::mem::discriminant(widget).hash(hasher);
-            widget.id().hash(hasher);
-            if let ControlWidget::Group { collapsible, .. } = widget {
-                collapsible.hash(hasher);
-            }
-            hash_widgets(widget.children(), hasher);
-        }
+fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
+    let mut shape_children = Vec::new();
+    if controls.shape.has_fill() {
+        let shape = controls.shape;
+        shape_children.push(ControlWidget::Segmented {
+            id: FILL_CONTROL.to_owned(),
+            label: "Fill".to_owned(),
+            detail: shape.fill_detail(controls.fill).map(str::to_owned),
+            value: controls.fill.id().to_owned(),
+            options: Fill::ALL
+                .into_iter()
+                .map(|fill| ControlOption {
+                    value: fill.id().to_owned(),
+                    label: fill.label().to_owned(),
+                    detail: shape.fill_detail(fill).map(str::to_owned),
+                })
+                .collect(),
+            disabled: false,
+            submits: true,
+            accent: WidgetAccent::Hardware,
+            submit_action: None,
+        });
     }
-    let mut hasher = DefaultHasher::new();
-    hash_widgets(widgets, &mut hasher);
-    hasher.finish()
+    vec![
+        ControlWidget::Group {
+            id: "shape_card".to_owned(),
+            label: "Shape".to_owned(),
+            detail: Some(controls.shape.detail().to_owned()),
+            collapsible: false,
+            default_collapsed: false,
+            style: GroupStyle::Card,
+            accent: WidgetAccent::Hardware,
+            header_widget: Some(Box::new(ControlWidget::Select {
+                id: SHAPE_CONTROL.to_owned(),
+                label: "Shape".to_owned(),
+                detail: None,
+                value: controls.shape.id().to_owned(),
+                options: Shape::ALL
+                    .into_iter()
+                    .map(|shape| ControlOption {
+                        value: shape.id().to_owned(),
+                        label: shape.label().to_owned(),
+                        detail: Some(shape.detail().to_owned()),
+                    })
+                    .collect(),
+                disabled: false,
+                submits: true,
+                searchable: false,
+                compact: true,
+                placeholder: None,
+                submit_action: None,
+            })),
+            submit_action: None,
+            children: shape_children,
+        },
+        ControlWidget::Group {
+            id: "layout".to_owned(),
+            label: "Layout".to_owned(),
+            detail: None,
+            collapsible: true,
+            default_collapsed: false,
+            style: GroupStyle::Card,
+            accent: WidgetAccent::None,
+            header_widget: None,
+            submit_action: None,
+            children: vec![
+                ControlWidget::Slider {
+                    id: RADIUS_CONTROL.to_owned(),
+                    label: "Radius".to_owned(),
+                    detail: None,
+                    value: controls.radius,
+                    minimum: MIN_RADIUS,
+                    maximum: MAX_RADIUS,
+                    step: RADIUS_STEP,
+                    disabled: false,
+                    submits: true,
+                    unit: Some("u".to_owned()),
+                    editable: true,
+                    submit_action: None,
+                    meter_style: Some(MeterDisplayStyle::Matrix),
+                },
+                ControlWidget::Toggle {
+                    id: JITTER_CONTROL.to_owned(),
+                    label: "Jitter lattice".to_owned(),
+                    detail: Some("Loosen grid spacing".to_owned()),
+                    value: controls.jitter,
+                    disabled: false,
+                    submits: true,
+                    submit_action: None,
+                },
+            ],
+        },
+        ControlWidget::Toggle {
+            id: DEBUG_SCORES_CONTROL.to_owned(),
+            label: "Debug scores".to_owned(),
+            detail: None,
+            value: controls.debug_scores,
+            disabled: false,
+            submits: true,
+            submit_action: None,
+        },
+        ControlWidget::Row {
+            id: "seed_row".to_owned(),
+            weights: vec![1.0, 0.0],
+            children: vec![
+                ControlWidget::Text {
+                    id: SEED_CONTROL.to_owned(),
+                    label: "Seed".to_owned(),
+                    detail: None,
+                    value: controls.seed_text.clone(),
+                    disabled: false,
+                    submits: false,
+                    placeholder: Some("Seed".to_owned()),
+                    prefix: Some("#".to_owned()),
+                    clearable: false,
+                    submit_on_enter: true,
+                    submit_action: Some(RANDOMIZE_CONTROL.to_owned()),
+                },
+                ControlWidget::Button {
+                    id: RANDOMIZE_CONTROL.to_owned(),
+                    label: "Randomize".to_owned(),
+                    detail: None,
+                    disabled: total == 0,
+                    submits: true,
+                    variant: ButtonVariant::Primary,
+                    icon: Some("refresh".to_owned()),
+                    compact: true,
+                },
+            ],
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -963,5 +1128,34 @@ mod tests {
             snapshot.projection.axis_labels[0].as_deref(),
             Some("Source")
         );
+    }
+
+    #[test]
+    fn v2_capability_emits_compact_cards_and_scoped_seed_without_duplicate_ids() {
+        let s = state(12);
+        let c = controls(&[("shape", ControlValue::Text("sphere".to_owned()))], None);
+        let v2 = build_snapshot_for_capabilities(&s, &c, 100, true);
+        assert_eq!(v2.panel.layout_hint, PanelLayoutHint::Compact);
+        assert!(v2.panel.duplicate_ids().is_empty());
+        assert!(matches!(
+            v2.panel.find(FILL_CONTROL),
+            Some(ControlWidget::Segmented { .. })
+        ));
+        assert_eq!(
+            v2.panel.submit_action_for(SEED_CONTROL),
+            Some(RANDOMIZE_CONTROL)
+        );
+        assert!(v2.panel.find(SHAPE_CONTROL).is_some());
+
+        // Revision is deterministic and stays stable when values change.
+        let c2 = controls(
+            &[
+                ("shape", ControlValue::Text("cube".to_owned())),
+                ("radius", ControlValue::Number(18.0)),
+            ],
+            None,
+        );
+        let v2_cube = build_snapshot_for_capabilities(&s, &c2, 100, true);
+        assert_eq!(v2.panel.revision, v2_cube.panel.revision);
     }
 }

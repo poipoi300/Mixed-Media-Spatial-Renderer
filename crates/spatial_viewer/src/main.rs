@@ -200,10 +200,15 @@ struct ExplorerScene {
 }
 
 impl ExplorerScene {
-    /// A request for this scene's page size. Callers add the roots and
+    /// A request for this scene's page size, advertising the viewer's panel,
+    /// theme, and per-pole axis label capabilities. Callers add the roots and
     /// control values.
     fn projection_request(&self) -> ProjectionRequest {
-        ProjectionRequest::new(self.projection_limit)
+        ProjectionRequest::new(self.projection_limit).with_client_capabilities(vec![
+            spatial_api::CAPABILITY_PANEL_V2.to_owned(),
+            spatial_api::CAPABILITY_THEME_SPEC.to_owned(),
+            spatial_api::CAPABILITY_AXIS_POLE_LABELS.to_owned(),
+        ])
     }
 }
 
@@ -354,6 +359,7 @@ fn main() -> Result<()> {
     // task once the app is running, so the window appears immediately.
     let projection = ProjectionPage {
         axis_labels: [None, None, None],
+        axis_pole_labels: None,
         score_label: None,
         offset: 0,
         limit: args.limit,
@@ -3333,6 +3339,7 @@ mod tests {
         ExplorerScene {
             projection: spatial_api::ProjectionPage {
                 axis_labels: [None, None, None],
+                axis_pole_labels: None,
                 score_label: None,
                 offset: 0,
                 limit: 0,

@@ -80,11 +80,13 @@ fn finite_snapshot_has_legacy_defaults() {
         trajectories,
         projection,
         panel,
+        applied_submit_seq,
     } = round_trip(wire_fixture!("snapshot_legacy"))
     else {
         panic!("expected a snapshot");
     };
     assert!(complete);
+    assert_eq!(applied_submit_seq, 0);
     assert_eq!(roots, ["/media"]);
     assert!(session_id.is_none());
     assert_eq!(stream_epoch, 0);
@@ -145,10 +147,12 @@ fn session_snapshot_and_delta_preserve_point_identity_when_media_becomes_ready()
         session_id: delta_session_id,
         stream_epoch: delta_epoch,
         coord_revision: delta_revision,
+        applied_submit_seq: delta_applied,
     } = round_trip(wire_fixture!("delta_update"))
     else {
         panic!("expected a delta");
     };
+    assert_eq!(delta_applied, 0);
     assert_eq!(Some(delta_session_id), session_id);
     assert_eq!(
         (delta_epoch, delta_revision),

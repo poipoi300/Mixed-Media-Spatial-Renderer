@@ -31,7 +31,17 @@ pub fn handle(mut request: Request, service: &Service, port: u16) -> io::Result<
 
     let path = request.url().split('?').next().unwrap_or_default();
     match (request.method(), path) {
-        (Method::Get, "/health") => json_response(request, 200, &json!({"status": "ok"})),
+        (Method::Get, "/health") => json_response(
+            request,
+            200,
+            &json!({
+                "status": "ok",
+                "capabilities": [
+                    spatial_api::CAPABILITY_PANEL_V2,
+                    spatial_api::CAPABILITY_AXIS_POLE_LABELS,
+                ],
+            }),
+        ),
         (Method::Post, "/projection") => match read_body(&mut request) {
             Ok(body) => match service.projection(&body) {
                 Ok(snapshot) => json_response(request, 200, &snapshot),

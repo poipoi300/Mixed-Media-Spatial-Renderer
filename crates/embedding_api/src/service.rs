@@ -234,10 +234,12 @@ impl Service {
             },
             ..ProjectionPage::default()
         };
+        let panel_v2 = body.has_capability(spatial_api::CAPABILITY_PANEL_V2);
+        let want_pole_labels = body.has_capability(spatial_api::CAPABILITY_AXIS_POLE_LABELS);
         let Some(CatalogData { files, fitted, ids }) = catalog else {
             let controls = Controls::from_values(&body.control_values, None);
             return Ok(CatalogSnapshot {
-                panel: controls.panel(None, 0, 0),
+                panel: controls.panel_for_capabilities(None, 0, 0, panel_v2),
                 projection,
             });
         };
@@ -278,6 +280,7 @@ impl Service {
         if let Some((query_vector, mut position)) = query.as_deref().zip(coordinates.query_position)
         {
             coordinates.labels[2] = projection.score_label.clone();
+            coordinates.pole_labels[2] = None;
             position[2] = CUBE_EXTENT;
             if projection.offset == 0 {
                 points.push(make_point(
@@ -326,8 +329,16 @@ impl Service {
         }
         projection.points = points;
         projection.axis_labels = coordinates.labels;
+        if want_pole_labels && coordinates.pole_labels.iter().any(Option::is_some) {
+            projection.axis_pole_labels = Some(coordinates.pole_labels);
+        }
 
-        let mut panel = controls.panel(Some(frame), projection.points.len(), projection.total);
+        let mut panel = controls.panel_for_capabilities(
+            Some(frame),
+            projection.points.len(),
+            projection.total,
+            panel_v2,
+        );
         let vectors: Vec<_> = files.vectors.values().map(Vec::as_slice).collect();
         let residual = frame
             .residual_energy_f32(&vectors)

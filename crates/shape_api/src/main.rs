@@ -39,7 +39,9 @@ use spatial_api::{
 use tiny_http::{Header, Request, Response, Server};
 use url_catalog::FetchOptions;
 
-use panel::{build_snapshot, CatalogSnapshot, Controls, ServerState, RANDOMIZE_CONTROL};
+use panel::{
+    build_snapshot_for_capabilities, CatalogSnapshot, Controls, ServerState, RANDOMIZE_CONTROL,
+};
 
 /// One line of the NDJSON catalog stream. Flattening the snapshot keeps the
 /// event and the `/projection` body the same shape without splicing JSON
@@ -63,6 +65,7 @@ pub(crate) struct ProjectionRequest {
     control_values: ControlValues,
     activated: Option<String>,
     limit: usize,
+    client_capabilities: Vec<String>,
 }
 
 impl ProjectionRequest {
@@ -72,6 +75,12 @@ impl ProjectionRequest {
         } else {
             self.limit
         }
+    }
+
+    pub(crate) fn panel_v2(&self) -> bool {
+        self.client_capabilities
+            .iter()
+            .any(|cap| cap == spatial_api::CAPABILITY_PANEL_V2)
     }
 }
 
@@ -224,7 +233,7 @@ fn handle(
         .unwrap_or_default()
         .to_owned();
     match (request.method().as_str(), url.as_str()) {
-        ("GET", "/health") => respond_json(request, r#"{"status":"ok"}"#.to_owned()),
+        ("GET", "/health") => respond_json(request, health_body()),
         ("POST", "/projection") => {
             let parsed = read_request(&mut request);
             match parsed {
@@ -376,7 +385,7 @@ fn project(state: &Mutex<ServerState>, body: &ProjectionRequest) -> CatalogSnaps
                 .get_or_insert_with(|| "Load the catalog to fetch its URL catalogs.".to_owned());
         }
     }
-    build_snapshot(&state, &controls, body.limit())
+    build_snapshot_for_capabilities(&state, &controls, body.limit(), body.panel_v2())
 }
 
 fn encode(snapshot: &CatalogSnapshot) -> String {
@@ -413,9 +422,25 @@ fn content_type(value: &str) -> Header {
         .expect("static content type header is valid")
 }
 
+/// `/health`: readiness plus the extensions this server implements.
+fn health_body() -> String {
+    serde_json::to_string(&spatial_api::HealthResponse {
+        status: "ok".to_owned(),
+        capabilities: vec![spatial_api::CAPABILITY_PANEL_V2.to_owned()],
+    })
+    .expect("health response serializes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_advertises_the_panel_extensions_it_implements() {
+        let health: spatial_api::HealthResponse = serde_json::from_str(&health_body()).unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.capabilities, [spatial_api::CAPABILITY_PANEL_V2]);
+    }
 
     #[test]
     fn a_request_body_falls_back_to_workable_defaults() {

@@ -158,6 +158,12 @@ pub(crate) struct CatalogLoadTask {
     /// Only the newest is kept: an older set of values is superseded, never
     /// queued behind the new one.
     pending_submit: Option<PendingSubmit>,
+    /// The [`PendingSubmit::seq`] the running load answers, when it is a
+    /// control submission rather than a catalog load or relayout.
+    answering_submit: Option<u64>,
+    /// Newest [`PendingSubmit::seq`] dropped without an answer, settled on
+    /// the next control poll.
+    abandoned_submit: Option<u64>,
     /// What the user arranged by hand since this load began, laid out over
     /// every later snapshot of it and every folder change.
     arrangement: Arc<Mutex<ManualArrangement>>,
@@ -212,7 +218,11 @@ impl CatalogLoadTask {
             stream.stop();
         }
         *self.receiver.get_mut().expect("catalog load task lock") = None;
-        self.pending_submit = None;
+        let dropped = [
+            self.answering_submit.take(),
+            self.pending_submit.take().map(|submit| submit.seq),
+        ];
+        self.abandoned_submit = dropped.into_iter().fold(self.abandoned_submit, Option::max);
         self.url_catalogs_to_remember = None;
     }
 
@@ -476,13 +486,15 @@ pub(crate) fn handle_start_menu_requests(
     // Catalog reload + projection are blocking HTTP calls that can take
     // seconds; running them inline froze the whole app on "Load selected".
     let client = scene.client.clone();
-    // A fresh load starts from whatever controls the panel currently holds,
-    // so reloading a catalog keeps the view the user set up.
+    // A fresh load starts from the controls the server holds or was sent,
+    // so reloading a catalog keeps the view the user set up; unapplied
+    // edits stay drafts.
+    let submitted_values = controls.submitted_values();
     let request = scene
         .projection_request()
         .with_roots(start_menu.roots.clone())
         .with_url_catalogs(start_menu.url_catalogs.clone())
-        .with_controls(controls.values().clone(), None);
+        .with_controls(submitted_values.clone(), None);
     if let Some(session) = session.as_deref_mut() {
         session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
         start_menu.loading = true;
@@ -497,7 +509,7 @@ pub(crate) fn handle_start_menu_requests(
         ArrangementStore::view_key(
             &start_menu.roots,
             &start_menu.url_catalogs,
-            controls.values(),
+            &submitted_values,
         ),
         &mut catalog_load_task.arrangement(),
         &scene.projection,
@@ -741,6 +753,9 @@ pub(crate) fn poll_catalog_load_task(
                 reset,
                 player_placement,
             );
+            if let Some(seq) = catalog_load_task.answering_submit.take() {
+                controls.settle_submit(seq);
+            }
             menu.start_menu.set_status(catalog_load_status(
                 scene.projection.points.len(),
                 scene.projection.total,
@@ -773,7 +788,10 @@ pub(crate) fn poll_catalog_load_task(
             catalog_load_task.url_catalogs_to_remember = None;
             catalog_load_task.stream = None;
             menu.start_menu.loading = false;
-            controls.set_request_error(error.clone());
+            match catalog_load_task.answering_submit.take() {
+                Some(seq) => controls.fail_submit(seq, error.clone()),
+                None => controls.set_request_error(error.clone()),
+            }
             menu.start_menu.set_status(error);
         }
     }
@@ -1096,6 +1114,9 @@ pub(crate) fn apply_control_submit_requests(
     mut arrangements: ResMut<ArrangementStore>,
     mut session: Option<ResMut<SessionStreamTask>>,
 ) {
+    if let Some(seq) = task.abandoned_submit.take() {
+        controls.abandon_submit(seq);
+    }
     if let Some(session) = session.as_deref_mut() {
         session.poll_control_submissions(&scene, &mut controls);
         return;
@@ -1116,6 +1137,7 @@ pub(crate) fn apply_control_submit_requests(
     let Some(submit) = task.pending_submit.take() else {
         return;
     };
+    let seq = submit.seq;
 
     // A new projection starts from the origin, arranged as the user left
     // this view; folders that keep their key under it stay open.
@@ -1158,6 +1180,7 @@ pub(crate) fn apply_control_submit_requests(
     *task.receiver.get_mut().expect("catalog load task lock") = Some(receiver);
     task.first_snapshot = true;
     task.catalog = false;
+    task.answering_submit = Some(seq);
 }
 
 #[cfg(unix)]

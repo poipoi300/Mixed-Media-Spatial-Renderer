@@ -173,6 +173,10 @@ an extension when both sides advertise it.
 | `activity_events` | Report server work in `activity` events |
 | `gpu_yield_ack` | Acknowledge GPU yield through `POST /viewport` |
 | `trajectories` | Send paths in server cube space |
+| `panel_layout_v2` | Send v2 panel widgets: sections, rows, grids, segmented controls, meters, local actions, and `submit_action` scopes |
+| `theme_spec` | Send theme overrides in `panel.theme`; the client owns its themes and applies only what it recognizes |
+| `axis_pole_labels` | Send per-end axis labels in `projection.axis_pole_labels` |
+| `submit_seq` | Number session control submissions and report which ones the stream reflects |
 
 ### Sessions and fencing
 
@@ -184,6 +188,21 @@ sends it in the first `snapshot`. Send back that ID and the latest accepted
 the old one and sends a full snapshot to resynchronize it. In a session, the
 stream carries the authoritative scene, panel, and score label. A projection
 response can report a rejected control submission in `panel.error`.
+A rejection can also sit on a section (`sections[].error`), and
+`clear_drafts: true` tells the client to drop the rejected values instead of
+keeping them for correction.
+
+With `submit_seq`, each session `POST /projection` carries a `submit_seq`
+that increases for the life of the session. It is never reused, even across
+epochs. Each later submission also carries the values of earlier ones still
+unanswered. Session `snapshot` and `delta` events report `applied_submit_seq`,
+the highest accepted `submit_seq` their state reflects. The server applies
+submissions in order. A rejected submission does not advance it. An omitted
+value, or zero, reports nothing new. The client keeps showing a submitted value
+until an event reports its `submit_seq` applied, and then shows the event's
+value, normalized or not. The `/projection` response only needs to report
+rejections. A stale snapshot already in flight cannot revert an accepted
+value, because its `applied_submit_seq` is too old to settle the submission.
 
 Each session `snapshot` includes `session_id`, `stream_epoch` and
 `coord_revision` alongside its usual fields. The coordinate revision

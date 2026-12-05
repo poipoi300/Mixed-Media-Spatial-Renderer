@@ -16,9 +16,29 @@
 //! itself.
 
 mod controls;
+mod theme;
 
 pub use controls::{
-    ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, StatLine,
+    first_section_error, structural_revision, ButtonVariant, ControlOption, ControlPanel,
+    ControlSection, ControlValue, ControlValues, ControlWidget, GridColumns, GroupStyle,
+    LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine, WalkedWidget,
+    WidgetAccent,
+};
+/// What a session server said about submitted control values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSubmitReply {
+    Accepted,
+    /// A panel-level or section-level error; `clear_drafts` asks the viewer
+    /// to drop the rejected values instead of keeping them for correction.
+    Rejected {
+        error: String,
+        clear_drafts: bool,
+    },
+}
+
+pub use theme::{
+    MeterDisplayStyle, ThemeAxesSpec, ThemeColor, ThemeColorError, ThemeDomainSpec, ThemeInkSpec,
+    ThemeMeterSpec, ThemeSpec, ThemeStatusSpec, ThemeSurfaceSpec, ThemeVoidSpec,
 };
 
 use reqwest::blocking::{Client, Response};
@@ -41,6 +61,13 @@ pub const CAPABILITY_DELTA_STREAM: &str = "delta_stream";
 pub const CAPABILITY_ACTIVITY_EVENTS: &str = "activity_events";
 pub const CAPABILITY_GPU_YIELD_ACK: &str = "gpu_yield_ack";
 pub const CAPABILITY_TRAJECTORIES: &str = "trajectories";
+pub const CAPABILITY_PANEL_V2: &str = "panel_layout_v2";
+pub const CAPABILITY_THEME_SPEC: &str = "theme_spec";
+pub const CAPABILITY_AXIS_POLE_LABELS: &str = "axis_pole_labels";
+/// Session control submissions carry `submit_seq`, and session snapshots and
+/// deltas report the highest one their state reflects in
+/// `applied_submit_seq`.
+pub const CAPABILITY_SUBMIT_SEQ: &str = "submit_seq";
 
 #[derive(Debug, Clone)]
 pub struct SpatialApiClient {
@@ -217,6 +244,10 @@ pub struct ProjectionPage {
     /// no notion of what produced the layout.
     #[serde(default)]
     pub axis_labels: [Option<String>; 3],
+    /// Optional per-end `[negative, positive]` pole labels for each world axis.
+    /// Where an axis entry is absent, both poles fall back to `axis_labels`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_pole_labels: Option<[Option<[String; 2]>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_label: Option<String>,
     pub offset: usize,
@@ -247,6 +278,10 @@ pub struct ProjectionRequest {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stream_epoch: u64,
+    /// With `submit_seq`: this submission's number, increasing per client for
+    /// the life of the session. Zero (omitted) on requests that submit nothing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub submit_seq: u64,
 }
 
 impl ProjectionRequest {
@@ -284,6 +319,17 @@ impl ProjectionRequest {
         self.session_id = Some(session_id.into());
         self.stream_epoch = stream_epoch;
         self
+    }
+
+    pub fn with_submit_seq(mut self, submit_seq: u64) -> Self {
+        self.submit_seq = submit_seq;
+        self
+    }
+
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.client_capabilities
+            .iter()
+            .any(|candidate| candidate == capability)
     }
 }
 
@@ -401,6 +447,10 @@ pub enum CatalogStreamEvent {
         coord_revision: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         trajectories: Vec<TrajectoryPath>,
+        /// With `submit_seq`: the highest accepted `submit_seq` this state
+        /// reflects. Zero (omitted) when none.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        applied_submit_seq: u64,
     },
     Delta {
         session_id: String,
@@ -422,6 +472,10 @@ pub enum CatalogStreamEvent {
         score_label: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trajectories: Option<Vec<TrajectoryPath>>,
+        /// With `submit_seq`: as on `Snapshot`. Zero (omitted) leaves the
+        /// last reported value in place.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        applied_submit_seq: u64,
     },
     Activity {
         session_id: String,
@@ -547,20 +601,28 @@ impl SpatialApiClient {
             .json()
     }
 
-    /// Submits session controls, reading only the error from a successful reply.
-    pub fn session_projection_error(
+    /// Submits session controls, reading only whether the server rejected
+    /// them: the stream carries the authoritative panel.
+    pub fn session_projection_reply(
         &self,
         request: &ProjectionRequest,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<SessionSubmitReply, String> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
         struct Reply {
             panel: Option<PanelStatus>,
         }
 
-        #[derive(Deserialize)]
+        /// The fields of a full panel that say whether it rejects, decoded
+        /// with the same `null` tolerance.
+        #[derive(Deserialize, Default)]
         struct PanelStatus {
+            #[serde(default)]
             error: Option<String>,
+            #[serde(default, deserialize_with = "controls::deserialize_null_default")]
+            clear_drafts: bool,
+            #[serde(default, deserialize_with = "controls::deserialize_null_default")]
+            widgets: Vec<ControlWidget>,
         }
 
         let body = self
@@ -568,10 +630,22 @@ impl SpatialApiClient {
             .bytes()
             .map_err(|error| error.to_string())?;
         if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(None);
+            return Ok(SessionSubmitReply::Accepted);
         }
         let reply: Reply = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
-        Ok(reply.panel.and_then(|panel| panel.error))
+        let Some(panel) = reply.panel else {
+            return Ok(SessionSubmitReply::Accepted);
+        };
+        let rejection = panel
+            .error
+            .or_else(|| first_section_error(&panel.widgets).map(str::to_owned));
+        Ok(match rejection {
+            Some(error) => SessionSubmitReply::Rejected {
+                error,
+                clear_drafts: panel.clear_drafts,
+            },
+            None => SessionSubmitReply::Accepted,
+        })
     }
 
     /// Reports the viewer's camera and GPU yield state to a session server.
@@ -957,6 +1031,71 @@ mod tests {
             assert_eq!(client.viewport(&request), expected);
             assert_eq!(server.join().unwrap(), request);
         }
+    }
+
+    /// A session reply is a rejection when the panel or any section carries
+    /// an error, and passes `clear_drafts` through.
+    #[test]
+    fn session_reply_reports_panel_and_section_rejections() {
+        let reply_to = |body: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client =
+                SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = [0; 8192];
+                let _ = socket.read(&mut buffer).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let reply = client.session_projection_reply(&request());
+            server.join().unwrap();
+            reply.unwrap()
+        };
+        let section_error = serde_json::json!({"panel": {"widgets": [
+            {"kind": "sections", "id": "s", "sections": [
+                {"id": "axes", "label": "Axes", "error": "bad axis", "children": []}
+            ]}
+        ]}});
+
+        assert_eq!(reply_to(String::new()), SessionSubmitReply::Accepted);
+        assert_eq!(
+            reply_to(serde_json::json!({"panel": {"widgets": []}}).to_string()),
+            SessionSubmitReply::Accepted
+        );
+        assert_eq!(
+            reply_to(section_error.to_string()),
+            SessionSubmitReply::Rejected {
+                error: "bad axis".into(),
+                clear_drafts: false
+            }
+        );
+        assert_eq!(
+            reply_to(
+                serde_json::json!({"panel": {"error": "bad", "clear_drafts": null, "widgets": null}})
+                    .to_string()
+            ),
+            SessionSubmitReply::Rejected {
+                error: "bad".into(),
+                clear_drafts: false
+            }
+        );
+        assert_eq!(
+            reply_to(
+                serde_json::json!({"panel": {"error": "reset", "clear_drafts": true}}).to_string()
+            ),
+            SessionSubmitReply::Rejected {
+                error: "reset".into(),
+                clear_drafts: true
+            }
+        );
     }
 
     #[test]

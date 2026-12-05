@@ -14,9 +14,11 @@ use bevy::{
 use crossbeam_channel::{bounded, Receiver};
 use spatial_api::{
     CatalogStreamEvent, ControlPanel, HealthResponse, ProjectionPage, ProjectionRequest,
-    SpatialApiClient, TrajectoryPath, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
-    CAPABILITY_DELTA_STREAM, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
-    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TRAJECTORIES,
+    SessionSubmitReply, SpatialApiClient, TrajectoryPath, ViewportRequest,
+    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
+    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
+    CAPABILITY_TRAJECTORIES,
 };
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
@@ -40,7 +42,7 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 11] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
@@ -48,6 +50,10 @@ const CAPABILITIES: [&str; 7] = [
     CAPABILITY_ACTIVITY_EVENTS,
     CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_TRAJECTORIES,
+    CAPABILITY_PANEL_V2,
+    CAPABILITY_THEME_SPEC,
+    CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_SUBMIT_SEQ,
 ];
 const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
@@ -97,8 +103,13 @@ impl Drop for StreamConnection {
 }
 
 struct ControlRequest {
-    reply: Receiver<Result<Option<String>, String>>,
+    reply: Receiver<Result<SessionSubmitReply, String>>,
     frame: SessionFrame,
+    /// The [`PendingSubmit::seq`] this request carries.
+    seq: u64,
+    /// Sent with `submit_seq`, so the stream, not this reply, reports
+    /// acceptance.
+    sequenced: bool,
 }
 
 #[derive(Resource)]
@@ -113,11 +124,17 @@ pub(crate) struct SessionStreamTask {
     frame: Option<SessionFrame>,
     stable_positions: StablePositions,
     connected: bool,
+    /// Set by an explicit [`Self::stop`] until the next [`Self::start`]: no
+    /// stream will come back to send submissions on.
+    stopped: bool,
     reset_scene: bool,
     connection_status: Option<String>,
     activity_message: Option<String>,
     pending_submit: Option<PendingSubmit>,
     submission: Option<ControlRequest>,
+    /// Newest [`PendingSubmit::seq`] dropped without an answer, settled on
+    /// the next control poll.
+    abandoned_submit: Option<u64>,
     last_activity_seq: u64,
     yield_ack_seq: u64,
     yielded: bool,
@@ -147,11 +164,13 @@ impl SessionStreamTask {
                 frame: None,
                 stable_positions: HashMap::new(),
                 connected: false,
+                stopped: false,
                 reset_scene: false,
                 connection_status: None,
                 activity_message: None,
                 pending_submit: None,
                 submission: None,
+                abandoned_submit: None,
                 last_activity_seq: 0,
                 yield_ack_seq: 0,
                 yielded: false,
@@ -187,6 +206,7 @@ impl SessionStreamTask {
             self.reset_session();
             self.reset_scene = true;
         }
+        self.stopped = false;
         self.source_request = Some(request.with_client_capabilities(advertise_capabilities()));
         self.proxy = proxy;
         if self.viewport.is_none() {
@@ -200,8 +220,8 @@ impl SessionStreamTask {
     pub(crate) fn stop(&mut self) {
         self.stream = None;
         self.connected = false;
-        self.submission = None;
-        self.pending_submit = None;
+        self.stopped = true;
+        self.abandon_submissions();
         if let Some(viewport) = &self.viewport {
             viewport.clear();
         }
@@ -257,6 +277,21 @@ impl SessionStreamTask {
         self.connect(client, delay);
     }
 
+    /// Drops the request in flight and the queued submission, leaving their
+    /// values to be restored as drafts on the next control poll.
+    fn abandon_submissions(&mut self) {
+        if let Some(submission) = self.submission.take() {
+            self.abandon(submission.seq);
+        }
+        if let Some(submit) = self.pending_submit.take() {
+            self.abandon(submit.seq);
+        }
+    }
+
+    fn abandon(&mut self, seq: u64) {
+        self.abandoned_submit = self.abandoned_submit.max(Some(seq));
+    }
+
     fn reset_session(&mut self) {
         self.frame = None;
         self.stable_positions.clear();
@@ -266,8 +301,7 @@ impl SessionStreamTask {
         self.server_yield = false;
         self.server_budget = None;
         self.activity_message = None;
-        self.pending_submit = None;
-        self.submission = None;
+        self.abandon_submissions();
         self.cadence = ViewportCadence::default();
         if let Some(viewport) = &self.viewport {
             viewport.clear();
@@ -294,7 +328,9 @@ impl SessionStreamTask {
             .as_ref()
             .is_none_or(|accepted| accepted.epoch != frame.epoch)
         {
-            self.submission = None;
+            if let Some(submission) = self.submission.take() {
+                self.abandon(submission.seq);
+            }
             self.last_activity_seq = 0;
             self.yield_ack_seq = 0;
             self.yielded = false;
@@ -347,8 +383,15 @@ impl SessionStreamTask {
         scene: &ExplorerScene,
         controls: &mut ControlPanelState,
     ) {
+        if let Some(seq) = self.abandoned_submit.take() {
+            controls.abandon_submit(seq);
+        }
         if let Some(submit) = controls.take_pending_submit() {
-            self.pending_submit = Some(submit);
+            if self.stopped {
+                controls.abandon_submit(submit.seq);
+            } else {
+                self.pending_submit = Some(submit);
+            }
         }
         if let Some(submission) = &self.submission {
             match submission.reply.try_recv() {
@@ -357,14 +400,29 @@ impl SessionStreamTask {
                         frame.matches(&submission.frame.id, submission.frame.epoch)
                     }) {
                         match result {
-                            Ok(Some(error)) | Err(error) => controls.set_request_error(error),
-                            Ok(None) => {}
+                            // The stream settles it from `applied_submit_seq`.
+                            Ok(SessionSubmitReply::Accepted) if submission.sequenced => {
+                                controls.mark_submit_accepted(submission.seq);
+                            }
+                            Ok(SessionSubmitReply::Accepted) => {
+                                controls.acknowledge_submit(submission.seq);
+                            }
+                            Ok(SessionSubmitReply::Rejected {
+                                error,
+                                clear_drafts,
+                            }) => controls.reject_submit(submission.seq, error, clear_drafts),
+                            Err(error) => controls.fail_submit(submission.seq, error),
                         }
+                    } else {
+                        controls.abandon_submit(submission.seq);
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => return,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    controls.set_request_error("Session control request ended unexpectedly.");
+                    controls.fail_submit(
+                        submission.seq,
+                        "Session control request ended unexpectedly.",
+                    );
                 }
             }
             self.submission = None;
@@ -378,19 +436,24 @@ impl SessionStreamTask {
         let Some(submit) = self.pending_submit.take() else {
             return;
         };
+        let seq = submit.seq;
+        let sequenced = self.capabilities.contains(CAPABILITY_SUBMIT_SEQ);
         let request = source
             .clone()
             .with_session(&frame.id, frame.epoch)
-            .with_controls(submit.values, submit.activated);
+            .with_controls(submit.values, submit.activated)
+            .with_submit_seq(if sequenced { seq } else { 0 });
         let client = scene.client.clone();
         let proxy = self.proxy.clone();
         let (send, reply) = bounded(1);
         self.submission = Some(ControlRequest {
             reply,
             frame: frame.clone(),
+            seq,
+            sequenced,
         });
         std::thread::spawn(move || {
-            let result = client.session_projection_error(&request);
+            let result = client.session_projection_reply(&request);
             let _ = send.send(result);
             wake(&proxy);
         });
@@ -423,6 +486,7 @@ impl SessionStreamTask {
                     stream_epoch: epoch,
                     coord_revision,
                     trajectories,
+                    applied_submit_seq,
                     ..
                 } => {
                     let new_session = self.frame.is_none();
@@ -449,6 +513,7 @@ impl SessionStreamTask {
                     );
                     changes.projection = Some(*projection);
                     changes.panel = Some(panel);
+                    changes.note_applied_submit(applied_submit_seq);
                     if self.capabilities.contains(CAPABILITY_TRAJECTORIES) {
                         changes.trajectories = Some(trajectories);
                     }
@@ -462,6 +527,7 @@ impl SessionStreamTask {
                     panel,
                     score_label,
                     trajectories,
+                    applied_submit_seq,
                 } if self.capabilities.contains(CAPABILITY_DELTA_STREAM)
                     && self.frame.as_ref().is_some_and(|frame| {
                         frame.matches(&session_id, stream_epoch)
@@ -482,6 +548,7 @@ impl SessionStreamTask {
                     if panel.is_some() {
                         changes.panel = panel;
                     }
+                    changes.note_applied_submit(applied_submit_seq);
                     if self.capabilities.contains(CAPABILITY_TRAJECTORIES) && trajectories.is_some()
                     {
                         changes.trajectories = trajectories;
@@ -551,6 +618,16 @@ struct SessionChanges {
     snapshot: bool,
     new_session: bool,
     clear_scene: bool,
+    /// Highest `applied_submit_seq` reported in this batch of events.
+    applied_submit_seq: Option<u64>,
+}
+
+impl SessionChanges {
+    fn note_applied_submit(&mut self, seq: u64) {
+        if seq != 0 {
+            self.applied_submit_seq = self.applied_submit_seq.max(Some(seq));
+        }
+    }
 }
 
 fn apply_delta(
@@ -730,6 +807,10 @@ pub(crate) fn poll_session_stream(
     }
     if let Some(panel) = changes.panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
+    }
+    // After the panel: the state it carries is what settles these submits.
+    if let Some(seq) = changes.applied_submit_seq {
+        controls.settle_applied_submits(seq);
     }
     if changes.snapshot {
         if menu.start_menu.loading {

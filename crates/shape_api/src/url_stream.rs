@@ -16,7 +16,7 @@ use tiny_http::Request;
 use url_catalog::{fetch_catalog, FetchError, FetchEvent, FetchOptions};
 
 use crate::media::{collect_media, MediaFile};
-use crate::panel::{build_snapshot, Controls, ServerState};
+use crate::panel::{build_snapshot_for_capabilities, Controls, ServerState};
 use crate::{error_event, snapshot_line, ProjectionRequest};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -102,7 +102,12 @@ fn load(
                     .push(MediaFile::fetched(&item, &directory));
                 if last_snapshot.elapsed() >= PARTIAL_SNAPSHOT_INTERVAL {
                     last_snapshot = Instant::now();
-                    let snapshot = build_snapshot(&partial, &controls, body.limit());
+                    let snapshot = build_snapshot_for_capabilities(
+                        &partial,
+                        &controls,
+                        body.limit(),
+                        body.panel_v2(),
+                    );
                     if lines.send(snapshot_line(&snapshot, body, false)).is_err() {
                         cancel.store(true, Ordering::Relaxed);
                     }
@@ -140,7 +145,8 @@ fn load(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     partial.shuffle_round = state.shuffle_round;
     partial.latest_url_load = state.latest_url_load;
-    let snapshot = build_snapshot(&partial, &controls, body.limit());
+    let snapshot =
+        build_snapshot_for_capabilities(&partial, &controls, body.limit(), body.panel_v2());
     // A newer load started meanwhile: its files are the ones to keep.
     if this_load == state.latest_url_load {
         *state = partial;

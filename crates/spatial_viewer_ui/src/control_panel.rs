@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 
-use spatial_api::{ControlPanel, ControlValue, ControlValues, ControlWidget};
+use spatial_api::{ControlPanel, ControlValue, ControlValues, ControlWidget, LocalActionKind};
 
 use crate::{
     button_color, display_if, expanded_panel, header_button_color, pill_node, set_button_color,
@@ -52,12 +52,14 @@ const CONTROL_STAT_LINES: usize = 6;
 pub enum ControlAction {
     /// A button widget: submit, with this control named as the activated one.
     Activate,
-    /// A select widget: open or close its option dropdown.
+    /// A select or segmented widget: open or close its option dropdown.
     ToggleDropdown,
     ToggleBool,
     SliderDrag,
     FocusText,
     ToggleGroup,
+    /// A client-side draft action executed without hitting the server.
+    LocalAction,
 }
 
 /// A button belonging to a server-described widget.
@@ -123,16 +125,46 @@ pub struct PendingSubmit {
     /// The control the user interacted with, which is what tells a server a
     /// button was pressed rather than a value merely changed.
     pub activated: Option<String>,
+    /// Identifies this submission when its outcome is reported back through
+    /// [`ControlPanelState::apply_submit_response`],
+    /// [`ControlPanelState::acknowledge_submit`] or
+    /// [`ControlPanelState::fail_submit`]. Later submits have larger numbers,
+    /// and a submit's values include every earlier one still unanswered, so an
+    /// outcome settles its own submit and every earlier one.
+    pub seq: u64,
+}
+
+/// A value sent to the server and not yet answered, kept so a transport error
+/// or validation rejection can restore it as a draft.
+#[derive(Debug, Clone)]
+struct InFlightDraft {
+    seq: u64,
+    control_id: String,
+    submitted: ControlValue,
+    /// The server accepted it and the stream has yet to report it applied,
+    /// so only that report settles it: a later rejection or cancellation
+    /// leaves it alone.
+    accepted: bool,
 }
 
 #[derive(Resource)]
 pub struct ControlPanelState {
     panel: ControlPanel,
+    /// Last server-reported control values (plus one-time `--control`
+    /// overrides on the first panel). Submitted values never land here until
+    /// a panel from the server carries them.
+    committed: ControlValues,
+    /// Unsubmitted edits grouped by effective `submit_action` scope (`None` is
+    /// the legacy unscoped v1 bucket that travels with every submit).
+    drafts: BTreeMap<Option<String>, ControlValues>,
+    /// Values of unanswered submits in ascending `seq` order, kept until the
+    /// server answers so rejections or network errors never lose input.
+    in_flight_drafts: Vec<InFlightDraft>,
+    /// Sequence number the next [`PendingSubmit`] gets.
+    next_submit_seq: u64,
+    /// Effective values (`committed`, then in-flight values, then active
+    /// `drafts`), kept in sync for read-only lookups.
     values: ControlValues,
-    /// Controls edited since the last submission. Non-submitting widgets
-    /// accumulate here until something submits, and the pill marks them so
-    /// an unsent form is never mistaken for applied state.
-    edited: HashSet<String>,
     pending_submit: Option<PendingSubmit>,
     focus: FocusOwner,
     dropdown_start: usize,
@@ -169,8 +201,11 @@ impl ControlPanelState {
     pub fn new(initial_values: ControlValues) -> Self {
         Self {
             panel: ControlPanel::default(),
+            committed: ControlValues::new(),
+            drafts: BTreeMap::new(),
+            in_flight_drafts: Vec::new(),
+            next_submit_seq: 1,
             values: ControlValues::new(),
-            edited: HashSet::new(),
             pending_submit: None,
             focus: FocusOwner::None,
             dropdown_start: 0,
@@ -194,6 +229,9 @@ impl ControlPanelState {
         *self = Self {
             pill_expanded: self.pill_expanded,
             slice_depth_cells: self.slice_depth_cells,
+            // Never reuse a number, so a late answer to a submit from the
+            // previous session cannot settle one from this session.
+            next_submit_seq: self.next_submit_seq,
             ..Self::new(self.initial_values.clone())
         };
     }
@@ -204,6 +242,16 @@ impl ControlPanelState {
 
     pub fn values(&self) -> &ControlValues {
         &self.values
+    }
+
+    /// What the server holds or has been sent, without unsubmitted drafts:
+    /// the values a fresh load should start from.
+    pub fn submitted_values(&self) -> ControlValues {
+        self.baseline()
+    }
+
+    pub fn committed_values(&self) -> &ControlValues {
+        &self.committed
     }
 
     /// Control ids `--control` named that no server panel has defined. Empty
@@ -222,27 +270,96 @@ impl ControlPanelState {
             .collect()
     }
 
-    /// Adopts the panel a snapshot carried.
-    ///
-    /// Server values win except where the user has an unsubmitted edit, so a
-    /// streaming snapshot arriving mid-typing cannot overwrite what is being
-    /// typed.
-    pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
-        for (control_id, value) in panel.values() {
-            if self.edited.contains(&control_id) {
-                continue;
-            }
-            self.values.insert(control_id, value);
+    /// Server values overlaid with every unanswered submitted value: what the
+    /// controls hold once the server accepts what it was sent.
+    fn baseline(&self) -> ControlValues {
+        let mut baseline = self.committed.clone();
+        for entry in &self.in_flight_drafts {
+            baseline.insert(entry.control_id.clone(), entry.submitted.clone());
         }
+        baseline
+    }
+
+    fn baseline_value(&self, control_id: &str) -> Option<&ControlValue> {
+        self.in_flight_drafts
+            .iter()
+            .rev()
+            .find(|entry| entry.control_id == control_id)
+            .map(|entry| &entry.submitted)
+            .or_else(|| self.committed.get(control_id))
+    }
+
+    fn sync_effective_values(&mut self) {
+        let mut effective = self.baseline();
+        for scope_drafts in self.drafts.values() {
+            for (control_id, value) in scope_drafts {
+                effective.insert(control_id.clone(), value.clone());
+            }
+        }
+        self.values = effective;
+    }
+
+    fn effective_scope(&self, control_id: &str) -> Option<String> {
+        self.panel.submit_action_for(control_id).map(str::to_owned)
+    }
+
+    fn remove_draft_entry(&mut self, control_id: &str) -> Option<(Option<String>, ControlValue)> {
+        let mut found = None;
+        for (scope, entries) in &mut self.drafts {
+            if let Some(value) = entries.remove(control_id) {
+                found = Some((scope.clone(), value));
+                break;
+            }
+        }
+        self.drafts.retain(|_, entries| !entries.is_empty());
+        found
+    }
+
+    fn set_draft_value(&mut self, control_id: &str, value: ControlValue) {
+        let scope = self.effective_scope(control_id);
+        self.remove_draft_entry(control_id);
+        if self.baseline_value(control_id) != Some(&value) {
+            self.drafts
+                .entry(scope)
+                .or_default()
+                .insert(control_id.to_owned(), value);
+        }
+        self.sync_effective_values();
+    }
+
+    /// Adopts a panel the server pushed on its own, not as the answer to a
+    /// submit.
+    ///
+    /// Server values update `committed`; drafts and unanswered submitted
+    /// values stay intact unless their control was removed.
+    pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
+        self.committed = panel.values();
         if !self.initial_values_applied {
             for (control_id, value) in &self.initial_values {
-                self.values.insert(control_id.clone(), value.clone());
+                if panel.find(control_id).is_some() {
+                    self.committed.insert(control_id.clone(), value.clone());
+                }
             }
             self.initial_values_applied = true;
         }
-        // A control the server dropped must not keep sending its old value.
-        self.values.retain(|id, _| panel.find(id).is_some());
-        self.edited.retain(|id| panel.find(id).is_some());
+
+        // Reconcile existing drafts against the incoming panel's controls and scopes.
+        let mut next_drafts: BTreeMap<Option<String>, ControlValues> = BTreeMap::new();
+        for (_, entries) in std::mem::take(&mut self.drafts) {
+            for (control_id, value) in entries {
+                if panel.find(&control_id).is_some() {
+                    let scope = panel.submit_action_for(&control_id).map(str::to_owned);
+                    next_drafts
+                        .entry(scope)
+                        .or_default()
+                        .insert(control_id, value);
+                }
+            }
+        }
+        self.drafts = next_drafts;
+        self.in_flight_drafts
+            .retain(|entry| panel.find(&entry.control_id).is_some());
+
         // Every piece of state naming a control id is reconciled here, so
         // none can outlive the control it points at.
         if matches!(&self.focus, FocusOwner::Dropdown(id) | FocusOwner::TextField(id) if panel.find(id).is_none())
@@ -260,32 +377,296 @@ impl ControlPanelState {
         self.projected_points = points;
         self.projected_total = total;
         self.last_error = None;
+        self.sync_effective_values();
     }
 
+    /// Adopts the panel that answers submit `seq`; see [`Self::settle_submit`].
+    pub fn apply_submit_response(
+        &mut self,
+        seq: u64,
+        panel: ControlPanel,
+        points: usize,
+        total: usize,
+    ) {
+        self.apply_panel(panel, points, total);
+        self.settle_submit(seq);
+    }
+
+    /// Settles submit `seq` against the panel that answered it, which must
+    /// already be applied.
+    ///
+    /// A panel carrying an error (panel-level or on any section) rejects the
+    /// submit: its values come back as drafts for correction, unless the
+    /// server set `clear_drafts`. Otherwise the submit is accepted, and the
+    /// panel already holds the values the server kept.
+    pub fn settle_submit(&mut self, seq: u64) {
+        if self.panel.rejection().is_some() && !self.panel.clear_drafts {
+            self.restore_in_flight(seq);
+        } else {
+            self.drop_in_flight(seq);
+        }
+    }
+
+    /// The server accepted submit `seq` (and so every earlier one) without
+    /// sending the resulting panel. The submitted values become the server
+    /// values until the next panel it pushes, so a later submit keeps sending
+    /// them.
+    pub fn acknowledge_submit(&mut self, seq: u64) {
+        let accepted: ControlValues = self
+            .in_flight_drafts
+            .iter()
+            .filter(|entry| entry.seq <= seq)
+            .map(|entry| (entry.control_id.clone(), entry.submitted.clone()))
+            .collect();
+        self.committed.extend(accepted);
+        self.drop_in_flight(seq);
+    }
+
+    /// A pushed panel, already applied, reflects every accepted submit up to
+    /// `seq`: their values are now the server values it carries.
+    pub fn settle_applied_submits(&mut self, seq: u64) {
+        self.drop_in_flight(seq);
+    }
+
+    /// The server accepted submit `seq` (and so every earlier one), and a
+    /// stream event will report it applied through
+    /// [`Self::settle_applied_submits`]. Until then its values stay shown and
+    /// sent.
+    pub fn mark_submit_accepted(&mut self, seq: u64) {
+        for entry in &mut self.in_flight_drafts {
+            if entry.seq <= seq {
+                entry.accepted = true;
+            }
+        }
+    }
+
+    /// The server rejected submit `seq` without sending the resulting panel:
+    /// its values come back as drafts for correction unless `clear_drafts`,
+    /// and `error` is shown.
+    pub fn reject_submit(&mut self, seq: u64, error: impl Into<String>, clear_drafts: bool) {
+        if clear_drafts {
+            self.in_flight_drafts
+                .retain(|entry| entry.seq > seq || entry.accepted);
+            self.prune_settled_drafts();
+        } else {
+            self.restore_in_flight(seq);
+        }
+        self.last_error = Some(error.into());
+    }
+
+    /// Submit `seq` never reached an answer: its values come back as drafts
+    /// and `error` is shown.
+    pub fn fail_submit(&mut self, seq: u64, error: impl Into<String>) {
+        self.reject_submit(seq, error, false);
+    }
+
+    /// Submit `seq` was dropped before it was answered, by a stopped or
+    /// replaced load or session: its values come back as drafts, without an
+    /// error, so they never mask what the server holds.
+    pub fn abandon_submit(&mut self, seq: u64) {
+        self.restore_in_flight(seq);
+    }
+
+    fn drop_in_flight(&mut self, seq: u64) {
+        self.in_flight_drafts.retain(|entry| entry.seq > seq);
+        self.prune_settled_drafts();
+    }
+
+    /// After a submit settles, drops drafts that now equal what their control
+    /// holds without them, which would mark a scope dirty with nothing to
+    /// apply. The control being dragged or typed into keeps its draft: the
+    /// gesture is still producing it.
+    fn prune_settled_drafts(&mut self) {
+        let baseline = self.baseline();
+        let active = match &self.focus {
+            FocusOwner::TextField(id) => Some(id.as_str()),
+            _ => self.dragging_slider.as_deref(),
+        };
+        for scope_drafts in self.drafts.values_mut() {
+            scope_drafts.retain(|control_id, value| {
+                Some(control_id.as_str()) == active || baseline.get(control_id) != Some(value)
+            });
+        }
+        self.drafts.retain(|_, entries| !entries.is_empty());
+        self.sync_effective_values();
+    }
+
+    /// Shows an error that is not the outcome of a submit.
     pub fn set_request_error(&mut self, error: impl Into<String>) {
         self.last_error = Some(error.into());
     }
 
-    /// The error to show: a failed request first, else the server rejecting
-    /// the values it was sent.
+    /// Turns the values of submit `seq` and every earlier one back into
+    /// drafts, in the scope their control has now. A value a later unanswered
+    /// submit also carries stays in flight with that submit, and a draft the
+    /// user made since wins over the restored value.
+    /// Accepted values awaiting their stream report are left in flight.
+    fn restore_in_flight(&mut self, seq: u64) {
+        let (settled, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight_drafts)
+            .into_iter()
+            .partition(|entry| entry.seq <= seq && !entry.accepted);
+        self.in_flight_drafts = pending;
+        let mut restored = ControlValues::new();
+        for entry in settled {
+            restored.insert(entry.control_id, entry.submitted);
+        }
+        for (control_id, value) in restored {
+            // A later submit carrying the control holds a newer value.
+            let still_in_flight = self
+                .in_flight_drafts
+                .iter()
+                .any(|entry| entry.seq > seq && entry.control_id == control_id);
+            if still_in_flight
+                || self.panel.find(&control_id).is_none()
+                || self.committed.get(&control_id) == Some(&value)
+            {
+                continue;
+            }
+            let scope = self.effective_scope(&control_id);
+            self.drafts
+                .entry(scope)
+                .or_default()
+                .entry(control_id)
+                .or_insert(value);
+        }
+        self.prune_settled_drafts();
+    }
+
+    /// The error to show: a failed request first, then a panel-level rejection,
+    /// then the first section-level rejection.
     pub fn error(&self) -> Option<&str> {
-        self.last_error.as_deref().or(self.panel.error.as_deref())
+        self.last_error
+            .as_deref()
+            .or_else(|| self.panel.rejection())
     }
 
     pub fn take_pending_submit(&mut self) -> Option<PendingSubmit> {
         self.pending_submit.take()
     }
 
-    /// Queues a submission carrying every current value. Used by the widget
-    /// handlers and by scripted runs.
+    /// Queues a scoped submission.
+    ///
+    /// Every submit sends the server values overlaid with earlier unanswered
+    /// submitted values and unscoped legacy drafts (`None`). On top of that:
+    /// - a named action (`Some(action)`) adds `drafts[Some(action)]`, leaving
+    ///   unrelated named scopes unsent and dirty;
+    /// - an immediate value widget (`submits: true`, non-button) adds only
+    ///   its own value, leaving all named scopes untouched.
     pub fn submit(&mut self, activated: Option<String>) {
-        self.pending_submit = Some(PendingSubmit {
-            values: self.values.clone(),
-            activated,
+        // Text still being typed belongs to the action that applies it: its
+        // own scope's action, or any button for an unscoped field.
+        let pressed_button = activated
+            .as_deref()
+            .is_some_and(|id| matches!(self.panel.find(id), Some(ControlWidget::Button { .. })));
+        if let Some(control_id) = self.focused_text_id().map(str::to_owned) {
+            let scope = self.effective_scope(&control_id);
+            let applies = match &scope {
+                Some(action) => activated.as_ref() == Some(action),
+                None => pressed_button,
+            };
+            if applies {
+                let typed = ControlValue::Text(self.text_buffer.clone());
+                self.set_draft_value(&control_id, typed);
+            }
+        }
+        let is_immediate_value_widget = activated.as_deref().is_some_and(|id| {
+            self.panel.find(id).is_some_and(|widget| {
+                !matches!(widget, ControlWidget::Button { .. }) && widget.submits()
+            })
         });
-        self.edited.clear();
+
+        let seq = self.next_submit_seq;
+        self.next_submit_seq += 1;
+        // Earlier unanswered values travel again, so this submit's outcome
+        // settles them too.
+        let mut payload = self.baseline();
+        let mut sent: Vec<(String, ControlValue)> = Vec::new();
+
+        // Unscoped legacy v1 drafts travel with every submit.
+        if let Some(unscoped) = self.drafts.remove(&None) {
+            sent.extend(unscoped);
+        }
+
+        if is_immediate_value_widget {
+            if let Some(control_id) = activated.as_deref() {
+                if let Some((_, value)) = self.remove_draft_entry(control_id) {
+                    sent.push((control_id.to_owned(), value));
+                } else if let Some(value) = self.values.get(control_id).cloned() {
+                    payload.insert(control_id.to_owned(), value);
+                }
+            }
+        } else if let Some(action) = activated.as_ref() {
+            if let Some(scoped) = self.drafts.remove(&Some(action.clone())) {
+                sent.extend(scoped);
+            }
+        }
+
+        let carried: Vec<_> = self
+            .in_flight_drafts
+            .iter()
+            .filter(|entry| !sent.iter().any(|(id, _)| *id == entry.control_id))
+            .map(|entry| (entry.control_id.clone(), entry.submitted.clone()))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        for (control_id, submitted) in carried.into_iter().chain(sent) {
+            payload.insert(control_id.clone(), submitted.clone());
+            self.in_flight_drafts.push(InFlightDraft {
+                seq,
+                control_id,
+                submitted,
+                accepted: false,
+            });
+        }
+        self.pending_submit = Some(PendingSubmit {
+            values: payload,
+            activated,
+            seq,
+        });
         self.last_error = None;
         self.clear_focus();
+        self.sync_effective_values();
+    }
+
+    /// Discards unsubmitted edits for one submit scope (`None` for unscoped
+    /// legacy controls, `Some(action)` for a named section/group scope).
+    pub fn discard_scope(&mut self, scope: Option<&str>) {
+        self.drafts.remove(&scope.map(str::to_owned));
+        self.sync_effective_values();
+    }
+
+    /// Whether the given submit scope holds at least one unsubmitted draft.
+    pub fn has_dirty_scope(&self, scope: Option<&str>) -> bool {
+        self.drafts
+            .get(&scope.map(str::to_owned))
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    /// Executes a client-side [`ControlWidget::LocalAction`] without a server
+    /// round-trip.
+    pub fn apply_local_action(&mut self, control_id: &str) {
+        let Some(ControlWidget::LocalAction { action, .. }) = self.panel.find(control_id) else {
+            return;
+        };
+        match action.clone() {
+            LocalActionKind::SwapValues { first, second } => {
+                if self.effective_scope(&first) != self.effective_scope(&second) {
+                    return;
+                }
+                let (Some(first_val), Some(second_val)) = (
+                    self.values.get(&first).cloned(),
+                    self.values.get(&second).cloned(),
+                ) else {
+                    return;
+                };
+                if first_val == second_val {
+                    return;
+                }
+                self.set_draft_value(&first, second_val);
+                self.set_draft_value(&second, first_val);
+            }
+            LocalActionKind::Unknown => {}
+        }
     }
 
     /// Records a value, then submits if the widget declared that it submits.
@@ -293,15 +674,13 @@ impl ControlPanelState {
         if self.values.get(control_id) == Some(&value) {
             return;
         }
-        self.values.insert(control_id.to_owned(), value);
         let submits = self
             .panel
             .find(control_id)
             .is_some_and(ControlWidget::submits);
+        self.set_draft_value(control_id, value);
         if submits {
             self.submit(Some(control_id.to_owned()));
-        } else {
-            self.edited.insert(control_id.to_owned());
         }
     }
 
@@ -311,7 +690,9 @@ impl ControlPanelState {
 
     /// Whether this control has an edit that has not been sent yet.
     pub fn is_edited(&self, control_id: &str) -> bool {
-        self.edited.contains(control_id)
+        self.drafts
+            .values()
+            .any(|entries| entries.contains_key(control_id))
     }
 
     pub fn focus(&self) -> &FocusOwner {
@@ -381,14 +762,29 @@ impl ControlPanelState {
         self.focus = FocusOwner::TextField(control_id.to_owned());
     }
 
-    /// Commits the focused text field's buffer, submitting if it submits.
+    /// Commits the focused text field's buffer, submitting if it submits or
+    /// carries `submit_on_enter` within a `submit_action` scope.
     pub(crate) fn commit_text(&mut self) {
         let Some(control_id) = self.focused_text_id().map(str::to_owned) else {
             return;
         };
+        let (submits, submit_on_enter) = match self.panel.find(&control_id) {
+            Some(ControlWidget::Text {
+                submits,
+                submit_on_enter,
+                ..
+            }) => (*submits, *submit_on_enter),
+            _ => (false, false),
+        };
+        let scoped_action = self.effective_scope(&control_id);
         let value = ControlValue::Text(self.text_buffer.clone());
         self.clear_focus();
         self.set_value(&control_id, value);
+        if !submits && submit_on_enter {
+            if let Some(action) = scoped_action {
+                self.submit(Some(action));
+            }
+        }
     }
 
     pub(crate) fn toggle_group(&mut self, group_id: &str) {
@@ -453,8 +849,7 @@ impl ControlPanelState {
         // submission waits for release, so dragging is not one request per
         // frame.
         if self.values.get(control_id) != Some(&value) {
-            self.values.insert(control_id.to_owned(), value);
-            self.edited.insert(control_id.to_owned());
+            self.set_draft_value(control_id, value);
         }
         self.dragging_slider = Some(control_id.to_owned());
     }
@@ -534,12 +929,13 @@ impl ControlPanelState {
         }
     }
 
-    /// Options of the open select, narrowed by the live filter.
+    /// Options of the open select or segmented dropdown, narrowed by the live filter.
     fn filtered_options(&self) -> Vec<&spatial_api::ControlOption> {
-        let Some(ControlWidget::Select { options, .. }) =
-            self.open_dropdown_id().and_then(|id| self.panel.find(id))
-        else {
-            return Vec::new();
+        let options = match self.open_dropdown_id().and_then(|id| self.panel.find(id)) {
+            Some(
+                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
+            ) => options,
+            _ => return Vec::new(),
         };
         if self.filter.is_empty() {
             return options.iter().collect();
@@ -622,9 +1018,11 @@ impl ControlPanelState {
             return String::new();
         };
         match self.panel.find(control_id) {
-            // A select shows the option's label, not the raw value a server
-            // keys it by.
-            Some(ControlWidget::Select { options, .. }) => {
+            // A select or segmented control shows the option's label, not the
+            // raw value a server keys it by.
+            Some(
+                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
+            ) => {
                 let text = value.as_text();
                 options
                     .iter()
@@ -642,14 +1040,38 @@ fn find_ancestors(widgets: &[ControlWidget], control_id: &str, path: &mut Vec<St
         if widget.id() == control_id {
             return true;
         }
-        if widget.children().is_empty() {
-            continue;
+        match widget {
+            ControlWidget::Sections { sections, .. } => {
+                for section in sections {
+                    if find_ancestors(&section.children, control_id, path) {
+                        return true;
+                    }
+                }
+            }
+            ControlWidget::Group {
+                id,
+                header_widget,
+                children,
+                ..
+            } => {
+                if let Some(header) = header_widget.as_deref() {
+                    if find_ancestors(std::slice::from_ref(header), control_id, path) {
+                        return true;
+                    }
+                }
+                path.push(id.clone());
+                if find_ancestors(children, control_id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            ControlWidget::Row { children, .. } | ControlWidget::Grid { children, .. } => {
+                if find_ancestors(children, control_id, path) {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        path.push(widget.id().to_owned());
-        if find_ancestors(widget.children(), control_id, path) {
-            return true;
-        }
-        path.pop();
     }
     false
 }
@@ -906,6 +1328,7 @@ pub fn handle_control_buttons(
                 let toggled = !state.value(&control_id).is_some_and(ControlValue::as_bool);
                 state.set_value(&control_id, ControlValue::Bool(toggled));
             }
+            ControlAction::LocalAction => state.apply_local_action(&control_id),
             // Handled above, against the held cursor rather than a press.
             ControlAction::SliderDrag => {}
         }
@@ -1103,9 +1526,10 @@ pub fn update_control_button_colors(
             ControlAction::ToggleBool => state
                 .value(&button.control_id)
                 .is_some_and(ControlValue::as_bool),
-            ControlAction::Activate | ControlAction::SliderDrag | ControlAction::ToggleGroup => {
-                false
-            }
+            ControlAction::Activate
+            | ControlAction::SliderDrag
+            | ControlAction::ToggleGroup
+            | ControlAction::LocalAction => false,
         };
         set_button_color(color, active, interaction);
     }
@@ -1214,21 +1638,45 @@ fn spawn_control_option_button(parent: &mut ChildSpawnerCommands, row_index: usi
 
 fn spawn_widget(parent: &mut ChildSpawnerCommands, widget: &ControlWidget, depth: usize) {
     match widget {
+        ControlWidget::Sections { sections, .. } => {
+            for section in sections {
+                for child in &section.children {
+                    spawn_widget(parent, child, depth);
+                }
+            }
+        }
         ControlWidget::Group {
             id,
             collapsible,
+            header_widget,
             children,
             ..
-        } => spawn_group(parent, id, *collapsible, children, depth),
-        ControlWidget::Select { id, .. } => {
+        } => {
+            spawn_group(parent, id, *collapsible, children, depth);
+            if let Some(header) = header_widget.as_deref() {
+                spawn_widget(parent, header, depth + 1);
+            }
+        }
+        ControlWidget::Row { children, .. } | ControlWidget::Grid { children, .. } => {
+            for child in children {
+                spawn_widget(parent, child, depth);
+            }
+        }
+        ControlWidget::Select { id, .. } | ControlWidget::Segmented { id, .. } => {
             spawn_value_row(parent, id, ControlAction::ToggleDropdown, depth)
         }
         ControlWidget::Text { id, .. } => {
             spawn_value_row(parent, id, ControlAction::FocusText, depth)
         }
-        ControlWidget::Button { id, .. } => spawn_action_button(parent, id, depth),
+        ControlWidget::Button { id, .. } => {
+            spawn_action_button(parent, id, ControlAction::Activate, depth)
+        }
         ControlWidget::Toggle { id, .. } => spawn_toggle_row(parent, id, depth),
         ControlWidget::Slider { id, .. } => spawn_slider_row(parent, id, depth),
+        ControlWidget::LocalAction { id, .. } => {
+            spawn_action_button(parent, id, ControlAction::LocalAction, depth)
+        }
+        ControlWidget::Meter { .. } | ControlWidget::Divider { .. } | ControlWidget::Unknown => {}
     }
 }
 
@@ -1401,7 +1849,12 @@ fn spawn_value_row(
         });
 }
 
-fn spawn_action_button(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
+fn spawn_action_button(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    action: ControlAction,
+    depth: usize,
+) {
     parent
         .spawn(indented_column(depth))
         .with_children(|column| {
@@ -1423,7 +1876,7 @@ fn spawn_action_button(parent: &mut ChildSpawnerCommands, control_id: &str, dept
                     BackgroundColor(button_color(false, false)),
                     ControlWidgetButton {
                         control_id: control_id.to_owned(),
-                        action: ControlAction::Activate,
+                        action,
                     },
                 ))
                 .with_child((
@@ -1703,12 +2156,21 @@ mod tests {
                     ],
                     disabled: false,
                     submits: true,
+                    searchable: false,
+                    compact: false,
+                    placeholder: None,
+                    submit_action: None,
                 },
                 ControlWidget::Group {
                     id: "layout".to_owned(),
                     label: "Layout".to_owned(),
                     detail: None,
                     collapsible: true,
+                    default_collapsed: false,
+                    style: spatial_api::GroupStyle::Default,
+                    accent: spatial_api::WidgetAccent::None,
+                    header_widget: None,
+                    submit_action: None,
                     children: vec![
                         ControlWidget::Slider {
                             id: "radius".to_owned(),
@@ -1720,6 +2182,10 @@ mod tests {
                             step: 5.0,
                             disabled: false,
                             submits: true,
+                            unit: None,
+                            editable: false,
+                            submit_action: None,
+                            meter_style: None,
                         },
                         ControlWidget::Text {
                             id: "seed".to_owned(),
@@ -1729,6 +2195,11 @@ mod tests {
                             disabled: false,
                             // A form field: edits wait for a submitting control.
                             submits: false,
+                            placeholder: None,
+                            prefix: None,
+                            clearable: false,
+                            submit_on_enter: false,
+                            submit_action: None,
                         },
                     ],
                 },
@@ -1738,8 +2209,12 @@ mod tests {
                     detail: None,
                     disabled: false,
                     submits: true,
+                    variant: spatial_api::ButtonVariant::Secondary,
+                    icon: None,
+                    compact: false,
                 },
             ],
+            ..ControlPanel::default()
         }
     }
 
@@ -2079,7 +2554,7 @@ mod tests {
         let root = world.spawn(Node::default()).id();
         world.commands().entity(root).with_children(|parent| {
             spawn_value_row(parent, "seed_binding", ControlAction::FocusText, 0);
-            spawn_action_button(parent, "branch", 0);
+            spawn_action_button(parent, "branch", ControlAction::Activate, 0);
             spawn_toggle_row(parent, "warm_start", 0);
         });
         world.flush();
@@ -2116,5 +2591,558 @@ mod tests {
                 assert!(matches!(row_node.min_height, Val::Px(h) if h >= 26.0));
             }
         }
+    }
+
+    fn scoped_v2_panel() -> ControlPanel {
+        use spatial_api::{ControlSection, WidgetAccent};
+
+        let text_field = |id: &str, value: &str| ControlWidget::Text {
+            id: id.into(),
+            label: id.into(),
+            detail: None,
+            value: value.into(),
+            disabled: false,
+            submits: false,
+            placeholder: None,
+            prefix: None,
+            clearable: false,
+            submit_on_enter: true,
+            submit_action: None,
+        };
+        let submit_button = |id: &str| ControlWidget::Button {
+            id: id.into(),
+            label: id.into(),
+            detail: None,
+            disabled: false,
+            submits: true,
+            variant: Default::default(),
+            icon: None,
+            compact: false,
+        };
+        ControlPanel {
+            revision: 10,
+            widgets: vec![
+                ControlWidget::Sections {
+                    id: "controls".into(),
+                    sections: vec![
+                        ControlSection {
+                            id: "axes".into(),
+                            label: "Axes".into(),
+                            badge: None,
+                            error: None,
+                            accent: WidgetAccent::Hardware,
+                            submit_action: Some("apply_axes".into()),
+                            children: vec![
+                                text_field("pole_neg", "dark"),
+                                text_field("pole_pos", "bright"),
+                                ControlWidget::LocalAction {
+                                    id: "swap_poles".into(),
+                                    label: "Swap".into(),
+                                    icon: Some("swap".into()),
+                                    action: LocalActionKind::SwapValues {
+                                        first: "pole_neg".into(),
+                                        second: "pole_pos".into(),
+                                    },
+                                    disabled: false,
+                                },
+                                submit_button("apply_axes"),
+                            ],
+                        },
+                        ControlSection {
+                            id: "search".into(),
+                            label: "Search".into(),
+                            badge: None,
+                            error: None,
+                            accent: WidgetAccent::Search,
+                            submit_action: Some("apply_search".into()),
+                            children: vec![
+                                text_field("query", ""),
+                                ControlWidget::Segmented {
+                                    id: "search_mode".into(),
+                                    label: "Mode".into(),
+                                    detail: None,
+                                    value: "highlight".into(),
+                                    options: ["highlight", "filter", "place", "only", "off"]
+                                        .map(|name| ControlOption {
+                                            value: name.into(),
+                                            label: name.to_uppercase(),
+                                            detail: None,
+                                        })
+                                        .into(),
+                                    disabled: false,
+                                    submits: true,
+                                    accent: WidgetAccent::Search,
+                                    submit_action: None,
+                                },
+                                submit_button("apply_search"),
+                            ],
+                        },
+                    ],
+                },
+                text_field("legacy", ""),
+            ],
+            ..ControlPanel::default()
+        }
+    }
+
+    #[test]
+    fn scoped_submit_leaves_unrelated_drafts_unsent_and_dirty() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.set_value("legacy", ControlValue::Text("legacy draft".into()));
+
+        state.submit(Some("apply_search".into()));
+        let submit = state.take_pending_submit().unwrap();
+        assert_eq!(submit.values["query"], ControlValue::Text("sunlit".into()));
+        assert_eq!(
+            submit.values["legacy"],
+            ControlValue::Text("legacy draft".into())
+        );
+        assert_eq!(submit.values["pole_neg"], ControlValue::Text("dark".into()));
+        assert!(state.is_edited("pole_neg"));
+        assert!(!state.is_edited("query"));
+        assert!(!state.is_edited("legacy"));
+        assert!(state.has_dirty_scope(Some("apply_axes")));
+        assert!(!state.has_dirty_scope(Some("apply_search")));
+    }
+
+    #[test]
+    fn immediate_widget_submit_preserves_named_dirty_scopes() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+
+        state.set_value("search_mode", ControlValue::Text("filter".into()));
+        let submit = state.take_pending_submit().unwrap();
+        assert_eq!(submit.activated.as_deref(), Some("search_mode"));
+        assert_eq!(
+            submit.values["search_mode"],
+            ControlValue::Text("filter".into())
+        );
+        assert_eq!(submit.values["pole_neg"], ControlValue::Text("dark".into()));
+        assert_eq!(submit.values["query"], ControlValue::Text("".into()));
+        assert!(state.is_edited("pole_neg"));
+        assert!(state.is_edited("query"));
+    }
+
+    #[test]
+    fn rejection_and_request_error_restore_submitted_drafts_unless_clear_drafts() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("bad query".into()));
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+
+        // Transport failure restores the draft and keeps the server value.
+        state.fail_submit(seq, "timeout");
+        assert!(state.is_edited("query"));
+        assert_eq!(
+            state.value("query"),
+            Some(&ControlValue::Text("bad query".into()))
+        );
+        assert_eq!(
+            state.committed_values().get("query"),
+            Some(&ControlValue::Text("".into()))
+        );
+
+        // Server validation rejection preserves draft when clear_drafts is false.
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+        let mut rejected = scoped_v2_panel();
+        rejected.error = Some("unknown query".into());
+        state.apply_submit_response(seq, rejected, 0, 0);
+        assert!(state.is_edited("query"));
+        assert_eq!(
+            state.value("query"),
+            Some(&ControlValue::Text("bad query".into()))
+        );
+
+        // When clear_drafts is true, the rejected scope's drafts are discarded.
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+        let mut cleared = scoped_v2_panel();
+        cleared.error = Some("reset".into());
+        cleared.clear_drafts = true;
+        state.apply_submit_response(seq, cleared, 0, 0);
+        assert!(!state.is_edited("query"));
+        assert_eq!(state.value("query"), Some(&ControlValue::Text("".into())));
+    }
+
+    #[test]
+    fn local_swap_action_and_discard_scope_operate_without_server_round_trip() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.apply_local_action("swap_poles");
+        assert!(state.take_pending_submit().is_none());
+        assert_eq!(
+            state.value("pole_neg"),
+            Some(&ControlValue::Text("bright".into()))
+        );
+        assert_eq!(
+            state.value("pole_pos"),
+            Some(&ControlValue::Text("dark".into()))
+        );
+        assert!(state.has_dirty_scope(Some("apply_axes")));
+
+        state.discard_scope(Some("apply_axes"));
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+        assert_eq!(
+            state.value("pole_neg"),
+            Some(&ControlValue::Text("dark".into()))
+        );
+    }
+
+    #[test]
+    fn segmented_widget_dropdown_lists_and_selects_options() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        assert_eq!(control_widget_value(&state, "search_mode"), "HIGHLIGHT");
+
+        state.toggle_dropdown("search_mode");
+        assert!(state.dropdown_active());
+        assert_eq!(state.filtered_options().len(), 5);
+        state.select_dropdown_option(1);
+        assert_eq!(
+            state.value("search_mode"),
+            Some(&ControlValue::Text("filter".into()))
+        );
+        assert_eq!(
+            state.take_pending_submit().unwrap().activated.as_deref(),
+            Some("search_mode")
+        );
+    }
+
+    #[test]
+    fn queued_submits_preserve_earlier_in_flight_scope_on_request_error() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.submit(Some("apply_axes".into()));
+        let _first = state.take_pending_submit().unwrap();
+
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let second = state.take_pending_submit().unwrap();
+
+        state.fail_submit(second.seq, "timeout");
+        assert!(state.has_dirty_scope(Some("apply_axes")));
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert_eq!(
+            state.value("pole_neg"),
+            Some(&ControlValue::Text("moody".into()))
+        );
+        assert_eq!(
+            state.value("query"),
+            Some(&ControlValue::Text("sunlit".into()))
+        );
+    }
+
+    #[test]
+    fn section_level_error_is_surfaced_by_panel_error_and_stats_text() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+
+        let mut rejected = scoped_v2_panel();
+        let ControlWidget::Sections { sections, .. } = &mut rejected.widgets[0] else {
+            panic!("expected sections widget");
+        };
+        sections[1].error = Some("Search rejected".into());
+        state.apply_submit_response(seq, rejected, 0, 0);
+
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert_eq!(state.error(), Some("Search rejected"));
+        assert!(control_stats_text(&state).contains("Search rejected"));
+    }
+
+    /// `scoped_v2_panel` with server values replaced.
+    fn panel_with(values: &[(&str, &str)]) -> ControlPanel {
+        let mut panel = scoped_v2_panel();
+        fn set(widgets: &mut [ControlWidget], id: &str, text: &str) {
+            for widget in widgets {
+                match widget {
+                    ControlWidget::Text { id: own, value, .. } if own == id => {
+                        *value = text.into();
+                    }
+                    ControlWidget::Sections { sections, .. } => {
+                        for section in sections {
+                            set(&mut section.children, id, text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (id, text) in values {
+            set(&mut panel.widgets, id, text);
+        }
+        panel
+    }
+
+    fn text(value: &str) -> ControlValue {
+        ControlValue::Text(value.into())
+    }
+
+    #[test]
+    fn an_answer_settles_only_its_own_submit_and_earlier_ones() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.submit(Some("apply_axes".into()));
+        let first = state.take_pending_submit().unwrap();
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let second = state.take_pending_submit().unwrap();
+        assert!(second.seq > first.seq);
+        // The later submit re-sends the unanswered earlier value.
+        assert_eq!(
+            second.values["pole_neg"],
+            ControlValue::Text("moody".into())
+        );
+
+        // The first answer lands with only the first submit applied.
+        state.apply_submit_response(first.seq, panel_with(&[("pole_neg", "moody")]), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("sunlit")));
+
+        // The second never arrives: its edit comes back as a draft.
+        state.fail_submit(second.seq, "timeout");
+        assert_eq!(state.value("query"), Some(&text("sunlit")));
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+    }
+
+    #[test]
+    fn rejecting_a_resubmitted_control_restores_the_newest_value() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("first".into()));
+        state.submit(Some("apply_search".into()));
+        let first = state.take_pending_submit().unwrap();
+        state.set_value("query", ControlValue::Text("second".into()));
+        state.submit(Some("apply_search".into()));
+        let second = state.take_pending_submit().unwrap();
+
+        state.apply_submit_response(first.seq, panel_with(&[("query", "first")]), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("second")));
+
+        let mut rejected = panel_with(&[("query", "first")]);
+        rejected.error = Some("no results".into());
+        state.apply_submit_response(second.seq, rejected, 0, 0);
+        assert_eq!(state.value("query"), Some(&text("second")));
+        assert!(state.is_edited("query"));
+    }
+
+    #[test]
+    fn a_later_accepted_submit_is_not_left_dirty_by_an_earlier_failure() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.submit(Some("apply_axes".into()));
+        let first = state.take_pending_submit().unwrap();
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let second = state.take_pending_submit().unwrap();
+
+        // The first times out, but the second still carries its value.
+        state.fail_submit(first.seq, "timeout");
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+
+        state.apply_submit_response(
+            second.seq,
+            panel_with(&[("pole_neg", "moody"), ("query", "sunlit")]),
+            0,
+            0,
+        );
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+        assert!(!state.has_dirty_scope(Some("apply_search")));
+        assert!(!state.is_edited("query"));
+    }
+
+    #[test]
+    fn a_pushed_panel_keeps_unanswered_values_visible() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let submit = state.take_pending_submit().unwrap();
+
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("sunlit")));
+        assert_eq!(state.committed_values().get("query"), Some(&text("")));
+
+        // Accepted: shown until the server's next panel says otherwise.
+        state.acknowledge_submit(submit.seq);
+        assert_eq!(state.value("query"), Some(&text("sunlit")));
+        state.apply_panel(panel_with(&[("query", "normalized")]), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("normalized")));
+    }
+
+    #[test]
+    fn an_accept_without_a_panel_keeps_sending_the_accepted_value() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.submit(Some("apply_axes".into()));
+        let first = state.take_pending_submit().unwrap();
+
+        // The session accepts before its stream pushes the new panel.
+        state.acknowledge_submit(first.seq);
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let second = state.take_pending_submit().unwrap();
+        assert_eq!(second.values["pole_neg"], text("moody"));
+    }
+
+    #[test]
+    fn a_session_rejection_restores_drafts_unless_told_to_clear_them() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("bad".into()));
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+        state.reject_submit(seq, "no results", false);
+        assert_eq!(state.value("query"), Some(&text("bad")));
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert_eq!(state.error(), Some("no results"));
+
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+        state.reject_submit(seq, "reset", true);
+        assert_eq!(state.value("query"), Some(&text("")));
+        assert!(!state.has_dirty_scope(Some("apply_search")));
+    }
+
+    #[test]
+    fn an_abandoned_submit_comes_back_as_a_discardable_draft() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+
+        state.abandon_submit(seq);
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert_eq!(state.error(), None);
+        state.discard_scope(Some("apply_search"));
+        assert_eq!(state.value("query"), Some(&text("")));
+        // A later server value is no longer masked.
+        state.apply_panel(panel_with(&[("query", "server")]), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("server")));
+    }
+
+    #[test]
+    fn a_restored_submit_does_not_dirty_a_scope_edited_back_to_the_server_value() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        state.submit(Some("apply_search".into()));
+        let seq = state.take_pending_submit().unwrap().seq;
+        state.set_value("query", ControlValue::Text("".into()));
+
+        state.fail_submit(seq, "timeout");
+        assert_eq!(state.value("query"), Some(&text("")));
+        assert!(!state.has_dirty_scope(Some("apply_search")));
+    }
+
+    #[test]
+    fn a_pushed_panel_matching_a_draft_keeps_it() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("query", ControlValue::Text("sunlit".into()));
+        // The server happens to report the draft's value, then changes again.
+        state.apply_panel(panel_with(&[("query", "sunlit")]), 0, 0);
+        state.apply_panel(panel_with(&[("query", "other")]), 0, 0);
+        assert_eq!(state.value("query"), Some(&text("sunlit")));
+    }
+
+    #[test]
+    fn a_rejection_leaves_an_accepted_submit_awaiting_its_stream_report() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", ControlValue::Text("moody".into()));
+        state.submit(Some("apply_axes".into()));
+        let accepted = state.take_pending_submit().unwrap().seq;
+        state.mark_submit_accepted(accepted);
+
+        state.set_value("query", ControlValue::Text("bad".into()));
+        state.submit(Some("apply_search".into()));
+        let rejected = state.take_pending_submit().unwrap().seq;
+        state.reject_submit(rejected, "reset", true);
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+        state.fail_submit(rejected, "timeout");
+        state.abandon_submit(rejected);
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+
+        state.apply_panel(panel_with(&[("pole_neg", "moody")]), 0, 0);
+        state.settle_applied_submits(accepted);
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+        assert!(!state.is_edited("pole_neg"));
+    }
+
+    #[test]
+    fn applying_a_scope_sends_text_still_being_typed_in_it() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("query");
+        for character in "moon".chars() {
+            state.push_filter_char(character);
+        }
+        state.submit(Some("apply_search".into()));
+        let submit = state.take_pending_submit().unwrap();
+        assert_eq!(submit.values["query"], text("moon"));
+        assert_eq!(state.value("query"), Some(&text("moon")));
+    }
+
+    #[test]
+    fn typing_in_one_scope_is_not_sent_by_another_scopes_action() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("query");
+        state.push_filter_char('m');
+        state.submit(Some("apply_axes".into()));
+        let submit = state.take_pending_submit().unwrap();
+        assert_eq!(submit.values["query"], text(""));
+    }
+
+    #[test]
+    fn submitted_values_leave_out_unapplied_drafts() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.apply_local_action("swap_poles");
+        assert_eq!(state.value("pole_neg"), Some(&text("bright")));
+        assert_eq!(state.submitted_values()["pole_neg"], text("dark"));
+    }
+
+    #[test]
+    fn swap_values_ignores_controls_in_different_submit_scopes() {
+        let mut panel = scoped_v2_panel();
+        panel.widgets.push(ControlWidget::LocalAction {
+            id: "cross_swap".into(),
+            label: "Cross swap".into(),
+            icon: None,
+            action: LocalActionKind::SwapValues {
+                first: "pole_neg".into(),
+                second: "query".into(),
+            },
+            disabled: false,
+        });
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        state.apply_local_action("cross_swap");
+        assert_eq!(
+            state.value("pole_neg"),
+            Some(&ControlValue::Text("dark".into()))
+        );
+        assert_eq!(state.value("query"), Some(&ControlValue::Text("".into())));
     }
 }

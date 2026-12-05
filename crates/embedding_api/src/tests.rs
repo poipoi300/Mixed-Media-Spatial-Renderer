@@ -318,7 +318,7 @@ fn health_and_json_routes_only_accept_local_non_browser_requests() {
     assert_eq!(status, 200);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        json!({"status": "ok"})
+        json!({"status": "ok", "capabilities": ["panel_layout_v2", "axis_pole_labels"]})
     );
     let host = format!("Host: localhost:{}\r\n", fixture.address.port());
     assert_eq!(fixture.request("GET", "/health", &host, "").0, 200);
@@ -999,6 +999,93 @@ fn catalog_stream_has_a_finite_body_on_a_keep_alive_connection() {
     let body = decode_chunks(&mut read);
     let final_event: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(final_event["complete"], true);
+}
+
+#[test]
+fn v2_capabilities_emit_sections_scoped_drafts_and_per_pole_labels() {
+    let fixture = Fixture::new(FILES.len(), None);
+    let snapshot = fixture.project_request(json!({
+        "roots": [ROOT],
+        "client_capabilities": [
+            spatial_api::CAPABILITY_PANEL_V2,
+            spatial_api::CAPABILITY_AXIS_POLE_LABELS,
+        ],
+        "control_values": {
+            "layout": "text_axes",
+            "x_neg": "dark",
+            "x_pos": "bright",
+            "y_source": "pc:0",
+            "z_source": "pc:1",
+            "search_query": "bright"
+        }
+    }));
+    assert_eq!(
+        snapshot.panel.layout_hint,
+        spatial_api::PanelLayoutHint::Wide
+    );
+    assert!(snapshot.panel.duplicate_ids().is_empty());
+    assert!(matches!(
+        snapshot.panel.widgets.first(),
+        Some(ControlWidget::Sections { sections, .. }) if sections.len() == 2
+    ));
+    assert_eq!(
+        snapshot.panel.submit_action_for("x_neg"),
+        Some("apply_axes")
+    );
+    assert_eq!(
+        snapshot.panel.submit_action_for("x_pos"),
+        Some("apply_axes")
+    );
+    assert_eq!(
+        snapshot.panel.submit_action_for("search_query"),
+        Some("search_apply")
+    );
+    assert!(matches!(
+        snapshot.panel.find("x_swap"),
+        Some(ControlWidget::LocalAction {
+            action: spatial_api::LocalActionKind::SwapValues { first, second },
+            ..
+        }) if first == "x_neg" && second == "x_pos"
+    ));
+    assert!(matches!(
+        snapshot.panel.find("pca_basis_variance"),
+        Some(ControlWidget::Meter { segments, .. }) if !segments.is_empty()
+    ));
+    assert_eq!(
+        snapshot.projection.axis_pole_labels,
+        Some([Some(["dark".to_owned(), "bright".to_owned()]), None, None])
+    );
+
+    // Without capabilities, the server falls back strictly to v1 flat widgets and omits pole labels.
+    let legacy = fixture.project_request(json!({
+        "roots": [ROOT],
+        "control_values": {
+            "layout": "text_axes",
+            "x_neg": "dark",
+            "x_pos": "bright"
+        }
+    }));
+    assert_eq!(
+        legacy.panel.layout_hint,
+        spatial_api::PanelLayoutHint::Standard
+    );
+    assert!(legacy.projection.axis_pole_labels.is_none());
+    assert!(legacy.panel.widgets.iter().all(|w| !matches!(
+        w,
+        ControlWidget::Sections { .. } | ControlWidget::Segmented { .. }
+    )));
+
+    // PCA projections have no per-end pole semantics, so `axis_pole_labels` is omitted even when requested.
+    let (status, body) = fixture.post(
+        "/projection",
+        json!({
+            "roots": [ROOT],
+            "client_capabilities": [spatial_api::CAPABILITY_AXIS_POLE_LABELS]
+        }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert!(payload["projection"].get("axis_pole_labels").is_none());
 }
 
 fn decode_chunks(read: &mut impl BufRead) -> String {

@@ -11,6 +11,7 @@ pub const CUBE_EXTENT: f64 = 12.0;
 
 pub struct Coordinates {
     pub labels: [Option<String>; 3],
+    pub pole_labels: [Option<[String; 2]>; 3],
     pub positions: Vec<[f64; 3]>,
     pub query_position: Option<[f64; 3]>,
 }
@@ -27,9 +28,11 @@ pub fn project(
     let vectors: Vec<_> = files.vectors.values().map(Vec::as_slice).collect();
     let query_wide = query.map(|vector| vector.iter().copied().map(f64::from).collect::<Vec<_>>());
     let mut labels = std::array::from_fn(|index| axis_label(&controls.axes[index], frame));
+    let mut pole_labels = std::array::from_fn(|index| axis_pole_label(&controls.axes[index]));
     if controls.layout == Layout::Pca3d {
         return Ok(Coordinates {
             labels,
+            pole_labels,
             positions: frame
                 .project_3d_f32(&vectors)
                 .map_err(|error| error.to_string())?,
@@ -101,6 +104,7 @@ pub fn project(
                 position[axis] = 0.0;
             }
             labels[axis] = None;
+            pole_labels[axis] = None;
             continue;
         }
         let extent = positions
@@ -121,9 +125,19 @@ pub fn project(
 
     Ok(Coordinates {
         labels,
+        pole_labels,
         positions,
         query_position,
     })
+}
+
+fn axis_pole_label(axis: &Axis) -> Option<[String; 2]> {
+    match axis {
+        Axis::Text { negative, positive } if !negative.is_empty() || !positive.is_empty() => {
+            Some([negative.clone(), positive.clone()])
+        }
+        _ => None,
+    }
 }
 
 fn axis_label(axis: &Axis, frame: &PcaFrame) -> Option<String> {
