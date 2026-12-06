@@ -39,6 +39,13 @@ const METER_HEIGHT: f32 = 16.0;
 const METER_COLUMNS: usize = 48;
 /// Narrowest a section tray gets before trays wrap onto their own rows.
 const TRAY_MIN_WIDTH: f32 = 270.0;
+/// Narrowest a weighted child of a row gets before the row wraps, so side
+/// by side fields go onto two lines instead of clipping their values.
+const ROW_SLOT_MIN_WIDTH: f32 = 124.0;
+/// Gap between the children of a row.
+const ROW_GAP: f32 = 6.0;
+/// Horizontal padding inside a text well.
+const WELL_PADDING: f32 = 10.0;
 /// Narrowest the floating dropdown gets.
 pub(super) const DROPDOWN_MIN_WIDTH: f32 = 240.0;
 /// Gap between the opening control and the dropdown below it.
@@ -548,9 +555,8 @@ fn spawn_widget_in(
                 accent: hud_accent(accent),
                 disabled: *disabled,
             };
-            let values: Vec<_> = options.iter().map(|option| option.value.clone()).collect();
             let labelled = !label.is_empty() && !inline;
-            spawn_segmented_row(parent, id, labelled, group, &values, depth);
+            spawn_segmented_row(parent, id, labelled, group, options.len(), depth);
         }
         ControlWidget::Text { id, .. } => spawn_text_row(parent, id, !inline, depth),
         ControlWidget::Button {
@@ -845,20 +851,20 @@ fn spawn_row(
     parent
         .spawn(Node {
             padding: UiRect::left(Val::Px(depth as f32 * GROUP_INDENT)),
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: Val::Px(ROW_GAP),
+            row_gap: Val::Px(ROW_GAP),
             ..control_row(CONTROL_HEIGHT)
         })
         .with_children(|row| {
             for (index, child) in children.iter().enumerate() {
                 let weight = weights.get(index).copied().unwrap_or(1.0).max(0.0);
+                let weighted = weight > 0.0;
                 row.spawn(Node {
                     flex_grow: weight,
-                    flex_shrink: if weight > 0.0 { 1.0 } else { 0.0 },
-                    flex_basis: if weight > 0.0 {
-                        Val::Px(0.0)
-                    } else {
-                        Val::Auto
-                    },
-                    min_width: Val::Px(0.0),
+                    flex_shrink: if weighted { 1.0 } else { 0.0 },
+                    flex_basis: if weighted { Val::Px(0.0) } else { Val::Auto },
+                    min_width: Val::Px(if weighted { ROW_SLOT_MIN_WIDTH } else { 0.0 }),
                     ..default()
                 })
                 .with_children(|slot| spawn_widget_in(slot, child, 0, accent, true));
@@ -945,7 +951,7 @@ fn spawn_segmented_row(
     control_id: &str,
     labelled: bool,
     group: HudSegmented,
-    values: &[String],
+    count: usize,
     depth: usize,
 ) {
     parent
@@ -969,7 +975,7 @@ fn spawn_segmented_row(
                         widget_panel(control_id, ControlWidgetPanelRole::SegmentedTrack),
                     ))
                     .with_children(|track| {
-                        for (index, value) in values.iter().enumerate() {
+                        for index in 0..count {
                             track
                                 .spawn((
                                     Node {
@@ -981,10 +987,7 @@ fn spawn_segmented_row(
                                     },
                                     HudKey::flat(),
                                     HudSegment(index),
-                                    widget_button(
-                                        control_id,
-                                        ControlAction::SelectOption(value.clone()),
-                                    ),
+                                    widget_button(control_id, ControlAction::SelectOption(index)),
                                 ))
                                 .with_children(|key| {
                                     key.spawn((
@@ -1032,8 +1035,9 @@ pub(super) fn spawn_text_row(
                     row.spawn((
                         Node {
                             justify_content: JustifyContent::FlexStart,
-                            column_gap: Val::Px(6.0),
+                            column_gap: Val::Px(4.0),
                             height: Val::Px(CONTROL_HEIGHT + 2.0),
+                            padding: UiRect::horizontal(Val::Px(WELL_PADDING)),
                             ..key_node(true)
                         },
                         Chassis::well(),
@@ -1076,11 +1080,14 @@ pub(super) fn spawn_action_button(
     action: ControlAction,
     depth: usize,
 ) {
-    let role = if action == ControlAction::LocalAction {
+    let local = action == ControlAction::LocalAction;
+    let role = if local {
         ControlTextRole::ActionCaption
     } else {
         ControlTextRole::Label
     };
+    // A local action is a small glyph key, such as the swap between poles.
+    let padding = if local { 8.0 } else { 12.0 };
     let mut column = indented_column(depth);
     if compact {
         column.width = Val::Auto;
@@ -1095,6 +1102,7 @@ pub(super) fn spawn_action_button(
                     } else {
                         Val::Percent(100.0)
                     },
+                    padding: UiRect::horizontal(Val::Px(padding)),
                     ..key_node(false)
                 },
                 key,

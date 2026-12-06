@@ -56,7 +56,7 @@ const PILL_COLLAPSED_WIDTH: f32 = 250.0;
 const PILL_NARROW_WIDTH: f32 = 360.0;
 /// Width of the open panel when it holds section bays or the server asks
 /// for a wide layout: room for two trays side by side.
-const PILL_WIDE_WIDTH: f32 = 700.0;
+const PILL_WIDE_WIDTH: f32 = 740.0;
 
 /// What a rebuilt widget's button does when pressed. Carries the control id
 /// rather than an index, so a rebuild cannot leave a stale row pointing at a
@@ -73,8 +73,9 @@ pub enum ControlAction {
     ToggleGroup,
     /// A client-side draft action executed without hitting the server.
     LocalAction,
-    /// A segment of a segmented widget: pick this option value.
-    SelectOption(String),
+    /// A segment of a segmented widget: pick the option at this index in
+    /// the current panel, which may have renamed it since the key spawned.
+    SelectOption(usize),
     /// Drop the unapplied edits of the submit scope named by the button's
     /// control id.
     DiscardScope,
@@ -684,6 +685,13 @@ impl ControlPanelState {
     /// legacy controls, `Some(action)` for a named section/group scope).
     pub fn discard_scope(&mut self, scope: Option<&str>) {
         self.drafts.remove(&scope.map(str::to_owned));
+        // Text being typed into the scope is an edit too: the field goes
+        // back to the value it holds without it.
+        if let Some(control_id) = self.focused_text_id() {
+            if self.effective_scope(control_id).as_deref() == scope {
+                self.clear_focus();
+            }
+        }
         self.sync_effective_values();
     }
 
@@ -1489,8 +1497,16 @@ pub fn handle_control_buttons(
                 state.set_value(&control_id, ControlValue::Bool(toggled));
             }
             ControlAction::LocalAction => state.apply_local_action(&control_id),
-            ControlAction::SelectOption(value) => {
-                state.set_value(&control_id, ControlValue::Text(value.clone()));
+            ControlAction::SelectOption(index) => {
+                let value = match state.panel().find(&control_id) {
+                    Some(ControlWidget::Segmented { options, .. }) => {
+                        options.get(*index).map(|option| option.value.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    state.set_value(&control_id, ControlValue::Text(value));
+                }
             }
             ControlAction::DiscardScope => state.discard_scope(Some(&control_id)),
             // Handled above, against the held cursor rather than a press.
@@ -3202,7 +3218,7 @@ mod tests {
         state.apply_panel(visual_panel(), 0, 0);
         world.insert_resource(state);
 
-        press(&mut world, "mode", ControlAction::SelectOption("a".into()));
+        press(&mut world, "mode", ControlAction::SelectOption(0));
         let submit = world
             .resource_mut::<ControlPanelState>()
             .take_pending_submit()
@@ -3264,5 +3280,276 @@ mod tests {
         assert_eq!(lit(0), lit(1));
         assert!(lit(0) > 0);
         assert!(levels.len() <= crate::hud_style::MAX_LEVEL_COLUMNS);
+    }
+
+    #[test]
+    fn discard_resets_a_field_being_typed_in_its_scope() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("pole_neg");
+        state.push_filter_char('x');
+        assert_eq!(state.staged_count("apply_axes"), 1);
+
+        state.discard_scope(Some("apply_axes"));
+        assert_eq!(state.staged_count("apply_axes"), 0);
+        assert_eq!(control_widget_value(&state, "pole_neg"), "dark");
+        state.submit(Some("apply_axes".to_owned()));
+        let submit = state.take_pending_submit().expect("apply submits");
+        assert_eq!(submit.values.get("pole_neg"), Some(&text("dark")));
+
+        // Typing in another scope survives the discard.
+        state.focus_text("query");
+        state.push_filter_char('q');
+        state.discard_scope(Some("apply_axes"));
+        assert_eq!(state.staged_count("apply_search"), 1);
+        assert_eq!(control_widget_value(&state, "query"), "q_");
+    }
+
+    #[test]
+    fn a_segment_picks_the_option_the_current_panel_names() {
+        use crate::hud_style::HudSegment;
+
+        let mut world = visual_world();
+        // A refresh renames option 1 without a structural revision change.
+        let mut refreshed = visual_panel();
+        let mut walk = refreshed.widgets.iter_mut();
+        let Some(ControlWidget::Sections { sections, .. }) = walk.next() else {
+            panic!("test panel starts with sections");
+        };
+        let Some(ControlWidget::Segmented { options, .. }) = sections[0].children.first_mut()
+        else {
+            panic!("the section starts with the segmented widget");
+        };
+        options[1].value = "c".to_owned();
+        options[1].label = "C".to_owned();
+        world
+            .resource_mut::<ControlPanelState>()
+            .apply_panel(refreshed, 0, 0);
+        refresh_visuals(&mut world);
+        assert_eq!(
+            widget_text_value(&mut world, "mode", ControlTextRole::OptionLabel(1)),
+            "C"
+        );
+
+        let mut keys = world.query::<(Entity, &ControlWidgetButton, &HudSegment)>();
+        let key = keys
+            .iter(&world)
+            .find(|(_, button, segment)| button.control_id == "mode" && segment.0 == 1)
+            .map(|(entity, ..)| entity)
+            .expect("segment key spawned");
+        world.entity_mut(key).insert(Interaction::Pressed);
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            use bevy::ecs::system::RunSystemOnce;
+            world
+                .run_system_once(handle_control_buttons)
+                .expect("system runs");
+        }
+        let submit = world
+            .resource_mut::<ControlPanelState>()
+            .take_pending_submit()
+            .expect("the segment submits");
+        assert_eq!(submit.values.get("mode"), Some(&text("c")));
+    }
+
+    /// Two section bays like a widescreen patchbay: axis cards whose poles
+    /// sit side by side, beside a search section.
+    fn patchbay_panel() -> ControlPanel {
+        let axis = |prefix: &str, accent: &str, neg: &str, pos: &str| {
+            format!(
+                r#"{{"kind": "group", "id": "{prefix}_axis", "label": "{prefix} axis",
+                    "style": "card", "accent": "{accent}",
+                    "header_widget": {{"kind": "select", "id": "{prefix}_source", "label": "Source",
+                        "value": "text", "compact": true,
+                        "options": [{{"value": "text", "label": "Text"}}]}},
+                    "children": [{{"kind": "row", "id": "{prefix}_poles", "weights": [1, 0, 1],
+                        "children": [
+                            {{"kind": "text", "id": "{prefix}_neg", "label": "Neg", "value": "{neg}",
+                              "prefix": "−", "submits": false}},
+                            {{"kind": "local_action", "id": "{prefix}_swap", "label": "Swap",
+                              "icon": "swap", "action": {{"kind": "swap_values",
+                              "first": "{prefix}_neg", "second": "{prefix}_pos"}}}},
+                            {{"kind": "text", "id": "{prefix}_pos", "label": "Pos", "value": "{pos}",
+                              "prefix": "+", "submits": false}}]}}]}}"#
+            )
+        };
+        let json = format!(
+            r#"{{"revision": 1, "layout_hint": "wide", "widgets": [{{"kind": "sections",
+                "id": "bays", "sections": [
+                {{"id": "axes", "label": "Axes", "accent": "hardware",
+                  "submit_action": "apply_axes",
+                  "children": [{}, {}]}},
+                {{"id": "search", "label": "Search", "accent": "search", "children": [
+                    {{"kind": "slider", "id": "top_k", "label": "Top K", "value": 25,
+                      "minimum": 1, "maximum": 50, "step": 1}}]}}]}}]}}"#,
+            axis("x", "red", "dark moody", "golden hour glow"),
+            axis("y", "green", "illustrative", "photorealistic"),
+        );
+        serde_json::from_str(&json).expect("patchbay panel parses")
+    }
+
+    /// Lay the open panel out with Bevy's own text measurement and layout in
+    /// a window of `size`, as the viewer places it in its left column.
+    fn laid_out_patchbay(size: UVec2) -> App {
+        use crate::hud_style::{style_key_labels, HudFonts, HudTheme, DOTO, GEIST, GEIST_MONO};
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::text::{
+            detect_text_needs_rerender, CosmicFontSystem, Font, SwashCache, TextPipeline,
+        };
+        use bevy::ui::ui_surface::UiSurface;
+        use bevy::ui::update::propagate_ui_target_cameras;
+        use bevy::ui::widget::measure_text_system;
+        use bevy::ui::{ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>();
+        let faces: [(Handle<Font>, &[u8]); 3] = [
+            (
+                GEIST,
+                include_bytes!("../../../assets/fonts/Geist-Variable.ttf"),
+            ),
+            (
+                GEIST_MONO,
+                include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf"),
+            ),
+            (
+                DOTO,
+                include_bytes!("../../../assets/fonts/Doto-Variable.ttf"),
+            ),
+        ];
+        {
+            let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+            for (handle, data) in faces {
+                let font = Font::try_from_bytes(data.to_vec()).expect("embedded font parses");
+                fonts.insert(handle.id(), font).expect("font inserts");
+            }
+        }
+        app.add_plugins((
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<UiSurface>()
+        .init_resource::<TextPipeline>()
+        .init_resource::<CosmicFontSystem>()
+        .init_resource::<SwashCache>()
+        .init_resource::<HudTheme>()
+        .init_resource::<HudFonts>();
+        let mut state = ControlPanelState::default();
+        state.apply_panel(patchbay_panel(), 0, 0);
+        state.pill_expanded = true;
+        app.insert_resource(state);
+        app.add_systems(
+            Update,
+            (
+                rebuild_control_widgets,
+                update_control_text,
+                update_control_panels,
+                style_key_labels,
+            )
+                .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                ApplyDeferred,
+                propagate_ui_target_cameras,
+                detect_text_needs_rerender::<Text>,
+                measure_text_system,
+                ui_layout_system,
+            )
+                .chain(),
+        )
+        .configure_sets(
+            PostUpdate,
+            (
+                PropagateSet::<ComputedUiTargetCamera>::default(),
+                PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+            )
+                .after(propagate_ui_target_cameras)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        world.spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: size,
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                viewport: Some(Viewport {
+                    physical_size: size,
+                    ..default()
+                }),
+                ..default()
+            },
+        ));
+        world
+            .commands()
+            .spawn(Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(18.0),
+                left: Val::Px(18.0),
+                width: Val::Px(300.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexStart,
+                ..default()
+            })
+            .with_children(spawn_control_panel_pill);
+        world.flush();
+        for _ in 0..4 {
+            app.update();
+        }
+        app
+    }
+
+    /// The physical rect of a laid-out node.
+    fn node_rect(world: &World, entity: Entity) -> Rect {
+        let node = world.get::<ComputedNode>(entity).expect("laid out");
+        let transform = world.get::<UiGlobalTransform>(entity).expect("placed");
+        let content = node.content_box();
+        Rect::from_corners(
+            transform.translation + content.min,
+            transform.translation + content.max,
+        )
+    }
+
+    #[test]
+    fn axis_pole_fields_show_common_values_in_full() {
+        for size in [UVec2::new(1440, 900), UVec2::new(960, 540)] {
+            let mut app = laid_out_patchbay(size);
+            let world = app.world_mut();
+            let mut values = world.query::<(Entity, &ControlWidgetText, &Text, &ChildOf)>();
+            let fields: Vec<_> = values
+                .iter(world)
+                .filter(|(_, text, ..)| {
+                    text.role == ControlTextRole::Value
+                        && (text.control_id.ends_with("_neg") || text.control_id.ends_with("_pos"))
+                })
+                .map(|(entity, text, value, parent)| {
+                    (
+                        entity,
+                        text.control_id.clone(),
+                        value.0.clone(),
+                        parent.parent(),
+                    )
+                })
+                .collect();
+            assert_eq!(fields.len(), 4, "every pole value is spawned");
+            for (entity, id, value, well) in fields {
+                let text = node_rect(world, entity);
+                let inside = node_rect(world, well);
+                assert!(text.width() > 0.0, "{id} was measured at {size}");
+                assert!(
+                    text.max.x <= inside.max.x + 0.5 && text.min.x >= inside.min.x - 0.5,
+                    "{id} = {value:?} spans {text:?}, past its field {inside:?} at {size}"
+                );
+            }
+        }
     }
 }
