@@ -4,11 +4,12 @@
 
 use bevy::prelude::*;
 
+use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+use crate::hud_style::{ui_color, Chassis, HudKey, HudTheme, LabelInk, TextRole};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::{
-    display_if, expanded_panel, pill_node, set_button_color, set_disabled_button_color,
-    set_header_color, spawn_button_row, spawn_pill_button, spawn_text, ButtonInteractionQuery,
-    UiButtonColorQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, expanded_panel, pill_node, spawn_pill_button, ButtonInteractionQuery, UiPanelQuery,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const COLLAPSED_WIDTH: f32 = 190.0;
@@ -65,26 +66,28 @@ pub(crate) fn spawn_search_pill(parent: &mut ChildSpawnerCommands) {
                                 min_height: Val::Px(28.0),
                                 padding: UiRect::horizontal(Val::Px(8.0)),
                                 align_items: AlignItems::Center,
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(6.0)),
                                 ..default()
                             },
-                            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
-                            BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
+                            Chassis::well(),
+                            Outline::default(),
                             ViewerUiButton::FocusSearch,
                             TextEntryBox(TextEntryTarget::Search),
                         ))
-                        .with_child((
-                            Text::new(""),
-                            TextFont {
-                                font_size: 12.5,
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                            ViewerUiText::SearchQuery,
-                        ));
-                    spawn_text(expanded, ViewerUiText::SearchResults);
-                    spawn_button_row(
+                        .with_children(|field| {
+                            spawn_hud_text(
+                                field,
+                                ViewerUiText::SearchQuery,
+                                TextRole::Body,
+                                LabelInk::Primary,
+                            );
+                        });
+                    spawn_hud_text(
+                        expanded,
+                        ViewerUiText::SearchResults,
+                        TextRole::Body,
+                        LabelInk::Secondary,
+                    );
+                    spawn_hud_key_row(
                         expanded,
                         &[
                             (ViewerUiButton::SelectSearchMatches, "Select shown"),
@@ -177,25 +180,33 @@ pub fn update_search_panels(controls: Res<SearchControls>, mut panel_query: UiPa
 pub fn update_search_button_colors(
     controls: Res<SearchControls>,
     text_entry: Res<TextEntry>,
-    mut button_query: UiButtonColorQuery,
+    theme: Res<HudTheme>,
+    mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
+    mut fields: Query<(&TextEntryBox, &Interaction, &mut Outline)>,
 ) {
-    for (button, interaction, color) in &mut button_query {
-        let (available, active) = match button {
-            ViewerUiButton::ToggleSearchPill => {
-                set_header_color(color, interaction);
-                continue;
-            }
-            ViewerUiButton::FocusSearch => {
-                (true, text_entry.editing() == Some(TextEntryTarget::Search))
-            }
-            ViewerUiButton::SelectSearchMatches => (controls.shown_count > 0, false),
-            ViewerUiButton::NextSearchMatch => (controls.match_count > 0, false),
+    for (button, key) in &mut keys {
+        let disabled = match button {
+            ViewerUiButton::SelectSearchMatches => controls.shown_count == 0,
+            ViewerUiButton::NextSearchMatch => controls.match_count == 0,
             _ => continue,
         };
-        if available {
-            set_button_color(color, active, interaction);
-        } else {
-            set_disabled_button_color(color);
+        key.map_unchanged(|key| &mut key.disabled)
+            .set_if_neq(disabled);
+    }
+    let editing = text_entry.editing() == Some(TextEntryTarget::Search);
+    for (field, interaction, mut outline) in &mut fields {
+        if field.0 == TextEntryTarget::Search {
+            let width = if editing || *interaction != Interaction::None {
+                Val::Px(1.0)
+            } else {
+                Val::ZERO
+            };
+            let color = if editing {
+                theme.search.domain.accent
+            } else {
+                LabelInk::Secondary.color(&theme)
+            };
+            outline.set_if_neq(Outline::new(width, Val::ZERO, ui_color(color)));
         }
     }
 }
