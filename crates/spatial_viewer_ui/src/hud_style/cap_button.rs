@@ -7,7 +7,7 @@ use bevy::ui_render::prelude::UiMaterial;
 use spatial_theme::{AccentTokens, Rgba, Theme};
 
 use super::color::{srgb, srgb_lightened, srgb_scaled};
-use super::interaction::{HudFocusable, HudHitShape, HudInteraction};
+use super::interaction::HudInteraction;
 use super::material::{HudMaterialSpec, NodeMetrics};
 
 /// Cap diameter as a fraction of the socket's.
@@ -53,11 +53,12 @@ pub enum CapLed {
 /// A themed cap button. Spawn it on a square UI node the size of the
 /// socket; the HUD style plugin adds and maintains its [`CapButtonMaterial`].
 ///
-/// `engaged` and `open` are lasting state the app sets; hover, the
-/// momentary press and focus come from [`HudInteraction`], and
-/// [`HudDisabled`](super::HudDisabled) dims the cap.
+/// `engaged` and `open` are lasting state the app sets; hover and the
+/// momentary press come from [`HudInteraction`], and
+/// [`HudDisabled`](super::HudDisabled) dims
+/// the cap.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node, HudFocusable)]
+#[require(Node)]
 pub struct CapButton {
     /// Switched on: sunk into the socket in the accent's oxide.
     pub engaged: bool,
@@ -74,23 +75,6 @@ impl CapButton {
     /// node of `size`.
     pub fn cap_circle(size: Vec2) -> (Vec2, f32) {
         (size * 0.5, seat_radius(size) * CAP_TO_SEAT)
-    }
-
-    /// Whether `point`, relative to the node's upper-left corner in logical
-    /// pixels, lands on the button of a node of `size`.
-    ///
-    /// The target is the whole socket, not the cap: the cap face moves down
-    /// when pressed or engaged, and a target that moved with it could slip
-    /// out from under a pointer that has not moved. The socket never moves,
-    /// and holds the cap in every state.
-    pub fn contains(size: Vec2, point: Vec2) -> bool {
-        point.distance(size * 0.5) <= seat_radius(size)
-    }
-}
-
-impl HudHitShape for CapButton {
-    fn hit(&self, _theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        Self::contains(size, point)
     }
 }
 
@@ -399,27 +383,5 @@ mod tests {
         let off = cap_button_uniform(&cap, &theme, NODE, default());
         assert_eq!(off.params.x, 0.0);
         assert_eq!(off.led, srgb(theme.hardware.domain.led_off));
-    }
-
-    #[test]
-    fn hit_target_is_the_socket_in_every_state() {
-        let size = Vec2::splat(52.0);
-        let (center, radius) = CapButton::cap_circle(size);
-        let press = uniform(cap(false, HudAccent::Hardware), pressed());
-        let pressed_center = center + Vec2::new(0.0, press.geometry.z);
-        // 26,6 is on the idle cap but above the sunk face; 26,47 is below
-        // the idle cap but on the sunk face. A cap-shaped target would flip
-        // under a still pointer as the press starts; the socket holds both.
-        let above = Vec2::new(26.0, 6.0);
-        assert!(above.distance(center) <= radius);
-        assert!(above.distance(pressed_center) > radius);
-        let below = Vec2::new(26.0, 47.0);
-        assert!(below.distance(center) > radius);
-        assert!(below.distance(pressed_center) <= radius);
-        for point in [above, below, Vec2::splat(26.0)] {
-            assert!(CapButton::contains(size, point));
-        }
-        assert!(!CapButton::contains(size, Vec2::new(3.0, 3.0)));
-        assert!(!CapButton::contains(size, Vec2::new(26.0, 51.5)));
     }
 }

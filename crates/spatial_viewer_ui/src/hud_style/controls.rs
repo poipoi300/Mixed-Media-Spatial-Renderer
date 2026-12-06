@@ -2,9 +2,8 @@
 //! lamps, drawn by one shader.
 //!
 //! Each control keeps its lasting state (`selected`, `on`, `lit`) in its
-//! own component and reads hover, press, focus and disabled from
-//! [`HudInteraction`]. Activations arrive as [`HudActivated`]: segments
-//! select themselves and toggles flip before the app sees the message.
+//! own component and reads hover, press and disabled from
+//! [`HudInteraction`].
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
@@ -16,7 +15,7 @@ use super::cap_button::HudAccent;
 use super::chassis::{css_shadow, drop_shadow};
 use super::color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color};
 use super::fonts::{HudFonts, TextRole};
-use super::interaction::{HudActivated, HudFocusable, HudHitShape, HudInteraction};
+use super::interaction::HudInteraction;
 use super::material::{HudMaterialSpec, NodeMetrics};
 use super::shape::CornerShape;
 use super::theme::HudTheme;
@@ -39,7 +38,7 @@ pub enum KeyStyle {
 /// A rectangular key with a pill outline. Put its label in a child text
 /// node marked [`HudKeyLabel`], which takes the key's ink and font.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node, HudFocusable)]
+#[require(Node)]
 pub struct HudKey {
     /// Flat or raised.
     pub style: KeyStyle,
@@ -122,7 +121,7 @@ pub struct HudSegment(pub usize);
 /// An on/off switch: a knob in a recessed track. Size the node about
 /// 38 × 20 logical pixels.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node, HudFocusable)]
+#[require(Node)]
 pub struct HudToggle {
     /// Switched on.
     pub on: bool,
@@ -484,41 +483,6 @@ fn key_shape(theme: &Theme) -> CornerShape {
     CornerShape::rounded(theme.shape.pill_radius_px.max(0.0))
 }
 
-impl HudHitShape for HudKey {
-    fn hit(&self, theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        key_shape(theme).contains(size, point)
-    }
-}
-
-impl HudHitShape for HudToggle {
-    fn hit(&self, _theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        CornerShape::rounded(size.min_element() * 0.5).contains(size, point)
-    }
-}
-
-/// Flip activated toggles and select activated segments. Runs after the
-/// interaction update, before the app reads [`HudActivated`].
-pub fn apply_control_activations(
-    mut activated: MessageReader<HudActivated>,
-    mut toggles: Query<&mut HudToggle>,
-    segments: Query<(&HudSegment, &ChildOf)>,
-    mut groups: Query<&mut HudSegmented>,
-) {
-    for HudActivated { entity } in activated.read() {
-        if let Ok(mut toggle) = toggles.get_mut(*entity) {
-            toggle.on = !toggle.on;
-        }
-        let Ok((segment, parent)) = segments.get(*entity) else {
-            continue;
-        };
-        if let Ok(mut group) = groups.get_mut(parent.parent()) {
-            if group.selected != segment.0 {
-                group.selected = segment.0;
-            }
-        }
-    }
-}
-
 /// Show each group's selection on its segments.
 pub fn sync_segments(
     groups: Query<&HudSegmented>,
@@ -592,7 +556,6 @@ mod tests {
         HudInteraction {
             hovered,
             pressed,
-            focused: false,
             disabled,
         }
     }
@@ -700,12 +663,5 @@ mod tests {
         let on = lamp_uniform(&lamp, &theme, node);
         assert_eq!(on.fill_top, srgb(theme.status.ok));
         assert_eq!(lamp.box_shadow(&theme, default()).expect("owned").len(), 2);
-    }
-
-    #[test]
-    fn pills_trim_their_corners() {
-        let size = Vec2::new(80.0, 26.0);
-        assert!(HudKey::flat().hit(&Theme::default(), size, Vec2::new(40.0, 13.0)));
-        assert!(!HudKey::flat().hit(&Theme::default(), size, Vec2::new(1.0, 1.0)));
     }
 }

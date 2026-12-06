@@ -557,9 +557,6 @@ pub struct UiInputCapture {
     /// bar is the window's handle), but its right-click opens the window's
     /// menu. Set with `pointer_over_live_window`.
     pub pointer_over_live_window_bar: bool,
-    /// The cursor is over an enabled HUD control the wheel adjusts, such as
-    /// a slider: the wheel is that control's, not the camera speed's.
-    pub pointer_over_wheel_control: bool,
 }
 
 impl UiInputCapture {
@@ -578,20 +575,14 @@ impl UiInputCapture {
 
 /// Runs in `PreUpdate` after `UiSystems::Focus` so every `Update` system sees
 /// a consistent snapshot of this frame's UI pointer ownership.
-///
-/// HUD widgets have already trimmed `Interaction` to their drawn shapes (see
-/// [`hud_style::HudInputSystems`]), so a press in a cut corner reaches the
-/// scene.
 pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
     interactions: Query<&Interaction>,
-    wheel_controls: Query<&hud_style::HudInteraction, With<hud_style::HudSlider>>,
 ) {
     capture.pointer_over_ui = interactions
         .iter()
         .any(|interaction| *interaction != Interaction::None);
-    capture.pointer_over_wheel_control = hud_style::pointer_over_wheel_control(&wheel_controls);
     // The catalog options screen only opens as a child of the pause menu, so
     // `paused` alone covers every menu level.
     capture.menu_open = pause_menu.paused;

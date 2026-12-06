@@ -9,7 +9,7 @@ use bevy::ui_render::prelude::UiMaterial;
 use spatial_theme::{Gradient, Theme};
 
 use super::color::{srgb, srgb_with_alpha};
-use super::interaction::{HudHitShape, HudInteraction};
+use super::interaction::HudInteraction;
 use super::material::{HudMaterialSpec, NodeMetrics};
 use super::shape::{Corner, CornerShape};
 
@@ -163,18 +163,6 @@ impl Chassis {
             }
             _ => rounded,
         }
-    }
-
-    /// Whether `point`, relative to the node's upper-left corner in logical
-    /// pixels, lands on the visible surface of a node of `size`.
-    pub fn contains(&self, theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        self.shape(theme).contains(size, point)
-    }
-}
-
-impl HudHitShape for Chassis {
-    fn hit(&self, theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        self.contains(theme, size, point)
     }
 }
 
@@ -499,19 +487,6 @@ mod tests {
         assert_eq!(uniform.radii.x, theme.section.radius_px);
         assert!(uniform.inset.z > 0.0);
         assert_eq!(uniform.fill_top, srgb(theme.surface.tray.top));
-    }
-
-    #[test]
-    fn hit_test_follows_the_theme_chamfer() {
-        let theme = Theme::default();
-        let size = Vec2::new(300.0, 120.0);
-        let corner = Vec2::new(size.x - 6.0, 6.0);
-        assert!(!Chassis::panel().contains(&theme, size, corner));
-        let classic = ThemeRegistry::get(CLASSIC_PRESET_ID).expect("classic preset");
-        // Classic rounds the corner by 15 px instead: the point is 12.7 px
-        // from the arc's center, inside its radius.
-        assert!(Chassis::panel().contains(&classic, size, corner));
-        assert!(Chassis::panel().contains(&theme, size, Vec2::new(150.0, 60.0)));
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub struct DotMatrix {
     pub fill: MatrixFill,
     /// Needle position in 0..=1, drawn over the LEDs.
     pub marker: Option<f32>,
-    /// Extra needle glow in 0..=1. Hover, drag and focus on a
+    /// Extra needle glow in 0..=1. Hover and press on a
     /// [`HudInteraction`] node raise it to 1 on their own.
     pub emphasis: f32,
     /// Space above and below the glass, where needle caps overhang.
@@ -116,6 +116,35 @@ impl DotMatrix {
         let inner = (width - 2.0 * MATRIX_PAD.x).max(f32::EPSILON);
         ((x - MATRIX_PAD.x) / inner).clamp(0.0, 1.0)
     }
+
+    /// This display showing `fraction` of a slider's range, clamped to
+    /// 0..=1: the fill and the needle move together. A fill keeps its head;
+    /// a levels display becomes a fill with the amber cursor head.
+    pub fn with_slider_fraction(&self, fraction: f32) -> Self {
+        let fraction = if fraction.is_nan() {
+            0.0
+        } else {
+            fraction.clamp(0.0, 1.0)
+        };
+        let head = match self.fill {
+            MatrixFill::Fraction { head, .. } => head,
+            MatrixFill::Levels(_) => MatrixHead::Cursor,
+        };
+        Self {
+            fill: MatrixFill::Fraction { fraction, head },
+            marker: Some(fraction),
+            emphasis: self.emphasis,
+            overhang: self.overhang,
+        }
+    }
+}
+
+/// Show `fraction` of a slider's range on `display` (see
+/// [`DotMatrix::with_slider_fraction`]). The display is marked changed only
+/// when it shows something new. Returns whether it did.
+pub fn set_slider_fraction(display: &mut Mut<DotMatrix>, fraction: f32) -> bool {
+    let next = display.with_slider_fraction(fraction);
+    display.set_if_neq(next)
 }
 
 /// Grid geometry of one display, in logical pixels.
@@ -448,12 +477,41 @@ mod tests {
         let slider = DotMatrix::slider(0.5);
         let calm = dot_matrix_uniform(&slider, &theme, node(200.0, 38.0), default());
         assert_eq!(calm.marker.y, 0.0);
-        let focused = HudInteraction {
-            focused: true,
+        let hovered = HudInteraction {
+            hovered: true,
             ..default()
         };
-        let lit = dot_matrix_uniform(&slider, &theme, node(200.0, 38.0), focused);
+        let lit = dot_matrix_uniform(&slider, &theme, node(200.0, 38.0), hovered);
         assert_eq!(lit.marker.y, 1.0);
+    }
+
+    #[test]
+    fn slider_fraction_moves_fill_and_needle_together() {
+        let mut meter = DotMatrix::meter(0.2);
+        meter.emphasis = 0.4;
+        let shown = meter.with_slider_fraction(0.75);
+        let MatrixFill::Fraction { head, .. } = meter.fill else {
+            panic!("meter fills a fraction");
+        };
+        assert_eq!(
+            shown.fill,
+            MatrixFill::Fraction {
+                fraction: 0.75,
+                head
+            }
+        );
+        assert_eq!(shown.marker, Some(0.75));
+        assert_eq!(shown.emphasis, 0.4);
+        let clamped = DotMatrix::slider(0.0).with_slider_fraction(1.5);
+        assert_eq!(clamped.marker, Some(1.0));
+        let levels = DotMatrix::levels(Vec::new()).with_slider_fraction(f32::NAN);
+        assert_eq!(
+            levels.fill,
+            MatrixFill::Fraction {
+                fraction: 0.0,
+                head: MatrixHead::Cursor
+            }
+        );
     }
 
     #[test]
