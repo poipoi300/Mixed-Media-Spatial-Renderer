@@ -4,10 +4,11 @@
 
 use bevy::prelude::*;
 
+use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_toggle};
+use crate::hud_style::{Chassis, HudToggle};
 use crate::{
-    display_if, expanded_panel, pill_node, set_button_color, set_header_color, spawn_button_row,
-    spawn_checkbox_row, spawn_pill_button, ButtonInteractionQuery, UiButtonColorQuery,
-    UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, expanded_panel, pill_node, spawn_pill_button, ButtonInteractionQuery, UiPanelQuery,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const COLLAPSED_WIDTH: f32 = 190.0;
@@ -88,32 +89,42 @@ pub(crate) fn spawn_folder_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::FolderExpanded))
                 .with_children(|expanded| {
-                    spawn_button_row(
+                    spawn_hud_key_row(
                         expanded,
                         &[
                             (ViewerUiButton::OpenAllFolders, "Open all"),
                             (ViewerUiButton::CloseAllFolders, "Close all"),
                         ],
                     );
-                    for (button, mark, label) in [
-                        (
-                            ViewerUiButton::ToggleFolderTags,
-                            ViewerUiText::FolderTagsMark,
-                            "Show folder tags",
-                        ),
-                        (
-                            ViewerUiButton::ToggleFolderCloseIcons,
-                            ViewerUiText::FolderCloseIconsMark,
-                            "Show minimize icon",
-                        ),
-                        (
-                            ViewerUiButton::ToggleFolderBackgrounds,
-                            ViewerUiText::FolderBackgroundsMark,
-                            "Show background",
-                        ),
-                    ] {
-                        spawn_checkbox_row(expanded, button, mark, label);
-                    }
+                    expanded
+                        .spawn((
+                            Node {
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                                flex_direction: FlexDirection::Column,
+                                ..default()
+                            },
+                            Chassis::well(),
+                        ))
+                        .with_children(|display| {
+                            spawn_hud_toggle(
+                                display,
+                                ViewerUiButton::ToggleFolderTags,
+                                ViewerUiText::FolderTagsMark,
+                                "Show folder tags",
+                            );
+                            spawn_hud_toggle(
+                                display,
+                                ViewerUiButton::ToggleFolderCloseIcons,
+                                ViewerUiText::FolderCloseIconsMark,
+                                "Show minimize icon",
+                            );
+                            spawn_hud_toggle(
+                                display,
+                                ViewerUiButton::ToggleFolderBackgrounds,
+                                ViewerUiText::FolderBackgroundsMark,
+                                "Show background",
+                            );
+                        });
                 });
         });
 }
@@ -146,18 +157,8 @@ pub fn handle_folder_buttons(
 
 pub fn update_folder_text(controls: Res<FolderControls>, mut text_query: UiTextQuery) {
     for (mut text, text_kind) in &mut text_query {
-        match *text_kind {
-            ViewerUiText::FolderSummary => {
-                **text = folder_summary(controls.folder_count, controls.open_count);
-            }
-            ViewerUiText::FolderTagsMark => **text = check_mark(controls.display.tags),
-            ViewerUiText::FolderCloseIconsMark => {
-                **text = check_mark(controls.display.close_icons);
-            }
-            ViewerUiText::FolderBackgroundsMark => {
-                **text = check_mark(controls.display.backgrounds);
-            }
-            _ => {}
+        if matches!(text_kind, ViewerUiText::FolderSummary) {
+            **text = folder_summary(controls.folder_count, controls.open_count);
         }
     }
 }
@@ -182,30 +183,17 @@ pub fn update_folder_panels(controls: Res<FolderControls>, mut panel_query: UiPa
 
 pub fn update_folder_button_colors(
     controls: Res<FolderControls>,
-    mut button_query: UiButtonColorQuery,
+    mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
 ) {
-    for (button, interaction, color) in &mut button_query {
-        match button {
-            ViewerUiButton::ToggleFolderPill => set_header_color(color, interaction),
-            ViewerUiButton::OpenAllFolders | ViewerUiButton::CloseAllFolders => {
-                set_button_color(color, false, interaction)
-            }
-            ViewerUiButton::ToggleFolderTags => {
-                set_button_color(color, controls.display.tags, interaction)
-            }
-            ViewerUiButton::ToggleFolderCloseIcons => {
-                set_button_color(color, controls.display.close_icons, interaction)
-            }
-            ViewerUiButton::ToggleFolderBackgrounds => {
-                set_button_color(color, controls.display.backgrounds, interaction)
-            }
-            _ => {}
-        }
+    for (mark, toggle) in &mut toggles {
+        let on = match mark {
+            ViewerUiText::FolderTagsMark => controls.display.tags,
+            ViewerUiText::FolderCloseIconsMark => controls.display.close_icons,
+            ViewerUiText::FolderBackgroundsMark => controls.display.backgrounds,
+            _ => continue,
+        };
+        toggle.map_unchanged(|toggle| &mut toggle.on).set_if_neq(on);
     }
-}
-
-fn check_mark(checked: bool) -> String {
-    if checked { "X" } else { "" }.to_owned()
 }
 
 fn folder_summary(folder_count: usize, open_count: usize) -> String {

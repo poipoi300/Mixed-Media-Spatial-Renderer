@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 
-const WHEEL_LINE_PIXELS: f32 = 28.0;
+pub(crate) const WHEEL_LINE_PIXELS: f32 = 28.0;
 
 /// The top-right pill column, kept above the axis gizmo.
 #[derive(Component)]

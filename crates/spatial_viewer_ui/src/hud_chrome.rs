@@ -5,14 +5,14 @@ use bevy::window::PrimaryWindow;
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, CapLed, Chassis, Corner,
-    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudLayoutSystems, HudTheme,
-    LabelInk, LampTone, StatusLamp, TextRole,
+    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudKey, HudKeyLabel,
+    HudLayoutSystems, HudTheme, HudToggle, LabelInk, LampTone, StatusLamp, TextRole,
 };
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, ControlPanelState, EditControls,
     ExperimentalSettings, FolderControls, NavigationSettings, PauseMenuState, PerformanceMetrics,
-    SearchControls, ViewerUiButton, ViewerUiPanel,
+    SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -66,6 +66,93 @@ impl HudInk {
             source: Ink::Readout,
         }
     }
+}
+
+pub(crate) fn spawn_hud_text(
+    parent: &mut ChildSpawnerCommands,
+    marker: impl Bundle,
+    role: TextRole,
+    ink: LabelInk,
+) {
+    parent.spawn((
+        Text::default(),
+        TextColor::default(),
+        HudInk::new(role, ink),
+        marker,
+    ));
+}
+
+pub(crate) fn spawn_hud_key(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    label: &str,
+    key: HudKey,
+) -> Entity {
+    parent
+        .spawn((
+            Button,
+            Node {
+                min_height: Val::Px(26.0),
+                padding: UiRect::horizontal(Val::Px(10.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            action,
+            key,
+        ))
+        .with_child((Text::new(label), HudKeyLabel))
+        .id()
+}
+
+pub(crate) fn spawn_hud_key_row(
+    parent: &mut ChildSpawnerCommands,
+    actions: &[(ViewerUiButton, &str)],
+) {
+    parent
+        .spawn(Node {
+            column_gap: Val::Px(5.0),
+            ..default()
+        })
+        .with_children(|row| {
+            for &(action, label) in actions {
+                spawn_hud_key(row, action, label, HudKey::raised());
+            }
+        });
+}
+
+pub(crate) fn spawn_hud_toggle(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    mark: ViewerUiText,
+    label: &str,
+) {
+    parent
+        .spawn(Node {
+            min_height: Val::Px(24.0),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(7.0),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(28.0),
+                    height: Val::Px(18.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                HudToggle::default(),
+                action,
+                mark,
+            ));
+            row.spawn((
+                Text::new(label),
+                TextColor::default(),
+                HudInk::new(TextRole::Body, LabelInk::Primary),
+            ));
+        });
 }
 
 fn style_ink(

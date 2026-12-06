@@ -20,23 +20,37 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use bevy::ecs::message::MessageCursor;
+use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
+use bevy::window::PrimaryWindow;
 
-use spatial_api::{ControlPanel, ControlValue, ControlValues, ControlWidget, LocalActionKind};
-
-use crate::{
-    button_color, display_if, expanded_panel, header_button_color, pill_node, set_button_color,
-    set_header_color, spawn_button_row, spawn_pill_button, spawn_text, spawn_title,
-    truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText, PILL_BUTTON_RADIUS,
+use spatial_api::{
+    ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget, LocalActionKind,
+    PanelLayoutHint, WidgetAccent,
 };
+
+use crate::hud_frame::{
+    hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HudRightColumn, HUD_GAP, HUD_INSET,
+    WHEEL_LINE_PIXELS,
+};
+use crate::hud_style::{
+    set_slider_fraction, DotMatrix, EngravedLabel, HudFonts, HudKey, HudSegmented, HudTheme,
+    HudToggle,
+};
+use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+
+mod view;
+
+pub(crate) use view::spawn_control_panel_pill;
+pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 
 /// Option rows the dropdown menu can show at once.
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = 9;
 const CONTROL_FILTER_MAX_CHARS: usize = 24;
 const CONTROL_TEXT_MAX_CHARS: usize = 64;
-/// Indent per group nesting level, in pixels.
-const GROUP_INDENT: f32 = 10.0;
 /// Slice depth granularity and cap, in coordinate cells (multiples of the
 /// projection's coordinate spacing).
 const CONTROL_SLICE_STEP_CELLS: f32 = 0.5;
@@ -44,6 +58,13 @@ const CONTROL_SLICE_MAX_CELLS: f32 = 24.0;
 /// Stat lines the pill reserves room for, so the widgets below never move as
 /// a server's numbers change.
 const CONTROL_STAT_LINES: usize = 6;
+/// Width of the panel while collapsed to its header.
+const PILL_COLLAPSED_WIDTH: f32 = 250.0;
+/// Width of the open panel for a flat list of widgets.
+const PILL_NARROW_WIDTH: f32 = 360.0;
+/// Width of the open panel when it holds section bays or the server asks
+/// for a wide layout: room for two trays side by side.
+const PILL_WIDE_WIDTH: f32 = 740.0;
 
 /// What a rebuilt widget's button does when pressed. Carries the control id
 /// rather than an index, so a rebuild cannot leave a stale row pointing at a
@@ -52,7 +73,7 @@ const CONTROL_STAT_LINES: usize = 6;
 pub enum ControlAction {
     /// A button widget: submit, with this control named as the activated one.
     Activate,
-    /// A select or segmented widget: open or close its option dropdown.
+    /// A select widget: open or close its option dropdown.
     ToggleDropdown,
     ToggleBool,
     SliderDrag,
@@ -60,6 +81,12 @@ pub enum ControlAction {
     ToggleGroup,
     /// A client-side draft action executed without hitting the server.
     LocalAction,
+    /// A segment of a segmented widget: pick the option at this index in
+    /// the current panel, which may have renamed it since the key spawned.
+    SelectOption(usize),
+    /// Drop the unapplied edits of the submit scope named by the button's
+    /// control id.
+    DiscardScope,
 }
 
 /// A button belonging to a server-described widget.
@@ -79,6 +106,28 @@ pub enum ControlTextRole {
     Mark,
     /// The server's secondary line.
     Detail,
+    /// The label as an uppercase heading.
+    Heading,
+    /// A text field's fixed prefix.
+    Prefix,
+    /// A text field's placeholder, shown while it is empty.
+    Placeholder,
+    /// A slider's unit.
+    Unit,
+    /// A meter's value text.
+    MeterValue,
+    /// A meter's segment labels.
+    MeterLegend,
+    /// The label of a segmented widget's option, by index.
+    OptionLabel(usize),
+    /// A local action's key caption: its icon glyph or label.
+    ActionCaption,
+    /// A section's badge; the id is the section's.
+    SectionBadge,
+    /// A section's rejection; the id is the section's.
+    SectionError,
+    /// How many edits a section's scope holds; the id is the section's.
+    StagedCount,
 }
 
 #[derive(Component, Debug, Clone)]
@@ -91,8 +140,20 @@ pub struct ControlWidgetText {
 pub enum ControlWidgetPanelRole {
     /// A group's children, hidden while the group is collapsed.
     GroupChildren,
-    /// A slider's filled portion.
+    /// A slider's dot-matrix display.
     SliderFill,
+    /// A widget's secondary line, hidden while empty.
+    Detail,
+    /// A segmented widget's track.
+    SegmentedTrack,
+    /// A meter's dot-matrix display.
+    MeterDisplay,
+    /// A section's badge, hidden while it has none; the id is the section's.
+    SectionBadge,
+    /// A section's rejection line; the id is the section's.
+    SectionError,
+    /// A section's staged-edits strip; the id is the section's.
+    SectionStaged,
 }
 
 #[derive(Component, Debug, Clone)]
@@ -632,6 +693,13 @@ impl ControlPanelState {
     /// legacy controls, `Some(action)` for a named section/group scope).
     pub fn discard_scope(&mut self, scope: Option<&str>) {
         self.drafts.remove(&scope.map(str::to_owned));
+        // Text being typed into the scope is an edit too: the field goes
+        // back to the value it holds without it.
+        if let Some(control_id) = self.focused_text_id() {
+            if self.effective_scope(control_id).as_deref() == scope {
+                self.clear_focus();
+            }
+        }
         self.sync_effective_values();
     }
 
@@ -686,6 +754,27 @@ impl ControlPanelState {
 
     pub fn value(&self, control_id: &str) -> Option<&ControlValue> {
         self.values.get(control_id)
+    }
+
+    /// How many edits wait for the named submit scope's action: its drafts,
+    /// plus text being typed into one of its fields. A slider being dragged
+    /// is still producing its value, so it counts once released.
+    pub fn staged_count(&self, scope: &str) -> usize {
+        let drafts = self.drafts.get(&Some(scope.to_owned()));
+        let dragging = self.dragging_slider.as_deref();
+        let settled = drafts.map_or(0, |entries| {
+            entries
+                .keys()
+                .filter(|id| Some(id.as_str()) != dragging)
+                .count()
+        });
+        let typing = self.focused_text_id().is_some_and(|id| {
+            self.effective_scope(id).as_deref() == Some(scope)
+                && !drafts.is_some_and(|entries| entries.contains_key(id))
+                && self.values.get(id).map(ControlValue::as_text).as_deref()
+                    != Some(self.text_buffer.as_str())
+        });
+        settled + usize::from(typing)
     }
 
     /// Whether this control has an edit that has not been sent yet.
@@ -1218,6 +1307,100 @@ pub(crate) fn control_widget_mark(state: &ControlPanelState, control_id: &str) -
     }
 }
 
+/// A section anywhere in the panel's widget tree, by id.
+fn find_section<'a>(widgets: &'a [ControlWidget], section_id: &str) -> Option<&'a ControlSection> {
+    widgets.iter().find_map(|widget| match widget {
+        ControlWidget::Sections { sections, .. } => sections.iter().find_map(|section| {
+            if section.id == section_id {
+                Some(section)
+            } else {
+                find_section(&section.children, section_id)
+            }
+        }),
+        ControlWidget::Group { children, .. }
+        | ControlWidget::Row { children, .. }
+        | ControlWidget::Grid { children, .. } => find_section(children, section_id),
+        _ => None,
+    })
+}
+
+/// The text a widget's text node shows in `role`. Section roles take a
+/// section id.
+pub(crate) fn control_widget_text(
+    state: &ControlPanelState,
+    control_id: &str,
+    role: ControlTextRole,
+) -> String {
+    let widget = || state.panel.find(control_id);
+    let section = || find_section(&state.panel.widgets, control_id);
+    match role {
+        ControlTextRole::Label => control_widget_label(state, control_id),
+        ControlTextRole::Value => control_widget_value(state, control_id),
+        ControlTextRole::Mark => control_widget_mark(state, control_id),
+        ControlTextRole::Detail => control_widget_detail(state, control_id),
+        ControlTextRole::Heading => control_widget_label(state, control_id).to_uppercase(),
+        ControlTextRole::Prefix => match widget() {
+            Some(ControlWidget::Text {
+                prefix: Some(prefix),
+                ..
+            }) => prefix.clone(),
+            _ => String::new(),
+        },
+        ControlTextRole::Placeholder => match widget() {
+            Some(ControlWidget::Text {
+                placeholder: Some(placeholder),
+                ..
+            }) if state.display_value(control_id).is_empty() => truncate_ui_label(placeholder, 24),
+            _ => String::new(),
+        },
+        ControlTextRole::Unit => match widget() {
+            Some(ControlWidget::Slider {
+                unit: Some(unit), ..
+            }) => unit.clone(),
+            _ => String::new(),
+        },
+        ControlTextRole::MeterValue => match widget() {
+            Some(ControlWidget::Meter {
+                value_text: Some(value),
+                ..
+            }) => value.clone(),
+            _ => String::new(),
+        },
+        ControlTextRole::MeterLegend => match widget() {
+            Some(ControlWidget::Meter { segments, .. }) => segments
+                .iter()
+                .map(|segment| segment.label.as_str())
+                .collect::<Vec<_>>()
+                .join("   "),
+            _ => String::new(),
+        },
+        ControlTextRole::OptionLabel(index) => match widget() {
+            Some(ControlWidget::Segmented { options, .. }) => options
+                .get(index)
+                .map(|option| truncate_ui_label(&option.label, 16))
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
+        ControlTextRole::ActionCaption => match widget() {
+            Some(ControlWidget::LocalAction { icon, label, .. }) => {
+                view::action_caption(icon.as_deref(), label)
+            }
+            _ => control_widget_label(state, control_id),
+        },
+        ControlTextRole::SectionBadge => section()
+            .and_then(|section| section.badge.clone())
+            .unwrap_or_default(),
+        ControlTextRole::SectionError => section()
+            .and_then(|section| section.error.as_deref())
+            .map(|error| truncate_ui_label(error, 60))
+            .unwrap_or_default(),
+        ControlTextRole::StagedCount => section()
+            .and_then(|section| section.submit_action.as_deref())
+            .map(|scope| format!("{} staged", state.staged_count(scope)).to_uppercase())
+            .unwrap_or_default(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Systems
 // ---------------------------------------------------------------------------
@@ -1247,26 +1430,8 @@ type WidgetSliderQuery<'w, 's> = Query<
         &'static Interaction,
         &'static ControlWidgetButton,
         Option<&'static RelativeCursorPosition>,
-    ),
-    With<Button>,
->;
-type ShellButtonColorQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static ViewerUiButton,
-        &'static Interaction,
-        &'static mut BackgroundColor,
-    ),
-    (With<Button>, Without<ControlWidgetButton>),
->;
-type WidgetButtonColorQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static ControlWidgetButton,
-        &'static Interaction,
-        &'static mut BackgroundColor,
+        Option<&'static ComputedNode>,
+        Option<&'static DotMatrix>,
     ),
     With<Button>,
 >;
@@ -1281,14 +1446,25 @@ pub fn handle_control_buttons(
     // A slider follows the held cursor rather than discrete presses, so it is
     // read before the press-driven buttons below.
     if mouse_buttons.pressed(MouseButton::Left) {
-        for (interaction, button, cursor_position) in &slider_query {
+        for (interaction, button, cursor_position, node, display) in &slider_query {
             if *interaction != Interaction::Pressed || button.action != ControlAction::SliderDrag {
                 continue;
             }
             let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
                 continue;
             };
-            state.drag_slider(&button.control_id, position.x);
+            // Bevy centers the normalized position: -0.5 is the left edge.
+            let fraction = position.x + 0.5;
+            // A dot-matrix display maps the pointer through its LED grid, so
+            // the needle lands under the cursor.
+            let fraction = match (node, display) {
+                (Some(node), Some(display)) => {
+                    let width = node.size().x * node.inverse_scale_factor();
+                    display.fraction_at(width, fraction * width)
+                }
+                _ => fraction,
+            };
+            state.drag_slider(&button.control_id, fraction);
         }
     } else {
         state.release_slider();
@@ -1319,7 +1495,7 @@ pub fn handle_control_buttons(
             continue;
         }
         let control_id = button.control_id.clone();
-        match button.action {
+        match &button.action {
             ControlAction::Activate => state.submit(Some(control_id)),
             ControlAction::ToggleDropdown => state.toggle_dropdown(&control_id),
             ControlAction::ToggleGroup => state.toggle_group(&control_id),
@@ -1329,6 +1505,18 @@ pub fn handle_control_buttons(
                 state.set_value(&control_id, ControlValue::Bool(toggled));
             }
             ControlAction::LocalAction => state.apply_local_action(&control_id),
+            ControlAction::SelectOption(index) => {
+                let value = match state.panel().find(&control_id) {
+                    Some(ControlWidget::Segmented { options, .. }) => {
+                        options.get(*index).map(|option| option.value.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    state.set_value(&control_id, ControlValue::Text(value));
+                }
+            }
+            ControlAction::DiscardScope => state.discard_scope(Some(&control_id)),
             // Handled above, against the held cursor rather than a press.
             ControlAction::SliderDrag => {}
         }
@@ -1419,663 +1607,448 @@ pub fn rebuild_control_widgets(
     commands.entity(root).despawn_related::<Children>();
     commands.entity(root).with_children(|parent| {
         for widget in &widgets {
-            spawn_widget(parent, widget, 0);
+            view::spawn_widget(parent, widget, 0, WidgetAccent::None);
         }
     });
 }
 
-pub fn update_control_text(
-    state: Res<ControlPanelState>,
-    mut shell_text: Query<(&mut Text, &ViewerUiText), Without<ControlWidgetText>>,
-    mut widget_text: Query<(&mut Text, &ControlWidgetText)>,
-) {
-    for (mut text, text_kind) in &mut shell_text {
-        match text_kind {
-            ViewerUiText::ControlPanelSummary => **text = control_summary_text(&state),
-            ViewerUiText::ControlPanelStats => **text = control_stats_text(&state),
-            ViewerUiText::ControlDropdownTitle => **text = control_dropdown_title(&state),
-            ViewerUiText::ControlDropdownOption(row_index) => {
-                **text = control_dropdown_option_label(&state, *row_index);
-            }
-            _ => {}
-        }
-    }
-    for (mut text, widget) in &mut widget_text {
-        **text = match widget.role {
-            ControlTextRole::Label => control_widget_label(&state, &widget.control_id),
-            ControlTextRole::Value => control_widget_value(&state, &widget.control_id),
-            ControlTextRole::Mark => control_widget_mark(&state, &widget.control_id),
-            ControlTextRole::Detail => control_widget_detail(&state, &widget.control_id),
-        };
+/// Replace a text's content only when it differs, so unchanged text is not
+/// laid out again.
+fn set_text(text: &mut Mut<Text>, value: String) {
+    if text.0 != value {
+        text.0 = value;
     }
 }
 
+/// Fills in the panel's text and keeps its inks in step with the theme.
+pub fn update_control_text(
+    state: Res<ControlPanelState>,
+    theme: Option<Res<HudTheme>>,
+    fonts: Option<Res<HudFonts>>,
+    mut shell_text: Query<(&mut Text, &ViewerUiText), Without<ControlWidgetText>>,
+    mut widget_text: Query<(&mut Text, &ControlWidgetText)>,
+    mut inks: Query<(Ref<PanelInk>, &mut TextFont, &mut TextColor)>,
+    mut headings: Query<(&SectionHeading, &mut EngravedLabel)>,
+) {
+    for (mut text, text_kind) in &mut shell_text {
+        let value = match text_kind {
+            ViewerUiText::ControlPanelSummary => control_summary_text(&state),
+            ViewerUiText::ControlPanelStats => control_stats_text(&state),
+            ViewerUiText::ControlDropdownTitle => control_dropdown_title(&state),
+            ViewerUiText::ControlDropdownOption(row_index) => {
+                control_dropdown_option_label(&state, *row_index)
+            }
+            _ => continue,
+        };
+        set_text(&mut text, value);
+    }
+    for (mut text, widget) in &mut widget_text {
+        set_text(
+            &mut text,
+            control_widget_text(&state, &widget.control_id, widget.role),
+        );
+    }
+    for (heading, mut label) in &mut headings {
+        if let Some(section) = find_section(&state.panel.widgets, &heading.0) {
+            if label.text != section.label {
+                label.text = section.label.clone();
+            }
+        }
+    }
+    let (Some(theme), Some(fonts)) = (theme, fonts) else {
+        return;
+    };
+    for (ink, mut font, mut color) in &mut inks {
+        if theme.is_changed() || ink.is_added() || ink.is_changed() {
+            let (next_font, next_color) = ink.style(&theme, &fonts);
+            font.set_if_neq(next_font);
+            color.set_if_neq(next_color);
+        }
+    }
+}
+
+/// A node's laid-out rectangle in logical pixels.
+fn logical_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
+    let scale = node.inverse_scale_factor();
+    Rect::from_center_size(transform.translation * scale, node.size() * scale)
+}
+
+/// Assign `value` only when it differs, so an unchanged node is not marked
+/// for layout.
+fn set_if_differs<T: PartialEq>(field: &mut T, value: T) {
+    if *field != value {
+        *field = value;
+    }
+}
+
+/// Whether the open panel should be wide enough for side-by-side trays.
+fn panel_is_wide(panel: &ControlPanel) -> bool {
+    panel.layout_hint == PanelLayoutHint::Wide
+        || panel
+            .widgets
+            .iter()
+            .any(|widget| matches!(widget, ControlWidget::Sections { .. }))
+}
+
+/// Index of the selected option of a segmented widget.
+fn selected_option(state: &ControlPanelState, control_id: &str) -> Option<usize> {
+    let Some(ControlWidget::Segmented { options, .. }) = state.panel.find(control_id) else {
+        return None;
+    };
+    let value = state.values.get(control_id).map(ControlValue::as_text)?;
+    options.iter().position(|option| option.value == value)
+}
+
+type ShellPanelQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Node,
+        &'static ViewerUiPanel,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+    ),
+    Without<ControlWidgetPanel>,
+>;
+type WidgetPanelQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Node,
+        &'static ControlWidgetPanel,
+        Option<&'static mut DotMatrix>,
+        Option<&'static mut HudSegmented>,
+    ),
+>;
+type AnchorQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ControlWidgetButton,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+    ),
+>;
+type FillQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Ref<'static, PanelFill>,
+        &'static mut BackgroundColor,
+        &'static mut BorderColor,
+    ),
+>;
+
+/// What the open panel may cover: its width, and the height of its
+/// scrolling body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PanelRoom {
+    pub width: f32,
+    pub body_height: f32,
+}
+
+/// The room a panel whose top-left corner sits at `pill.min` has in a
+/// window of `window` logical pixels: up to the right-hand `column` or the
+/// gizmo, whichever it would reach first, less `trailing` for what follows
+/// it in its row, and down to just above the dock.
+pub(crate) fn panel_room(
+    window: Vec2,
+    pill: Rect,
+    column: Option<Rect>,
+    trailing: f32,
+) -> PanelRoom {
+    let frame = hud_safe_frame(window);
+    let bottom = hud_dock_rect(window).min.y - HUD_GAP;
+    let mut right = frame.max.x - HUD_INSET;
+    for obstacle in column.into_iter().chain(hud_gizmo_rect(window)) {
+        let beside = obstacle.min.y < bottom && obstacle.max.y > pill.min.y;
+        if beside && !obstacle.is_empty() && obstacle.min.x > pill.min.x {
+            right = right.min(obstacle.min.x - HUD_GAP);
+        }
+    }
+    PanelRoom {
+        width: (right - pill.min.x - trailing).max(0.0),
+        body_height: (bottom - view::PILL_PADDING_Y - pill.min.y - view::PILL_BODY_TOP).max(0.0),
+    }
+}
+
+/// The window, the right-hand column and the panel body's scroll, which
+/// fit the open panel between the HUD's other elements.
+#[derive(SystemParam)]
+pub struct PanelFit<'w, 's> {
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    wheel: Option<Res<'w, Messages<MouseWheel>>>,
+    wheel_cursor: Local<'s, MessageCursor<MouseWheel>>,
+    columns:
+        Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HudRightColumn>>,
+    bodies: Query<
+        'w,
+        's,
+        (
+            &'static mut ScrollPosition,
+            &'static RelativeCursorPosition,
+            &'static ComputedNode,
+        ),
+        With<ControlPanelBody>,
+    >,
+}
+
+impl PanelFit<'_, '_> {
+    /// The room a panel at `pill` has, once the window is known.
+    fn room(&self, pill: Rect, trailing: f32) -> Option<PanelRoom> {
+        let window = self.windows.single().ok()?.resolution.size();
+        let column = self
+            .columns
+            .iter()
+            .map(|(node, transform)| logical_rect(node, transform))
+            .next();
+        Some(panel_room(window, pill, column, trailing))
+    }
+
+    /// Scroll the body with the wheel while the pointer is over it, as the
+    /// right-hand column does, and keep it within its content.
+    fn scroll(&mut self, active: bool) {
+        let pixels: f32 = match &self.wheel {
+            Some(messages) => self
+                .wheel_cursor
+                .read(messages)
+                .map(|event| match event.unit {
+                    MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
+                    MouseScrollUnit::Pixel => event.y,
+                })
+                .sum(),
+            None => 0.0,
+        };
+        for (mut scroll, cursor, computed) in &mut self.bodies {
+            let scale = computed.inverse_scale_factor();
+            let max_scroll = ((computed.content_size.y - computed.size().y) * scale).max(0.0);
+            let delta = if active && cursor.cursor_over() {
+                pixels
+            } else {
+                0.0
+            };
+            let y = (scroll.y - delta).clamp(0.0, max_scroll);
+            if scroll.y != y {
+                scroll.y = y;
+            }
+        }
+    }
+}
+
+/// Shows, hides and sizes the panel's parts, and brings displays and
+/// segmented tracks in step with the panel state.
 pub fn update_control_panels(
     state: Res<ControlPanelState>,
-    mut shell_panels: Query<(&mut Node, &ViewerUiPanel), Without<ControlWidgetPanel>>,
-    mut widget_panels: Query<(&mut Node, &ControlWidgetPanel)>,
+    theme: Option<Res<HudTheme>>,
+    mut shell_panels: ShellPanelQuery,
+    mut widget_panels: WidgetPanelQuery,
+    anchors: AnchorQuery,
+    mut fills: FillQuery,
+    mut fit: PanelFit,
 ) {
-    for (mut node, panel) in &mut shell_panels {
+    let pill_rect = shell_panels
+        .iter()
+        .find(|(_, panel, ..)| matches!(panel, ViewerUiPanel::ControlPanelPill))
+        .map(|(_, _, node, transform)| logical_rect(node, transform));
+    // The edit pill shares the panel's row, so the panel leaves it room.
+    let trailing = shell_panels
+        .iter()
+        .find(|(node, panel, ..)| {
+            matches!(panel, ViewerUiPanel::EditPill) && node.display != Display::None
+        })
+        .map_or(0.0, |(_, _, computed, _)| {
+            computed.size().x * computed.inverse_scale_factor() + HUD_GAP
+        });
+    let room = pill_rect.and_then(|pill| fit.room(pill, trailing));
+    let anchor_rect = state.open_dropdown_id().and_then(|open| {
+        anchors
+            .iter()
+            .find(|(button, ..)| {
+                button.control_id == open && button.action == ControlAction::ToggleDropdown
+            })
+            .map(|(_, node, transform)| logical_rect(node, transform))
+    });
+    for (mut node, panel, ..) in &mut shell_panels {
         match panel {
             ViewerUiPanel::ControlPanelPill => {
-                node.width = if state.pill_expanded {
-                    Val::Px(300.0)
+                let wanted = if !state.pill_expanded {
+                    PILL_COLLAPSED_WIDTH
+                } else if panel_is_wide(&state.panel) {
+                    PILL_WIDE_WIDTH
                 } else {
-                    Val::Px(218.0)
+                    PILL_NARROW_WIDTH
                 };
+                let width = room.map_or(wanted, |room| room.width.min(wanted));
+                set_if_differs(&mut node.width, Val::Px(width));
             }
-            ViewerUiPanel::ControlPanelExpanded => node.display = display_if(state.pill_expanded),
+            ViewerUiPanel::ControlPanelExpanded => {
+                set_if_differs(&mut node.display, display_if(state.pill_expanded));
+                let max_height = room.map_or(Val::Auto, |room| Val::Px(room.body_height));
+                set_if_differs(&mut node.max_height, max_height);
+            }
             ViewerUiPanel::ControlDropdown => {
-                node.display = display_if(state.pill_expanded && state.dropdown_active());
+                let open = state.pill_expanded && state.dropdown_active();
+                set_if_differs(&mut node.display, display_if(open));
+                // Float under the control that opened it.
+                if let (true, Some(pill), Some(anchor)) = (open, pill_rect, anchor_rect) {
+                    set_if_differs(&mut node.left, Val::Px(anchor.min.x - pill.min.x));
+                    set_if_differs(
+                        &mut node.top,
+                        Val::Px(anchor.max.y - pill.min.y + view::DROPDOWN_GAP),
+                    );
+                    set_if_differs(
+                        &mut node.width,
+                        Val::Px(anchor.width().max(view::DROPDOWN_MIN_WIDTH)),
+                    );
+                }
             }
             ViewerUiPanel::ControlDropdownOption(row_index) => {
-                node.display = display_if(
-                    state.pill_expanded
-                        && state.dropdown_active()
-                        && state.dropdown_option(*row_index).is_some(),
+                set_if_differs(
+                    &mut node.display,
+                    display_if(
+                        state.pill_expanded
+                            && state.dropdown_active()
+                            && state.dropdown_option(*row_index).is_some(),
+                    ),
                 );
             }
             _ => {}
         }
     }
-    for (mut node, panel) in &mut widget_panels {
+    for (mut node, panel, display, group) in &mut widget_panels {
+        let id = panel.control_id.as_str();
+        let section = || find_section(&state.panel.widgets, id);
         match panel.role {
             ControlWidgetPanelRole::GroupChildren => {
-                node.display = display_if(!state.group_collapsed(&panel.control_id));
+                set_if_differs(&mut node.display, display_if(!state.group_collapsed(id)));
             }
             ControlWidgetPanelRole::SliderFill => {
-                node.width = Val::Percent(state.slider_percent(&panel.control_id));
+                if let Some(mut display) = display {
+                    set_slider_fraction(&mut display, state.slider_percent(id) / 100.0);
+                }
+            }
+            ControlWidgetPanelRole::Detail => {
+                let shown = match state.panel.find(id) {
+                    Some(ControlWidget::Meter { segments, .. }) => !segments.is_empty(),
+                    Some(widget) => widget.detail().is_some_and(|detail| !detail.is_empty()),
+                    None => false,
+                };
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            ControlWidgetPanelRole::SegmentedTrack => {
+                if let Some(mut group) = group {
+                    let next = HudSegmented {
+                        selected: selected_option(&state, id).unwrap_or(group.selected),
+                        disabled: state.panel.find(id).is_some_and(ControlWidget::disabled),
+                        ..*group
+                    };
+                    group.set_if_neq(next);
+                }
+            }
+            ControlWidgetPanelRole::MeterDisplay => {
+                if let (Some(mut display), Some(ControlWidget::Meter { segments, .. })) =
+                    (display, state.panel.find(id))
+                {
+                    display.set_if_neq(view::meter_display(segments));
+                }
+            }
+            ControlWidgetPanelRole::SectionBadge => {
+                let shown = section()
+                    .and_then(|section| section.badge.as_deref())
+                    .is_some_and(|badge| !badge.is_empty());
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            ControlWidgetPanelRole::SectionError => {
+                let shown = section().is_some_and(|section| section.error.is_some());
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            ControlWidgetPanelRole::SectionStaged => {
+                let shown = section()
+                    .and_then(|section| section.submit_action.as_deref())
+                    .is_some_and(|scope| state.staged_count(scope) > 0);
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+        }
+    }
+    // The dropdown owns the wheel while it is open.
+    fit.scroll(state.pill_expanded && !state.dropdown_active());
+    if let Some(theme) = theme {
+        for (fill, mut background, mut border) in &mut fills {
+            if theme.is_changed() || fill.is_added() {
+                let (fill_color, edge) = fill.colors(&theme);
+                background.set_if_neq(BackgroundColor(fill_color));
+                border.set_if_neq(BorderColor::all(edge));
             }
         }
     }
 }
 
+type WidgetKeyQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ControlWidgetButton,
+        Option<&'static mut HudKey>,
+        Option<&'static mut HudToggle>,
+        Option<&'static mut Outline>,
+    ),
+>;
+
+/// Brings each key's, toggle's and text well's look in step with the panel
+/// state: an open select glows, a toggle shows its value, a focused field
+/// takes the focus ring, and disabled controls dim. Hover and press come
+/// from Bevy's `Interaction` through the HUD style systems.
 pub fn update_control_button_colors(
     state: Res<ControlPanelState>,
-    mut shell_buttons: ShellButtonColorQuery,
-    mut widget_buttons: WidgetButtonColorQuery,
+    theme: Option<Res<HudTheme>>,
+    mut shell_keys: Query<(&ViewerUiButton, &mut HudKey), Without<ControlWidgetButton>>,
+    mut widget_keys: WidgetKeyQuery,
 ) {
-    for (button, interaction, color) in &mut shell_buttons {
-        match button {
-            ViewerUiButton::ToggleControlPanelPill => set_header_color(color, interaction),
-            ViewerUiButton::SelectControlDropdownOption(row_index) => {
-                let selected = state
-                    .dropdown_option(*row_index)
-                    .zip(state.open_dropdown_id().and_then(|id| state.values.get(id)))
-                    .is_some_and(|(option, value)| option.value == value.as_text());
-                set_button_color(color, selected, interaction);
-            }
-            ViewerUiButton::SliceDepthLower | ViewerUiButton::SliceDepthHigher => {
-                set_button_color(color, false, interaction);
-            }
-            _ => {}
+    for (button, mut key) in &mut shell_keys {
+        if let ViewerUiButton::SelectControlDropdownOption(row_index) = button {
+            let selected = state
+                .dropdown_option(*row_index)
+                .zip(state.open_dropdown_id().and_then(|id| state.values.get(id)))
+                .is_some_and(|(option, value)| option.value == value.as_text());
+            let next = key.with_selected(selected);
+            key.set_if_neq(next);
         }
     }
-    for (button, interaction, mut color) in &mut widget_buttons {
-        if state
-            .panel()
-            .find(&button.control_id)
-            .is_some_and(ControlWidget::disabled)
-        {
-            *color = crate::disabled_button_color().into();
-            continue;
+    for (button, key, toggle, outline) in &mut widget_keys {
+        let id = button.control_id.as_str();
+        let disabled = state.panel().find(id).is_some_and(ControlWidget::disabled);
+        if let Some(mut key) = key {
+            let next = match button.action {
+                // Segments take their selection from their track.
+                ControlAction::SelectOption(_) => *key,
+                ControlAction::ToggleDropdown => key
+                    .with_selected(state.open_dropdown_id() == Some(id))
+                    .with_disabled(disabled),
+                _ => key.with_disabled(disabled),
+            };
+            key.set_if_neq(next);
         }
-        let active = match button.action {
-            ControlAction::ToggleDropdown => state.open_dropdown_id() == Some(&button.control_id),
-            ControlAction::FocusText => state.focused_text_id() == Some(&button.control_id),
-            ControlAction::ToggleBool => state
-                .value(&button.control_id)
-                .is_some_and(ControlValue::as_bool),
-            ControlAction::Activate
-            | ControlAction::SliderDrag
-            | ControlAction::ToggleGroup
-            | ControlAction::LocalAction => false,
-        };
-        set_button_color(color, active, interaction);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Spawning
-// ---------------------------------------------------------------------------
-
-/// The panel pill: a static shell whose widget root is filled from the
-/// server's schema by [`rebuild_control_widgets`].
-pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn(pill_node(218.0, ViewerUiPanel::ControlPanelPill))
-        .with_children(|pill| {
-            spawn_pill_button(
-                pill,
-                ViewerUiButton::ToggleControlPanelPill,
-                ViewerUiText::ControlPanelSummary,
-                13.0,
-            );
-            pill.spawn(expanded_panel(ViewerUiPanel::ControlPanelExpanded))
-                .with_children(|expanded| {
-                    spawn_title(expanded, "View");
-                    spawn_text(expanded, ViewerUiText::ControlPanelStats);
-                    expanded.spawn((
-                        Node {
-                            width: Val::Percent(100.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(6.0),
-                            ..default()
-                        },
-                        ControlWidgetRoot,
-                    ));
-                    spawn_title(expanded, "Slice depth");
-                    spawn_button_row(
-                        expanded,
-                        &[
-                            (ViewerUiButton::SliceDepthLower, "Slice -"),
-                            (ViewerUiButton::SliceDepthHigher, "Slice +"),
-                        ],
-                    );
-                    spawn_control_dropdown_menu(expanded);
-                });
-        });
-}
-
-fn spawn_control_dropdown_menu(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn((
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                padding: UiRect::axes(Val::Px(6.0), Val::Px(7.0)),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.70, 0.76, 0.84, 0.42)),
-            BackgroundColor(Color::srgba(0.045, 0.052, 0.068, 0.94)),
-            ViewerUiPanel::ControlDropdown,
-            Interaction::default(),
-            FocusPolicy::Block,
-        ))
-        .with_children(|dropdown| {
-            spawn_text(dropdown, ViewerUiText::ControlDropdownTitle);
-            for row_index in 0..CONTROL_DROPDOWN_VISIBLE_OPTIONS {
-                spawn_control_option_button(dropdown, row_index);
-            }
-        });
-}
-
-fn spawn_control_option_button(parent: &mut ChildSpawnerCommands, row_index: usize) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                min_height: Val::Px(28.0),
-                padding: UiRect::horizontal(Val::Px(9.0)),
-                justify_content: JustifyContent::FlexStart,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
-            BackgroundColor(button_color(false, false)),
-            ViewerUiButton::SelectControlDropdownOption(row_index),
-            ViewerUiPanel::ControlDropdownOption(row_index),
-        ))
-        .with_child((
-            Text::new(""),
-            TextFont {
-                font_size: 11.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.90, 0.93, 0.97)),
-            ViewerUiText::ControlDropdownOption(row_index),
-        ));
-}
-
-fn spawn_widget(parent: &mut ChildSpawnerCommands, widget: &ControlWidget, depth: usize) {
-    match widget {
-        ControlWidget::Sections { sections, .. } => {
-            for section in sections {
-                for child in &section.children {
-                    spawn_widget(parent, child, depth);
-                }
-            }
+        if let Some(mut toggle) = toggle {
+            let next = HudToggle {
+                on: state.value(id).is_some_and(ControlValue::as_bool),
+                disabled,
+                ..*toggle
+            };
+            toggle.set_if_neq(next);
         }
-        ControlWidget::Group {
-            id,
-            collapsible,
-            header_widget,
-            children,
-            ..
-        } => {
-            spawn_group(parent, id, *collapsible, children, depth);
-            if let Some(header) = header_widget.as_deref() {
-                spawn_widget(parent, header, depth + 1);
-            }
-        }
-        ControlWidget::Row { children, .. } | ControlWidget::Grid { children, .. } => {
-            for child in children {
-                spawn_widget(parent, child, depth);
-            }
-        }
-        ControlWidget::Select { id, .. } | ControlWidget::Segmented { id, .. } => {
-            spawn_value_row(parent, id, ControlAction::ToggleDropdown, depth)
-        }
-        ControlWidget::Text { id, .. } => {
-            spawn_value_row(parent, id, ControlAction::FocusText, depth)
-        }
-        ControlWidget::Button { id, .. } => {
-            spawn_action_button(parent, id, ControlAction::Activate, depth)
-        }
-        ControlWidget::Toggle { id, .. } => spawn_toggle_row(parent, id, depth),
-        ControlWidget::Slider { id, .. } => spawn_slider_row(parent, id, depth),
-        ControlWidget::LocalAction { id, .. } => {
-            spawn_action_button(parent, id, ControlAction::LocalAction, depth)
-        }
-        ControlWidget::Meter { .. } | ControlWidget::Divider { .. } | ControlWidget::Unknown => {}
-    }
-}
-
-fn spawn_group(
-    parent: &mut ChildSpawnerCommands,
-    group_id: &str,
-    collapsible: bool,
-    children: &[ControlWidget],
-    depth: usize,
-) {
-    parent.spawn(indented_column(depth)).with_children(|group| {
-        spawn_group_header(group, group_id, collapsible);
-        spawn_widget_detail(group, group_id);
-        group
-            .spawn((
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(6.0),
-                    ..default()
+        if let (Some(mut outline), Some(theme)) = (outline, theme.as_deref()) {
+            let focused = state.focused_text_id() == Some(id);
+            let next = Outline {
+                width: Val::Px(if focused { theme.focus.width_px } else { 0.0 }),
+                offset: Val::Px(theme.focus.offset_px),
+                color: if focused {
+                    crate::hud_style::ui_color(theme.focus.ring)
+                } else {
+                    Color::NONE
                 },
-                ControlWidgetPanel {
-                    control_id: group_id.to_owned(),
-                    role: ControlWidgetPanelRole::GroupChildren,
-                },
-            ))
-            .with_children(|body| {
-                for child in children {
-                    spawn_widget(body, child, depth + 1);
-                }
-            });
-    });
-}
-
-fn spawn_group_header(parent: &mut ChildSpawnerCommands, group_id: &str, collapsible: bool) {
-    if !collapsible {
-        parent.spawn((
-            Text::new(""),
-            TextFont {
-                font_size: 14.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.97, 0.99)),
-            ControlWidgetText {
-                control_id: group_id.to_owned(),
-                role: ControlTextRole::Label,
-            },
-        ));
-        return;
-    }
-    parent
-        .spawn((
-            Button,
-            Node {
-                width: Val::Percent(100.0),
-                min_height: Val::Px(26.0),
-                padding: UiRect::horizontal(Val::Px(8.0)),
-                justify_content: JustifyContent::FlexStart,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(8.0),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(header_button_color(false)),
-            ControlWidgetButton {
-                control_id: group_id.to_owned(),
-                action: ControlAction::ToggleGroup,
-            },
-        ))
-        .with_children(|header| {
-            header.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: 14.0,
-                    ..default()
-                },
-                TextColor(Color::srgba(0.72, 0.78, 0.86, 0.9)),
-                ControlWidgetText {
-                    control_id: group_id.to_owned(),
-                    role: ControlTextRole::Mark,
-                },
-            ));
-            header.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: 14.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.96, 0.97, 0.99)),
-                ControlWidgetText {
-                    control_id: group_id.to_owned(),
-                    role: ControlTextRole::Label,
-                },
-            ));
-        });
-}
-
-/// A label beside a button showing the control's value — shared by select
-/// (which opens the dropdown) and text (which takes keyboard focus).
-fn spawn_value_row(
-    parent: &mut ChildSpawnerCommands,
-    control_id: &str,
-    action: ControlAction,
-    depth: usize,
-) {
-    parent
-        .spawn(indented_column(depth))
-        .with_children(|column| {
-            column
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Px(30.0),
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(8.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 12.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.86, 0.90, 0.96)),
-                        Node {
-                            width: Val::Px(74.0),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Label,
-                        },
-                    ));
-                    row.spawn((
-                        Button,
-                        Node {
-                            flex_grow: 1.0,
-                            min_width: Val::Px(0.0),
-                            height: Val::Px(30.0),
-                            padding: UiRect::horizontal(Val::Px(10.0)),
-                            justify_content: JustifyContent::FlexStart,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(Val::Px(1.0)),
-                            overflow: Overflow::clip(),
-                            border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-                            ..default()
-                        },
-                        BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-                        BackgroundColor(button_color(false, false)),
-                        ControlWidgetButton {
-                            control_id: control_id.to_owned(),
-                            action,
-                        },
-                    ))
-                    .with_child((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 11.5,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Value,
-                        },
-                    ));
-                });
-            spawn_widget_detail(column, control_id);
-        });
-}
-
-fn spawn_action_button(
-    parent: &mut ChildSpawnerCommands,
-    control_id: &str,
-    action: ControlAction,
-    depth: usize,
-) {
-    parent
-        .spawn(indented_column(depth))
-        .with_children(|column| {
-            column
-                .spawn((
-                    Button,
-                    Node {
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(30.0),
-                        padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.0)),
-                        overflow: Overflow::clip(),
-                        border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-                    BackgroundColor(button_color(false, false)),
-                    ControlWidgetButton {
-                        control_id: control_id.to_owned(),
-                        action,
-                    },
-                ))
-                .with_child((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                    ControlWidgetText {
-                        control_id: control_id.to_owned(),
-                        role: ControlTextRole::Label,
-                    },
-                ));
-            spawn_widget_detail(column, control_id);
-        });
-}
-
-fn spawn_toggle_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
-    parent
-        .spawn(indented_column(depth))
-        .with_children(|column| {
-            column
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Px(26.0),
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(8.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        Button,
-                        Node {
-                            width: Val::Px(20.0),
-                            height: Val::Px(20.0),
-                            flex_shrink: 0.0,
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
-                            ..default()
-                        },
-                        BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-                        BackgroundColor(button_color(false, false)),
-                        ControlWidgetButton {
-                            control_id: control_id.to_owned(),
-                            action: ControlAction::ToggleBool,
-                        },
-                    ))
-                    .with_child((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 14.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Mark,
-                        },
-                    ));
-                    row.spawn((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 12.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.86, 0.90, 0.96)),
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Label,
-                        },
-                    ));
-                });
-            spawn_widget_detail(column, control_id);
-        });
-}
-
-fn spawn_slider_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
-    parent
-        .spawn(indented_column(depth))
-        .with_children(|column| {
-            column
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(8.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 12.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.86, 0.90, 0.96)),
-                        Node {
-                            flex_grow: 1.0,
-                            ..default()
-                        },
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Label,
-                        },
-                    ));
-                    row.spawn((
-                        Text::new(""),
-                        TextFont {
-                            font_size: 12.0,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                        ControlWidgetText {
-                            control_id: control_id.to_owned(),
-                            role: ControlTextRole::Value,
-                        },
-                    ));
-                });
-            column
-                .spawn((
-                    Button,
-                    Node {
-                        min_height: Val::Px(28.0),
-                        width: Val::Percent(100.0),
-                        padding: UiRect::horizontal(Val::Px(7.0)),
-                        justify_content: JustifyContent::FlexStart,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(8.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
-                    BackgroundColor(button_color(false, false)),
-                    RelativeCursorPosition::default(),
-                    ControlWidgetButton {
-                        control_id: control_id.to_owned(),
-                        action: ControlAction::SliderDrag,
-                    },
-                ))
-                .with_children(|slider| {
-                    slider
-                        .spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                height: Val::Px(8.0),
-                                position_type: PositionType::Relative,
-                                border_radius: BorderRadius::MAX,
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(0.06, 0.075, 0.095, 0.95)),
-                        ))
-                        .with_children(|track| {
-                            track.spawn((
-                                Node {
-                                    position_type: PositionType::Absolute,
-                                    left: Val::Px(0.0),
-                                    height: Val::Px(8.0),
-                                    width: Val::Percent(0.0),
-                                    border_radius: BorderRadius::MAX,
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgb(0.22, 0.68, 1.0)),
-                                ControlWidgetPanel {
-                                    control_id: control_id.to_owned(),
-                                    role: ControlWidgetPanelRole::SliderFill,
-                                },
-                            ));
-                        });
-                });
-            spawn_widget_detail(column, control_id);
-        });
-}
-
-/// The server's secondary line. Always spawned; it renders empty when the
-/// widget has no detail, so a server adding one needs no structural change.
-fn spawn_widget_detail(parent: &mut ChildSpawnerCommands, control_id: &str) {
-    parent.spawn((
-        Text::new(""),
-        TextFont {
-            font_size: 10.5,
-            ..default()
-        },
-        TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
-        ControlWidgetText {
-            control_id: control_id.to_owned(),
-            role: ControlTextRole::Detail,
-        },
-    ));
-}
-
-fn indented_column(depth: usize) -> Node {
-    Node {
-        width: Val::Percent(100.0),
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(4.0),
-        padding: UiRect::left(Val::Px(depth as f32 * GROUP_INDENT)),
-        ..default()
+            };
+            outline.set_if_neq(next);
+        }
     }
 }
 
@@ -2425,6 +2398,47 @@ mod tests {
         assert_eq!(state.value("radius"), Some(&ControlValue::Number(100.0)));
     }
 
+    /// The radius slider's value after holding a press at normalized cursor
+    /// position `x`, in Bevy's centered coordinates (-0.5 left, 0.5 right).
+    fn radius_after_press_at(x: f32) -> Option<ControlValue> {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.insert_resource(sample_state());
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        world.insert_resource(mouse);
+        world.spawn((
+            Button,
+            Interaction::Pressed,
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(x, 0.0)),
+            },
+            ControlWidgetButton {
+                control_id: "radius".to_owned(),
+                action: ControlAction::SliderDrag,
+            },
+        ));
+        world
+            .run_system_once(handle_control_buttons)
+            .expect("system runs");
+        world
+            .resource::<ControlPanelState>()
+            .value("radius")
+            .cloned()
+    }
+
+    #[test]
+    fn slider_press_maps_the_whole_track_onto_the_range() {
+        assert_eq!(radius_after_press_at(-0.5), Some(ControlValue::Number(0.0)));
+        assert_eq!(radius_after_press_at(0.0), Some(ControlValue::Number(50.0)));
+        assert_eq!(
+            radius_after_press_at(0.5),
+            Some(ControlValue::Number(100.0))
+        );
+    }
+
     #[test]
     fn collapsing_a_group_is_local_and_hides_its_children() {
         let mut state = sample_state();
@@ -2550,28 +2564,46 @@ mod tests {
 
     #[test]
     fn spawned_control_widgets_bound_buttons_and_allow_wrapping_rows() {
+        use crate::hud_style::{Chassis, ChassisSurface};
+
         let mut world = World::new();
         let root = world.spawn(Node::default()).id();
         world.commands().entity(root).with_children(|parent| {
-            spawn_value_row(parent, "seed_binding", ControlAction::FocusText, 0);
-            spawn_action_button(parent, "branch", ControlAction::Activate, 0);
-            spawn_toggle_row(parent, "warm_start", 0);
+            view::spawn_text_row(parent, "seed_binding", true, 0);
+            view::spawn_action_button(
+                parent,
+                "branch",
+                HudKey::raised(),
+                false,
+                ControlAction::Activate,
+                0,
+            );
+            view::spawn_toggle_row(parent, "warm_start", false, 0);
         });
         world.flush();
 
-        let mut button_query = world.query::<(&Node, &ControlWidgetButton)>();
+        let mut button_query = world.query::<(
+            &Node,
+            &ControlWidgetButton,
+            Option<&Chassis>,
+            Option<&HudKey>,
+            Option<&HudToggle>,
+        )>();
         let mut seen_buttons = 0;
-        for (node, widget_button) in button_query.iter(&world) {
+        for (node, widget_button, chassis, key, toggle) in button_query.iter(&world) {
             seen_buttons += 1;
             match widget_button.action {
-                ControlAction::FocusText | ControlAction::Activate => {
-                    assert_eq!(
-                        node.border_radius,
-                        BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS))
-                    );
+                ControlAction::FocusText => {
+                    let surface = chassis.map(|chassis| chassis.surface);
+                    assert_eq!(surface, Some(ChassisSurface::Well));
+                    assert_eq!(node.overflow, Overflow::clip());
+                }
+                ControlAction::Activate => {
+                    assert!(key.is_some());
                     assert_eq!(node.overflow, Overflow::clip());
                 }
                 ControlAction::ToggleBool => {
+                    assert!(toggle.is_some());
                     assert_eq!(node.flex_shrink, 0.0);
                 }
                 _ => {}
@@ -3144,5 +3176,663 @@ mod tests {
             Some(&ControlValue::Text("dark".into()))
         );
         assert_eq!(state.value("query"), Some(&ControlValue::Text("".into())));
+    }
+
+    #[test]
+    fn staged_count_follows_drafts_and_typing() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        assert_eq!(state.staged_count("apply_axes"), 0);
+
+        state.apply_local_action("swap_poles");
+        assert_eq!(state.staged_count("apply_axes"), 2);
+        assert_eq!(state.staged_count("apply_search"), 0);
+
+        // Focusing a field stages nothing until its text differs.
+        state.focus_text("query");
+        assert_eq!(state.staged_count("apply_search"), 0);
+        state.push_filter_char('x');
+        assert_eq!(state.staged_count("apply_search"), 1);
+
+        state.discard_scope(Some("apply_axes"));
+        assert_eq!(state.staged_count("apply_axes"), 0);
+    }
+
+    /// A panel with one scoped section holding each stateful widget kind.
+    fn visual_panel() -> ControlPanel {
+        serde_json::from_str(
+            r#"{"revision": 3, "widgets": [{"kind": "sections", "id": "bays", "sections": [
+                {"id": "search", "label": "Search", "submit_action": "go",
+                 "error": "too slow", "badge": "3 / 14", "children": [
+                    {"kind": "segmented", "id": "mode", "label": "", "value": "b",
+                     "options": [{"value": "a", "label": "A"}, {"value": "b", "label": "B"}]},
+                    {"kind": "toggle", "id": "live", "label": "Live", "value": true},
+                    {"kind": "slider", "id": "k", "label": "K", "value": 25, "minimum": 0,
+                     "maximum": 100, "step": 1, "submits": false},
+                    {"kind": "meter", "id": "m", "label": "M",
+                     "segments": [{"label": "half", "fraction": 0.5}]},
+                    {"kind": "button", "id": "go", "label": "Go"}
+                ]}]}]}"#,
+        )
+        .expect("test panel parses")
+    }
+
+    fn visual_world() -> World {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut state = ControlPanelState::default();
+        state.apply_panel(visual_panel(), 0, 0);
+        world.insert_resource(state);
+        world.spawn((Node::default(), ControlWidgetRoot));
+        world
+            .run_system_once(rebuild_control_widgets)
+            .expect("rebuild runs");
+        world.flush();
+        refresh_visuals(&mut world);
+        world
+    }
+
+    fn refresh_visuals(world: &mut World) {
+        use bevy::ecs::system::RunSystemOnce;
+
+        world
+            .run_system_once(update_control_text)
+            .expect("text runs");
+        world
+            .run_system_once(update_control_panels)
+            .expect("panels run");
+        world
+            .run_system_once(update_control_button_colors)
+            .expect("keys run");
+    }
+
+    fn panel_display(world: &mut World, id: &str, role: ControlWidgetPanelRole) -> Display {
+        let mut panels = world.query::<(&Node, &ControlWidgetPanel)>();
+        panels
+            .iter(world)
+            .find(|(_, panel)| panel.control_id == id && panel.role == role)
+            .map(|(node, _)| node.display)
+            .expect("panel node spawned")
+    }
+
+    fn widget_text_value(world: &mut World, id: &str, role: ControlTextRole) -> String {
+        let mut texts = world.query::<(&Text, &ControlWidgetText)>();
+        texts
+            .iter(world)
+            .find(|(_, text)| text.control_id == id && text.role == role)
+            .map(|(text, _)| text.0.clone())
+            .expect("text node spawned")
+    }
+
+    #[test]
+    fn widget_visuals_follow_the_panel_state() {
+        let mut world = visual_world();
+
+        let mut tracks = world.query::<&HudSegmented>();
+        assert_eq!(tracks.single(&world).expect("one track").selected, 1);
+        let mut toggles = world.query::<&HudToggle>();
+        assert!(toggles.single(&world).expect("one toggle").on);
+        let mut displays = world.query::<(&DotMatrix, &ControlWidgetPanel)>();
+        let slider = displays
+            .iter(&world)
+            .find(|(_, panel)| panel.role == ControlWidgetPanelRole::SliderFill)
+            .map(|(display, _)| display.marker)
+            .expect("slider display");
+        assert_eq!(slider, Some(0.25));
+        let search = ControlWidgetPanelRole::SectionError;
+        assert_eq!(panel_display(&mut world, "search", search), Display::Flex);
+        let badge = ControlWidgetPanelRole::SectionBadge;
+        assert_eq!(panel_display(&mut world, "search", badge), Display::Flex);
+        let staged = ControlWidgetPanelRole::SectionStaged;
+        assert_eq!(panel_display(&mut world, "search", staged), Display::None);
+        let badge_text = widget_text_value(&mut world, "search", ControlTextRole::SectionBadge);
+        assert_eq!(badge_text, "3 / 14");
+
+        {
+            let mut state = world.resource_mut::<ControlPanelState>();
+            state.set_value("live", ControlValue::Bool(false));
+            state.set_value("mode", ControlValue::Text("a".into()));
+            state.drag_slider("k", 0.5);
+            state.release_slider();
+        }
+        refresh_visuals(&mut world);
+
+        assert_eq!(tracks.single(&world).expect("one track").selected, 0);
+        assert!(!toggles.single(&world).expect("one toggle").on);
+        let slider = displays
+            .iter(&world)
+            .find(|(_, panel)| panel.role == ControlWidgetPanelRole::SliderFill)
+            .map(|(display, _)| display.marker)
+            .expect("slider display");
+        assert_eq!(slider, Some(0.5));
+        // The slider does not submit, so its value waits for the action.
+        assert_eq!(panel_display(&mut world, "search", staged), Display::Flex);
+        let count = widget_text_value(&mut world, "search", ControlTextRole::StagedCount);
+        assert_eq!(count, "1 STAGED");
+    }
+
+    #[test]
+    fn segment_apply_and_discard_keys_act_on_the_panel() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let press = |world: &mut World, control_id: &str, action: ControlAction| {
+            world.insert_resource(ButtonInput::<MouseButton>::default());
+            let key = world
+                .spawn((
+                    Button,
+                    Interaction::Pressed,
+                    ControlWidgetButton {
+                        control_id: control_id.to_owned(),
+                        action,
+                    },
+                ))
+                .id();
+            world
+                .run_system_once(handle_control_buttons)
+                .expect("system runs");
+            world.despawn(key);
+        };
+        let mut world = World::new();
+        let mut state = ControlPanelState::default();
+        state.apply_panel(visual_panel(), 0, 0);
+        world.insert_resource(state);
+
+        press(&mut world, "mode", ControlAction::SelectOption(0));
+        let submit = world
+            .resource_mut::<ControlPanelState>()
+            .take_pending_submit()
+            .expect("a segment submits");
+        assert_eq!(submit.activated.as_deref(), Some("mode"));
+        assert_eq!(
+            submit.values.get("mode"),
+            Some(&ControlValue::Text("a".into()))
+        );
+
+        world
+            .resource_mut::<ControlPanelState>()
+            .drag_slider("k", 0.9);
+        world.resource_mut::<ControlPanelState>().release_slider();
+        press(&mut world, "go", ControlAction::DiscardScope);
+        let state = world.resource::<ControlPanelState>();
+        assert_eq!(state.staged_count("go"), 0);
+        assert_eq!(state.value("k"), Some(&ControlValue::Number(25.0)));
+
+        world
+            .resource_mut::<ControlPanelState>()
+            .drag_slider("k", 0.9);
+        world.resource_mut::<ControlPanelState>().release_slider();
+        press(&mut world, "go", ControlAction::Activate);
+        let submit = world
+            .resource_mut::<ControlPanelState>()
+            .take_pending_submit()
+            .expect("apply submits the scope");
+        assert_eq!(submit.activated.as_deref(), Some("go"));
+        assert_eq!(submit.values.get("k"), Some(&ControlValue::Number(90.0)));
+    }
+
+    #[test]
+    fn meters_spread_segments_over_ramp_tones() {
+        use crate::hud_style::MatrixFill;
+        use spatial_api::{MeterSegment, MeterTone};
+
+        let segment = |fraction, tone| MeterSegment {
+            label: String::new(),
+            fraction,
+            tone,
+        };
+        let single = view::meter_display(&[segment(0.62, MeterTone::Primary)]);
+        assert!(matches!(single.fill, MatrixFill::Fraction { fraction, .. } if fraction == 0.62));
+
+        let split = view::meter_display(&[
+            segment(0.25, MeterTone::Primary),
+            segment(0.25, MeterTone::Secondary),
+        ]);
+        let MatrixFill::Levels(levels) = split.fill else {
+            panic!("several segments show as levels");
+        };
+        let lit = |tone| {
+            levels
+                .iter()
+                .filter(|column| column.level > 0.0 && column.tone == tone)
+                .count()
+        };
+        assert_eq!(lit(0), lit(1));
+        assert!(lit(0) > 0);
+        assert!(levels.len() <= crate::hud_style::MAX_LEVEL_COLUMNS);
+    }
+
+    #[test]
+    fn discard_resets_a_field_being_typed_in_its_scope() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("pole_neg");
+        state.push_filter_char('x');
+        assert_eq!(state.staged_count("apply_axes"), 1);
+
+        state.discard_scope(Some("apply_axes"));
+        assert_eq!(state.staged_count("apply_axes"), 0);
+        assert_eq!(control_widget_value(&state, "pole_neg"), "dark");
+        state.submit(Some("apply_axes".to_owned()));
+        let submit = state.take_pending_submit().expect("apply submits");
+        assert_eq!(submit.values.get("pole_neg"), Some(&text("dark")));
+
+        // Typing in another scope survives the discard.
+        state.focus_text("query");
+        state.push_filter_char('q');
+        state.discard_scope(Some("apply_axes"));
+        assert_eq!(state.staged_count("apply_search"), 1);
+        assert_eq!(control_widget_value(&state, "query"), "q_");
+    }
+
+    #[test]
+    fn a_segment_picks_the_option_the_current_panel_names() {
+        use crate::hud_style::HudSegment;
+
+        let mut world = visual_world();
+        // A refresh renames option 1 without a structural revision change.
+        let mut refreshed = visual_panel();
+        let mut walk = refreshed.widgets.iter_mut();
+        let Some(ControlWidget::Sections { sections, .. }) = walk.next() else {
+            panic!("test panel starts with sections");
+        };
+        let Some(ControlWidget::Segmented { options, .. }) = sections[0].children.first_mut()
+        else {
+            panic!("the section starts with the segmented widget");
+        };
+        options[1].value = "c".to_owned();
+        options[1].label = "C".to_owned();
+        world
+            .resource_mut::<ControlPanelState>()
+            .apply_panel(refreshed, 0, 0);
+        refresh_visuals(&mut world);
+        assert_eq!(
+            widget_text_value(&mut world, "mode", ControlTextRole::OptionLabel(1)),
+            "C"
+        );
+
+        let mut keys = world.query::<(Entity, &ControlWidgetButton, &HudSegment)>();
+        let key = keys
+            .iter(&world)
+            .find(|(_, button, segment)| button.control_id == "mode" && segment.0 == 1)
+            .map(|(entity, ..)| entity)
+            .expect("segment key spawned");
+        world.entity_mut(key).insert(Interaction::Pressed);
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            use bevy::ecs::system::RunSystemOnce;
+            world
+                .run_system_once(handle_control_buttons)
+                .expect("system runs");
+        }
+        let submit = world
+            .resource_mut::<ControlPanelState>()
+            .take_pending_submit()
+            .expect("the segment submits");
+        assert_eq!(submit.values.get("mode"), Some(&text("c")));
+    }
+
+    /// Two section bays like a widescreen patchbay: axis cards whose poles
+    /// sit side by side, beside a search section.
+    fn patchbay_panel() -> ControlPanel {
+        let axis = |prefix: &str, accent: &str, neg: &str, pos: &str| {
+            format!(
+                r#"{{"kind": "group", "id": "{prefix}_axis", "label": "{prefix} axis",
+                    "style": "card", "accent": "{accent}",
+                    "header_widget": {{"kind": "select", "id": "{prefix}_source", "label": "Source",
+                        "value": "text", "compact": true,
+                        "options": [{{"value": "text", "label": "Text"}}]}},
+                    "children": [{{"kind": "row", "id": "{prefix}_poles", "weights": [1, 0, 1],
+                        "children": [
+                            {{"kind": "text", "id": "{prefix}_neg", "label": "Neg", "value": "{neg}",
+                              "prefix": "−", "submits": false}},
+                            {{"kind": "local_action", "id": "{prefix}_swap", "label": "Swap",
+                              "icon": "swap", "action": {{"kind": "swap_values",
+                              "first": "{prefix}_neg", "second": "{prefix}_pos"}}}},
+                            {{"kind": "text", "id": "{prefix}_pos", "label": "Pos", "value": "{pos}",
+                              "prefix": "+", "submits": false}}]}}]}}"#
+            )
+        };
+        let json = format!(
+            r#"{{"revision": 1, "layout_hint": "wide", "widgets": [{{"kind": "sections",
+                "id": "bays", "sections": [
+                {{"id": "axes", "label": "Axes", "accent": "hardware",
+                  "submit_action": "apply_axes",
+                  "children": [{}, {}]}},
+                {{"id": "search", "label": "Search", "accent": "search", "children": [
+                    {{"kind": "slider", "id": "top_k", "label": "Top K", "value": 25,
+                      "minimum": 1, "maximum": 50, "step": 1}}]}}]}}]}}"#,
+            axis("x", "red", "dark moody", "golden hour glow"),
+            axis("y", "green", "illustrative", "photorealistic"),
+        );
+        serde_json::from_str(&json).expect("patchbay panel parses")
+    }
+
+    /// Lay the open panel out with Bevy's own text measurement and layout in
+    /// a window of `size`, as the viewer places it in its left column.
+    fn laid_out_patchbay(size: UVec2) -> App {
+        ui_layout_app(size, patchbay_panel(), |world| {
+            world
+                .commands()
+                .spawn(Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(18.0),
+                    left: Val::Px(18.0),
+                    width: Val::Px(300.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::FlexStart,
+                    ..default()
+                })
+                .with_children(spawn_control_panel_pill);
+        })
+    }
+
+    /// Lay out the viewer's whole HUD, with `panel` open in the control
+    /// panel, in a window of `size`.
+    fn laid_out_viewer_ui(size: UVec2, panel: ControlPanel) -> App {
+        ui_layout_app(size, panel, |world| {
+            crate::spawn_viewer_ui(&mut world.commands());
+        })
+    }
+
+    /// An app that lays UI out headlessly with Bevy's own text measurement
+    /// and layout, in a window and UI camera of `size`, with `panel` open.
+    /// `spawn` adds the UI under test.
+    fn ui_layout_app(size: UVec2, panel: ControlPanel, spawn: impl FnOnce(&mut World)) -> App {
+        use crate::hud_frame::fit_hud_right_column;
+        use crate::hud_style::{
+            layout_engraved_labels, style_key_labels, HudFonts, HudTheme, DOTO, GEIST, GEIST_MONO,
+        };
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::input::mouse::MouseWheel;
+        use bevy::text::{
+            detect_text_needs_rerender, CosmicFontSystem, Font, SwashCache, TextPipeline,
+        };
+        use bevy::ui::ui_surface::UiSurface;
+        use bevy::ui::update::propagate_ui_target_cameras;
+        use bevy::ui::widget::measure_text_system;
+        use bevy::ui::{ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera};
+        use bevy::window::PrimaryWindow;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .add_message::<MouseWheel>();
+        let mono: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf");
+        let faces: [(Handle<Font>, &[u8]); 4] = [
+            (
+                GEIST,
+                include_bytes!("../../../assets/fonts/Geist-Variable.ttf"),
+            ),
+            (GEIST_MONO, mono),
+            (
+                DOTO,
+                include_bytes!("../../../assets/fonts/Doto-Variable.ttf"),
+            ),
+            // Stands in for Bevy's built-in monospaced font, which the
+            // viewer's older pills use.
+            (Handle::default(), mono),
+        ];
+        {
+            let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+            for (handle, data) in faces {
+                let font = Font::try_from_bytes(data.to_vec()).expect("embedded font parses");
+                fonts.insert(handle.id(), font).expect("font inserts");
+            }
+        }
+        app.add_plugins((
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<UiSurface>()
+        .init_resource::<TextPipeline>()
+        .init_resource::<CosmicFontSystem>()
+        .init_resource::<SwashCache>()
+        .init_resource::<HudTheme>()
+        .init_resource::<HudFonts>();
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        state.pill_expanded = true;
+        app.insert_resource(state);
+        app.add_systems(
+            Update,
+            (
+                rebuild_control_widgets,
+                update_control_text,
+                update_control_panels,
+                style_key_labels,
+                fit_hud_right_column,
+            )
+                .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                layout_engraved_labels,
+                ApplyDeferred,
+                propagate_ui_target_cameras,
+                detect_text_needs_rerender::<Text>,
+                measure_text_system,
+                ui_layout_system,
+            )
+                .chain(),
+        )
+        .configure_sets(
+            PostUpdate,
+            (
+                PropagateSet::<ComputedUiTargetCamera>::default(),
+                PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+            )
+                .after(propagate_ui_target_cameras)
+                .before(ui_layout_system),
+        );
+        let world = app.world_mut();
+        world.spawn((
+            Window {
+                resolution: (size.x, size.y).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        spawn(world);
+        world.flush();
+        let target = ComputedCameraValues {
+            target_info: Some(RenderTargetInfo {
+                physical_size: size,
+                scale_factor: 1.0,
+            }),
+            ..default()
+        };
+        let viewport = Some(Viewport {
+            physical_size: size,
+            ..default()
+        });
+        let mut cameras = world.query::<&mut Camera>();
+        if cameras.iter(world).next().is_none() {
+            world.spawn((Camera2d, Camera::default()));
+        }
+        for mut camera in cameras.iter_mut(world) {
+            camera.computed = target.clone();
+            camera.viewport = viewport.clone();
+        }
+        // Layout reads the previous frame's placement to fit the panel, so
+        // let it settle.
+        for _ in 0..8 {
+            app.update();
+        }
+        app
+    }
+
+    /// The border box of a laid-out node, in window pixels.
+    fn outer_rect(world: &World, entity: Entity) -> Rect {
+        let node = world.get::<ComputedNode>(entity).expect("laid out");
+        let transform = world.get::<UiGlobalTransform>(entity).expect("placed");
+        Rect::from_center_size(transform.translation, node.size())
+    }
+
+    /// A panel taller than any of the test windows: the patchbay with a
+    /// long search section.
+    fn tall_patchbay_panel() -> ControlPanel {
+        let mut panel = patchbay_panel();
+        let Some(ControlWidget::Sections { sections, .. }) = panel.widgets.first_mut() else {
+            panic!("the patchbay starts with sections");
+        };
+        let slider = sections[1].children[0].clone();
+        for index in 0..10 {
+            let mut more = slider.clone();
+            if let ControlWidget::Slider { id, .. } = &mut more {
+                *id = format!("extra_{index}");
+            }
+            sections[1].children.push(more);
+        }
+        panel
+    }
+
+    #[test]
+    fn the_open_panel_fits_between_the_hud_elements() {
+        use crate::hud_frame::{hud_dock_rect, hud_gizmo_rect, HudRightColumn};
+
+        let sizes = [
+            UVec2::new(960, 540),
+            UVec2::new(1440, 900),
+            UVec2::new(1000, 1000),
+            UVec2::new(960, 1440),
+            UVec2::new(2560, 1080),
+        ];
+        for size in sizes {
+            let mut app = laid_out_viewer_ui(size, tall_patchbay_panel());
+            let world = app.world_mut();
+            let window = Rect::from_corners(Vec2::ZERO, size.as_vec2());
+            let mut panels = world.query::<(Entity, &ViewerUiPanel)>();
+            let mut find = |world: &World, wanted: fn(&ViewerUiPanel) -> bool| {
+                panels
+                    .iter(world)
+                    .find(|(_, panel)| wanted(panel))
+                    .map(|(entity, _)| entity)
+                    .expect("panel spawned")
+            };
+            let pill = outer_rect(
+                world,
+                find(world, |panel| {
+                    matches!(panel, ViewerUiPanel::ControlPanelPill)
+                }),
+            );
+            let edit = outer_rect(
+                world,
+                find(world, |panel| matches!(panel, ViewerUiPanel::EditPill)),
+            );
+            let mut columns = world.query_filtered::<Entity, With<HudRightColumn>>();
+            let column_entity = columns.single(world).expect("one right column");
+            let column = outer_rect(world, column_entity);
+            let dock = hud_dock_rect(size.as_vec2());
+
+            assert!(
+                pill.width() > 300.0,
+                "the panel is open at {size}: {pill:?}"
+            );
+            assert_eq!(
+                window.union(pill),
+                window,
+                "the panel {pill:?} leaves the window at {size}"
+            );
+            assert!(
+                pill.max.y <= dock.min.y,
+                "the panel {pill:?} reaches the dock {dock:?} at {size}"
+            );
+            if let Some(gizmo) = hud_gizmo_rect(size.as_vec2()) {
+                assert!(
+                    pill.intersect(gizmo).is_empty(),
+                    "the panel {pill:?} covers the gizmo {gizmo:?} at {size}"
+                );
+            }
+            for (name, rect) in [("panel", pill), ("edit pill", edit)] {
+                assert!(
+                    rect.intersect(column).is_empty(),
+                    "the {name} {rect:?} covers the right column {column:?} at {size}"
+                );
+            }
+        }
+    }
+
+    /// The physical rect of a laid-out node.
+    fn node_rect(world: &World, entity: Entity) -> Rect {
+        let node = world.get::<ComputedNode>(entity).expect("laid out");
+        let transform = world.get::<UiGlobalTransform>(entity).expect("placed");
+        let content = node.content_box();
+        Rect::from_corners(
+            transform.translation + content.min,
+            transform.translation + content.max,
+        )
+    }
+
+    #[test]
+    fn axis_pole_fields_show_common_values_in_full() {
+        for size in [UVec2::new(1440, 900), UVec2::new(960, 540)] {
+            let mut app = laid_out_patchbay(size);
+            let world = app.world_mut();
+            let mut values = world.query::<(Entity, &ControlWidgetText, &Text, &ChildOf)>();
+            let fields: Vec<_> = values
+                .iter(world)
+                .filter(|(_, text, ..)| {
+                    text.role == ControlTextRole::Value
+                        && (text.control_id.ends_with("_neg") || text.control_id.ends_with("_pos"))
+                })
+                .map(|(entity, text, value, parent)| {
+                    (
+                        entity,
+                        text.control_id.clone(),
+                        value.0.clone(),
+                        parent.parent(),
+                    )
+                })
+                .collect();
+            assert_eq!(fields.len(), 4, "every pole value is spawned");
+            for (entity, id, value, well) in fields {
+                let text = node_rect(world, entity);
+                let inside = node_rect(world, well);
+                assert!(text.width() > 0.0, "{id} was measured at {size}");
+                assert!(
+                    text.max.x <= inside.max.x + 0.5 && text.min.x >= inside.min.x - 0.5,
+                    "{id} = {value:?} spans {text:?}, past its field {inside:?} at {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_hovered_panel_unless_the_dropdown_owns_it() {
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), tall_patchbay_panel());
+        let mut bodies = app
+            .world_mut()
+            .query_filtered::<Entity, With<ControlPanelBody>>();
+        let body = bodies.single(app.world()).expect("one panel body");
+        let wheel_down = |app: &mut App, over: bool| {
+            app.world_mut()
+                .entity_mut(body)
+                .insert(RelativeCursorPosition {
+                    cursor_over: over,
+                    normalized: None,
+                });
+            app.world_mut().write_message(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: -2.0,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world().get::<ScrollPosition>(body).expect("scrolls").y
+        };
+        assert_eq!(wheel_down(&mut app, false), 0.0, "not hovered");
+        let scrolled = wheel_down(&mut app, true);
+        assert!(scrolled > 0.0, "hovered: {scrolled}");
+
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_dropdown("x_source");
+        assert_eq!(wheel_down(&mut app, true), scrolled, "the dropdown owns it");
     }
 }

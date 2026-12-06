@@ -947,9 +947,9 @@ pub enum ViewerUiPanel {
 }
 
 #[derive(Component, Clone, Copy)]
-pub enum PerfGraphBar {
-    Time(usize),
-    Histogram(usize),
+pub enum PerfGraph {
+    Time,
+    Histogram,
 }
 
 pub type ButtonInteractionQuery<'w, 's> = Query<
@@ -1012,7 +1012,6 @@ impl ShowButtonState for ButtonFaceItem<'_, '_> {
     }
 }
 pub type UiPanelQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static ViewerUiPanel)>;
-pub type PerfGraphQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static PerfGraphBar)>;
 
 impl NavigationSettings {
     pub fn new(base_speed: f32, reference_distance: f32) -> Self {
@@ -2217,11 +2216,27 @@ pub fn update_navigation_text(navigation: Res<NavigationSettings>, mut text_quer
     }
 }
 
+#[derive(Component, Clone, Copy)]
+pub enum BillboardStat {
+    Axis,
+    Entities,
+    Loaded,
+    Pending,
+    InFlight,
+    Failed,
+    Upload,
+    Queued,
+    Oriented,
+    Skipped,
+    Textured,
+}
+
 pub fn update_billboard_text(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
     billboard_stats: Res<BillboardStats>,
     mut text_query: UiTextQuery,
+    mut stats_query: Query<(&BillboardStat, &mut Text), Without<ViewerUiText>>,
 ) {
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
@@ -2231,66 +2246,46 @@ pub fn update_billboard_text(
                     billboard_stats.loaded, billboard_stats.entity_count
                 );
             }
-            ViewerUiText::BillboardsDetails => {
-                **text = format!(
-                    "axis {:>3}   entities {:>7}
-loaded {:>7}   pending {:>7}
-active {:>7}   failed  {:>7}
-upload {:>3} {:>5.1} MiB  queued {:>5}
-orient {:>5}/{:<5} skipped {:>5}
-inview {:>5}/{:<5} textured",
-                    billboard_facing.axis.label(),
-                    billboard_stats.entity_count,
-                    billboard_stats.loaded,
-                    billboard_stats.pending,
-                    billboard_stats.in_flight,
-                    billboard_stats.failed,
-                    billboard_stats.uploaded_textures,
-                    billboard_stats.uploaded_bytes as f32 / (1024.0 * 1024.0),
-                    billboard_stats.upload_queue,
-                    billboard_stats.orientation_updated,
-                    billboard_stats.orientation_checked,
-                    billboard_stats.orientation_skipped,
-                    billboard_stats.visible_textured,
-                    billboard_stats.visible_billboards,
-                );
-            }
             ViewerUiText::BillboardScoreStrength => {
-                **text = format!(
-                    "Score strength {:.0}%",
-                    billboard_controls.score_strength() * 100.0
-                );
+                **text = format!("{:.0}%", billboard_controls.score_strength() * 100.0);
             }
             ViewerUiText::BillboardTextureBudgetSummary => {
                 **text = format!(
-                    "Texture VRAM {:>5.1}/{:<5.1} GiB",
+                    "{:.1}/{:.1} GiB",
                     billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0),
                     billboard_controls.texture_budget_mib as f32 / 1024.0,
                 );
             }
-            ViewerUiText::BillboardCoordinatesMark => {
-                **text = if billboard_controls.show_coordinates {
-                    "X".to_owned()
-                } else {
-                    String::new()
-                };
-            }
-            ViewerUiText::BillboardGridSnapMark => {
-                **text = if billboard_controls.snap_to_grid {
-                    "X".to_owned()
-                } else {
-                    String::new()
-                };
-            }
-            ViewerUiText::BillboardHoverGrowthMark => {
-                **text = if billboard_controls.grow_on_hover {
-                    "X".to_owned()
-                } else {
-                    String::new()
-                };
-            }
             _ => {}
         }
+    }
+    let stats = &*billboard_stats;
+    for (stat, mut text) in &mut stats_query {
+        let value = match stat {
+            BillboardStat::Axis => billboard_facing.axis.label().to_owned(),
+            BillboardStat::Entities => stats.entity_count.to_string(),
+            BillboardStat::Loaded => stats.loaded.to_string(),
+            BillboardStat::Pending => stats.pending.to_string(),
+            BillboardStat::InFlight => stats.in_flight.to_string(),
+            BillboardStat::Failed => stats.failed.to_string(),
+            BillboardStat::Upload => format!(
+                "{} / {:.1} MiB",
+                stats.uploaded_textures,
+                stats.uploaded_bytes as f32 / (1024.0 * 1024.0)
+            ),
+            BillboardStat::Queued => stats.upload_queue.to_string(),
+            BillboardStat::Oriented => {
+                format!(
+                    "{}/{}",
+                    stats.orientation_updated, stats.orientation_checked
+                )
+            }
+            BillboardStat::Skipped => stats.orientation_skipped.to_string(),
+            BillboardStat::Textured => {
+                format!("{}/{}", stats.visible_textured, stats.visible_billboards)
+            }
+        };
+        text.set_if_neq(Text::new(value));
     }
 }
 
@@ -2320,7 +2315,7 @@ pub fn update_performance_text(performance: Res<PerformanceMetrics>, mut text_qu
             }
             ViewerUiText::PerformanceDetails => {
                 **text = format!(
-                    "fps {:>6.1}   frame {:>7.2} ms\nsamples {:>4}",
+                    "{:.1} fps   {:.2} ms   {} samples",
                     performance.fps,
                     performance.last_frame_ms,
                     performance.sample_count()
@@ -2440,6 +2435,7 @@ pub fn update_navigation_panels(
 pub fn update_billboard_panels(
     billboard_controls: Res<BillboardControls>,
     mut panel_query: UiPanelQuery,
+    mut meters: Query<(&ViewerUiPanel, &mut hud_style::DotMatrix)>,
 ) {
     for (mut node, panel) in &mut panel_query {
         match panel {
@@ -2453,10 +2449,15 @@ pub fn update_billboard_panels(
             ViewerUiPanel::BillboardsExpanded => {
                 node.display = display_if(billboard_controls.billboards_pill_expanded);
             }
-            ViewerUiPanel::BillboardTextureBudgetFill => {
-                node.width = Val::Percent(billboard_controls.texture_budget_slider_percent());
-            }
             _ => {}
+        }
+    }
+    for (panel, mut meter) in &mut meters {
+        if matches!(panel, ViewerUiPanel::BillboardTextureBudgetFill) {
+            hud_style::set_slider_fraction(
+                &mut meter,
+                billboard_controls.texture_budget_slider_percent() * 0.01,
+            );
         }
     }
 }
@@ -2574,43 +2575,58 @@ pub fn update_navigation_button_colors(
 pub fn update_billboard_button_colors(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
-    mut button_query: UiButtonColorQuery,
+    mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
+    mut toggles: Query<(&ViewerUiText, &mut hud_style::HudToggle)>,
+    mut axes: Query<&mut hud_style::HudSegmented, With<BillboardAxisSegments>>,
 ) {
-    for (button, interaction, color) in &mut button_query {
-        if button_disabled(button, &billboard_controls) {
-            set_disabled_button_color(color);
-            continue;
-        }
-        let active = match button {
-            ViewerUiButton::ToggleBillboardsPill => {
-                set_header_color(color, interaction);
-                continue;
-            }
-            ViewerUiButton::SetBillboardAxis(axis) => billboard_facing.axis == *axis,
-            ViewerUiButton::ToggleBillboardCoordinates => billboard_controls.show_coordinates,
-            ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.snap_to_grid,
-            ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.grow_on_hover,
+    for (button, key) in &mut keys {
+        match button {
             ViewerUiButton::TextureLower
             | ViewerUiButton::TextureHigher
             | ViewerUiButton::LowerScoreStrength
-            | ViewerUiButton::RaiseScoreStrength => false,
+            | ViewerUiButton::RaiseScoreStrength => {
+                key.map_unchanged(|key| &mut key.disabled)
+                    .set_if_neq(button_disabled(button, &billboard_controls));
+            }
+            _ => {}
+        }
+    }
+    for (mark, toggle) in &mut toggles {
+        let on = match mark {
+            ViewerUiText::BillboardCoordinatesMark => billboard_controls.show_coordinates,
+            ViewerUiText::BillboardGridSnapMark => billboard_controls.snap_to_grid,
+            ViewerUiText::BillboardHoverGrowthMark => billboard_controls.grow_on_hover,
             _ => continue,
         };
-        set_button_color(color, active, interaction);
+        toggle.map_unchanged(|toggle| &mut toggle.on).set_if_neq(on);
+    }
+    for group in &mut axes {
+        let selected = BILLBOARD_AXES
+            .iter()
+            .position(|&axis| axis == billboard_facing.axis);
+        if let Some(selected) = selected {
+            group
+                .map_unchanged(|group| &mut group.selected)
+                .set_if_neq(selected);
+        }
     }
 }
 
 pub fn update_debug_button_colors(
     benchmark: Res<BenchmarkControls>,
-    mut button_query: UiButtonColorQuery,
+    mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
 ) {
     let recording = benchmark.phase == BenchmarkPhase::Recording;
-    for (button, interaction, color) in &mut button_query {
+    for (button, key) in &mut keys {
         match button {
-            // Held active while a run is in progress, so the button reads as
-            // "recording" rather than as a control that stopped responding.
-            ViewerUiButton::StartBenchmark => set_button_color(color, recording, interaction),
-            ViewerUiButton::CycleBenchmarkDuration => set_button_color(color, false, interaction),
+            ViewerUiButton::StartBenchmark => {
+                key.map_unchanged(|key| &mut key.selected)
+                    .set_if_neq(recording);
+            }
+            ViewerUiButton::CycleBenchmarkDuration => {
+                key.map_unchanged(|key| &mut key.disabled)
+                    .set_if_neq(recording);
+            }
             _ => {}
         }
     }
@@ -2661,13 +2677,13 @@ pub fn update_pause_button_colors(
     }
 }
 
+/// Colors the settings sliders' tracks. The texture budget slider is a
+/// dot-matrix display that draws its own glass, so it is left alone.
 pub fn update_resolution_button_colors(mut button_query: UiButtonColorQuery) {
     for (button, interaction, color) in &mut button_query {
         if matches!(
             button,
-            ViewerUiButton::SetTextureBudgetFromSlider
-                | ViewerUiButton::SetResolutionScaleFromSlider
-                | ViewerUiButton::SetAudioVolumeFromSlider
+            ViewerUiButton::SetResolutionScaleFromSlider | ViewerUiButton::SetAudioVolumeFromSlider
         ) {
             set_button_color(color, false, interaction);
         }
@@ -2720,17 +2736,29 @@ pub fn update_start_button_colors(
 
 pub fn update_perf_graph_bars(
     performance: Res<PerformanceMetrics>,
-    mut graph_query: PerfGraphQuery,
+    mut graphs: Query<(&PerfGraph, &mut hud_style::DotMatrix)>,
 ) {
-    for (mut node, bar) in &mut graph_query {
-        match bar {
-            PerfGraphBar::Time(index) => {
-                node.height = Val::Px(36.0 * performance.time_bar_value(*index, PERF_GRAPH_BARS));
+    use hud_style::{ColumnLevel, MatrixFill};
+
+    for (graph, mut matrix) in &mut graphs {
+        let MatrixFill::Levels(levels) = &mut matrix.bypass_change_detection().fill else {
+            continue;
+        };
+        let count = levels.len();
+        let mut changed = false;
+        for (index, column) in levels.iter_mut().enumerate() {
+            let level = match graph {
+                PerfGraph::Time => performance.time_bar_value(index, count),
+                PerfGraph::Histogram => performance.histogram_value(index, count),
+            };
+            let next = ColumnLevel { level, tone: 0 };
+            if *column != next {
+                *column = next;
+                changed = true;
             }
-            PerfGraphBar::Histogram(index) => {
-                node.height =
-                    Val::Px(36.0 * performance.histogram_value(*index, PERF_HISTOGRAM_BINS));
-            }
+        }
+        if changed {
+            matrix.set_changed();
         }
     }
 }
@@ -3134,6 +3162,9 @@ pub(crate) fn spawn_menu_button(
 }
 
 fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
+    use hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+    use hud_style::Chassis;
+
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::NavigationPill))
         .with_children(|pill| {
@@ -3145,27 +3176,71 @@ fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::NavigationExpanded))
                 .with_children(|expanded| {
-                    spawn_title(expanded, "Speed");
-                    spawn_text(expanded, ViewerUiText::SpeedDetails);
-                    spawn_button_row(
+                    expanded
+                        .spawn((
+                            Node {
+                                padding: UiRect::all(Val::Px(8.0)),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: Val::Px(4.0),
+                                ..default()
+                            },
+                            Chassis::well(),
+                        ))
+                        .with_children(|speed| {
+                            speed
+                                .spawn(Node {
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    ..default()
+                                })
+                                .with_children(|row| {
+                                    row.spawn(
+                                        EngravedLabel::new("Speed").with_ink(LabelInk::Header),
+                                    );
+                                    spawn_hud_key_row(
+                                        row,
+                                        &[
+                                            (ViewerUiButton::Slower, "-"),
+                                            (ViewerUiButton::Faster, "+"),
+                                        ],
+                                    );
+                                });
+                            spawn_hud_text(
+                                speed,
+                                ViewerUiText::SpeedDetails,
+                                TextRole::Mono,
+                                LabelInk::Primary,
+                            );
+                        });
+                    spawn_hud_key_row(
                         expanded,
-                        &[(ViewerUiButton::Slower, "-"), (ViewerUiButton::Faster, "+")],
+                        &[(ViewerUiButton::FocusNearestImage, "Focus nearest image")],
                     );
-                    spawn_menu_button(
+                    spawn_hud_key_row(
                         expanded,
-                        ViewerUiButton::FocusNearestImage,
-                        "Focus nearest image",
-                    );
-                    spawn_menu_button(
-                        expanded,
-                        ViewerUiButton::JumpNextVisibleCluster,
-                        "Jump to next cluster",
+                        &[(
+                            ViewerUiButton::JumpNextVisibleCluster,
+                            "Jump to next cluster",
+                        )],
                     );
                 });
         });
 }
 
+const BILLBOARD_AXES: [BillboardFacingAxis; 4] = [
+    BillboardFacingAxis::X,
+    BillboardFacingAxis::Y,
+    BillboardFacingAxis::Z,
+    BillboardFacingAxis::All,
+];
+
+#[derive(Component)]
+pub struct BillboardAxisSegments;
+
 fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
+    use hud_chrome::{spawn_hud_key, spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
+    use hud_style::{DotMatrix, HudInteraction, HudSegment, HudSegmented};
+
     parent
         .spawn(pill_node(190.0, ViewerUiPanel::BillboardsPill))
         .with_children(|pill| {
@@ -3176,9 +3251,9 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                 13.0,
             );
             let (mut body, marker) = expanded_panel(ViewerUiPanel::BillboardsExpanded);
-            body.row_gap = Val::Px(3.0);
+            body.row_gap = Val::Px(6.0);
             pill.spawn((body, marker)).with_children(|expanded| {
-                spawn_text(expanded, ViewerUiText::BillboardsDetails);
+                spawn_billboard_stats(expanded);
                 expanded
                     .spawn(Node {
                         column_gap: Val::Px(12.0),
@@ -3187,24 +3262,25 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                     .with_children(|row| {
                         let column = Node {
                             flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(3.0),
+                            row_gap: Val::Px(4.0),
+                            flex_basis: Val::ZERO,
                             flex_grow: 1.0,
                             ..default()
                         };
                         row.spawn(column.clone()).with_children(|appearance| {
-                            spawn_checkbox_row(
+                            spawn_hud_toggle(
                                 appearance,
                                 ViewerUiButton::ToggleBillboardCoordinates,
                                 ViewerUiText::BillboardCoordinatesMark,
                                 "Show coordinates",
                             );
-                            spawn_checkbox_row(
+                            spawn_hud_toggle(
                                 appearance,
                                 ViewerUiButton::ToggleBillboardGridSnap,
                                 ViewerUiText::BillboardGridSnapMark,
                                 "Snap drag to grid",
                             );
-                            spawn_checkbox_row(
+                            spawn_hud_toggle(
                                 appearance,
                                 ViewerUiButton::ToggleBillboardHoverGrowth,
                                 ViewerUiText::BillboardHoverGrowthMark,
@@ -3213,47 +3289,76 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             appearance.spawn(
                                 EngravedLabel::new("Facing axis").with_ink(LabelInk::Header),
                             );
-                            spawn_button_row(
-                                appearance,
-                                &[
-                                    (
-                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::X),
-                                        "X",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Y),
-                                        "Y",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Z),
-                                        "Z",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::All),
-                                        "All",
-                                    ),
-                                ],
-                            );
+                            appearance
+                                .spawn((
+                                    Node {
+                                        align_self: AlignSelf::FlexStart,
+                                        padding: UiRect::all(Val::Px(2.0)),
+                                        ..default()
+                                    },
+                                    HudSegmented::default(),
+                                    BillboardAxisSegments,
+                                ))
+                                .with_children(|group| {
+                                    for (index, axis) in BILLBOARD_AXES.into_iter().enumerate() {
+                                        let key = spawn_hud_key(
+                                            group,
+                                            ViewerUiButton::SetBillboardAxis(axis),
+                                            axis.label(),
+                                            HudKey::flat(),
+                                        );
+                                        group.commands().entity(key).insert(HudSegment(index));
+                                    }
+                                });
                         });
                         row.spawn(column).with_children(|detail| {
                             detail.spawn(
                                 EngravedLabel::new("Cache and detail").with_ink(LabelInk::Header),
                             );
-                            spawn_button_row(
+                            spawn_hud_key_row(
                                 detail,
                                 &[
                                     (ViewerUiButton::TextureLower, "Texture -"),
                                     (ViewerUiButton::TextureHigher, "Texture +"),
                                 ],
                             );
-                            spawn_settings_slider(
-                                detail,
-                                ViewerUiText::BillboardTextureBudgetSummary,
+                            let readout = Node {
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            };
+                            detail.spawn(readout.clone()).with_children(|row| {
+                                row.spawn(EngravedLabel::new("Texture VRAM"));
+                                spawn_hud_text(
+                                    row,
+                                    ViewerUiText::BillboardTextureBudgetSummary,
+                                    TextRole::Mono,
+                                    LabelInk::Primary,
+                                );
+                            });
+                            detail.spawn((
+                                Button,
+                                Node {
+                                    height: Val::Px(32.0),
+                                    width: Val::Percent(100.0),
+                                    ..default()
+                                },
+                                RelativeCursorPosition::default(),
                                 ViewerUiButton::SetTextureBudgetFromSlider,
+                                DotMatrix::slider(0.0),
+                                HudInteraction::default(),
                                 ViewerUiPanel::BillboardTextureBudgetFill,
-                            );
-                            spawn_text(detail, ViewerUiText::BillboardScoreStrength);
-                            spawn_button_row(
+                            ));
+                            detail.spawn(readout).with_children(|row| {
+                                row.spawn(EngravedLabel::new("Score strength"));
+                                spawn_hud_text(
+                                    row,
+                                    ViewerUiText::BillboardScoreStrength,
+                                    TextRole::Mono,
+                                    LabelInk::Primary,
+                                );
+                            });
+                            spawn_hud_key_row(
                                 detail,
                                 &[
                                     (ViewerUiButton::LowerScoreStrength, "-"),
@@ -3266,7 +3371,66 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
         });
 }
 
+fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
+    use hud_chrome::spawn_hud_text;
+    use hud_style::Chassis;
+
+    const COUNTS: &[(&str, BillboardStat)] = &[
+        ("Axis", BillboardStat::Axis),
+        ("Entities", BillboardStat::Entities),
+        ("Loaded", BillboardStat::Loaded),
+        ("Pending", BillboardStat::Pending),
+        ("In flight", BillboardStat::InFlight),
+        ("Failed", BillboardStat::Failed),
+    ];
+    const ACTIVITY: &[(&str, BillboardStat)] = &[
+        ("Uploaded", BillboardStat::Upload),
+        ("Queued", BillboardStat::Queued),
+        ("Oriented", BillboardStat::Oriented),
+        ("Skipped", BillboardStat::Skipped),
+        ("Textured", BillboardStat::Textured),
+    ];
+    parent
+        .spawn((
+            Node {
+                column_gap: Val::Px(14.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                ..default()
+            },
+            Chassis::well(),
+            ViewerUiText::BillboardsDetails,
+        ))
+        .with_children(|stats| {
+            for column in [COUNTS, ACTIVITY] {
+                stats
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        flex_basis: Val::ZERO,
+                        flex_grow: 1.0,
+                        ..default()
+                    })
+                    .with_children(|stats| {
+                        for &(label, stat) in column {
+                            stats
+                                .spawn(Node {
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    column_gap: Val::Px(4.0),
+                                    ..default()
+                                })
+                                .with_children(|row| {
+                                    row.spawn(EngravedLabel::new(label));
+                                    spawn_hud_text(row, stat, TextRole::Mono, LabelInk::Primary);
+                                });
+                        }
+                    });
+            }
+        });
+}
+
 fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
+    use hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::DebugPill))
         .with_children(|pill| {
@@ -3278,21 +3442,34 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::DebugExpanded))
                 .with_children(|expanded| {
-                    spawn_title(expanded, "Catalog benchmark");
-                    spawn_button_row(
+                    expanded
+                        .spawn(EngravedLabel::new("Catalog benchmark").with_ink(LabelInk::Header));
+                    spawn_hud_key_row(
                         expanded,
                         &[
                             (ViewerUiButton::StartBenchmark, "Run"),
                             (ViewerUiButton::CycleBenchmarkDuration, "Duration"),
                         ],
                     );
-                    spawn_text(expanded, ViewerUiText::BenchmarkStatus);
-                    spawn_text(expanded, ViewerUiText::BenchmarkDetails);
+                    spawn_hud_text(
+                        expanded,
+                        ViewerUiText::BenchmarkStatus,
+                        TextRole::Label,
+                        LabelInk::Primary,
+                    );
+                    spawn_hud_text(
+                        expanded,
+                        ViewerUiText::BenchmarkDetails,
+                        TextRole::Mono,
+                        LabelInk::Secondary,
+                    );
                 });
         });
 }
 
 fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
+    use hud_chrome::spawn_hud_text;
+
     parent
         .spawn(pill_node(READOUT_WIDTH, ViewerUiPanel::PerformancePill))
         .with_children(|pill| {
@@ -3308,12 +3485,25 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
             .with_children(spawn_cruise_readout);
             pill.spawn(expanded_panel(ViewerUiPanel::PerformanceExpanded))
                 .with_children(|expanded| {
-                    spawn_title(expanded, "Performance");
-                    spawn_text(expanded, ViewerUiText::PerformanceDetails);
-                    spawn_caption(expanded, "Frame time (ms)");
-                    spawn_graph(expanded, PERF_GRAPH_BARS, PerfGraphBar::Time);
-                    spawn_caption(expanded, "Distribution");
-                    spawn_graph(expanded, PERF_HISTOGRAM_BINS, PerfGraphBar::Histogram);
+                    expanded.spawn(EngravedLabel::new("Performance").with_ink(LabelInk::Header));
+                    spawn_hud_text(
+                        expanded,
+                        ViewerUiText::PerformanceDetails,
+                        TextRole::Mono,
+                        LabelInk::Primary,
+                    );
+                    spawn_graph(
+                        expanded,
+                        "Frame time (ms)",
+                        PERF_GRAPH_BARS,
+                        PerfGraph::Time,
+                    );
+                    spawn_graph(
+                        expanded,
+                        "Distribution",
+                        PERF_HISTOGRAM_BINS,
+                        PerfGraph::Histogram,
+                    );
                 });
         });
 }
@@ -3583,17 +3773,6 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
         ));
 }
 
-fn spawn_caption(parent: &mut ChildSpawnerCommands, label: &str) {
-    parent.spawn((
-        Text::new(label),
-        TextFont {
-            font_size: 11.0,
-            ..default()
-        },
-        TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
-    ));
-}
-
 pub(crate) fn spawn_title(parent: &mut ChildSpawnerCommands, label: &str) {
     parent.spawn((
         Text::new(label),
@@ -3617,27 +3796,32 @@ pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiT
     ));
 }
 
-fn spawn_graph(parent: &mut ChildSpawnerCommands, count: usize, bar: fn(usize) -> PerfGraphBar) {
+fn spawn_graph(parent: &mut ChildSpawnerCommands, caption: &str, count: usize, graph: PerfGraph) {
+    use hud_style::{ColumnLevel, DotMatrix};
+
     parent
         .spawn(Node {
-            width: Val::Percent(100.0),
-            height: Val::Px(40.0),
-            align_items: AlignItems::FlexEnd,
-            column_gap: Val::Px(2.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(3.0),
             ..default()
         })
-        .with_children(|graph| {
-            for index in 0..count {
-                graph.spawn((
-                    Node {
-                        width: Val::Px(4.0),
-                        height: Val::Px(2.0),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.32, 0.74, 0.93, 0.82)),
-                    bar(index),
-                ));
-            }
+        .with_children(|panel| {
+            panel.spawn(EngravedLabel::new(caption));
+            panel.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(28.0),
+                    ..default()
+                },
+                DotMatrix::levels(vec![
+                    ColumnLevel {
+                        level: 0.0,
+                        tone: 0
+                    };
+                    count
+                ]),
+                graph,
+            ));
         });
 }
 
@@ -3707,6 +3891,28 @@ fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dot-matrix texture budget slider draws its own rounded glass; a
+    /// track color painted behind it shows as a square box around it.
+    #[test]
+    fn the_texture_budget_slider_keeps_no_track_color() {
+        let mut app = App::new();
+        app.add_systems(Update, update_resolution_button_colors);
+        let slider = app
+            .world_mut()
+            .spawn((
+                Button,
+                ViewerUiButton::SetTextureBudgetFromSlider,
+                Interaction::Hovered,
+                BackgroundColor(Color::NONE),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<BackgroundColor>(slider).unwrap().0,
+            Color::NONE
+        );
+    }
 
     #[test]
     fn opening_a_linked_page_folds_the_pages_before_it_and_loads() {
