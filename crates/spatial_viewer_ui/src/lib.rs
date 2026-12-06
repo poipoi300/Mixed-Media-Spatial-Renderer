@@ -998,10 +998,8 @@ impl ShowButtonState for ButtonFaceItem<'_, '_> {
             let shown = key.with_selected(active).with_disabled(disabled);
             key.set_if_neq(shown);
         } else if let Some(toggle) = self.toggle.as_mut() {
-            // A disabled switch dims and goes unlit but keeps showing
-            // which way its setting is.
             let shown = HudToggle {
-                on: if disabled { toggle.on } else { active },
+                on: active,
                 disabled,
                 ..**toggle
             };
@@ -2717,7 +2715,7 @@ pub fn update_start_button_colors(
                     _ => start_menu.url_draft.scroll_for_more,
                 };
                 if start_menu.picking_folder {
-                    set_disabled_button_color(color);
+                    set_disabled_switch(color, checked);
                 } else {
                     set_button_color(color, checked, interaction);
                 }
@@ -3764,7 +3762,13 @@ pub(crate) fn set_button_color(
 }
 
 pub(crate) fn set_disabled_button_color(face: impl ShowButtonState) {
-    face.show(false, true, disabled_button_color());
+    set_disabled_switch(face, false);
+}
+
+/// Show a disabled switch, dimmed, still showing `on`, the setting it
+/// holds; what is disabled is changing it, not what it says.
+pub(crate) fn set_disabled_switch(face: impl ShowButtonState, on: bool) {
+    face.show(on, true, disabled_button_color());
 }
 
 pub(crate) fn disabled_button_color() -> Color {

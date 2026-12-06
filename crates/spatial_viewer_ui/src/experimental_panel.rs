@@ -14,9 +14,8 @@ use crate::menu_style::{
     spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuText, PANEL_GAP,
 };
 use crate::{
-    set_button_color, set_disabled_button_color, ButtonInteractionQuery, PauseMenuState,
-    PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    set_button_color, set_disabled_switch, ButtonInteractionQuery, PauseMenuState, PauseScreen,
+    UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
@@ -970,10 +969,16 @@ pub fn update_experimental_button_colors(
         let Some((enabled, active)) = state else {
             continue;
         };
+        // A disabled switch still shows the setting it holds.
+        let saved = match *button {
+            ViewerUiButton::ToggleGaussianSplats => settings.gaussian_splats,
+            ViewerUiButton::ToggleSplatJitter => settings.splat_jitter,
+            _ => false,
+        };
         if enabled {
             set_button_color(face, active, interaction);
         } else {
-            set_disabled_button_color(face);
+            set_disabled_switch(face, saved);
         }
     }
 }
@@ -981,6 +986,42 @@ pub fn update_experimental_button_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud_style::HudToggle;
+
+    /// The switch for `action` after the color system ran over `settings`.
+    fn shown_switch(settings: ExperimentalSettings, action: ViewerUiButton) -> HudToggle {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(settings)
+            .add_systems(Update, update_experimental_button_colors);
+        let switch = app
+            .world_mut()
+            .spawn((Button, action, HudToggle::default()))
+            .id();
+        app.update();
+        *app.world().get::<HudToggle>(switch).expect("switch")
+    }
+
+    #[test]
+    fn disabled_switches_still_show_their_saved_setting() {
+        // Jitter is saved on but splats are off, so it cannot change.
+        let jitter = ExperimentalSettings {
+            splat_jitter: true,
+            ..default()
+        };
+        let shown = shown_switch(jitter, ViewerUiButton::ToggleSplatJitter);
+        assert!(shown.disabled && shown.on);
+
+        // Splats are saved on, but the GPU turned out not to support them.
+        let mut unsupported = ExperimentalSettings {
+            gaussian_splats: true,
+            ..default()
+        };
+        unsupported.status.splat_probed = true;
+        unsupported.status.splat_supported = false;
+        let shown = shown_switch(unsupported, ViewerUiButton::ToggleGaussianSplats);
+        assert!(shown.disabled && shown.on);
+    }
 
     #[test]
     fn defaults_stay_on_standard_billboards_with_dlss_off() {

@@ -12,8 +12,9 @@ use crate::menu_style::{
     menu_chassis, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
 };
 use crate::{
-    set_button_color, set_disabled_button_color, spawn_settings_slider, ButtonInteractionQuery,
-    UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    set_button_color, set_disabled_button_color, set_disabled_switch, spawn_settings_slider,
+    ButtonInteractionQuery, UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -323,9 +324,10 @@ pub fn update_animation_button_colors(
             ViewerUiButton::ToggleAnimationsDisabled => {
                 set_button_color(color, settings.all_disabled, interaction);
             }
-            ViewerUiButton::ToggleAnimation(_) | ViewerUiButton::SetAnimationScaleFromSlider
-                if settings.all_disabled =>
-            {
+            ViewerUiButton::ToggleAnimation(animation) if settings.all_disabled => {
+                set_disabled_switch(color, settings.is_turned_on(animation));
+            }
+            ViewerUiButton::SetAnimationScaleFromSlider if settings.all_disabled => {
                 set_disabled_button_color(color);
             }
             ViewerUiButton::ToggleAnimation(animation) => {
@@ -342,6 +344,62 @@ pub fn update_animation_button_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud_style::HudToggle;
+
+    /// The switches after the color system ran over `settings`, starting
+    /// from switches that show off.
+    fn shown_switches(settings: AnimationSettings) -> Vec<(Animation, HudToggle)> {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(settings)
+            .add_systems(Update, update_animation_button_colors);
+        let switches: Vec<_> = Animation::ALL
+            .into_iter()
+            .map(|animation| {
+                let entity = app
+                    .world_mut()
+                    .spawn((
+                        Button,
+                        ViewerUiButton::ToggleAnimation(animation),
+                        HudToggle::default(),
+                    ))
+                    .id();
+                (animation, entity)
+            })
+            .collect();
+        app.update();
+        switches
+            .into_iter()
+            .map(|(animation, entity)| {
+                let toggle = *app.world().get::<HudToggle>(entity).expect("switch");
+                (animation, toggle)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn disabled_switches_still_show_their_saved_setting() {
+        let all_on = shown_switches(AnimationSettings::new(true, 1.0, []));
+        for (animation, toggle) in all_on {
+            assert!(toggle.disabled, "{animation:?} is not disabled");
+            assert!(toggle.on, "{animation:?} hides that it is on");
+        }
+
+        let one_off = shown_switches(AnimationSettings::new(
+            true,
+            1.0,
+            [Animation::CameraFlights],
+        ));
+        for (animation, toggle) in one_off {
+            assert!(toggle.disabled);
+            assert_eq!(toggle.on, animation != Animation::CameraFlights);
+        }
+
+        for (animation, toggle) in shown_switches(AnimationSettings::new(false, 1.0, [])) {
+            assert!(!toggle.disabled, "{animation:?} stays disabled");
+            assert!(toggle.on);
+        }
+    }
 
     #[test]
     fn disabling_all_overrides_each_switch_but_keeps_it() {
