@@ -20,14 +20,22 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use bevy::ecs::message::MessageCursor;
+use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
+use bevy::window::PrimaryWindow;
 
 use spatial_api::{
     ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget, LocalActionKind,
     PanelLayoutHint, WidgetAccent,
 };
 
+use crate::hud_frame::{
+    hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HudRightColumn, HUD_GAP, HUD_INSET,
+    WHEEL_LINE_PIXELS,
+};
 use crate::hud_style::{
     set_slider_fraction, DotMatrix, EngravedLabel, HudFonts, HudKey, HudSegmented, HudTheme,
     HudToggle,
@@ -37,7 +45,7 @@ use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, Viewer
 mod view;
 
 pub(crate) use view::spawn_control_panel_pill;
-pub use view::{PanelFill, PanelInk, SectionHeading};
+pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 
 /// Option rows the dropdown menu can show at once.
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = 9;
@@ -1731,6 +1739,102 @@ type FillQuery<'w, 's> = Query<
     ),
 >;
 
+/// What the open panel may cover: its width, and the height of its
+/// scrolling body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PanelRoom {
+    pub width: f32,
+    pub body_height: f32,
+}
+
+/// The room a panel whose top-left corner sits at `pill.min` has in a
+/// window of `window` logical pixels: up to the right-hand `column` or the
+/// gizmo, whichever it would reach first, less `trailing` for what follows
+/// it in its row, and down to just above the dock.
+pub(crate) fn panel_room(
+    window: Vec2,
+    pill: Rect,
+    column: Option<Rect>,
+    trailing: f32,
+) -> PanelRoom {
+    let frame = hud_safe_frame(window);
+    let bottom = hud_dock_rect(window).min.y - HUD_GAP;
+    let mut right = frame.max.x - HUD_INSET;
+    for obstacle in column.into_iter().chain(hud_gizmo_rect(window)) {
+        let beside = obstacle.min.y < bottom && obstacle.max.y > pill.min.y;
+        if beside && !obstacle.is_empty() && obstacle.min.x > pill.min.x {
+            right = right.min(obstacle.min.x - HUD_GAP);
+        }
+    }
+    PanelRoom {
+        width: (right - pill.min.x - trailing).max(0.0),
+        body_height: (bottom - view::PILL_PADDING_Y - pill.min.y - view::PILL_BODY_TOP).max(0.0),
+    }
+}
+
+/// The window, the right-hand column and the panel body's scroll, which
+/// fit the open panel between the HUD's other elements.
+#[derive(SystemParam)]
+pub struct PanelFit<'w, 's> {
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    wheel: Option<Res<'w, Messages<MouseWheel>>>,
+    wheel_cursor: Local<'s, MessageCursor<MouseWheel>>,
+    columns:
+        Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HudRightColumn>>,
+    bodies: Query<
+        'w,
+        's,
+        (
+            &'static mut ScrollPosition,
+            &'static RelativeCursorPosition,
+            &'static ComputedNode,
+        ),
+        With<ControlPanelBody>,
+    >,
+}
+
+impl PanelFit<'_, '_> {
+    /// The room a panel at `pill` has, once the window is known.
+    fn room(&self, pill: Rect, trailing: f32) -> Option<PanelRoom> {
+        let window = self.windows.single().ok()?.resolution.size();
+        let column = self
+            .columns
+            .iter()
+            .map(|(node, transform)| logical_rect(node, transform))
+            .next();
+        Some(panel_room(window, pill, column, trailing))
+    }
+
+    /// Scroll the body with the wheel while the pointer is over it, as the
+    /// right-hand column does, and keep it within its content.
+    fn scroll(&mut self, active: bool) {
+        let pixels: f32 = match &self.wheel {
+            Some(messages) => self
+                .wheel_cursor
+                .read(messages)
+                .map(|event| match event.unit {
+                    MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
+                    MouseScrollUnit::Pixel => event.y,
+                })
+                .sum(),
+            None => 0.0,
+        };
+        for (mut scroll, cursor, computed) in &mut self.bodies {
+            let scale = computed.inverse_scale_factor();
+            let max_scroll = ((computed.content_size.y - computed.size().y) * scale).max(0.0);
+            let delta = if active && cursor.cursor_over() {
+                pixels
+            } else {
+                0.0
+            };
+            let y = (scroll.y - delta).clamp(0.0, max_scroll);
+            if scroll.y != y {
+                scroll.y = y;
+            }
+        }
+    }
+}
+
 /// Shows, hides and sizes the panel's parts, and brings displays and
 /// segmented tracks in step with the panel state.
 pub fn update_control_panels(
@@ -1740,11 +1844,22 @@ pub fn update_control_panels(
     mut widget_panels: WidgetPanelQuery,
     anchors: AnchorQuery,
     mut fills: FillQuery,
+    mut fit: PanelFit,
 ) {
     let pill_rect = shell_panels
         .iter()
         .find(|(_, panel, ..)| matches!(panel, ViewerUiPanel::ControlPanelPill))
         .map(|(_, _, node, transform)| logical_rect(node, transform));
+    // The edit pill shares the panel's row, so the panel leaves it room.
+    let trailing = shell_panels
+        .iter()
+        .find(|(node, panel, ..)| {
+            matches!(panel, ViewerUiPanel::EditPill) && node.display != Display::None
+        })
+        .map_or(0.0, |(_, _, computed, _)| {
+            computed.size().x * computed.inverse_scale_factor() + HUD_GAP
+        });
+    let room = pill_rect.and_then(|pill| fit.room(pill, trailing));
     let anchor_rect = state.open_dropdown_id().and_then(|open| {
         anchors
             .iter()
@@ -1756,17 +1871,20 @@ pub fn update_control_panels(
     for (mut node, panel, ..) in &mut shell_panels {
         match panel {
             ViewerUiPanel::ControlPanelPill => {
-                let width = if !state.pill_expanded {
+                let wanted = if !state.pill_expanded {
                     PILL_COLLAPSED_WIDTH
                 } else if panel_is_wide(&state.panel) {
                     PILL_WIDE_WIDTH
                 } else {
                     PILL_NARROW_WIDTH
                 };
+                let width = room.map_or(wanted, |room| room.width.min(wanted));
                 set_if_differs(&mut node.width, Val::Px(width));
             }
             ViewerUiPanel::ControlPanelExpanded => {
                 set_if_differs(&mut node.display, display_if(state.pill_expanded));
+                let max_height = room.map_or(Val::Auto, |room| Val::Px(room.body_height));
+                set_if_differs(&mut node.max_height, max_height);
             }
             ViewerUiPanel::ControlDropdown => {
                 let open = state.pill_expanded && state.dropdown_active();
@@ -1852,6 +1970,8 @@ pub fn update_control_panels(
             }
         }
     }
+    // The dropdown owns the wheel while it is open.
+    fit.scroll(state.pill_expanded && !state.dropdown_active());
     if let Some(theme) = theme {
         for (fill, mut background, mut border) in &mut fills {
             if theme.is_changed() || fill.is_added() {
@@ -3391,9 +3511,41 @@ mod tests {
     /// Lay the open panel out with Bevy's own text measurement and layout in
     /// a window of `size`, as the viewer places it in its left column.
     fn laid_out_patchbay(size: UVec2) -> App {
-        use crate::hud_style::{style_key_labels, HudFonts, HudTheme, DOTO, GEIST, GEIST_MONO};
+        ui_layout_app(size, patchbay_panel(), |world| {
+            world
+                .commands()
+                .spawn(Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(18.0),
+                    left: Val::Px(18.0),
+                    width: Val::Px(300.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::FlexStart,
+                    ..default()
+                })
+                .with_children(spawn_control_panel_pill);
+        })
+    }
+
+    /// Lay out the viewer's whole HUD, with `panel` open in the control
+    /// panel, in a window of `size`.
+    fn laid_out_viewer_ui(size: UVec2, panel: ControlPanel) -> App {
+        ui_layout_app(size, panel, |world| {
+            crate::spawn_viewer_ui(&mut world.commands());
+        })
+    }
+
+    /// An app that lays UI out headlessly with Bevy's own text measurement
+    /// and layout, in a window and UI camera of `size`, with `panel` open.
+    /// `spawn` adds the UI under test.
+    fn ui_layout_app(size: UVec2, panel: ControlPanel, spawn: impl FnOnce(&mut World)) -> App {
+        use crate::hud_frame::fit_hud_right_column;
+        use crate::hud_style::{
+            layout_engraved_labels, style_key_labels, HudFonts, HudTheme, DOTO, GEIST, GEIST_MONO,
+        };
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
         use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::input::mouse::MouseWheel;
         use bevy::text::{
             detect_text_needs_rerender, CosmicFontSystem, Font, SwashCache, TextPipeline,
         };
@@ -3401,23 +3553,26 @@ mod tests {
         use bevy::ui::update::propagate_ui_target_cameras;
         use bevy::ui::widget::measure_text_system;
         use bevy::ui::{ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera};
+        use bevy::window::PrimaryWindow;
 
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<Font>();
-        let faces: [(Handle<Font>, &[u8]); 3] = [
+            .init_asset::<Font>()
+            .add_message::<MouseWheel>();
+        let mono: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf");
+        let faces: [(Handle<Font>, &[u8]); 4] = [
             (
                 GEIST,
                 include_bytes!("../../../assets/fonts/Geist-Variable.ttf"),
             ),
-            (
-                GEIST_MONO,
-                include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf"),
-            ),
+            (GEIST_MONO, mono),
             (
                 DOTO,
                 include_bytes!("../../../assets/fonts/Doto-Variable.ttf"),
             ),
+            // Stands in for Bevy's built-in monospaced font, which the
+            // viewer's older pills use.
+            (Handle::default(), mono),
         ];
         {
             let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
@@ -3438,7 +3593,7 @@ mod tests {
         .init_resource::<HudTheme>()
         .init_resource::<HudFonts>();
         let mut state = ControlPanelState::default();
-        state.apply_panel(patchbay_panel(), 0, 0);
+        state.apply_panel(panel, 0, 0);
         state.pill_expanded = true;
         app.insert_resource(state);
         app.add_systems(
@@ -3448,12 +3603,14 @@ mod tests {
                 update_control_text,
                 update_control_panels,
                 style_key_labels,
+                fit_hud_right_column,
             )
                 .chain(),
         )
         .add_systems(
             PostUpdate,
             (
+                layout_engraved_labels,
                 ApplyDeferred,
                 propagate_ui_target_cameras,
                 detect_text_needs_rerender::<Text>,
@@ -3473,39 +3630,130 @@ mod tests {
         );
         let world = app.world_mut();
         world.spawn((
-            Camera2d,
-            Camera {
-                computed: ComputedCameraValues {
-                    target_info: Some(RenderTargetInfo {
-                        physical_size: size,
-                        scale_factor: 1.0,
-                    }),
-                    ..default()
-                },
-                viewport: Some(Viewport {
-                    physical_size: size,
-                    ..default()
-                }),
+            Window {
+                resolution: (size.x, size.y).into(),
                 ..default()
             },
+            PrimaryWindow,
         ));
-        world
-            .commands()
-            .spawn(Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(18.0),
-                left: Val::Px(18.0),
-                width: Val::Px(300.0),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::FlexStart,
-                ..default()
-            })
-            .with_children(spawn_control_panel_pill);
+        spawn(world);
         world.flush();
-        for _ in 0..4 {
+        let target = ComputedCameraValues {
+            target_info: Some(RenderTargetInfo {
+                physical_size: size,
+                scale_factor: 1.0,
+            }),
+            ..default()
+        };
+        let viewport = Some(Viewport {
+            physical_size: size,
+            ..default()
+        });
+        let mut cameras = world.query::<&mut Camera>();
+        if cameras.iter(world).next().is_none() {
+            world.spawn((Camera2d, Camera::default()));
+        }
+        for mut camera in cameras.iter_mut(world) {
+            camera.computed = target.clone();
+            camera.viewport = viewport.clone();
+        }
+        // Layout reads the previous frame's placement to fit the panel, so
+        // let it settle.
+        for _ in 0..8 {
             app.update();
         }
         app
+    }
+
+    /// The border box of a laid-out node, in window pixels.
+    fn outer_rect(world: &World, entity: Entity) -> Rect {
+        let node = world.get::<ComputedNode>(entity).expect("laid out");
+        let transform = world.get::<UiGlobalTransform>(entity).expect("placed");
+        Rect::from_center_size(transform.translation, node.size())
+    }
+
+    /// A panel taller than any of the test windows: the patchbay with a
+    /// long search section.
+    fn tall_patchbay_panel() -> ControlPanel {
+        let mut panel = patchbay_panel();
+        let Some(ControlWidget::Sections { sections, .. }) = panel.widgets.first_mut() else {
+            panic!("the patchbay starts with sections");
+        };
+        let slider = sections[1].children[0].clone();
+        for index in 0..10 {
+            let mut more = slider.clone();
+            if let ControlWidget::Slider { id, .. } = &mut more {
+                *id = format!("extra_{index}");
+            }
+            sections[1].children.push(more);
+        }
+        panel
+    }
+
+    #[test]
+    fn the_open_panel_fits_between_the_hud_elements() {
+        use crate::hud_frame::{hud_dock_rect, hud_gizmo_rect, HudRightColumn};
+
+        let sizes = [
+            UVec2::new(960, 540),
+            UVec2::new(1440, 900),
+            UVec2::new(1000, 1000),
+            UVec2::new(960, 1440),
+            UVec2::new(2560, 1080),
+        ];
+        for size in sizes {
+            let mut app = laid_out_viewer_ui(size, tall_patchbay_panel());
+            let world = app.world_mut();
+            let window = Rect::from_corners(Vec2::ZERO, size.as_vec2());
+            let mut panels = world.query::<(Entity, &ViewerUiPanel)>();
+            let mut find = |world: &World, wanted: fn(&ViewerUiPanel) -> bool| {
+                panels
+                    .iter(world)
+                    .find(|(_, panel)| wanted(panel))
+                    .map(|(entity, _)| entity)
+                    .expect("panel spawned")
+            };
+            let pill = outer_rect(
+                world,
+                find(world, |panel| {
+                    matches!(panel, ViewerUiPanel::ControlPanelPill)
+                }),
+            );
+            let edit = outer_rect(
+                world,
+                find(world, |panel| matches!(panel, ViewerUiPanel::EditPill)),
+            );
+            let mut columns = world.query_filtered::<Entity, With<HudRightColumn>>();
+            let column_entity = columns.single(world).expect("one right column");
+            let column = outer_rect(world, column_entity);
+            let dock = hud_dock_rect(size.as_vec2());
+
+            assert!(
+                pill.width() > 300.0,
+                "the panel is open at {size}: {pill:?}"
+            );
+            assert_eq!(
+                window.union(pill),
+                window,
+                "the panel {pill:?} leaves the window at {size}"
+            );
+            assert!(
+                pill.max.y <= dock.min.y,
+                "the panel {pill:?} reaches the dock {dock:?} at {size}"
+            );
+            if let Some(gizmo) = hud_gizmo_rect(size.as_vec2()) {
+                assert!(
+                    pill.intersect(gizmo).is_empty(),
+                    "the panel {pill:?} covers the gizmo {gizmo:?} at {size}"
+                );
+            }
+            for (name, rect) in [("panel", pill), ("edit pill", edit)] {
+                assert!(
+                    rect.intersect(column).is_empty(),
+                    "the {name} {rect:?} covers the right column {column:?} at {size}"
+                );
+            }
+        }
     }
 
     /// The physical rect of a laid-out node.
@@ -3551,5 +3799,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_hovered_panel_unless_the_dropdown_owns_it() {
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), tall_patchbay_panel());
+        let mut bodies = app
+            .world_mut()
+            .query_filtered::<Entity, With<ControlPanelBody>>();
+        let body = bodies.single(app.world()).expect("one panel body");
+        let wheel_down = |app: &mut App, over: bool| {
+            app.world_mut()
+                .entity_mut(body)
+                .insert(RelativeCursorPosition {
+                    cursor_over: over,
+                    normalized: None,
+                });
+            app.world_mut().write_message(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: -2.0,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world().get::<ScrollPosition>(body).expect("scrolls").y
+        };
+        assert_eq!(wheel_down(&mut app, false), 0.0, "not hovered");
+        let scrolled = wheel_down(&mut app, true);
+        assert!(scrolled > 0.0, "hovered: {scrolled}");
+
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_dropdown("x_source");
+        assert_eq!(wheel_down(&mut app, true), scrolled, "the dropdown owns it");
     }
 }

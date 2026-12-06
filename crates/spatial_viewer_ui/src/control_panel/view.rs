@@ -52,6 +52,12 @@ pub(super) const DROPDOWN_MIN_WIDTH: f32 = 240.0;
 pub(super) const DROPDOWN_GAP: f32 = 6.0;
 /// Above the HUD's pills, below the context menu and prompts.
 const DROPDOWN_Z_INDEX: i32 = 20;
+/// Vertical padding inside the panel chassis.
+pub(super) const PILL_PADDING_Y: f32 = 10.0;
+/// Gap between the panel's header and its body.
+pub(super) const PILL_ROW_GAP: f32 = 10.0;
+/// From the panel's top edge to the top of its body.
+pub(super) const PILL_BODY_TOP: f32 = PILL_PADDING_Y + CONTROL_HEIGHT + PILL_ROW_GAP;
 /// Glyph for a value swap.
 const SWAP_GLYPH: &str = "↔";
 /// Glyph after a select's value.
@@ -167,6 +173,10 @@ impl PanelFill {
     }
 }
 
+/// The open panel's scrolling body.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct ControlPanelBody;
+
 /// A section's engraved heading, kept in step with the server's label.
 #[derive(Component, Debug, Clone)]
 pub struct SectionHeading(pub String);
@@ -277,9 +287,9 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
             Node {
                 width: Val::Px(super::PILL_COLLAPSED_WIDTH),
                 max_width: Val::Vw(94.0),
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(PILL_PADDING_Y)),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(10.0),
+                row_gap: Val::Px(PILL_ROW_GAP),
                 ..default()
             },
             Chassis::panel(),
@@ -293,6 +303,8 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
         ))
         .with_children(|pill| {
             spawn_pill_header(pill);
+            // The body scrolls inside the height left above the dock; the
+            // dropdown is the pill's child, so the scroll never clips it.
             pill.spawn((
                 Node {
                     display: Display::None,
@@ -300,8 +312,12 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
                     min_width: Val::Px(0.0),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(12.0),
+                    overflow: Overflow::scroll_y(),
                     ..default()
                 },
+                ScrollPosition::default(),
+                RelativeCursorPosition::default(),
+                ControlPanelBody,
                 ViewerUiPanel::ControlPanelExpanded,
             ))
             .with_children(|expanded| {
