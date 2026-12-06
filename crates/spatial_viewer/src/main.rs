@@ -669,6 +669,7 @@ fn main() -> Result<()> {
             user_theme_path: catalog_session::user_state_directory()
                 .map(|directory| directory.join(USER_THEME_FILE_NAME)),
         })
+        .add_plugins(spatial_viewer_ui::HudFramePlugin)
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -1272,6 +1273,7 @@ fn setup_scene(
             Msaa::Off,
             camera_transform,
             fly_camera,
+            spatial_viewer_ui::HudViewCamera,
         ))
         .id();
     apply_experimental_camera_pipeline_on_spawn(&mut commands, scene_camera, &experimental);
@@ -2053,6 +2055,7 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
     input: ControlInput,
+    buttons: spatial_viewer_ui::ButtonInteractionQuery,
     ui_capture: Res<UiInputCapture>,
     mut pause_menu: ResMut<PauseMenuState>,
     mut controls: ResMut<ControlPanelState>,
@@ -2065,12 +2068,26 @@ fn toggle_pause_menu(
             camera.velocity = Vec3::ZERO;
         }
     };
+    if buttons.iter().any(|(interaction, button)| {
+        *interaction == Interaction::Pressed
+            && matches!(button, spatial_viewer_ui::ViewerUiButton::PauseMenu)
+    }) {
+        controls.clear_focus();
+        text_entry.cancel();
+        if pause_menu.paused {
+            pause_menu.resume();
+        } else {
+            pause_menu.escape_pressed();
+        }
+        stop_camera(&mut query);
+        return;
+    }
     if input.just_pressed(Action::ShowControls) {
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
     }
-    if !input.just_pressed(Action::PauseMenu) || ui_capture.context_menu_open {
+    if ui_capture.context_menu_open || !input.just_pressed(Action::PauseMenu) {
         return;
     }
     if controls.input_focused() {
@@ -3022,6 +3039,73 @@ mod tests {
 
         let settings = app.world().resource::<MediaSettings>();
         assert_eq!(settings.video(PATH).speed, 1.5);
+    }
+
+    #[test]
+    fn menu_cap_toggles_directly_while_escape_steps_back() {
+        use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget, ViewerUiButton};
+
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ControlPanelState>()
+            .init_resource::<TextEntry>()
+            .init_resource::<SelectionState>()
+            .add_systems(Update, toggle_pause_menu);
+
+        let world = app.world_mut();
+        world
+            .resource_mut::<SelectionState>()
+            .select_only_images([7]);
+        world
+            .resource_mut::<TextEntry>()
+            .begin(TextEntryTarget::Search, "ink");
+        let cap = world
+            .spawn((Button, Interaction::Pressed, ViewerUiButton::PauseMenu))
+            .id();
+        app.update();
+        let world = app.world_mut();
+        assert!(world.resource::<PauseMenuState>().paused);
+        assert!(!world.resource::<TextEntry>().is_active());
+        assert!(world.resource::<SelectionState>().is_selected(7));
+        world.resource_mut::<PauseMenuState>().screen = spatial_viewer_ui::PauseScreen::Settings;
+        world.entity_mut(cap).insert(Interaction::Hovered);
+        app.update();
+        app.world_mut().entity_mut(cap).insert(Interaction::Pressed);
+        app.update();
+        assert!(!app.world().resource::<PauseMenuState>().paused);
+
+        let world = app.world_mut();
+        world.entity_mut(cap).insert(Interaction::None);
+        let Input::Key(pause_key) = world
+            .resource::<ControlBindings>()
+            .chords(Action::PauseMenu)
+            .next()
+            .unwrap()
+            .input
+        else {
+            panic!("the default pause binding is a keyboard key");
+        };
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(pause_key);
+        app.update();
+        let world = app.world_mut();
+        assert!(!world.resource::<SelectionState>().is_selected(7));
+        assert!(!world.resource::<PauseMenuState>().paused);
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset(pause_key);
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(pause_key);
+        app.update();
+        assert!(app.world().resource::<PauseMenuState>().paused);
     }
 
     /// Input-driven systems need a window and input resources to run, but

@@ -1,5 +1,10 @@
 use bevy::{prelude::*, ui::FocusPolicy};
 
+use crate::hud_chrome::HudInk;
+use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_INSET};
+use crate::hud_style::{floating_drop_shadow, Chassis, LabelInk, TextRole};
+use crate::ViewerUiPanel;
+
 #[derive(Resource, Default)]
 pub struct SessionHudState {
     pub status: Option<String>,
@@ -11,35 +16,45 @@ pub struct SessionPill;
 #[derive(Component)]
 pub struct SessionPillText;
 
+/// Space between the dock and gizmo, sized by the HUD frame.
+#[derive(Component)]
+pub(crate) struct SessionPillLane;
+
 pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
     parent
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(18.0),
-            width: Val::Percent(100.0),
-            justify_content: JustifyContent::Center,
-            ..default()
-        })
+        .spawn((
+            SessionPillLane,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(HUD_INSET),
+                height: Val::Px(HUD_DOCK_HEIGHT),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
         .with_children(|center| {
             center
                 .spawn((
                     SessionPill,
                     Node {
                         display: Display::None,
-                        // Narrow enough to stay clear of the bottom-right gizmo.
-                        max_width: Val::Percent(40.0),
+                        max_width: Val::Percent(100.0),
+                        max_height: Val::Percent(100.0),
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
-                        border_radius: BorderRadius::all(Val::Px(14.0)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
                     FocusPolicy::Pass,
-                    BackgroundColor(Color::srgba(0.08, 0.10, 0.13, 0.90)),
+                    Chassis::floating(),
+                    floating_drop_shadow(),
                 ))
                 .with_child((
                     SessionPillText,
                     Text::default(),
-                    TextFont::from_font_size(13.0),
-                    TextColor(Color::srgb(0.78, 0.83, 0.88)),
+                    TextFont::default(),
+                    TextColor::default(),
+                    HudInk::new(TextRole::Body, LabelInk::Secondary),
                 ));
         });
 }
@@ -62,5 +77,29 @@ pub fn update_session_hud(
     }
     for mut label in &mut labels {
         status.clone_into(&mut label.0);
+    }
+}
+
+// Notices live outside HudPanels so feedback still shows with the HUD hidden.
+pub(crate) fn style_viewer_notices(
+    mut commands: Commands,
+    mut panels: Query<(Entity, &ViewerUiPanel, &Children, &mut Node), Added<ViewerUiPanel>>,
+) {
+    for (entity, kind, children, mut node) in &mut panels {
+        if !matches!(kind, ViewerUiPanel::Notices) {
+            continue;
+        }
+        node.top = Val::Px(HUD_INSET);
+        node.max_width = Val::Percent(40.0);
+        node.border = UiRect::ZERO;
+        commands
+            .entity(entity)
+            .remove::<(BackgroundColor, BorderColor)>()
+            .insert((Chassis::floating(), floating_drop_shadow()));
+        for child in children.iter() {
+            commands
+                .entity(child)
+                .insert(HudInk::new(TextRole::Body, LabelInk::Primary));
+        }
     }
 }

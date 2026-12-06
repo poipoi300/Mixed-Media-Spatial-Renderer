@@ -37,6 +37,9 @@ pub const HUD_INSET: f32 = 18.0;
 pub const HUD_GIZMO_MAX: f32 = 340.0;
 const HUD_GIZMO_MIN: f32 = 220.0;
 const HUD_GIZMO_FRACTION: f32 = 0.28;
+const HUD_DOCK_WIDTH: f32 = 420.0;
+pub(crate) const HUD_DOCK_HEIGHT: f32 = 86.0;
+pub(crate) const HUD_GAP: f32 = 8.0;
 
 /// The square the axis gizmo occupies: the bottom-right corner of
 /// [`hud_safe_frame`], [`HUD_INSET`] in, sized to the frame height. `None`
@@ -59,10 +62,21 @@ pub fn hud_gizmo_rect(window_size: Vec2) -> Option<Rect> {
 /// The tallest the top-right column may grow, from its top inset to just
 /// above the gizmo, so an expanded pill never covers it.
 pub fn hud_right_column_max_height(window_size: Vec2) -> f32 {
-    const GAP: f32 = 8.0;
-    let bottom =
-        hud_gizmo_rect(window_size).map_or(window_size.y - HUD_INSET, |gizmo| gizmo.min.y - GAP);
+    let bottom = hud_gizmo_rect(window_size)
+        .map_or(window_size.y - HUD_INSET, |gizmo| gizmo.min.y - HUD_GAP);
     (bottom - HUD_INSET).max(0.0)
+}
+
+pub(crate) fn hud_dock_rect(window_size: Vec2) -> Rect {
+    let frame = hud_safe_frame(window_size);
+    let inset = Vec2::splat(HUD_INSET).min(frame.size() * 0.5);
+    let left = frame.min.x + inset.x;
+    let bottom = frame.max.y - inset.y;
+    let right =
+        hud_gizmo_rect(window_size).map_or(frame.max.x - inset.x, |gizmo| gizmo.min.x - HUD_GAP);
+    let width = (right - left).clamp(0.0, HUD_DOCK_WIDTH);
+    let height = (bottom - inset.y).clamp(0.0, HUD_DOCK_HEIGHT);
+    Rect::new(left, bottom - height, left + width, bottom)
 }
 
 /// Caps the top-right column's height above the gizmo for the current
@@ -198,5 +212,25 @@ mod tests {
         let gizmo = hud_gizmo_rect(window).unwrap();
         assert_eq!(gizmo, Rect::new(722.0, 302.0, 942.0, 522.0));
         assert_eq!(hud_right_column_max_height(window), 302.0 - 8.0 - 18.0);
+    }
+
+    #[test]
+    fn the_dock_fits_the_frame_and_clears_the_gizmo() {
+        for (width, height) in [
+            (960, 540),
+            (1440, 900),
+            (1000, 1000),
+            (960, 1440),
+            (2560, 1080),
+        ] {
+            let window = Vec2::new(width as f32, height as f32);
+            let dock = hud_dock_rect(window);
+            let frame = hud_safe_frame(window);
+            let gizmo = hud_gizmo_rect(window).unwrap();
+            assert!(dock.min.cmpge(frame.min).all() && dock.max.cmple(frame.max).all());
+            assert_eq!(dock.max.y, window.y - HUD_INSET);
+            assert_eq!(dock.size(), Vec2::new(HUD_DOCK_WIDTH, HUD_DOCK_HEIGHT));
+            assert!(dock.max.x + HUD_GAP <= gizmo.min.x);
+        }
     }
 }
