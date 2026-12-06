@@ -2211,6 +2211,15 @@ fn navigation_request_target(
     }
 }
 
+/// Whether this frame's wheel changes the fly speed. While the control panel
+/// owns the keyboard (a dropdown open, or a text field focused) the wheel
+/// scrolls that control. While a manual-spacing drag is live it adjusts the
+/// dragged selection's distance. Over a HUD panel it scrolls the panel, and
+/// over a window in the world it scrolls the window.
+fn wheel_sets_fly_speed(typing: bool, dragging: bool, ui_capture: &UiInputCapture) -> bool {
+    !(typing || dragging || ui_capture.pointer_taken())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fly_camera_controls(
     mut input: FlyCameraInput,
@@ -2233,13 +2242,10 @@ fn fly_camera_controls(
         return;
     }
 
-    // While the control panel owns the keyboard — a dropdown open, or a text
-    // field focused — the wheel scrolls that control and typed characters
-    // edit it, so neither may drive the camera. While a manual-spacing drag
-    // is live, the wheel adjusts the dragged selection's distance instead of
-    // the fly speed; over a window in the world, it scrolls the window.
+    // Typed characters edit the focused control, so they may not move the
+    // camera either.
     let panel_focused = input.controls.typing();
-    if panel_focused || selection.drag_active() || ui_capture.pointer_over_live_window {
+    if !wheel_sets_fly_speed(panel_focused, selection.drag_active(), &ui_capture) {
         input.mouse_wheel.clear();
     } else {
         for wheel in input.mouse_wheel.read() {
@@ -3106,6 +3112,25 @@ mod tests {
             .press(pause_key);
         app.update();
         assert!(app.world().resource::<PauseMenuState>().paused);
+    }
+
+    /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
+    #[test]
+    fn the_wheel_sets_fly_speed_only_over_the_world() {
+        let world = UiInputCapture::default();
+        assert!(wheel_sets_fly_speed(false, false, &world));
+        let over_panel = UiInputCapture {
+            pointer_over_ui: true,
+            ..default()
+        };
+        assert!(!wheel_sets_fly_speed(false, false, &over_panel));
+        let over_window = UiInputCapture {
+            pointer_over_live_window: true,
+            ..default()
+        };
+        assert!(!wheel_sets_fly_speed(false, false, &over_window));
+        assert!(!wheel_sets_fly_speed(true, false, &world));
+        assert!(!wheel_sets_fly_speed(false, true, &world));
     }
 
     /// Input-driven systems need a window and input resources to run, but
