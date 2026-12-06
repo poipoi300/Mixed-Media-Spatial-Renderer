@@ -3129,38 +3129,6 @@ fn spawn_start_folder_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
         });
 }
 
-pub(crate) fn spawn_menu_button(
-    parent: &mut ChildSpawnerCommands,
-    action: ViewerUiButton,
-    label: &str,
-) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                width: Val::Percent(100.0),
-                min_height: Val::Px(34.0),
-                padding: UiRect::horizontal(Val::Px(12.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-            BackgroundColor(button_color(false, false)),
-            action,
-        ))
-        .with_child((
-            Text::new(label),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-        ));
-}
-
 fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
     use hud_chrome::{spawn_hud_key_row, spawn_hud_text};
     use hud_style::Chassis;
@@ -3677,69 +3645,6 @@ pub(crate) fn spawn_button_row(
         });
 }
 
-pub(crate) fn spawn_checkbox_row(
-    parent: &mut ChildSpawnerCommands,
-    action: ViewerUiButton,
-    mark_text: ViewerUiText,
-    label: &str,
-) {
-    spawn_checkbox_row_with_label(parent, action, mark_text, label, ());
-}
-
-/// A checkbox row whose label text also carries `label_bundle`.
-pub(crate) fn spawn_checkbox_row_with_label(
-    parent: &mut ChildSpawnerCommands,
-    action: ViewerUiButton,
-    mark_text: ViewerUiText,
-    label: &str,
-    label_bundle: impl Bundle,
-) {
-    parent
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            min_height: Val::Px(26.0),
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(8.0),
-            ..default()
-        })
-        .with_children(|row| {
-            row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(20.0),
-                    height: Val::Px(20.0),
-                    flex_shrink: 0.0,
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    border: UiRect::all(Val::Px(1.0)),
-                    border_radius: BorderRadius::all(Val::Px(4.0)),
-                    ..default()
-                },
-                BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-                BackgroundColor(button_color(false, false)),
-                action,
-            ))
-            .with_child((
-                Text::new(""),
-                TextFont {
-                    font_size: 14.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                mark_text,
-            ));
-            row.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: 12.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.86, 0.90, 0.96)),
-                label_bundle,
-            ));
-        });
-}
-
 pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiButton, label: &str) {
     parent
         .spawn((
@@ -3771,17 +3676,6 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
             },
             TextColor(Color::srgb(0.94, 0.96, 0.98)),
         ));
-}
-
-pub(crate) fn spawn_title(parent: &mut ChildSpawnerCommands, label: &str) {
-    parent.spawn((
-        Text::new(label),
-        TextFont {
-            font_size: 16.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.96, 0.97, 0.99)),
-    ));
 }
 
 pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiText) {
