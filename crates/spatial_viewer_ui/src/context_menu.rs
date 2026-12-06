@@ -19,9 +19,14 @@ use bevy::transform::TransformSystems;
 use bevy::ui::{FocusPolicy, UiSystems};
 use bevy::window::PrimaryWindow;
 
+use crate::hud_style::{
+    floating_drop_shadow, Chassis, EngravedLabel, GrilleSlot, HudKey, HudKeyLabel, HudToggle,
+    LabelInk, TextRole,
+};
+use crate::menu_style::{key_node, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::{
-    button_color, header_button_color, update_ui_input_capture, Action, ControlBindings,
-    ControlInput, ControlInputState, TypingFocus, UiInputCapture,
+    update_ui_input_capture, Action, ControlBindings, ControlInput, ControlInputState, TypingFocus,
+    UiInputCapture,
 };
 
 const MENU_WIDTH: f32 = 300.0;
@@ -37,15 +42,12 @@ const RESET_BUTTON_WIDTH: f32 = 48.0;
 const STEPPER_VALUE_MIN_WIDTH: f32 = 64.0;
 /// Above every other UI.
 const MENU_Z_INDEX: i32 = 100;
-const PANEL_COLOR: Color = Color::srgba(0.035, 0.040, 0.052, 0.97);
-const BORDER_COLOR: Color = Color::srgba(0.78, 0.84, 0.92, 0.60);
-const TEXT_COLOR: Color = Color::srgb(0.94, 0.96, 0.98);
-const VALUE_COLOR: Color = Color::srgb(0.72, 0.80, 0.90);
-const HEADING_COLOR: Color = Color::srgba(0.62, 0.68, 0.76, 0.90);
-const DISABLED_TEXT_COLOR: Color = Color::srgba(0.60, 0.64, 0.70, 0.55);
-const TITLE_FONT_SIZE: f32 = 14.0;
-const HEADING_FONT_SIZE: f32 = 11.0;
-const ROW_FONT_SIZE: f32 = 13.0;
+const TEXT_INK: MenuInk = MenuInk::PRIMARY;
+const VALUE_INK: MenuInk = MenuInk::Readout;
+const INFO_LABEL_INK: MenuInk = MenuInk::SECONDARY;
+const DISABLED_INK: MenuInk = MenuInk::Label(LabelInk::Disabled);
+/// A toggle item's switch, smaller than a menu's.
+const ITEM_TOGGLE_SIZE: Vec2 = Vec2::new(30.0, 16.0);
 
 /// What a menu shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -245,12 +247,7 @@ impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<
                 Update,
                 (
                     handle_context_menu_input::<C>.in_set(ContextMenuSystems::Input),
-                    (
-                        sync_context_menu_widget::<C>,
-                        color_context_menu_buttons::<C>,
-                    )
-                        .chain()
-                        .in_set(ContextMenuSystems::Render),
+                    sync_context_menu_widget::<C>.in_set(ContextMenuSystems::Render),
                 ),
             )
             // Fitting reads where layout put each panel on screen.
@@ -296,8 +293,6 @@ struct ContextMenuRow<C> {
 #[derive(Component)]
 struct ContextMenuButton<C> {
     press: ButtonPress<C>,
-    /// Drawn as the selected option, or the row whose submenu is open.
-    active: bool,
 }
 
 enum ButtonPress<C> {
@@ -456,33 +451,6 @@ fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
     }
 }
 
-/// Menu buttons whose hover changed, or that were just built.
-type ButtonColorQuery<'w, 's, C> = Query<
-    'w,
-    's,
-    (
-        &'static Interaction,
-        &'static ContextMenuButton<C>,
-        &'static mut BackgroundColor,
-    ),
-    Or<(Changed<Interaction>, Added<ContextMenuButton<C>>)>,
->;
-
-fn color_context_menu_buttons<C: Clone + PartialEq + Send + Sync + 'static>(
-    mut buttons: ButtonColorQuery<C>,
-) {
-    for (interaction, button, mut color) in &mut buttons {
-        let hovered =
-            *interaction != Interaction::None && !matches!(button.press, ButtonPress::Nothing);
-        *color = if button.active {
-            button_color(true, hovered)
-        } else {
-            header_button_color(hovered)
-        }
-        .into();
-    }
-}
-
 fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     commands: &mut Commands,
     open: &OpenContextMenu<C>,
@@ -505,15 +473,10 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
                 left: Val::Px(position.x),
                 top: Val::Px(position.y),
                 width: Val::Px(MENU_WIDTH),
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(6.0)),
-                row_gap: Val::Px(1.0),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
+                ..panel_node()
             },
-            BorderColor::all(BORDER_COLOR),
-            BackgroundColor(PANEL_COLOR),
+            Chassis::floating(),
+            floating_drop_shadow(),
             GlobalZIndex(MENU_Z_INDEX),
             visibility,
             Interaction::default(),
@@ -528,30 +491,43 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
             panel
                 .spawn(Node {
                     width: Val::Percent(100.0),
-                    padding: UiRect::new(Val::Px(6.0), Val::Px(6.0), Val::Px(2.0), Val::Px(4.0)),
+                    padding: UiRect::new(Val::Px(8.0), Val::Px(4.0), Val::Px(2.0), Val::Px(4.0)),
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(10.0),
                     overflow: Overflow::clip_x(),
                     ..default()
                 })
-                .with_child((
-                    Text::new(crate::truncate_middle_label(
-                        &open.model.title,
-                        MENU_TITLE_MAX_CHARS,
-                    )),
-                    text_font(TITLE_FONT_SIZE),
-                    TextColor(TEXT_COLOR),
-                ));
+                .with_children(|title| {
+                    title.spawn((
+                        Text::new(crate::truncate_middle_label(
+                            &open.model.title,
+                            MENU_TITLE_MAX_CHARS,
+                        )),
+                        MenuText::new(TextRole::Control, TEXT_INK),
+                        Node {
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                    ));
+                    title.spawn((
+                        Node {
+                            flex_grow: 1.0,
+                            height: Val::Px(10.0),
+                            ..default()
+                        },
+                        GrilleSlot { edge_fade: 0.2 },
+                    ));
+                });
             for (section_index, section) in open.model.sections.iter().enumerate() {
                 if let Some(heading) = &section.heading {
                     panel.spawn((
-                        Text::new(heading.to_uppercase()),
-                        text_font(HEADING_FONT_SIZE),
-                        TextColor(HEADING_COLOR),
+                        EngravedLabel::new(heading.as_str()).with_ink(LabelInk::Header),
                         Node {
                             padding: UiRect::new(
-                                Val::Px(6.0),
-                                Val::Px(6.0),
-                                Val::Px(6.0),
-                                Val::Px(1.0),
+                                Val::Px(8.0),
+                                Val::Px(8.0),
+                                Val::Px(8.0),
+                                Val::Px(3.0),
                             ),
                             ..default()
                         },
@@ -568,6 +544,24 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
         });
 }
 
+/// The node a menu panel and its submenus share.
+fn panel_node() -> Node {
+    Node {
+        flex_direction: FlexDirection::Column,
+        padding: UiRect::all(Val::Px(6.0)),
+        row_gap: Val::Px(1.0),
+        ..default()
+    }
+}
+
+/// A key a menu row or option is drawn as: flat until hovered, glowing
+/// while `selected`.
+fn row_key(selected: bool, disabled: bool) -> HudKey {
+    HudKey::flat()
+        .with_selected(selected)
+        .with_disabled(disabled)
+}
+
 fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
     panel: &mut ChildSpawnerCommands,
     item: &ContextMenuItem<C>,
@@ -580,14 +574,12 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
             Node {
                 width: Val::Percent(100.0),
                 min_height: Val::Px(ROW_MIN_HEIGHT),
-                padding: UiRect::horizontal(Val::Px(6.0)),
+                padding: UiRect::horizontal(Val::Px(8.0)),
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
-                border_radius: BorderRadius::all(Val::Px(5.0)),
                 ..default()
             },
-            BackgroundColor(Color::NONE),
             Interaction::default(),
             ContextMenuNode::<C>::default(),
             ContextMenuRow::<C> {
@@ -602,32 +594,44 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                 .spawn((
                     row(None),
                     Button,
+                    row_key(false, false),
                     ContextMenuButton {
                         press: ButtonPress::Run {
                             command: command.clone(),
                             close: true,
                         },
-                        active: false,
                     },
                 ))
-                .with_children(|row| spawn_label(row, label, TEXT_COLOR));
+                .with_children(|row| spawn_label(row, label, TEXT_INK));
         }
         ContextMenuItem::Toggle { label, on, command } => {
             panel
                 .spawn((
                     row(None),
                     Button,
+                    row_key(false, false),
                     ContextMenuButton {
                         press: ButtonPress::Run {
                             command: command.clone(),
                             close: false,
                         },
-                        active: false,
                     },
                 ))
                 .with_children(|row| {
-                    spawn_label(row, label, TEXT_COLOR);
-                    spawn_label(row, if *on { "On" } else { "Off" }, VALUE_COLOR);
+                    spawn_label(row, label, TEXT_INK);
+                    // Shows the setting; the row takes the press.
+                    row.spawn((
+                        Node {
+                            width: Val::Px(ITEM_TOGGLE_SIZE.x),
+                            height: Val::Px(ITEM_TOGGLE_SIZE.y),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        HudToggle {
+                            on: *on,
+                            ..default()
+                        },
+                    ));
                 });
         }
         ContextMenuItem::Choice {
@@ -640,14 +644,14 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                 .spawn((
                     row(Some(address)),
                     Button,
+                    row_key(submenu_open, false),
                     ContextMenuButton::<C> {
                         press: ButtonPress::ShowSubmenu(address),
-                        active: submenu_open,
                     },
                 ))
                 .with_children(|row| {
-                    spawn_label(row, label, TEXT_COLOR);
-                    spawn_label(row, &format!("{value}  >"), VALUE_COLOR);
+                    spawn_label(row, label, TEXT_INK);
+                    spawn_label(row, &format!("{value}  \u{203a}"), VALUE_INK);
                     if submenu_open {
                         spawn_submenu(row, options, submenu_placement);
                     }
@@ -661,7 +665,7 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
             reset,
         } => {
             panel.spawn(row(None)).with_children(|row| {
-                spawn_label(row, label, TEXT_COLOR);
+                spawn_label(row, label, TEXT_INK);
                 row.spawn(Node {
                     align_items: AlignItems::Center,
                     column_gap: Val::Px(4.0),
@@ -671,25 +675,24 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                     if let Some(reset) = reset {
                         spawn_step_button(steps, "Reset", reset, RESET_BUTTON_WIDTH);
                     }
-                    spawn_step_button(steps, "-", decrease, STEP_BUTTON_WIDTH);
+                    spawn_step_button(steps, "\u{2212}", decrease, STEP_BUTTON_WIDTH);
                     steps
                         .spawn(Node {
                             min_width: Val::Px(STEPPER_VALUE_MIN_WIDTH),
                             justify_content: JustifyContent::Center,
                             ..default()
                         })
-                        .with_children(|value_box| spawn_label(value_box, value, VALUE_COLOR));
+                        .with_children(|value_box| spawn_label(value_box, value, VALUE_INK));
                     spawn_step_button(steps, "+", increase, STEP_BUTTON_WIDTH);
                 });
             });
         }
         ContextMenuItem::Info { label, value } => {
             panel.spawn(row(None)).with_children(|row| {
-                spawn_label(row, label, HEADING_COLOR);
+                spawn_label(row, label, INFO_LABEL_INK);
                 row.spawn((
                     Text::new(value.clone()),
-                    text_font(ROW_FONT_SIZE),
-                    TextColor(VALUE_COLOR),
+                    MenuText::new(TextRole::Mono, VALUE_INK),
                     TextLayout::new_with_justify(Justify::Right),
                     Node {
                         max_width: Val::Px(MENU_WIDTH * 0.62),
@@ -726,15 +729,10 @@ fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
             right,
             top: Val::Px(placement.fitted_offset.unwrap_or(0.0)),
             width: Val::Px(SUBMENU_WIDTH),
-            flex_direction: FlexDirection::Column,
-            padding: UiRect::all(Val::Px(6.0)),
-            row_gap: Val::Px(1.0),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(8.0)),
-            ..default()
+            ..panel_node()
         },
-        BorderColor::all(BORDER_COLOR),
-        BackgroundColor(PANEL_COLOR),
+        Chassis::floating(),
+        floating_drop_shadow(),
         // Shown once fitted inside the window.
         if placement.fitted_offset.is_some() {
             Visibility::Inherited
@@ -748,35 +746,32 @@ fn spawn_submenu<C: Clone + PartialEq + Send + Sync + 'static>(
     ))
     .with_children(|submenu| {
         for option in options {
-            let (press, text_color) = match &option.command {
+            let (press, ink) = match &option.command {
                 Some(command) => (
                     ButtonPress::Run {
                         command: command.clone(),
                         close: true,
                     },
-                    TEXT_COLOR,
+                    TEXT_INK,
                 ),
-                None => (ButtonPress::Nothing, DISABLED_TEXT_COLOR),
+                None => (ButtonPress::Nothing, DISABLED_INK),
             };
+            let disabled = matches!(press, ButtonPress::Nothing);
             submenu
                 .spawn((
                     Button,
                     Node {
                         width: Val::Percent(100.0),
                         min_height: Val::Px(ROW_MIN_HEIGHT),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
+                        padding: UiRect::horizontal(Val::Px(10.0)),
                         align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(Val::Px(5.0)),
                         ..default()
                     },
-                    BackgroundColor(Color::NONE),
+                    row_key(option.selected, disabled),
                     ContextMenuNode::<C>::default(),
-                    ContextMenuButton {
-                        press,
-                        active: option.selected,
-                    },
+                    ContextMenuButton { press },
                 ))
-                .with_children(|button| spawn_label(button, &option.label, text_color));
+                .with_children(|button| spawn_label(button, &option.label, ink));
         }
     });
 }
@@ -792,36 +787,24 @@ fn spawn_step_button<C: Clone + PartialEq + Send + Sync + 'static>(
             Button,
             Node {
                 width: Val::Px(width),
-                height: Val::Px(22.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(5.0)),
-                ..default()
+                height: Val::Px(SMALL_KEY_HEIGHT - 2.0),
+                padding: UiRect::ZERO,
+                ..key_node()
             },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.55)),
-            BackgroundColor(Color::NONE),
+            HudKey::raised(),
             ContextMenuNode::<C>::default(),
             ContextMenuButton {
                 press: ButtonPress::Run {
                     command: command.clone(),
                     close: false,
                 },
-                active: false,
             },
         ))
-        .with_children(|button| spawn_label(button, label, TEXT_COLOR));
+        .with_child((Text::new(label), HudKeyLabel));
 }
 
-fn spawn_label(parent: &mut ChildSpawnerCommands, label: &str, color: Color) {
-    parent.spawn((Text::new(label), text_font(ROW_FONT_SIZE), TextColor(color)));
-}
-
-fn text_font(font_size: f32) -> TextFont {
-    TextFont {
-        font_size,
-        ..default()
-    }
+fn spawn_label(parent: &mut ChildSpawnerCommands, label: &str, ink: MenuInk) {
+    parent.spawn((Text::new(label), MenuText::body(ink)));
 }
 
 #[cfg(test)]

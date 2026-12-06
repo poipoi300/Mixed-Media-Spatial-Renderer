@@ -62,6 +62,8 @@ impl Plugin for MenuStylePlugin {
 pub(crate) enum MenuInk {
     /// One of the engraved label inks.
     Label(LabelInk),
+    /// The dot-matrix readout color, for values.
+    Readout,
     /// The selection gold, for bound inputs.
     Highlight,
     /// The error status color.
@@ -77,6 +79,7 @@ impl MenuInk {
     pub(crate) fn color(self, theme: &Theme) -> Color {
         ui_color(match self {
             Self::Label(ink) => ink.color(theme),
+            Self::Readout => theme.meter.matrix.readout,
             Self::Highlight => theme.search.highlight,
             Self::Error => theme.status.error,
         })
