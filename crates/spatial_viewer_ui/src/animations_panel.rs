@@ -9,12 +9,12 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 
 use crate::menu_style::{
-    menu_chassis, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
+    menu_chassis, spawn_menu_body, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
 };
 use crate::{
     set_button_color, set_disabled_button_color, set_disabled_switch, spawn_settings_slider,
-    ButtonInteractionQuery, UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    ButtonInteractionQuery, PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -202,34 +202,39 @@ pub(crate) fn spawn_animations_screen(overlay: &mut ChildSpawnerCommands) {
         .spawn(menu_chassis(ViewerUiPanel::PauseAnimations, 380.0))
         .with_children(|screen| {
             spawn_menu_head(screen, "Animations", &[]);
-            spawn_tray(screen, None).with_children(|tray| {
-                spawn_toggle_row(
-                    tray,
-                    ViewerUiButton::ToggleAnimationsDisabled,
-                    ViewerUiText::AnimationsDisabledMark,
-                    "Disable animations",
-                    (),
-                );
-                spawn_settings_slider(
-                    tray,
-                    ViewerUiText::AnimationScaleSummary,
-                    ViewerUiButton::SetAnimationScaleFromSlider,
-                    ViewerUiPanel::AnimationScaleFill,
-                );
-            });
-            spawn_tray(screen, Some("Transitions")).with_children(|tray| {
-                for animation in Animation::ALL {
-                    spawn_toggle_row(
-                        tray,
-                        ViewerUiButton::ToggleAnimation(animation),
-                        ViewerUiText::AnimationMark(animation),
-                        animation.label(),
-                        DimmedWhileAnimationsDisabled,
-                    );
-                }
-            });
+            spawn_menu_body(screen, PauseScreen::Animations, spawn_animation_trays);
             spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
         });
+}
+
+/// The animations screen's switches and scale.
+fn spawn_animation_trays(screen: &mut ChildSpawnerCommands) {
+    spawn_tray(screen, None).with_children(|tray| {
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleAnimationsDisabled,
+            ViewerUiText::AnimationsDisabledMark,
+            "Disable animations",
+            (),
+        );
+        spawn_settings_slider(
+            tray,
+            ViewerUiText::AnimationScaleSummary,
+            ViewerUiButton::SetAnimationScaleFromSlider,
+            ViewerUiPanel::AnimationScaleFill,
+        );
+    });
+    spawn_tray(screen, Some("Transitions")).with_children(|tray| {
+        for animation in Animation::ALL {
+            spawn_toggle_row(
+                tray,
+                ViewerUiButton::ToggleAnimation(animation),
+                ViewerUiText::AnimationMark(animation),
+                animation.label(),
+                DimmedWhileAnimationsDisabled,
+            );
+        }
+    });
 }
 
 /// The switches, and the scale slider while it is held. The options

@@ -8,8 +8,8 @@ use bevy::prelude::*;
 
 use crate::hud_style::{floating_drop_shadow, Chassis, HudKey, TextRole};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_text, well_row,
-    KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
+    spawn_menu_text, well_row, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::{
     set_button_color, Action, ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen,
@@ -73,9 +73,9 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
         .spawn(menu_chassis(ViewerUiPanel::PauseWindows, 640.0))
         .with_children(|screen| {
             spawn_menu_head(screen, "Windows", &[]);
-            spawn_menu_text(screen, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
-            screen
-                .spawn(Node {
+            spawn_menu_body(screen, PauseScreen::Windows, |body| {
+                spawn_menu_text(body, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
+                body.spawn(Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(4.0),
                     ..default()
@@ -85,6 +85,7 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
                         spawn_window_row(rows, row_index);
                     }
                 });
+            });
             spawn_key_row(
                 screen,
                 &[

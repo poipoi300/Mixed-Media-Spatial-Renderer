@@ -15,6 +15,8 @@ pub use hud_frame::{
 };
 mod input_bindings;
 mod look_crosshair;
+#[cfg(test)]
+mod menu_layout_tests;
 mod menu_style;
 pub use menu_style::MenuStylePlugin;
 mod notices;
@@ -109,9 +111,9 @@ use hud_chrome::{
 };
 use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
 use menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_key,
-    spawn_menu_text, spawn_small_key, spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk,
-    MenuScrim, MenuText, MENU_AREA_PADDING,
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
+    spawn_menu_key, spawn_menu_text, spawn_small_key, spawn_toggle_row, spawn_tray, well_row,
+    KeyRow, MenuInk, MenuScrim, MenuText, MENU_AREA_PADDING,
 };
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
@@ -2912,17 +2914,19 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                 .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
                 .with_children(|menu| {
                     spawn_menu_head(menu, "Paused", &[]);
-                    spawn_tray(menu, None).with_children(|keys| {
-                        for (action, label) in [
-                            (ViewerUiButton::PauseResume, "Resume"),
-                            (ViewerUiButton::PauseSettings, "Settings"),
-                            (ViewerUiButton::PauseWindows, "Windows"),
-                            (ViewerUiButton::PauseAnimations, "Animations"),
-                            (ViewerUiButton::PauseControls, "Controls"),
-                            (ViewerUiButton::PauseExperimental, "Experimental"),
-                        ] {
-                            spawn_menu_key(keys, action, label);
-                        }
+                    spawn_menu_body(menu, PauseScreen::Main, |body| {
+                        spawn_tray(body, None).with_children(|keys| {
+                            for (action, label) in [
+                                (ViewerUiButton::PauseResume, "Resume"),
+                                (ViewerUiButton::PauseSettings, "Settings"),
+                                (ViewerUiButton::PauseWindows, "Windows"),
+                                (ViewerUiButton::PauseAnimations, "Animations"),
+                                (ViewerUiButton::PauseControls, "Controls"),
+                                (ViewerUiButton::PauseExperimental, "Experimental"),
+                            ] {
+                                spawn_menu_key(keys, action, label);
+                            }
+                        });
                     });
                     spawn_key(
                         menu,
@@ -2943,52 +2947,7 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                 .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
                 .with_children(|settings| {
                     spawn_menu_head(settings, "Settings", &[]);
-                    spawn_tray(settings, Some("Display & sound")).with_children(|tray| {
-                        spawn_settings_slider(
-                            tray,
-                            ViewerUiText::ResolutionSummary,
-                            ViewerUiButton::SetResolutionScaleFromSlider,
-                            ViewerUiPanel::ResolutionScaleFill,
-                        );
-                        spawn_settings_slider(
-                            tray,
-                            ViewerUiText::AudioVolumeSummary,
-                            ViewerUiButton::SetAudioVolumeFromSlider,
-                            ViewerUiPanel::AudioVolumeFill,
-                        );
-                    });
-                    spawn_tray(settings, Some("Session")).with_children(|tray| {
-                        spawn_toggle_row(
-                            tray,
-                            ViewerUiButton::ToggleRememberPlaybackPosition,
-                            ViewerUiText::RememberPlaybackPositionMark,
-                            "Remember playback position",
-                            (),
-                        );
-                        spawn_toggle_row(
-                            tray,
-                            ViewerUiButton::ToggleRememberCamera,
-                            ViewerUiText::RememberCameraMark,
-                            "Remember camera position per catalog",
-                            (),
-                        );
-                    });
-                    spawn_tray(settings, Some("Downloads")).with_children(|tray| {
-                        spawn_menu_text(
-                            tray,
-                            ViewerUiText::DownloadDestinationSummary,
-                            MenuInk::SECONDARY,
-                        );
-                        spawn_key_row(
-                            tray,
-                            &[
-                                (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
-                                (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
-                                (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
-                            ],
-                            KeyRow::Segmented,
-                        );
-                    });
+                    spawn_menu_body(settings, PauseScreen::Settings, spawn_settings_trays);
                     spawn_key_row(
                         settings,
                         &[
@@ -2999,6 +2958,56 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                     );
                 });
         });
+}
+
+/// The settings screen's sections.
+fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
+    spawn_tray(settings, Some("Display & sound")).with_children(|tray| {
+        spawn_settings_slider(
+            tray,
+            ViewerUiText::ResolutionSummary,
+            ViewerUiButton::SetResolutionScaleFromSlider,
+            ViewerUiPanel::ResolutionScaleFill,
+        );
+        spawn_settings_slider(
+            tray,
+            ViewerUiText::AudioVolumeSummary,
+            ViewerUiButton::SetAudioVolumeFromSlider,
+            ViewerUiPanel::AudioVolumeFill,
+        );
+    });
+    spawn_tray(settings, Some("Session")).with_children(|tray| {
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleRememberPlaybackPosition,
+            ViewerUiText::RememberPlaybackPositionMark,
+            "Remember playback position",
+            (),
+        );
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleRememberCamera,
+            ViewerUiText::RememberCameraMark,
+            "Remember camera position per catalog",
+            (),
+        );
+    });
+    spawn_tray(settings, Some("Downloads")).with_children(|tray| {
+        spawn_menu_text(
+            tray,
+            ViewerUiText::DownloadDestinationSummary,
+            MenuInk::SECONDARY,
+        );
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
+                (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
+                (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
+            ],
+            KeyRow::Segmented,
+        );
+    });
 }
 
 /// A setting's value line above a dot-matrix slider whose value follows
@@ -3047,34 +3056,7 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
                             (ViewerUiButton::PauseResume, "\u{00d7}"),
                         ],
                     );
-                    spawn_menu_text(menu, ViewerUiText::StartStatus, MenuInk::SECONDARY);
-                    // The two kinds of source side by side, so the screen
-                    // stays within a window's height.
-                    menu.spawn(Node {
-                        width: Val::Percent(100.0),
-                        align_items: AlignItems::FlexStart,
-                        column_gap: Val::Px(12.0),
-                        ..default()
-                    })
-                    .with_children(|sources| {
-                        spawn_source_tray(sources, "Folders").with_children(|folders| {
-                            for row_index in 0..START_MENU_FOLDER_ROWS {
-                                spawn_start_folder_row(folders, row_index);
-                            }
-                            spawn_menu_text(folders, ViewerUiText::StartRoots, MenuInk::MUTED);
-                            spawn_key_row(
-                                folders,
-                                &[
-                                    (ViewerUiButton::StartAddFolder, "Add folder"),
-                                    (ViewerUiButton::StartClearFolders, "Clear all folders"),
-                                ],
-                                KeyRow::Raised,
-                            );
-                        });
-                        spawn_source_tray(sources, "URL catalogs").with_children(|urls| {
-                            url_catalog_form::spawn_url_catalog_form(urls);
-                        });
-                    });
+                    spawn_menu_body(menu, PauseScreen::CatalogOptions, spawn_catalog_sources);
                     spawn_key_row(
                         menu,
                         &[
@@ -3093,6 +3075,38 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
                     );
                 });
         });
+}
+
+/// The catalog options screen's status and its two kinds of source.
+fn spawn_catalog_sources(menu: &mut ChildSpawnerCommands) {
+    spawn_menu_text(menu, ViewerUiText::StartStatus, MenuInk::SECONDARY);
+    // The two kinds of source side by side, so the screen
+    // stays within a window's height.
+    menu.spawn(Node {
+        width: Val::Percent(100.0),
+        align_items: AlignItems::FlexStart,
+        column_gap: Val::Px(12.0),
+        ..default()
+    })
+    .with_children(|sources| {
+        spawn_source_tray(sources, "Folders").with_children(|folders| {
+            for row_index in 0..START_MENU_FOLDER_ROWS {
+                spawn_start_folder_row(folders, row_index);
+            }
+            spawn_menu_text(folders, ViewerUiText::StartRoots, MenuInk::MUTED);
+            spawn_key_row(
+                folders,
+                &[
+                    (ViewerUiButton::StartAddFolder, "Add folder"),
+                    (ViewerUiButton::StartClearFolders, "Clear all folders"),
+                ],
+                KeyRow::Raised,
+            );
+        });
+        spawn_source_tray(sources, "URL catalogs").with_children(|urls| {
+            url_catalog_form::spawn_url_catalog_form(urls);
+        });
+    });
 }
 
 /// One half of the catalog options screen's sources: a tray sharing the

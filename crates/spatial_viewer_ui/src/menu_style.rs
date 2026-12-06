@@ -8,6 +8,7 @@
 //! existing color systems drive key selection and disabled state through
 //! [`ButtonFace`](crate::ButtonFace).
 
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiSystems};
 use spatial_theme::Theme;
@@ -18,7 +19,7 @@ use crate::hud_style::{
     HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme, HudToggle,
     LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
-use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{PauseMenuState, PauseScreen, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Opacity of the scrim over the scene behind an open menu.
 const SCRIM_ALPHA: f32 = 0.6;
@@ -48,7 +49,7 @@ pub struct MenuStylePlugin;
 
 impl Plugin for MenuStylePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.add_systems(Update, scroll_menu_bodies).add_systems(
             PostUpdate,
             (style_menu_text, style_scrims, sync_menu_sliders)
                 .before(HudLayoutSystems)
@@ -194,6 +195,7 @@ pub(crate) fn spawn_menu_head(
             align_items: AlignItems::Center,
             column_gap: Val::Px(10.0),
             padding: UiRect::left(Val::Px(2.0)),
+            flex_shrink: 0.0,
             ..default()
         })
         .with_children(|head| {
@@ -236,6 +238,179 @@ pub(crate) fn spawn_menu_head(
         });
 }
 
+/// Pixels one line of a mouse wheel scrolls a menu body.
+const WHEEL_LINE_PIXELS: f32 = 28.0;
+/// Width of a menu body's scroll thumb.
+const SCROLL_THUMB_WIDTH: f32 = 4.0;
+
+/// The part of a pause screen between its header and its footer, which
+/// scrolls when the screen is taller than the room above the dock; the
+/// header and footer keep their size.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuScrollBody(pub(crate) PauseScreen);
+
+/// Everything a [`MenuScrollBody`] holds, as tall as all of it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct MenuScrollContent;
+
+/// Shows which part of a menu body is in view, while it scrolls.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuScrollBar {
+    Track,
+    Thumb,
+}
+
+/// The scrolling body of the pause screen `screen`, filled by `content`.
+pub(crate) fn spawn_menu_body(
+    panel: &mut ChildSpawnerCommands,
+    screen: PauseScreen,
+    content: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    panel
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            flex_shrink: 1.0,
+            min_height: Val::Px(0.0),
+            column_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|frame| {
+            frame
+                .spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: Val::Px(0.0),
+                        flex_direction: FlexDirection::Column,
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                    MenuScrollBody(screen),
+                ))
+                .with_children(|viewport| {
+                    viewport
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                flex_shrink: 0.0,
+                                flex_direction: FlexDirection::Column,
+                                row_gap: Val::Px(PANEL_GAP),
+                                ..default()
+                            },
+                            MenuScrollContent,
+                        ))
+                        .with_children(content);
+                });
+            frame
+                .spawn((
+                    Node {
+                        display: Display::None,
+                        width: Val::Px(SCROLL_THUMB_WIDTH),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    Chassis::well().with_radius(SCROLL_THUMB_WIDTH * 0.5),
+                    MenuScrollBar::Track,
+                ))
+                .with_child((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: Val::Percent(100.0),
+                        ..default()
+                    },
+                    Chassis::raised().with_radius(SCROLL_THUMB_WIDTH * 0.5),
+                    MenuScrollBar::Thumb,
+                ));
+        });
+}
+
+type MenuBodyQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static MenuScrollBody,
+        &'static ComputedNode,
+        &'static mut ScrollPosition,
+        &'static Children,
+        &'static ChildOf,
+    ),
+>;
+
+type MenuScrollBarQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static MenuScrollBar,
+        &'static mut Node,
+        Option<&'static Children>,
+    ),
+    Without<MenuScrollContent>,
+>;
+
+/// Scrolls the shown pause screen's body with the mouse wheel, sets its
+/// thumb over the part in view, and returns hidden bodies to the top.
+fn scroll_menu_bodies(
+    mut wheel: MessageReader<MouseWheel>,
+    pause_menu: Res<PauseMenuState>,
+    mut bodies: MenuBodyQuery,
+    contents: Query<&ComputedNode, With<MenuScrollContent>>,
+    frames: Query<&Children>,
+    mut bars: MenuScrollBarQuery,
+) {
+    let pixels: f32 = wheel
+        .read()
+        .map(|event| match event.unit {
+            MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
+            MouseScrollUnit::Pixel => event.y,
+        })
+        .sum();
+    for (body, viewport, mut scroll, children, frame) in &mut bodies {
+        let shown = pause_menu.paused && pause_menu.screen == body.0;
+        let Some(content) = children.iter().find_map(|child| contents.get(child).ok()) else {
+            continue;
+        };
+        let scale = viewport.inverse_scale_factor();
+        let view = viewport.size().y * scale;
+        let full = content.size().y * scale;
+        let max_offset = (full - view).max(0.0);
+        let offset = if shown {
+            (scroll.y - pixels).clamp(0.0, max_offset)
+        } else {
+            0.0
+        };
+        if scroll.y != offset {
+            scroll.y = offset;
+        }
+        let Ok(siblings) = frames.get(frame.parent()) else {
+            continue;
+        };
+        for sibling in siblings.iter() {
+            let Ok((MenuScrollBar::Track, mut track, thumbs)) = bars.get_mut(sibling) else {
+                continue;
+            };
+            let display = crate::display_if(max_offset > 0.5);
+            if track.display != display {
+                track.display = display;
+            }
+            let Some(thumb) = thumbs.and_then(|thumbs| thumbs.first().copied()) else {
+                continue;
+            };
+            if let Ok((_, mut thumb, _)) = bars.get_mut(thumb) {
+                let (top, height) = if full > 0.0 {
+                    (offset / full, view / full)
+                } else {
+                    (0.0, 1.0)
+                };
+                let (top, height) = (Val::Percent(top * 100.0), Val::Percent(height * 100.0));
+                if thumb.top != top || thumb.height != height {
+                    thumb.top = top;
+                    thumb.height = height;
+                }
+            }
+        }
+    }
+}
+
 /// A recessed section tray with an engraved heading.
 pub(crate) fn spawn_tray<'a>(
     parent: &'a mut ChildSpawnerCommands,
@@ -266,6 +441,9 @@ pub(crate) fn key_node() -> Node {
         justify_content: JustifyContent::Center,
         align_items: AlignItems::Center,
         overflow: Overflow::clip(),
+        // Clipped, so flex layout would otherwise squash it to nothing
+        // when its panel runs out of room.
+        flex_shrink: 0.0,
         ..default()
     }
 }
@@ -325,6 +503,7 @@ pub(crate) fn spawn_key_row(
     let segmented = style == KeyRow::Segmented;
     let mut row = parent.spawn(Node {
         width: Val::Percent(100.0),
+        flex_shrink: 0.0,
         padding: UiRect::all(Val::Px(if segmented { 3.0 } else { 0.0 })),
         column_gap: Val::Px(if segmented { 2.0 } else { 8.0 }),
         ..default()
