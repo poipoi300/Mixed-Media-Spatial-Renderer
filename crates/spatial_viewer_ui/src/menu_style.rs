@@ -449,9 +449,20 @@ pub(crate) fn spawn_small_key(
 
 /// The button of a dot-matrix slider. Its rect is the LED area, so the
 /// pointer's position across it is the value the slider shows there.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[require(Node)]
-pub(crate) struct MenuSlider;
+pub(crate) struct MenuSlider {
+    /// Takes no input: the display dims and shows no hover.
+    pub(crate) disabled: bool,
+}
+
+/// How far a disabled slider's display fades into the tray behind it,
+/// matching the opacity disabled keys and switches take.
+const DISABLED_SLIDER_FADE: f32 = 0.45;
+
+/// Covers a disabled slider's display with the tray color, dimming it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct SliderCover;
 
 /// The LED display of a [`MenuSlider`].
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -492,7 +503,7 @@ pub(crate) fn spawn_slider(
                         ..default()
                     },
                     RelativeCursorPosition::default(),
-                    MenuSlider,
+                    MenuSlider::default(),
                     slider,
                 ))
                 .with_children(|slider| {
@@ -508,6 +519,19 @@ pub(crate) fn spawn_slider(
                         DotMatrix::slider(0.0),
                         HudInteraction::default(),
                         SliderDisplay,
+                    ));
+                    // After the display, so it draws over it.
+                    slider.spawn((
+                        Node {
+                            display: Display::None,
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(-MATRIX_PAD.x),
+                            right: Val::Px(-MATRIX_PAD.x),
+                            top: Val::Px(0.0),
+                            bottom: Val::Px(0.0),
+                            ..default()
+                        },
+                        SliderCover,
                     ));
                     slider.spawn((
                         Node {
@@ -528,17 +552,28 @@ type SliderDisplayQuery<'w, 's> =
 type ChangedFillQuery<'w, 's> =
     Query<'w, 's, (&'static Node, &'static ChildOf), (With<SliderFill>, Changed<Node>)>;
 
-/// Show each slider's value and hover on its display.
+/// The covers that dim disabled sliders.
+type SliderCoverQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, &'static mut BackgroundColor),
+    (With<SliderCover>, Without<SliderFill>),
+>;
+
+/// Show each slider's value and hover on its display, and dim a disabled
+/// one, which shows no hover.
 fn sync_menu_sliders(
+    theme: Res<HudTheme>,
     fills: ChangedFillQuery,
-    sliders: Query<(Ref<Interaction>, &Children), With<MenuSlider>>,
+    sliders: Query<(Ref<Interaction>, Ref<MenuSlider>, &Children)>,
     mut displays: SliderDisplayQuery,
+    mut covers: SliderCoverQuery,
 ) {
     for (fill, parent) in &fills {
         let Val::Percent(percent) = fill.width else {
             continue;
         };
-        let Ok((_, children)) = sliders.get(parent.parent()) else {
+        let Ok((_, _, children)) = sliders.get(parent.parent()) else {
             continue;
         };
         for child in children.iter() {
@@ -547,13 +582,26 @@ fn sync_menu_sliders(
             }
         }
     }
-    for (interaction, children) in &sliders {
-        if !interaction.is_changed() {
+    let fade = ui_color(theme.surface.tray.bottom.with_alpha(DISABLED_SLIDER_FADE));
+    for (interaction, slider, children) in &sliders {
+        if !interaction.is_changed() && !slider.is_changed() && !theme.is_changed() {
             continue;
         }
+        let state = if slider.disabled {
+            HudInteraction::default()
+        } else {
+            HudInteraction::from_interaction(*interaction)
+        };
         for child in children.iter() {
-            if let Ok((_, mut state)) = displays.get_mut(child) {
-                state.set_if_neq(HudInteraction::from_interaction(*interaction));
+            if let Ok((_, mut shown)) = displays.get_mut(child) {
+                shown.set_if_neq(state);
+            }
+            if let Ok((mut node, mut color)) = covers.get_mut(child) {
+                let display = crate::display_if(slider.disabled);
+                if node.display != display {
+                    node.display = display;
+                }
+                color.set_if_neq(BackgroundColor(fade));
             }
         }
     }
@@ -571,49 +619,129 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_slider_shows_the_width_its_setting_gives_its_fill() {
+    /// A slider's entities: the button, its display, fill and cover.
+    struct Slider {
+        app: App,
+        button: Entity,
+        display: Entity,
+        fill: Entity,
+        cover: Entity,
+    }
+
+    fn slider() -> Slider {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
+            .init_resource::<HudTheme>()
             .add_systems(Update, sync_menu_sliders);
-        let slider = app
-            .world_mut()
-            .spawn((MenuSlider, Interaction::default()))
+        let world = app.world_mut();
+        let button = world
+            .spawn((MenuSlider::default(), Interaction::default()))
             .id();
-        let display = app
-            .world_mut()
+        let display = world
             .spawn((
                 DotMatrix::slider(0.0),
                 HudInteraction::default(),
                 SliderDisplay,
-                ChildOf(slider),
+                ChildOf(button),
             ))
             .id();
-        let fill = app
-            .world_mut()
+        let cover = world
+            .spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                SliderCover,
+                ChildOf(button),
+            ))
+            .id();
+        let fill = world
             .spawn((
                 Node {
                     width: Val::Percent(40.0),
                     ..default()
                 },
                 SliderFill,
-                ChildOf(slider),
+                ChildOf(button),
             ))
             .id();
-        app.update();
-        assert!((fraction(&app, display) - 0.4).abs() < 1e-6);
+        Slider {
+            app,
+            button,
+            display,
+            fill,
+            cover,
+        }
+    }
 
-        app.world_mut().get_mut::<Node>(fill).expect("fill").width = Val::Percent(75.0);
-        *app.world_mut()
-            .get_mut::<Interaction>(slider)
-            .expect("slider") = Interaction::Hovered;
-        app.update();
-        assert!((fraction(&app, display) - 0.75).abs() < 1e-6);
-        assert!(
-            app.world()
-                .get::<HudInteraction>(display)
+    impl Slider {
+        fn hover(&mut self) {
+            *self
+                .app
+                .world_mut()
+                .get_mut::<Interaction>(self.button)
+                .expect("slider") = Interaction::Hovered;
+        }
+
+        fn set_disabled(&mut self, disabled: bool) {
+            *self
+                .app
+                .world_mut()
+                .get_mut::<MenuSlider>(self.button)
+                .expect("slider") = MenuSlider { disabled };
+        }
+
+        fn hovered(&self) -> bool {
+            self.app
+                .world()
+                .get::<HudInteraction>(self.display)
                 .expect("state")
-                .hovered
-        );
+                .engaged()
+        }
+
+        fn dimmed(&self) -> bool {
+            let world = self.app.world();
+            let cover = world.get::<Node>(self.cover).expect("cover");
+            let color = world.get::<BackgroundColor>(self.cover).expect("cover");
+            cover.display != Display::None && color.0.alpha() > 0.0
+        }
+    }
+
+    #[test]
+    fn a_slider_shows_the_width_its_setting_gives_its_fill() {
+        let mut slider = slider();
+        slider.app.update();
+        assert!((fraction(&slider.app, slider.display) - 0.4).abs() < 1e-6);
+
+        slider
+            .app
+            .world_mut()
+            .get_mut::<Node>(slider.fill)
+            .expect("fill")
+            .width = Val::Percent(75.0);
+        slider.hover();
+        slider.app.update();
+        assert!((fraction(&slider.app, slider.display) - 0.75).abs() < 1e-6);
+        assert!(slider.hovered());
+        assert!(!slider.dimmed());
+    }
+
+    #[test]
+    fn a_disabled_slider_dims_and_shows_no_hover() {
+        let mut slider = slider();
+        slider.set_disabled(true);
+        slider.app.update();
+        assert!(slider.dimmed());
+
+        slider.hover();
+        slider.app.update();
+        assert!(!slider.hovered(), "a disabled slider lit up on hover");
+        assert!(slider.dimmed());
+
+        // Enabled again under a pointer that is still there.
+        slider.set_disabled(false);
+        slider.app.update();
+        assert!(slider.hovered());
+        assert!(!slider.dimmed());
     }
 }

@@ -378,6 +378,30 @@ mod tests {
     }
 
     #[test]
+    fn disabling_animations_disables_the_scale_slider() {
+        use crate::menu_style::MenuSlider;
+        for all_disabled in [true, false] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(AnimationSettings::new(all_disabled, 1.0, []))
+                .add_systems(Update, update_animation_button_colors);
+            let slider = app
+                .world_mut()
+                .spawn((
+                    Button,
+                    ViewerUiButton::SetAnimationScaleFromSlider,
+                    MenuSlider {
+                        disabled: !all_disabled,
+                    },
+                ))
+                .id();
+            app.update();
+            let shown = app.world().get::<MenuSlider>(slider).expect("slider");
+            assert_eq!(shown.disabled, all_disabled);
+        }
+    }
+
+    #[test]
     fn disabled_switches_still_show_their_saved_setting() {
         let all_on = shown_switches(AnimationSettings::new(true, 1.0, []));
         for (animation, toggle) in all_on {

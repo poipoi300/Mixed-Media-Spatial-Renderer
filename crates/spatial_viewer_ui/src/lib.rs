@@ -967,8 +967,8 @@ pub type UiButtonColorQuery<'w, 's> = Query<
 >;
 
 /// How a button shows that it is active or disabled. A themed key or toggle
-/// takes it as its selection and disabled state; a node its material draws
-/// (a chassis or a slider) keeps its look; any other button shows it as its
+/// takes it as its selection and disabled state, a slider as its disabled
+/// state; a chassis keeps its look; any other button shows it as its
 /// background color.
 #[derive(QueryData)]
 #[query_data(mutable)]
@@ -977,7 +977,7 @@ pub struct ButtonFace {
     key: Option<&'static mut HudKey>,
     toggle: Option<&'static mut HudToggle>,
     chassis: Has<Chassis>,
-    slider: Has<menu_style::MenuSlider>,
+    slider: Option<&'static mut menu_style::MenuSlider>,
 }
 
 /// A button's look, shown active or disabled.
@@ -1004,7 +1004,9 @@ impl ShowButtonState for ButtonFaceItem<'_, '_> {
                 ..**toggle
             };
             toggle.set_if_neq(shown);
-        } else if !self.chassis && !self.slider {
+        } else if let Some(slider) = self.slider.as_mut() {
+            slider.set_if_neq(menu_style::MenuSlider { disabled });
+        } else if !self.chassis {
             self.background.show(active, disabled, background);
         }
     }
