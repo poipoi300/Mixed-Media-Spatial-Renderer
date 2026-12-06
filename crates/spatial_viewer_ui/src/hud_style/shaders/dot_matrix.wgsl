@@ -54,6 +54,30 @@ fn level_value(index: i32) -> f32 {
     return m.levels[index / 4][index % 4];
 }
 
+// One-row themes use the full bar height, since rounding to LED rows
+// would turn a level display into a row of on/off indicators.
+fn level_bars(p: vec2<f32>, scale: f32, base: vec4<f32>) -> vec4<f32> {
+    let count = i32(m.state.z);
+    let cell_width = m.cells.x * m.grid.x / max(f32(count), 1.0);
+    let index = i32(floor((p.x - m.frame.y) / cell_width));
+    if index < 0 || index >= count {
+        return base;
+    }
+    let value = level_value(index);
+    let tone = floor(value * 0.5);
+    let level = value - tone * 2.0;
+    if level <= 0.0 {
+        return base;
+    }
+    let half = vec2(cell_width * 0.36, m.cells.w * level * 0.5);
+    let center = vec2(
+        m.frame.y + (f32(index) + 0.5) * cell_width,
+        m.frame.x + m.frame.z + (m.cells.y + m.cells.w) * 0.5 - half.y,
+    );
+    let d = rounded_rect(p, center, half, min(m.grid.z, min(half.x, half.y)));
+    return over(base, with_alpha(m.ramp[i32(tone)], coverage(d, scale)));
+}
+
 // What column `c`, row `r` shows: UNLIT, BODY, HEAD or RAMP + tone.
 fn cell_state(c: i32, r: i32) -> i32 {
     let columns = i32(m.grid.x);
@@ -124,6 +148,9 @@ fn glass(p: vec2<f32>, size: vec2<f32>, scale: f32) -> vec4<f32> {
 // The LED grid over the glass, drawn like the design's canvas: unlit LEDs,
 // then halos of lit ones, then lit bodies and their cores.
 fn leds(p: vec2<f32>, scale: f32, base: vec4<f32>) -> vec4<f32> {
+    if m.state.x >= 0.5 && m.grid.y == 1.0 {
+        return level_bars(p, scale, base);
+    }
     let origin = vec2(m.frame.y, m.frame.x + m.frame.z);
     let cell = m.cells.xy;
     let dot = max(vec2(snap(m.cells.z, scale), snap(m.cells.w, scale)), vec2(1.0 / scale));
