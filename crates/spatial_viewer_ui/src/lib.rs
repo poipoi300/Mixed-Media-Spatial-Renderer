@@ -5,6 +5,8 @@ mod controls_sheet;
 mod edit_panel;
 mod experimental_panel;
 mod folder_panel;
+mod hud_chrome;
+pub use hud_chrome::{HudFramePlugin, HudViewCamera};
 mod hud_frame;
 pub mod hud_style;
 pub use hud_frame::{
@@ -98,6 +100,11 @@ use controls_sheet::spawn_controls_sheet;
 use edit_panel::spawn_edit_pill;
 use experimental_panel::spawn_experimental_screen;
 use folder_panel::spawn_folder_pill;
+use hud_chrome::{
+    spawn_cruise_readout, spawn_dock, spawn_dock_drawers, spawn_heading, spawn_title_block,
+    style_cruise, style_pill, DockCap, DockDrawer, HudInk, READOUT_WIDTH,
+};
+use hud_style::{CapButton, EngravedLabel, HudKey, LabelInk, TextRole};
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
 use search_panel::spawn_search_pill;
@@ -782,6 +789,7 @@ pub enum ViewerUiButton {
     StartBenchmark,
     CycleBenchmarkDuration,
     TogglePerformancePill,
+    PauseMenu,
     PauseResume,
     PauseSettings,
     PauseBack,
@@ -951,7 +959,7 @@ pub type UiButtonColorQuery<'w, 's> = Query<
         &'static Interaction,
         &'static mut BackgroundColor,
     ),
-    With<Button>,
+    (With<Button>, Without<CapButton>),
 >;
 pub type UiPanelQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static ViewerUiPanel)>;
 pub type PerfGraphQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static PerfGraphBar)>;
@@ -1795,7 +1803,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                 .with_children(|bounds| {
                     score_hud::spawn_score_hud(bounds);
                     session_hud::spawn_session_hud(bounds);
-                    // Right-hand columns align their pills to the right edge
+                    // The right column aligns its pills to the right edge
                     // of the 16:9 frame so collapsed pills hug the frame
                     // instead of floating at a fixed column width.
                     bounds
@@ -1804,7 +1812,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                                 position_type: PositionType::Absolute,
                                 top: Val::Px(HUD_INSET),
                                 right: Val::Px(HUD_INSET),
-                                width: Val::Px(300.0),
+                                width: Val::Px(READOUT_WIDTH),
                                 flex_direction: FlexDirection::Column,
                                 align_items: AlignItems::FlexEnd,
                                 row_gap: Val::Px(8.0),
@@ -1818,32 +1826,48 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             HudRightColumn,
                         ))
                         .with_children(|menus| {
-                            spawn_header(menus, "Navigation");
-                            spawn_speed_pill(menus);
-                            // The bottom-right corner belongs to the axis gizmo.
-                            spawn_header(menus, "Developer");
-                            spawn_debug_pill(menus);
+                            spawn_heading(menus);
                             spawn_performance_pill(menus);
+                            spawn_speed_pill(menus);
+                            spawn_debug_pill(menus);
                         });
                     bounds
                         .spawn(Node {
                             position_type: PositionType::Absolute,
-                            top: Val::Px(18.0),
-                            left: Val::Px(18.0),
-                            width: Val::Px(300.0),
+                            top: Val::Px(HUD_INSET),
+                            left: Val::Px(HUD_INSET),
                             flex_direction: FlexDirection::Column,
                             align_items: AlignItems::FlexStart,
                             row_gap: Val::Px(8.0),
                             ..default()
                         })
                         .with_children(|view| {
-                            spawn_header(view, "View");
-                            spawn_control_panel_pill(view);
-                            spawn_billboards_pill(view);
-                            spawn_folder_pill(view);
-                            spawn_search_pill(view);
-                            spawn_edit_pill(view);
+                            spawn_title_block(view);
+                            view.spawn(Node {
+                                align_items: AlignItems::FlexStart,
+                                column_gap: Val::Px(hud_frame::HUD_GAP),
+                                ..default()
+                            })
+                            .with_children(|pills| {
+                                spawn_control_panel_pill(pills);
+                                spawn_edit_pill(pills);
+                            });
                         });
+                    spawn_dock_drawers(bounds, |drawers| {
+                        spawn_billboards_pill(drawers);
+                        drawers
+                            .spawn(Node {
+                                flex_direction: FlexDirection::ColumnReverse,
+                                align_items: AlignItems::FlexStart,
+                                row_gap: Val::Px(hud_frame::HUD_GAP),
+                                ..default()
+                            })
+                            .with_children(|stack| {
+                                spawn_folder_pill(stack);
+                                spawn_search_pill(stack);
+                            });
+                    });
+                    spawn_dock(bounds);
                 });
             spawn_rename_prompt(parent);
             spawn_window_keyboard_hint(parent);
@@ -2228,7 +2252,7 @@ pub fn update_debug_text(benchmark: Res<BenchmarkControls>, mut text_query: UiTe
                     BenchmarkPhase::Recording => {
                         format!("Bench {:>3.0}%", benchmark.progress * 100.0)
                     }
-                    _ => "Debug tools".to_owned(),
+                    _ => String::new(),
                 };
             }
             ViewerUiText::BenchmarkStatus => **text = benchmark.status_line(),
@@ -2371,7 +2395,7 @@ pub fn update_billboard_panels(
         match panel {
             ViewerUiPanel::BillboardsPill => {
                 node.width = if billboard_controls.billboards_pill_expanded {
-                    Val::Px(300.0)
+                    Val::Px(420.0)
                 } else {
                     Val::Px(190.0)
                 };
@@ -2410,18 +2434,8 @@ pub fn update_performance_panels(
     mut panel_query: UiPanelQuery,
 ) {
     for (mut node, panel) in &mut panel_query {
-        match panel {
-            ViewerUiPanel::PerformancePill => {
-                node.width = if performance.metrics_pill_expanded {
-                    Val::Px(300.0)
-                } else {
-                    Val::Px(164.0)
-                };
-            }
-            ViewerUiPanel::PerformanceExpanded => {
-                node.display = display_if(performance.metrics_pill_expanded);
-            }
-            _ => {}
+        if matches!(panel, ViewerUiPanel::PerformanceExpanded) {
+            node.display = display_if(performance.metrics_pill_expanded);
         }
     }
 }
@@ -2497,10 +2511,6 @@ pub fn update_navigation_button_colors(
 ) {
     for (button, interaction, color) in &mut button_query {
         let active = match button {
-            ViewerUiButton::ToggleNavigationPill => {
-                set_header_color(color, interaction);
-                continue;
-            }
             ViewerUiButton::Slower
             | ViewerUiButton::Faster
             | ViewerUiButton::FocusNearestImage
@@ -2547,7 +2557,6 @@ pub fn update_debug_button_colors(
     let recording = benchmark.phase == BenchmarkPhase::Recording;
     for (button, interaction, color) in &mut button_query {
         match button {
-            ViewerUiButton::ToggleDebugPill => set_header_color(color, interaction),
             // Held active while a run is in progress, so the button reads as
             // "recording" rather than as a control that stopped responding.
             ViewerUiButton::StartBenchmark => set_button_color(color, recording, interaction),
@@ -3239,17 +3248,6 @@ pub(crate) fn spawn_menu_button(
         ));
 }
 
-fn spawn_header(parent: &mut ChildSpawnerCommands, label: &str) {
-    parent.spawn((
-        Text::new(label),
-        TextFont {
-            font_size: 15.0,
-            ..default()
-        },
-        TextColor(Color::srgba(0.72, 0.78, 0.86, 0.85)),
-    ));
-}
-
 fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::NavigationPill))
@@ -3292,73 +3290,94 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                 ViewerUiText::BillboardsSummary,
                 13.0,
             );
-            pill.spawn(expanded_panel(ViewerUiPanel::BillboardsExpanded))
-                .with_children(|expanded| {
-                    spawn_title(expanded, "Billboards");
-                    spawn_text(expanded, ViewerUiText::BillboardsDetails);
-                    spawn_checkbox_row(
-                        expanded,
-                        ViewerUiButton::ToggleBillboardCoordinates,
-                        ViewerUiText::BillboardCoordinatesMark,
-                        "Show coordinates",
-                    );
-                    spawn_checkbox_row(
-                        expanded,
-                        ViewerUiButton::ToggleBillboardGridSnap,
-                        ViewerUiText::BillboardGridSnapMark,
-                        "Snap drag to grid",
-                    );
-                    spawn_checkbox_row(
-                        expanded,
-                        ViewerUiButton::ToggleBillboardHoverGrowth,
-                        ViewerUiText::BillboardHoverGrowthMark,
-                        "Grow on hover",
-                    );
-                    spawn_title(expanded, "Facing axis");
-                    spawn_button_row(
-                        expanded,
-                        &[
-                            (
-                                ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::X),
-                                "X",
-                            ),
-                            (
-                                ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Y),
-                                "Y",
-                            ),
-                            (
-                                ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Z),
-                                "Z",
-                            ),
-                            (
-                                ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::All),
-                                "All",
-                            ),
-                        ],
-                    );
-                    spawn_text(expanded, ViewerUiText::BillboardScoreStrength);
-                    spawn_button_row(
-                        expanded,
-                        &[
-                            (ViewerUiButton::LowerScoreStrength, "-"),
-                            (ViewerUiButton::RaiseScoreStrength, "+"),
-                        ],
-                    );
-                    spawn_title(expanded, "Cache and detail");
-                    spawn_button_row(
-                        expanded,
-                        &[
-                            (ViewerUiButton::TextureLower, "Texture -"),
-                            (ViewerUiButton::TextureHigher, "Texture +"),
-                        ],
-                    );
-                    spawn_settings_slider(
-                        expanded,
-                        ViewerUiText::BillboardTextureBudgetSummary,
-                        ViewerUiButton::SetTextureBudgetFromSlider,
-                        ViewerUiPanel::BillboardTextureBudgetFill,
-                    );
-                });
+            let (mut body, marker) = expanded_panel(ViewerUiPanel::BillboardsExpanded);
+            body.row_gap = Val::Px(3.0);
+            pill.spawn((body, marker)).with_children(|expanded| {
+                spawn_text(expanded, ViewerUiText::BillboardsDetails);
+                expanded
+                    .spawn(Node {
+                        column_gap: Val::Px(12.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        let column = Node {
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(3.0),
+                            flex_grow: 1.0,
+                            ..default()
+                        };
+                        row.spawn(column.clone()).with_children(|appearance| {
+                            spawn_checkbox_row(
+                                appearance,
+                                ViewerUiButton::ToggleBillboardCoordinates,
+                                ViewerUiText::BillboardCoordinatesMark,
+                                "Show coordinates",
+                            );
+                            spawn_checkbox_row(
+                                appearance,
+                                ViewerUiButton::ToggleBillboardGridSnap,
+                                ViewerUiText::BillboardGridSnapMark,
+                                "Snap drag to grid",
+                            );
+                            spawn_checkbox_row(
+                                appearance,
+                                ViewerUiButton::ToggleBillboardHoverGrowth,
+                                ViewerUiText::BillboardHoverGrowthMark,
+                                "Grow on hover",
+                            );
+                            appearance.spawn(
+                                EngravedLabel::new("Facing axis").with_ink(LabelInk::Header),
+                            );
+                            spawn_button_row(
+                                appearance,
+                                &[
+                                    (
+                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::X),
+                                        "X",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Y),
+                                        "Y",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::Z),
+                                        "Z",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetBillboardAxis(BillboardFacingAxis::All),
+                                        "All",
+                                    ),
+                                ],
+                            );
+                        });
+                        row.spawn(column).with_children(|detail| {
+                            detail.spawn(
+                                EngravedLabel::new("Cache and detail").with_ink(LabelInk::Header),
+                            );
+                            spawn_button_row(
+                                detail,
+                                &[
+                                    (ViewerUiButton::TextureLower, "Texture -"),
+                                    (ViewerUiButton::TextureHigher, "Texture +"),
+                                ],
+                            );
+                            spawn_settings_slider(
+                                detail,
+                                ViewerUiText::BillboardTextureBudgetSummary,
+                                ViewerUiButton::SetTextureBudgetFromSlider,
+                                ViewerUiPanel::BillboardTextureBudgetFill,
+                            );
+                            spawn_text(detail, ViewerUiText::BillboardScoreStrength);
+                            spawn_button_row(
+                                detail,
+                                &[
+                                    (ViewerUiButton::LowerScoreStrength, "-"),
+                                    (ViewerUiButton::RaiseScoreStrength, "+"),
+                                ],
+                            );
+                        });
+                    });
+            });
         });
 }
 
@@ -3390,14 +3409,18 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
 
 fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
     parent
-        .spawn(pill_node(164.0, ViewerUiPanel::PerformancePill))
+        .spawn(pill_node(READOUT_WIDTH, ViewerUiPanel::PerformancePill))
         .with_children(|pill| {
-            spawn_pill_button(
-                pill,
-                ViewerUiButton::TogglePerformancePill,
-                ViewerUiText::PerformanceSummary,
-                13.0,
-            );
+            style_cruise(pill);
+            pill.spawn(Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(42.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::horizontal(Val::Px(6.0)),
+                ..default()
+            })
+            .with_children(spawn_cruise_readout);
             pill.spawn(expanded_panel(ViewerUiPanel::PerformanceExpanded))
                 .with_children(|expanded| {
                     spawn_title(expanded, "Performance");
@@ -3431,7 +3454,11 @@ pub(crate) fn pill_node(
 ) {
     (
         Node {
-            width: Val::Px(width),
+            width: Val::Px(if matches!(panel, ViewerUiPanel::EditPill) {
+                64.0
+            } else {
+                width
+            }),
             padding: UiRect::axes(Val::Px(8.0), Val::Px(7.0)),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(8.0),
@@ -3466,15 +3493,62 @@ pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
     )
 }
 
-// The pill container already draws the border, so the header button stays
-// borderless and transparent — otherwise a collapsed pill shows two nested
-// outlines.
+// The server control panel owns its own shell and header.
 pub(crate) fn spawn_pill_button(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     text_kind: ViewerUiText,
     font_size: f32,
 ) {
+    if let Some(cap) = DockCap::drawer(action) {
+        style_pill(parent, false);
+        let shell = parent.target_entity();
+        parent.commands().entity(shell).insert(DockDrawer(cap));
+        parent.spawn((
+            Text::default(),
+            TextFont::default(),
+            TextColor::default(),
+            HudInk::new(TextRole::Label, LabelInk::Header),
+            text_kind,
+        ));
+        return;
+    }
+    let heading = match action {
+        ViewerUiButton::ToggleNavigationPill => Some("Navigation"),
+        ViewerUiButton::ToggleDebugPill => Some("Developer"),
+        _ => None,
+    };
+    if let Some(heading) = heading {
+        style_pill(parent, true);
+        parent
+            .spawn((
+                Button,
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(22.0),
+                    padding: UiRect::horizontal(Val::Px(4.0)),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
+                    ..default()
+                },
+                HudKey::flat(),
+                action,
+            ))
+            .with_children(|row| {
+                row.spawn(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+                if matches!(action, ViewerUiButton::ToggleDebugPill) {
+                    row.spawn((
+                        Text::default(),
+                        TextFont::default(),
+                        TextColor::default(),
+                        HudInk::new(TextRole::Mono, LabelInk::Secondary),
+                        text_kind,
+                    ));
+                }
+            });
+        return;
+    }
     parent
         .spawn((
             Button,
@@ -3506,6 +3580,13 @@ pub(crate) fn spawn_button_row(
     parent: &mut ChildSpawnerCommands,
     buttons: &[(ViewerUiButton, &str)],
 ) {
+    // The edit pill keeps Redo. Undo lives on the dock with the same action.
+    let has_undo = buttons
+        .iter()
+        .any(|(action, _)| matches!(action, ViewerUiButton::UndoArrangement));
+    if has_undo {
+        style_pill(parent, true);
+    }
     parent
         .spawn(Node {
             height: Val::Px(30.0),
@@ -3514,7 +3595,9 @@ pub(crate) fn spawn_button_row(
         })
         .with_children(|row| {
             for (action, label) in buttons {
-                spawn_button(row, *action, label);
+                if !matches!(action, ViewerUiButton::UndoArrangement) {
+                    spawn_button(row, *action, label);
+                }
             }
         });
 }
@@ -3587,7 +3670,11 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
         .spawn((
             Button,
             Node {
-                min_width: Val::Px(46.0),
+                min_width: Val::Px(if matches!(action, ViewerUiButton::SetBillboardAxis(_)) {
+                    36.0
+                } else {
+                    46.0
+                }),
                 height: Val::Px(30.0),
                 padding: UiRect::horizontal(Val::Px(10.0)),
                 justify_content: JustifyContent::Center,

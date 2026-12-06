@@ -669,6 +669,7 @@ fn main() -> Result<()> {
             user_theme_path: catalog_session::user_state_directory()
                 .map(|directory| directory.join(USER_THEME_FILE_NAME)),
         })
+        .add_plugins(spatial_viewer_ui::HudFramePlugin)
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -1272,6 +1273,7 @@ fn setup_scene(
             Msaa::Off,
             camera_transform,
             fly_camera,
+            spatial_viewer_ui::HudViewCamera,
         ))
         .id();
     apply_experimental_camera_pipeline_on_spawn(&mut commands, scene_camera, &experimental);
@@ -2053,6 +2055,7 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
     input: ControlInput,
+    buttons: spatial_viewer_ui::ButtonInteractionQuery,
     ui_capture: Res<UiInputCapture>,
     mut pause_menu: ResMut<PauseMenuState>,
     mut controls: ResMut<ControlPanelState>,
@@ -2070,7 +2073,11 @@ fn toggle_pause_menu(
         stop_camera(&mut query);
         return;
     }
-    if !input.just_pressed(Action::PauseMenu) || ui_capture.context_menu_open {
+    let menu_pressed = buttons.iter().any(|(interaction, button)| {
+        *interaction == Interaction::Pressed
+            && matches!(button, spatial_viewer_ui::ViewerUiButton::PauseMenu)
+    });
+    if ui_capture.context_menu_open || !(menu_pressed || input.just_pressed(Action::PauseMenu)) {
         return;
     }
     if controls.input_focused() {
