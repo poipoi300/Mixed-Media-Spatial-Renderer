@@ -1288,7 +1288,8 @@ pub fn handle_control_buttons(
             let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
                 continue;
             };
-            state.drag_slider(&button.control_id, position.x);
+            // Bevy centers the normalized position: -0.5 is the left edge.
+            state.drag_slider(&button.control_id, position.x + 0.5);
         }
     } else {
         state.release_slider();
@@ -2423,6 +2424,47 @@ mod tests {
         assert_eq!(state.value("radius"), Some(&ControlValue::Number(0.0)));
         state.drag_slider("radius", 9.0);
         assert_eq!(state.value("radius"), Some(&ControlValue::Number(100.0)));
+    }
+
+    /// The radius slider's value after holding a press at normalized cursor
+    /// position `x`, in Bevy's centered coordinates (-0.5 left, 0.5 right).
+    fn radius_after_press_at(x: f32) -> Option<ControlValue> {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.insert_resource(sample_state());
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        world.insert_resource(mouse);
+        world.spawn((
+            Button,
+            Interaction::Pressed,
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(x, 0.0)),
+            },
+            ControlWidgetButton {
+                control_id: "radius".to_owned(),
+                action: ControlAction::SliderDrag,
+            },
+        ));
+        world
+            .run_system_once(handle_control_buttons)
+            .expect("system runs");
+        world
+            .resource::<ControlPanelState>()
+            .value("radius")
+            .cloned()
+    }
+
+    #[test]
+    fn slider_press_maps_the_whole_track_onto_the_range() {
+        assert_eq!(radius_after_press_at(-0.5), Some(ControlValue::Number(0.0)));
+        assert_eq!(radius_after_press_at(0.0), Some(ControlValue::Number(50.0)));
+        assert_eq!(
+            radius_after_press_at(0.5),
+            Some(ControlValue::Number(100.0))
+        );
     }
 
     #[test]
