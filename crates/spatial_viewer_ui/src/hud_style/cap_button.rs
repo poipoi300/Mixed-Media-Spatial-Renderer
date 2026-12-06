@@ -53,12 +53,12 @@ pub enum CapLed {
 /// A themed cap button. Spawn it on a square UI node the size of the
 /// socket; the HUD style plugin adds and maintains its [`CapButtonMaterial`].
 ///
-/// `engaged` and `open` are lasting state the app sets; hover and the
-/// momentary press come from [`HudInteraction`], and
-/// [`HudDisabled`](super::HudDisabled) dims
-/// the cap.
+/// `engaged`, `open` and `disabled` are lasting state the app sets; hover
+/// and the momentary press come from [`HudInteraction`]. The node's
+/// rectangle is the hit area: it holds the socket, which never moves, so a
+/// cap face sinking under a still pointer never slips out from under it.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node)]
+#[require(Node, HudInteraction)]
 pub struct CapButton {
     /// Switched on: sunk into the socket in the accent's oxide.
     pub engaged: bool,
@@ -68,6 +68,8 @@ pub struct CapButton {
     pub accent: HudAccent,
     /// Optional status lamp.
     pub led: Option<CapLed>,
+    /// Switched off: dimmed, and it neither sinks, glows nor shows hover.
+    pub disabled: bool,
 }
 
 impl CapButton {
@@ -80,7 +82,7 @@ impl CapButton {
 
 /// How far the cap face sinks, in logical pixels.
 fn press_offset(cap: &CapButton, state: HudInteraction) -> f32 {
-    if state.disabled {
+    if cap.disabled {
         0.0
     } else if cap.engaged {
         1.0
@@ -191,9 +193,9 @@ pub fn cap_button_uniform(
         HudAccent::Hardware => srgb(theme.hardware.pressed),
         HudAccent::Search => srgb_scaled(theme.search.domain.cap.top, 1.24),
     };
-    let engaged = cap.engaged && !state.disabled;
+    let engaged = cap.engaged && !cap.disabled;
     let seat = seat_radius(node.size);
-    let brightness = if state.disabled {
+    let brightness = if cap.disabled {
         0.82
     } else if state.hovered {
         1.15
@@ -219,7 +221,7 @@ pub fn cap_button_uniform(
         )
     };
     let mut ring_width = 1.0;
-    if cap.open && !state.disabled {
+    if cap.open && !cap.disabled {
         ring = srgb(specular.with_alpha((specular.0[3] * 1.85).min(1.0)));
         ring_width = 2.0;
     }
@@ -276,6 +278,7 @@ mod tests {
             open: false,
             accent,
             led: Some(CapLed::On),
+            disabled: false,
         }
     }
 
@@ -294,14 +297,6 @@ mod tests {
         HudInteraction {
             hovered: true,
             pressed: true,
-            ..default()
-        }
-    }
-
-    fn disabled() -> HudInteraction {
-        HudInteraction {
-            disabled: true,
-            ..default()
         }
     }
 
@@ -346,10 +341,18 @@ mod tests {
     fn hover_brightens_and_disabled_dims() {
         let idle = cap(false, HudAccent::Hardware);
         assert!(uniform(idle, hovered()).geometry.w > 1.0);
-        assert!(uniform(idle, disabled()).geometry.w < 1.0);
+        let off_idle = CapButton {
+            disabled: true,
+            ..idle
+        };
+        assert!(uniform(off_idle, hovered()).geometry.w < 1.0);
         assert_eq!(uniform(idle, default()).geometry.w, 1.0);
         // Disabled caps neither sink nor glow, even when engaged.
-        let off = uniform(cap(true, HudAccent::Hardware), disabled());
+        let off_engaged = CapButton {
+            disabled: true,
+            ..cap(true, HudAccent::Hardware)
+        };
+        let off = uniform(off_engaged, pressed());
         assert_eq!(off.geometry.z, 0.0);
         assert_eq!(off.params.z, 0.0);
     }

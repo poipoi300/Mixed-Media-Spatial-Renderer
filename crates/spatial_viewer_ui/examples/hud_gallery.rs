@@ -7,8 +7,9 @@
 //! ```
 //!
 //! Press `T` to switch presets live. Specimens show fixed states; the
-//! layout wraps to the window's logical size and scales down when it still
-//! does not fit.
+//! "Live" tray and the unpinned dock caps take hover and press from Bevy's
+//! `Interaction`, and the live slider sweeps on its own. The layout wraps to
+//! the window's logical size and scales down when it still does not fit.
 
 use std::path::PathBuf;
 
@@ -16,9 +17,9 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use spatial_theme::{Theme, ThemeRegistry, CLASSIC_PRESET_ID, DEFAULT_PRESET_ID};
 use spatial_viewer_ui::hud_style::{
-    chassis_drop_shadow, ui_color, CapButton, CapLed, Chassis, ColumnLevel, DotMatrix,
-    EngravedLabel, GrilleSlot, HudAccent, HudDisabled, HudFonts, HudInteraction, HudKey,
-    HudKeyLabel, HudKeyPip, HudSegment, HudSegmented, HudStylePlugin, HudTheme, HudToggle,
+    chassis_drop_shadow, set_slider_fraction, ui_color, CapButton, CapLed, Chassis, ColumnLevel,
+    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudInteraction, HudKey, HudKeyLabel,
+    HudKeyPip, HudSegment, HudSegmented, HudStateSystems, HudStylePlugin, HudTheme, HudToggle,
     LabelInk, LampTone, StatusLamp, TextRole, NEEDLE_OVERHANG_PX,
 };
 
@@ -74,6 +75,12 @@ struct Drift {
 #[derive(Component, Clone, Copy)]
 struct Pinned(HudInteraction);
 
+/// The live slider's display and its value readout.
+#[derive(Component)]
+struct LiveSlider {
+    readout: Entity,
+}
+
 /// The node holding every panel, measured to fit the window.
 #[derive(Component)]
 struct GalleryContent;
@@ -116,7 +123,7 @@ fn main() {
         .insert_resource(options)
         .init_resource::<Fit>()
         .add_systems(Startup, (apply_preset, spawn_gallery).chain())
-        .add_systems(PreUpdate, pin_states)
+        .add_systems(PreUpdate, pin_states.after(HudStateSystems))
         .add_systems(
             Update,
             (
@@ -124,6 +131,8 @@ fn main() {
                 toggle_preset,
                 restyle_text,
                 fit_gallery,
+                engage_caps,
+                sweep_live_slider,
                 light_toggle_lamps,
             ),
         )
@@ -154,7 +163,7 @@ fn toggle_preset(keys: Res<ButtonInput<KeyCode>>, mut theme: ResMut<HudTheme>) {
     }
 }
 
-/// Hold specimens in their pinned state.
+/// Hold specimens in their pinned state, whatever Bevy reports.
 fn pin_states(mut specimens: Query<(&Pinned, &mut HudInteraction)>) {
     for (pinned, mut state) in &mut specimens {
         state.set_if_neq(pinned.0);
@@ -217,6 +226,32 @@ fn restyle_text(
     }
 }
 
+/// A live cap switches when Bevy reports a press on it, as the viewer's
+/// buttons do.
+fn engage_caps(mut caps: Query<(&Interaction, &mut CapButton, Has<Pinned>), Changed<Interaction>>) {
+    for (interaction, mut cap, pinned) in &mut caps {
+        if *interaction == Interaction::Pressed && !cap.disabled && !pinned {
+            cap.engaged = !cap.engaged;
+        }
+    }
+}
+
+/// Sweep the live slider through its range, through the display's setter.
+fn sweep_live_slider(
+    time: Res<Time>,
+    mut sliders: Query<(&LiveSlider, &mut DotMatrix)>,
+    mut texts: Query<&mut Text>,
+) {
+    let fraction = 0.5 + 0.4 * (time.elapsed_secs() * 0.6).sin();
+    for (slider, mut display) in &mut sliders {
+        if set_slider_fraction(&mut display, fraction) {
+            if let Ok(mut text) = texts.get_mut(slider.readout) {
+                text.0 = format!("{:.0}", fraction * 100.0);
+            }
+        }
+    }
+}
+
 fn light_toggle_lamps(
     toggles: Query<&HudToggle>,
     mut lamps: Query<(&ToggleLamp, &mut StatusLamp)>,
@@ -239,12 +274,23 @@ fn void_gradient(theme: &Theme) -> BackgroundGradient {
 }
 
 fn text(commands: &mut ChildSpawnerCommands, value: &str, role: TextRole, tone: Tone) {
-    commands.spawn((
-        Text::new(value),
-        TextFont::default(),
-        TextColor::default(),
-        Ink { role, tone },
-    ));
+    text_entity(commands, value, role, tone);
+}
+
+fn text_entity(
+    commands: &mut ChildSpawnerCommands,
+    value: &str,
+    role: TextRole,
+    tone: Tone,
+) -> Entity {
+    commands
+        .spawn((
+            Text::new(value),
+            TextFont::default(),
+            TextColor::default(),
+            Ink { role, tone },
+        ))
+        .id()
 }
 
 fn spawn_gallery(mut commands: Commands, theme: Res<HudTheme>) {
@@ -517,14 +563,15 @@ fn spawn_search_tray(grid: &mut ChildSpawnerCommands) {
 }
 
 /// A labelled slider display showing `value` of `0..=max`, with a value
-/// readout; pinned to `state` if given.
+/// readout; pinned to `state` if given. Returns the display and the readout.
 fn fader(
     tray: &mut ChildSpawnerCommands,
     label: &str,
     value: f32,
     max: f32,
     state: Option<HudInteraction>,
-) {
+) -> (Entity, Entity) {
+    let mut ids = (Entity::PLACEHOLDER, Entity::PLACEHOLDER);
     tray.spawn(Node {
         flex_direction: FlexDirection::Column,
         row_gap: Val::Px(7.0 - NEEDLE_OVERHANG_PX),
@@ -545,11 +592,13 @@ fn fader(
             DotMatrix::slider(value / max),
         ));
         pin(&mut display, state);
+        ids.0 = display.id();
         fader.commands().entity(head).with_children(|head| {
             text(head, label, TextRole::Control, Tone::Secondary);
-            text(head, &format!("{value:.0}"), TextRole::Mono, Tone::Readout);
+            ids.1 = text_entity(head, &format!("{value:.0}"), TextRole::Mono, Tone::Readout);
         });
     });
+    ids
 }
 
 /// A key with a label, pinned to `state` if given.
@@ -598,31 +647,22 @@ fn spawn_key_with(
     entity.id()
 }
 
-/// Pin a specimen, or disable it when the pinned state says so.
+/// Pin a specimen to `state`, if given.
 fn pin(entity: &mut EntityCommands, state: Option<HudInteraction>) {
-    match state {
-        Some(state) if state.disabled => {
-            entity.insert(HudDisabled);
-        }
-        Some(state) => {
-            entity.insert((Pinned(state), state));
-        }
-        None => {}
+    if let Some(state) = state {
+        entity.insert((Pinned(state), state));
     }
 }
 
-/// The states every interactive specimen row shows, with captions.
-fn states() -> [(&'static str, HudInteraction); 4] {
-    let state = |hovered, pressed, disabled| HudInteraction {
-        hovered,
-        pressed,
-        disabled,
-    };
+/// The states every interactive specimen row shows, with captions: a pinned
+/// hover and press, and whether the spec is disabled.
+fn states() -> [(&'static str, HudInteraction, bool); 4] {
+    let state = |hovered, pressed| HudInteraction { hovered, pressed };
     [
-        ("Idle", state(false, false, false)),
-        ("Hover", state(true, false, false)),
-        ("Press", state(true, true, false)),
-        ("Off", state(false, false, true)),
+        ("Idle", state(false, false), false),
+        ("Hover", state(true, false), false),
+        ("Press", state(true, true), false),
+        ("Off", state(false, false), true),
     ]
 }
 
@@ -639,10 +679,10 @@ fn spawn_controls_panel(content: &mut ChildSpawnerCommands) {
                     (HudAccent::Search, "Copper"),
                 ] {
                     let selected = HudKey::flat().with_accent(accent).with_selected(true);
-                    for (caption, state) in states() {
+                    for (caption, state, off) in states() {
                         let label = format!("{name} {caption}");
                         if matches!(caption, "Idle" | "Hover" | "Off") {
-                            spawn_key(row, &label, selected, Some(state));
+                            spawn_key(row, &label, selected.with_disabled(off), Some(state));
                         }
                     }
                 }
@@ -655,8 +695,8 @@ fn spawn_controls_panel(content: &mut ChildSpawnerCommands) {
 
 fn spawn_key_row(tray: &mut ChildSpawnerCommands, key: HudKey) {
     row(tray, 6.0).with_children(|row| {
-        for (caption, state) in states() {
-            spawn_key(row, caption, key, Some(state));
+        for (caption, state, off) in states() {
+            spawn_key(row, caption, key.with_disabled(off), Some(state));
         }
     });
 }
@@ -693,6 +733,7 @@ fn spawn_switch_tray(tray: &mut ChildSpawnerCommands) {
             HudSegmented {
                 selected: 2,
                 accent: HudAccent::Hardware,
+                disabled: false,
             },
         );
         spawn_segmented(
@@ -701,14 +742,29 @@ fn spawn_switch_tray(tray: &mut ChildSpawnerCommands) {
             HudSegmented {
                 selected: 0,
                 accent: HudAccent::Search,
+                disabled: false,
+            },
+        );
+        spawn_segmented(
+            row,
+            &["Off", "Gate"],
+            HudSegmented {
+                selected: 1,
+                accent: HudAccent::Hardware,
+                disabled: true,
             },
         );
     });
     row(tray, 14.0).with_children(|row| {
         for on in [false, true] {
-            for (caption, state) in states() {
+            for (caption, state, disabled) in states() {
                 captioned(row, caption, |cell| {
-                    let mut toggle = cell.spawn((toggle_node(), HudToggle { on, ..default() }));
+                    let spec = HudToggle {
+                        on,
+                        disabled,
+                        ..default()
+                    };
+                    let mut toggle = cell.spawn((toggle_node(), spec));
                     pin(&mut toggle, Some(state));
                 });
             }
@@ -778,19 +834,15 @@ fn captioned(
 fn spawn_live_tray(tray: &mut ChildSpawnerCommands) {
     tray.spawn(EngravedLabel::new("Live").with_ink(LabelInk::Header));
     row(tray, 12.0).with_children(|row| {
-        spawn_segmented(
-            row,
-            &["One", "Two", "Three"],
-            HudSegmented {
-                selected: 0,
-                accent: HudAccent::Hardware,
-            },
-        );
+        spawn_segmented(row, &["One", "Two", "Three"], HudSegmented::default());
         let toggle = row.spawn((toggle_node(), HudToggle::default())).id();
         row.spawn((lamp_node(), StatusLamp::default(), ToggleLamp(toggle)));
         spawn_key(row, "Apply", HudKey::raised(), None);
     });
-    fader(tray, "Live slider", 40.0, 100.0, None);
+    let (display, readout) = fader(tray, "Live slider", 40.0, 100.0, None);
+    tray.commands()
+        .entity(display)
+        .insert((LiveSlider { readout }, HudInteraction::default()));
 }
 
 fn spawn_dock(stack: &mut ChildSpawnerCommands) {
@@ -821,15 +873,12 @@ fn spawn_dock(stack: &mut ChildSpawnerCommands) {
                 hovered: true,
                 ..default()
             };
-            let off = HudInteraction {
-                disabled: true,
-                ..default()
-            };
             let cap = |engaged, accent, led| CapButton {
                 engaged,
                 open: false,
                 accent,
                 led,
+                disabled: false,
             };
             let menu = CapButton {
                 open: true,
@@ -857,8 +906,11 @@ fn spawn_dock(stack: &mut ChildSpawnerCommands) {
                 (
                     "Undo",
                     "<",
-                    cap(false, HudAccent::Hardware, None),
-                    Some(off),
+                    CapButton {
+                        disabled: true,
+                        ..cap(false, HudAccent::Hardware, None)
+                    },
+                    Some(HudInteraction::default()),
                 ),
                 ("Menu", "=", menu, None),
             ];

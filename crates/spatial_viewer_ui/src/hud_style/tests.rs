@@ -317,3 +317,161 @@ fn key_pips_light_with_their_key() {
     app.update();
     assert!(app.world().get::<StatusLamp>(pip).expect("lamp").lit);
 }
+
+fn set_interaction(app: &mut App, entity: Entity, interaction: Interaction) {
+    app.world_mut().entity_mut(entity).insert(interaction);
+}
+
+#[test]
+fn interactive_widgets_are_bevy_buttons() {
+    let mut app = headless_app();
+    let cap = app.world_mut().spawn(CapButton::default()).id();
+    let key = app.world_mut().spawn(HudKey::flat()).id();
+    let toggle = app.world_mut().spawn(HudToggle::default()).id();
+    for entity in [cap, key, toggle] {
+        let entity = app.world().entity(entity);
+        assert!(entity.contains::<Button>());
+        assert!(entity.contains::<Interaction>());
+        assert!(entity.contains::<HudInteraction>());
+    }
+    let panel = app.world_mut().spawn(Chassis::panel()).id();
+    assert!(!app.world().entity(panel).contains::<Button>());
+}
+
+#[test]
+fn bevy_hover_and_press_reach_the_material_in_the_same_frame() {
+    let mut app = headless_app();
+    let key = app.world_mut().spawn(HudKey::flat()).id();
+    app.update();
+    let idle: ControlMaterial = material(&app, key);
+    assert_eq!(idle.uniform.fill_top.w, 0.0);
+
+    set_interaction(&mut app, key, Interaction::Hovered);
+    app.update();
+    let state = *app.world().get::<HudInteraction>(key).expect("state");
+    assert_eq!(
+        state,
+        HudInteraction {
+            hovered: true,
+            pressed: false
+        }
+    );
+    let hovered: ControlMaterial = material(&app, key);
+    assert!(hovered.uniform.fill_top.w > 0.0);
+    assert_eq!(hovered.uniform.body.y, 0.0);
+
+    set_interaction(&mut app, key, Interaction::Pressed);
+    app.update();
+    let pressed: ControlMaterial = material(&app, key);
+    assert_eq!(pressed.uniform.body.y, 1.0);
+
+    set_interaction(&mut app, key, Interaction::None);
+    app.update();
+    assert_eq!(
+        *app.world().get::<HudInteraction>(key).expect("state"),
+        HudInteraction::default()
+    );
+}
+
+#[test]
+fn disabled_specs_dim_and_ignore_hover() {
+    let mut app = headless_app();
+    let key = app
+        .world_mut()
+        .spawn(HudKey::flat().with_disabled(true))
+        .id();
+    set_interaction(&mut app, key, Interaction::Pressed);
+    app.update();
+    let off: ControlMaterial = material(&app, key);
+    assert!(off.uniform.params.y < 1.0);
+    assert_eq!(off.uniform.fill_top.w, 0.0);
+    assert_eq!(off.uniform.body.y, 0.0);
+}
+
+#[test]
+fn a_press_flips_a_toggle_once() {
+    let mut app = headless_app();
+    let toggle = app.world_mut().spawn(HudToggle::default()).id();
+    let off = app
+        .world_mut()
+        .spawn(HudToggle {
+            disabled: true,
+            ..default()
+        })
+        .id();
+    app.update();
+    set_interaction(&mut app, toggle, Interaction::Pressed);
+    set_interaction(&mut app, off, Interaction::Pressed);
+    app.update();
+    let on = |app: &App, entity| app.world().get::<HudToggle>(entity).expect("toggle").on;
+    assert!(on(&app, toggle));
+    assert!(!on(&app, off));
+    // Held down: no new press, no new flip.
+    app.update();
+    assert!(on(&app, toggle));
+    set_interaction(&mut app, toggle, Interaction::Hovered);
+    app.update();
+    set_interaction(&mut app, toggle, Interaction::Pressed);
+    app.update();
+    assert!(!on(&app, toggle));
+}
+
+#[test]
+fn a_press_selects_its_segment_unless_the_group_is_disabled() {
+    let mut app = headless_app();
+    let first = app.world_mut().spawn(HudSegment(0)).id();
+    let second = app.world_mut().spawn(HudSegment(1)).id();
+    let group = app
+        .world_mut()
+        .spawn(HudSegmented::default())
+        .add_children(&[first, second])
+        .id();
+    app.update();
+    let selected = |app: &App, entity| app.world().get::<HudKey>(entity).expect("key").selected;
+    assert!(selected(&app, first) && !selected(&app, second));
+
+    set_interaction(&mut app, second, Interaction::Pressed);
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<HudSegmented>(group)
+            .expect("group")
+            .selected,
+        1
+    );
+    assert!(!selected(&app, first) && selected(&app, second));
+
+    app.world_mut()
+        .get_mut::<HudSegmented>(group)
+        .expect("group")
+        .disabled = true;
+    app.update();
+    assert!(app.world().get::<HudKey>(first).expect("key").disabled);
+    set_interaction(&mut app, first, Interaction::Pressed);
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<HudSegmented>(group)
+            .expect("group")
+            .selected,
+        1
+    );
+}
+
+#[test]
+fn slider_setter_moves_fill_and_needle_in_the_same_frame() {
+    let mut app = headless_app();
+    let size = Vec2::new(200.0, 38.0);
+    let slider = app.world_mut().spawn(DotMatrix::slider(0.0)).id();
+    app.update();
+    resize(&mut app, slider, size, 1.0);
+    let mut entity = app.world_mut().entity_mut(slider);
+    let mut display = entity.get_mut::<DotMatrix>().expect("display");
+    assert!(set_slider_fraction(&mut display, 0.8));
+    assert!(!set_slider_fraction(&mut display, 0.8));
+    app.update();
+    let shown: DotMatrixMaterial = material(&app, slider);
+    assert_eq!(shown.uniform.marker.x, 0.8);
+    // 190 px at a 6 px pitch is 32 columns; 0.8 of them light.
+    assert_eq!(shown.uniform.state.y, 26.0);
+}

@@ -2,8 +2,10 @@
 //! lamps, drawn by one shader.
 //!
 //! Each control keeps its lasting state (`selected`, `on`, `lit`) in its
-//! own component and reads hover, press and disabled from
-//! [`HudInteraction`].
+//! own component, along with `disabled`, and reads hover and press from
+//! [`HudInteraction`], which Bevy's [`Interaction`] drives. Segments select
+//! themselves and toggles flip when Bevy reports a press on them, the same
+//! frame-start [`Interaction::Pressed`] edge the viewer's own buttons act on.
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
@@ -38,7 +40,7 @@ pub enum KeyStyle {
 /// A rectangular key with a pill outline. Put its label in a child text
 /// node marked [`HudKeyLabel`], which takes the key's ink and font.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node)]
+#[require(Node, HudInteraction)]
 pub struct HudKey {
     /// Flat or raised.
     pub style: KeyStyle,
@@ -46,6 +48,8 @@ pub struct HudKey {
     pub accent: HudAccent,
     /// Lasting selection: the key glows in its accent's oxide.
     pub selected: bool,
+    /// Switched off: dimmed, and hover and press do not show.
+    pub disabled: bool,
 }
 
 impl HudKey {
@@ -55,6 +59,7 @@ impl HudKey {
             style: KeyStyle::Flat,
             accent: HudAccent::Hardware,
             selected: false,
+            disabled: false,
         }
     }
 
@@ -64,6 +69,7 @@ impl HudKey {
             style: KeyStyle::Raised,
             accent: HudAccent::Hardware,
             selected: false,
+            disabled: false,
         }
     }
 
@@ -79,9 +85,15 @@ impl HudKey {
         self
     }
 
+    /// The same key, disabled or not.
+    pub const fn with_disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     /// Ink for the key's label in `state`.
     pub fn ink(&self, theme: &Theme, state: HudInteraction) -> Rgba {
-        if state.disabled {
+        if self.disabled {
             theme.ink.disabled
         } else if self.selected || self.style == KeyStyle::Raised || state.engaged() {
             theme.ink.primary
@@ -103,7 +115,8 @@ pub struct HudKeyLabel;
 pub struct HudKeyPip;
 
 /// A recessed pill holding [`HudKey`] children marked [`HudSegment`]; the
-/// segment whose index is `selected` shows as selected.
+/// segment whose index is `selected` shows as selected. A press on a segment
+/// selects it.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
 #[require(Node)]
 pub struct HudSegmented {
@@ -111,6 +124,8 @@ pub struct HudSegmented {
     pub selected: usize,
     /// Accent of the selected segment.
     pub accent: HudAccent,
+    /// Switched off: every segment dims and presses select nothing.
+    pub disabled: bool,
 }
 
 /// A segment of the [`HudSegmented`] parent, by index.
@@ -119,14 +134,16 @@ pub struct HudSegmented {
 pub struct HudSegment(pub usize);
 
 /// An on/off switch: a knob in a recessed track. Size the node about
-/// 38 × 20 logical pixels.
+/// 38 × 20 logical pixels. A press flips `on`.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
-#[require(Node)]
+#[require(Node, HudInteraction)]
 pub struct HudToggle {
     /// Switched on.
     pub on: bool,
     /// Accent of the lit track and knob.
     pub accent: HudAccent,
+    /// Switched off: dimmed, unlit, and presses do not flip it.
+    pub disabled: bool,
 }
 
 /// Color of a [`StatusLamp`].
@@ -273,7 +290,7 @@ pub fn key_uniform(
     node: NodeMetrics,
     state: HudInteraction,
 ) -> ControlUniform {
-    let lift = if state.engaged() && !state.disabled {
+    let lift = if state.engaged() && !key.disabled {
         1.12
     } else {
         1.0
@@ -296,7 +313,7 @@ pub fn key_uniform(
         raised.bottom_line = black(0.5);
         raised
     } else {
-        let wash = if state.engaged() && !state.disabled {
+        let wash = if state.engaged() && !key.disabled {
             theme.border.specular.with_alpha(0.045)
         } else {
             Rgba::new(0.0, 0.0, 0.0, 0.0)
@@ -306,10 +323,10 @@ pub fn key_uniform(
     if key.selected || key.style == KeyStyle::Raised {
         key_body.params.x = theme.surface.grain_strength;
     }
-    if state.pressed {
+    if state.pressed && !key.disabled {
         key_body.body.y = 1.0;
     }
-    if state.disabled {
+    if key.disabled {
         key_body.params.y = DISABLED_OPACITY;
     }
     key_body
@@ -317,9 +334,9 @@ pub fn key_uniform(
 
 /// Shadows under a key: a drop shadow when raised or selected, and the
 /// accent's glow when selected.
-pub fn key_shadow(key: &HudKey, theme: &Theme, state: HudInteraction) -> BoxShadow {
+pub fn key_shadow(key: &HudKey, theme: &Theme) -> BoxShadow {
     let mut shadows = Vec::new();
-    if key.selected && !state.disabled {
+    if key.selected && !key.disabled {
         let accent = key.accent.domain(theme).accent;
         shadows.push(css_shadow(ui_color(accent.with_alpha(0.16)), 0.0, 16.0));
     }
@@ -365,12 +382,12 @@ pub fn toggle_uniform(
         track.knob_line = srgb_with_alpha(specular, 2.0);
         track.knob = Vec4::new(travel, knob_radius, 0.0, 0.0);
     }
-    if state.engaged() && !state.disabled {
+    if state.engaged() && !toggle.disabled {
         for stop in &mut track.knob_stops {
             *stop = (stop.truncate() * 1.12).min(Vec3::ONE).extend(stop.w);
         }
     }
-    if state.disabled {
+    if toggle.disabled {
         track.params.y = DISABLED_OPACITY;
     }
     track
@@ -409,8 +426,8 @@ impl HudMaterialSpec for HudKey {
         }
     }
 
-    fn box_shadow(&self, theme: &Theme, state: HudInteraction) -> Option<BoxShadow> {
-        Some(key_shadow(self, theme, state))
+    fn box_shadow(&self, theme: &Theme, _: HudInteraction) -> Option<BoxShadow> {
+        Some(key_shadow(self, theme))
     }
 
     fn border_radius(&self, theme: &Theme) -> Option<BorderRadius> {
@@ -441,8 +458,8 @@ impl HudMaterialSpec for HudToggle {
         }
     }
 
-    fn box_shadow(&self, theme: &Theme, state: HudInteraction) -> Option<BoxShadow> {
-        let lit = self.on && !state.disabled;
+    fn box_shadow(&self, theme: &Theme, _: HudInteraction) -> Option<BoxShadow> {
+        let lit = self.on && !self.disabled;
         let accent = self.accent.domain(theme).accent;
         Some(BoxShadow(if lit {
             vec![glow(accent, 0.32, 10.0)]
@@ -483,7 +500,32 @@ fn key_shape(theme: &Theme) -> CornerShape {
     CornerShape::rounded(theme.shape.pill_radius_px.max(0.0))
 }
 
-/// Show each group's selection on its segments.
+/// Flip pressed toggles and select pressed segments, on the frame Bevy
+/// reports the press, as the viewer's own buttons do. Disabled controls
+/// ignore presses.
+pub fn apply_control_presses(
+    mut toggles: Query<(&Interaction, &mut HudToggle), Changed<Interaction>>,
+    segments: Query<(&Interaction, &HudSegment, &ChildOf), Changed<Interaction>>,
+    mut groups: Query<&mut HudSegmented>,
+) {
+    for (interaction, mut toggle) in &mut toggles {
+        if *interaction == Interaction::Pressed && !toggle.disabled {
+            toggle.on = !toggle.on;
+        }
+    }
+    for (interaction, segment, parent) in &segments {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        if let Ok(mut group) = groups.get_mut(parent.parent()) {
+            if !group.disabled && group.selected != segment.0 {
+                group.selected = segment.0;
+            }
+        }
+    }
+}
+
+/// Show each group's selection and disabled state on its segments.
 pub fn sync_segments(
     groups: Query<&HudSegmented>,
     mut segments: Query<(&HudSegment, &ChildOf, &mut HudKey)>,
@@ -496,6 +538,7 @@ pub fn sync_segments(
             style: key.style,
             accent: group.accent,
             selected: segment.0 == group.selected,
+            disabled: group.disabled,
         };
         key.set_if_neq(shown);
     }
@@ -552,12 +595,8 @@ mod tests {
         scale: 2.0,
     };
 
-    fn state(hovered: bool, pressed: bool, disabled: bool) -> HudInteraction {
-        HudInteraction {
-            hovered,
-            pressed,
-            disabled,
-        }
+    fn state(hovered: bool, pressed: bool) -> HudInteraction {
+        HudInteraction { hovered, pressed }
     }
 
     #[test]
@@ -565,9 +604,9 @@ mod tests {
         let theme = Theme::default();
         let idle = key_uniform(&HudKey::flat(), &theme, KEY, default());
         assert_eq!(idle.fill_top.w, 0.0);
-        let hover = key_uniform(&HudKey::flat(), &theme, KEY, state(true, false, false));
+        let hover = key_uniform(&HudKey::flat(), &theme, KEY, state(true, false));
         assert!(hover.fill_top.w > 0.0);
-        let press = key_uniform(&HudKey::flat(), &theme, KEY, state(true, true, false));
+        let press = key_uniform(&HudKey::flat(), &theme, KEY, state(true, true));
         assert_eq!(press.body.y, 1.0);
         let selected = HudKey::flat().with_selected(true);
         let on = key_uniform(&selected, &theme, KEY, default());
@@ -575,7 +614,13 @@ mod tests {
         let search = selected.with_accent(HudAccent::Search);
         let copper = key_uniform(&search, &theme, KEY, default());
         assert_eq!(copper.fill_top, srgb(theme.search.domain.cap.top));
-        let off = key_uniform(&selected, &theme, KEY, state(false, false, true));
+        let off = key_uniform(
+            &selected.with_disabled(true),
+            &theme,
+            KEY,
+            state(true, true),
+        );
+        assert_eq!(off.body.y, 0.0);
         assert_eq!(off.params.y, DISABLED_OPACITY);
         let raised = key_uniform(&HudKey::raised(), &theme, KEY, default());
         assert_eq!(raised.fill_top, srgb(theme.surface.raised.top));
@@ -586,7 +631,7 @@ mod tests {
     fn selection_is_independent_of_the_press() {
         let theme = Theme::default();
         let key = HudKey::flat().with_selected(true);
-        let pressed = key_uniform(&key, &theme, KEY, state(true, true, false));
+        let pressed = key_uniform(&key, &theme, KEY, state(true, true));
         // Still selected while pressed, and the press only sinks the face.
         assert_eq!(
             pressed.top_line,
@@ -600,21 +645,16 @@ mod tests {
         let theme = Theme::default();
         let flat = HudKey::flat();
         assert_eq!(flat.ink(&theme, default()), theme.ink.secondary);
-        assert_eq!(
-            flat.ink(&theme, state(true, false, false)),
-            theme.ink.primary
-        );
+        assert_eq!(flat.ink(&theme, state(true, false)), theme.ink.primary);
         assert_eq!(
             flat.with_selected(true)
-                .ink(&theme, state(false, false, true)),
+                .with_disabled(true)
+                .ink(&theme, state(true, false)),
             theme.ink.disabled
         );
-        assert!(key_shadow(&flat, &theme, default()).is_empty());
-        assert_eq!(
-            key_shadow(&flat.with_selected(true), &theme, default()).len(),
-            2
-        );
-        assert_eq!(key_shadow(&HudKey::raised(), &theme, default()).len(), 1);
+        assert!(key_shadow(&flat, &theme).is_empty());
+        assert_eq!(key_shadow(&flat.with_selected(true), &theme).len(), 2);
+        assert_eq!(key_shadow(&HudKey::raised(), &theme).len(), 1);
     }
 
     #[test]
@@ -637,7 +677,11 @@ mod tests {
         assert_eq!(on.knob.x, 28.0);
         assert_eq!(on.knob.z, 1.0);
         assert_eq!(on.fill_bottom, srgb(theme.hardware.domain.cap.bottom));
-        let disabled = toggle_uniform(&lit, &theme, node, state(false, false, true));
+        let off = HudToggle {
+            disabled: true,
+            ..lit
+        };
+        let disabled = toggle_uniform(&off, &theme, node, default());
         assert_eq!(disabled.params.y, DISABLED_OPACITY);
     }
 

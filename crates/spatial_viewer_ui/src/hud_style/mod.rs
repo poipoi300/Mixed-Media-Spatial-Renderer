@@ -6,7 +6,9 @@
 //! [`HudStylePlugin`] gives it the matching UI material and keeps that
 //! material in step with the component, the node's size, the window scale
 //! factor, its [`HudInteraction`] and [`HudTheme`], so changing the theme
-//! restyles every primitive. [`EngravedLabel`] lays out the design's
+//! restyles every primitive. Hover and press come from Bevy's own
+//! [`Interaction`] (see [`HudInteraction`]); input stays with Bevy and the
+//! code that owns each widget. [`EngravedLabel`] lays out the design's
 //! tracked uppercase labels.
 
 mod cap_button;
@@ -40,9 +42,10 @@ pub use chassis::{
 };
 pub use color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color};
 pub use controls::{
-    key_shadow, key_uniform, lamp_uniform, segmented_uniform, style_key_labels, sync_key_pips,
-    sync_segments, toggle_uniform, ControlMaterial, ControlUniform, HudKey, HudKeyLabel, HudKeyPip,
-    HudSegment, HudSegmented, HudToggle, KeyStyle, LampTone, StatusLamp,
+    apply_control_presses, key_shadow, key_uniform, lamp_uniform, segmented_uniform,
+    style_key_labels, sync_key_pips, sync_segments, toggle_uniform, ControlMaterial,
+    ControlUniform, HudKey, HudKeyLabel, HudKeyPip, HudSegment, HudSegmented, HudToggle, KeyStyle,
+    LampTone, StatusLamp,
 };
 pub use dot_matrix::{
     dot_matrix_uniform, pack_levels, set_slider_fraction, ColumnLevel, DotMatrix,
@@ -50,7 +53,7 @@ pub use dot_matrix::{
     MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
 pub use fonts::{HudFonts, TextRole, DOTO, GEIST, GEIST_MONO};
-pub use interaction::{HudDisabled, HudInteraction};
+pub use interaction::{sync_hud_interactions, HudInteraction};
 pub use label::{layout_engraved_labels, EngravedGlyph, EngravedLabel, LabelInk};
 pub use material::{
     release_hud_materials, sync_hud_corners, sync_hud_materials, HudMaterialOwner, HudMaterialSpec,
@@ -61,6 +64,12 @@ pub use theme::{
     read_user_theme, sync_server_theme, HudTheme, HudThemePlugin, HudThemeSystems, ThemeLayers,
     USER_THEME_FILE_NAME,
 };
+
+/// Systems that turn Bevy's [`Interaction`] into widget state: hover and
+/// press looks, flipped toggles and selected segments. In [`PreUpdate`]
+/// after Bevy's UI focus pass, so [`Update`] systems see this frame's state.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HudStateSystems;
 
 /// Systems that bring node styles (corner radii, labels, segments) in step
 /// with specs and the theme, in
@@ -97,7 +106,12 @@ impl Plugin for HudStylePlugin {
             UiMaterialPlugin::<DotMatrixMaterial>::default(),
             UiMaterialPlugin::<CapButtonMaterial>::default(),
             UiMaterialPlugin::<ControlMaterial>::default(),
-        ));
+        ))
+        .configure_sets(PreUpdate, HudStateSystems.after(UiSystems::Focus))
+        .add_systems(
+            PreUpdate,
+            (sync_hud_interactions, apply_control_presses).in_set(HudStateSystems),
+        );
         add_style_systems(app);
     }
 }
