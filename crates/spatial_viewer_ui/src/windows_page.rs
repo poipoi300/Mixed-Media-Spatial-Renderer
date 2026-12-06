@@ -6,10 +6,15 @@
 
 use bevy::prelude::*;
 
+use crate::hud_style::{floating_drop_shadow, Chassis, HudKey, TextRole};
+use crate::menu_style::{
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_text, well_row,
+    KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+};
 use crate::{
-    menu_panel, set_button_color, spawn_menu_button, spawn_menu_title, spawn_text, Action,
-    ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen, UiButtonColorQuery,
-    UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
+    set_button_color, Action, ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen,
+    UiButtonColorQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    WindowKeyboardFocus,
 };
 
 /// Rows the screen has room for; the rest are counted below them.
@@ -65,15 +70,29 @@ impl WindowPicker {
 
 pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
     overlay
-        .spawn(menu_panel(ViewerUiPanel::PauseWindows, 620.0))
+        .spawn(menu_chassis(ViewerUiPanel::PauseWindows, 640.0))
         .with_children(|screen| {
-            spawn_menu_title(screen, "Windows");
-            spawn_text(screen, ViewerUiText::WindowListStatus);
-            for row_index in 0..WINDOW_PICKER_ROWS {
-                spawn_window_row(screen, row_index);
-            }
-            spawn_menu_button(screen, ViewerUiButton::RefreshWindowList, "Refresh");
-            spawn_menu_button(screen, ViewerUiButton::PauseBack, "Back");
+            spawn_menu_head(screen, "Windows", &[]);
+            spawn_menu_text(screen, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
+            screen
+                .spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|rows| {
+                    for row_index in 0..WINDOW_PICKER_ROWS {
+                        spawn_window_row(rows, row_index);
+                    }
+                });
+            spawn_key_row(
+                screen,
+                &[
+                    (ViewerUiButton::PauseBack, "Back"),
+                    (ViewerUiButton::RefreshWindowList, "Refresh"),
+                ],
+                KeyRow::Raised,
+            );
         });
 }
 
@@ -81,23 +100,7 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
 /// while the list has no window for the row.
 fn spawn_window_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
-        .spawn((
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                min_height: Val::Px(30.0),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                column_gap: Val::Px(8.0),
-                padding: UiRect::horizontal(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
-            BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
-            ViewerUiPanel::WindowRow(row_index),
-        ))
+        .spawn(well_row(ViewerUiPanel::WindowRow(row_index)))
         .with_children(|row| {
             row.spawn(Node {
                 flex_direction: FlexDirection::Column,
@@ -108,21 +111,13 @@ fn spawn_window_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
             })
             .with_children(|labels| {
                 labels.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.5,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.92, 0.95, 0.98)),
+                    Text::default(),
+                    MenuText::body(MenuInk::PRIMARY),
                     ViewerUiText::WindowRowTitle(row_index),
                 ));
                 labels.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 10.5,
-                        ..default()
-                    },
-                    TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
+                    Text::default(),
+                    MenuText::new(TextRole::Mono, MenuInk::MUTED),
                     ViewerUiText::WindowRowExecutable(row_index),
                 ));
             });
@@ -130,29 +125,18 @@ fn spawn_window_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                 (WindowPlacement::PinAhead, "Pin ahead"),
                 (WindowPlacement::AddToScreen, "Add to screen"),
             ] {
-                row.spawn((
-                    Button,
+                spawn_key(
+                    row,
+                    HudKey::raised(),
                     Node {
                         min_width: Val::Px(98.0),
-                        height: Val::Px(24.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
+                        height: Val::Px(SMALL_KEY_HEIGHT),
                         flex_shrink: 0.0,
-                        border_radius: BorderRadius::all(Val::Px(5.0)),
-                        ..default()
+                        ..key_node()
                     },
-                    BackgroundColor(Color::NONE),
                     ViewerUiButton::PlaceWindow(row_index, placement),
-                ))
-                .with_child((
                     Text::new(label),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                ));
+                );
             }
         });
 }
@@ -167,22 +151,16 @@ pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildSpawnerCommands) {
                 display: Display::None,
                 position_type: PositionType::Absolute,
                 top: Val::Px(14.0),
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
+                padding: UiRect::axes(Val::Px(16.0), Val::Px(7.0)),
                 ..default()
             },
-            BorderColor::all(Color::srgba(0.36, 0.72, 1.0, 0.75)),
-            BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.92)),
+            Chassis::floating().with_radius(f32::MAX),
+            floating_drop_shadow(),
             ViewerUiPanel::WindowKeyboardHint,
         ))
         .with_child((
-            Text::new(""),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
+            Text::default(),
+            MenuText::body(MenuInk::PRIMARY),
             ViewerUiText::WindowKeyboardHint,
         ));
 }

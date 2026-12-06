@@ -8,17 +8,18 @@
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 
+use crate::hud_style::HudKey;
+use crate::menu_style::{
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_key,
+    spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuText, PANEL_GAP,
+};
 use crate::{
-    button_color, menu_panel, set_button_color, set_disabled_button_color, spawn_button_row,
-    spawn_checkbox_row, spawn_checkbox_row_with_label, spawn_menu_button, spawn_menu_title,
-    ButtonInteractionQuery, PauseMenuState, PauseScreen, UiTextQuery, ViewerNotices,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    set_button_color, set_disabled_button_color, ButtonInteractionQuery, PauseMenuState,
+    PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
-const ENABLED_BORDER_ALPHA: f32 = 0.75;
-const DISABLED_BORDER_ALPHA: f32 = 0.25;
-const SECTION_HEADING_COLOR: Color = Color::srgba(0.62, 0.74, 0.90, 0.95);
 const WHEEL_LINE_PIXELS: f32 = 28.0;
 
 /// Text on the Experimental screen that dims while Gaussian splats are off.
@@ -564,33 +565,14 @@ impl ExperimentalSettings {
     }
 }
 
-fn spawn_section_heading(parent: &mut ChildSpawnerCommands, label: &str, top_margin: f32) {
-    parent.spawn((
-        Text::new(label),
-        TextFont {
-            font_size: 13.5,
-            ..default()
-        },
-        TextColor(SECTION_HEADING_COLOR),
-        Node {
-            margin: UiRect::top(Val::Px(top_margin)),
-            ..default()
-        },
-    ));
-}
-
 fn spawn_experimental_text(
     parent: &mut ChildSpawnerCommands,
     text_kind: ViewerUiText,
     dim_when_splats_off: bool,
 ) {
     let mut entity = parent.spawn((
-        Text::new(""),
-        TextFont {
-            font_size: 12.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.84, 0.88, 0.94)),
+        Text::default(),
+        MenuText::body(MenuInk::SECONDARY),
         text_kind,
     ));
     if dim_when_splats_off {
@@ -598,54 +580,31 @@ fn spawn_experimental_text(
     }
 }
 
+/// A full-width key whose label `text_kind` names.
 fn spawn_dynamic_button(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     text_kind: ViewerUiText,
 ) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                width: Val::Percent(100.0),
-                min_height: Val::Px(32.0),
-                padding: UiRect::horizontal(Val::Px(12.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, ENABLED_BORDER_ALPHA)),
-            BackgroundColor(button_color(false, false)),
-            action,
-        ))
-        .with_child((
-            Text::new(""),
-            TextFont {
-                font_size: 12.5,
-                ..default()
-            },
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-            text_kind,
-        ));
+    spawn_key(
+        parent,
+        HudKey::raised(),
+        Node {
+            width: Val::Percent(100.0),
+            ..key_node()
+        },
+        action,
+        (Text::default(), text_kind),
+    );
 }
 
 pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
-    let mut panel = menu_panel(ViewerUiPanel::PauseExperimental, 470.0);
-    panel.0.max_width = Val::Percent(94.0);
-    panel.0.max_height = Val::Percent(84.0);
-    panel.0.row_gap = Val::Px(8.0);
+    let panel = menu_chassis(ViewerUiPanel::PauseExperimental, 500.0);
     overlay.spawn(panel).with_children(|screen| {
-        spawn_menu_title(screen, "Experimental");
+        spawn_menu_head(screen, "Experimental", &[]);
         screen.spawn((
             Text::new("Opt-in rendering features. Defaults stay on standard billboards."),
-            TextFont {
-                font_size: 12.0,
-                ..default()
-            },
-            TextColor(Color::srgba(0.74, 0.80, 0.88, 0.90)),
+            MenuText::body(MenuInk::MUTED),
         ));
 
         screen
@@ -669,116 +628,146 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                             width: Val::Percent(100.0),
                             flex_shrink: 0.0,
                             flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(7.0),
+                            row_gap: Val::Px(PANEL_GAP),
                             ..default()
                         },
                         ExperimentalScrollContent,
                     ))
                     .with_children(|body| {
-                        spawn_section_heading(body, "Gaussian Splats", 2.0);
-                        spawn_checkbox_row(
-                            body,
-                            ViewerUiButton::ToggleGaussianSplats,
-                            ViewerUiText::ExperimentalSplatsMark,
-                            "Use Gaussian splat renderer (.splat sidecars)",
-                        );
-                        spawn_experimental_text(body, ViewerUiText::ExperimentalSplatStatus, false);
-                        spawn_button_row(
-                            body,
-                            &[
-                                (
-                                    ViewerUiButton::SetSplatQuality(SplatQualityMode::Performance),
-                                    SplatQualityMode::Performance.display_label(),
-                                ),
-                                (
-                                    ViewerUiButton::SetSplatQuality(SplatQualityMode::Quality),
-                                    SplatQualityMode::Quality.display_label(),
-                                ),
-                                (
-                                    ViewerUiButton::SetSplatQuality(SplatQualityMode::Ultra),
-                                    SplatQualityMode::Ultra.display_label(),
-                                ),
-                            ],
-                        );
-                        spawn_experimental_text(body, ViewerUiText::ExperimentalSplatTuning, true);
-                        spawn_button_row(
-                            body,
-                            &[
-                                (ViewerUiButton::LowerSplatLod, "LOD -"),
-                                (ViewerUiButton::RaiseSplatLod, "LOD +"),
-                                (ViewerUiButton::LowerSplatFillRadius, "Fill -"),
-                                (ViewerUiButton::RaiseSplatFillRadius, "Fill +"),
-                            ],
-                        );
-                        spawn_checkbox_row_with_label(
-                            body,
-                            ViewerUiButton::ToggleSplatJitter,
-                            ViewerUiText::ExperimentalSplatJitterMark,
-                            "Sub-pixel camera jitter",
-                            DimmedWhileSplatsOff,
-                        );
+                        spawn_tray(body, Some("Gaussian splats")).with_children(|tray| {
+                            spawn_toggle_row(
+                                tray,
+                                ViewerUiButton::ToggleGaussianSplats,
+                                ViewerUiText::ExperimentalSplatsMark,
+                                "Use Gaussian splat renderer (.splat sidecars)",
+                                (),
+                            );
+                            spawn_experimental_text(
+                                tray,
+                                ViewerUiText::ExperimentalSplatStatus,
+                                false,
+                            );
+                            spawn_key_row(
+                                tray,
+                                &[
+                                    (
+                                        ViewerUiButton::SetSplatQuality(
+                                            SplatQualityMode::Performance,
+                                        ),
+                                        SplatQualityMode::Performance.display_label(),
+                                    ),
+                                    (
+                                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Quality),
+                                        SplatQualityMode::Quality.display_label(),
+                                    ),
+                                    (
+                                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Ultra),
+                                        SplatQualityMode::Ultra.display_label(),
+                                    ),
+                                ],
+                                KeyRow::Segmented,
+                            );
+                            spawn_experimental_text(
+                                tray,
+                                ViewerUiText::ExperimentalSplatTuning,
+                                true,
+                            );
+                            spawn_key_row(
+                                tray,
+                                &[
+                                    (ViewerUiButton::LowerSplatLod, "LOD -"),
+                                    (ViewerUiButton::RaiseSplatLod, "LOD +"),
+                                    (ViewerUiButton::LowerSplatFillRadius, "Fill -"),
+                                    (ViewerUiButton::RaiseSplatFillRadius, "Fill +"),
+                                ],
+                                KeyRow::Raised,
+                            );
+                            spawn_toggle_row(
+                                tray,
+                                ViewerUiButton::ToggleSplatJitter,
+                                ViewerUiText::ExperimentalSplatJitterMark,
+                                "Sub-pixel camera jitter",
+                                DimmedWhileSplatsOff,
+                            );
+                        });
 
-                        spawn_section_heading(body, "DLSS", 6.0);
-                        spawn_experimental_text(body, ViewerUiText::ExperimentalDlssStatus, false);
-                        spawn_button_row(
-                            body,
-                            &[
-                                (ViewerUiButton::SetDlssQuality(DlssQuality::Off), "Off"),
-                                (ViewerUiButton::SetDlssQuality(DlssQuality::Dlaa), "DLAA"),
-                                (ViewerUiButton::SetDlssQuality(DlssQuality::Auto), "Auto"),
-                                (
-                                    ViewerUiButton::SetDlssQuality(DlssQuality::Quality),
-                                    "Quality",
-                                ),
-                            ],
-                        );
-                        spawn_button_row(
-                            body,
-                            &[
-                                (
-                                    ViewerUiButton::SetDlssQuality(DlssQuality::Balanced),
-                                    "Balanced",
-                                ),
-                                (
-                                    ViewerUiButton::SetDlssQuality(DlssQuality::Performance),
-                                    "Perf",
-                                ),
-                                (
-                                    ViewerUiButton::SetDlssQuality(DlssQuality::UltraPerformance),
-                                    "Ultra Perf",
-                                ),
-                            ],
-                        );
-                        spawn_button_row(
-                            body,
-                            &[
-                                (
-                                    ViewerUiButton::SetDlssFeature(DlssFeature::SuperResolution),
-                                    "Super Resolution",
-                                ),
-                                (
-                                    ViewerUiButton::SetDlssFeature(DlssFeature::RayReconstruction),
-                                    "Ray Reconstruction",
-                                ),
-                            ],
-                        );
+                        spawn_tray(body, Some("DLSS")).with_children(|tray| {
+                            spawn_experimental_text(
+                                tray,
+                                ViewerUiText::ExperimentalDlssStatus,
+                                false,
+                            );
+                            spawn_key_row(
+                                tray,
+                                &[
+                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Off), "Off"),
+                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Dlaa), "DLAA"),
+                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Auto), "Auto"),
+                                    (
+                                        ViewerUiButton::SetDlssQuality(DlssQuality::Quality),
+                                        "Quality",
+                                    ),
+                                ],
+                                KeyRow::Segmented,
+                            );
+                            spawn_key_row(
+                                tray,
+                                &[
+                                    (
+                                        ViewerUiButton::SetDlssQuality(DlssQuality::Balanced),
+                                        "Balanced",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetDlssQuality(DlssQuality::Performance),
+                                        "Perf",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetDlssQuality(
+                                            DlssQuality::UltraPerformance,
+                                        ),
+                                        "Ultra Perf",
+                                    ),
+                                ],
+                                KeyRow::Segmented,
+                            );
+                            spawn_key_row(
+                                tray,
+                                &[
+                                    (
+                                        ViewerUiButton::SetDlssFeature(
+                                            DlssFeature::SuperResolution,
+                                        ),
+                                        "Super Resolution",
+                                    ),
+                                    (
+                                        ViewerUiButton::SetDlssFeature(
+                                            DlssFeature::RayReconstruction,
+                                        ),
+                                        "Ray Reconstruction",
+                                    ),
+                                ],
+                                KeyRow::Segmented,
+                            );
+                        });
 
-                        spawn_section_heading(body, "HDR & Tonemapping", 6.0);
-                        spawn_checkbox_row(
-                            body,
-                            ViewerUiButton::ToggleExperimentalHdr,
-                            ViewerUiText::ExperimentalHdrMark,
-                            "Whole-view HDR target (Rgba16Float)",
-                        );
-                        spawn_dynamic_button(
-                            body,
-                            ViewerUiButton::CycleExperimentalTonemapping,
-                            ViewerUiText::ExperimentalTonemappingLabel,
-                        );
+                        spawn_tray(body, Some("HDR & tonemapping")).with_children(|tray| {
+                            spawn_toggle_row(
+                                tray,
+                                ViewerUiButton::ToggleExperimentalHdr,
+                                ViewerUiText::ExperimentalHdrMark,
+                                "Whole-view HDR target (Rgba16Float)",
+                                (),
+                            );
+                            spawn_dynamic_button(
+                                tray,
+                                ViewerUiButton::CycleExperimentalTonemapping,
+                                ViewerUiText::ExperimentalTonemappingLabel,
+                            );
+                        });
                     });
             });
 
-        spawn_menu_button(screen, ViewerUiButton::PauseBack, "Back");
+        spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
     });
 }
 
@@ -924,39 +913,24 @@ pub fn scroll_experimental_screen(
     scroll.y = (scroll.y - pixels).clamp(0.0, max_scroll);
 }
 
-pub type ExperimentalButtonQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static ViewerUiButton,
-        &'static Interaction,
-        &'static mut BackgroundColor,
-        &'static mut BorderColor,
-        Option<&'static Children>,
-    ),
-    With<Button>,
->;
-
 pub fn update_experimental_button_colors(
     settings: Res<ExperimentalSettings>,
-    mut button_query: ExperimentalButtonQuery,
-    mut text_colors: Query<(&mut TextColor, Option<&DimmedWhileSplatsOff>)>,
+    mut button_query: UiButtonColorQuery,
+    mut dimmed_texts: Query<&mut TextColor, With<DimmedWhileSplatsOff>>,
 ) {
     let splats_available = settings.splats_available();
     let splats_on = settings.splats_active();
     let dlss_available = settings.dlss_available();
     let effective_dlss = settings.effective_dlss();
 
-    for (mut text_color, dimmed) in &mut text_colors {
-        if dimmed.is_some() {
-            let alpha = if splats_on { 1.0 } else { DIMMED_ALPHA };
-            if text_color.0.alpha() != alpha {
-                text_color.0.set_alpha(alpha);
-            }
+    let alpha = if splats_on { 1.0 } else { DIMMED_ALPHA };
+    for mut text_color in &mut dimmed_texts {
+        if text_color.0.alpha() != alpha {
+            text_color.0.set_alpha(alpha);
         }
     }
 
-    for (button, interaction, color, mut border, children) in &mut button_query {
+    for (button, interaction, face) in &mut button_query {
         let state = match *button {
             ViewerUiButton::ToggleGaussianSplats => Some((splats_available, splats_on)),
             ViewerUiButton::SetSplatQuality(mode) => {
@@ -997,25 +971,9 @@ pub fn update_experimental_button_colors(
             continue;
         };
         if enabled {
-            set_button_color(color, active, interaction);
+            set_button_color(face, active, interaction);
         } else {
-            set_disabled_button_color(color);
-        }
-        let border_alpha = if enabled {
-            ENABLED_BORDER_ALPHA
-        } else {
-            DISABLED_BORDER_ALPHA
-        };
-        *border = BorderColor::all(Color::srgba(0.7, 0.76, 0.84, border_alpha));
-        let text_alpha = if enabled { 1.0 } else { DIMMED_ALPHA };
-        if let Some(children) = children {
-            for child in children.iter() {
-                if let Ok((mut text_color, _)) = text_colors.get_mut(child) {
-                    if text_color.0.alpha() != text_alpha {
-                        text_color.0.set_alpha(text_alpha);
-                    }
-                }
-            }
+            set_disabled_button_color(face);
         }
     }
 }

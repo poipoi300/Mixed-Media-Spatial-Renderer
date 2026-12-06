@@ -8,9 +8,11 @@ use std::collections::HashSet;
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 
+use crate::menu_style::{
+    menu_chassis, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
+};
 use crate::{
-    menu_panel, set_button_color, set_disabled_button_color, spawn_checkbox_row_with_label,
-    spawn_menu_button, spawn_menu_title, spawn_settings_slider, ButtonInteractionQuery,
+    set_button_color, set_disabled_button_color, spawn_settings_slider, ButtonInteractionQuery,
     UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
@@ -196,32 +198,36 @@ type DimmableTextQuery<'w, 's> = Query<
 
 pub(crate) fn spawn_animations_screen(overlay: &mut ChildSpawnerCommands) {
     overlay
-        .spawn(menu_panel(ViewerUiPanel::PauseAnimations, 340.0))
+        .spawn(menu_chassis(ViewerUiPanel::PauseAnimations, 380.0))
         .with_children(|screen| {
-            spawn_menu_title(screen, "Animations");
-            spawn_checkbox_row_with_label(
-                screen,
-                ViewerUiButton::ToggleAnimationsDisabled,
-                ViewerUiText::AnimationsDisabledMark,
-                "Disable animations",
-                (),
-            );
-            spawn_settings_slider(
-                screen,
-                ViewerUiText::AnimationScaleSummary,
-                ViewerUiButton::SetAnimationScaleFromSlider,
-                ViewerUiPanel::AnimationScaleFill,
-            );
-            for animation in Animation::ALL {
-                spawn_checkbox_row_with_label(
-                    screen,
-                    ViewerUiButton::ToggleAnimation(animation),
-                    ViewerUiText::AnimationMark(animation),
-                    animation.label(),
-                    DimmedWhileAnimationsDisabled,
+            spawn_menu_head(screen, "Animations", &[]);
+            spawn_tray(screen, None).with_children(|tray| {
+                spawn_toggle_row(
+                    tray,
+                    ViewerUiButton::ToggleAnimationsDisabled,
+                    ViewerUiText::AnimationsDisabledMark,
+                    "Disable animations",
+                    (),
                 );
-            }
-            spawn_menu_button(screen, ViewerUiButton::PauseBack, "Back");
+                spawn_settings_slider(
+                    tray,
+                    ViewerUiText::AnimationScaleSummary,
+                    ViewerUiButton::SetAnimationScaleFromSlider,
+                    ViewerUiPanel::AnimationScaleFill,
+                );
+            });
+            spawn_tray(screen, Some("Transitions")).with_children(|tray| {
+                for animation in Animation::ALL {
+                    spawn_toggle_row(
+                        tray,
+                        ViewerUiButton::ToggleAnimation(animation),
+                        ViewerUiText::AnimationMark(animation),
+                        animation.label(),
+                        DimmedWhileAnimationsDisabled,
+                    );
+                }
+            });
+            spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
         });
 }
 

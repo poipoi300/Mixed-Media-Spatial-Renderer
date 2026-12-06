@@ -62,6 +62,10 @@ impl Plugin for MenuStylePlugin {
 pub(crate) enum MenuInk {
     /// One of the engraved label inks.
     Label(LabelInk),
+    /// The selection gold, for bound inputs.
+    Highlight,
+    /// The error status color.
+    Error,
 }
 
 impl MenuInk {
@@ -73,6 +77,8 @@ impl MenuInk {
     pub(crate) fn color(self, theme: &Theme) -> Color {
         ui_color(match self {
             Self::Label(ink) => ink.color(theme),
+            Self::Highlight => theme.search.highlight,
+            Self::Error => theme.status.error,
         })
     }
 }
@@ -97,6 +103,11 @@ impl MenuText {
     /// Body text in `ink`.
     pub(crate) const fn body(ink: MenuInk) -> Self {
         Self::new(TextRole::Body, ink)
+    }
+
+    /// Text whose color another system sets.
+    pub(crate) const fn font_only(role: TextRole) -> Self {
+        Self { role, ink: None }
     }
 }
 

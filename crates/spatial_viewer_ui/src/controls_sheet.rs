@@ -8,17 +8,20 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 
+use crate::hud_style::{Chassis, EngravedLabel, HudKey, HudKeyLabel, HudTheme, LabelInk, TextRole};
 use crate::input_bindings::{
     Action, ActionCategory, BindingEditor, BindingSlot, ControlBindings, HoldMode, SLOT_COUNT,
 };
+use crate::menu_style::{
+    key_node, menu_chassis, spawn_key, spawn_menu_head, spawn_menu_key, MenuInk, MenuText,
+};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::{
-    display_if, menu_panel, set_button_color, set_disabled_button_color, spawn_menu_button,
-    PauseMenuState, PauseScreen, ViewerUiButton, ViewerUiPanel,
+    display_if, set_button_color, set_disabled_button_color, ButtonFace, PauseMenuState,
+    PauseScreen, ViewerUiButton, ViewerUiPanel,
 };
 
 const SHEET_WIDTH: f32 = 860.0;
-const ROW_FONT_SIZE: f32 = 12.0;
 const SLOT_WIDTH: f32 = 124.0;
 const MODE_WIDTH: f32 = 62.0;
 const RESET_WIDTH: f32 = 52.0;
@@ -40,11 +43,11 @@ such as Ctrl+Z; press it twice quickly to bind a double-tap. Esc cancels and Bac
 empties the slot. Hold / Toggle picks whether a held control stays on until pressed \
 again. Greyed rows follow the control they name. Changes are saved as you make them.";
 
-const TEXT_COLOR: Color = Color::srgb(0.86, 0.90, 0.96);
-const MUTED_COLOR: Color = Color::srgba(0.62, 0.68, 0.76, 0.90);
-const BINDING_COLOR: Color = Color::srgb(0.98, 0.86, 0.46);
-const CONFLICT_COLOR: Color = Color::srgb(1.0, 0.50, 0.45);
-const CAPTURING_COLOR: Color = Color::srgb(0.96, 0.97, 0.99);
+const TEXT_INK: MenuInk = MenuInk::PRIMARY;
+const MUTED_INK: MenuInk = MenuInk::MUTED;
+const BINDING_INK: MenuInk = MenuInk::Highlight;
+const CONFLICT_INK: MenuInk = MenuInk::Error;
+const CAPTURING_INK: MenuInk = MenuInk::PRIMARY;
 
 /// The filter the list is narrowed by, and whether it is being typed.
 #[derive(Resource, Default)]
@@ -106,70 +109,48 @@ pub enum ControlsSheetScrollbar {
 }
 
 pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
-    let mut panel = menu_panel(ViewerUiPanel::PauseControls, SHEET_WIDTH);
-    panel.0.max_width = Val::Percent(96.0);
-    panel.0.height = Val::Percent(90.0);
+    let mut panel = menu_chassis(ViewerUiPanel::PauseControls, SHEET_WIDTH);
+    panel.0.height = Val::Percent(100.0);
     overlay.spawn(panel).with_children(|sheet| {
-        sheet.spawn((
-            Text::new("Controls"),
-            TextFont {
-                font_size: 24.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.97, 0.99)),
-        ));
-        sheet.spawn((
-            Text::new(EXPLAINER),
-            TextFont {
-                font_size: ROW_FONT_SIZE,
-                ..default()
-            },
-            TextColor(MUTED_COLOR),
-        ));
+        spawn_menu_head(sheet, "Controls", &[]);
+        sheet.spawn((Text::new(EXPLAINER), MenuText::body(MUTED_INK)));
         sheet
             .spawn((
                 Button,
                 Node {
                     width: Val::Percent(100.0),
-                    min_height: Val::Px(28.0),
-                    padding: UiRect::horizontal(Val::Px(8.0)),
+                    min_height: Val::Px(30.0),
+                    padding: UiRect::horizontal(Val::Px(12.0)),
                     align_items: AlignItems::Center,
-                    border: UiRect::all(Val::Px(1.0)),
-                    border_radius: BorderRadius::all(Val::Px(6.0)),
                     ..default()
                 },
-                BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
-                BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
+                Chassis::well(),
                 ControlsSheetButton::Filter,
                 TextEntryBox(TextEntryTarget::ControlsFilter),
             ))
             .with_child((
-                Text::new(""),
-                TextFont {
-                    font_size: 12.5,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.94, 0.96, 0.98)),
+                Text::default(),
+                MenuText::body(TEXT_INK),
                 ControlsSheetText::Filter,
             ));
         sheet.spawn((
-            Text::new(""),
-            TextFont {
-                font_size: ROW_FONT_SIZE,
-                ..default()
-            },
-            TextColor(CONFLICT_COLOR),
+            Text::default(),
+            MenuText::body(CONFLICT_INK),
             ControlsSheetText::Warnings,
         ));
         sheet
-            .spawn(Node {
-                width: Val::Percent(100.0),
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_height: Val::Px(0.0),
-                column_gap: Val::Px(CELL_GAP),
-                ..default()
-            })
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_grow: 1.0,
+                    flex_shrink: 1.0,
+                    min_height: Val::Px(0.0),
+                    padding: UiRect::all(Val::Px(8.0)),
+                    column_gap: Val::Px(CELL_GAP),
+                    ..default()
+                },
+                Chassis::tray(),
+            ))
             .with_children(|list_area| {
                 list_area
                     .spawn((
@@ -191,6 +172,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                                 flex_shrink: 0.0,
                                 flex_direction: FlexDirection::Column,
                                 row_gap: Val::Px(2.0),
+                                padding: UiRect::horizontal(Val::Px(4.0)),
                                 ..default()
                             },
                             ControlsSheetListContent,
@@ -201,11 +183,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                             }
                             content.spawn((
                                 Text::new("No control matches the filter."),
-                                TextFont {
-                                    font_size: ROW_FONT_SIZE,
-                                    ..default()
-                                },
-                                TextColor(MUTED_COLOR),
+                                MenuText::body(MUTED_INK),
                                 ControlsSheetText::NoMatches,
                             ));
                         });
@@ -216,10 +194,9 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                             width: Val::Px(SCROLLBAR_WIDTH),
                             height: Val::Percent(100.0),
                             flex_shrink: 0.0,
-                            border_radius: BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.78, 0.84, 0.92, 0.10)),
+                        Chassis::well().with_radius(SCROLLBAR_WIDTH * 0.5),
                         Interaction::default(),
                         FocusPolicy::Block,
                         RelativeCursorPosition::default(),
@@ -229,32 +206,39 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                         Node {
                             position_type: PositionType::Absolute,
                             width: Val::Percent(100.0),
-                            border_radius: BorderRadius::all(Val::Px(SCROLLBAR_WIDTH * 0.5)),
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.78, 0.84, 0.92, 0.55)),
+                        Chassis::raised().with_radius(SCROLLBAR_WIDTH * 0.5),
                         ControlsSheetScrollbar::Thumb,
                     ));
             });
         sheet
             .spawn(Node {
                 width: Val::Percent(100.0),
-                column_gap: Val::Px(10.0),
+                column_gap: Val::Px(8.0),
                 ..default()
             })
             .with_children(|footer| {
-                spawn_cell_button(
+                spawn_key(
                     footer,
+                    HudKey::raised(),
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::Px(0.0),
+                        ..key_node()
+                    },
                     ControlsSheetButton::ResetAll,
                     Text::new("Reset all"),
-                    None,
-                    Node {
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(34.0),
-                        ..default()
-                    },
                 );
-                spawn_menu_button(footer, ViewerUiButton::PauseBack, "Back");
+                footer
+                    .spawn(Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::Px(0.0),
+                        ..default()
+                    })
+                    .with_children(|back| {
+                        spawn_menu_key(back, ViewerUiButton::PauseBack, "Back");
+                    });
             });
     });
     overlay.spawn((
@@ -276,14 +260,9 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
 
 fn spawn_category(list: &mut ChildSpawnerCommands, category: ActionCategory) {
     list.spawn((
-        Text::new(category.title()),
-        TextFont {
-            font_size: 14.0,
-            ..default()
-        },
-        TextColor(Color::srgba(0.62, 0.74, 0.90, 0.95)),
+        EngravedLabel::new(category.title()).with_ink(LabelInk::Header),
         Node {
-            margin: UiRect::top(Val::Px(8.0)),
+            margin: UiRect::new(Val::Px(2.0), Val::Px(0.0), Val::Px(10.0), Val::Px(4.0)),
             ..default()
         },
         ControlsSheetPart::Category(category),
@@ -310,11 +289,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
     let own_row = action.rebindable() || action.shares_with().is_none();
     row.spawn((
         Text::new(action.description()),
-        TextFont {
-            font_size: ROW_FONT_SIZE,
-            ..default()
-        },
-        TextColor(if own_row { TEXT_COLOR } else { MUTED_COLOR }),
+        MenuText::body(if own_row { TEXT_INK } else { MUTED_INK }),
         Node {
             flex_grow: 1.0,
             flex_shrink: 1.0,
@@ -327,7 +302,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
             spawn_cell_button(
                 row,
                 ControlsSheetButton::Slot(slot),
-                Text::new(""),
+                "",
                 Some(ControlsSheetText::Slot(slot)),
                 cell_node(SLOT_WIDTH),
             );
@@ -341,22 +316,14 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
         })
         .with_children(|cell| {
             cell.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: ROW_FONT_SIZE,
-                    ..default()
-                },
-                TextColor(MUTED_COLOR),
+                Text::default(),
+                MenuText::font_only(TextRole::Mono),
                 ControlsSheetText::Follows(action),
             ));
             if let Some(other) = action.shares_with() {
                 cell.spawn((
                     Text::new(format!("same as: {}", other.description())),
-                    TextFont {
-                        font_size: 10.5,
-                        ..default()
-                    },
-                    TextColor(MUTED_COLOR),
+                    MenuText::new(TextRole::Label, MUTED_INK),
                 ));
             }
         });
@@ -365,7 +332,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
         spawn_cell_button(
             row,
             ControlsSheetButton::HoldMode(action),
-            Text::new(""),
+            "",
             Some(ControlsSheetText::HoldMode(action)),
             cell_node(MODE_WIDTH),
         );
@@ -376,7 +343,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
         spawn_cell_button(
             row,
             ControlsSheetButton::Reset(action),
-            Text::new("Reset"),
+            "Reset",
             None,
             cell_node(RESET_WIDTH),
         );
@@ -394,41 +361,43 @@ fn cell_node(width: f32) -> Node {
     }
 }
 
+/// A keycap cell. A cell whose text the sheet keeps current colors it by
+/// what it shows; any other takes the key's own ink.
 fn spawn_cell_button(
     parent: &mut ChildSpawnerCommands,
     button: ControlsSheetButton,
-    text: Text,
+    label: &str,
     text_kind: Option<ControlsSheetText>,
     node: Node,
 ) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                padding: UiRect::horizontal(Val::Px(6.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..node
-            },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.55)),
-            BackgroundColor(crate::button_color(false, false)),
-            button,
-        ))
-        .with_children(|cell| {
-            let mut label = cell.spawn((
-                text,
-                TextFont {
-                    font_size: ROW_FONT_SIZE,
-                    ..default()
-                },
-                TextColor(TEXT_COLOR),
+    let key = match button {
+        ControlsSheetButton::Reset(_) => HudKey::flat(),
+        _ => HudKey::raised(),
+    };
+    let mut entity = parent.spawn((
+        Button,
+        Node {
+            padding: UiRect::horizontal(Val::Px(6.0)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            overflow: Overflow::clip(),
+            ..node
+        },
+        key,
+        button,
+    ));
+    entity.with_children(|cell| match text_kind {
+        Some(text_kind) => {
+            cell.spawn((
+                Text::new(label),
+                MenuText::font_only(TextRole::Mono),
+                text_kind,
             ));
-            if let Some(text_kind) = text_kind {
-                label.insert(text_kind);
-            }
-        });
+        }
+        None => {
+            cell.spawn((Text::new(label), HudKeyLabel));
+        }
+    });
 }
 
 /// Carries out the sheet's buttons and takes the filter as it is typed.
@@ -619,11 +588,13 @@ pub fn update_controls_sheet(
     bindings: Res<ControlBindings>,
     editor: Res<BindingEditor>,
     sheet: Res<ControlsSheetState>,
+    theme: Res<HudTheme>,
     added: Query<(), Added<ControlsSheetText>>,
     mut texts: SheetTextQuery,
     mut parts: Query<(&mut Node, &ControlsSheetPart), Without<ControlsSheetText>>,
 ) {
-    let changed = bindings.is_changed() || editor.is_changed() || sheet.is_changed();
+    let changed =
+        bindings.is_changed() || editor.is_changed() || sheet.is_changed() || theme.is_changed();
     if !changed && added.is_empty() {
         return;
     }
@@ -640,23 +611,25 @@ pub fn update_controls_sheet(
     let any_shown = Action::ALL.iter().any(|&action| shown(action));
 
     for (mut text, mut color, mut node, kind) in &mut texts {
-        let (shown_text, shown_color) = match *kind {
-            ControlsSheetText::Slot(slot) => slot_text(&bindings, &editor, slot, conflicted(slot)),
+        let (shown_text, shown_ink) = match *kind {
+            ControlsSheetText::Slot(slot) => {
+                let (text, ink) = slot_text(&bindings, &editor, slot, conflicted(slot));
+                (text, Some(ink))
+            }
             ControlsSheetText::HoldMode(action) => (
                 match bindings.hold_mode(action) {
                     HoldMode::Hold => "Hold".to_owned(),
                     HoldMode::Toggle => "Toggle".to_owned(),
                 },
-                TEXT_COLOR,
+                Some(TEXT_INK),
             ),
-            ControlsSheetText::Follows(action) => (bindings.label(action), MUTED_COLOR),
-            ControlsSheetText::Filter => {
-                (filter_text(&sheet.filter, sheet.editing_filter), color.0)
-            }
+            ControlsSheetText::Follows(action) => (bindings.label(action), Some(MUTED_INK)),
+            // Colored by their own ink.
+            ControlsSheetText::Filter => (filter_text(&sheet.filter, sheet.editing_filter), None),
             ControlsSheetText::Warnings => {
                 let warnings = warnings_text(&editor, &conflicts);
                 set_display(&mut node, !warnings.is_empty());
-                (warnings, color.0)
+                (warnings, None)
             }
             ControlsSheetText::NoMatches => {
                 set_display(&mut node, !any_shown);
@@ -666,8 +639,8 @@ pub fn update_controls_sheet(
         if text.0 != shown_text {
             text.0 = shown_text;
         }
-        if color.0 != shown_color {
-            color.0 = shown_color;
+        if let Some(ink) = shown_ink {
+            color.set_if_neq(TextColor(ink.color(&theme)));
         }
     }
     for (mut node, part) in &mut parts {
@@ -710,18 +683,18 @@ fn slot_text(
     editor: &BindingEditor,
     slot: BindingSlot,
     conflicted: bool,
-) -> (String, Color) {
+) -> (String, MenuInk) {
     if editor.capturing() == Some(slot) {
         let prompt = match editor.pending() {
             Some(chord) => format!("{}, again?", chord.name()),
             None => "Press an input".to_owned(),
         };
-        return (prompt, CAPTURING_COLOR);
+        return (prompt, CAPTURING_INK);
     }
     match bindings.slots(slot.action)[slot.slot] {
-        None => ("-".to_owned(), MUTED_COLOR),
-        Some(chord) if conflicted => (chord.name(), CONFLICT_COLOR),
-        Some(chord) => (chord.name(), BINDING_COLOR),
+        None => ("-".to_owned(), MUTED_INK),
+        Some(chord) if conflicted => (chord.name(), CONFLICT_INK),
+        Some(chord) => (chord.name(), BINDING_INK),
     }
 }
 
@@ -767,7 +740,7 @@ fn warnings_text(
 pub fn update_controls_sheet_colors(
     bindings: Res<ControlBindings>,
     editor: Res<BindingEditor>,
-    mut buttons: Query<(&ControlsSheetButton, &Interaction, &mut BackgroundColor), With<Button>>,
+    mut buttons: Query<(&ControlsSheetButton, &Interaction, ButtonFace), With<Button>>,
 ) {
     for (button, interaction, color) in &mut buttons {
         let (available, active) = match *button {

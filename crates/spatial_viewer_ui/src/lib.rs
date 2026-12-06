@@ -3101,47 +3101,6 @@ fn spawn_start_folder_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
         });
 }
 
-pub(crate) fn menu_panel(
-    panel: ViewerUiPanel,
-    width: f32,
-) -> (
-    Node,
-    BorderColor,
-    BackgroundColor,
-    ViewerUiPanel,
-    Interaction,
-    FocusPolicy,
-) {
-    (
-        Node {
-            display: Display::None,
-            width: Val::Px(width),
-            padding: UiRect::all(Val::Px(14.0)),
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(10.0),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(8.0)),
-            ..default()
-        },
-        BorderColor::all(Color::srgba(0.78, 0.84, 0.92, 0.60)),
-        BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.96)),
-        panel,
-        Interaction::default(),
-        FocusPolicy::Block,
-    )
-}
-
-pub(crate) fn spawn_menu_title(parent: &mut ChildSpawnerCommands, label: &str) {
-    parent.spawn((
-        Text::new(label),
-        TextFont {
-            font_size: 24.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.96, 0.97, 0.99)),
-    ));
-}
-
 pub(crate) fn spawn_menu_button(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
