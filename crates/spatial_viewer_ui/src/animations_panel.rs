@@ -268,7 +268,7 @@ pub fn handle_animation_buttons(
         {
             continue;
         }
-        if let Some(position) = cursor_position.normalized {
+        if let Some(position) = crate::cursor_fraction(cursor_position) {
             settings.set_duration_scale_from_slider(position.x);
         }
     }
@@ -349,6 +349,36 @@ pub fn update_animation_button_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The animation scale slider reaches both ends of its range at its
+    /// edges; Bevy's cursor position is centered on the slider.
+    #[test]
+    fn the_scale_slider_maps_its_whole_track_onto_its_range() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let scale_after_press_at = |x: f32| {
+            let mut world = World::new();
+            world.init_resource::<AnimationSettings>();
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            mouse.press(MouseButton::Left);
+            world.insert_resource(mouse);
+            world.spawn((
+                Button,
+                Interaction::Pressed,
+                ViewerUiButton::SetAnimationScaleFromSlider,
+                RelativeCursorPosition {
+                    cursor_over: true,
+                    normalized: Some(Vec2::new(x, 0.0)),
+                },
+            ));
+            world
+                .run_system_once(handle_animation_buttons)
+                .expect("system runs");
+            world.resource::<AnimationSettings>().duration_scale()
+        };
+        assert_eq!(scale_after_press_at(-0.5), MIN_DURATION_SCALE);
+        assert_eq!(scale_after_press_at(0.5), MAX_DURATION_SCALE);
+    }
     use crate::hud_style::HudToggle;
 
     /// The switches after the color system ran over `settings`, starting

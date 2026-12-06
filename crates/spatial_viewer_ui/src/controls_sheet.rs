@@ -537,7 +537,7 @@ pub fn scroll_controls_sheet(
         .iter()
         .find_map(|(_, part, interaction, cursor)| {
             (*part == ControlsSheetScrollbar::Track && interaction == Some(&Interaction::Pressed))
-                .then(|| cursor.and_then(|cursor| cursor.normalized))
+                .then(|| cursor.and_then(crate::cursor_fraction))
                 .flatten()
         });
     let offset = match dragged_to {

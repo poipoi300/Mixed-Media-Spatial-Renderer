@@ -1974,7 +1974,7 @@ pub fn handle_billboard_buttons(
             {
                 continue;
             }
-            let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
+            let Some(position) = cursor_position.and_then(cursor_fraction) else {
                 continue;
             };
             billboard_controls.set_texture_budget_from_slider(position.x);
@@ -2091,6 +2091,15 @@ pub fn handle_pause_menu_buttons(
     }
 }
 
+/// Where the cursor sits across a node, from 0.0 at its left (top) edge to
+/// 1.0 at its right (bottom) edge. Bevy's `RelativeCursorPosition` puts the
+/// node's center at the origin, running from -0.5 to 0.5.
+pub(crate) fn cursor_fraction(cursor: &RelativeCursorPosition) -> Option<Vec2> {
+    cursor
+        .normalized
+        .map(|position| position + Vec2::splat(0.5))
+}
+
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -2112,7 +2121,7 @@ pub fn handle_resolution_buttons(
         {
             continue;
         }
-        let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
+        let Some(position) = cursor_position.and_then(cursor_fraction) else {
             continue;
         };
         render_resolution.set_scale_from_slider(position.x);
@@ -2140,7 +2149,7 @@ pub fn handle_audio_buttons(
         {
             continue;
         }
-        let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
+        let Some(position) = cursor_position.and_then(cursor_fraction) else {
             continue;
         };
         audio_settings.set_volume_from_slider(position.x);
@@ -3805,6 +3814,39 @@ fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The volume after holding a press on the volume slider at Bevy's
+    /// centered cursor position `x` (-0.5 at the left edge, 0.5 at the right).
+    fn volume_after_press_at(x: f32) -> f32 {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.init_resource::<AudioSettings>();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        world.insert_resource(mouse);
+        world.spawn((
+            Button,
+            Interaction::Pressed,
+            ViewerUiButton::SetAudioVolumeFromSlider,
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(x, 0.0)),
+            },
+        ));
+        world
+            .run_system_once(handle_audio_buttons)
+            .expect("system runs");
+        world.resource::<AudioSettings>().volume()
+    }
+
+    /// A settings slider covers its whole range across its whole width.
+    #[test]
+    fn a_settings_slider_maps_its_whole_track_onto_its_range() {
+        assert_eq!(volume_after_press_at(-0.5), 0.0);
+        assert_eq!(volume_after_press_at(0.0), 0.5);
+        assert_eq!(volume_after_press_at(0.5), 1.0);
+    }
 
     /// The dot-matrix texture budget slider draws its own rounded glass; a
     /// track color painted behind it shows as a square box around it.

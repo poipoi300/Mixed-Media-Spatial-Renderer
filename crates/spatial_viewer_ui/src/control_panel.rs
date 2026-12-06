@@ -1450,11 +1450,10 @@ pub fn handle_control_buttons(
             if *interaction != Interaction::Pressed || button.action != ControlAction::SliderDrag {
                 continue;
             }
-            let Some(position) = cursor_position.and_then(|cursor| cursor.normalized) else {
+            let Some(position) = cursor_position.and_then(crate::cursor_fraction) else {
                 continue;
             };
-            // Bevy centers the normalized position: -0.5 is the left edge.
-            let fraction = position.x + 0.5;
+            let fraction = position.x;
             // A dot-matrix display maps the pointer through its LED grid, so
             // the needle lands under the cursor.
             let fraction = match (node, display) {
