@@ -1,0 +1,605 @@
+//! Themed building blocks for the pause menu, its pages, the start overlay
+//! and the context menu: chassis panels over a scrim, engraved headers,
+//! trays, wells, keys, toggles and dot-matrix sliders. Every color comes
+//! from [`HudTheme`], so a theme change restyles them all.
+//!
+//! The helpers only change how things look. Each keeps the marker
+//! components and `Interaction` nodes the menus' systems look up, and the
+//! existing color systems drive key selection and disabled state through
+//! [`ButtonFace`](crate::ButtonFace).
+
+use bevy::prelude::*;
+use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiSystems};
+use spatial_theme::Theme;
+
+use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
+use crate::hud_style::{
+    chassis_drop_shadow, ui_color, Chassis, DotMatrix, EngravedLabel, GrilleSlot, HudFonts,
+    HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme, HudToggle,
+    LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
+};
+use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
+
+/// Opacity of the scrim over the scene behind an open menu.
+const SCRIM_ALPHA: f32 = 0.6;
+/// Height of a menu key.
+pub(crate) const MENU_KEY_HEIGHT: f32 = 30.0;
+/// Height of a small key inside a row, such as a stepper or remove key.
+pub(crate) const SMALL_KEY_HEIGHT: f32 = 24.0;
+/// Height of a well row listing one item.
+pub(crate) const WELL_ROW_HEIGHT: f32 = 32.0;
+/// Height of a slider's display glass.
+const SLIDER_GLASS_HEIGHT: f32 = 20.0;
+/// A toggle switch's size.
+pub(crate) const TOGGLE_SIZE: Vec2 = Vec2::new(38.0, 20.0);
+/// Gap between the parts of a panel.
+pub(crate) const PANEL_GAP: f32 = 10.0;
+/// Room the menus leave around them: the dock stays above the scrim, so
+/// its Menu key can close the menu, and the menus stop short of it.
+pub(crate) const MENU_AREA_PADDING: UiRect = UiRect {
+    left: Val::Px(HUD_INSET),
+    right: Val::Px(HUD_INSET),
+    top: Val::Px(HUD_INSET),
+    bottom: Val::Px(HUD_INSET + HUD_DOCK_HEIGHT + HUD_GAP),
+};
+
+/// Restyles the menus' text, scrims and sliders.
+pub struct MenuStylePlugin;
+
+impl Plugin for MenuStylePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            PostUpdate,
+            (style_menu_text, style_scrims, sync_menu_sliders)
+                .before(HudLayoutSystems)
+                .before(UiSystems::Prepare),
+        );
+    }
+}
+
+/// Where a menu text's color comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuInk {
+    /// One of the engraved label inks.
+    Label(LabelInk),
+}
+
+impl MenuInk {
+    pub(crate) const PRIMARY: Self = Self::Label(LabelInk::Primary);
+    pub(crate) const SECONDARY: Self = Self::Label(LabelInk::Secondary);
+    pub(crate) const MUTED: Self = Self::Label(LabelInk::Muted);
+
+    /// The color under `theme`.
+    pub(crate) fn color(self, theme: &Theme) -> Color {
+        ui_color(match self {
+            Self::Label(ink) => ink.color(theme),
+        })
+    }
+}
+
+/// A text node whose font follows its role under the theme, and whose color
+/// follows `ink` when it has one. Text another system colors takes no ink.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[require(Text)]
+pub(crate) struct MenuText {
+    pub(crate) role: TextRole,
+    pub(crate) ink: Option<MenuInk>,
+}
+
+impl MenuText {
+    pub(crate) const fn new(role: TextRole, ink: MenuInk) -> Self {
+        Self {
+            role,
+            ink: Some(ink),
+        }
+    }
+
+    /// Body text in `ink`.
+    pub(crate) const fn body(ink: MenuInk) -> Self {
+        Self::new(TextRole::Body, ink)
+    }
+}
+
+fn style_menu_text(
+    theme: Res<HudTheme>,
+    fonts: Res<HudFonts>,
+    mut texts: Query<(Ref<MenuText>, &mut TextFont, &mut TextColor)>,
+) {
+    for (spec, mut font, mut color) in &mut texts {
+        if !theme.is_changed() && !spec.is_changed() {
+            continue;
+        }
+        font.set_if_neq(fonts.text_font(&theme, spec.role));
+        if let Some(ink) = spec.ink {
+            color.set_if_neq(TextColor(ink.color(&theme)));
+        }
+    }
+}
+
+/// A full-window backdrop that dims the scene behind a menu.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[require(Node)]
+pub(crate) struct MenuScrim;
+
+fn style_scrims(theme: Res<HudTheme>, mut scrims: Query<(Ref<MenuScrim>, &mut BackgroundColor)>) {
+    for (scrim, mut color) in &mut scrims {
+        if theme.is_changed() || scrim.is_added() {
+            let shade = theme.void.background.bottom.with_alpha(SCRIM_ALPHA);
+            color.set_if_neq(BackgroundColor(ui_color(shade)));
+        }
+    }
+}
+
+/// The node of a menu chassis panel: centered content, a column of parts.
+pub(crate) fn panel_node(width: f32) -> Node {
+    Node {
+        display: Display::None,
+        width: Val::Px(width),
+        max_width: Val::Percent(100.0),
+        max_height: Val::Percent(100.0),
+        padding: UiRect::new(Val::Px(16.0), Val::Px(16.0), Val::Px(12.0), Val::Px(16.0)),
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(PANEL_GAP),
+        ..default()
+    }
+}
+
+/// A pause-menu screen: a chassis panel, hidden until its screen shows. It
+/// blocks the pointer so no click reaches the scene behind it.
+pub(crate) type MenuPanel = (
+    Node,
+    Chassis,
+    BoxShadow,
+    ViewerUiPanel,
+    Interaction,
+    FocusPolicy,
+);
+
+pub(crate) fn menu_chassis(panel: ViewerUiPanel, width: f32) -> MenuPanel {
+    (
+        panel_node(width),
+        Chassis::panel(),
+        chassis_drop_shadow(),
+        panel,
+        Interaction::default(),
+        FocusPolicy::Block,
+    )
+}
+
+/// A panel header: a lit lamp, the engraved title, the speaker grille and
+/// any header keys at the right.
+pub(crate) fn spawn_menu_head(
+    parent: &mut ChildSpawnerCommands,
+    title: &str,
+    keys: &[(ViewerUiButton, &str)],
+) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            min_height: Val::Px(26.0),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(10.0),
+            padding: UiRect::left(Val::Px(2.0)),
+            ..default()
+        })
+        .with_children(|head| {
+            head.spawn((
+                Node {
+                    width: Val::Px(5.0),
+                    height: Val::Px(5.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                StatusLamp {
+                    tone: LampTone::Hardware,
+                    lit: true,
+                },
+            ));
+            head.spawn(EngravedLabel::new(title).with_ink(LabelInk::Primary));
+            head.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    height: Val::Px(12.0),
+                    margin: UiRect::right(Val::Px(if keys.is_empty() { 30.0 } else { 4.0 })),
+                    ..default()
+                },
+                GrilleSlot { edge_fade: 0.15 },
+            ));
+            for (action, label) in keys {
+                spawn_key(
+                    head,
+                    HudKey::flat(),
+                    Node {
+                        width: Val::Px(SMALL_KEY_HEIGHT + 4.0),
+                        height: Val::Px(SMALL_KEY_HEIGHT),
+                        flex_shrink: 0.0,
+                        ..key_node()
+                    },
+                    *action,
+                    Text::new(*label),
+                );
+            }
+        });
+}
+
+/// A recessed section tray with an engraved heading.
+pub(crate) fn spawn_tray<'a>(
+    parent: &'a mut ChildSpawnerCommands,
+    heading: Option<&str>,
+) -> EntityCommands<'a> {
+    let mut tray = parent.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(Val::Px(12.0)),
+            row_gap: Val::Px(8.0),
+            ..default()
+        },
+        Chassis::tray(),
+    ));
+    if let Some(heading) = heading {
+        tray.with_child(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+    }
+    tray
+}
+
+/// The node every key starts from: its label centered.
+pub(crate) fn key_node() -> Node {
+    Node {
+        height: Val::Px(MENU_KEY_HEIGHT),
+        padding: UiRect::horizontal(Val::Px(12.0)),
+        column_gap: Val::Px(7.0),
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        overflow: Overflow::clip(),
+        ..default()
+    }
+}
+
+/// A key button carrying `marker`, labelled by the text bundle `label`,
+/// which takes the key's ink and font.
+pub(crate) fn spawn_key(
+    parent: &mut ChildSpawnerCommands,
+    key: HudKey,
+    node: Node,
+    marker: impl Bundle,
+    label: impl Bundle,
+) -> Entity {
+    parent
+        .spawn((Button, node, key, marker))
+        .with_child((label, HudKeyLabel))
+        .id()
+}
+
+/// A full-width raised menu key.
+pub(crate) fn spawn_menu_key(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    label: &str,
+) {
+    spawn_key(
+        parent,
+        HudKey::raised(),
+        Node {
+            width: Val::Percent(100.0),
+            ..key_node()
+        },
+        action,
+        Text::new(label),
+    );
+}
+
+/// How a row of keys sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyRow {
+    /// Flat keys in a recessed track, for picking one of several.
+    Segmented,
+    /// Raised keys side by side, for separate actions.
+    Raised,
+}
+
+/// A row of keys sharing the width.
+pub(crate) fn spawn_key_row(
+    parent: &mut ChildSpawnerCommands,
+    keys: &[(ViewerUiButton, &str)],
+    style: KeyRow,
+) {
+    let (key, height) = match style {
+        KeyRow::Segmented => (HudKey::flat(), MENU_KEY_HEIGHT - 6.0),
+        KeyRow::Raised => (HudKey::raised(), MENU_KEY_HEIGHT),
+    };
+    let segmented = style == KeyRow::Segmented;
+    let mut row = parent.spawn(Node {
+        width: Val::Percent(100.0),
+        padding: UiRect::all(Val::Px(if segmented { 3.0 } else { 0.0 })),
+        column_gap: Val::Px(if segmented { 2.0 } else { 8.0 }),
+        ..default()
+    });
+    if segmented {
+        // Only the track: these keys are not segments, so the color
+        // systems, not a press, decide which one shows as selected.
+        row.insert(HudSegmented::default());
+    }
+    row.with_children(|row| {
+        for (action, label) in keys {
+            spawn_key(
+                row,
+                key,
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: Val::Px(0.0),
+                    height: Val::Px(height),
+                    padding: UiRect::horizontal(Val::Px(8.0)),
+                    ..key_node()
+                },
+                *action,
+                Text::new(*label),
+            );
+        }
+    });
+}
+
+/// A labelled on/off switch. The switch is the button; `mark` stays as a
+/// hidden text so the systems that write it find it.
+pub(crate) fn spawn_toggle_row(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    mark: ViewerUiText,
+    label: &str,
+    label_bundle: impl Bundle,
+) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            min_height: Val::Px(26.0),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            column_gap: Val::Px(12.0),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(label),
+                MenuText::body(MenuInk::PRIMARY),
+                Node {
+                    flex_shrink: 1.0,
+                    ..default()
+                },
+                label_bundle,
+            ));
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(TOGGLE_SIZE.x),
+                    height: Val::Px(TOGGLE_SIZE.y),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                HudToggle::default(),
+                action,
+            ))
+            .with_child((
+                Text::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                mark,
+            ));
+        });
+}
+
+/// Body text written by the system that owns `kind`.
+pub(crate) fn spawn_menu_text(parent: &mut ChildSpawnerCommands, kind: ViewerUiText, ink: MenuInk) {
+    parent.spawn((Text::default(), MenuText::body(ink), kind));
+}
+
+/// A sunken well row listing one item, hidden until its item exists.
+pub(crate) fn well_row(marker: impl Bundle) -> impl Bundle {
+    (
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            min_height: Val::Px(WELL_ROW_HEIGHT),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            column_gap: Val::Px(8.0),
+            padding: UiRect::new(Val::Px(12.0), Val::Px(4.0), Val::Px(3.0), Val::Px(3.0)),
+            ..default()
+        },
+        Chassis::well(),
+        marker,
+    )
+}
+
+/// A small square raised key, such as a stepper or a remove key.
+pub(crate) fn spawn_small_key(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    label: &str,
+) {
+    spawn_key(
+        parent,
+        HudKey::raised(),
+        Node {
+            min_width: Val::Px(SMALL_KEY_HEIGHT + 6.0),
+            height: Val::Px(SMALL_KEY_HEIGHT),
+            padding: UiRect::horizontal(Val::Px(8.0)),
+            flex_shrink: 0.0,
+            ..key_node()
+        },
+        action,
+        Text::new(label),
+    );
+}
+
+/// The button of a dot-matrix slider. Its rect is the LED area, so the
+/// pointer's position across it is the value the slider shows there.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[require(Node)]
+pub(crate) struct MenuSlider;
+
+/// The LED display of a [`MenuSlider`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct SliderDisplay;
+
+/// The hidden node whose width the settings systems set to the slider's
+/// value, as a percentage; the display shows that value.
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct SliderFill;
+
+/// A setting's value line above a dot-matrix slider. The slider's value
+/// comes from `fill`, the node the setting's system sizes to it.
+pub(crate) fn spawn_slider(
+    parent: &mut ChildSpawnerCommands,
+    summary: ViewerUiText,
+    slider: ViewerUiButton,
+    fill: ViewerUiPanel,
+) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0 - NEEDLE_OVERHANG_PX),
+            ..default()
+        })
+        .with_children(|column| {
+            column.spawn((
+                Text::default(),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                summary,
+            ));
+            column
+                .spawn((
+                    Button,
+                    Node {
+                        height: Val::Px(SLIDER_GLASS_HEIGHT + 2.0 * NEEDLE_OVERHANG_PX),
+                        margin: UiRect::horizontal(Val::Px(MATRIX_PAD.x)),
+                        ..default()
+                    },
+                    RelativeCursorPosition::default(),
+                    MenuSlider,
+                    slider,
+                ))
+                .with_children(|slider| {
+                    slider.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(-MATRIX_PAD.x),
+                            right: Val::Px(-MATRIX_PAD.x),
+                            top: Val::Px(0.0),
+                            bottom: Val::Px(0.0),
+                            ..default()
+                        },
+                        DotMatrix::slider(0.0),
+                        HudInteraction::default(),
+                        SliderDisplay,
+                    ));
+                    slider.spawn((
+                        Node {
+                            display: Display::None,
+                            ..default()
+                        },
+                        SliderFill,
+                        fill,
+                    ));
+                });
+        });
+}
+
+type SliderDisplayQuery<'w, 's> =
+    Query<'w, 's, (&'static mut DotMatrix, &'static mut HudInteraction), With<SliderDisplay>>;
+
+/// Fill nodes a setting resized since the last frame.
+type ChangedFillQuery<'w, 's> =
+    Query<'w, 's, (&'static Node, &'static ChildOf), (With<SliderFill>, Changed<Node>)>;
+
+/// Show each slider's value and hover on its display.
+fn sync_menu_sliders(
+    fills: ChangedFillQuery,
+    sliders: Query<(Ref<Interaction>, &Children), With<MenuSlider>>,
+    mut displays: SliderDisplayQuery,
+) {
+    for (fill, parent) in &fills {
+        let Val::Percent(percent) = fill.width else {
+            continue;
+        };
+        let Ok((_, children)) = sliders.get(parent.parent()) else {
+            continue;
+        };
+        for child in children.iter() {
+            if let Ok((mut display, _)) = displays.get_mut(child) {
+                crate::hud_style::set_slider_fraction(&mut display, percent / 100.0);
+            }
+        }
+    }
+    for (interaction, children) in &sliders {
+        if !interaction.is_changed() {
+            continue;
+        }
+        for child in children.iter() {
+            if let Ok((_, mut state)) = displays.get_mut(child) {
+                state.set_if_neq(HudInteraction::from_interaction(*interaction));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_style::MatrixFill;
+
+    fn fraction(app: &App, entity: Entity) -> f32 {
+        match app.world().get::<DotMatrix>(entity).expect("display").fill {
+            MatrixFill::Fraction { fraction, .. } => fraction,
+            MatrixFill::Levels(_) => panic!("a slider shows a fraction"),
+        }
+    }
+
+    #[test]
+    fn a_slider_shows_the_width_its_setting_gives_its_fill() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, sync_menu_sliders);
+        let slider = app
+            .world_mut()
+            .spawn((MenuSlider, Interaction::default()))
+            .id();
+        let display = app
+            .world_mut()
+            .spawn((
+                DotMatrix::slider(0.0),
+                HudInteraction::default(),
+                SliderDisplay,
+                ChildOf(slider),
+            ))
+            .id();
+        let fill = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(40.0),
+                    ..default()
+                },
+                SliderFill,
+                ChildOf(slider),
+            ))
+            .id();
+        app.update();
+        assert!((fraction(&app, display) - 0.4).abs() < 1e-6);
+
+        app.world_mut().get_mut::<Node>(fill).expect("fill").width = Val::Percent(75.0);
+        *app.world_mut()
+            .get_mut::<Interaction>(slider)
+            .expect("slider") = Interaction::Hovered;
+        app.update();
+        assert!((fraction(&app, display) - 0.75).abs() < 1e-6);
+        assert!(
+            app.world()
+                .get::<HudInteraction>(display)
+                .expect("state")
+                .hovered
+        );
+    }
+}

@@ -15,6 +15,8 @@ pub use hud_frame::{
 };
 mod input_bindings;
 mod look_crosshair;
+mod menu_style;
+pub use menu_style::MenuStylePlugin;
 mod notices;
 mod score_hud;
 mod session_hud;
@@ -95,6 +97,7 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use spatial_api::UrlCatalog;
 
 use animations_panel::spawn_animations_screen;
+use bevy::ecs::query::QueryData;
 use control_panel::spawn_control_panel_pill;
 use controls_sheet::spawn_controls_sheet;
 use edit_panel::spawn_edit_pill;
@@ -104,7 +107,12 @@ use hud_chrome::{
     spawn_cruise_readout, spawn_dock, spawn_dock_drawers, spawn_heading, spawn_title_block,
     style_cruise, style_pill, DockCap, DockDrawer, HudInk, READOUT_WIDTH,
 };
-use hud_style::{CapButton, EngravedLabel, HudKey, LabelInk, TextRole};
+use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
+use menu_style::{
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_key,
+    spawn_menu_text, spawn_small_key, spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk,
+    MenuScrim, MenuText, MENU_AREA_PADDING,
+};
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
 use search_panel::spawn_search_pill;
@@ -954,13 +962,55 @@ pub type UiTextQuery<'w, 's> = Query<'w, 's, (&'static mut Text, &'static Viewer
 pub type UiButtonColorQuery<'w, 's> = Query<
     'w,
     's,
-    (
-        &'static ViewerUiButton,
-        &'static Interaction,
-        &'static mut BackgroundColor,
-    ),
+    (&'static ViewerUiButton, &'static Interaction, ButtonFace),
     (With<Button>, Without<CapButton>),
 >;
+
+/// How a button shows that it is active or disabled. A themed key or toggle
+/// takes it as its selection and disabled state; a node its material draws
+/// (a chassis or a slider) keeps its look; any other button shows it as its
+/// background color.
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub struct ButtonFace {
+    background: &'static mut BackgroundColor,
+    key: Option<&'static mut HudKey>,
+    toggle: Option<&'static mut HudToggle>,
+    chassis: Has<Chassis>,
+    slider: Has<menu_style::MenuSlider>,
+}
+
+/// A button's look, shown active or disabled.
+pub(crate) trait ShowButtonState {
+    /// Show the state; `background` is the color a plain button takes.
+    fn show(self, active: bool, disabled: bool, background: Color);
+}
+
+impl ShowButtonState for Mut<'_, BackgroundColor> {
+    fn show(mut self, _active: bool, _disabled: bool, background: Color) {
+        self.set_if_neq(BackgroundColor(background));
+    }
+}
+
+impl ShowButtonState for ButtonFaceItem<'_, '_> {
+    fn show(mut self, active: bool, disabled: bool, background: Color) {
+        if let Some(key) = self.key.as_mut() {
+            let shown = key.with_selected(active).with_disabled(disabled);
+            key.set_if_neq(shown);
+        } else if let Some(toggle) = self.toggle.as_mut() {
+            // A disabled switch dims and goes unlit but keeps showing
+            // which way its setting is.
+            let shown = HudToggle {
+                on: if disabled { toggle.on } else { active },
+                disabled,
+                ..**toggle
+            };
+            toggle.set_if_neq(shown);
+        } else if !self.chassis && !self.slider {
+            self.background.show(active, disabled, background);
+        }
+    }
+}
 pub type UiPanelQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static ViewerUiPanel)>;
 pub type PerfGraphQuery<'w, 's> = Query<'w, 's, (&'static mut Node, &'static PerfGraphBar)>;
 
@@ -2819,9 +2869,10 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                 bottom: Val::Px(0.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                padding: MENU_AREA_PADDING,
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.015, 0.018, 0.024, 0.58)),
+            MenuScrim,
             ViewerUiPanel::PauseOverlay,
             // The full-screen scrim owns the pointer while the menu is open
             // so no click leaks into the 3D scene behind it.
@@ -2830,130 +2881,107 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
         ))
         .with_children(|overlay| {
             overlay
-                .spawn(menu_panel(ViewerUiPanel::PauseMain, 340.0))
+                .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
                 .with_children(|menu| {
-                    spawn_menu_title(menu, "Paused");
-                    spawn_menu_button(menu, ViewerUiButton::PauseResume, "Resume");
-                    spawn_menu_button(menu, ViewerUiButton::PauseSettings, "Settings");
-                    spawn_menu_button(menu, ViewerUiButton::PauseWindows, "Windows");
-                    spawn_menu_button(menu, ViewerUiButton::PauseAnimations, "Animations");
-                    spawn_menu_button(menu, ViewerUiButton::PauseControls, "Controls");
-                    spawn_menu_button(menu, ViewerUiButton::PauseExperimental, "Experimental");
-                    spawn_menu_button(menu, ViewerUiButton::PauseQuit, "Quit");
+                    spawn_menu_head(menu, "Paused", &[]);
+                    spawn_tray(menu, None).with_children(|keys| {
+                        for (action, label) in [
+                            (ViewerUiButton::PauseResume, "Resume"),
+                            (ViewerUiButton::PauseSettings, "Settings"),
+                            (ViewerUiButton::PauseWindows, "Windows"),
+                            (ViewerUiButton::PauseAnimations, "Animations"),
+                            (ViewerUiButton::PauseControls, "Controls"),
+                            (ViewerUiButton::PauseExperimental, "Experimental"),
+                        ] {
+                            spawn_menu_key(keys, action, label);
+                        }
+                    });
+                    spawn_key(
+                        menu,
+                        HudKey::flat(),
+                        Node {
+                            width: Val::Percent(100.0),
+                            ..key_node()
+                        },
+                        ViewerUiButton::PauseQuit,
+                        Text::new("Quit"),
+                    );
                 });
             spawn_controls_sheet(overlay);
             spawn_animations_screen(overlay);
             spawn_windows_screen(overlay);
             spawn_experimental_screen(overlay);
             overlay
-                .spawn(menu_panel(ViewerUiPanel::PauseSettings, 340.0))
+                .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
                 .with_children(|settings| {
-                    spawn_menu_title(settings, "Settings");
-                    spawn_settings_slider(
-                        settings,
-                        ViewerUiText::ResolutionSummary,
-                        ViewerUiButton::SetResolutionScaleFromSlider,
-                        ViewerUiPanel::ResolutionScaleFill,
-                    );
-                    spawn_settings_slider(
-                        settings,
-                        ViewerUiText::AudioVolumeSummary,
-                        ViewerUiButton::SetAudioVolumeFromSlider,
-                        ViewerUiPanel::AudioVolumeFill,
-                    );
-                    spawn_checkbox_row(
-                        settings,
-                        ViewerUiButton::ToggleRememberPlaybackPosition,
-                        ViewerUiText::RememberPlaybackPositionMark,
-                        "Remember playback position",
-                    );
-                    spawn_checkbox_row(
-                        settings,
-                        ViewerUiButton::ToggleRememberCamera,
-                        ViewerUiText::RememberCameraMark,
-                        "Remember camera position per catalog",
-                    );
-                    spawn_text(settings, ViewerUiText::DownloadDestinationSummary);
-                    spawn_button_row(
+                    spawn_menu_head(settings, "Settings", &[]);
+                    spawn_tray(settings, Some("Display & sound")).with_children(|tray| {
+                        spawn_settings_slider(
+                            tray,
+                            ViewerUiText::ResolutionSummary,
+                            ViewerUiButton::SetResolutionScaleFromSlider,
+                            ViewerUiPanel::ResolutionScaleFill,
+                        );
+                        spawn_settings_slider(
+                            tray,
+                            ViewerUiText::AudioVolumeSummary,
+                            ViewerUiButton::SetAudioVolumeFromSlider,
+                            ViewerUiPanel::AudioVolumeFill,
+                        );
+                    });
+                    spawn_tray(settings, Some("Session")).with_children(|tray| {
+                        spawn_toggle_row(
+                            tray,
+                            ViewerUiButton::ToggleRememberPlaybackPosition,
+                            ViewerUiText::RememberPlaybackPositionMark,
+                            "Remember playback position",
+                            (),
+                        );
+                        spawn_toggle_row(
+                            tray,
+                            ViewerUiButton::ToggleRememberCamera,
+                            ViewerUiText::RememberCameraMark,
+                            "Remember camera position per catalog",
+                            (),
+                        );
+                    });
+                    spawn_tray(settings, Some("Downloads")).with_children(|tray| {
+                        spawn_menu_text(
+                            tray,
+                            ViewerUiText::DownloadDestinationSummary,
+                            MenuInk::SECONDARY,
+                        );
+                        spawn_key_row(
+                            tray,
+                            &[
+                                (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
+                                (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
+                                (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
+                            ],
+                            KeyRow::Segmented,
+                        );
+                    });
+                    spawn_key_row(
                         settings,
                         &[
-                            (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
-                            (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
-                            (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
+                            (ViewerUiButton::PauseBack, "Back"),
+                            (ViewerUiButton::PauseCatalogOptions, "Catalog options"),
                         ],
+                        KeyRow::Raised,
                     );
-                    spawn_menu_button(
-                        settings,
-                        ViewerUiButton::PauseCatalogOptions,
-                        "Catalog options",
-                    );
-                    spawn_menu_button(settings, ViewerUiButton::PauseBack, "Back");
                 });
         });
 }
 
-/// A settings row made of a value label above a draggable slider whose fill
-/// panel is resized each frame from the setting it displays.
+/// A setting's value line above a dot-matrix slider whose value follows
+/// the fill panel the setting's system sizes each frame.
 pub(crate) fn spawn_settings_slider(
     parent: &mut ChildSpawnerCommands,
     summary: ViewerUiText,
     slider: ViewerUiButton,
     fill: ViewerUiPanel,
 ) {
-    parent.spawn((
-        Text::new(""),
-        TextFont {
-            font_size: 13.0,
-            ..default()
-        },
-        TextColor(Color::srgb(0.94, 0.96, 0.98)),
-        summary,
-    ));
-    parent
-        .spawn((
-            Button,
-            Node {
-                min_height: Val::Px(28.0),
-                width: Val::Percent(100.0),
-                padding: UiRect::horizontal(Val::Px(7.0)),
-                justify_content: JustifyContent::FlexStart,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.55)),
-            BackgroundColor(button_color(false, false)),
-            RelativeCursorPosition::default(),
-            slider,
-        ))
-        .with_children(|slider| {
-            slider
-                .spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Px(8.0),
-                        position_type: PositionType::Relative,
-                        border_radius: BorderRadius::MAX,
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.06, 0.075, 0.095, 0.95)),
-                ))
-                .with_children(|track| {
-                    track.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(0.0),
-                            height: Val::Px(8.0),
-                            width: Val::Percent(60.0),
-                            border_radius: BorderRadius::MAX,
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.22, 0.68, 1.0)),
-                        fill,
-                    ));
-                });
-        });
+    menu_style::spawn_slider(parent, summary, slider, fill);
 }
 
 fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
@@ -2967,6 +2995,7 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
                 bottom: Val::Px(0.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                padding: MENU_AREA_PADDING,
                 ..default()
             },
             // Transparent: this screen only ever shows nested inside the
@@ -2980,131 +3009,95 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
         ))
         .with_children(|overlay| {
             overlay
-                .spawn(menu_panel(ViewerUiPanel::StartOverlay, 900.0))
+                .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
                 .with_children(|menu| {
-                    spawn_menu_header_with_back(menu, "Mixed Media Spatial Renderer");
-                    spawn_text(menu, ViewerUiText::StartStatus);
+                    spawn_menu_head(
+                        menu,
+                        "Mixed Media Spatial Renderer",
+                        &[
+                            (ViewerUiButton::PauseBack, "\u{2190}"),
+                            (ViewerUiButton::PauseResume, "\u{00d7}"),
+                        ],
+                    );
+                    spawn_menu_text(menu, ViewerUiText::StartStatus, MenuInk::SECONDARY);
                     // The two kinds of source side by side, so the screen
                     // stays within a window's height.
                     menu.spawn(Node {
                         width: Val::Percent(100.0),
                         align_items: AlignItems::FlexStart,
-                        column_gap: Val::Px(18.0),
+                        column_gap: Val::Px(12.0),
                         ..default()
                     })
                     .with_children(|sources| {
-                        sources.spawn(source_column()).with_children(|folders| {
-                            spawn_title(folders, "Folders");
+                        spawn_source_tray(sources, "Folders").with_children(|folders| {
                             for row_index in 0..START_MENU_FOLDER_ROWS {
                                 spawn_start_folder_row(folders, row_index);
                             }
-                            spawn_text(folders, ViewerUiText::StartRoots);
-                            spawn_menu_button(
+                            spawn_menu_text(folders, ViewerUiText::StartRoots, MenuInk::MUTED);
+                            spawn_key_row(
                                 folders,
-                                ViewerUiButton::StartAddFolder,
-                                "Add folder",
-                            );
-                            spawn_menu_button(
-                                folders,
-                                ViewerUiButton::StartClearFolders,
-                                "Clear all folders",
+                                &[
+                                    (ViewerUiButton::StartAddFolder, "Add folder"),
+                                    (ViewerUiButton::StartClearFolders, "Clear all folders"),
+                                ],
+                                KeyRow::Raised,
                             );
                         });
-                        sources.spawn(source_column()).with_children(|urls| {
-                            spawn_title(urls, "URL catalogs");
+                        spawn_source_tray(sources, "URL catalogs").with_children(|urls| {
                             url_catalog_form::spawn_url_catalog_form(urls);
                         });
                     });
-                    menu.spawn(Node {
-                        width: Val::Percent(100.0),
-                        column_gap: Val::Px(10.0),
-                        ..default()
-                    })
-                    .with_children(|actions| {
-                        spawn_menu_button(
-                            actions,
-                            ViewerUiButton::StartLoadFolders,
-                            "Load selected sources",
-                        );
-                        spawn_menu_button(actions, ViewerUiButton::StartStopLoad, "Stop loading");
-                        spawn_menu_button(
-                            actions,
-                            ViewerUiButton::StartUseCurrentCatalog,
-                            "Use current catalog",
-                        );
-                        spawn_menu_button(
-                            actions,
-                            ViewerUiButton::StartResetLayout,
-                            "Reset layout (as first opened)",
-                        );
-                    });
+                    spawn_key_row(
+                        menu,
+                        &[
+                            (ViewerUiButton::StartLoadFolders, "Load selected sources"),
+                            (ViewerUiButton::StartStopLoad, "Stop loading"),
+                            (
+                                ViewerUiButton::StartUseCurrentCatalog,
+                                "Use current catalog",
+                            ),
+                            (
+                                ViewerUiButton::StartResetLayout,
+                                "Reset layout (as first opened)",
+                            ),
+                        ],
+                        KeyRow::Raised,
+                    );
                 });
         });
 }
 
-/// One half of the catalog options screen's sources.
-fn source_column() -> Node {
-    Node {
-        flex_grow: 1.0,
-        flex_basis: Val::Px(0.0),
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(10.0),
-        ..default()
-    }
+/// One half of the catalog options screen's sources: a tray sharing the
+/// width with the other.
+fn spawn_source_tray<'a>(
+    sources: &'a mut ChildSpawnerCommands,
+    heading: &str,
+) -> EntityCommands<'a> {
+    let mut tray = spawn_tray(sources, Some(heading));
+    tray.entry::<Node>().and_modify(|mut node| {
+        node.width = Val::Auto;
+        node.flex_grow = 1.0;
+        node.flex_basis = Val::Px(0.0);
+    });
+    tray
 }
 
 /// One selectable folder line: the (tail-truncated) path plus a remove
-/// button, hidden while the row has no folder to show.
+/// key, hidden while the row has no folder to show.
 fn spawn_start_folder_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
-        .spawn((
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                min_height: Val::Px(28.0),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                column_gap: Val::Px(8.0),
-                padding: UiRect::horizontal(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
-            BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
-            ViewerUiPanel::StartFolderRow(row_index),
-        ))
+        .spawn(well_row(ViewerUiPanel::StartFolderRow(row_index)))
         .with_children(|row| {
             row.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: 11.5,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.86, 0.90, 0.96)),
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
                 ViewerUiText::StartFolderPath(row_index),
             ));
-            row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(24.0),
-                    height: Val::Px(22.0),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    border_radius: BorderRadius::all(Val::Px(5.0)),
-                    ..default()
-                },
-                BackgroundColor(button_color(false, false)),
+            spawn_small_key(
+                row,
                 ViewerUiButton::StartRemoveFolder(row_index),
-            ))
-            .with_child((
-                Text::new("x"),
-                TextFont {
-                    font_size: 12.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.94, 0.96, 0.98)),
-            ));
+                "\u{00d7}",
+            );
         });
 }
 
@@ -3147,73 +3140,6 @@ pub(crate) fn spawn_menu_title(parent: &mut ChildSpawnerCommands, label: &str) {
         },
         TextColor(Color::srgb(0.96, 0.97, 0.99)),
     ));
-}
-
-/// A menu title with a back button and a close button pinned to the top
-/// right, for screens nested under another menu level: back steps up one
-/// level, close returns to the world from wherever the menu is.
-fn spawn_menu_header_with_back(parent: &mut ChildSpawnerCommands, label: &str) {
-    parent
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(8.0),
-            ..default()
-        })
-        .with_children(|header| {
-            header.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: 24.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.96, 0.97, 0.99)),
-            ));
-            header
-                .spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(6.0),
-                    ..default()
-                })
-                .with_children(|buttons| {
-                    spawn_header_icon_button(buttons, ViewerUiButton::PauseBack, "<-");
-                    spawn_header_icon_button(buttons, ViewerUiButton::PauseResume, "X");
-                });
-        });
-}
-
-/// One small square button of a menu header, labelled with `glyph`.
-fn spawn_header_icon_button(
-    parent: &mut ChildSpawnerCommands,
-    action: ViewerUiButton,
-    glyph: &str,
-) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                width: Val::Px(30.0),
-                height: Val::Px(30.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-            BackgroundColor(button_color(false, false)),
-            action,
-        ))
-        .with_child((
-            Text::new(glyph),
-            TextFont {
-                font_size: 15.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-        ));
 }
 
 pub(crate) fn spawn_menu_button(
@@ -3783,21 +3709,25 @@ pub(crate) fn header_button_color(hovered: bool) -> Color {
     }
 }
 
-pub(crate) fn set_header_color(mut color: Mut<BackgroundColor>, interaction: &Interaction) {
-    *color = header_button_color(*interaction == Interaction::Hovered).into();
+pub(crate) fn set_header_color(face: impl ShowButtonState, interaction: &Interaction) {
+    face.show(
+        false,
+        false,
+        header_button_color(*interaction == Interaction::Hovered),
+    );
 }
 
 pub(crate) fn set_button_color(
-    mut color: Mut<BackgroundColor>,
+    face: impl ShowButtonState,
     active: bool,
     interaction: &Interaction,
 ) {
     let hovered = *interaction == Interaction::Hovered;
-    *color = button_color(active, hovered).into();
+    face.show(active, false, button_color(active, hovered));
 }
 
-pub(crate) fn set_disabled_button_color(mut color: Mut<BackgroundColor>) {
-    *color = disabled_button_color().into();
+pub(crate) fn set_disabled_button_color(face: impl ShowButtonState) {
+    face.show(false, true, disabled_button_color());
 }
 
 pub(crate) fn disabled_button_color() -> Color {

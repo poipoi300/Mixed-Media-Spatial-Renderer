@@ -9,10 +9,13 @@
 use bevy::prelude::*;
 use spatial_api::UrlCatalog;
 
+use crate::hud_style::{Chassis, TextRole};
+use crate::menu_style::{
+    spawn_menu_key, spawn_menu_text, spawn_small_key, spawn_toggle_row, well_row, MenuInk, MenuText,
+};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::{
-    button_color, display_if, spawn_button, spawn_checkbox_row, spawn_menu_button, spawn_text,
-    truncate_path_label, StartMenuState, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, truncate_path_label, StartMenuState, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// URL catalogs listed by name; more are counted below the list.
@@ -145,7 +148,7 @@ pub(crate) fn options_summary(catalog: &UrlCatalog) -> String {
     parts.join(" | ")
 }
 
-/// The text box, the steppers, the checkboxes, the add button and the list.
+/// The text box, the steppers, the switches, the add key and the list.
 pub(crate) fn spawn_url_catalog_form(parent: &mut ChildSpawnerCommands) {
     spawn_url_field(parent);
     spawn_stepper_row(
@@ -159,7 +162,7 @@ pub(crate) fn spawn_url_catalog_form(parent: &mut ChildSpawnerCommands) {
                 display: Display::None,
                 width: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(10.0),
+                row_gap: Val::Px(8.0),
                 ..default()
             },
             ViewerUiPanel::StartUrlPageOptions,
@@ -176,24 +179,26 @@ pub(crate) fn spawn_url_catalog_form(parent: &mut ChildSpawnerCommands) {
                 UrlCatalogNumber::PageLimit,
             );
         });
-    spawn_checkbox_row(
+    spawn_toggle_row(
         parent,
         ViewerUiButton::ToggleUrlSaveVideos,
         ViewerUiText::UrlSaveVideosMark,
         "Save videos to disk",
+        (),
     );
     spawn_stepper_row(
         parent,
         ViewerUiText::StartUrlNumber(UrlCatalogNumber::MaxVideoHeight),
         UrlCatalogNumber::MaxVideoHeight,
     );
-    spawn_checkbox_row(
+    spawn_toggle_row(
         parent,
         ViewerUiButton::ToggleUrlScrollForMore,
         ViewerUiText::UrlScrollForMoreMark,
         "Pages load more when scrolled",
+        (),
     );
-    spawn_menu_button(
+    spawn_menu_key(
         parent,
         ViewerUiButton::StartAddUrlCatalog,
         "Add URL catalog",
@@ -201,9 +206,14 @@ pub(crate) fn spawn_url_catalog_form(parent: &mut ChildSpawnerCommands) {
     for row_index in 0..START_MENU_URL_ROWS {
         spawn_url_catalog_row(parent, row_index);
     }
-    spawn_text(parent, ViewerUiText::StartUrlCatalogsSummary);
+    spawn_menu_text(
+        parent,
+        ViewerUiText::StartUrlCatalogsSummary,
+        MenuInk::MUTED,
+    );
 }
 
+/// The URL box: a sunken well that takes typing when clicked.
 fn spawn_url_field(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
@@ -211,25 +221,18 @@ fn spawn_url_field(parent: &mut ChildSpawnerCommands) {
             Node {
                 width: Val::Percent(100.0),
                 min_height: Val::Px(32.0),
-                padding: UiRect::horizontal(Val::Px(8.0)),
+                padding: UiRect::horizontal(Val::Px(12.0)),
                 align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
                 overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
             },
-            BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
-            BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
+            Chassis::well(),
             ViewerUiButton::StartEditUrl,
             TextEntryBox(TextEntryTarget::CatalogUrl),
         ))
         .with_child((
-            Text::new(""),
-            TextFont {
-                font_size: 12.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
+            Text::default(),
+            MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
             ViewerUiText::StartUrlField,
         ));
 }
@@ -248,19 +251,19 @@ fn spawn_stepper_row(
             ..default()
         })
         .with_children(|row| {
-            spawn_text(row, label);
+            spawn_menu_text(row, label, MenuInk::PRIMARY);
             row.spawn(Node {
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(4.0),
                 ..default()
             })
-            .with_children(|buttons| {
-                spawn_button(
-                    buttons,
+            .with_children(|keys| {
+                spawn_small_key(
+                    keys,
                     ViewerUiButton::StepUrlNumber(number, Step::Lower),
-                    "-",
+                    "\u{2212}",
                 );
-                spawn_button(
-                    buttons,
+                spawn_small_key(
+                    keys,
                     ViewerUiButton::StepUrlNumber(number, Step::Higher),
                     "+",
                 );
@@ -268,57 +271,21 @@ fn spawn_stepper_row(
         });
 }
 
-/// One listed URL catalog: its URL and options, and a remove button.
+/// One listed URL catalog: its URL and options, and a remove key.
 fn spawn_url_catalog_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
-        .spawn((
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                min_height: Val::Px(36.0),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                column_gap: Val::Px(8.0),
-                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.64, 0.70, 0.78, 0.35)),
-            BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.85)),
-            ViewerUiPanel::StartUrlCatalogRow(row_index),
-        ))
+        .spawn(well_row(ViewerUiPanel::StartUrlCatalogRow(row_index)))
         .with_children(|row| {
             row.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: 11.5,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.86, 0.90, 0.96)),
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
                 ViewerUiText::StartUrlCatalogLabel(row_index),
             ));
-            row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(24.0),
-                    height: Val::Px(22.0),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    border_radius: BorderRadius::all(Val::Px(5.0)),
-                    ..default()
-                },
-                BackgroundColor(button_color(false, false)),
+            spawn_small_key(
+                row,
                 ViewerUiButton::StartRemoveUrlCatalog(row_index),
-            ))
-            .with_child((
-                Text::new("x"),
-                TextFont {
-                    font_size: 12.0,
-                    ..default()
-                },
-                TextColor(Color::srgb(0.94, 0.96, 0.98)),
-            ));
+                "\u{00d7}",
+            );
         });
 }
 

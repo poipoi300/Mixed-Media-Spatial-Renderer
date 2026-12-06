@@ -670,6 +670,7 @@ fn main() -> Result<()> {
                 .map(|directory| directory.join(USER_THEME_FILE_NAME)),
         })
         .add_plugins(spatial_viewer_ui::HudFramePlugin)
+        .add_plugins(spatial_viewer_ui::MenuStylePlugin)
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
