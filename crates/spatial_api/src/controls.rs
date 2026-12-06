@@ -89,6 +89,38 @@ pub struct StatLine {
     pub value: String,
 }
 
+/// Persistence scope for a control's accepted value.
+///
+/// `Auto` lets the host apply its default rule: layout controls that move
+/// items default to `View`, everything else defaults to `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPersist {
+    #[default]
+    Auto,
+    View,
+    Session,
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ControlPersist {
+    fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::View => "view",
+            Self::Session => "session",
+            Self::None => "none",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Shell layout density hint for a [`ControlPanel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -375,6 +407,8 @@ pub enum ControlWidget {
         placeholder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit_action: Option<String>,
+        #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
+        persist: ControlPersist,
     },
     Segmented {
         id: String,
@@ -393,6 +427,8 @@ pub enum ControlWidget {
         accent: WidgetAccent,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit_action: Option<String>,
+        #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
+        persist: ControlPersist,
     },
     Button {
         id: String,
@@ -433,6 +469,8 @@ pub enum ControlWidget {
         submit_action: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meter_style: Option<MeterDisplayStyle>,
+        #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
+        persist: ControlPersist,
     },
     Text {
         id: String,
@@ -454,6 +492,8 @@ pub enum ControlWidget {
         submit_on_enter: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit_action: Option<String>,
+        #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
+        persist: ControlPersist,
     },
     Toggle {
         id: String,
@@ -467,6 +507,8 @@ pub enum ControlWidget {
         submits: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit_action: Option<String>,
+        #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
+        persist: ControlPersist,
     },
     Meter {
         id: String,
@@ -492,6 +534,17 @@ pub enum ControlWidget {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+    },
+    /// Read-only status or stat line rendered inside a section without
+    /// triggering submit rejection or participating in `control_values`.
+    Info {
+        id: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default, skip_serializing_if = "WidgetAccent::is_default")]
+        accent: WidgetAccent,
     },
     /// Forward-compatibility catch-all for widget kinds introduced by newer
     /// servers. Rendered as a no-op and ignored by `walk()`.
@@ -565,6 +618,8 @@ enum KnownControlWidget {
         placeholder: Option<String>,
         #[serde(default)]
         submit_action: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        persist: ControlPersist,
     },
     Segmented {
         id: String,
@@ -586,6 +641,8 @@ enum KnownControlWidget {
         accent: WidgetAccent,
         #[serde(default)]
         submit_action: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        persist: ControlPersist,
     },
     Button {
         id: String,
@@ -633,6 +690,8 @@ enum KnownControlWidget {
         submit_action: Option<String>,
         #[serde(default, deserialize_with = "deserialize_lenient_meter_style")]
         meter_style: Option<MeterDisplayStyle>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        persist: ControlPersist,
     },
     Text {
         id: String,
@@ -658,6 +717,8 @@ enum KnownControlWidget {
         submit_on_enter: bool,
         #[serde(default)]
         submit_action: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        persist: ControlPersist,
     },
     Toggle {
         id: String,
@@ -675,6 +736,8 @@ enum KnownControlWidget {
         submits: bool,
         #[serde(default)]
         submit_action: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        persist: ControlPersist,
     },
     Meter {
         id: String,
@@ -702,6 +765,15 @@ enum KnownControlWidget {
         #[serde(default)]
         label: Option<String>,
     },
+    Info {
+        id: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        label: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        value: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        accent: WidgetAccent,
+    },
 }
 
 const KNOWN_WIDGET_KINDS: &[&str] = &[
@@ -718,6 +790,7 @@ const KNOWN_WIDGET_KINDS: &[&str] = &[
     "meter",
     "local_action",
     "divider",
+    "info",
 ];
 
 impl<'de> Deserialize<'de> for ControlWidget {
@@ -788,6 +861,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 compact,
                 placeholder,
                 submit_action,
+                persist,
             } => Self::Select {
                 id,
                 label,
@@ -800,6 +874,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 compact,
                 placeholder,
                 submit_action,
+                persist,
             },
             KnownControlWidget::Segmented {
                 id,
@@ -811,6 +886,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 submits,
                 accent,
                 submit_action,
+                persist,
             } => Self::Segmented {
                 id,
                 label,
@@ -821,6 +897,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 submits,
                 accent,
                 submit_action,
+                persist,
             },
             KnownControlWidget::Button {
                 id,
@@ -855,6 +932,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 editable,
                 submit_action,
                 meter_style,
+                persist,
             } => Self::Slider {
                 id,
                 label,
@@ -869,6 +947,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 editable,
                 submit_action,
                 meter_style,
+                persist,
             },
             KnownControlWidget::Text {
                 id,
@@ -882,6 +961,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 clearable,
                 submit_on_enter,
                 submit_action,
+                persist,
             } => Self::Text {
                 id,
                 label,
@@ -894,6 +974,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 clearable,
                 submit_on_enter,
                 submit_action,
+                persist,
             },
             KnownControlWidget::Toggle {
                 id,
@@ -903,6 +984,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 disabled,
                 submits,
                 submit_action,
+                persist,
             } => Self::Toggle {
                 id,
                 label,
@@ -911,6 +993,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 disabled,
                 submits,
                 submit_action,
+                persist,
             },
             KnownControlWidget::Meter {
                 id,
@@ -939,6 +1022,17 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 disabled,
             },
             KnownControlWidget::Divider { id, label } => Self::Divider { id, label },
+            KnownControlWidget::Info {
+                id,
+                label,
+                value,
+                accent,
+            } => Self::Info {
+                id,
+                label,
+                value,
+                accent,
+            },
         })
     }
 }
@@ -979,7 +1073,8 @@ impl ControlWidget {
             | Self::Toggle { id, .. }
             | Self::Meter { id, .. }
             | Self::LocalAction { id, .. }
-            | Self::Divider { id, .. } => id,
+            | Self::Divider { id, .. }
+            | Self::Info { id, .. } => id,
             Self::Unknown => "",
         }
     }
@@ -994,7 +1089,8 @@ impl ControlWidget {
             | Self::Text { label, .. }
             | Self::Toggle { label, .. }
             | Self::Meter { label, .. }
-            | Self::LocalAction { label, .. } => label,
+            | Self::LocalAction { label, .. }
+            | Self::Info { label, .. } => label,
             Self::Divider { label, .. } => label.as_deref().unwrap_or(""),
             Self::Sections { .. } | Self::Row { .. } | Self::Grid { .. } | Self::Unknown => "",
         }
@@ -1015,6 +1111,7 @@ impl ControlWidget {
             | Self::Meter { .. }
             | Self::LocalAction { .. }
             | Self::Divider { .. }
+            | Self::Info { .. }
             | Self::Unknown => None,
         }
     }
@@ -1034,12 +1131,13 @@ impl ControlWidget {
             | Self::Grid { .. }
             | Self::Meter { .. }
             | Self::Divider { .. }
+            | Self::Info { .. }
             | Self::Unknown => false,
         }
     }
 
     /// Whether interacting with this control sends the request. Containers,
-    /// meters, dividers, and local actions never submit.
+    /// meters, dividers, info rows, and local actions never submit.
     pub fn submits(&self) -> bool {
         match self {
             Self::Select { submits, .. }
@@ -1055,6 +1153,7 @@ impl ControlWidget {
             | Self::Meter { .. }
             | Self::LocalAction { .. }
             | Self::Divider { .. }
+            | Self::Info { .. }
             | Self::Unknown => false,
         }
     }
@@ -1073,8 +1172,20 @@ impl ControlWidget {
         }
     }
 
+    /// Explicit `persist` scope declared on this control.
+    pub fn own_persist(&self) -> ControlPersist {
+        match self {
+            Self::Select { persist, .. }
+            | Self::Segmented { persist, .. }
+            | Self::Slider { persist, .. }
+            | Self::Text { persist, .. }
+            | Self::Toggle { persist, .. } => *persist,
+            _ => ControlPersist::None,
+        }
+    }
+
     /// The value the server currently holds for this control, or `None` for
-    /// kinds that carry no value.
+    /// kinds that carry no interactive value.
     pub fn value(&self) -> Option<ControlValue> {
         match self {
             Self::Select { value, .. }
@@ -1090,6 +1201,7 @@ impl ControlWidget {
             | Self::Meter { .. }
             | Self::LocalAction { .. }
             | Self::Divider { .. }
+            | Self::Info { .. }
             | Self::Unknown => None,
         }
     }
@@ -1122,6 +1234,7 @@ impl ControlWidget {
             Self::Meter { .. } => "meter",
             Self::LocalAction { .. } => "local_action",
             Self::Divider { .. } => "divider",
+            Self::Info { .. } => "info",
             Self::Unknown => "unknown",
         }
     }
@@ -1488,6 +1601,9 @@ fn hash_widgets(widgets: &[ControlWidget], depth: u32, hash: &mut u64) {
                     }
                     LocalActionKind::Unknown => fnv_str(hash, "unknown"),
                 }
+            }
+            ControlWidget::Info { accent, .. } => {
+                fnv_str(hash, accent.as_wire_str());
             }
             ControlWidget::Divider { .. } | ControlWidget::Unknown => {}
         }
@@ -1945,5 +2061,46 @@ mod tests {
             structural_revision(&panel.widgets),
             8_640_637_367_207_636_309
         );
+    }
+
+    #[test]
+    fn info_widget_round_trips_and_is_excluded_from_interactive_values() {
+        let json = r#"{
+            "revision": 1,
+            "widgets": [
+                {"kind": "info", "id": "status", "label": "Plugin", "value": "degraded: timeout", "accent": "hardware"},
+                {"kind": "slider", "id": "radius", "label": "Radius", "value": 8.0, "minimum": 1.0, "maximum": 20.0, "persist": "view"},
+                {"kind": "text", "id": "query", "label": "Query", "value": "cat", "persist": "future_scope"}
+            ]
+        }"#;
+        let panel: ControlPanel = serde_json::from_str(json).unwrap();
+        let status = panel.find("status").expect("info widget");
+        assert_eq!(status.label(), "Plugin");
+        assert!(!status.submits());
+        assert!(status.value().is_none());
+        assert!(!panel.values().contains_key("status"));
+        assert_eq!(
+            panel.find("radius").unwrap().own_persist(),
+            ControlPersist::View
+        );
+        assert_eq!(
+            panel.find("query").unwrap().own_persist(),
+            ControlPersist::Unknown
+        );
+
+        let rev_a = structural_revision(&panel.widgets);
+        let mut updated = panel.clone();
+        if let ControlWidget::Info { value, .. } = &mut updated.widgets[0] {
+            *value = "healthy".to_owned();
+        }
+        assert_eq!(
+            structural_revision(&updated.widgets),
+            rev_a,
+            "updating info value text must not change structural revision"
+        );
+        if let ControlWidget::Info { accent, .. } = &mut updated.widgets[0] {
+            *accent = WidgetAccent::Search;
+        }
+        assert_ne!(structural_revision(&updated.widgets), rev_a);
     }
 }

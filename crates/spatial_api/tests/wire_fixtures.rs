@@ -81,12 +81,14 @@ fn finite_snapshot_has_legacy_defaults() {
         projection,
         panel,
         applied_submit_seq,
+        view_key,
     } = round_trip(wire_fixture!("snapshot_legacy"))
     else {
         panic!("expected a snapshot");
     };
     assert!(complete);
     assert_eq!(applied_submit_seq, 0);
+    assert!(view_key.is_none());
     assert_eq!(roots, ["/media"]);
     assert!(session_id.is_none());
     assert_eq!(stream_epoch, 0);

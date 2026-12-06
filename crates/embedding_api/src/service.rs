@@ -511,6 +511,9 @@ fn make_point(
         score,
         status: Default::default(),
         mutable_position: false,
+        media_rev: 0,
+        caps: Vec::new(),
+        face_label: None,
     }
 }
 

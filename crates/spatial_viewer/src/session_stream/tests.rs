@@ -46,6 +46,7 @@ fn snapshot(epoch: u64, revision: u64, points: &[(usize, [f32; 3])]) -> CatalogS
         coord_revision: revision,
         trajectories: Vec::new(),
         applied_submit_seq: 0,
+        view_key: None,
     }
 }
 
@@ -411,6 +412,7 @@ fn sized_snapshot(size: f64, applied_submit_seq: u64) -> CatalogStreamEvent {
         coord_revision,
         trajectories,
         applied_submit_seq,
+        view_key: None,
     }
 }
 

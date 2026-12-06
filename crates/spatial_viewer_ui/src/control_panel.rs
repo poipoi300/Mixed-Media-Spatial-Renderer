@@ -128,6 +128,8 @@ pub enum ControlTextRole {
     SectionError,
     /// How many edits a section's scope holds; the id is the section's.
     StagedCount,
+    /// An info row's read-only value text.
+    InfoValue,
 }
 
 #[derive(Component, Debug, Clone)]
@@ -1398,6 +1400,10 @@ pub(crate) fn control_widget_text(
             .and_then(|section| section.submit_action.as_deref())
             .map(|scope| format!("{} staged", state.staged_count(scope)).to_uppercase())
             .unwrap_or_default(),
+        ControlTextRole::InfoValue => match widget() {
+            Some(ControlWidget::Info { value, .. }) => truncate_ui_label(value, 64),
+            _ => String::new(),
+        },
     }
 }
 
@@ -2132,6 +2138,7 @@ mod tests {
                     compact: false,
                     placeholder: None,
                     submit_action: None,
+                    persist: Default::default(),
                 },
                 ControlWidget::Group {
                     id: "layout".to_owned(),
@@ -2158,6 +2165,7 @@ mod tests {
                             editable: false,
                             submit_action: None,
                             meter_style: None,
+                            persist: Default::default(),
                         },
                         ControlWidget::Text {
                             id: "seed".to_owned(),
@@ -2172,6 +2180,7 @@ mod tests {
                             clearable: false,
                             submit_on_enter: false,
                             submit_action: None,
+                            persist: Default::default(),
                         },
                     ],
                 },
@@ -2639,6 +2648,7 @@ mod tests {
             clearable: false,
             submit_on_enter: true,
             submit_action: None,
+            persist: Default::default(),
         };
         let submit_button = |id: &str| ControlWidget::Button {
             id: id.into(),
@@ -2704,6 +2714,7 @@ mod tests {
                                     submits: true,
                                     accent: WidgetAccent::Search,
                                     submit_action: None,
+                                    persist: Default::default(),
                                 },
                                 submit_button("apply_search"),
                             ],

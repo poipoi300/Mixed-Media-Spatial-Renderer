@@ -16,13 +16,24 @@
 //! itself.
 
 mod controls;
+mod plugins;
 mod theme;
 
 pub use controls::{
     first_section_error, structural_revision, ButtonVariant, ControlOption, ControlPanel,
-    ControlSection, ControlValue, ControlValues, ControlWidget, GridColumns, GroupStyle,
-    LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine, WalkedWidget,
+    ControlPersist, ControlSection, ControlValue, ControlValues, ControlWidget, GridColumns,
+    GroupStyle, LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine, WalkedWidget,
     WidgetAccent,
+};
+pub use plugins::{
+    ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
+    ActionExecuteResponse, ActionJobState, ActionJobStatus, ActionTargetScope, CapPredicate,
+    EffectKind, OpenSourcesMode, PluginConfigRequest, PluginInstallEvent, PluginInstallPlanNode,
+    PluginInstallRequest, PluginLogsResponse, PluginMutateRequest, PluginPreviewOp,
+    PluginPreviewRequest, PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse,
+    PluginRole, PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse, SourceEntry,
+    SourceSchema, SourceValidateRequest, SourceValidateResponse, SourcesSchemasResponse,
+    TypedEffect, ViewKeyInput, VisibleWhen,
 };
 /// What a session server said about submitted control values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,10 +79,20 @@ pub const CAPABILITY_AXIS_POLE_LABELS: &str = "axis_pole_labels";
 /// deltas report the highest one their state reflects in
 /// `applied_submit_seq`.
 pub const CAPABILITY_SUBMIT_SEQ: &str = "submit_seq";
+pub const CAPABILITY_PLUGINS_V1: &str = "plugins_v1";
+pub const CAPABILITY_DYNAMIC_SOURCES_V1: &str = "dynamic_sources_v1";
+pub const CAPABILITY_ITEM_ACTIONS_V1: &str = "item_actions_v1";
+pub const CAPABILITY_MEDIA_REV: &str = "media_rev";
+pub const CAPABILITY_VIEW_KEY: &str = "view_key";
+
+/// Header carrying the per-launch host authentication token on every route
+/// except `GET /health`.
+pub const AUTH_TOKEN_HEADER: &str = "X-Spatial-Token";
 
 #[derive(Debug, Clone)]
 pub struct SpatialApiClient {
     base_url: String,
+    token: Option<String>,
     client: Client,
 }
 
@@ -101,7 +122,7 @@ impl PointStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ProjectionPoint {
     pub image_id: usize,
     /// Identifies this image within a session. Required on delta upserts.
@@ -135,6 +156,17 @@ pub struct ProjectionPoint {
     /// The server can update this point's position within a coordinate revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutable_position: bool,
+    /// Monotonically bumped whenever the item's visual media or stream changes,
+    /// so viewer caches re-key on `(point_key, media_rev)`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub media_rev: u64,
+    /// Interned indices into `ProjectionPage::cap_table` for zero-latency
+    /// client-side context-menu action matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<u16>,
+    /// Label rendered on a generic kind tile when the item has no visual face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_label: Option<String>,
 }
 
 /// Media a server fetched from the web.
@@ -154,11 +186,13 @@ pub struct WebMedia {
     pub links_to: Option<String>,
 }
 
-/// Names a point's media by its `path`, which stays the same across
-/// snapshots while image ids may not.
+/// Names a point's media by `point_key` (preferred) or `path`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaStreamRequest {
+    #[serde(default)]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_key: Option<String>,
 }
 
 /// Where a streamed video plays from, good for a few hours: stream
@@ -205,7 +239,10 @@ impl MediaInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaDownloadRequest {
+    #[serde(default)]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_key: Option<String>,
     /// The folder to save into, which the server makes a subfolder per site
     /// in; `None` keeps the copy in the server's catalog cache.
     #[serde(default)]
@@ -237,7 +274,7 @@ pub struct PointGroup {
     pub offset: [f32; 3],
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct ProjectionPage {
     /// What each world axis represents, as the server names it. The gizmo and
     /// billboard coordinate labels render these directly, so the viewer needs
@@ -250,6 +287,9 @@ pub struct ProjectionPage {
     pub axis_pole_labels: Option<[Option<[String; 2]>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_label: Option<String>,
+    /// Interned capability strings referenced by `ProjectionPoint::caps`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_table: Vec<String>,
     pub offset: usize,
     pub limit: usize,
     pub total: usize,
@@ -268,6 +308,9 @@ pub struct ProjectionRequest {
     /// Web pages to fetch media from, alongside the folder roots. A server
     /// without URL support ignores the field.
     pub url_catalogs: Vec<UrlCatalog>,
+    /// Ordered dynamic plugin source entries (`dynamic_sources_v1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceEntry>,
     pub control_values: ControlValues,
     pub activated: Option<String>,
     pub offset: usize,
@@ -301,6 +344,11 @@ impl ProjectionRequest {
 
     pub fn with_url_catalogs(mut self, url_catalogs: Vec<UrlCatalog>) -> Self {
         self.url_catalogs = url_catalogs;
+        self
+    }
+
+    pub fn with_sources(mut self, sources: Vec<SourceEntry>) -> Self {
+        self.sources = sources;
         self
     }
 
@@ -451,6 +499,9 @@ pub enum CatalogStreamEvent {
         /// reflects. Zero (omitted) when none.
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         applied_submit_seq: u64,
+        /// With `view_key`: inputs for the viewer's saved-arrangement key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_key: Option<ViewKeyInput>,
     },
     Delta {
         session_id: String,
@@ -506,6 +557,14 @@ pub enum CatalogStreamEvent {
     Progress {
         message: String,
     },
+    /// Live update for a long-running billboard or world action job.
+    ActionState {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point_key: Option<String>,
+        action_id: String,
+        state: ActionJobState,
+    },
     /// Sent while the server is busy with nothing new to report, so a slow
     /// load never trips the read timeout. Receiving one also gives the
     /// callback a chance to cancel an idle stream.
@@ -545,10 +604,36 @@ impl SpatialApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
+            token: None,
             client: Client::builder()
                 .timeout(READ_TIMEOUT)
                 .build()
                 .expect("HTTP client configuration is valid"),
+        }
+    }
+
+    /// Attaches the per-launch `X-Spatial-Token` sent on every route except `GET /health`.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        self.token = (!token.is_empty()).then_some(token);
+        self
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn apply_auth(
+        &self,
+        builder: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match &self.token {
+            Some(token) => builder.header(AUTH_TOKEN_HEADER, token),
+            None => builder,
         }
     }
 
@@ -564,9 +649,11 @@ impl SpatialApiClient {
         mut receive: impl FnMut(CatalogStreamEvent) -> bool,
     ) -> Result<(), String> {
         let response = self
-            .client
-            .post(format!("{}/catalog/stream", self.base_url))
-            .json(request)
+            .apply_auth(
+                self.client
+                    .post(format!("{}/catalog/stream", self.base_url))
+                    .json(request),
+            )
             .send()
             .and_then(|response| response.error_for_status())
             .map_err(|error| format!("Catalog stream failed: {error}"))?;
@@ -593,12 +680,14 @@ impl SpatialApiClient {
     /// Reproject without rescanning the roots, for a control change against a
     /// catalog the server already holds.
     pub fn projection(&self, request: &ProjectionRequest) -> reqwest::Result<CatalogSnapshot> {
-        self.client
-            .post(format!("{}/projection", self.base_url))
-            .json(request)
-            .send()?
-            .error_for_status()?
-            .json()
+        self.apply_auth(
+            self.client
+                .post(format!("{}/projection", self.base_url))
+                .json(request),
+        )
+        .send()?
+        .error_for_status()?
+        .json()
     }
 
     /// Submits session controls, reading only whether the server rejected
@@ -656,10 +745,19 @@ impl SpatialApiClient {
         Ok(())
     }
 
-    /// Where the streamed video at `path` plays from.
+    /// Where the streamed video at `path` (or `point_key`) plays from.
     pub fn media_stream(&self, path: &str) -> Result<MediaStream, String> {
+        self.media_stream_for(path, None)
+    }
+
+    pub fn media_stream_for(
+        &self,
+        path: &str,
+        point_key: Option<&str>,
+    ) -> Result<MediaStream, String> {
         let request = MediaStreamRequest {
             path: path.to_owned(),
+            point_key: point_key.map(str::to_owned),
         };
         self.post_for_answer("/media/stream", &request, READ_TIMEOUT)
     }
@@ -671,11 +769,215 @@ impl SpatialApiClient {
         path: &str,
         directory: Option<&str>,
     ) -> Result<MediaDownload, String> {
+        self.media_download_for(path, None, directory)
+    }
+
+    pub fn media_download_for(
+        &self,
+        path: &str,
+        point_key: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<MediaDownload, String> {
         let request = MediaDownloadRequest {
             path: path.to_owned(),
+            point_key: point_key.map(str::to_owned),
             directory: directory.map(str::to_owned),
         };
         self.post_for_answer("/media/download", &request, DOWNLOAD_TIMEOUT)
+    }
+
+    pub fn list_plugins(&self) -> Result<PluginsListResponse, String> {
+        self.get_authed_answer("/plugins", READ_TIMEOUT)
+    }
+
+    pub fn preview_plugins(
+        &self,
+        request: &PluginPreviewRequest,
+    ) -> Result<PluginPreviewResponse, String> {
+        self.post_for_answer("/plugins/preview", request, READ_TIMEOUT)
+    }
+
+    pub fn resolve_plugin(
+        &self,
+        request: &PluginResolveRequest,
+    ) -> Result<PluginResolveResponse, String> {
+        self.post_for_answer("/plugins/resolve", request, Duration::from_secs(120))
+    }
+
+    pub fn install_plugin_stream(
+        &self,
+        request: &PluginInstallRequest,
+        mut receive: impl FnMut(PluginInstallEvent) -> bool,
+    ) -> Result<(), String> {
+        let response = self
+            .apply_auth(
+                self.client
+                    .post(format!("{}/plugins/install", self.base_url))
+                    .timeout(DOWNLOAD_TIMEOUT)
+                    .json(request),
+            )
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().unwrap_or_default();
+            return Err(server_message(&message).unwrap_or_else(|| format!("{status}")));
+        }
+        for line in BufReader::new(response).lines() {
+            let line =
+                line.map_err(|error| format!("Plugin install stream interrupted: {error}"))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: PluginInstallEvent = serde_json::from_str(&line)
+                .map_err(|error| format!("Invalid plugin install event: {error}"))?;
+            let terminal = matches!(
+                &event,
+                PluginInstallEvent::Done { .. } | PluginInstallEvent::Error { .. }
+            );
+            if !receive(event) || terminal {
+                return Ok(());
+            }
+        }
+        Err("Plugin install stream ended before completion.".to_owned())
+    }
+
+    pub fn enable_plugin(&self, plugin_id: &str) -> Result<PluginsListResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        self.post_for_answer(
+            &format!("/plugins/{encoded}/enable"),
+            &PluginMutateRequest::default(),
+            READ_TIMEOUT,
+        )
+    }
+
+    pub fn disable_plugin(
+        &self,
+        plugin_id: &str,
+        cascade: bool,
+    ) -> Result<PluginsListResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        self.post_for_answer(
+            &format!("/plugins/{encoded}/disable"),
+            &PluginMutateRequest { cascade },
+            READ_TIMEOUT,
+        )
+    }
+
+    pub fn restart_plugin(&self, plugin_id: &str) -> Result<PluginsListResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        self.post_for_answer(
+            &format!("/plugins/{encoded}/restart"),
+            &PluginMutateRequest::default(),
+            READ_TIMEOUT,
+        )
+    }
+
+    pub fn uninstall_plugin(
+        &self,
+        plugin_id: &str,
+        cascade: bool,
+    ) -> Result<PluginsListResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        self.post_for_answer(
+            &format!("/plugins/{encoded}/uninstall"),
+            &PluginMutateRequest { cascade },
+            READ_TIMEOUT,
+        )
+    }
+
+    pub fn rollback_plugins(&self) -> Result<PluginsListResponse, String> {
+        self.post_for_answer(
+            "/plugins/rollback",
+            &PluginMutateRequest::default(),
+            Duration::from_secs(120),
+        )
+    }
+
+    pub fn configure_plugin(
+        &self,
+        plugin_id: &str,
+        values: ControlValues,
+    ) -> Result<PluginsListResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        let response = self
+            .apply_auth(
+                self.client
+                    .put(format!("{}/plugins/{encoded}/config", self.base_url))
+                    .timeout(READ_TIMEOUT)
+                    .json(&PluginConfigRequest { values }),
+            )
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().unwrap_or_default();
+            return Err(server_message(&message).unwrap_or_else(|| format!("{status}")));
+        }
+        response.json().map_err(|error| error.to_string())
+    }
+
+    pub fn plugin_logs(&self, plugin_id: &str) -> Result<PluginLogsResponse, String> {
+        let encoded = encode_path_segment(plugin_id);
+        self.get_authed_answer(&format!("/plugins/{encoded}/logs"), READ_TIMEOUT)
+    }
+
+    pub fn source_schemas(&self) -> Result<SourcesSchemasResponse, String> {
+        self.get_authed_answer("/sources/schemas", READ_TIMEOUT)
+    }
+
+    pub fn validate_source(
+        &self,
+        request: &SourceValidateRequest,
+    ) -> Result<SourceValidateResponse, String> {
+        self.post_for_answer("/sources/validate", request, READ_TIMEOUT)
+    }
+
+    pub fn action_catalog(&self) -> Result<ActionCatalogResponse, String> {
+        self.get_authed_answer("/actions/catalog", READ_TIMEOUT)
+    }
+
+    pub fn item_actions(&self, point_key: &str) -> Result<ActionCatalogResponse, String> {
+        let encoded = encode_path_segment(point_key);
+        self.get_authed_answer(&format!("/items/{encoded}/actions"), READ_TIMEOUT)
+    }
+
+    pub fn execute_action(
+        &self,
+        request: &ActionExecuteRequest,
+    ) -> Result<ActionExecuteResponse, String> {
+        self.post_for_answer("/items/action", request, READ_TIMEOUT)
+    }
+
+    pub fn cancel_action(&self, job_id: &str) -> Result<(), String> {
+        let encoded = encode_path_segment(job_id);
+        let response = self.post(
+            &format!("/items/action/{encoded}/cancel"),
+            &serde_json::json!({}),
+            READ_TIMEOUT,
+        )?;
+        let _ = response.bytes();
+        Ok(())
+    }
+
+    fn get_authed_answer<T>(&self, path: &str, timeout: Duration) -> Result<T, String>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let response = self
+            .apply_auth(
+                self.client
+                    .get(format!("{}{}", self.base_url, path))
+                    .timeout(timeout),
+            )
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().unwrap_or_default();
+            return Err(server_message(&message).unwrap_or_else(|| format!("{status}")));
+        }
+        response.json().map_err(|error| error.to_string())
     }
 
     /// Posts `body` and reads the answer, or the server's own message when it
@@ -701,10 +1003,12 @@ impl SpatialApiClient {
         timeout: Duration,
     ) -> Result<Response, String> {
         let response = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .timeout(timeout)
-            .json(body)
+            .apply_auth(
+                self.client
+                    .post(format!("{}{}", self.base_url, path))
+                    .timeout(timeout)
+                    .json(body),
+            )
             .send()
             .map_err(|error| error.to_string())?;
         let status = response.status();
@@ -728,6 +1032,18 @@ impl SpatialApiClient {
             .error_for_status()?
             .json()
     }
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// The non-streaming form of a snapshot, returned by `/projection`.
@@ -1170,5 +1486,56 @@ mod tests {
             "{request_text}"
         );
         assert_eq!(snapshot.projection.axis_labels[0].as_deref(), Some("Seed"));
+    }
+
+    #[test]
+    fn client_with_token_authenticates_api_routes_but_not_health() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_token("secret-launch-token");
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for response_body in [
+                r#"{"status":"ok","capabilities":["plugins_v1"]}"#,
+                r#"{"plugins":[]}"#,
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).unwrap();
+                tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned())
+                    .unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let health = client.health().unwrap();
+        assert_eq!(health.capabilities, vec![CAPABILITY_PLUGINS_V1]);
+        let plugins = client.list_plugins().unwrap();
+        assert!(plugins.plugins.is_empty());
+
+        let health_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let plugins_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+
+        assert!(
+            !health_req
+                .to_ascii_lowercase()
+                .contains(&AUTH_TOKEN_HEADER.to_ascii_lowercase()),
+            "health probe must not carry auth token: {health_req}"
+        );
+        assert!(
+            plugins_req
+                .to_ascii_lowercase()
+                .contains("x-spatial-token: secret-launch-token"),
+            "authenticated routes must carry X-Spatial-Token: {plugins_req}"
+        );
     }
 }

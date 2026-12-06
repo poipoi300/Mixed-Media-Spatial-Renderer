@@ -396,6 +396,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
         compact: false,
         placeholder: None,
         submit_action: None,
+        persist: Default::default(),
     }];
     if controls.shape.has_fill() {
         let shape = controls.shape;
@@ -418,6 +419,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             compact: false,
             placeholder: None,
             submit_action: None,
+            persist: Default::default(),
         });
     }
     widgets.extend([
@@ -446,6 +448,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     editable: false,
                     submit_action: None,
                     meter_style: None,
+                    persist: Default::default(),
                 },
                 ControlWidget::Toggle {
                     id: JITTER_CONTROL.to_owned(),
@@ -455,6 +458,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     disabled: false,
                     submits: true,
                     submit_action: None,
+                    persist: Default::default(),
                 },
             ],
         },
@@ -466,6 +470,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             disabled: false,
             submits: true,
             submit_action: None,
+            persist: Default::default(),
         },
         ControlWidget::Group {
             id: "arrangement".to_owned(),
@@ -492,6 +497,7 @@ fn panel_widgets(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     clearable: false,
                     submit_on_enter: false,
                     submit_action: None,
+                    persist: Default::default(),
                 },
                 ControlWidget::Button {
                     id: RANDOMIZE_CONTROL.to_owned(),
@@ -531,6 +537,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             submits: true,
             accent: WidgetAccent::Hardware,
             submit_action: None,
+            persist: Default::default(),
         });
     }
     vec![
@@ -561,6 +568,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                 compact: true,
                 placeholder: None,
                 submit_action: None,
+                persist: Default::default(),
             })),
             submit_action: None,
             children: shape_children,
@@ -590,6 +598,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     editable: true,
                     submit_action: None,
                     meter_style: Some(MeterDisplayStyle::Matrix),
+                    persist: Default::default(),
                 },
                 ControlWidget::Toggle {
                     id: JITTER_CONTROL.to_owned(),
@@ -599,6 +608,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     disabled: false,
                     submits: true,
                     submit_action: None,
+                    persist: Default::default(),
                 },
             ],
         },
@@ -610,6 +620,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
             disabled: false,
             submits: true,
             submit_action: None,
+            persist: Default::default(),
         },
         ControlWidget::Row {
             id: "seed_row".to_owned(),
@@ -627,6 +638,7 @@ fn panel_widgets_v2(controls: &Controls, total: usize) -> Vec<ControlWidget> {
                     clearable: false,
                     submit_on_enter: true,
                     submit_action: Some(RANDOMIZE_CONTROL.to_owned()),
+                    persist: Default::default(),
                 },
                 ControlWidget::Button {
                     id: RANDOMIZE_CONTROL.to_owned(),

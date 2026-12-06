@@ -283,6 +283,7 @@ impl Controls {
                 editable: false,
                 submit_action: None,
                 meter_style: None,
+                persist: Default::default(),
             },
             button("search_apply", "Apply search"),
         ]);
@@ -321,6 +322,7 @@ impl Controls {
                     submits: true,
                     accent: WidgetAccent::Hardware,
                     submit_action: None,
+                    persist: Default::default(),
                 },
                 ControlWidget::Button {
                     id: REFIT_PCA.to_owned(),
@@ -358,6 +360,7 @@ impl Controls {
                         compact: true,
                         placeholder: None,
                         submit_action: None,
+                        persist: Default::default(),
                     },
                     Vec::new(),
                 ));
@@ -387,6 +390,7 @@ impl Controls {
                                     clearable: false,
                                     submit_on_enter: true,
                                     submit_action: None,
+                                    persist: Default::default(),
                                 },
                                 ControlWidget::LocalAction {
                                     id: format!("{prefix}_swap"),
@@ -410,6 +414,7 @@ impl Controls {
                                     clearable: false,
                                     submit_on_enter: true,
                                     submit_action: None,
+                                    persist: Default::default(),
                                 },
                             ],
                         }],
@@ -433,6 +438,7 @@ impl Controls {
                         compact: true,
                         placeholder: None,
                         submit_action: None,
+                        persist: Default::default(),
                     },
                     children,
                 ));
@@ -505,6 +511,7 @@ impl Controls {
                             clearable: true,
                             submit_on_enter: true,
                             submit_action: None,
+                            persist: Default::default(),
                         },
                         ControlWidget::Button {
                             id: "search_apply".to_owned(),
@@ -528,6 +535,7 @@ impl Controls {
                     submits: true,
                     accent: WidgetAccent::Search,
                     submit_action: None,
+                    persist: Default::default(),
                 },
                 ControlWidget::Slider {
                     id: "search_top_k".to_owned(),
@@ -543,6 +551,7 @@ impl Controls {
                     editable: true,
                     submit_action: None,
                     meter_style: Some(MeterDisplayStyle::Matrix),
+                    persist: Default::default(),
                 },
             ],
         };
@@ -649,6 +658,7 @@ fn select(
         compact: false,
         placeholder: None,
         submit_action: None,
+        persist: Default::default(),
     }
 }
 
@@ -665,6 +675,7 @@ fn text(id: impl Into<String>, label: impl Into<String>, value: &str) -> Control
         clearable: false,
         submit_on_enter: false,
         submit_action: None,
+        persist: Default::default(),
     }
 }
 

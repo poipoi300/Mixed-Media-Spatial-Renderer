@@ -596,6 +596,16 @@ fn spawn_widget_in(
             depth,
         ),
         ControlWidget::Divider { id, .. } => spawn_divider(parent, id, depth),
+        ControlWidget::Info {
+            id, accent: own, ..
+        } => {
+            let tone = if *own == WidgetAccent::None {
+                PanelTone::Primary
+            } else {
+                PanelTone::Accent(*own)
+            };
+            spawn_info_row(parent, id, tone, depth);
+        }
         ControlWidget::Unknown => {}
     }
 }
@@ -1347,6 +1357,34 @@ fn spawn_divider(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usi
                 PanelInk::new(TextRole::Label, PanelTone::Muted),
             ));
             line.spawn(rule());
+        });
+}
+
+/// A non-interactive status or diagnostic row showing a label and read-only value.
+fn spawn_info_row(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    tone: PanelTone,
+    depth: usize,
+) {
+    parent
+        .spawn(indented_column(depth))
+        .with_children(|column| {
+            column.spawn(control_row(20.0)).with_children(|row| {
+                row.spawn(label_column(control_id));
+                row.spawn((
+                    widget_text(
+                        control_id,
+                        ControlTextRole::InfoValue,
+                        PanelInk::new(TextRole::Body, tone),
+                    ),
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: Val::Px(0.0),
+                        ..default()
+                    },
+                ));
+            });
         });
 }
 
