@@ -1,7 +1,7 @@
 use bevy::{prelude::*, ui::FocusPolicy};
 
 use crate::hud_chrome::HudInk;
-use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
+use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_INSET};
 use crate::hud_style::{floating_drop_shadow, Chassis, LabelInk, TextRole};
 use crate::ViewerUiPanel;
 
@@ -16,24 +16,33 @@ pub struct SessionPill;
 #[derive(Component)]
 pub struct SessionPillText;
 
+/// Space between the dock and gizmo, sized by the HUD frame.
+#[derive(Component)]
+pub(crate) struct SessionPillLane;
+
 pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
     parent
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(HUD_INSET + HUD_DOCK_HEIGHT + HUD_GAP),
-            width: Val::Percent(100.0),
-            justify_content: JustifyContent::Center,
-            ..default()
-        })
+        .spawn((
+            SessionPillLane,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(HUD_INSET),
+                height: Val::Px(HUD_DOCK_HEIGHT),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
         .with_children(|center| {
             center
                 .spawn((
                     SessionPill,
                     Node {
                         display: Display::None,
-                        // Narrow enough to stay clear of the bottom-right gizmo.
-                        max_width: Val::Percent(40.0),
+                        max_width: Val::Percent(100.0),
+                        max_height: Val::Percent(100.0),
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
                     FocusPolicy::Pass,

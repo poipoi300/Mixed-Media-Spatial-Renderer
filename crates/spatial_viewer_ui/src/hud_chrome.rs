@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, UiSystems};
+use bevy::ui::{FocusPolicy, UiSystems, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
@@ -8,6 +8,7 @@ use crate::hud_style::{
     DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudLayoutSystems, HudTheme,
     LabelInk, LampTone, StatusLamp, TextRole,
 };
+use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, ControlPanelState, EditControls,
     ExperimentalSettings, FolderControls, NavigationSettings, PauseMenuState, PerformanceMetrics,
@@ -27,7 +28,7 @@ impl Plugin for HudFramePlugin {
             PostUpdate,
             (
                 fit_dock,
-                sync_caps,
+                (sync_caps, fit_drawers).chain(),
                 sync_readout,
                 sync_heading,
                 (crate::session_hud::style_viewer_notices, style_ink).chain(),
@@ -373,8 +374,13 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
                     ..default()
                 })
                 .with_children(|unit| {
-                    unit.spawn((Button, action, kind, cap_seat(52.0), CapButton::default()))
-                        .with_children(|face| icon(face, image, 1.75));
+                    let mut seat =
+                        unit.spawn((Button, action, kind, cap_seat(52.0), CapButton::default()));
+                    if matches!(kind, DockCap::Menu) {
+                        // The same cap must stay clickable over the pause scrim.
+                        seat.insert(GlobalZIndex(1));
+                    }
+                    seat.with_children(|face| icon(face, image, 1.75));
                     unit.spawn((
                         Text::new(label),
                         TextFont::default(),
@@ -398,9 +404,7 @@ pub(crate) fn spawn_dock_drawers(
                 left: Val::Px(HUD_INSET),
                 bottom: Val::Px(HUD_INSET + HUD_DOCK_HEIGHT + HUD_GAP),
                 align_items: AlignItems::FlexEnd,
-                flex_wrap: FlexWrap::WrapReverse,
                 column_gap: Val::Px(HUD_GAP),
-                row_gap: Val::Px(HUD_GAP),
                 ..default()
             },
         ))
@@ -421,7 +425,7 @@ fn cap_seat(side: f32) -> Node {
 fn fit_dock(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut dock: Query<&mut Node, With<Dock>>,
-    mut drawers: Query<&mut Node, (With<DockDrawers>, Without<Dock>)>,
+    mut status: Query<&mut Node, (With<SessionPillLane>, Without<Dock>)>,
 ) {
     let Ok(window) = windows.single() else { return };
     let size = window.resolution.size();
@@ -437,12 +441,58 @@ fn fit_dock(
             (node.left, node.bottom, node.width, node.height) = (left, bottom, width, height);
         }
     }
-    let right = hud_gizmo_rect(size).map_or(frame.max.x - HUD_INSET, |gizmo| gizmo.min.x - HUD_GAP);
-    let max_width = Val::Px((right - rect.min.x).max(0.0));
-    for mut node in &mut drawers {
-        if node.max_width != max_width {
-            node.max_width = max_width;
+    let status_left = rect.max.x + HUD_GAP;
+    let status_right =
+        hud_gizmo_rect(size).map_or(frame.max.x - HUD_INSET, |gizmo| gizmo.min.x - HUD_GAP);
+    let left = Val::Px(status_left - frame.min.x);
+    let width = Val::Px((status_right - status_left).max(0.0));
+    for mut node in &mut status {
+        if (node.left, node.width) != (left, width) {
+            (node.left, node.width) = (left, width);
         }
+    }
+}
+
+fn fit_drawers(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    drawers: Query<(&DockDrawer, &Node)>,
+    mut groups: Query<&mut UiTransform, With<DockDrawers>>,
+) {
+    let Ok(window) = windows.single() else { return };
+    let size = window.resolution.size();
+    let frame = hud_safe_frame(size);
+    let column_left = frame.max.x - HUD_INSET - READOUT_WIDTH;
+    let right = hud_gizmo_rect(size).map_or(column_left, |gizmo| column_left.min(gizmo.min.x));
+    let available = (right - frame.min.x - HUD_INSET - HUD_GAP).max(0.0);
+
+    // Keep the Billboards drawer and the Folders/Search stack side by side.
+    // Shrink the group only when both columns won't fit at their natural size.
+    let mut billboards = 0.0;
+    let mut stack: f32 = 0.0;
+    for (drawer, node) in &drawers {
+        let (Display::Flex, Val::Px(width)) = (node.display, node.width) else {
+            continue;
+        };
+        match drawer.0 {
+            DockCap::Billboards => billboards = width,
+            _ => stack = stack.max(width),
+        }
+    }
+    let gap = if billboards > 0.0 && stack > 0.0 {
+        HUD_GAP
+    } else {
+        0.0
+    };
+    let scale = (available / (billboards + stack + gap).max(1.0)).min(1.0);
+    // Bevy scales about the node center. Keep the dock-side corner anchored.
+    let shift = (1.0 - scale) * 50.0;
+    let transform = UiTransform {
+        scale: Vec2::splat(scale),
+        translation: Val2::percent(-shift, shift),
+        ..default()
+    };
+    for mut group in &mut groups {
+        group.set_if_neq(transform);
     }
 }
 
@@ -594,4 +644,161 @@ fn icon(parent: &mut ChildSpawnerCommands, rows: &[u16; 9], pitch: f32) {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::InputPlugin;
+    use bevy::ui::{UiGlobalTransform, UiPlugin};
+
+    #[test]
+    fn all_drawers_clear_the_right_column_status_and_gizmo() {
+        use crate::session_hud::SessionPill;
+        use crate::{HudRightColumn, SessionHudState};
+
+        for (width, height) in [
+            (960, 540),
+            (1440, 900),
+            (1000, 1000),
+            (960, 1440),
+            (2560, 1080),
+        ] {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                AssetPlugin::default(),
+                ImagePlugin::default(),
+                bevy::image::TextureAtlasPlugin,
+                bevy::text::TextPlugin,
+                TransformPlugin,
+                InputPlugin,
+                bevy::picking::PickingPlugin,
+                bevy::picking::InteractionPlugin,
+                UiPlugin,
+            ))
+            .init_resource::<EditControls>()
+            .init_resource::<ExperimentalSettings>()
+            .init_resource::<FolderControls>()
+            .init_resource::<SearchControls>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<crate::TextEntry>()
+            .init_resource::<crate::BillboardStats>()
+            .init_resource::<crate::BillboardFacingSettings>()
+            .init_resource::<crate::BenchmarkControls>()
+            .insert_resource(crate::BillboardControls::new(512, 0))
+            .insert_resource(crate::DebugSettings {
+                debug_pill_expanded: true,
+            })
+            .insert_resource(SessionHudState {
+                status: Some("Session active. Updating catalog.".to_owned()),
+            })
+            .add_systems(
+                Startup,
+                (
+                    |mut commands: Commands| crate::spawn_viewer_ui(&mut commands),
+                    move |mut camera: Single<&mut Camera>| {
+                        camera.computed = ComputedCameraValues {
+                            target_info: Some(RenderTargetInfo {
+                                physical_size: UVec2::new(width, height),
+                                scale_factor: 1.0,
+                            }),
+                            ..default()
+                        };
+                    },
+                )
+                    .chain(),
+            )
+            .add_systems(
+                Update,
+                (
+                    crate::update_billboard_panels,
+                    crate::update_folder_panels,
+                    crate::update_search_panels,
+                    crate::update_debug_panels,
+                    crate::update_billboard_text,
+                    crate::update_folder_text,
+                    crate::update_search_text,
+                    crate::update_debug_text,
+                    crate::update_session_hud,
+                    crate::fit_hud_right_column,
+                ),
+            )
+            .add_systems(
+                PostUpdate,
+                (sync_caps, fit_drawers, fit_dock)
+                    .chain()
+                    .before(UiSystems::Prepare),
+            );
+            app.world_mut().spawn((
+                Window {
+                    resolution: (width, height).into(),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            app.update();
+
+            let world = app.world_mut();
+            world
+                .resource_mut::<crate::BillboardControls>()
+                .billboards_pill_expanded = true;
+            let mut caps = world.query::<(&DockCap, &mut Interaction)>();
+            for (cap, mut interaction) in caps.iter_mut(world) {
+                if matches!(cap, DockCap::Folders | DockCap::Search) {
+                    *interaction = Interaction::Pressed;
+                }
+            }
+            world.run_system_once(crate::handle_folder_buttons).unwrap();
+            world.run_system_once(crate::handle_search_buttons).unwrap();
+            app.update();
+
+            let world = app.world_mut();
+            let window = Rect::from_corners(Vec2::ZERO, Vec2::new(width as f32, height as f32));
+            let gizmo = hud_gizmo_rect(window.size()).unwrap();
+            let mut right =
+                world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<HudRightColumn>>();
+            let (node, transform) = right.single(world).unwrap();
+            let right = rect(node, transform);
+            let mut status =
+                world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<SessionPill>>();
+            let (node, transform) = status.single(world).unwrap();
+            let status = rect(node, transform);
+            assert!(
+                status.size().cmpgt(Vec2::ZERO).all(),
+                "{width}x{height}: status missing"
+            );
+
+            let mut drawers =
+                world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<DockDrawer>>();
+            assert_eq!(drawers.iter(world).count(), 3);
+            for (node, transform) in drawers.iter(world) {
+                let drawer = rect(node, transform);
+                assert!(
+                    drawer.size().cmpgt(Vec2::ZERO).all(),
+                    "{width}x{height}: drawer closed"
+                );
+                assert!(
+                    drawer.min.cmpge(window.min).all() && drawer.max.cmple(window.max).all(),
+                    "{width}x{height}: drawer {drawer:?} outside window"
+                );
+                for reserved in [right, status, gizmo] {
+                    assert!(
+                        !drawer.intersect(reserved).size().cmpgt(Vec2::ZERO).all(),
+                        "{width}x{height}: drawer {drawer:?} overlaps {reserved:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
+        let half_size = node.size() * 0.5;
+        Rect::from_corners(
+            transform.transform_point2(-half_size),
+            transform.transform_point2(half_size),
+        )
+    }
 }
