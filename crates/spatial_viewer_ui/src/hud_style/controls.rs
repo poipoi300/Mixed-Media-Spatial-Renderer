@@ -201,14 +201,12 @@ pub struct ControlUniform {
     pub knob_stops: [Vec4; 3],
     /// Knob's upper inner highlight.
     pub knob_line: Vec4,
-    /// Knob halo.
-    pub knob_glow: Vec4,
     /// Grain tint.
     pub grain_tint: Vec4,
     /// Corner radius, press offset, inner shadow blur and opacity.
     pub body: Vec4,
     /// Knob center x (negative: no knob), radius, radial (1) or linear (0),
-    /// halo blur.
+    /// and one reserved channel.
     pub knob: Vec4,
     /// Grain strength, overall opacity, inner shadow offset, scale factor.
     pub params: Vec4,
@@ -281,7 +279,7 @@ pub fn key_uniform(
     } else {
         1.0
     };
-    let radius = theme.shape.pill_radius_px;
+    let radius = key_shape(theme).fit(node.size).radii[0];
     let mut key_body = if key.selected {
         let mut selected = body(
             scaled(key.accent.domain(theme).cap, lift),
@@ -359,8 +357,7 @@ pub fn toggle_uniform(
             srgb(domain.cap.top),
         ];
         track.knob_line = srgb_lightened(toggle.accent.rim(theme), 0.7, 0.5);
-        track.knob_glow = srgb_with_alpha(domain.accent, 0.7);
-        track.knob = Vec4::new(node.size.x - travel, knob_radius, 1.0, 8.0);
+        track.knob = Vec4::new(node.size.x - travel, knob_radius, 1.0, 0.0);
     } else {
         let raised = theme.surface.raised;
         let top = srgb_scaled(raised.top, 1.52);
@@ -417,8 +414,8 @@ impl HudMaterialSpec for HudKey {
         Some(key_shadow(self, theme, state))
     }
 
-    fn border_radius(&self, _theme: &Theme) -> Option<BorderRadius> {
-        Some(BorderRadius::MAX)
+    fn border_radius(&self, theme: &Theme) -> Option<BorderRadius> {
+        Some(key_shape(theme).border_radius())
     }
 }
 
@@ -449,7 +446,7 @@ impl HudMaterialSpec for HudToggle {
         let lit = self.on && !state.disabled;
         let accent = self.accent.domain(theme).accent;
         Some(BoxShadow(if lit {
-            vec![glow(accent, 0.15, 10.0)]
+            vec![glow(accent, 0.32, 10.0)]
         } else {
             Vec::new()
         }))
@@ -483,20 +480,19 @@ impl HudMaterialSpec for StatusLamp {
     }
 }
 
-/// Pill-shaped hit test for keys and toggles.
-fn pill_hit(size: Vec2, point: Vec2) -> bool {
-    CornerShape::rounded(size.min_element() * 0.5).contains(size, point)
+fn key_shape(theme: &Theme) -> CornerShape {
+    CornerShape::rounded(theme.shape.pill_radius_px.max(0.0))
 }
 
 impl HudHitShape for HudKey {
-    fn hit(&self, _theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        pill_hit(size, point)
+    fn hit(&self, theme: &Theme, size: Vec2, point: Vec2) -> bool {
+        key_shape(theme).contains(size, point)
     }
 }
 
 impl HudHitShape for HudToggle {
     fn hit(&self, _theme: &Theme, size: Vec2, point: Vec2) -> bool {
-        pill_hit(size, point)
+        CornerShape::rounded(size.min_element() * 0.5).contains(size, point)
     }
 }
 

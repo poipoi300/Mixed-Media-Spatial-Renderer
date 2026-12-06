@@ -68,7 +68,7 @@ pub trait HudMaterialSpec: Component {
 #[derive(Component, Debug)]
 pub struct HudMaterialOwner<S: HudMaterialSpec> {
     material: AssetId<S::Material>,
-    shadow: bool,
+    shadow: Option<BoxShadow>,
     spec: PhantomData<fn() -> S>,
 }
 
@@ -116,26 +116,39 @@ pub fn sync_hud_materials<S: HudMaterialSpec>(
         }
         let state = state.map_or_else(HudInteraction::default, |state| *state);
         let material = spec.material(&theme, NodeMetrics::of(&node), state);
-        let box_shadow = spec.box_shadow(&theme, state);
         let mut entity = commands.entity(entity);
-        if let Some(box_shadow) = &box_shadow {
-            if shadow != Some(box_shadow) {
-                entity.insert(box_shadow.clone());
+        let material_id = match handle.map(|handle| handle.id()) {
+            Some(id) => {
+                update_material(&mut materials, id, material);
+                id
             }
-        }
-        match handle.map(|handle| handle.id()) {
-            Some(id) => update_material(&mut materials, id, material),
             None => {
                 let handle = materials.add(material);
-                entity.insert((
-                    HudMaterialOwner::<S> {
-                        material: handle.id(),
-                        shadow: box_shadow.is_some(),
-                        spec: PhantomData,
-                    },
-                    MaterialNode(handle),
-                ));
+                let id = handle.id();
+                entity.insert(MaterialNode(handle));
+                id
             }
+        };
+        let previous = owner.and_then(|owner| owner.shadow.as_ref());
+        let owned_shadow = if previous == shadow {
+            let next = spec.box_shadow(&theme, state);
+            if next.as_ref() != shadow {
+                if let Some(shadow) = &next {
+                    entity.insert(shadow.clone());
+                } else {
+                    entity.remove::<BoxShadow>();
+                }
+            }
+            next
+        } else {
+            previous.cloned()
+        };
+        if owner.is_none_or(|owner| owner.material != material_id || owner.shadow != owned_shadow) {
+            entity.insert(HudMaterialOwner::<S> {
+                material: material_id,
+                shadow: owned_shadow,
+                spec: PhantomData,
+            });
         }
     }
 }
@@ -159,6 +172,7 @@ fn update_material<M: UiMaterial + PartialEq>(
 type ReleasedNode<S> = (
     Option<&'static MaterialNode<<S as HudMaterialSpec>::Material>>,
     &'static HudMaterialOwner<S>,
+    Option<&'static BoxShadow>,
 );
 
 /// Remove what the sync created when a node loses its spec `S`. Runs before
@@ -170,7 +184,7 @@ pub fn release_hud_materials<S: HudMaterialSpec>(
     nodes: Query<ReleasedNode<S>, Without<S>>,
 ) {
     for entity in removed.read() {
-        let Ok((handle, owner)) = nodes.get(entity) else {
+        let Ok((handle, owner, shadow)) = nodes.get(entity) else {
             continue;
         };
         let mut entity = commands.entity(entity);
@@ -178,7 +192,7 @@ pub fn release_hud_materials<S: HudMaterialSpec>(
         if handle.is_some_and(|handle| handle.id() == owner.material) {
             entity.remove::<MaterialNode<S::Material>>();
         }
-        if owner.shadow {
+        if shadow.is_some() && owner.shadow.as_ref() == shadow {
             entity.remove::<BoxShadow>();
         }
     }

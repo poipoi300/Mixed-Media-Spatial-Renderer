@@ -11,7 +11,6 @@ struct Control {
     bottom_line: vec4<f32>,
     knob_stops: array<vec4<f32>, 3>,
     knob_line: vec4<f32>,
-    knob_glow: vec4<f32>,
     grain_tint: vec4<f32>,
     body: vec4<f32>,
     knob: vec4<f32>,
@@ -72,7 +71,7 @@ fn knob_fill(p: vec2<f32>, center: vec2<f32>, radius: f32) -> vec4<f32> {
     return mix(m.knob_stops[0], m.knob_stops[2], t);
 }
 
-// Knob with its drop shadow, halo and upper highlight over `base`.
+// Knob with its drop shadow and upper highlight over `base`.
 fn knob(p: vec2<f32>, frame: vec4<f32>, scale: f32, base: vec4<f32>) -> vec4<f32> {
     if m.knob.x < 0.0 {
         return base;
@@ -84,9 +83,6 @@ fn knob(p: vec2<f32>, frame: vec4<f32>, scale: f32, base: vec4<f32>) -> vec4<f32
     if m.knob.z < 0.5 {
         let shadow = length(p - center - vec2(0.0, 2.0)) - radius;
         color = over(color, vec4(0.0, 0.0, 0.0, 0.6 * soft_edge(shadow, 3.0)));
-    }
-    if m.knob.w > 0.0 {
-        color = over(color, with_alpha(m.knob_glow, soft_edge(d, m.knob.w)));
     }
     let inside = coverage(d, scale);
     if inside <= 0.0 {

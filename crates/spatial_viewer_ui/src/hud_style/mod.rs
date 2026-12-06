@@ -157,13 +157,14 @@ macro_rules! spec_systems {
     ($($spec:ty),*) => {
         (
             ($(sync_hud_corners::<$spec>,)*),
-            ($((release_hud_materials::<$spec>, sync_hud_materials::<$spec>).chain(),)*),
+            ($(release_hud_materials::<$spec>,)*),
+            ($(sync_hud_materials::<$spec>,)*),
         )
     };
 }
 
 fn add_style_systems(app: &mut App) {
-    let (corners, materials) = spec_systems!(
+    let (corners, releases, materials) = spec_systems!(
         Chassis,
         DotMatrix,
         CapButton,
@@ -193,7 +194,7 @@ fn add_style_systems(app: &mut App) {
         )
         .add_systems(
             PostUpdate,
-            (place_grille_slots, materials)
+            (place_grille_slots, releases, materials)
                 .chain()
                 .in_set(HudMaterialSystems),
         );
