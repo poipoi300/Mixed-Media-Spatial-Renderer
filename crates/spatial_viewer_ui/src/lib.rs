@@ -2627,13 +2627,13 @@ pub fn update_pause_button_colors(
     }
 }
 
+/// Colors the settings sliders' tracks. The texture budget slider is a
+/// dot-matrix display that draws its own glass, so it is left alone.
 pub fn update_resolution_button_colors(mut button_query: UiButtonColorQuery) {
     for (button, interaction, color) in &mut button_query {
         if matches!(
             button,
-            ViewerUiButton::SetTextureBudgetFromSlider
-                | ViewerUiButton::SetResolutionScaleFromSlider
-                | ViewerUiButton::SetAudioVolumeFromSlider
+            ViewerUiButton::SetResolutionScaleFromSlider | ViewerUiButton::SetAudioVolumeFromSlider
         ) {
             set_button_color(color, false, interaction);
         }
@@ -4002,6 +4002,28 @@ fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dot-matrix texture budget slider draws its own rounded glass; a
+    /// track color painted behind it shows as a square box around it.
+    #[test]
+    fn the_texture_budget_slider_keeps_no_track_color() {
+        let mut app = App::new();
+        app.add_systems(Update, update_resolution_button_colors);
+        let slider = app
+            .world_mut()
+            .spawn((
+                Button,
+                ViewerUiButton::SetTextureBudgetFromSlider,
+                Interaction::Hovered,
+                BackgroundColor(Color::NONE),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().get::<BackgroundColor>(slider).unwrap().0,
+            Color::NONE
+        );
+    }
 
     #[test]
     fn opening_a_linked_page_folds_the_pages_before_it_and_loads() {
