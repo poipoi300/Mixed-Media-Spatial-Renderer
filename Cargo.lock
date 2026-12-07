@@ -6268,6 +6268,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial-plugin-url-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "imagesize",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spatial_api",
+ "spatial_plugin_protocol",
+ "spatial_sdk",
+ "tempfile",
+ "url_catalog",
+]
+
+[[package]]
 name = "spatial_api"
 version = "0.1.0"
 dependencies = [

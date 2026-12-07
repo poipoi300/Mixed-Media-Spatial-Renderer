@@ -1,0 +1,58 @@
+schema_version = 1
+id = "url-catalog"
+name = "URL Catalog"
+version = "0.1.0"
+description = "Fetch images, videos, and streams from web pages and numbered galleries."
+runtime = "rust"
+entry = "spatial-plugin-url-catalog"
+host_api = "^1"
+cache_version = "1"
+
+[[sources]]
+id = "url-catalog"
+label = "Web URL"
+description = "Images, videos, and streams from a web page or numbered gallery (* marks the page number)."
+uses_browser_cookies = true
+
+[[actions]]
+id = "download"
+label = "Download"
+section = "Web"
+kind = "action"
+scope = "single_billboard"
+when = { op = "all", predicates = [{ op = "has", cap = "origin:url-catalog" }, { op = "any", predicates = [{ op = "has", cap = "web:streamable" }, { op = "has", cap = "web:downloaded" }] }] }
+effects = ["set_action_state", "reveal_path", "toast"]
+dynamic_state = true
+
+[[actions]]
+id = "copy_source_url"
+label = "Copy source address"
+section = "Web"
+kind = "action"
+scope = "single_billboard"
+when = { op = "has", cap = "web:has_source_url" }
+effects = ["copy_text", "toast"]
+
+[[actions]]
+id = "open_source_url"
+label = "Open source page"
+section = "Web"
+kind = "action"
+scope = "single_billboard"
+when = { op = "has", cap = "web:has_source_url" }
+effects = ["open_url"]
+
+[[actions]]
+id = "open_linked_page"
+label = "Open linked page"
+section = "Web"
+kind = "action"
+scope = "single_billboard"
+when = { op = "has", cap = "web:has_linked_page" }
+effects = ["open_sources", "toast"]
+
+[permissions]
+network = ["*"]
+browser_cookies = true
+filesystem = ["read", "write"]
+subprocesses = ["yt-dlp"]

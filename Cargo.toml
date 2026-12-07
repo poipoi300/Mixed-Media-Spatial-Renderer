@@ -19,6 +19,7 @@ members = [
     "plugins/embeddings",
     "plugins/shapes",
     "plugins/dimensions",
+    "plugins/url-catalog",
 ]
 resolver = "2"
 
