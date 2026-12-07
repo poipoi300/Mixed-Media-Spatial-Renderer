@@ -1,0 +1,1107 @@
+use std::fs;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use reqwest::blocking::Client;
+use reqwest::Method;
+use serde_json::{json, Value};
+use spatial_api::{
+    CatalogStreamEvent, ControlValues, PluginPreviewOp, PluginPreviewRequest, ProjectionRequest,
+    SpatialApiClient, CAPABILITY_PANEL_V2,
+};
+use spatial_host::composer::{filter_id, HIGHLIGHT, LAYOUT};
+use spatial_host::server::Host;
+use tiny_http::Server;
+
+const TOKEN: &str = "fixture-host-token";
+
+struct Harness {
+    pub url: String,
+    pub client: Client,
+    pub api: SpatialApiClient,
+    server: Arc<Server>,
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Harness {
+    fn new(state: &Path, plugins: Option<&Path>) -> Self {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let address = server.server_addr().to_ip().unwrap();
+        let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let listening = server.clone();
+        let stop = done.clone();
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(100)) {
+                    let host = host.clone();
+                    thread::spawn(move || {
+                        let _ = host.handle(request, address);
+                    });
+                }
+            }
+        });
+        let url = format!("http://{address}");
+        Self {
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            api: SpatialApiClient::new(&url).with_token(TOKEN),
+            url,
+            server,
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.server.unblock();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn projection() -> ProjectionRequest {
+    ProjectionRequest::new(500).with_client_capabilities(vec![CAPABILITY_PANEL_V2.into()])
+}
+
+fn manifest(root: &Path, name: &str, roles: &str) {
+    let path = root.join(name);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(
+        path.join("spatial-plugin.toml"),
+        format!(
+            r#"schema_version = 1
+id = "{name}"
+version = "1.0.0"
+host_api = "^1"
+runtime = "rust"
+entry = "worker"
+{roles}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn disable_config(state: &Path, ids: &[&str]) {
+    fs::create_dir_all(state).unwrap();
+    fs::write(
+        state.join("plugins.toml"),
+        ids.iter()
+            .map(|id| format!("[plugins.\"builtin:{id}\"]\nenabled = false\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn folder_opens_in_grid_with_bundled_plugins_disabled() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let plugins = scratch.path().join("plugins");
+    let folder = scratch.path().join("media");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("one.png"), b"fixture").unwrap();
+    fs::write(folder.join("ignored.txt"), b"fixture").unwrap();
+    manifest(&plugins, "unused", "");
+    disable_config(&state, &["unused"]);
+    let harness = Harness::new(&state, Some(&plugins));
+
+    let sources = harness.api.source_schemas().unwrap();
+    assert_eq!(sources.schemas.len(), 1);
+    assert_eq!(sources.schemas[0].plugin_id, "core.local_fs");
+    assert_eq!(sources.schemas[0].widgets[0].id(), "path");
+    let root = folder.to_string_lossy().into_owned();
+    let response = harness
+        .api
+        .projection(&projection().with_roots(vec![root]))
+        .unwrap();
+    assert_eq!(response.projection.total, 1);
+    assert_eq!(response.projection.points[0].position, [0.0; 3]);
+    assert!(response.panel.find("__grid_spacing").is_some());
+    assert_eq!(
+        response
+            .panel
+            .find("__layout")
+            .unwrap()
+            .value()
+            .unwrap()
+            .as_text(),
+        "core.grid"
+    );
+    assert!(harness
+        .api
+        .list_plugins()
+        .unwrap()
+        .plugins
+        .iter()
+        .any(|plugin| plugin.id == "builtin:unused" && !plugin.enabled));
+}
+
+#[test]
+fn every_viewer_route_requires_authentication_and_guards_requests() {
+    let state = tempfile::tempdir().unwrap();
+    let harness = Harness::new(state.path(), None);
+    let routes = [
+        (Method::POST, "/catalog/stream"),
+        (Method::POST, "/projection"),
+        (Method::POST, "/viewport"),
+        (Method::POST, "/media/stream"),
+        (Method::POST, "/media/download"),
+        (Method::GET, "/plugins"),
+        (Method::POST, "/plugins/preview"),
+        (Method::POST, "/plugins/resolve"),
+        (Method::POST, "/plugins/install"),
+        (Method::POST, "/plugins/rollback"),
+        (Method::POST, "/plugins/builtin%3Ademo/enable"),
+        (Method::POST, "/plugins/builtin%3Ademo/disable"),
+        (Method::POST, "/plugins/builtin%3Ademo/restart"),
+        (Method::POST, "/plugins/builtin%3Ademo/uninstall"),
+        (Method::PUT, "/plugins/builtin%3Ademo/config"),
+        (Method::GET, "/plugins/builtin%3Ademo/logs"),
+        (Method::GET, "/sources/schemas"),
+        (Method::POST, "/sources/validate"),
+        (Method::GET, "/actions/catalog"),
+        (Method::GET, "/items/demo%3Aitem/actions"),
+        (Method::POST, "/items/action"),
+        (Method::POST, "/items/action/job/cancel"),
+    ];
+    for (method, route) in routes {
+        let response = harness
+            .client
+            .request(method.clone(), format!("{}{route}", harness.url))
+            .json(&json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401, "{method} {route}");
+    }
+    let health: Value = harness
+        .client
+        .get(format!("{}/health", harness.url))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health.as_object().unwrap().len(), 2);
+    let endpoint = format!("{}/projection", harness.url);
+    for (name, value, status) in [
+        ("Origin", "http://example.invalid", 403),
+        ("Host", "example.invalid", 403),
+        ("Content-Type", "application/json-invalid", 403),
+    ] {
+        let request = harness
+            .client
+            .post(&endpoint)
+            .header("X-Spatial-Token", TOKEN)
+            .header(name, value)
+            .json(&projection());
+        assert_eq!(request.send().unwrap().status().as_u16(), status);
+    }
+    assert_eq!(
+        harness
+            .client
+            .post(format!("{}/plugins/install", harness.url))
+            .header("X-Spatial-Token", TOKEN)
+            .json(&json!({}))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        501
+    );
+}
+
+#[test]
+fn preview_reports_dependents_and_cascade_persists() {
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let plugins = scratch.path().join("plugins");
+    manifest(
+        &plugins,
+        "base",
+        r#"[[layouts]]
+id = "rows"
+label = "Rows""#,
+    );
+    manifest(
+        &plugins,
+        "dependent",
+        r#"[dependencies."builtin:base"]
+version = "^1""#,
+    );
+    let harness = Harness::new(&state, Some(&plugins));
+    let preview = harness
+        .api
+        .preview_plugins(&PluginPreviewRequest {
+            op: PluginPreviewOp::Disable,
+            plugin_ids: vec!["builtin:base".into()],
+            plan_id: None,
+        })
+        .unwrap();
+    assert_eq!(preview.affected_dependents, vec!["builtin:dependent"]);
+    assert_eq!(preview.blocked_by_dependents, vec!["builtin:dependent"]);
+    assert!(!preview
+        .proposed_layout_ids
+        .contains(&"base::rows".to_owned()));
+    assert!(harness
+        .api
+        .disable_plugin("builtin:base", false)
+        .unwrap_err()
+        .contains("dependents"));
+    let response = harness.api.disable_plugin("builtin:base", true).unwrap();
+    for plugin in response
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.id.starts_with("builtin:"))
+    {
+        assert!(!plugin.enabled);
+    }
+    drop(harness);
+    let reopened = Harness::new(&state, Some(&plugins));
+    assert!(reopened
+        .api
+        .list_plugins()
+        .unwrap()
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.id.starts_with("builtin:"))
+        .all(|plugin| !plugin.enabled));
+}
+
+#[test]
+fn reconnect_starts_with_full_baseline_then_delivers_item_delta() {
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path().join("media");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("first.png"), b"first").unwrap();
+    let harness = Harness::new(scratch.path(), None);
+    let request = projection().with_roots(vec![folder.to_string_lossy().into_owned()]);
+    let initial = full_frame(&harness.api, &request, 1);
+    let reconnection = request.clone().with_session(&initial.0, initial.1);
+    let mut baseline = false;
+    let mut updated = false;
+    harness
+        .api
+        .stream_catalog(&reconnection, |event| match event {
+            CatalogStreamEvent::Snapshot {
+                session_id,
+                stream_epoch,
+                coord_revision,
+                projection,
+                ..
+            } => {
+                assert!(!baseline);
+                assert_eq!(session_id.as_ref(), Some(&initial.0));
+                assert!(stream_epoch > initial.1);
+                assert_eq!(coord_revision, initial.2);
+                assert_eq!(projection.points[0].image_id, initial.3.points[0].image_id);
+                fs::write(folder.join("second.png"), b"second").unwrap();
+                baseline = true;
+                true
+            }
+            CatalogStreamEvent::Delta { upserts, .. }
+                if upserts
+                    .iter()
+                    .any(|point| point.path.ends_with("second.png")) =>
+            {
+                assert!(baseline);
+                updated = true;
+                false
+            }
+            _ => true,
+        })
+        .unwrap();
+    assert!(updated);
+    let unknown = request.with_session("unknown", 1);
+    let response = harness
+        .client
+        .post(format!("{}/projection", harness.url))
+        .header("X-Spatial-Token", TOKEN)
+        .json(&unknown)
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 410);
+    assert_eq!(response.json::<Value>().unwrap()["kind"], "session_expired");
+    let mut expired = false;
+    harness.api.stream_catalog(&unknown, |event| {
+        expired = matches!(event, CatalogStreamEvent::SessionExpired { ref session_id, .. } if session_id == "unknown");
+        false
+    }).unwrap();
+    assert!(expired);
+}
+
+type Frame = (String, u64, u64, spatial_api::ProjectionPage);
+
+fn full_frame(api: &SpatialApiClient, request: &ProjectionRequest, count: usize) -> Frame {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut frame: Option<Frame> = None;
+    api.stream_catalog(request, |event| {
+        match event {
+            CatalogStreamEvent::Snapshot {
+                session_id: Some(id),
+                stream_epoch,
+                coord_revision,
+                projection,
+                ..
+            } => {
+                frame = Some((id, stream_epoch, coord_revision, *projection));
+            }
+            CatalogStreamEvent::Delta {
+                upserts, removals, ..
+            } => {
+                if let Some((_, _, _, page)) = &mut frame {
+                    page.points.retain(|point| {
+                        point
+                            .point_key
+                            .as_ref()
+                            .is_none_or(|key| !removals.contains(key))
+                    });
+                    for point in upserts {
+                        if let Some(existing) = page
+                            .points
+                            .iter_mut()
+                            .find(|existing| existing.point_key == point.point_key)
+                        {
+                            *existing = point;
+                        } else {
+                            page.points.push(point);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Instant::now() < deadline
+            && frame
+                .as_ref()
+                .is_none_or(|frame| frame.3.points.len() < count)
+    })
+    .unwrap();
+    let frame = frame.expect("stream baseline");
+    assert_eq!(frame.3.points.len(), count);
+    frame
+}
+
+#[cfg(unix)]
+mod live_plugin {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    use spatial_api::PluginStatus;
+    use spatial_host::catalog::approved_path;
+    use spatial_host::supervisor::{CallOptions, ReadGrant, Supervisor};
+    use spatial_plugin_protocol::content::methods::*;
+    use spatial_plugin_protocol::{
+        read_frame, write_json_rpc, EnrichBatchParams, FrameKind, LayoutProjectParams,
+        MemoryBudget, RpcMessage, RpcNotification, RpcRequest, RpcResponse, SourceIngestParams,
+    };
+
+    fn executable(root: &Path, name: &str) {
+        let path = root.join(name).join("worker");
+        let binary = std::env::current_exe().unwrap();
+        let escaped = binary.to_str().unwrap().replace('\'', "'\"'\"'");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn notification(socket: &mut UnixStream, method: &str, value: Value) {
+        write_json_rpc(
+            socket,
+            &RpcMessage::Notification(RpcNotification::new(method, value)),
+        )
+        .unwrap();
+    }
+
+    fn reply(socket: &mut UnixStream, req: &RpcRequest, value: Value) {
+        write_json_rpc(
+            socket,
+            &RpcMessage::Response(RpcResponse::ok(req.id.clone(), value)),
+        )
+        .unwrap();
+    }
+
+    fn layout(socket: &mut UnixStream, request: &RpcRequest, data: &Path) {
+        let params: LayoutProjectParams = serde_json::from_value(request.params.clone()).unwrap();
+        let positions: Vec<_> = params
+            .item_ids
+            .iter()
+            .enumerate()
+            .skip(params.offset)
+            .take(params.limit)
+            .map(|(index, id)| json!({"item_id": id,"position": [41.0, index as f32, 0.0]}))
+            .collect();
+        if !positions.is_empty() && data.join("hold-layout").exists() {
+            return;
+        }
+        reply(
+            socket,
+            request,
+            json!({"frame_id":"demo", "points":positions, "summary":"Demo layout"}),
+        );
+    }
+
+    fn read_callback(socket: &mut UnixStream, item_id: u64, index: usize) -> Value {
+        write_json_rpc(
+            socket,
+            &RpcMessage::Request(RpcRequest::new(
+                42,
+                "host.read_item",
+                json!({"item_id":item_id,"repr_index":index,"max_bytes":1024}),
+            )),
+        )
+        .unwrap();
+        let payload = read_frame(socket, None).unwrap().unwrap();
+        if payload.kind == FrameKind::BinaryAttachment {
+            let (header, bytes) = payload.decode_attachment().unwrap();
+            assert_eq!(header.msg_id, 42);
+            assert_eq!(header.attachment_id, 0);
+            let result = read_frame(socket, None)
+                .unwrap()
+                .unwrap()
+                .decode_json_rpc()
+                .unwrap();
+            let RpcMessage::Response(result) = result else {
+                panic!("expected response")
+            };
+            return json!({"bytes":String::from_utf8_lossy(bytes), "result":result.result});
+        }
+        let RpcMessage::Response(response) = payload.decode_json_rpc().unwrap() else {
+            panic!("expected denial")
+        };
+        json!({"error":response.error.unwrap().code})
+    }
+
+    fn editor_sections(values: &ControlValues, layout: bool) -> Value {
+        let control = |id: &str| {
+            let value = values
+                .get(id)
+                .map_or_else(String::new, spatial_api::ControlValue::as_text);
+            json!({"id":format!("card-{id}"),"label":id,"children":[
+                {"kind":"text","id":id,"label":id,"value":value,"submits":false,"persist":"view"}
+            ]})
+        };
+        if layout {
+            json!([control("left"), control("middle")])
+        } else {
+            json!([control("right")])
+        }
+    }
+
+    #[test]
+    fn plugin_process() {
+        let Ok(raw) = std::env::var("SPATIAL_HOST_FD") else {
+            return;
+        };
+        let mut socket = unsafe { UnixStream::from_raw_fd(raw.parse().unwrap()) };
+        let alias = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap();
+        let data = std::path::PathBuf::from(std::env::var_os("SPATIAL_DATA_DIR").unwrap());
+        fs::write(data.join("pid"), std::process::id().to_string()).unwrap();
+        if alias == "unlucky" {
+            std::process::exit(17)
+        }
+        let budget = MemoryBudget::default_plugin();
+        while let Ok(Some(frame)) = read_frame(&mut socket, Some(&budget)) {
+            if frame.kind == FrameKind::BinaryAttachment {
+                continue;
+            }
+            let Ok(message) = frame.decode_json_rpc() else {
+                continue;
+            };
+            let RpcMessage::Request(request) = message else {
+                if let RpcMessage::Notification(note) = message {
+                    if note.method == "host.yield_ack" {
+                        fs::write(data.join("ack"), note.params["seq"].to_string()).unwrap();
+                    }
+                }
+                continue;
+            };
+            match request.method.as_str() {
+                PLUGIN_HELLO => reply(
+                    &mut socket,
+                    &request,
+                    json!({"protocol_version":1,"plugin_version":"1.0.0"}),
+                ),
+                PLUGIN_CONFIGURE => {
+                    reply(&mut socket, &request, Value::Null);
+                    if alias == "alpha" || alias == "beta" {
+                        notification(
+                            &mut socket,
+                            PLUGIN_ACTIVITY,
+                            json!({
+                                "busy_local_gpu": true, "local_gpu_shared": true, "active_jobs": 1,
+                                "evict_to_mib": if alias == "alpha" { 500 } else { 300 },
+                            }),
+                        );
+                    }
+                }
+                PLUGIN_HEALTH => reply(&mut socket, &request, json!({"ok":true})),
+                SOURCE_INGEST => {
+                    let params: SourceIngestParams =
+                        serde_json::from_value(request.params.clone()).unwrap();
+                    notification(
+                        &mut socket,
+                        SOURCE_ITEMS,
+                        json!({
+                            "ingest_id":params.ingest_id, "seq":1, "complete":true, "items":[
+                                {"item_key":"demo:item", "primary_kind":"video", "face_label":"Item",
+                                 "representations":[{"role":"primary","mime":"video/mp4",
+                                    "access":{"kind":"plugin_stream","handle":std::process::id().to_string()}}]}
+                            ]
+                        }),
+                    );
+                    reply(&mut socket, &request, Value::Null);
+                }
+                LAYOUT_PROJECT if alias == "alpha" => {
+                    let params: LayoutProjectParams =
+                        serde_json::from_value(request.params.clone()).unwrap();
+                    let rejected = params
+                        .control_values
+                        .get("left")
+                        .is_some_and(|value| value.as_text() == "bad");
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({
+                            "frame_id":"editor",
+                            "sections":editor_sections(&params.control_values, true),
+                            "error":rejected.then_some("Rejected left"),
+                            "clear_drafts":rejected,
+                        }),
+                    );
+                }
+                ENRICH_BATCH if alias == "beta" => {
+                    let params: EnrichBatchParams =
+                        serde_json::from_value(request.params.clone()).unwrap();
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"sections":editor_sections(&params.control_values, false)}),
+                    );
+                }
+                LAYOUT_PROJECT => layout(&mut socket, &request, &data),
+                ENRICH_BATCH if alias == "reader" => {
+                    let params = &request.params;
+                    let requested = params["request_id"].as_u64().unwrap();
+                    let result = read_callback(&mut socket, requested, 0);
+                    reply(&mut socket, &request, result);
+                }
+                ENRICH_BATCH if alias == "ranker" => {
+                    let params: EnrichBatchParams =
+                        serde_json::from_value(request.params.clone()).unwrap();
+                    if params
+                        .items
+                        .iter()
+                        .any(|item| item.item_key.as_str().contains("poison"))
+                    {
+                        let mut log = fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(data.join("crashes"))
+                            .unwrap();
+                        writeln!(log, "{}", params.items.len()).unwrap();
+                        std::process::exit(17);
+                    }
+                    let results: Vec<_> = params.items.iter().map(|item| json!({
+                        "item_id":item.item_id, "request_id":params.request_id, "gen":item.gen, "scores":{"rank":0.8}
+                    })).collect();
+                    reply(&mut socket, &request, json!({"results":results}));
+                }
+                _ => reply(&mut socket, &request, Value::Null),
+            }
+        }
+    }
+
+    #[test]
+    fn killed_source_replays_stable_items_under_the_last_good_layout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        manifest(
+            &plugins,
+            "demo",
+            r#"[[sources]]
+id = "demo"
+label = "Demo"
+[[layouts]]
+id = "rows"
+label = "Rows"
+"#,
+        );
+        executable(&plugins, "demo");
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = projection()
+            .with_sources(vec![spatial_api::SourceEntry {
+                plugin_id: "builtin:demo".into(),
+                entry_id: "a".into(),
+                config: ControlValues::new(),
+            }])
+            .with_controls(
+                ControlValues::from([(
+                    LAYOUT.into(),
+                    spatial_api::ControlValue::Text("demo::rows".into()),
+                )]),
+                None,
+            );
+        let data = fs::read_dir(state.join("plugins"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut initial = None;
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                let candidate = match event {
+                    CatalogStreamEvent::Snapshot {
+                        session_id: Some(id),
+                        stream_epoch,
+                        coord_revision,
+                        projection,
+                        ..
+                    } => Some((id, stream_epoch, coord_revision, projection.points)),
+                    CatalogStreamEvent::Delta {
+                        session_id,
+                        stream_epoch,
+                        coord_revision,
+                        upserts,
+                        ..
+                    } => Some((session_id, stream_epoch, coord_revision, upserts)),
+                    _ => None,
+                };
+                if let Some((id, epoch, coords, points)) = candidate {
+                    if let Some(point) = points.into_iter().find(|point| point.position[0] == 41.0)
+                    {
+                        initial = Some((id, epoch, coords, point));
+                        return false;
+                    }
+                }
+                Instant::now() < deadline
+            })
+            .unwrap();
+        let (id, epoch, coords, original) = initial.expect("fixture layout frame");
+        let old_pid: i32 = fs::read_to_string(data.join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        fs::write(data.join("hold-layout"), b"hold").unwrap();
+        assert_eq!(unsafe { libc::kill(old_pid, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(data.join("pid")).unwrap_or_default() == old_pid.to_string()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_ne!(
+            fs::read_to_string(data.join("pid")).unwrap(),
+            old_pid.to_string()
+        );
+        let reconnected = request.with_session(id, epoch);
+        let mut baseline = false;
+        let mut replayed = false;
+        let revision = original.media_rev;
+        let image_id = original.image_id;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        harness
+            .api
+            .stream_catalog(&reconnected, |event| {
+                let points = match event {
+                    CatalogStreamEvent::Snapshot {
+                        coord_revision,
+                        projection,
+                        ..
+                    } => {
+                        assert_eq!(coord_revision, coords);
+                        baseline = true;
+                        projection.points
+                    }
+                    CatalogStreamEvent::Delta { upserts, .. } => upserts,
+                    _ => Vec::new(),
+                };
+                for point in points {
+                    assert_eq!(point.image_id, image_id);
+                    assert_eq!(point.position[0], 41.0);
+                    if point.media_rev > revision && point.web.is_some() {
+                        replayed = true;
+                    }
+                }
+                !replayed && Instant::now() < deadline
+            })
+            .unwrap();
+        assert!(baseline && replayed);
+    }
+
+    #[test]
+    fn poison_bisection_preserves_siblings_and_crash_storm_disables() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        let folder = scratch.path().join("media");
+        fs::create_dir(&folder).unwrap();
+        for name in ["aaa.png", "poison.png", "zzz.png"] {
+            fs::write(folder.join(name), b"image").unwrap();
+        }
+        manifest(
+            &plugins,
+            "ranker",
+            r#"[[enrichers]]
+id = "rank"
+[[enrichers.accepts]]
+mime = ["image/*"]
+role = "primary"
+"#,
+        );
+        manifest(&plugins, "unlucky", "");
+        executable(&plugins, "ranker");
+        executable(&plugins, "unlucky");
+        let harness = Harness::new(&state, Some(&plugins));
+        let channel = "score:ranker:rank";
+        let request = projection()
+            .with_roots(vec![folder.to_string_lossy().into_owned()])
+            .with_controls(
+                ControlValues::from([
+                    (
+                        HIGHLIGHT.into(),
+                        spatial_api::ControlValue::Text(channel.into()),
+                    ),
+                    (
+                        filter_id(channel),
+                        spatial_api::ControlValue::Text("threshold".into()),
+                    ),
+                ]),
+                None,
+            );
+        let mut seen = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                let updates = match event {
+                    CatalogStreamEvent::Snapshot { projection, .. } => {
+                        seen.clear();
+                        projection.points
+                    }
+                    CatalogStreamEvent::Delta {
+                        upserts, removals, ..
+                    } => {
+                        for key in removals {
+                            seen.remove(&key);
+                        }
+                        upserts
+                    }
+                    _ => Vec::new(),
+                };
+                for point in updates {
+                    if let Some(key) = &point.point_key {
+                        seen.insert(key.clone(), point);
+                    }
+                }
+                Instant::now() < deadline
+                    && !(seen
+                        .values()
+                        .filter(|point| point.score == Some(0.8))
+                        .count()
+                        == 2
+                        && seen.values().any(|point| {
+                            point.coordinate_labels[0].as_deref()
+                                == Some("Failed: plugin crashed on this item")
+                        }))
+            })
+            .unwrap();
+        assert_eq!(
+            seen.values()
+                .filter(|point| point.score == Some(0.8))
+                .count(),
+            2
+        );
+        assert!(seen
+            .values()
+            .any(|point| point.coordinate_labels[0].as_deref()
+                == Some("Failed: plugin crashed on this item")));
+        let ranker = spatial_plugin_protocol::CanonicalPluginId::builtin("ranker").unwrap();
+        let crashes = fs::read_to_string(
+            state
+                .join("plugins")
+                .join(ranker.short_hash())
+                .join("crashes"),
+        )
+        .unwrap();
+        assert_eq!(crashes.lines().next(), Some("3"));
+        assert_eq!(crashes.lines().last(), Some("1"));
+        let plugins = harness.api.list_plugins().unwrap();
+        let crash = plugins
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == "builtin:unlucky")
+            .unwrap();
+        assert!(!crash.enabled);
+        assert_eq!(crash.status, PluginStatus::Error);
+        assert!(crash
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("five crashes"));
+    }
+
+    #[test]
+    fn independent_plugin_scopes_and_aggregate_yield_ack() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        manifest(
+            &plugins,
+            "alpha",
+            r#"[[layouts]]
+id = "editor"
+label = "Editor"
+"#,
+        );
+        manifest(
+            &plugins,
+            "beta",
+            r#"[[enrichers]]
+id = "editor"
+"#,
+        );
+        executable(&plugins, "alpha");
+        executable(&plugins, "beta");
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = projection().with_controls(
+            ControlValues::from([(
+                LAYOUT.into(),
+                spatial_api::ControlValue::Text("alpha::editor".into()),
+            )]),
+            None,
+        );
+        let mut frame = None;
+        let mut phase = 0;
+        let mut acknowledged = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                let panel = match event {
+                    CatalogStreamEvent::Snapshot {
+                        session_id: Some(id),
+                        stream_epoch,
+                        coord_revision,
+                        panel,
+                        applied_submit_seq,
+                        ..
+                    } => {
+                        frame = Some((id, stream_epoch, coord_revision));
+                        Some((panel, applied_submit_seq))
+                    }
+                    CatalogStreamEvent::Delta {
+                        panel,
+                        applied_submit_seq,
+                        ..
+                    } => panel.map(|panel| (panel, applied_submit_seq)),
+                    CatalogStreamEvent::Activity {
+                        session_id,
+                        stream_epoch,
+                        seq,
+                        active_jobs: 2,
+                        evict_to_mib: Some(300),
+                        ..
+                    } => {
+                        let (_, _, coord_revision) = frame.as_ref().unwrap();
+                        harness
+                            .api
+                            .viewport(&spatial_api::ViewportRequest {
+                                session_id,
+                                stream_epoch,
+                                coord_revision: *coord_revision,
+                                position_cube: [0.0; 3],
+                                forward: [0.0, 0.0, 1.0],
+                                speed: 0.0,
+                                active: true,
+                                request_around_camera: false,
+                                nearest_point_key: None,
+                                yield_ack_seq: seq,
+                                yielded: true,
+                                effective_budget_bytes: 0,
+                            })
+                            .unwrap();
+                        acknowledged = true;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some((panel, applied)) = panel {
+                    let (id, epoch, _) = frame.as_ref().expect("session established");
+                    let submit = |seq, activated: &str, values| {
+                        let body = request
+                            .clone()
+                            .with_session(id, *epoch)
+                            .with_submit_seq(seq)
+                            .with_controls(values, Some(activated.into()));
+                        assert_eq!(
+                            harness.api.session_projection_reply(&body).unwrap(),
+                            spatial_api::SessionSubmitReply::Accepted
+                        );
+                    };
+                    let value = |id| {
+                        panel
+                            .find(id)
+                            .and_then(spatial_api::ControlWidget::value)
+                            .map(|value| value.as_text())
+                    };
+                    match phase {
+                        0 if value("alpha::left").is_some() && value("beta::right").is_some() => {
+                            submit(
+                                1,
+                                "alpha::__apply::card-left",
+                                ControlValues::from([
+                                    (
+                                        "alpha::left".into(),
+                                        spatial_api::ControlValue::Text("bad".into()),
+                                    ),
+                                    (
+                                        "alpha::middle".into(),
+                                        spatial_api::ControlValue::Text("draft".into()),
+                                    ),
+                                ]),
+                            );
+                            phase += 1;
+                        }
+                        1 if panel.rejection() == Some("Rejected left") => {
+                            assert!(panel.clear_drafts);
+                            assert_eq!(value("alpha::middle").as_deref(), Some(""));
+                            submit(
+                                2,
+                                "beta::__apply::card-right",
+                                ControlValues::from([
+                                    (
+                                        "alpha::left".into(),
+                                        spatial_api::ControlValue::Text("another draft".into()),
+                                    ),
+                                    (
+                                        "beta::right".into(),
+                                        spatial_api::ControlValue::Text("accepted".into()),
+                                    ),
+                                ]),
+                            );
+                            phase += 1;
+                        }
+                        2 if applied == 2
+                            && value("beta::right").as_deref() == Some("accepted") =>
+                        {
+                            assert!(panel.rejection().is_none());
+                            assert_eq!(value("alpha::left").as_deref(), Some(""));
+                            phase += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                Instant::now() < deadline && (phase < 3 || !acknowledged)
+            })
+            .unwrap();
+        assert_eq!(phase, 3);
+        assert!(acknowledged);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for id in ["alpha", "beta"] {
+            let id = spatial_plugin_protocol::CanonicalPluginId::builtin(id).unwrap();
+            let path = state.join("plugins").join(id.short_hash()).join("ack");
+            while !path.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(fs::read_to_string(path).unwrap().parse::<u64>().unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn read_callback_serves_only_the_authorized_item_and_representation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        let root = scratch.path().join("approved");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("item");
+        fs::write(&file, b"approved bytes").unwrap();
+        let outside = scratch.path().join("outside");
+        fs::write(&outside, b"outside bytes").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(approved_path(&link, std::slice::from_ref(&root)).is_none());
+
+        manifest(&plugins, "reader", "");
+        executable(&plugins, "reader");
+        let supervisor = Supervisor::start(&state, Some(&plugins), &[]).unwrap();
+        let invoke = |grant_item, repr_index, path, requested| {
+            let call = supervisor
+                .call_with(
+                    "builtin:reader",
+                    ENRICH_BATCH,
+                    &json!({"request_id":requested}),
+                    CallOptions {
+                        grants: vec![ReadGrant {
+                            item_id: grant_item,
+                            repr_index,
+                            path,
+                            mime: "text/plain".into(),
+                            stamp: None,
+                            roots: Arc::new(vec![root.canonicalize().unwrap()]),
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            call.wait::<Value>(Duration::from_secs(5)).unwrap()
+        };
+        assert_eq!(invoke(12, 0, file.clone(), 12)["bytes"], "approved bytes");
+        assert_eq!(invoke(12, 0, file.clone(), 11)["error"], -32001);
+        assert_eq!(invoke(12, 1, file, 12)["error"], -32001);
+        assert_eq!(invoke(12, 0, link, 12)["error"], -32001);
+    }
+}
+
+#[test]
+fn tcp_auth_requires_the_first_frame_to_be_the_correct_notification() {
+    use spatial_host::supervisor::tcp_authenticate;
+    use spatial_plugin_protocol::{write_json_rpc, RpcMessage, RpcNotification, RpcRequest};
+    let test = |message| {
+        let mut wire = Vec::new();
+        write_json_rpc(&mut wire, &message).unwrap();
+        tcp_authenticate(&mut wire.as_slice(), "random-fixture")
+    };
+    assert!(test(RpcMessage::Notification(RpcNotification::new(
+        "plugin.auth",
+        json!({"token":"random-fixture"})
+    )))
+    .is_ok());
+    assert!(test(RpcMessage::Notification(RpcNotification::new(
+        "plugin.auth",
+        json!({"token":"wrong"})
+    )))
+    .is_err());
+    assert!(test(RpcMessage::Request(RpcRequest::new(
+        1,
+        "plugin.auth",
+        json!({"token":"random-fixture"})
+    )))
+    .is_err());
+}

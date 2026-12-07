@@ -6237,6 +6237,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial_host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "getrandom 0.4.3",
+ "hex",
+ "imagesize",
+ "libc",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spatial_api",
+ "spatial_luau_worker",
+ "spatial_plugin_protocol",
+ "subtle",
+ "tempfile",
+ "tiny_http",
+ "toml",
+ "walkdir",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spatial_luau_worker"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,367 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use spatial_api::{
+    ControlValues, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse, PluginRole,
+    PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
+};
+use spatial_plugin_protocol::{CanonicalPluginId, PluginAlias, PluginManifest, PluginsConfig};
+
+use crate::core_builtin::{COLUMNS, GRID, LOCAL_FS, PROBE, SPACING};
+
+const MANIFEST: &str = "spatial-plugin.toml";
+
+#[derive(Debug, Clone)]
+pub struct Plugin {
+    pub id: CanonicalPluginId,
+    pub alias: PluginAlias,
+    pub dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub manifest: PluginManifest,
+    pub enabled: bool,
+    pub settings: ControlValues,
+    pub config_rev: u64,
+    pub worker_gen: u64,
+    pub status: PluginStatus,
+    pub message: Option<String>,
+}
+
+impl Plugin {
+    pub fn layout_id(&self, local: &str) -> String {
+        format!("{}::{local}", self.alias)
+    }
+}
+
+pub struct Registry {
+    pub plugins: BTreeMap<String, Plugin>,
+    config: PluginsConfig,
+    path: PathBuf,
+    pub view_controls: BTreeMap<String, Vec<String>>,
+}
+
+impl Registry {
+    pub fn load(state_dir: &Path, bundled: Option<&Path>, paths: &[PathBuf]) -> Result<Self> {
+        fs::create_dir_all(state_dir)?;
+        let path = state_dir.join("plugins.toml");
+        let config = match fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("Parse {}", path.display()))?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PluginsConfig::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut registry = Self {
+            plugins: BTreeMap::new(),
+            config,
+            path,
+            view_controls: BTreeMap::new(),
+        };
+        let mut dirs = Vec::new();
+        if let Some(bundled) = bundled {
+            if bundled.join(MANIFEST).is_file() {
+                dirs.push((true, bundled.to_path_buf()));
+            } else {
+                dirs.extend(
+                    fs::read_dir(bundled)?
+                        .filter_map(Result::ok)
+                        .map(|entry| (true, entry.path()))
+                        .filter(|(_, path)| path.join(MANIFEST).is_file()),
+                );
+            }
+        }
+        dirs.sort();
+        dirs.extend(paths.iter().map(|path| (false, path.clone())));
+        for (builtin, dir) in dirs {
+            let dir = dir
+                .canonicalize()
+                .with_context(|| format!("Resolve plugin {}", dir.display()))?;
+            let raw = fs::read_to_string(dir.join(MANIFEST))
+                .with_context(|| format!("Read manifest in {}", dir.display()))?;
+            let manifest = PluginManifest::parse_toml(&raw)
+                .with_context(|| format!("Parse manifest in {}", dir.display()))?;
+            let id = if builtin {
+                CanonicalPluginId::builtin(&manifest.id)?
+            } else {
+                CanonicalPluginId::local_path(&dir)?
+            };
+            let key = id.to_string();
+            if registry.plugins.contains_key(&key) {
+                bail!("Duplicate plugin {id}")
+            }
+            let alias = registry
+                .config
+                .aliases
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let preferred = manifest.id.rsplit([':', '/']).next().unwrap_or_default();
+                    PluginAlias::assign(preferred, &id, |candidate| {
+                        registry
+                            .config
+                            .aliases
+                            .values()
+                            .any(|alias| alias.as_str() == candidate)
+                    })
+                });
+            if registry
+                .plugins
+                .values()
+                .any(|plugin| plugin.alias == alias)
+            {
+                bail!("Duplicate configured plugin alias {alias}");
+            }
+            registry.config.aliases.insert(key.clone(), alias.clone());
+            let data_dir = state_dir.join("plugins").join(id.short_hash());
+            fs::create_dir_all(data_dir.join("cache"))?;
+            let enabled = registry.config.is_enabled(&id);
+            let settings = registry.config.settings_for(&id);
+            registry.plugins.insert(
+                key,
+                Plugin {
+                    id,
+                    alias,
+                    dir,
+                    data_dir,
+                    manifest,
+                    enabled,
+                    settings,
+                    config_rev: 1,
+                    worker_gen: 0,
+                    status: if enabled {
+                        PluginStatus::Starting
+                    } else {
+                        PluginStatus::Disabled
+                    },
+                    message: None,
+                },
+            );
+        }
+        registry.save(&registry.config)?;
+        Ok(registry)
+    }
+
+    fn save(&self, config: &PluginsConfig) -> Result<()> {
+        let parent = self.path.parent().expect("config parent");
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(toml::to_string_pretty(config)?.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        Ok(())
+    }
+
+    pub fn dependents(&self, ids: &[String]) -> BTreeSet<String> {
+        let mut all: BTreeSet<_> = ids.iter().cloned().collect();
+        loop {
+            let found: Vec<_> = self
+                .plugins
+                .iter()
+                .filter_map(|(id, plugin)| {
+                    (!all.contains(id)
+                        && plugin
+                            .manifest
+                            .dependencies
+                            .keys()
+                            .any(|dependency| all.contains(dependency)))
+                    .then_some(id.clone())
+                })
+                .collect();
+            if found.is_empty() {
+                break;
+            }
+            all.extend(found);
+        }
+        for id in ids {
+            all.remove(id);
+        }
+        all
+    }
+
+    pub fn dependency_error(&self, plugin: &Plugin) -> Option<String> {
+        plugin
+            .manifest
+            .dependencies
+            .iter()
+            .find_map(|(id, spec)| match self.plugins.get(id) {
+                Some(dependency)
+                    if dependency.enabled && spec.version.matches(&dependency.manifest.version) =>
+                {
+                    None
+                }
+                _ => Some(format!("Requires enabled {id} {}", spec.version)),
+            })
+    }
+
+    pub fn enabled(&mut self, id: &str, enabled: bool, cascade: bool) -> Result<Vec<String>> {
+        let plugin = self
+            .plugins
+            .get(id)
+            .with_context(|| format!("Unknown plugin {id}"))?;
+        let mut affected = vec![id.to_owned()];
+        if enabled {
+            if let Some(error) = self.dependency_error(plugin) {
+                bail!("{error}")
+            }
+        } else {
+            let dependents: Vec<_> = self
+                .dependents(&affected)
+                .into_iter()
+                .filter(|id| self.plugins[id].enabled)
+                .collect();
+            if !cascade && !dependents.is_empty() {
+                bail!("Enabled dependents: {}", dependents.join(", "));
+            }
+            affected.extend(dependents);
+        }
+        let mut config = self.config.clone();
+        for id in &affected {
+            config.set_enabled(&self.plugins[id].id, enabled);
+        }
+        self.save(&config)?;
+        self.config = config;
+        for id in &affected {
+            let plugin = self.plugins.get_mut(id).expect("affected plugin");
+            if plugin.enabled != enabled {
+                plugin.enabled = enabled;
+                plugin.status = if enabled {
+                    PluginStatus::Starting
+                } else {
+                    PluginStatus::Disabled
+                };
+                plugin.message = None;
+            }
+        }
+        Ok(affected)
+    }
+
+    pub fn set_config(&mut self, id: &str, values: ControlValues) -> Result<()> {
+        let plugin = self
+            .plugins
+            .get(id)
+            .with_context(|| format!("Unknown plugin {id}"))?;
+        let mut config = self.config.clone();
+        let entry = config.plugins.entry(id.to_owned()).or_default();
+        entry.enabled = plugin.enabled;
+        entry.settings = values.clone();
+        self.save(&config)?;
+        self.config = config;
+        let plugin = self.plugins.get_mut(id).expect("checked plugin");
+        plugin.config_rev += 1;
+        plugin.settings = values;
+        Ok(())
+    }
+
+    pub fn list(&self) -> PluginsListResponse {
+        let mut plugins = vec![
+            builtin(LOCAL_FS, "Local folder", PluginRole::Source),
+            builtin(PROBE, "File metadata", PluginRole::Enricher),
+            builtin(GRID, "Grid", PluginRole::Layout),
+        ];
+        plugins.extend(self.plugins.iter().map(|(id, plugin)| {
+            PluginSummary {
+                id: id.clone(),
+                alias: plugin.alias.to_string(),
+                name: plugin.manifest.name.clone(),
+                version: plugin.manifest.version.to_string(),
+                description: plugin.manifest.description.clone(),
+                runtime: plugin.manifest.runtime,
+                roles: plugin.manifest.roles(),
+                enabled: plugin.enabled,
+                builtin: plugin.id.is_builtin(),
+                status: plugin.status,
+                status_message: plugin.message.clone(),
+                dependencies: plugin.manifest.dependencies.keys().cloned().collect(),
+                dependents: self
+                    .dependents(std::slice::from_ref(id))
+                    .into_iter()
+                    .collect(),
+                permissions: plugin.manifest.permissions.display_lines(),
+                os_trusted: plugin.manifest.os_trusted(),
+                config_panel: None,
+                can_rollback: false,
+            }
+        }));
+        PluginsListResponse {
+            plugins,
+            rollback_available: false,
+        }
+    }
+
+    pub fn preview(&self, request: PluginPreviewRequest) -> Result<PluginPreviewResponse> {
+        for id in &request.plugin_ids {
+            if !self.plugins.contains_key(id) {
+                bail!("Unknown or non-removable plugin {id}")
+            }
+        }
+        let dependents = self.dependents(&request.plugin_ids);
+        let disabling = matches!(
+            request.op,
+            PluginPreviewOp::Disable | PluginPreviewOp::Uninstall
+        );
+        let enabling = request.op == PluginPreviewOp::Enable;
+        let blocked: Vec<_> = dependents
+            .iter()
+            .filter(|id| disabling && self.plugins[*id].enabled)
+            .cloned()
+            .collect();
+        let mut response = PluginPreviewResponse {
+            proposed_layout_ids: vec![GRID.into()],
+            proposed_view_controls: BTreeMap::from([(
+                GRID.into(),
+                vec![SPACING.into(), COLUMNS.into()],
+            )]),
+            affected_dependents: dependents.iter().cloned().collect(),
+            blocked_by_dependents: blocked,
+            ..Default::default()
+        };
+        for (id, plugin) in &self.plugins {
+            let selected = request.plugin_ids.contains(id);
+            let will_enable = (plugin.enabled || (enabling && selected))
+                && !(disabling && (selected || dependents.contains(id)));
+            if will_enable {
+                response.proposed_layout_ids.extend(
+                    plugin
+                        .manifest
+                        .layouts
+                        .iter()
+                        .map(|layout| plugin.layout_id(&layout.id)),
+                );
+            }
+            if will_enable != plugin.enabled && !plugin.manifest.sources.is_empty() {
+                response.item_key_scheme_changes.push(id.clone());
+            }
+        }
+        for layout in &response.proposed_layout_ids {
+            if let Some(controls) = self.view_controls.get(layout) {
+                response
+                    .proposed_view_controls
+                    .insert(layout.clone(), controls.clone());
+            }
+        }
+        Ok(response)
+    }
+}
+
+fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
+    PluginSummary {
+        id: id.into(),
+        alias: id.into(),
+        name: name.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: String::new(),
+        runtime: PluginRuntimeKind::Rust,
+        roles: vec![role],
+        enabled: true,
+        builtin: true,
+        status: PluginStatus::Running,
+        status_message: None,
+        dependencies: Vec::new(),
+        dependents: Vec::new(),
+        permissions: Vec::new(),
+        os_trusted: true,
+        config_panel: None,
+        can_rollback: false,
+    }
+}

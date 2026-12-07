@@ -1,0 +1,434 @@
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use spatial_api::PluginRuntimeKind;
+use spatial_plugin_protocol::{
+    read_frame, write_binary_attachment, write_json_rpc, Frame, FrameError, FrameKind,
+    MemoryBudget, RpcMessage,
+};
+
+use crate::catalog::Attachments;
+use crate::registry::Plugin;
+
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TMPDIR",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+    "COMSPEC",
+];
+
+pub enum Event {
+    Connected(SyncSender<Packet>),
+    Frame(Frame),
+    Log(String),
+    Closed(String),
+}
+
+pub struct Packet {
+    pub message: RpcMessage,
+    pub attachments: Attachments,
+    pub msg_id: u64,
+}
+
+pub struct Process {
+    child: Child,
+    #[cfg(windows)]
+    _job: windows::Job,
+}
+
+impl Process {
+    pub fn exited(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // The child leads a dedicated process group established before exec.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn command(plugin: &Plugin) -> Result<Command> {
+    let entry = plugin
+        .dir
+        .join(&plugin.manifest.entry)
+        .canonicalize()
+        .with_context(|| format!("Resolve entry for {}", plugin.id))?;
+    if !entry.starts_with(&plugin.dir) || !entry.is_file() {
+        bail!("Plugin entry must be a file inside its directory");
+    }
+    let mut command = match plugin.manifest.runtime {
+        PluginRuntimeKind::Rust | PluginRuntimeKind::Go => Command::new(&entry),
+        PluginRuntimeKind::Python => {
+            let python = if cfg!(windows) {
+                ".venv/Scripts/python.exe"
+            } else {
+                ".venv/bin/python"
+            };
+            let mut command = Command::new(plugin.dir.join(python));
+            command.arg(&entry);
+            command
+        }
+        PluginRuntimeKind::Luau => {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .arg("--lua-worker")
+                .arg("--plugin-dir")
+                .arg(&plugin.dir)
+                .arg("--entry")
+                .arg(&plugin.manifest.entry)
+                .arg("--data-dir")
+                .arg(&plugin.data_dir)
+                .arg("--plugin-id")
+                .arg(plugin.id.to_string())
+                .arg("--alias")
+                .arg(plugin.alias.as_str());
+            let network = &plugin.manifest.permissions.network;
+            if !network.is_empty() {
+                command.arg("--allow-network");
+                for host in network {
+                    command.arg("--allow-host").arg(host);
+                }
+            }
+            command
+        }
+        PluginRuntimeKind::Unknown => bail!("Unsupported plugin runtime"),
+    };
+    command.env_clear();
+    for name in ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .current_dir(&plugin.dir)
+        .env("SPATIAL_PLUGIN_ID", plugin.id.to_string())
+        .env("SPATIAL_PLUGIN_ALIAS", plugin.alias.as_str())
+        .env("SPATIAL_PLUGIN_DIR", &plugin.dir)
+        .env("SPATIAL_DATA_DIR", &plugin.data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+pub type Emit = std::sync::Arc<dyn Fn(Event) -> bool + Send + Sync>;
+
+pub fn spawn(plugin: &Plugin, emit: Emit) -> Result<Process> {
+    let mut command = command(plugin)?;
+    let mut process = start(&mut command, emit.clone())?;
+    if let Some(stdout) = process.child.stdout.take() {
+        logs(stdout, "stdout", emit.clone());
+    }
+    if let Some(stderr) = process.child.stderr.take() {
+        logs(stderr, "stderr", emit);
+    }
+    Ok(process)
+}
+
+#[cfg(unix)]
+fn start(command: &mut Command, emit: Emit) -> Result<Process> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+    let (host, worker) = UnixStream::pair()?;
+    let read = host.try_clone()?;
+    host.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let fd = worker.as_raw_fd();
+    command.env("SPATIAL_HOST_FD", fd.to_string());
+    #[cfg(target_os = "linux")]
+    let parent = std::process::id() as libc::pid_t;
+    // All calls in this hook are async-signal-safe and affect only the child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) == -1 || libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop(worker);
+    run_io(read, host, emit);
+    Ok(Process { child })
+}
+
+#[cfg(windows)]
+fn start(command: &mut Command, emit: Emit) -> Result<Process> {
+    use std::net::TcpListener;
+    use std::time::Instant;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let token = crate::token()?;
+    command
+        .env("SPATIAL_HOST_ADDR", listener.local_addr()?.to_string())
+        .env("SPATIAL_HOST_TOKEN", &token);
+    let job = windows::Job::new()?;
+    let mut child = command.spawn()?;
+    if let Err(error) = job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let connect = || -> Result<_> {
+            loop {
+                if Instant::now() >= deadline {
+                    bail!("Plugin connection timed out")
+                }
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_read_timeout(Some(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .max(Duration::from_millis(1)),
+                        ))?;
+                        tcp_authenticate(&mut socket, &token)?;
+                        socket.set_read_timeout(None)?;
+                        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        return Ok((socket.try_clone()?, socket));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        match connect() {
+            Ok((read, write)) => run_io(read, write, emit),
+            Err(error) => {
+                emit(Event::Closed(error.to_string()));
+            }
+        }
+    });
+    Ok(Process { child, _job: job })
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Job(HANDLE);
+    // The kernel handle is owned and used exclusively by the supervisor.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub fn new() -> io::Result<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(null(), null());
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Self(handle);
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub fn assign(&self, child: &Child) -> io::Result<()> {
+            if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn tcp_authenticate(reader: &mut impl Read, token: &str) -> Result<()> {
+    let budget = MemoryBudget::new(4096);
+    let frame =
+        read_frame(reader, Some(&budget))?.context("Missing plugin authentication frame")?;
+    if frame.kind == FrameKind::JsonRpc {
+        if let RpcMessage::Notification(note) = frame.decode_json_rpc()? {
+            if note.jsonrpc == "2.0"
+                && note.method == "plugin.auth"
+                && note
+                    .params
+                    .get("token")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|actual| crate::tokens_match(token, actual))
+            {
+                return Ok(());
+            }
+        }
+    }
+    bail!("Plugin authentication failed")
+}
+
+fn run_io(
+    mut reader: impl Read + Send + 'static,
+    mut writer: impl Write + Send + 'static,
+    emit: Emit,
+) {
+    let (tx, rx) = mpsc::sync_channel::<Packet>(32);
+    let writer_emit = emit.clone();
+    thread::spawn(move || {
+        for packet in rx {
+            let result = packet
+                .attachments
+                .iter()
+                .try_for_each(|(attachment_id, bytes)| {
+                    write_binary_attachment(&mut writer, packet.msg_id, *attachment_id, bytes)
+                })
+                .and_then(|()| write_json_rpc(&mut writer, &packet.message));
+            if let Err(error) = result {
+                writer_emit(Event::Closed(error.to_string()));
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        if !emit(Event::Connected(tx)) {
+            return;
+        }
+        let budget = MemoryBudget::default_plugin();
+        let reason = loop {
+            match read_frame(&mut reader, Some(&budget)) {
+                Ok(Some(frame)) => {
+                    if !emit(Event::Frame(frame)) {
+                        return;
+                    }
+                }
+                Ok(None) => break "Plugin closed its connection".into(),
+                Err(
+                    error @ (FrameError::FrameTooLarge { .. }
+                    | FrameError::BudgetExceeded { .. }
+                    | FrameError::UnknownKind(_)),
+                ) => {
+                    if !emit(Event::Log(error.to_string())) {
+                        return;
+                    }
+                }
+                Err(error) => break error.to_string(),
+            }
+        };
+        emit(Event::Closed(reason));
+    });
+}
+
+fn logs(mut reader: impl Read + Send + 'static, level: &'static str, emit: Emit) {
+    thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        let mut line = Vec::new();
+        let mut overflow = false;
+        while let Ok(count @ 1..) = reader.read(&mut bytes) {
+            for byte in &bytes[..count] {
+                if *byte == b'\n' {
+                    if !emit(Event::Log(format!(
+                        "{level}: {}",
+                        String::from_utf8_lossy(&line)
+                    ))) {
+                        return;
+                    }
+                    line.clear();
+                    overflow = false;
+                } else if !overflow {
+                    line.push(*byte);
+                    overflow = line.len() == 4096;
+                }
+            }
+        }
+        if !line.is_empty() {
+            emit(Event::Log(format!(
+                "{level}: {}",
+                String::from_utf8_lossy(&line)
+            )));
+        }
+    });
+}
+
+pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Component;
+
+        let mut directory = std::fs::File::open("/")?;
+        let mut components = path
+            .components()
+            .filter(|part| *part != Component::RootDir)
+            .peekable();
+        while let Some(Component::Normal(part)) = components.next() {
+            let name = CString::new(part.as_bytes())?;
+            let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+            if components.peek().is_some() {
+                flags |= libc::O_DIRECTORY;
+            }
+            let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            directory = unsafe { std::fs::File::from_raw_fd(fd) };
+        }
+        Ok(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x0020_0000)
+            .open(path)?;
+        if path.canonicalize()? != path || file.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(file)
+    }
+}

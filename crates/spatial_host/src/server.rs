@@ -1,0 +1,727 @@
+//! Authenticated HTTP and NDJSON transport for the viewer API.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use percent_encoding::percent_decode_str;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use spatial_api::{
+    ActionCatalogResponse, ActionDescriptor, ActionExecuteRequest, ActionExecuteResponse,
+    ActionTargetScope, HealthResponse, MediaDownload, MediaDownloadRequest, MediaInput,
+    MediaStream, MediaStreamRequest, PluginConfigRequest, PluginMutateRequest,
+    PluginPreviewRequest, ProjectionRequest, SourceSchema, SourceValidateRequest,
+    SourcesSchemasResponse, ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1,
+    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV,
+    CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+};
+use spatial_plugin_protocol::content::methods::*;
+use spatial_plugin_protocol::{
+    ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
+    ActionStateParams, ItemKey, MediaDownloadParams, MediaResolveStreamParams,
+    SourceValidateParams, SourceValidateResult,
+};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::core_builtin::{self, LOCAL_FS};
+use crate::session::{self, MediaTarget, SessionExpired, Sessions};
+use crate::supervisor::{PendingCall, Plugin, Supervisor};
+
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const RPC_DEADLINE: Duration = Duration::from_secs(20);
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_ACTION_JOBS: usize = 4096;
+
+pub const CAPABILITIES: &[&str] = &[
+    CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_ROOTLESS,
+    CAPABILITY_POINT_KEYS,
+    CAPABILITY_DELTA_STREAM,
+    CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_PANEL_V2,
+    CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_SUBMIT_SEQ,
+    CAPABILITY_PLUGINS_V1,
+    CAPABILITY_DYNAMIC_SOURCES_V1,
+    CAPABILITY_ITEM_ACTIONS_V1,
+    CAPABILITY_MEDIA_REV,
+    CAPABILITY_VIEW_KEY,
+];
+
+pub struct Host {
+    token: String,
+    supervisor: Supervisor,
+    sessions: Sessions,
+    jobs: Mutex<BTreeMap<String, String>>,
+}
+
+impl Host {
+    pub fn new(
+        token: String,
+        state: &Path,
+        plugins: Option<&Path>,
+        paths: &[PathBuf],
+    ) -> Result<Self> {
+        if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            bail!("Token must contain printable non-space ASCII characters");
+        }
+        std::fs::create_dir_all(state)?;
+        let state = state.canonicalize()?;
+        let cache = state.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        let supervisor = Supervisor::start(&state, plugins, paths)?;
+        let sessions = Sessions::new(supervisor.clone(), cache);
+        Ok(Self {
+            token,
+            supervisor,
+            sessions,
+            jobs: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn serve(self: Arc<Self>, server: &Server, listen: SocketAddr) {
+        for request in server.incoming_requests() {
+            let host = Arc::clone(&self);
+            thread::spawn(move || {
+                let _ = host.handle(request, listen);
+            });
+        }
+    }
+
+    pub fn handle(&self, mut request: Request, listen: SocketAddr) -> std::io::Result<()> {
+        let method = request.method().clone();
+        let path = request
+            .url()
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let public = method == Method::Get && path == "/health";
+        let authorized = single_header(&request, AUTH_TOKEN_HEADER)
+            .is_some_and(|token| crate::tokens_match(&self.token, token));
+        if !(public || authorized) {
+            return respond(request, 401, error("Invalid spatial token"));
+        }
+        if let Some((code, reason)) = foreign_request(&request, listen) {
+            return respond(request, code, error(reason));
+        }
+        if method == Method::Post && path == "/catalog/stream" {
+            let stream = read_body::<ProjectionRequest>(&mut request)
+                .and_then(|body| self.sessions.stream(body));
+            return match stream {
+                Ok(stream) => respond_stream(request, stream),
+                Err(failure) if failure.is::<SessionExpired>() => {
+                    let expired = failure
+                        .downcast_ref::<SessionExpired>()
+                        .expect("typed session expiration");
+                    let bytes = session::line(&expired_body(expired));
+                    request.respond(
+                        Response::from_data(bytes)
+                            .with_header(content_type("application/x-ndjson")),
+                    )
+                }
+                Err(failure) => respond(request, 400, error(&failure.to_string())),
+            };
+        }
+        match self.route(&mut request, &method, &path) {
+            Ok((status, value)) => respond(request, status, value),
+            Err(failure) => {
+                if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
+                    respond(request, 410, expired_body(expired))
+                } else {
+                    respond(request, 400, error(&failure.to_string()))
+                }
+            }
+        }
+    }
+
+    fn route(&self, request: &mut Request, method: &Method, path: &str) -> Result<(u16, Value)> {
+        let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+        let value = match (method, parts.as_slice()) {
+            (Method::Get, ["health"]) => json!(HealthResponse {
+                status: "ok".into(),
+                capabilities: CAPABILITIES
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect(),
+            }),
+            (Method::Post, ["projection"]) => self.sessions.projection(read_body(request)?)?,
+            (Method::Post, ["viewport"]) => {
+                self.sessions
+                    .viewport(read_body::<ViewportRequest>(request)?)?;
+                json!({})
+            }
+            (Method::Post, ["media", "stream"]) => json!(self.media_stream(read_body(request)?)?),
+            (Method::Post, ["media", "download"]) => {
+                json!(self.media_download(read_body(request)?)?)
+            }
+            (Method::Get, ["plugins"]) => json!(self.supervisor.list()?),
+            (Method::Post, ["plugins", "preview"]) => json!(self
+                .supervisor
+                .preview(read_body::<PluginPreviewRequest>(request)?)?),
+            (Method::Post, ["plugins", "resolve" | "install" | "rollback"])
+            | (Method::Post, ["plugins", _, "uninstall"]) => {
+                return Ok((
+                    501,
+                    error("Plugin installation and rollback are not implemented"),
+                ));
+            }
+            (Method::Post, ["plugins", id, "enable"]) => {
+                let _: PluginMutateRequest = read_body(request)?;
+                json!(self
+                    .supervisor
+                    .set_enabled(&decode_segment(id)?, true, false)?)
+            }
+            (Method::Post, ["plugins", id, "disable"]) => {
+                let body: PluginMutateRequest = read_body(request)?;
+                json!(self
+                    .supervisor
+                    .set_enabled(&decode_segment(id)?, false, body.cascade)?)
+            }
+            (Method::Post, ["plugins", id, "restart"]) => {
+                let _: PluginMutateRequest = read_body(request)?;
+                json!(self.supervisor.restart(&decode_segment(id)?)?)
+            }
+            (Method::Put, ["plugins", id, "config"]) => {
+                let body: PluginConfigRequest = read_body(request)?;
+                json!(self
+                    .supervisor
+                    .configure(&decode_segment(id)?, body.values)?)
+            }
+            (Method::Get, ["plugins", id, "logs"]) => {
+                json!(self.supervisor.logs(&decode_segment(id)?)?)
+            }
+            (Method::Get, ["sources", "schemas"]) => json!(self.source_schemas()?),
+            (Method::Post, ["sources", "validate"]) => {
+                json!(self.source_validate(read_body(request)?)?)
+            }
+            (Method::Get, ["actions", "catalog"]) => json!(self.actions(None)?),
+            (Method::Get, ["items", key, "actions"]) => {
+                json!(self.actions(Some(&decode_segment(key)?))?)
+            }
+            (Method::Post, ["items", "action"]) => json!(self.action_execute(read_body(request)?)?),
+            (Method::Post, ["items", "action", job, "cancel"]) => {
+                self.action_cancel(&decode_segment(job)?)?;
+                json!({})
+            }
+            _ => return Ok((404, error("Unknown viewer API route"))),
+        };
+        Ok((200, value))
+    }
+
+    fn media_stream(&self, request: MediaStreamRequest) -> Result<MediaStream> {
+        let target = self
+            .sessions
+            .media(request.point_key, request.path)
+            .context("Unknown media item")?;
+        match target {
+            MediaTarget::Stream {
+                plugin_id,
+                local_key,
+                handle,
+            } => self
+                .supervisor
+                .call(
+                    &plugin_id,
+                    MEDIA_RESOLVE_STREAM,
+                    &MediaResolveStreamParams {
+                        item_key: local_key,
+                        handle,
+                    },
+                    RPC_DEADLINE,
+                )?
+                .wait(RPC_DEADLINE),
+            MediaTarget::File(path) => Ok(MediaStream {
+                video: MediaInput {
+                    url: path,
+                    http_headers: Vec::new(),
+                },
+                audio: None,
+            }),
+        }
+    }
+
+    fn media_download(&self, request: MediaDownloadRequest) -> Result<MediaDownload> {
+        let target = self
+            .sessions
+            .media(request.point_key, request.path)
+            .context("Unknown media item")?;
+        match target {
+            MediaTarget::Stream {
+                plugin_id,
+                local_key,
+                handle,
+            } => self
+                .supervisor
+                .call(
+                    &plugin_id,
+                    MEDIA_DOWNLOAD,
+                    &MediaDownloadParams {
+                        item_key: local_key,
+                        handle,
+                        directory: request.directory,
+                    },
+                    DOWNLOAD_DEADLINE,
+                )?
+                .wait(DOWNLOAD_DEADLINE),
+            MediaTarget::File(path) => {
+                let saved_path = if let Some(directory) = request.directory {
+                    save_copy(Path::new(&path), Path::new(&directory))?
+                } else {
+                    path
+                };
+                Ok(MediaDownload { saved_path })
+            }
+        }
+    }
+
+    fn source_schemas(&self) -> Result<SourcesSchemasResponse> {
+        let mut schemas = vec![core_builtin::local_schema()];
+        let mut requests = Vec::new();
+        for plugin in self
+            .supervisor
+            .plugins()?
+            .into_iter()
+            .filter(|plugin| plugin.enabled && !plugin.manifest.sources.is_empty())
+        {
+            let call = self.supervisor.call(
+                &plugin.id.to_string(),
+                SOURCE_SCHEMA,
+                &json!({}),
+                RPC_DEADLINE,
+            );
+            requests.push((plugin, call));
+        }
+        let deadline = InstantDeadline::new();
+        for (plugin, call) in requests {
+            let mut plugin_schemas = call
+                .and_then(|call| call.wait::<SchemaReply>(deadline.remaining()))
+                .map(SchemaReply::into_vec)
+                .unwrap_or_default();
+            if plugin_schemas.is_empty() {
+                plugin_schemas.extend(plugin.manifest.sources.iter().map(|source| SourceSchema {
+                    plugin_id: plugin.id.to_string(),
+                    alias: plugin.alias.to_string(),
+                    label: source.label.clone(),
+                    description: source.description.clone(),
+                    widgets: Vec::new(),
+                    visible_when: BTreeMap::new(),
+                    uses_browser_cookies: source.uses_browser_cookies,
+                }));
+            }
+            schemas.extend(plugin_schemas.into_iter().map(|mut schema| {
+                schema.plugin_id = plugin.id.to_string();
+                schema.alias = plugin.alias.to_string();
+                schema.uses_browser_cookies |= plugin
+                    .manifest
+                    .sources
+                    .iter()
+                    .any(|source| source.uses_browser_cookies);
+                schema
+            }));
+        }
+        Ok(SourcesSchemasResponse { schemas })
+    }
+
+    fn source_validate(&self, request: SourceValidateRequest) -> Result<SourceValidateResult> {
+        if request.plugin_id == LOCAL_FS {
+            return Ok(core_builtin::validate_local(&request.config));
+        }
+        self.supervisor
+            .call(
+                &request.plugin_id,
+                SOURCE_VALIDATE,
+                &SourceValidateParams {
+                    config: request.config,
+                },
+                RPC_DEADLINE,
+            )?
+            .wait(RPC_DEADLINE)
+    }
+
+    fn actions(&self, key: Option<&str>) -> Result<ActionCatalogResponse> {
+        let item = key
+            .map(|key| self.sessions.item(key).context("Unknown item"))
+            .transpose()?;
+        let deadline = InstantDeadline::new();
+        let mut actions = Vec::new();
+        let mut calls = Vec::new();
+        for plugin in self
+            .supervisor
+            .plugins()?
+            .into_iter()
+            .filter(|plugin| plugin.enabled && !plugin.manifest.actions.is_empty())
+        {
+            let id = plugin.id.to_string();
+            let call = self
+                .supervisor
+                .call(&id, ACTION_LIST, &json!({}), RPC_DEADLINE);
+            calls.push((plugin, call));
+        }
+        let mut states: Vec<(Plugin, Vec<ActionDescriptor>, Result<PendingCall>)> = Vec::new();
+        for (plugin, call) in calls {
+            let id = plugin.id.to_string();
+            let listed = call.and_then(|call| call.wait::<ActionListResult>(deadline.remaining()));
+            let mut listed =
+                listed.map_or_else(|_| manifest_actions(&plugin), |result| result.actions);
+            for action in &mut listed {
+                action.plugin_id = id.clone();
+                action.id = qualify_action(&plugin, &action.id);
+            }
+            if let Some(item) = &item {
+                listed.retain(|action| action.when.evaluate(&item.caps, &item.cap_table));
+                if listed.iter().any(|action| action.dynamic_state) {
+                    let local_key = item
+                        .origins
+                        .get(&id)
+                        .cloned()
+                        .or_else(|| key.and_then(|raw| ItemKey::parse(raw).ok()))
+                        .context("Invalid item key")?;
+                    let state = self.supervisor.call(
+                        &id,
+                        ACTION_STATE,
+                        &ActionStateParams {
+                            item_key: local_key,
+                        },
+                        RPC_DEADLINE,
+                    );
+                    states.push((plugin, listed, state));
+                    continue;
+                }
+            }
+            actions.extend(listed);
+        }
+        for (plugin, mut listed, state) in states {
+            if let Ok(state) =
+                state.and_then(|call| call.wait::<ActionListResult>(deadline.remaining()))
+            {
+                for action in &mut listed {
+                    if let Some(update) = state
+                        .actions
+                        .iter()
+                        .find(|update| qualify_action(&plugin, &update.id) == action.id)
+                    {
+                        action.disabled = update.disabled;
+                        action.value = update.value.clone();
+                    }
+                }
+            }
+            actions.extend(listed);
+        }
+        Ok(ActionCatalogResponse { actions })
+    }
+
+    fn action_execute(&self, request: ActionExecuteRequest) -> Result<ActionExecuteResponse> {
+        let (alias, action_id) = request
+            .action_id
+            .split_once("::")
+            .context("Expected a qualified action id")?;
+        let plugin = self
+            .supervisor
+            .plugins()?
+            .into_iter()
+            .find(|plugin| plugin.enabled && alias == plugin.alias.as_str())
+            .context("Unknown action plugin")?;
+        let id = plugin.id.to_string();
+        let actions = self.actions(request.point_keys.first().map(String::as_str))?;
+        let action = actions
+            .actions
+            .iter()
+            .find(|candidate| candidate.id == request.action_id && !candidate.disabled)
+            .context("Action is unavailable")?;
+        if (action.scope == ActionTargetScope::SingleBillboard && request.point_keys.len() != 1)
+            || (action.scope == ActionTargetScope::Space && !request.point_keys.is_empty())
+        {
+            bail!("Invalid target for action");
+        }
+        let item_keys = request
+            .point_keys
+            .iter()
+            .map(|key| {
+                let item = self.sessions.item(key).context("Unknown action target")?;
+                if !action.when.evaluate(&item.caps, &item.cap_table) {
+                    bail!("Action is unavailable for {key}")
+                }
+                Ok(item
+                    .origins
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(ItemKey::parse(key.clone())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let job_id = crate::token()?;
+        {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .map_err(|_| anyhow!("Job registry unavailable"))?;
+            if jobs.len() >= MAX_ACTION_JOBS {
+                bail!("Too many action jobs")
+            }
+            jobs.insert(job_id.clone(), id.clone());
+        }
+        let result = self
+            .supervisor
+            .call(
+                &id,
+                ACTION_EXECUTE,
+                &ActionExecuteParams {
+                    action_id: action_id.into(),
+                    job_id: job_id.clone(),
+                    item_keys,
+                    current_entries: request.current_entries,
+                    download_directory: request.download_directory,
+                    value: request.value,
+                },
+                RPC_DEADLINE,
+            )
+            .and_then(|call| call.wait::<ActionExecuteResult>(RPC_DEADLINE));
+        let keep = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.state.as_ref())
+            .is_some_and(|state| matches!(state.status, spatial_api::ActionJobStatus::Running));
+        if !keep {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                jobs.remove(&job_id);
+            }
+        }
+        let mut result = result?;
+        let declared: BTreeSet<_> = action
+            .effects
+            .iter()
+            .map(|effect| json!(effect).to_string())
+            .collect();
+        result.effects.retain(|effect| {
+            json!(effect)["kind"]
+                .as_str()
+                .is_some_and(|kind| declared.contains(&json!(kind).to_string()))
+        });
+        if let Some(state) = &result.state {
+            self.sessions.action(json!({
+                "kind": "action_state", "job_id": job_id, "action_id": request.action_id,
+                "point_key": request.point_keys.first(), "state": state,
+            }));
+        }
+        Ok(ActionExecuteResponse {
+            job_id: keep.then_some(job_id),
+            effects: result.effects,
+        })
+    }
+
+    fn action_cancel(&self, job_id: &str) -> Result<()> {
+        let id = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow!("Job registry unavailable"))?
+            .get(job_id)
+            .cloned()
+            .context("Unknown action job")?;
+        self.supervisor
+            .call(
+                &id,
+                ACTION_CANCEL,
+                &ActionCancelParams {
+                    job_id: job_id.into(),
+                },
+                RPC_DEADLINE,
+            )?
+            .wait::<Value>(RPC_DEADLINE)?;
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(job_id);
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SchemaReply {
+    Single(SourceSchema),
+    List(Vec<SourceSchema>),
+    Wrapped(SourcesSchemasResponse),
+}
+
+impl SchemaReply {
+    fn into_vec(self) -> Vec<SourceSchema> {
+        match self {
+            Self::Wrapped(response) => response.schemas,
+            Self::List(schemas) => schemas,
+            Self::Single(schema) => vec![schema],
+        }
+    }
+}
+
+struct InstantDeadline(std::time::Instant);
+impl InstantDeadline {
+    fn new() -> Self {
+        Self(std::time::Instant::now() + RPC_DEADLINE)
+    }
+    fn remaining(&self) -> Duration {
+        self.0.saturating_duration_since(std::time::Instant::now())
+    }
+}
+
+fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
+    plugin
+        .manifest
+        .actions
+        .iter()
+        .map(|action| ActionDescriptor {
+            id: action.id.clone(),
+            plugin_id: plugin.id.to_string(),
+            label: action.label.clone(),
+            section: action.section.clone(),
+            kind: action.kind,
+            scope: action.scope,
+            when: action.when.clone(),
+            effects: action.effects.clone(),
+            dynamic_state: action.dynamic_state,
+            value: None,
+            disabled: false,
+        })
+        .collect()
+}
+
+fn qualify_action(plugin: &Plugin, action: &str) -> String {
+    let prefix = format!("{}::", plugin.alias);
+    if action.starts_with(&prefix) {
+        action.into()
+    } else {
+        format!("{prefix}{action}")
+    }
+}
+
+fn save_copy(path: &Path, directory: &Path) -> Result<String> {
+    let name = path.file_name().context("Media has no filename")?;
+    std::fs::create_dir_all(directory)?;
+    let mut source = crate::transport::open_approved(&path.canonicalize()?)?;
+    if !source.metadata()?.is_file() {
+        bail!("Media is not a regular file")
+    }
+    let mut output = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut source, &mut output)?;
+    let target = directory.join(name);
+    output.persist_noclobber(&target)?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+fn decode_segment(segment: &str) -> Result<String> {
+    let decoded = percent_decode_str(segment).decode_utf8()?;
+    if decoded.is_empty() || decoded.chars().any(char::is_control) {
+        bail!("Invalid URL segment")
+    }
+    Ok(decoded.into_owned())
+}
+
+fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
+    if request.body_length().is_some_and(|size| size > MAX_BODY) {
+        bail!("Request body is too large")
+    }
+    let mut bytes = Vec::new();
+    request
+        .as_reader()
+        .take(MAX_BODY as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BODY {
+        bail!("Request body is too large")
+    }
+    serde_json::from_slice(&bytes).context("Invalid JSON request body")
+}
+
+fn single_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    let mut headers = request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv(name));
+    let first = headers.next()?;
+    headers.next().is_none().then(|| first.value.as_str())
+}
+
+fn foreign_request(request: &Request, listen: SocketAddr) -> Option<(u16, &'static str)> {
+    if request
+        .headers()
+        .iter()
+        .any(|header| header.field.equiv("Origin"))
+    {
+        return Some((403, "Requests from web pages are refused."));
+    }
+    let allowed = [
+        listen.to_string(),
+        format!("127.0.0.1:{}", listen.port()),
+        format!("localhost:{}", listen.port()),
+        format!("[::1]:{}", listen.port()),
+    ];
+    if !single_header(request, "Host").is_some_and(|host| {
+        allowed
+            .iter()
+            .any(|candidate| host.eq_ignore_ascii_case(candidate))
+    }) {
+        return Some((403, "Request Host does not match the server address."));
+    }
+    if matches!(request.method(), Method::Post | Method::Put)
+        && !single_header(request, "Content-Type").is_some_and(|content| {
+            content.split(';').next().is_some_and(|media_type| {
+                media_type.trim().eq_ignore_ascii_case("application/json")
+            })
+        })
+    {
+        return Some((403, "Request bodies must be sent as application/json."));
+    }
+    None
+}
+
+fn error(message: &str) -> Value {
+    json!({"error": message})
+}
+
+fn expired_body(expired: &SessionExpired) -> Value {
+    json!({"kind": "session_expired", "error": "session_expired", "session_id": expired.0, "reason": "Session expired"})
+}
+
+fn content_type(mime: &str) -> Header {
+    Header::from_bytes("Content-Type", mime).expect("valid content type")
+}
+
+fn respond_stream(request: Request, mut stream: impl Read) -> std::io::Result<()> {
+    if *request.http_version() < tiny_http::HTTPVersion(1, 1) {
+        return respond(request, 505, error("Catalog streaming requires HTTP/1.1"));
+    }
+    // tiny_http's standard response buffers small chunks until it reaches 8 KiB.
+    // Write and flush each chunk so a single snapshot or heartbeat arrives promptly.
+    let mut writer = request.into_writer();
+    writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    writer.flush()?;
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let length = stream.read(&mut buffer)?;
+        write!(writer, "{length:x}\r\n")?;
+        writer.write_all(&buffer[..length])?;
+        writer.write_all(b"\r\n")?;
+        writer.flush()?;
+        if length == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn respond(request: Request, status: u16, value: Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&value).expect("serializable HTTP response");
+    let length = bytes.len();
+    request.respond(Response::new(
+        status.into(),
+        vec![content_type("application/json")],
+        Cursor::new(bytes),
+        Some(length),
+        None,
+    ))
+}

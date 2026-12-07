@@ -1,0 +1,919 @@
+//! Stable item identities, per-origin contributions, and fenced enrichment.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use spatial_api::{ControlValues, ProjectionPoint, WebMedia};
+use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
+use spatial_plugin_protocol::{
+    AcceptSelector, ContentStamp, EnrichBatchItem, EnrichItemOutput, EnricherItemState,
+    FacetColumn, FacetSchema, FacetValue, FacetValueKind, ItemKey, LayoutPointOutput,
+    Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy, SourceItem,
+};
+
+pub type Attachments = Vec<(u32, Vec<u8>)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Origin {
+    pub order: usize,
+    pub plugin_id: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Enricher {
+    pub alias: String,
+    pub id: String,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fence {
+    pub request_id: u64,
+    pub gen: String,
+    pub repr_index: usize,
+    pub stamp: Option<ContentStamp>,
+}
+
+#[derive(Debug, Clone)]
+struct Enrichment {
+    fence: Fence,
+    input: Option<Representation>,
+    state: EnricherItemState,
+    attributes: BTreeMap<String, FacetValue>,
+    scores: BTreeMap<String, f32>,
+    representations: Vec<Representation>,
+}
+
+#[derive(Debug)]
+pub struct Item {
+    pub id: u64,
+    pub key: ItemKey,
+    pub item_rev: u64,
+    pub media_rev: u64,
+    pub facet_rev: u64,
+    facet_revisions: BTreeMap<String, u64>,
+    sources: BTreeMap<(Origin, ItemKey), SourceItem>,
+    enrichment: BTreeMap<Enricher, Enrichment>,
+    probe_facets: BTreeMap<String, FacetValue>,
+    probe_reprs: Vec<Representation>,
+}
+
+type Contribution = (Origin, ItemKey);
+
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub roots: Vec<PathBuf>,
+    items: BTreeMap<ItemKey, Item>,
+    ids: BTreeMap<u64, ItemKey>,
+    contributions: BTreeMap<Contribution, ItemKey>,
+    cap_table: Vec<String>,
+    cap_index: BTreeMap<String, u16>,
+    identities: Identities,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Identities(Arc<Mutex<BTreeMap<ItemKey, u64>>>);
+
+impl Identities {
+    fn resolve(&self, key: &ItemKey) -> u64 {
+        let mut ids = self.0.lock().expect("item identities");
+        let next = ids.len() as u64 + 1;
+        *ids.entry(key.clone()).or_insert(next)
+    }
+}
+
+pub fn approved_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    roots
+        .iter()
+        .any(|root| canonical != *root && canonical.starts_with(root))
+        .then_some(canonical)
+}
+
+impl Catalog {
+    pub(crate) fn with_identities(identities: Identities) -> Self {
+        Self {
+            identities,
+            ..Self::default()
+        }
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.items.values().filter(|item| !item.sources.is_empty())
+    }
+
+    pub fn item(&self, id: u64) -> Option<&Item> {
+        self.items
+            .get(self.ids.get(&id)?)
+            .filter(|item| !item.sources.is_empty())
+    }
+
+    pub fn by_key(&self, key: &ItemKey) -> Option<&Item> {
+        self.items.get(key).filter(|item| !item.sources.is_empty())
+    }
+
+    pub fn origins(&self) -> impl Iterator<Item = &Origin> {
+        self.contributions.keys().map(|(origin, _)| origin)
+    }
+
+    pub fn requeue(&mut self, id: u64, enricher: &Enricher, fence: &Fence) {
+        if let Some(item) = self.item_mut(id) {
+            if item.enrichment.get(enricher).is_some_and(|state| {
+                state.fence == *fence && state.state == EnricherItemState::Pending
+            }) {
+                item.enrichment.remove(enricher);
+                self.revision += 1;
+            }
+        }
+    }
+
+    pub fn caps(&self) -> &[String] {
+        &self.cap_table
+    }
+
+    pub fn upsert(&mut self, origin: &Origin, mut source: SourceItem) -> u64 {
+        let local_key = source.item_key.clone();
+        let contribution = (origin.clone(), local_key.clone());
+        let key = source
+            .local_file
+            .take()
+            .and_then(|path| approved_path(Path::new(&path), &self.roots))
+            .map_or_else(
+                || {
+                    let prefix = local_key.as_str().split(':').next().unwrap_or_default();
+                    if origin.plugin_id == crate::core_builtin::LOCAL_FS
+                        || (prefix == origin.alias && prefix != "file" && prefix != "url")
+                    {
+                        return local_key.clone();
+                    }
+                    if prefix == "url"
+                        && self.items.get(&local_key).is_none_or(|item| {
+                            item.sources
+                                .keys()
+                                .all(|(owner, _)| owner.plugin_id == origin.plugin_id)
+                        })
+                    {
+                        return local_key.clone();
+                    }
+                    let namespace = if origin.alias == "file" {
+                        "source-file"
+                    } else {
+                        &origin.alias
+                    };
+                    ItemKey::parse(format!("{namespace}:{local_key}")).expect("nonempty key")
+                },
+                |path| ItemKey::file(&path),
+            );
+        if self
+            .contributions
+            .get(&contribution)
+            .is_some_and(|old| old != &key)
+        {
+            self.remove(origin, &local_key);
+        }
+        self.contributions.insert(contribution.clone(), key.clone());
+        for cap in &source.caps {
+            if !self.cap_index.contains_key(cap) {
+                if let Ok(index) = u16::try_from(self.cap_table.len()) {
+                    self.cap_table.push(cap.clone());
+                    self.cap_index.insert(cap.clone(), index);
+                }
+            }
+        }
+        let item = self.items.entry(key.clone()).or_insert_with(|| {
+            let id = self.identities.resolve(&key);
+            self.ids.insert(id, key.clone());
+            Item {
+                id,
+                key,
+                item_rev: 0,
+                media_rev: 0,
+                facet_rev: 0,
+                facet_revisions: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                enrichment: BTreeMap::new(),
+                probe_facets: BTreeMap::new(),
+                probe_reprs: Vec::new(),
+            }
+        });
+        if item.sources.get(&contribution) != Some(&source) {
+            let old_reprs = item.representation_values();
+            item.sources.insert(contribution, source);
+            item.invalidate_inputs(old_reprs);
+            self.revision += 1;
+        }
+        item.id
+    }
+
+    pub fn remove(&mut self, origin: &Origin, key: &ItemKey) {
+        if let Some(global) = self.contributions.remove(&(origin.clone(), key.clone())) {
+            let item = self.items.get_mut(&global).expect("indexed item");
+            let old_reprs = item.representation_values();
+            item.sources.remove(&(origin.clone(), key.clone()));
+            item.invalidate_inputs(old_reprs);
+            self.revision += 1;
+        }
+    }
+
+    pub fn reconcile(&mut self, origin: &Origin, seen: &BTreeSet<ItemKey>) {
+        let missing: Vec<_> = self
+            .contributions
+            .keys()
+            .filter_map(|(owner, key)| {
+                (owner == origin && !seen.contains(key)).then_some(key.clone())
+            })
+            .collect();
+        for key in missing {
+            self.remove(origin, &key);
+        }
+    }
+
+    pub fn invalidate_streams(&mut self, origin: &Origin) {
+        for item in self.items.values_mut() {
+            let old_reprs = item.representation_values();
+            let mut changed = false;
+            for ((owner, _), source) in &mut item.sources {
+                if owner == origin {
+                    let count = source.representations.len();
+                    source.representations.retain(|repr| !is_stream(repr));
+                    changed |= count != source.representations.len();
+                }
+            }
+            if changed {
+                item.invalidate_inputs(old_reprs);
+                self.revision += 1;
+            }
+        }
+    }
+
+    pub fn probe(
+        &mut self,
+        id: u64,
+        facets: BTreeMap<String, FacetValue>,
+        reprs: Vec<Representation>,
+    ) {
+        if let Some(item) = self.item_mut(id) {
+            if item.probe_facets != facets || item.probe_reprs != reprs {
+                let old_reprs = item.representation_values();
+                item.probe_facets = facets;
+                item.probe_reprs = reprs;
+                item.enrichment.clear();
+                item.bump(old_reprs);
+                self.revision += 1;
+            }
+        }
+    }
+
+    pub fn add_fetched(&mut self, origin: &Origin, key: &ItemKey, repr: Representation) {
+        let contribution = (origin.clone(), key.clone());
+        let Some(global) = self.contributions.get(&contribution) else {
+            return;
+        };
+        let item = self.items.get_mut(global).expect("indexed item");
+        let old_reprs = item.representation_values();
+        let source = item
+            .sources
+            .get_mut(&contribution)
+            .expect("indexed contribution");
+        if !source.representations.contains(&repr) {
+            source.representations.insert(0, repr);
+            item.invalidate_inputs(old_reprs);
+            self.revision += 1;
+        }
+    }
+
+    fn item_mut(&mut self, id: u64) -> Option<&mut Item> {
+        self.items
+            .get_mut(self.ids.get(&id)?)
+            .filter(|item| !item.sources.is_empty())
+    }
+
+    pub fn begin(&mut self, id: u64, enricher: &Enricher, fence: Fence) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        if item
+            .enrichment
+            .get(enricher)
+            .is_some_and(|old| old.fence.gen == fence.gen)
+        {
+            return false;
+        }
+        let old_reprs = item.representation_values();
+        let old_facets = item.facets();
+        let input = item
+            .representations()
+            .get(fence.repr_index)
+            .map(|(_, _, repr)| (*repr).clone());
+        item.enrichment.insert(
+            enricher.clone(),
+            Enrichment {
+                fence,
+                input,
+                state: EnricherItemState::Pending,
+                attributes: BTreeMap::new(),
+                scores: BTreeMap::new(),
+                representations: Vec::new(),
+            },
+        );
+        item.bump_output(old_reprs, old_facets);
+        self.revision += 1;
+        true
+    }
+
+    pub fn settle(&mut self, enricher: &Enricher, output: EnrichItemOutput) -> bool {
+        let Some(item) = self.item_mut(output.item_id) else {
+            return false;
+        };
+        let Some(pending) = item.enrichment.get(enricher) else {
+            return false;
+        };
+        let fence = &pending.fence;
+        if pending.state != EnricherItemState::Pending
+            || fence.request_id != output.request_id
+            || fence.gen != output.gen
+        {
+            return false;
+        }
+        let repr = item
+            .representations()
+            .get(fence.repr_index)
+            .map(|owned| owned.2);
+        let repr = if repr == pending.input.as_ref() {
+            repr
+        } else if let Some(input) = &pending.input {
+            item.representations()
+                .into_iter()
+                .find_map(|(_, _, repr)| (repr == input).then_some(repr))
+        } else {
+            return false;
+        };
+        if pending.input.is_some() && repr.is_none() {
+            return false;
+        }
+        if let (Some(stamp @ ContentStamp::File { .. }), Some(repr)) = (&fence.stamp, repr) {
+            let current = match &repr.access {
+                RepresentationAccess::FilePath { path } => {
+                    crate::core_builtin::file_stamp(Path::new(path)).ok()
+                }
+                _ => None,
+            };
+            if current.as_ref() != Some(stamp) {
+                let old_reprs = item.representation_values();
+                item.invalidate_inputs(old_reprs);
+                self.revision += 1;
+                return false;
+            }
+        }
+        let old_reprs = item.representation_values();
+        let old_facets = item.facets();
+        let entry = item.enrichment.get_mut(enricher).expect("checked fence");
+        entry.state = output.state.unwrap_or(EnricherItemState::Done);
+        if entry.state == EnricherItemState::Done {
+            entry.attributes = output.attributes;
+            entry.scores = output
+                .scores
+                .into_iter()
+                .filter(|(_, score)| score.is_finite())
+                .collect();
+            entry.representations = output.representations;
+        }
+        item.bump_output(old_reprs, old_facets);
+        self.revision += 1;
+        true
+    }
+
+    pub fn withdraw(&mut self, enricher: &Enricher) {
+        for item in self.items.values_mut() {
+            if item.enrichment.contains_key(enricher) {
+                let old_reprs = item.representation_values();
+                let old_facets = item.facets();
+                item.enrichment.remove(enricher);
+                item.bump_output(old_reprs, old_facets);
+                self.revision += 1;
+            }
+        }
+    }
+
+    pub fn point(
+        &self,
+        item: &Item,
+        layout: &LayoutPointOutput,
+        highlight: Option<&str>,
+    ) -> ProjectionPoint {
+        let face = item.face();
+        let (mut path, mut web) = (String::new(), None);
+        if let Some(repr) = face {
+            if let RepresentationAccess::FilePath { path: file } = &repr.access {
+                path = file.clone();
+            }
+        }
+        if item.stream().is_some() {
+            let facets = item.facets();
+            let source = facets
+                .get("std.source_url")
+                .map(FacetValue::as_display_string);
+            web = Some(WebMedia {
+                source_url: source.unwrap_or_default(),
+                streamed: true,
+                links_to: facets
+                    .get("std.links_to")
+                    .map(FacetValue::as_display_string),
+            });
+            if path.is_empty() {
+                path = item.key.to_string();
+            }
+        }
+        let source = item.sources.values().next().expect("live item");
+        let caps = item
+            .sources
+            .values()
+            .flat_map(|source| &source.caps)
+            .filter_map(|cap| self.cap_index.get(cap).copied())
+            .collect::<BTreeSet<_>>();
+        ProjectionPoint {
+            image_id: item.id as usize,
+            point_key: Some(item.key.to_string()),
+            path,
+            position: layout.position,
+            group: layout.group.clone(),
+            width: face.and_then(|r| r.width),
+            height: face.and_then(|r| r.height),
+            media_type: if item.stream().is_some() {
+                source.primary_kind.clone()
+            } else {
+                face.and_then(|r| r.mime.split_once('/'))
+                    .map_or("generic", |(major, _)| major)
+                    .to_owned()
+            },
+            duration_seconds: face.and_then(|r| r.duration_seconds),
+            coordinate_labels: layout.coordinate_labels.clone(),
+            web,
+            score: highlight.and_then(|channel| item.score(channel)),
+            status: source.status,
+            mutable_position: layout.mutable_position,
+            media_rev: item.media_rev,
+            caps: caps.into_iter().collect(),
+            face_label: face.is_none().then(|| {
+                source
+                    .face_label
+                    .clone()
+                    .unwrap_or_else(|| source.primary_kind.clone())
+            }),
+        }
+    }
+}
+
+fn is_stream(repr: &Representation) -> bool {
+    matches!(repr.access, RepresentationAccess::PluginStream { .. })
+}
+
+impl Item {
+    pub fn origins(&self) -> impl Iterator<Item = (&Origin, &ItemKey)> {
+        self.sources.keys().map(|(origin, key)| (origin, key))
+    }
+
+    pub fn capabilities(&self) -> BTreeSet<&String> {
+        self.sources
+            .values()
+            .flat_map(|source| &source.caps)
+            .collect()
+    }
+
+    fn invalidate_inputs(&mut self, old_reprs: Vec<Representation>) {
+        self.enrichment.clear();
+        self.probe_facets.clear();
+        self.probe_reprs.clear();
+        self.bump(old_reprs);
+    }
+
+    fn bump(&mut self, old_reprs: Vec<Representation>) {
+        self.item_rev += 1;
+        self.facet_rev += 1;
+        for key in self.facets().into_keys() {
+            self.facet_revisions.insert(key, self.facet_rev);
+        }
+        self.bump_media(old_reprs);
+    }
+
+    fn bump_output(
+        &mut self,
+        old_reprs: Vec<Representation>,
+        old_facets: BTreeMap<String, FacetValue>,
+    ) {
+        let new_facets = self.facets();
+        if new_facets != old_facets {
+            self.facet_rev += 1;
+            for key in new_facets.keys().chain(old_facets.keys()) {
+                if new_facets.get(key) != old_facets.get(key) {
+                    self.facet_revisions.insert(key.clone(), self.facet_rev);
+                }
+            }
+        }
+        self.bump_media(old_reprs);
+    }
+
+    fn bump_media(&mut self, old_reprs: Vec<Representation>) {
+        if self.media_rev == 0 || old_reprs != self.representation_values() {
+            self.media_rev += 1;
+        }
+    }
+
+    fn ordered_enrichment(&self) -> Vec<(&Enricher, &Enrichment)> {
+        let mut values: Vec<_> = self.enrichment.iter().collect();
+        values.sort_by(|(a, _), (b, _)| {
+            b.priority
+                .cmp(&a.priority)
+                .then(a.alias.cmp(&b.alias))
+                .then(a.id.cmp(&b.id))
+        });
+        values
+    }
+
+    /// Ownership is carried alongside each representation for media RPC routing.
+    pub fn representations(&self) -> Vec<(Option<&Origin>, Option<&ItemKey>, &Representation)> {
+        self.sources
+            .iter()
+            .flat_map(|((origin, key), source)| {
+                source
+                    .representations
+                    .iter()
+                    .map(move |repr| (Some(origin), Some(key), repr))
+            })
+            .chain(self.probe_reprs.iter().map(|repr| (None, None, repr)))
+            .chain(
+                self.ordered_enrichment()
+                    .into_iter()
+                    .flat_map(|(_, state)| {
+                        state.representations.iter().map(|repr| (None, None, repr))
+                    }),
+            )
+            .collect()
+    }
+
+    fn representation_values(&self) -> Vec<Representation> {
+        self.representations()
+            .into_iter()
+            .map(|(_, _, repr)| repr.clone())
+            .collect()
+    }
+
+    pub fn select(&self, selectors: &[AcceptSelector], excluded: &Enricher) -> SelectorMatch {
+        let source_count = self
+            .sources
+            .values()
+            .map(|source| source.representations.len())
+            .sum::<usize>()
+            + self.probe_reprs.len();
+        let mut start = source_count;
+        let excluded_range = self
+            .ordered_enrichment()
+            .into_iter()
+            .find_map(|(owner, state)| {
+                let end = start + state.representations.len();
+                let range = start..end;
+                start = end;
+                (owner == excluded).then_some(range)
+            })
+            .unwrap_or(0..0);
+        let (indices, representations): (Vec<_>, Vec<_>) = self
+            .representation_values()
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !excluded_range.contains(index))
+            .unzip();
+        match match_representations(selectors, &representations) {
+            SelectorMatch::Direct(index) => SelectorMatch::Direct(indices[index]),
+            SelectorMatch::NeedsFetch(index) => SelectorMatch::NeedsFetch(indices[index]),
+            SelectorMatch::None => SelectorMatch::None,
+        }
+    }
+
+    pub fn face(&self) -> Option<&Representation> {
+        let representations = self.representations();
+        [
+            RepresentationRole::Thumbnail,
+            RepresentationRole::Poster,
+            RepresentationRole::Primary,
+        ]
+        .into_iter()
+        .find_map(|role| {
+            representations.iter().find_map(|(_, _, repr)| {
+                (repr.role == role
+                    && (repr.mime.starts_with("image/") || repr.mime.starts_with("video/"))
+                    && !matches!(repr.access, RepresentationAccess::InlineText { .. }))
+                .then_some(*repr)
+            })
+        })
+    }
+
+    pub fn stream(&self) -> Option<(&Origin, &ItemKey, &str)> {
+        self.representations()
+            .into_iter()
+            .find_map(|(origin, key, repr)| {
+                if let RepresentationAccess::PluginStream { handle } = &repr.access {
+                    Some((origin?, key?, handle.as_str()))
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn facets(&self) -> BTreeMap<String, FacetValue> {
+        self.facets_without(None)
+    }
+
+    pub fn facets_without(&self, excluded: Option<&Enricher>) -> BTreeMap<String, FacetValue> {
+        let mut facets = self.probe_facets.clone();
+        for (enricher, output) in self.ordered_enrichment().into_iter().rev() {
+            if excluded == Some(enricher) {
+                continue;
+            }
+            facets.extend(
+                output
+                    .attributes
+                    .iter()
+                    .map(|(key, value)| (qualify(&enricher.alias, key), value.clone())),
+            );
+        }
+        for ((origin, _), source) in self.sources.iter().rev() {
+            facets.extend(
+                source
+                    .facets
+                    .iter()
+                    .map(|(key, value)| (qualify(&origin.alias, key), value.clone())),
+            );
+        }
+        facets
+    }
+
+    pub fn scores(&self) -> impl Iterator<Item = (String, f32)> + '_ {
+        self.enrichment.iter().flat_map(|(enricher, result)| {
+            result
+                .scores
+                .iter()
+                .map(move |(name, score)| (format!("score:{}:{name}", enricher.alias), *score))
+        })
+    }
+
+    pub fn score(&self, channel: &str) -> Option<f32> {
+        self.scores()
+            .find_map(|(name, value)| (name == channel).then_some(value))
+    }
+
+    pub fn score_unavailable(&self, channel: &str) -> String {
+        let alias = channel.split(':').nth(1).unwrap_or_default();
+        let status = self
+            .enrichment
+            .iter()
+            .find(|(enricher, _)| enricher.alias == alias)
+            .map(|(_, result)| &result.state);
+        match status {
+            Some(EnricherItemState::NotApplicable { reason }) => {
+                format!("Not applicable: {reason}")
+            }
+            Some(EnricherItemState::Failed { reason }) => format!("Failed: {reason}"),
+            Some(EnricherItemState::Done) => "No score".into(),
+            Some(EnricherItemState::Pending) | None => "Score pending".into(),
+        }
+    }
+
+    pub fn enrich_input(&self, fence: &Fence, enricher: &Enricher) -> Option<EnrichBatchItem> {
+        let repr = self.representations().get(fence.repr_index)?.2.clone();
+        Some(EnrichBatchItem {
+            item_id: self.id,
+            item_key: self.key.clone(),
+            item_rev: self.item_rev,
+            gen: fence.gen.clone(),
+            repr,
+            facets: self.facets_without(Some(enricher)),
+        })
+    }
+
+    pub fn has_generation(&self, enricher: &Enricher, gen: &str) -> bool {
+        self.enrichment
+            .get(enricher)
+            .is_some_and(|state| state.fence.gen == gen)
+    }
+
+    pub fn facet_revision(&self, key: &str) -> u64 {
+        self.facet_revisions.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn output_state(&self, enricher: &Enricher) -> Option<&EnricherItemState> {
+        self.enrichment.get(enricher).map(|output| &output.state)
+    }
+}
+
+pub fn qualify(alias: &str, key: &str) -> String {
+    if key.starts_with("std.") || key.starts_with(&format!("{alias}.")) {
+        key.to_owned()
+    } else {
+        format!("{alias}.{key}")
+    }
+}
+
+pub fn generation(
+    worker_gen: u64,
+    config_rev: u64,
+    controls: &ControlValues,
+    upstream: &impl Serialize,
+    item_rev: u64,
+) -> String {
+    let bytes = serde_json::to_vec(&(worker_gen, config_rev, controls, upstream, item_rev))
+        .expect("serializable generation inputs");
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn columns(
+    items: &[&Item],
+    schemas: &BTreeMap<String, FacetSchema>,
+) -> (Vec<FacetColumn>, Attachments) {
+    let rows: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let mut row = item.facets();
+            row.extend(
+                item.scores()
+                    .map(|(key, score)| (key, FacetValue::Float(score.into()))),
+            );
+            row
+        })
+        .collect();
+    let mut result = Vec::new();
+    let mut attachments = Vec::new();
+    let keys: BTreeSet<_> = rows
+        .iter()
+        .flat_map(|row| row.keys())
+        .chain(schemas.keys())
+        .collect();
+    for key in keys {
+        let schema = schemas.get(key);
+        let display_name = schema.map_or_else(|| key.clone(), |schema| schema.display_name.clone());
+        let values: Vec<_> = rows.iter().map(|row| row.get(key)).collect();
+        let numeric = schema.is_some_and(|schema| schema.kind == FacetValueKind::Numeric)
+            || (schema.is_none()
+                && values
+                    .iter()
+                    .flatten()
+                    .all(|value| matches!(value, FacetValue::Float(_) | FacetValue::Int(_))));
+        let attachment_id = attachments.len() as u32;
+        let len = values.len();
+        if numeric {
+            let data = values
+                .into_iter()
+                .flat_map(|value| {
+                    match value {
+                        Some(FacetValue::Int(value)) => *value as f32,
+                        Some(FacetValue::Float(value)) if (*value as f32).is_finite() => {
+                            *value as f32
+                        }
+                        _ => f32::NAN,
+                    }
+                    .to_le_bytes()
+                })
+                .collect();
+            attachments.push((attachment_id, data));
+            result.push(FacetColumn::NumericF32 {
+                key: key.clone(),
+                display_name,
+                attachment_id,
+                len,
+            });
+        } else {
+            let mut codebook = BTreeMap::new();
+            let mut dict = Vec::new();
+            let null_code = u32::MAX;
+            let codes: Vec<_> = values
+                .into_iter()
+                .map(|value| {
+                    value.map_or(null_code, |value| {
+                        let label = value.as_display_string();
+                        *codebook.entry(label.clone()).or_insert_with(|| {
+                            dict.push(label);
+                            dict.len() as u32 - 1
+                        })
+                    })
+                })
+                .collect();
+            if len <= 32 {
+                result.push(FacetColumn::CategoricalInline {
+                    key: key.clone(),
+                    display_name,
+                    dict,
+                    codes,
+                    null_code,
+                });
+            } else {
+                attachments.push((
+                    attachment_id,
+                    codes.into_iter().flat_map(u32::to_le_bytes).collect(),
+                ));
+                result.push(FacetColumn::Categorical {
+                    key: key.clone(),
+                    display_name,
+                    dict,
+                    codes_attachment_id: attachment_id,
+                    null_code,
+                    len,
+                });
+            }
+        }
+    }
+    (result, attachments)
+}
+
+#[derive(Debug, Default)]
+pub struct ScoreBindings {
+    pub highlight: Option<String>,
+    pub filters: BTreeMap<String, ScoreFilter>,
+    pub place: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScoreFilter {
+    Threshold(f32),
+    Top(usize),
+}
+
+impl ScoreBindings {
+    pub fn filter(&self, items: &[&Item]) -> BTreeMap<u64, String> {
+        let mut failures = BTreeMap::new();
+        for item in items {
+            if let Some(channel) = self
+                .filters
+                .keys()
+                .find(|channel| item.score(channel).is_none())
+            {
+                failures.insert(item.id, item.score_unavailable(channel));
+            }
+        }
+        for (channel, filter) in &self.filters {
+            match filter {
+                ScoreFilter::Threshold(min) => {
+                    for item in items
+                        .iter()
+                        .filter(|item| item.score(channel).is_some_and(|score| score < *min))
+                    {
+                        failures
+                            .entry(item.id)
+                            .or_insert_with(|| "Below score threshold".into());
+                    }
+                }
+                ScoreFilter::Top(k) => {
+                    let mut scored: Vec<_> = items
+                        .iter()
+                        .filter_map(|item| Some((item.score(channel)?, item.id)))
+                        .collect();
+                    scored.sort_by(|(score_a, id_a), (score_b, id_b)| {
+                        score_b.total_cmp(score_a).then(id_a.cmp(id_b))
+                    });
+                    for (_, id) in scored.into_iter().skip(*k) {
+                        failures
+                            .entry(id)
+                            .or_insert_with(|| "Outside top scores".into());
+                    }
+                }
+            }
+        }
+        failures
+    }
+
+    pub fn axis_channel(&self, policy: ScoreAxisPolicy) -> Option<String> {
+        (policy == ScoreAxisPolicy::Axis)
+            .then(|| self.place.clone())
+            .flatten()
+    }
+
+    pub fn place(&self, item: &Item, point: &mut LayoutPointOutput, policy: ScoreAxisPolicy) {
+        if policy == ScoreAxisPolicy::ZOverride {
+            if let Some(score) = self
+                .place
+                .as_deref()
+                .and_then(|channel| item.score(channel))
+            {
+                point.position[2] = score;
+                point.mutable_position = true;
+            }
+        }
+    }
+}
+
+pub fn dock_point(id: u64, reason: &str, index: u32) -> LayoutPointOutput {
+    LayoutPointOutput {
+        item_id: id,
+        position: [index as f32, -2.0, 0.0],
+        group: Some(spatial_api::PointGroup {
+            key: format!("__unmapped:{reason}"),
+            index: [index, 0, 0],
+            offset: [0.0; 3],
+        }),
+        coordinate_labels: [Some(reason.to_owned()), None, None],
+        mutable_position: false,
+    }
+}

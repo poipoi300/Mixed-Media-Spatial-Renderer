@@ -1,0 +1,265 @@
+//! Builds the Schema v2 panel and resolves the effective submit scope.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Value};
+use spatial_api::{
+    structural_revision, ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget,
+    PluginStatus, WidgetAccent,
+};
+use spatial_plugin_protocol::panel_ast::{
+    compose_plugin_sections, PluginSectionInput, PluginSectionStatus,
+};
+use spatial_plugin_protocol::{LayoutProjectResult, PanelAstError, PluginAlias, ScoreAxisPolicy};
+
+use crate::core_builtin::{grid_section, GRID};
+
+pub const LAYOUT: &str = "__layout";
+pub const UNMAPPED: &str = "__unmapped";
+pub const HIGHLIGHT: &str = "__score_highlight";
+pub const PLACE: &str = "__score_place";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub section: String,
+    pub message: String,
+    pub clear_drafts: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Panel {
+    pub typed: ControlPanel,
+    raw_sections: Vec<Value>,
+}
+
+impl Panel {
+    pub fn wire(&self) -> Value {
+        let mut panel = serde_json::to_value(&self.typed).expect("serializable panel");
+        panel["widgets"][0]["sections"] = Value::Array(self.raw_sections.clone());
+        panel
+    }
+
+    pub fn submit_scope(&self, activated: &str) -> Option<(&str, BTreeSet<String>)> {
+        let [ControlWidget::Sections { sections, .. }] = &self.typed.widgets[..] else {
+            return None;
+        };
+        for section in sections {
+            let section_panel = ControlPanel {
+                widgets: vec![ControlWidget::Sections {
+                    id: String::new(),
+                    sections: vec![section.clone()],
+                }],
+                ..Default::default()
+            };
+            if section_panel
+                .walk()
+                .iter()
+                .any(|(widget, _)| widget.id() == activated)
+            {
+                let values = section_panel
+                    .walk_with_scope()
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let id = entry.widget.id();
+                        (id == activated || entry.submit_action == Some(activated))
+                            .then(|| entry.widget.value().map(|_| id.to_owned()))
+                            .flatten()
+                    })
+                    .collect();
+                return Some((&section.id, values));
+            }
+        }
+        None
+    }
+}
+
+pub struct PanelInput<'a> {
+    pub layouts: &'a BTreeMap<String, String>,
+    pub active_layout: &'a str,
+    pub frame: &'a LayoutProjectResult,
+    pub score_policy: ScoreAxisPolicy,
+    pub scores: &'a BTreeSet<String>,
+    pub values: &'a ControlValues,
+    pub plugins: Vec<PluginSectionInput>,
+    pub rejection: Option<&'a Rejection>,
+}
+
+pub fn text_value<'a>(values: &'a ControlValues, id: &str, default: &'a str) -> &'a str {
+    match values.get(id) {
+        Some(ControlValue::Text(value)) => value,
+        _ => default,
+    }
+}
+
+pub fn filter_id(channel: &str) -> String {
+    format!("__filter:{channel}")
+}
+
+pub fn filter_value_id(channel: &str) -> String {
+    format!("__filter_value:{channel}")
+}
+
+fn option(value: &str, label: &str) -> Value {
+    json!({"value": value, "label": label})
+}
+
+fn select(id: &str, label: &str, value: &str, options: Vec<Value>, persist: &str) -> Value {
+    json!({"kind": "select", "id": id, "label": label, "value": value, "options": options,
+          "submits": true, "persist": persist})
+}
+
+pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
+    let host = json!({
+        "id": "__view", "label": "View", "children": [
+            select(LAYOUT, "Layout", input.active_layout, input.layouts.iter().map(|(id, label)| option(id, label)).collect(), "view"),
+            select(UNMAPPED, "Unmapped items", text_value(input.values, UNMAPPED, "dock"),
+                   vec![option("dock", "Dock"), option("hide", "Hide")], "view")
+        ]
+    });
+    let mut host_sections = vec![host];
+    if input.active_layout == GRID {
+        host_sections.push(grid_section(input.values));
+    }
+    if !input.scores.is_empty() {
+        let options: Vec<_> = std::iter::once(option("", "None"))
+            .chain(input.scores.iter().map(|channel| option(channel, channel)))
+            .collect();
+        let mut place = select(
+            PLACE,
+            "Place",
+            text_value(input.values, PLACE, ""),
+            options.clone(),
+            "view",
+        );
+        if input.score_policy == ScoreAxisPolicy::Unsupported {
+            place["disabled"] = json!(true);
+            place["detail"] = json!("This layout does not support score placement");
+        }
+        let mut controls = vec![
+            select(
+                HIGHLIGHT,
+                "Highlight",
+                text_value(input.values, HIGHLIGHT, ""),
+                options,
+                "view",
+            ),
+            place,
+        ];
+        for channel in input.scores {
+            let id = filter_id(channel);
+            let setting = text_value(input.values, &id, "");
+            controls.push(select(
+                &id,
+                channel,
+                setting,
+                vec![
+                    option("", "No filter"),
+                    option("threshold", "Minimum score"),
+                    option("top", "Top items"),
+                ],
+                "view",
+            ));
+            if !setting.is_empty() {
+                let (label, min, max, step, default) = if setting == "top" {
+                    ("Top items", 1.0, 100_000.0, 1.0, 100.0)
+                } else {
+                    ("Minimum score", -100.0, 100.0, 0.01, 0.0)
+                };
+                let id = filter_value_id(channel);
+                controls.push(json!({
+                    "kind": "slider", "id": id, "label": label, "minimum": min, "maximum": max,
+                    "step": step, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
+                    "submits": true, "persist": "view"
+                }));
+            }
+        }
+        host_sections.push(json!({"id": "__scores", "label": "Scores", "children": controls}));
+    }
+    for plugin in &mut input.plugins {
+        plugin.submit_rejection = input
+            .rejection
+            .filter(|reason| reason.section.starts_with(&format!("{}::", plugin.alias)))
+            .map(|reason| (reason.section.clone(), reason.message.clone()));
+    }
+    if let Some(reason) = input.rejection {
+        if let Some(section) = host_sections
+            .iter_mut()
+            .find(|section| section["id"] == reason.section)
+        {
+            section["error"] = json!(reason.message);
+        }
+    }
+    let host_typed = serde_json::from_value::<Vec<ControlSection>>(json!(host_sections))
+        .map_err(|error| PanelAstError::Deserialize(error.to_string()))?;
+    let mut composed = compose_plugin_sections(
+        "Catalog".into(),
+        input.frame.summary.clone(),
+        input.frame.layout_hint,
+        input.frame.stats.clone(),
+        vec![ControlWidget::Sections {
+            id: "__host_panel".into(),
+            sections: host_typed,
+        }],
+        input.plugins,
+        None,
+        input
+            .rejection
+            .is_some_and(|rejection| rejection.clear_drafts),
+    )?;
+    host_sections.append(&mut composed.raw_sections_json);
+    let sections = serde_json::from_value(Value::Array(host_sections.clone()))
+        .map_err(|error| PanelAstError::Deserialize(error.to_string()))?;
+    composed.panel.widgets = vec![ControlWidget::Sections {
+        id: "__host_panel".into(),
+        sections,
+    }];
+    composed.panel.revision = structural_revision(&composed.panel.widgets);
+    // Unknown widget kinds survive in the wire AST and also participate in the structure key.
+    use sha2::{Digest, Sha256};
+    let structure = serde_json::to_vec(&structure(&host_sections)).expect("serializable structure");
+    let digest = Sha256::digest(structure);
+    composed.panel.revision ^= u64::from_le_bytes(digest[..8].try_into().expect("eight bytes"));
+    Ok(Panel {
+        typed: composed.panel,
+        raw_sections: host_sections,
+    })
+}
+
+fn structure(widgets: &[Value]) -> Vec<Value> {
+    widgets
+        .iter()
+        .map(|widget| {
+            json!([
+                widget["kind"],
+                widget["id"],
+                widget["children"]
+                    .as_array()
+                    .map(|children| structure(children)),
+                widget
+                    .get("header_widget")
+                    .map(|header| structure(std::slice::from_ref(header))),
+            ])
+        })
+        .collect()
+}
+
+pub fn status(
+    alias: &PluginAlias,
+    state: PluginStatus,
+    message: Option<&str>,
+) -> Option<PluginSectionStatus> {
+    let (badge, accent) = match state {
+        PluginStatus::Starting | PluginStatus::Building => ("Starting", WidgetAccent::Hardware),
+        PluginStatus::Crashed | PluginStatus::Error => ("Error", WidgetAccent::Red),
+        _ => return None,
+    };
+    Some(PluginSectionStatus {
+        badge: badge.into(),
+        accent,
+        info_label: "Plugin status".into(),
+        info_value: message.map_or_else(
+            || format!("{alias} is {}", badge.to_ascii_lowercase()),
+            str::to_owned,
+        ),
+    })
+}
