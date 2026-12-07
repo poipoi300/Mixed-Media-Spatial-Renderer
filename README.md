@@ -40,36 +40,31 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
 
 ## Quick start
 
-`shape_api` is a small reference server included in this workspace. It
-arranges every image and video under the folders you pick into a sphere, cube,
-ring or spiral. Start it, then point the viewer at it:
+`spatial_host` is the unified plugin host included in this workspace. Build the
+host and bundled official plugins (`shapes`, `dimensions`, `url-catalog`, and
+`embeddings`), start `spatial_host` writing a private launch token file, and
+connect the viewer with `--api-token-file`:
 
 ```sh
-cargo run --release -p shape_api -- --port 8766
-cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
+cargo build --release -p spatial_host -p spatial-plugin-shapes -p spatial-plugin-dimensions -p spatial-plugin-url-catalog -p spatial-plugin-embeddings
+cargo run --release -p spatial_host -- --port 8766 --plugins-dir plugins --write-token-file /tmp/spatial.token
+cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766 --api-token-file /tmp/spatial.token
 ```
 
 On first launch the scene is empty. Press `Escape`, open **Settings >
-Catalog options**, and add one or more folders, URL catalogs, or both. The
-viewer remembers them and reloads them on the next launch. The options stay
-editable while a catalog loads: loading again replaces the running load, and
-**Stop loading** gives it up and keeps what already arrived.
+Catalog options**, and add one or more local folders or dynamic plugin sources.
+Open **Plugins** in the pause menu to inspect, enable, disable, configure, view
+logs for, install, update, uninstall, or roll back plugins. Even with every
+bundled plugin disabled, local folders open in the built-in `core.grid` layout.
 
 ### Embedding layouts
 
-With a media-index v1 daemon running on Unix, start the embedding server and
-connect the viewer as above.
-
-```sh
-cargo run --locked --release -p embedding_api -- --port 8766
-```
-
-The socket defaults to `MEDIA_INDEX_SOCKET` or
-`$XDG_RUNTIME_DIR/media-index.sock`. Pass `--socket <PATH>` to override it.
-The server indexes the selected folders in batches and shows partial
-catalogs as files become available. Use the panel to choose PCA, text or
-mixed axes, and to highlight or filter search results or place a query
-marker. The embedding server works with local folders.
+With a `media-index` daemon (protocol v2 binary streaming or v1 fallback)
+available on Unix, enable the bundled `builtin:embeddings` plugin in the
+**Plugins** panel and configure its socket path or daemon command there. The
+socket defaults to `MEDIA_INDEX_SOCKET` or `$XDG_RUNTIME_DIR/media-index.sock`.
+Use the control panel to choose PCA, Pick PCs, or Text Axes, and to highlight,
+filter, or place semantic search results across compatible layouts.
 
 ### URL catalogs
 
@@ -95,12 +90,13 @@ catalog keeps its own options:
 
 Pages and videos load with your browser's cookies, so sites you are signed in
 to show what they show you. The default is the
-[Zen browser](https://zen-browser.app/), a Firefox fork; pass
-`--cookies-from-browser firefox` to `shape_api` for Firefox, or any browser
-yt-dlp's `--cookies-from-browser` takes. Cookies only go to the
-site they belong to, and the crawl skips links that look like they sign you
-out or delete something. `shape_api` opens URL catalogs as nested **Folders**:
-one per catalog, page and linked page.
+[Zen browser](https://zen-browser.app/), a Firefox fork; configure the browser
+name in `builtin:url-catalog` settings for Firefox or any browser yt-dlp's
+`--cookies-from-browser` accepts. Cookies stay isolated inside `url-catalog`
+and only go to the site they belong to, and the crawl skips links that look like
+they sign you out or delete something. URL catalogs emit `std.hierarchy` facets
+so `builtin:shapes` **Folders** and `builtin:dimensions` group items by catalog,
+page, and linked page.
 
 Pages often show the pages they link to as tiles: a thumbnail, often with a
 clip that plays on hover, as on video sites and galleries. Each tile becomes
@@ -242,23 +238,26 @@ descriptions.
 
 ## Writing a server
 
-A server implements three endpoints: `GET /health`, `POST /catalog/stream`
-and `POST /projection`. It keeps no per-client state; every request carries
-all control values. [docs/api.md](docs/api.md) describes the contract, and
-[`crates/shape_api`](crates/shape_api) is a complete implementation in under
-2,000 lines, tests included. The wire types live in
-[`crates/spatial_api`](crates/spatial_api) and can be reused from Rust.
+A backend serves `GET /health`, `POST /catalog/stream`, `POST /projection`, and
+optional plugin/source/action endpoints. [docs/api.md](docs/api.md) describes
+the contract, and [`crates/spatial_host`](crates/spatial_host) implements the
+unified plugin host. The wire types live in [`crates/spatial_api`](crates/spatial_api)
+and [`crates/spatial_plugin_protocol`](crates/spatial_plugin_protocol).
 
 ## Workspace layout
 
-| Crate | Purpose |
+| Crate / Directory | Purpose |
 |---|---|
 | `spatial_viewer` | The viewer binary: rendering, decoding, video, input |
-| `spatial_viewer_ui` | Panels, menus and the server-described control renderer |
-| `spatial_api` | HTTP client and wire schema shared by viewer and servers |
+| `spatial_viewer_ui` | Panels, menus, dynamic sources, Plugins UI, Schema v2 controls |
+| `spatial_api` | HTTP client and wire schema shared by viewer and host |
+| `spatial_plugin_protocol` | Framed JSON-RPC + binary IPC, manifests, lockfiles, panel AST |
+| `spatial_host` | Unified Rust plugin host, catalog, composer, package manager |
+| `spatial_sdk` | Rust plugin SDK |
+| `spatial_luau_worker` | Sandboxed Luau plugin runtime (`spatial_host --lua-worker`) |
 | `spatial_geometry` | Engine-free geometry helpers |
-| `shape_api` | Reference server |
-| `embedding_api` | Embedding layout and search server |
+| `plugins/{shapes,dimensions,url-catalog,embeddings}` | Bundled, individually disableable official plugins |
+| `sdk/{python,go,conformance}` | Zero-dependency Python/Go SDKs and shared conformance suite |
 
 `tests/performance` holds a harness that runs several viewer processes
 against synthetic catalogs and compares frame-time statistics to a baseline.

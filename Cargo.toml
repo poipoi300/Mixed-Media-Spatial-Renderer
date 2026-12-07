@@ -12,8 +12,6 @@ members = [
     "crates/spatial_theme",
     "crates/spatial_viewer_ui",
     "crates/spatial_viewer",
-    "crates/shape_api",
-    "crates/embedding_api",
     "crates/url_catalog",
     "crates/desktop_windows",
     "plugins/embeddings",

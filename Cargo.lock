@@ -2754,17 +2754,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
-name = "embedding_api"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "spatial_api",
- "spatial_pca",
- "tiny_http",
-]
-
-[[package]]
 name = "encase"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6039,18 +6028,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "shape_api"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "serde_json",
- "spatial_api",
- "tiny_http",
- "url_catalog",
 ]
 
 [[package]]
