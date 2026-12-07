@@ -886,6 +886,8 @@ pub enum ViewerUiButton {
     PluginRollbackCancel,
     PluginPlanApprove,
     PluginPlanCancel,
+    /// Another page of the approval view's nodes.
+    PluginPlanPage(Step),
     PluginInstallDismiss,
     PluginUninstall(usize),
 }
@@ -1017,6 +1019,7 @@ pub enum ViewerUiPanel {
     PluginRollbackPrompt,
     PluginPlan,
     PluginPlanNode(usize),
+    PluginPlanPager,
     PluginInstallProgress,
     Notices,
 }

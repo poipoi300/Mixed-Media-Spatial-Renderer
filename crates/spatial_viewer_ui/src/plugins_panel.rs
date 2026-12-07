@@ -43,7 +43,7 @@ const LOG_LINE_CHARS: usize = 96;
 /// How often an open log asks the host for new lines.
 const LOG_REFRESH_SECONDS: f64 = 2.0;
 const DETAIL_VALUE_CHARS: usize = 36;
-/// Plan nodes the approval view has room for; the rest are counted below them.
+/// Plan nodes one page of the approval view holds; the pager reaches the rest.
 pub const PLAN_ROWS: usize = 6;
 /// Install log lines shown, newest last.
 const INSTALL_LINES_SHOWN: usize = 10;
@@ -200,9 +200,58 @@ pub struct PlanReview {
     pub arrangement_loss: Option<String>,
     /// The host is still working out what the plan changes.
     pub previewing: bool,
+    /// The page of nodes on show, which is clamped to the pages there are.
+    page: usize,
 }
 
 impl PlanReview {
+    /// How many pages of [`PLAN_ROWS`] nodes the plan has.
+    pub fn page_count(&self) -> usize {
+        self.response.nodes.len().div_ceil(PLAN_ROWS).max(1)
+    }
+
+    /// The page on show, counting from zero.
+    pub fn page(&self) -> usize {
+        self.page.min(self.page_count() - 1)
+    }
+
+    /// Where the page on show starts in the plan's nodes.
+    pub fn first_index(&self) -> usize {
+        self.page() * PLAN_ROWS
+    }
+
+    /// The nodes on the page on show.
+    pub fn page_nodes(&self) -> &[PluginInstallPlanNode] {
+        let nodes = &self.response.nodes;
+        let first = self.first_index();
+        &nodes[first..nodes.len().min(first + PLAN_ROWS)]
+    }
+
+    /// Moves to the next or previous page, staying within the plan.
+    pub fn step_page(&mut self, step: Step) {
+        self.page = match step {
+            Step::Higher => (self.page() + 1).min(self.page_count() - 1),
+            Step::Lower => self.page().saturating_sub(1),
+        };
+    }
+
+    /// Which nodes are on show out of how many, or nothing when one page
+    /// holds them all.
+    pub fn paging_text(&self) -> String {
+        if self.page_count() == 1 {
+            return String::new();
+        }
+        let first = self.first_index();
+        format!(
+            "Showing {}\u{2013}{} of {} plugins \u{b7} Page {} / {}",
+            first + 1,
+            first + self.page_nodes().len(),
+            self.response.nodes.len(),
+            self.page() + 1,
+            self.page_count()
+        )
+    }
+
     /// Whether the plan can be approved: it changes something, nothing blocks
     /// it, and the arrangement check is back.
     pub fn approvable(&self) -> bool {
@@ -291,10 +340,7 @@ pub fn node_title(node: &PluginInstallPlanNode) -> String {
     } else {
         &node.name
     };
-    truncated(
-        &format!("{name}  {}", node_version_text(node)),
-        PLAN_LINE_CHARS,
-    )
+    format!("{name}  {}", node_version_text(node))
 }
 
 /// A node's id, runtime, commit and how its contents are verified. The
@@ -314,7 +360,19 @@ pub fn node_meta(node: &PluginInstallPlanNode) -> String {
     if node.os_trusted {
         parts.push("runs with your user privileges".to_owned());
     }
-    truncated(&parts.join(" · "), PLAN_LINE_CHARS)
+    parts.join(" · ")
+}
+
+/// `heading` over `permissions`, one per line and whole: approving grants
+/// every one of them, so none is cut short.
+fn permission_lines(heading: &str, permissions: &[String]) -> String {
+    let mut lines = vec![format!("{heading} ({}):", permissions.len())];
+    lines.extend(
+        permissions
+            .iter()
+            .map(|permission| format!("- {permission}")),
+    );
+    lines.join("\n")
 }
 
 /// Every permission a node asks for.
@@ -322,10 +380,7 @@ pub fn node_permissions(node: &PluginInstallPlanNode) -> String {
     if node.permissions.is_empty() {
         return "Asks for no permissions.".to_owned();
     }
-    truncated(
-        &format!("Permissions: {}", node.permissions.join(", ")),
-        PLAN_LINE_CHARS,
-    )
+    permission_lines("Permissions", &node.permissions)
 }
 
 /// The permissions an update adds, for highlighting.
@@ -333,10 +388,7 @@ pub fn node_added_permissions(node: &PluginInstallPlanNode) -> String {
     if node.added_permissions.is_empty() {
         return String::new();
     }
-    truncated(
-        &format!("New in this update: {}", node.added_permissions.join(", ")),
-        PLAN_LINE_CHARS,
-    )
+    permission_lines("New in this update", &node.added_permissions)
 }
 
 /// The progress of an install the host is streaming.
@@ -916,6 +968,7 @@ impl PluginsPanel {
             response,
             arrangement_loss: None,
             previewing,
+            page: 0,
         });
     }
 
@@ -947,6 +1000,13 @@ impl PluginsPanel {
         self.requests.push_back(PluginsRequest::Install {
             plan_id: plan.response.plan_id,
         });
+    }
+
+    /// Shows another page of the plan's nodes.
+    pub fn step_plan_page(&mut self, step: Step) {
+        if let Some(plan) = &mut self.plan {
+            plan.step_page(step);
+        }
     }
 
     pub fn cancel_plan(&mut self) {
@@ -1602,36 +1662,42 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                     MenuText::body(MenuInk::PRIMARY),
                     ViewerUiText::PluginPlanNodeTitle(node_index),
                 ));
+                // Nothing here is clipped: a long line wraps, so a node's
+                // permissions are all there to read.
                 node.spawn((
                     Text::default(),
                     MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
-                    Node {
-                        overflow: Overflow::clip_x(),
-                        ..default()
-                    },
                     ViewerUiText::PluginPlanNodeMeta(node_index),
                 ));
                 node.spawn((
                     Text::default(),
                     MenuText::new(TextRole::Mono, MenuInk::MUTED),
-                    Node {
-                        overflow: Overflow::clip_x(),
-                        ..default()
-                    },
                     ViewerUiText::PluginPlanNodePermissions(node_index),
                 ));
                 node.spawn((
                     Text::default(),
                     MenuText::new(TextRole::Mono, MenuInk::Highlight),
-                    Node {
-                        overflow: Overflow::clip_x(),
-                        ..default()
-                    },
                     ViewerUiText::PluginPlanNodeAdded(node_index),
                 ));
             });
         }
-        spawn_menu_text(plan, ViewerUiText::PluginPlanMore, MenuInk::MUTED);
+        plan.spawn((
+            Node {
+                column_gap: Val::Px(6.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ViewerUiPanel::PluginPlanPager,
+        ))
+        .with_children(|pager| {
+            spawn_plugin_key(
+                pager,
+                ViewerUiButton::PluginPlanPage(Step::Lower),
+                "Previous",
+            );
+            spawn_plugin_key(pager, ViewerUiButton::PluginPlanPage(Step::Higher), "Next");
+            spawn_menu_text(pager, ViewerUiText::PluginPlanMore, MenuInk::MUTED);
+        });
         spawn_menu_text(plan, ViewerUiText::PluginPlanDisclosure, MenuInk::Highlight);
         spawn_menu_text(plan, ViewerUiText::PluginPlanPreflight, MenuInk::Error);
         spawn_menu_text(plan, ViewerUiText::PluginPlanLoss, MenuInk::Highlight);
@@ -1892,6 +1958,7 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginRollbackCancel => panel.cancel_rollback(),
             ViewerUiButton::PluginPlanApprove => panel.approve_plan(),
             ViewerUiButton::PluginPlanCancel => panel.cancel_plan(),
+            ViewerUiButton::PluginPlanPage(step) => panel.step_plan_page(step),
             ViewerUiButton::PluginInstallDismiss => panel.dismiss_install(),
             ViewerUiButton::PluginUninstall(index) => panel.begin_uninstall(index),
             _ => {}
@@ -2026,9 +2093,7 @@ pub fn update_plugins_text(
                 **text = panel
                     .plan
                     .as_ref()
-                    .map(|plan| plan.response.nodes.len().saturating_sub(PLAN_ROWS))
-                    .filter(|hidden| *hidden > 0)
-                    .map(|hidden| format!("+{hidden} more not shown"))
+                    .map(PlanReview::paging_text)
                     .unwrap_or_default();
             }
             ViewerUiText::PluginPlanNodeTitle(index) => {
@@ -2115,7 +2180,8 @@ pub fn update_plugins_text(
 }
 
 fn plan_node(panel: &PluginsPanel, index: usize) -> Option<&PluginInstallPlanNode> {
-    panel.plan.as_ref()?.response.nodes.get(index)
+    let plan = panel.plan.as_ref()?;
+    plan.page_nodes().get(index)
 }
 
 /// Colors each row's status badge by its plugin's status.
@@ -2192,6 +2258,14 @@ pub fn update_plugins_panels(
             ViewerUiPanel::PluginPlan => node.display = display_if(panel.plan.is_some()),
             ViewerUiPanel::PluginPlanNode(index) => {
                 node.display = display_if(plan_node(&panel, index).is_some());
+            }
+            ViewerUiPanel::PluginPlanPager => {
+                node.display = display_if(
+                    panel
+                        .plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.page_count() > 1),
+                );
             }
             ViewerUiPanel::PluginInstallProgress => {
                 node.display = display_if(panel.install.is_some());
@@ -2323,6 +2397,17 @@ pub fn update_plugins_button_colors(
                 }
             }
             ViewerUiButton::PluginPlanCancel => set_button_color(color, false, interaction),
+            ViewerUiButton::PluginPlanPage(step) => {
+                let can_step = panel.plan.as_ref().is_some_and(|plan| match step {
+                    Step::Lower => plan.page() > 0,
+                    Step::Higher => plan.page() + 1 < plan.page_count(),
+                });
+                if can_step {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
             ViewerUiButton::PluginInstallDismiss => {
                 if panel
                     .install
@@ -2940,12 +3025,12 @@ mod tests {
         assert!(!node_meta(&sandboxed).contains("user privileges"));
         assert_eq!(
             node_permissions(&updated),
-            "Permissions: network:example.com"
+            "Permissions (1):\n- network:example.com"
         );
         assert_eq!(node_permissions(&sandboxed), "Asks for no permissions.");
         assert_eq!(
             node_added_permissions(&updated),
-            "New in this update: network:example.com"
+            "New in this update (1):\n- network:example.com"
         );
         assert_eq!(node_added_permissions(&sandboxed), "");
         assert_eq!(review.disclosure(), OS_TRUST_DISCLOSURE);
@@ -2967,6 +3052,67 @@ mod tests {
         assert!(review
             .summary()
             .starts_with("2 plugins to install or update (1 update)"));
+    }
+
+    #[test]
+    fn every_node_and_every_whole_permission_of_a_long_plan_can_be_inspected() {
+        let long = |n: usize| format!("network:{}.example.com/{}", "sub".repeat(40), n);
+        let nodes: Vec<PluginInstallPlanNode> = (0..10)
+            .map(|index| {
+                let mut node = node(&format!("github.com/o/app{index}"), "1.0.0");
+                node.permissions = (0..4).map(|n| long(index * 10 + n)).collect();
+                node.added_permissions = vec![long(index * 10 + 100), long(index * 10 + 101)];
+                node
+            })
+            .collect();
+        let mut panel = ready(vec![]);
+        panel.show_plan(plan(nodes.clone()));
+
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let review = panel.plan().unwrap();
+            pages += 1;
+            assert_eq!(review.page_count(), 2);
+            assert!(review.page_nodes().len() <= PLAN_ROWS);
+            let first = review.first_index();
+            assert!(review.paging_text().contains(&format!(
+                "Showing {}\u{2013}{} of 10 plugins",
+                first + 1,
+                first + review.page_nodes().len()
+            )));
+            assert!(review
+                .paging_text()
+                .ends_with(&format!("Page {} / 2", review.page() + 1)));
+            for node in review.page_nodes() {
+                let permissions = node_permissions(node);
+                let added = node_added_permissions(node);
+                for permission in &node.permissions {
+                    assert!(permissions.contains(permission.as_str()), "{permissions}");
+                }
+                for permission in &node.added_permissions {
+                    assert!(added.contains(permission.as_str()), "{added}");
+                }
+                assert!(!permissions.contains('\u{2026}') && !added.contains('\u{2026}'));
+                seen.push(node.id.clone());
+            }
+            if review.page() + 1 == review.page_count() {
+                break;
+            }
+            panel.step_plan_page(Step::Higher);
+        }
+        assert_eq!(pages, 2);
+        let expected: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
+        assert_eq!(seen, expected, "every node is on some page, once");
+
+        // Stepping stays inside the plan, and one page needs no pager.
+        panel.step_plan_page(Step::Higher);
+        assert_eq!(panel.plan().unwrap().page(), 1);
+        panel.step_plan_page(Step::Lower);
+        panel.step_plan_page(Step::Lower);
+        assert_eq!(panel.plan().unwrap().page(), 0);
+        panel.show_plan(plan(nodes[..3].to_vec()));
+        assert_eq!(panel.plan().unwrap().paging_text(), "");
     }
 
     #[test]
