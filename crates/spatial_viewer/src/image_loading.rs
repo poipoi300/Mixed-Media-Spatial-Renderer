@@ -1464,14 +1464,14 @@ pub fn receive_image_loads(
         || (finished_loading_window && completed_count != state.last_reported_completed)
     {
         println!(
-            "Loaded {} image textures ({} failed, {} in flight, {} pending, {} queued, {:.1}/{} GiB VRAM)",
+            "Loaded {} image textures ({} failed, {} in flight, {} pending, {} queued, {:.1}/{:.1} GiB VRAM)",
             state.loaded.len(),
             state.failed.len(),
             state.in_flight.len(),
             state.pending.len(),
             state.completed.len(),
             state.committed_texture_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            state.texture_budget_bytes / (1024 * 1024 * 1024),
+            state.texture_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
         state.last_reported_completed = completed_count;
     }

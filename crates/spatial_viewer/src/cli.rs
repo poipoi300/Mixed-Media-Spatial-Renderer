@@ -56,7 +56,10 @@ pub struct ViewerArgs {
     /// cap: catalog images differ ~100x in size, so a count cannot bound the
     /// memory that actually runs out.
     pub texture_budget_mib: u32,
-    pub session_vram_budget_mib: u32,
+    /// Optional extra VRAM ceiling in MiB for session streams. When unset,
+    /// session mode follows `texture_budget_mib` and the Billboards slider
+    /// until the server requests a temporary shared-GPU yield.
+    pub session_vram_budget_mib: Option<u32>,
     pub image_concurrency: usize,
     pub max_texture_side: u32,
     /// Ceiling on video playback rate; a slower source plays at its native
@@ -119,7 +122,7 @@ impl ViewerArgs {
             controls: ControlValues::new(),
             limit: 10_000,
             texture_budget_mib: spatial_viewer_ui::DEFAULT_TEXTURE_BUDGET_MIB,
-            session_vram_budget_mib: 512,
+            session_vram_budget_mib: None,
             image_concurrency: 12,
             // Source resolution. Sizing every image down cost a visible
             // quality drop on 78% of on-screen billboards while saving only
@@ -158,7 +161,7 @@ impl ViewerArgs {
                     parsed.texture_budget_mib = parse_value(&flag, args.next())?
                 }
                 "--session-vram-budget-mib" => {
-                    parsed.session_vram_budget_mib = parse_value(&flag, args.next())?
+                    parsed.session_vram_budget_mib = Some(parse_value(&flag, args.next())?)
                 }
                 "--image-concurrency" => {
                     parsed.image_concurrency = parse_value(&flag, args.next())?
@@ -346,7 +349,8 @@ OPTIONS:
                           VRAM ceiling for resident billboard textures [default: 6144].
                           Adjustable at runtime from the Billboards panel
     --session-vram-budget-mib <MIB>
-                          Safe texture VRAM ceiling for session streams [default: 512]
+                          Optional extra texture VRAM ceiling for session streams;
+                          unset follows --texture-budget-mib and the Billboards slider
     --image-concurrency <COUNT>
                           Concurrent local media decode workers [default: 12]. Decode
                           threads contend with rendering: higher values raise decode
@@ -410,7 +414,7 @@ mod tests {
     #[test]
     fn session_ceiling_is_independent_of_the_slider() {
         let defaults = parse(&[]).unwrap();
-        assert_eq!(defaults.session_vram_budget_mib, 512);
+        assert_eq!(defaults.session_vram_budget_mib, None);
         assert_eq!(defaults.texture_budget_mib, 6144);
         assert_eq!(defaults.renderer, RendererKind::Billboards);
         assert_eq!(defaults.dlss, DlssQuality::Off);
@@ -423,8 +427,10 @@ mod tests {
             "1024",
         ])
         .unwrap();
-        assert_eq!(custom.session_vram_budget_mib, 0);
+        assert_eq!(custom.session_vram_budget_mib, Some(0));
         assert_eq!(custom.texture_budget_mib, 1024);
+        let capped = parse(&["--session-vram-budget-mib", "512"]).unwrap();
+        assert_eq!(capped.session_vram_budget_mib, Some(512));
     }
 
     #[test]

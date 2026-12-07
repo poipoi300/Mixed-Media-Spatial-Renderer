@@ -133,7 +133,7 @@ struct ControlRequest {
 #[derive(Resource)]
 pub(crate) struct SessionStreamTask {
     capabilities: HashSet<String>,
-    safe_ceiling: usize,
+    safe_ceiling: Option<usize>,
     source_request: Option<ProjectionRequest>,
     proxy: Option<EventLoopProxy<WinitUserEvent>>,
     stream: Option<StreamConnection>,
@@ -200,7 +200,10 @@ fn is_session_expired_error(message: &str) -> bool {
 }
 
 impl SessionStreamTask {
-    pub(crate) fn from_health(health: HealthResponse, safe_ceiling_mib: u32) -> Option<Self> {
+    pub(crate) fn from_health(
+        health: HealthResponse,
+        safe_ceiling_mib: Option<u32>,
+    ) -> Option<Self> {
         let capabilities: HashSet<_> = health
             .capabilities
             .into_iter()
@@ -210,7 +213,7 @@ impl SessionStreamTask {
             .contains(CAPABILITY_SESSION_VIEWPORT)
             .then(|| Self {
                 capabilities,
-                safe_ceiling: mib_bytes(safe_ceiling_mib),
+                safe_ceiling: safe_ceiling_mib.map(mib_bytes),
                 source_request: None,
                 proxy: None,
                 stream: None,
@@ -268,7 +271,9 @@ impl SessionStreamTask {
     }
 
     pub(crate) fn gpu_policy(&self, slider_budget: usize) -> (usize, bool) {
-        let normal = slider_budget.min(self.safe_ceiling);
+        let normal = self
+            .safe_ceiling
+            .map_or(slider_budget, |ceiling| slider_budget.min(ceiling));
         let budget = self
             .server_budget
             .map_or(normal, |target| target.min(normal));

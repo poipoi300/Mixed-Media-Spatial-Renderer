@@ -431,7 +431,7 @@ mod tests {
                         status: "ok".to_owned(),
                         capabilities: vec![CAPABILITY_SESSION_VIEWPORT.to_owned()],
                     },
-                    512,
+                    None,
                 )
                 .unwrap(),
             )

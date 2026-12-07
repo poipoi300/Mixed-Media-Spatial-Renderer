@@ -2293,11 +2293,19 @@ pub fn update_billboard_text(
                 **text = format!("{:.0}%", billboard_controls.score_strength() * 100.0);
             }
             ViewerUiText::BillboardTextureBudgetSummary => {
-                **text = format!(
-                    "{:.1}/{:.1} GiB",
-                    billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0),
-                    billboard_controls.texture_budget_mib as f32 / 1024.0,
-                );
+                let used_gib =
+                    billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0);
+                let slider_bytes = billboard_controls.texture_budget_bytes();
+                let slider_gib = billboard_controls.texture_budget_mib as f32 / 1024.0;
+                let active_bytes = billboard_stats.texture_budget_bytes;
+                **text = if active_bytes > 0 && active_bytes < slider_bytes {
+                    format!(
+                        "{used_gib:.1}/{slider_gib:.1} GiB (cap {:.1})",
+                        active_bytes as f32 / (1024.0 * 1024.0 * 1024.0),
+                    )
+                } else {
+                    format!("{used_gib:.1}/{slider_gib:.1} GiB")
+                };
             }
             _ => {}
         }

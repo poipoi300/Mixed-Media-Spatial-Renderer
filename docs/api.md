@@ -313,8 +313,9 @@ and `coord_revision`, plus the following fields.
 | `effective_budget_bytes` | Current effective viewer texture budget in bytes |
 
 The viewer opens a rootless session on startup when the server offers it.
-The Billboards panel keeps its own texture budget. In session mode, the
-viewer also caps it at `--session-vram-budget-mib` (512 MiB by default).
+The Billboards panel sets the active texture VRAM budget (`--texture-budget-mib`,
+6144 MiB by default). When `--session-vram-budget-mib` is passed, session mode
+also caps the budget at that ceiling.
 A shared-device activity request can temporarily lower this ceiling to zero.
 The viewer reports its actual ceiling and acknowledges the request after
 poster decodes have drained and the resident cache fits. A disconnected

@@ -22,7 +22,7 @@ fn session() -> SessionStreamTask {
             status: "ok".to_owned(),
             capabilities: advertise_capabilities(),
         },
-        512,
+        Some(512),
     )
     .unwrap()
 }
@@ -117,7 +117,7 @@ fn capabilities_gate_session_mode_and_allow_rootless_startup() {
                 status: "ok".to_owned(),
                 capabilities,
             },
-            512
+            Some(512)
         )
         .is_none());
     }
@@ -988,6 +988,61 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
             .resource::<SessionStreamTask>()
             .gpu_policy(mib_bytes(6144)),
         (mib_bytes(128), true)
+    );
+}
+
+#[test]
+fn session_without_explicit_ceiling_follows_slider_and_yields_on_activity() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let mut task = SessionStreamTask::from_health(
+        HealthResponse {
+            status: "ok".to_owned(),
+            capabilities: advertise_capabilities(),
+        },
+        None,
+    )
+    .unwrap();
+    task.stream = app
+        .world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .stream
+        .take();
+    task.source_request = Some(ProjectionRequest::new(10));
+    app.insert_resource(task);
+
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (mib_bytes(6144), false)
+    );
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(10_240)),
+        (mib_bytes(10_240), false)
+    );
+
+    send(&stream, activity(1, 1, true, Some(512)));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (mib_bytes(512), true)
+    );
+
+    // Clean reconnect without busy activity restores the full slider budget.
+    send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144)),
+        (mib_bytes(6144), false)
     );
 }
 
