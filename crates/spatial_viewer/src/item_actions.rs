@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use bevy::{
     ecs::system::SystemParam,
@@ -46,6 +47,8 @@ use crate::ExplorerScene;
 
 /// Longest failure detail a menu row shows.
 const DETAIL_CHARS: usize = 80;
+/// How long after a failed catalog fetch the next one may go out.
+const CATALOG_RETRY: Duration = Duration::from_secs(2);
 
 /// What a picked menu row asks of the actions.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +103,8 @@ pub(crate) fn visible_actions(
                     kind: item.kind,
                     value: item.value.clone(),
                     disabled: item.disabled,
+                    state_authoritative: item.state_authoritative,
+                    job_state: item.job_state.clone(),
                     ..action.clone()
                 },
                 None => action.clone(),
@@ -331,7 +336,8 @@ enum CatalogState {
     NotAsked,
     Loading(Receiver<CatalogReply>),
     Ready,
-    Failed,
+    /// When the last fetch failed.
+    Failed(Instant),
 }
 
 /// The host's actions, the jobs they started, and the rules effects run by.
@@ -393,8 +399,10 @@ impl ItemActions {
     }
 
     /// Asks the host for its catalog again, and for the per-item answers
-    /// again as menus open, after a plugin change may have altered both.
+    /// again as menus open, after a plugin change may have altered both. The
+    /// old catalog goes at once, so no menu offers what may be gone.
     pub(crate) fn invalidate(&mut self) {
+        self.catalog.clear();
         self.state = CatalogState::NotAsked;
         self.live.clear();
         self.live_fetches.clear();
@@ -410,6 +418,48 @@ impl ItemActions {
     #[cfg(test)]
     pub(crate) fn mark_fresh(&mut self) {
         self.state = CatalogState::Ready;
+    }
+
+    /// Sends for the catalog when there is none, or the last fetch failed
+    /// long enough before `now`, and takes it when it arrives.
+    fn poll_catalog(
+        &mut self,
+        client: &SpatialApiClient,
+        now: Instant,
+        wake: Option<bevy::winit::EventLoopProxy<WinitUserEvent>>,
+    ) {
+        let due = match &self.state {
+            CatalogState::NotAsked => true,
+            CatalogState::Failed(at) => now.saturating_duration_since(*at) >= CATALOG_RETRY,
+            CatalogState::Loading(_) | CatalogState::Ready => false,
+        };
+        if due {
+            let client = client.clone();
+            let (send, reply) = bounded(1);
+            std::thread::spawn(move || {
+                let _ = send.send(client.action_catalog());
+                if let Some(wake) = wake {
+                    let _ = wake.send_event(WinitUserEvent::WakeUp);
+                }
+            });
+            self.state = CatalogState::Loading(reply);
+            return;
+        }
+        let CatalogState::Loading(reply) = &self.state else {
+            return;
+        };
+        match reply.try_recv() {
+            Ok(Ok(catalog)) => {
+                self.catalog = catalog.actions;
+                self.state = CatalogState::Ready;
+            }
+            Ok(Err(error)) => {
+                eprintln!("Failed to fetch the action catalog: {error}");
+                self.state = CatalogState::Failed(now);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.state = CatalogState::Failed(now),
+        }
     }
 
     /// The newest job of `action_id` on `point_key`.
@@ -448,36 +498,93 @@ impl ItemActions {
         record.state = state;
     }
 
-    /// Takes the host's per-item answer over what the viewer cached. A job
-    /// still marked running whose action the host now offers again was
-    /// finished while the viewer was not told (a missed or late stream
-    /// update), and the menu shows the host's word for it instead. A job
-    /// started after the question was asked is left alone.
+    /// Takes the host's per-item answer over what the viewer cached. Only an
+    /// authoritative entry says anything about a job: a static or fallback
+    /// one leaves it be.
     fn apply_live(&mut self, key: &str, asked_at: u64, answer: Vec<ActionDescriptor>) {
-        let finished: Vec<String> = self
+        for item in answer
+            .iter()
+            .filter(|item| item.state_authoritative && is_supported(item))
+        {
+            let live_state = self
+                .catalog
+                .iter()
+                .any(|action| action.id == item.id && action.dynamic_state && is_supported(action));
+            if !live_state {
+                continue;
+            }
+            if let Some(ActionJobState {
+                status: ActionJobStatus::Completed,
+                result_path: Some(path),
+                ..
+            }) = &item.job_state
+            {
+                // So the action may reveal it, if it is in a trusted folder.
+                if let Err(reason) = self.engine.roots.record_job_result(path) {
+                    eprintln!("Ignored the result of {}: {reason}", item.id);
+                }
+            }
+            self.reconcile_jobs(key, asked_at, item);
+        }
+        self.live.insert(key.to_owned(), answer);
+    }
+
+    /// Squares the jobs cached as running for `item` on `key` with its
+    /// authoritative entry. A job still marked running that the host reports
+    /// finished, or offers again without naming a job, ended while the viewer
+    /// was not told (a missed or late stream update), and the menu shows the
+    /// host's word for it instead. Jobs updated after the question was asked
+    /// are left alone.
+    fn reconcile_jobs(&mut self, key: &str, asked_at: u64, item: &ActionDescriptor) {
+        let cached: Vec<String> = self
             .jobs
             .values()
             .filter(|job| {
-                job.state.status == ActionJobStatus::Running
+                job.action_id == item.id
                     && job.point_key.as_deref() == Some(key)
                     && self
                         .job_stamps
                         .get(&job.job_id)
                         .is_some_and(|at| *at < asked_at)
-                    && self.catalog.iter().any(|action| {
-                        action.id == job.action_id && action.dynamic_state && is_supported(action)
-                    })
-                    && answer.iter().any(|item| {
-                        item.id == job.action_id && is_supported(item) && !item.disabled
-                    })
             })
             .map(|job| job.job_id.clone())
             .collect();
-        for job_id in finished {
-            self.jobs.remove(&job_id);
-            self.job_stamps.remove(&job_id);
+        if !cached
+            .iter()
+            .any(|job_id| self.jobs[job_id].state.status == ActionJobStatus::Running)
+        {
+            return;
         }
-        self.live.insert(key.to_owned(), answer);
+        let ended = match &item.job_state {
+            Some(state) => match state.status {
+                ActionJobStatus::Running => {
+                    for job_id in &cached {
+                        let Some(job) = self.jobs.get_mut(job_id) else {
+                            continue;
+                        };
+                        if job.state.status != ActionJobStatus::Running {
+                            continue;
+                        }
+                        job.state.label = state.label.clone().or(job.state.label.take());
+                        job.state.detail = state.detail.clone().or(job.state.detail.take());
+                        job.state.progress = state.progress.or(job.state.progress);
+                    }
+                    false
+                }
+                ActionJobStatus::Completed
+                | ActionJobStatus::Failed
+                | ActionJobStatus::Cancelled => true,
+                ActionJobStatus::Unknown => false,
+            },
+            None => !item.disabled,
+        };
+        // Older jobs of the action go too, or one would show in its place.
+        if ended {
+            for job_id in cached {
+                self.jobs.remove(&job_id);
+                self.job_stamps.remove(&job_id);
+            }
+        }
     }
 
     /// The rows an item's menu gains: the actions that apply to it.
@@ -698,33 +805,7 @@ pub(crate) fn drive_item_actions(
     }
     let wake = proxy.as_ref().map(|proxy| (***proxy).clone());
 
-    match &actions.state {
-        CatalogState::NotAsked => {
-            let client = scene.client.clone();
-            let (send, reply) = bounded(1);
-            let wake = wake.clone();
-            std::thread::spawn(move || {
-                let _ = send.send(client.action_catalog());
-                if let Some(wake) = wake {
-                    let _ = wake.send_event(WinitUserEvent::WakeUp);
-                }
-            });
-            actions.state = CatalogState::Loading(reply);
-        }
-        CatalogState::Loading(reply) => match reply.try_recv() {
-            Ok(Ok(catalog)) => {
-                actions.catalog = catalog.actions;
-                actions.state = CatalogState::Ready;
-            }
-            Ok(Err(error)) => {
-                eprintln!("Failed to fetch the action catalog: {error}");
-                actions.state = CatalogState::Failed;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => actions.state = CatalogState::Failed,
-        },
-        CatalogState::Ready | CatalogState::Failed => {}
-    }
+    actions.poll_catalog(&scene.client, Instant::now(), wake.clone());
 
     // Per-item answers.
     let mut arrived = Vec::new();
@@ -1145,6 +1226,28 @@ mod tests {
         );
     }
 
+    fn authoritative_download(label: &str, job_state: Option<ActionJobState>) -> ActionDescriptor {
+        ActionDescriptor {
+            label: label.to_owned(),
+            state_authoritative: true,
+            job_state,
+            ..dynamic_download()
+        }
+    }
+
+    fn job_state(status: ActionJobStatus) -> ActionJobState {
+        ActionJobState {
+            status,
+            ..job(status).state
+        }
+    }
+
+    /// Answers a question about `k1` asked now, after every job so far.
+    fn answer_now(actions: &mut ItemActions, item: ActionDescriptor) {
+        actions.clock += 1;
+        actions.apply_live("k1", actions.clock, vec![item]);
+    }
+
     fn menu_labels(actions: &ItemActions) -> Vec<String> {
         let live = actions.live.get("k1").map(Vec::as_slice);
         let visible = visible_actions(
@@ -1179,8 +1282,7 @@ mod tests {
             // A question asked after the job began and answered not running.
             actions.clock += 1;
             let asked_at = actions.clock;
-            let mut answer = dynamic_download();
-            answer.label = label.to_owned();
+            let mut answer = authoritative_download(label, None);
             answer.value = value.map(str::to_owned);
             actions.apply_live("k1", asked_at, vec![answer]);
 
@@ -1193,8 +1295,7 @@ mod tests {
     fn a_running_answer_or_a_newer_job_keeps_the_cached_running_job() {
         let mut actions = ItemActions::default();
         running_download(&mut actions);
-        let mut still_running = dynamic_download();
-        still_running.label = "Saving\u{2026} 50%".to_owned();
+        let mut still_running = authoritative_download("Saving\u{2026} 50%", None);
         still_running.disabled = true;
         actions.clock += 1;
         actions.apply_live("k1", actions.clock, vec![still_running]);
@@ -1214,7 +1315,11 @@ mod tests {
                 progress: None,
             },
         );
-        actions.apply_live("k1", asked_at, vec![dynamic_download()]);
+        actions.apply_live(
+            "k1",
+            asked_at,
+            vec![authoritative_download("Download", None)],
+        );
         assert_eq!(
             actions
                 .job_for(Some("k1"), "download")
@@ -1351,5 +1456,162 @@ mod tests {
             Some(vec![entry]),
             "the sources before the last change are what back returns to"
         );
+    }
+
+    #[test]
+    fn a_fallback_answer_says_nothing_about_a_running_job() {
+        let mut actions = ItemActions::default();
+        running_download(&mut actions);
+        answer_now(&mut actions, dynamic_download());
+        assert!(actions.job_for(Some("k1"), "download").is_some());
+        assert_eq!(menu_labels(&actions), ["Saving\u{2026}", "Cancel"]);
+    }
+
+    #[test]
+    fn an_authoritative_terminal_answer_replaces_a_running_job_with_its_label() {
+        let scratch = std::env::temp_dir().join(format!(
+            "spatial-viewer-item-actions-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let saved = scratch.join("a.mp4");
+        std::fs::write(&saved, b"x").unwrap();
+        let saved_path = saved.to_string_lossy().into_owned();
+        let mut completed = job_state(ActionJobStatus::Completed);
+        completed.result_path = Some(saved_path.clone());
+
+        for (label, state, disabled) in [
+            ("Show in file browser", completed, false),
+            ("Try again", job_state(ActionJobStatus::Failed), false),
+            ("Download", job_state(ActionJobStatus::Cancelled), false),
+        ] {
+            let mut actions = ItemActions::default();
+            actions
+                .engine
+                .roots
+                .set_download_directory(Some(scratch.clone()));
+            // An older job of the same action must not show in its place.
+            actions.upsert_job(
+                "job-0",
+                Some("k1"),
+                "download",
+                job_state(ActionJobStatus::Failed),
+            );
+            running_download(&mut actions);
+            let mut item = authoritative_download(label, Some(state));
+            item.disabled = disabled;
+            answer_now(&mut actions, item);
+            assert!(actions.job_for(Some("k1"), "download").is_none());
+            assert_eq!(menu_labels(&actions), [label]);
+
+            if label == "Show in file browser" {
+                // The result stays revealable once its folder is no longer
+                // one of the trusted ones.
+                actions.engine.roots.set_download_directory(None);
+                assert!(actions.engine.roots.resolve(&saved_path).is_ok());
+            }
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn an_authoritative_running_answer_updates_the_progress() {
+        let mut actions = ItemActions::default();
+        running_download(&mut actions);
+        let mut running = job_state(ActionJobStatus::Running);
+        running.progress = Some(0.8);
+        let mut item = authoritative_download("Saving\u{2026} 80%", Some(running));
+        item.disabled = true;
+        answer_now(&mut actions, item);
+        let job = actions.job_for(Some("k1"), "download").expect("running");
+        assert_eq!(job.state.progress, Some(0.8));
+        assert_eq!(job.state.label.as_deref(), Some("Saving\u{2026}"));
+
+        // Unavailable without naming a job: nothing says it ended.
+        let mut item = authoritative_download("Download", None);
+        item.disabled = true;
+        answer_now(&mut actions, item);
+        assert!(actions.job_for(Some("k1"), "download").is_some());
+    }
+
+    #[test]
+    fn the_live_entry_keeps_its_authority_and_job_state() {
+        let state = job_state(ActionJobStatus::Failed);
+        let live = vec![authoritative_download("Try again", Some(state.clone()))];
+        let shown = visible_actions(
+            &[dynamic_download()],
+            Some(&live),
+            ActionTargetScope::SingleBillboard,
+            &[],
+            &[],
+        );
+        assert!(shown[0].state_authoritative);
+        assert_eq!(shown[0].job_state, Some(state));
+    }
+
+    #[test]
+    fn an_invalidated_catalog_goes_at_once_and_a_failed_fetch_is_retried() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let fresh = serde_json::to_string(&ActionCatalogResponse {
+            actions: vec![action("fresh", CapPredicate::Always)],
+        })
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [
+                ("503 Service Unavailable", "{}".to_owned()),
+                ("200 OK", fresh),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let settle = |actions: &mut ItemActions, now: Instant| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(actions.state, CatalogState::Loading(_)) {
+                assert!(Instant::now() < deadline, "no catalog reply");
+                std::thread::sleep(Duration::from_millis(5));
+                actions.poll_catalog(&client, now, None);
+            }
+        };
+        let rows = |actions: &ItemActions| {
+            actions
+                .sections_for(ActionTargetScope::SingleBillboard, None, &[])
+                .len()
+        };
+
+        let mut actions = ItemActions {
+            catalog: vec![action("stale", CapPredicate::Always)],
+            state: CatalogState::Ready,
+            ..default()
+        };
+        assert_eq!(rows(&actions), 1);
+        actions.invalidate();
+        assert_eq!(rows(&actions), 0);
+
+        let start = Instant::now();
+        actions.poll_catalog(&client, start, None);
+        settle(&mut actions, start);
+        assert!(matches!(actions.state, CatalogState::Failed(_)));
+        actions.poll_catalog(&client, start + CATALOG_RETRY / 2, None);
+        assert!(matches!(actions.state, CatalogState::Failed(_)));
+
+        let later = start + CATALOG_RETRY;
+        actions.poll_catalog(&client, later, None);
+        settle(&mut actions, later);
+        assert_eq!(ids(&actions.catalog), ["fresh"]);
+        server.join().unwrap();
     }
 }
