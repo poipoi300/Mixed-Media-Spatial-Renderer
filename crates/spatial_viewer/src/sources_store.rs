@@ -47,10 +47,10 @@ const URL_LIST_KEYS: [&str; 1] = ["urls"];
 
 /// Where `path` really points, so a link, a `..` or a trailing separator
 /// cannot hide a folder the user never approved. A folder that does not
-/// exist yet resolves through its deepest existing ancestor.
+/// exist yet resolves through its deepest existing ancestor. Spaces are part
+/// of a folder's name, and the host reads the path as written.
 fn normalized_local(path: &str) -> String {
-    let trimmed = path.trim();
-    let path = Path::new(trimmed);
+    let path = Path::new(path);
     let Some((existing, mut resolved)) = path
         .ancestors()
         .find_map(|ancestor| Some((ancestor, ancestor.canonicalize().ok()?)))
@@ -108,7 +108,7 @@ pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
         let ControlValue::Text(text) = value else {
             continue;
         };
-        if text.trim().is_empty() {
+        if text.is_empty() {
             continue;
         }
         let key = key.as_str();
@@ -116,7 +116,7 @@ pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
             found.extend(
                 std::env::split_paths(text)
                     .map(|root| root.to_string_lossy().into_owned())
-                    .filter(|root| !root.trim().is_empty())
+                    .filter(|root| !root.is_empty())
                     .map(|root| SourceReference::Local(normalized_local(&root))),
             );
         } else if URL_LIST_KEYS.contains(&key) {
@@ -125,7 +125,7 @@ pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
                     .filter(|url| !url.is_empty())
                     .map(|url| SourceReference::Url(normalized_url(url))),
             );
-        } else if key == "url" || looks_like_web_address(text) {
+        } else if (key == "url" && !text.trim().is_empty()) || looks_like_web_address(text) {
             found.push(SourceReference::Url(normalized_url(text)));
         } else if PATH_KEYS.contains(&key) {
             found.push(SourceReference::Local(normalized_local(text)));

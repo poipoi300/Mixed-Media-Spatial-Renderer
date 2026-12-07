@@ -1627,6 +1627,23 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
     });
 }
 
+/// A line of the approval view. It wraps between words, and inside one too
+/// long for its column, such as a host name, so nothing a plan asks for runs
+/// off the panel.
+fn approval_text(kind: ViewerUiText, style: MenuText) -> impl Bundle {
+    (
+        Text::default(),
+        style,
+        TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
+        Node {
+            min_width: Val::Px(0.0),
+            max_width: Val::Percent(100.0),
+            ..default()
+        },
+        kind,
+    )
+}
+
 /// The approval view: every node of the resolved plan with what it asks for.
 fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
     body.spawn((
@@ -1642,12 +1659,16 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
         ViewerUiPanel::PluginPlan,
     ))
     .with_children(|plan| {
-        spawn_menu_text(plan, ViewerUiText::PluginPlanSummary, MenuInk::PRIMARY);
+        plan.spawn(approval_text(
+            ViewerUiText::PluginPlanSummary,
+            MenuText::body(MenuInk::PRIMARY),
+        ));
         for node_index in 0..PLAN_ROWS {
             plan.spawn((
                 Node {
                     display: Display::None,
                     width: Val::Percent(100.0),
+                    min_width: Val::Px(0.0),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(2.0),
                     padding: UiRect::all(Val::Px(8.0)),
@@ -1657,28 +1678,28 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                 ViewerUiPanel::PluginPlanNode(node_index),
             ))
             .with_children(|node| {
-                node.spawn((
-                    Text::default(),
-                    MenuText::body(MenuInk::PRIMARY),
+                node.spawn(approval_text(
                     ViewerUiText::PluginPlanNodeTitle(node_index),
+                    MenuText::body(MenuInk::PRIMARY),
                 ));
                 // Nothing here is clipped: a long line wraps, so a node's
                 // permissions are all there to read.
-                node.spawn((
-                    Text::default(),
-                    MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
-                    ViewerUiText::PluginPlanNodeMeta(node_index),
-                ));
-                node.spawn((
-                    Text::default(),
-                    MenuText::new(TextRole::Mono, MenuInk::MUTED),
-                    ViewerUiText::PluginPlanNodePermissions(node_index),
-                ));
-                node.spawn((
-                    Text::default(),
-                    MenuText::new(TextRole::Mono, MenuInk::Highlight),
-                    ViewerUiText::PluginPlanNodeAdded(node_index),
-                ));
+                for (kind, ink) in [
+                    (
+                        ViewerUiText::PluginPlanNodeMeta(node_index),
+                        MenuInk::SECONDARY,
+                    ),
+                    (
+                        ViewerUiText::PluginPlanNodePermissions(node_index),
+                        MenuInk::MUTED,
+                    ),
+                    (
+                        ViewerUiText::PluginPlanNodeAdded(node_index),
+                        MenuInk::Highlight,
+                    ),
+                ] {
+                    node.spawn(approval_text(kind, MenuText::new(TextRole::Mono, ink)));
+                }
             });
         }
         plan.spawn((
@@ -1696,11 +1717,18 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                 "Previous",
             );
             spawn_plugin_key(pager, ViewerUiButton::PluginPlanPage(Step::Higher), "Next");
-            spawn_menu_text(pager, ViewerUiText::PluginPlanMore, MenuInk::MUTED);
+            pager.spawn(approval_text(
+                ViewerUiText::PluginPlanMore,
+                MenuText::body(MenuInk::MUTED),
+            ));
         });
-        spawn_menu_text(plan, ViewerUiText::PluginPlanDisclosure, MenuInk::Highlight);
-        spawn_menu_text(plan, ViewerUiText::PluginPlanPreflight, MenuInk::Error);
-        spawn_menu_text(plan, ViewerUiText::PluginPlanLoss, MenuInk::Highlight);
+        for (kind, ink) in [
+            (ViewerUiText::PluginPlanDisclosure, MenuInk::Highlight),
+            (ViewerUiText::PluginPlanPreflight, MenuInk::Error),
+            (ViewerUiText::PluginPlanLoss, MenuInk::Highlight),
+        ] {
+            plan.spawn(approval_text(kind, MenuText::body(ink)));
+        }
         plan.spawn(Node {
             column_gap: Val::Px(6.0),
             ..default()

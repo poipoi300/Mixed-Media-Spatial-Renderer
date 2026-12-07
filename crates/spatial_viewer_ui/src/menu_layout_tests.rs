@@ -7,7 +7,7 @@ use bevy::asset::AssetPlugin;
 use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
 use bevy::input::InputPlugin;
 use bevy::prelude::*;
-use bevy::text::TextPlugin;
+use bevy::text::{LineBreak, TextLayoutInfo, TextPlugin};
 use bevy::ui::{UiGlobalTransform, UiPlugin};
 
 use crate::controls_sheet::ControlsSheetButton;
@@ -304,4 +304,83 @@ fn footer_keys_fit_their_panels_above_the_dock_in_a_small_window() {
 #[test]
 fn footer_keys_fit_their_panels_above_the_dock_in_a_large_window() {
     check_footers(UVec2::new(1440, 900));
+}
+
+#[test]
+fn approval_text_wraps_a_long_unspaced_permission_inside_its_column() {
+    let host = format!("{}.example", "a".repeat(112));
+    assert_eq!(host.len(), 120);
+    for size in [UVec2::new(600, 540), UVec2::new(1440, 900)] {
+        let mut app = layout_app(size);
+        let world = app.world_mut();
+        let mut panels = world.query::<(&mut Node, &ViewerUiPanel)>();
+        for (mut node, panel) in panels.iter_mut(world) {
+            if matches!(
+                panel,
+                ViewerUiPanel::PluginPlan
+                    | ViewerUiPanel::PluginPlanNode(0)
+                    | ViewerUiPanel::PluginPlanPager
+            ) {
+                node.display = Display::Flex;
+            }
+        }
+        let mut texts = world.query::<(&mut Text, &ViewerUiText)>();
+        for (mut text, kind) in texts.iter_mut(world) {
+            if is_approval_text(kind) {
+                text.0 = format!("Permissions (1):\n- net:{host}");
+            }
+        }
+        show(&mut app, ViewerUiPanel::PausePlugins);
+
+        let world = app.world_mut();
+        let lines: Vec<(Entity, LineBreak)> = world
+            .query::<(Entity, &ViewerUiText, &TextLayout)>()
+            .iter(world)
+            .filter(|(_, kind, _)| is_approval_text(kind))
+            .map(|(entity, _, layout)| (entity, layout.linebreak))
+            .collect();
+        // Summary, pager, disclosure, preflight and loss, and four per node.
+        assert_eq!(lines.len(), 5 + 4 * crate::plugins_panel::PLAN_ROWS);
+        let mut shown = 0;
+        for (entity, linebreak) in lines {
+            assert_eq!(linebreak, LineBreak::WordOrCharacter, "{entity}");
+            let node = world.get::<Node>(entity).expect("a node");
+            assert_eq!(node.min_width, Val::Px(0.0), "{entity}");
+            assert_eq!(node.max_width, Val::Percent(100.0), "{entity}");
+            let text = rect(world, entity);
+            if text.width() == 0.0 {
+                continue;
+            }
+            shown += 1;
+            let column = world.get::<ChildOf>(entity).expect("in a column").parent();
+            let column = rect(world, column);
+            let laid_out = world.get::<TextLayoutInfo>(entity).expect("set").size;
+            assert!(
+                text.min.x >= column.min.x - 0.5 && text.max.x <= column.max.x + 0.5,
+                "{entity} at {size}: {text:?} leaves its column {column:?}"
+            );
+            assert!(
+                laid_out.x <= text.width() + 0.5,
+                "{entity} at {size}: text {laid_out} overruns {text:?}"
+            );
+            assert!(column.max.x <= size.x as f32, "{entity} at {size}");
+        }
+        // The first node's four lines and the five outside the nodes.
+        assert_eq!(shown, 9, "at {size}");
+    }
+}
+
+fn is_approval_text(kind: &ViewerUiText) -> bool {
+    matches!(
+        kind,
+        ViewerUiText::PluginPlanSummary
+            | ViewerUiText::PluginPlanMore
+            | ViewerUiText::PluginPlanDisclosure
+            | ViewerUiText::PluginPlanPreflight
+            | ViewerUiText::PluginPlanLoss
+            | ViewerUiText::PluginPlanNodeTitle(_)
+            | ViewerUiText::PluginPlanNodeMeta(_)
+            | ViewerUiText::PluginPlanNodePermissions(_)
+            | ViewerUiText::PluginPlanNodeAdded(_)
+    )
 }

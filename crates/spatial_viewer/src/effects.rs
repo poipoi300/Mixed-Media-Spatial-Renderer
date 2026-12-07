@@ -1428,4 +1428,31 @@ mod tests {
             EffectOutcome::Refused(_)
         ));
     }
+
+    // Elsewhere the filesystem itself drops a trailing space.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_differing_only_by_a_trailing_space_is_still_asked_about() {
+        let scratch = Scratch::new();
+        let images = scratch.0.join("images").to_string_lossy().into_owned();
+        let spaced = format!("{images} ");
+        std::fs::create_dir_all(&images).expect("approved folder");
+        // Whether or not the other folder is there yet.
+        for exists in [false, true] {
+            if exists {
+                std::fs::create_dir_all(&spaced).expect("spaced folder");
+            }
+            let mut engine = EffectEngine::default();
+            let current = vec![local(&images)];
+            let outcome = engine.handle(
+                &context(Some(PluginRuntimeKind::Rust), &current),
+                TypedEffect::OpenSources {
+                    entries: vec![local(&spaced)],
+                    mode: OpenSourcesMode::Replace,
+                    push_history: true,
+                },
+            );
+            assert!(matches!(outcome, EffectOutcome::Confirm(_)), "{outcome:?}");
+        }
+    }
 }
