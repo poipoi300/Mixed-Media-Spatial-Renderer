@@ -15,13 +15,14 @@ use serde_json::{json, Value};
 use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionExecuteRequest, ActionExecuteResponse,
     ActionTargetScope, HealthResponse, MediaDownload, MediaDownloadRequest, MediaInput,
-    MediaStream, MediaStreamRequest, PluginConfigRequest, PluginMutateRequest,
-    PluginPreviewRequest, ProjectionRequest, SourceSchema, SourceValidateRequest,
-    SourcesSchemasResponse, ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS,
-    CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1,
-    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV,
-    CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
-    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+    MediaStream, MediaStreamRequest, PluginConfigRequest, PluginInstallEvent, PluginInstallRequest,
+    PluginMutateRequest, PluginPreviewRequest, PluginResolveRequest, ProjectionRequest,
+    SourceSchema, SourceValidateRequest, SourcesSchemasResponse, ViewportRequest,
+    AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1,
+    CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ,
+    CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
@@ -32,6 +33,7 @@ use spatial_plugin_protocol::{
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core_builtin::{self, LOCAL_FS};
+use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
 use crate::session::{self, MediaTarget, SessionExpired, Sessions};
 use crate::supervisor::{PendingCall, Plugin, Supervisor};
 
@@ -62,6 +64,7 @@ pub struct Host {
     supervisor: Supervisor,
     sessions: Sessions,
     jobs: Mutex<BTreeMap<String, String>>,
+    packages: PackageManager,
 }
 
 impl Host {
@@ -71,6 +74,18 @@ impl Host {
         plugins: Option<&Path>,
         paths: &[PathBuf],
     ) -> Result<Self> {
+        Self::with_options(token, state, plugins, paths, PkgOptions::default())
+    }
+
+    /// Like [`Host::new`], with the package manager's fetcher and builder
+    /// replaced.
+    pub fn with_options(
+        token: String,
+        state: &Path,
+        plugins: Option<&Path>,
+        paths: &[PathBuf],
+        options: PkgOptions,
+    ) -> Result<Self> {
         if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
             bail!("Token must contain printable non-space ASCII characters");
         }
@@ -78,13 +93,16 @@ impl Host {
         let state = state.canonicalize()?;
         let cache = state.join("cache");
         std::fs::create_dir_all(&cache)?;
+        pkgmgr::startup(&state);
         let supervisor = Supervisor::start(&state, plugins, paths)?;
+        let packages = PackageManager::new(&state, supervisor.clone(), options);
         let sessions = Sessions::new(supervisor.clone(), cache);
         Ok(Self {
             token,
             supervisor,
             sessions,
             jobs: Mutex::new(BTreeMap::new()),
+            packages,
         })
     }
 
@@ -132,6 +150,9 @@ impl Host {
                 Err(failure) => respond(request, 400, error(&failure.to_string())),
             };
         }
+        if method == Method::Post && path == "/plugins/install" {
+            return self.install_stream(request);
+        }
         match self.route(&mut request, &method, &path) {
             Ok((status, value)) => respond(request, status, value),
             Err(failure) => {
@@ -165,15 +186,36 @@ impl Host {
                 json!(self.media_download(read_body(request)?)?)
             }
             (Method::Get, ["plugins"]) => json!(self.supervisor.list()?),
-            (Method::Post, ["plugins", "preview"]) => json!(self
-                .supervisor
-                .preview(read_body::<PluginPreviewRequest>(request)?)?),
-            (Method::Post, ["plugins", "resolve" | "install" | "rollback"])
-            | (Method::Post, ["plugins", _, "uninstall"]) => {
-                return Ok((
-                    501,
-                    error("Plugin installation and rollback are not implemented"),
-                ));
+            (Method::Post, ["plugins", "preview"]) => {
+                let body = read_body::<PluginPreviewRequest>(request)?;
+                match self.packages.preview(&body) {
+                    Ok(Some(preview)) => json!(preview),
+                    Ok(None) => json!(self.supervisor.preview(body)?),
+                    Err(failure) => return Ok(refused(&failure)),
+                }
+            }
+            (Method::Post, ["plugins", "resolve"]) => {
+                match self
+                    .packages
+                    .resolve(read_body::<PluginResolveRequest>(request)?)
+                {
+                    Ok(plan) => json!(plan),
+                    Err(failure) => return Ok(refused(&failure)),
+                }
+            }
+            (Method::Post, ["plugins", "rollback"]) => {
+                let _: PluginMutateRequest = read_body(request)?;
+                match self.packages.rollback() {
+                    Ok(list) => json!(list),
+                    Err(failure) => return Ok(refused(&failure)),
+                }
+            }
+            (Method::Post, ["plugins", id, "uninstall"]) => {
+                let body: PluginMutateRequest = read_body(request)?;
+                match self.packages.uninstall(&decode_segment(id)?, body.cascade) {
+                    Ok(list) => json!(list),
+                    Err(failure) => return Ok(refused(&failure)),
+                }
             }
             (Method::Post, ["plugins", id, "enable"]) => {
                 let _: PluginMutateRequest = read_body(request)?;
@@ -216,6 +258,37 @@ impl Host {
             _ => return Ok((404, error("Unknown viewer API route"))),
         };
         Ok((200, value))
+    }
+
+    /// Spends the plan and streams the install's progress as NDJSON. Refusals
+    /// (stale or spent plan, busy lock) are plain status responses.
+    fn install_stream(&self, mut request: Request) -> std::io::Result<()> {
+        let started = read_body::<PluginInstallRequest>(&mut request)
+            .map_err(|failure| PkgError::BadRequest(failure.to_string()))
+            .and_then(|body| self.packages.begin_install(&body.plan_id));
+        let job = match started {
+            Ok(job) => job,
+            Err(failure) => {
+                let (status, body) = refused(&failure);
+                return respond(request, status, body);
+            }
+        };
+        let (send, receive) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            job.run(move |event| {
+                let mut line = serde_json::to_vec(&event).expect("serializable install event");
+                line.push(b'\n');
+                send.send(line).is_ok()
+            });
+        });
+        respond_stream(
+            request,
+            EventReader {
+                receive,
+                pending: Vec::new(),
+                offset: 0,
+            },
+        )
     }
 
     fn media_stream(&self, request: MediaStreamRequest) -> Result<MediaStream> {
@@ -678,6 +751,44 @@ fn foreign_request(request: &Request, listen: SocketAddr) -> Option<(u16, &'stat
         return Some((403, "Request bodies must be sent as application/json."));
     }
     None
+}
+
+/// The status and body for a refused package-manager request.
+fn refused(failure: &PkgError) -> (u16, Value) {
+    (failure.status(), error(failure.message()))
+}
+
+/// Feeds queued NDJSON lines to a chunked response and fills quiet stretches
+/// with heartbeats, so a dropped client is noticed and a long build is not
+/// mistaken for a stalled one.
+struct EventReader {
+    receive: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
+
+impl Read for EventReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.offset >= self.pending.len() {
+            self.pending = match self.receive.recv_timeout(HEARTBEAT_EVERY) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let mut line = serde_json::to_vec(&PluginInstallEvent::Heartbeat)
+                        .expect("serializable install event");
+                    line.push(b'\n');
+                    line
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+            };
+            self.offset = 0;
+        }
+        let count = buffer.len().min(self.pending.len() - self.offset);
+        buffer[..count].copy_from_slice(&self.pending[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
 }
 
 fn error(message: &str) -> Value {

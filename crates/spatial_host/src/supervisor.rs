@@ -29,7 +29,7 @@ use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
 
-pub use crate::registry::Plugin;
+pub use crate::registry::{Plugin, PluginChange};
 pub use crate::transport::tcp_authenticate;
 
 const GRACE: Duration = Duration::from_secs(5);
@@ -193,6 +193,7 @@ enum Admin {
     Restart(String),
     Config(String, ControlValues),
     Logs(String),
+    Apply(PluginChange),
 }
 
 enum Command {
@@ -361,6 +362,11 @@ impl Supervisor {
     }
     pub fn logs(&self, id: &str) -> Result<PluginLogsResponse> {
         self.admin(Admin::Logs(id.into()))
+    }
+    /// Adds, replaces and removes installed plugins in one step; replaced and
+    /// removed versions are told to shut down and stopped.
+    pub fn apply(&self, change: PluginChange) -> Result<PluginsListResponse> {
+        self.admin(Admin::Apply(change))
     }
 
     pub fn subscribe(&self, session: u64) -> Result<Receiver<Event>> {
@@ -609,6 +615,7 @@ impl Actor {
                     }
                 }
             }
+            Admin::Apply(change) => self.apply(change)?,
             Admin::Logs(id) => {
                 let state = self.workers.get(&id).context("Unknown plugin")?;
                 return Ok(serde_json::to_value(PluginLogsResponse {
@@ -618,6 +625,54 @@ impl Actor {
             }
         }
         Ok(serde_json::to_value(self.registry.list())?)
+    }
+
+    fn apply(&mut self, change: PluginChange) -> Result<()> {
+        let leaving: Vec<String> = change
+            .removes
+            .iter()
+            .cloned()
+            .chain(
+                change
+                    .upserts
+                    .iter()
+                    .map(|plugin| plugin.id.to_string())
+                    .filter(|id| self.registry.plugins.contains_key(id)),
+            )
+            .collect();
+        for id in &leaving {
+            if !self.registry.plugins.contains_key(id) {
+                continue;
+            }
+            let notice = RpcNotification::new(PLUGIN_SHUTDOWN, json!({}));
+            let _ = self.packet(id, RpcMessage::Notification(notice), 0, Vec::new());
+            let reason = if change.removes.contains(id) {
+                "Plugin uninstalled"
+            } else {
+                "Plugin updated"
+            };
+            self.reset(id, reason, false);
+            if let Some(worker) = self.workers.get_mut(id) {
+                worker.crashes.clear();
+            }
+        }
+        self.registry.apply(&change)?;
+        for id in &change.removes {
+            self.workers.remove(id);
+            self.activities.remove(id);
+        }
+        for plugin in &change.upserts {
+            self.workers
+                .entry(plugin.id.to_string())
+                .or_insert_with(|| Worker {
+                    next_start: Instant::now(),
+                    crashes: VecDeque::new(),
+                    active: None,
+                    waiting: VecDeque::new(),
+                    logs: VecDeque::new(),
+                });
+        }
+        Ok(())
     }
 
     fn active(&mut self, id: &str) -> Option<&mut Active> {

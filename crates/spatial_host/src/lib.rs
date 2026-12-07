@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod composer;
 pub mod core_builtin;
 mod pipeline;
+pub mod pkgmgr;
 mod registry;
 pub mod server;
 pub mod session;

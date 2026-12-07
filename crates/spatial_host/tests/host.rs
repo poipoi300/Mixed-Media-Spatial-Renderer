@@ -209,18 +209,19 @@ fn every_viewer_route_requires_authentication_and_guards_requests() {
             .json(&projection());
         assert_eq!(request.send().unwrap().status().as_u16(), status);
     }
-    assert_eq!(
+    let install = |body: Value| {
         harness
             .client
             .post(format!("{}/plugins/install", harness.url))
             .header("X-Spatial-Token", TOKEN)
-            .json(&json!({}))
+            .json(&body)
             .send()
             .unwrap()
             .status()
-            .as_u16(),
-        501
-    );
+            .as_u16()
+    };
+    assert_eq!(install(json!({})), 400, "an install needs a plan");
+    assert_eq!(install(json!({"plan_id": "unknown"})), 409);
 }
 
 #[test]

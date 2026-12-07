@@ -1,0 +1,398 @@
+//! On-disk layout of installed plugins and the atomic, two-generation
+//! lockfile (`plugins.lock.toml` plus `plugins.lock.prev.toml`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use semver::Version;
+use sha2::{Digest, Sha256};
+use spatial_api::PluginStatus;
+use spatial_plugin_protocol::{CanonicalPluginId, LockedPlugin, PluginManifest, PluginsLockfile};
+
+use crate::registry::Plugin;
+
+pub const LOCKFILE: &str = "plugins.lock.toml";
+pub const PREV_LOCKFILE: &str = "plugins.lock.prev.toml";
+pub const MANIFEST: &str = "spatial-plugin.toml";
+const CODE_ROOT: &str = "plugins";
+const DATA_ROOT: &str = "data";
+
+/// Sixteen hex characters of the SHA-256 of the canonical id.
+pub fn id_hash(id: &CanonicalPluginId) -> String {
+    let digest = hex::encode(Sha256::digest(id.to_string().as_bytes()));
+    digest[..16].to_owned()
+}
+
+/// `<id-hash>/<version>+<commit12>`: the relative name shared by the code and
+/// data directories of one installed version.
+pub fn version_path(id: &CanonicalPluginId, version: &Version, commit: &str) -> String {
+    format!(
+        "{}/{version}+{}",
+        id_hash(id),
+        &commit[..commit.len().min(12)]
+    )
+}
+
+fn checked_relative(raw: &str) -> Result<PathBuf> {
+    let path = Path::new(raw);
+    let components: Vec<_> = path.components().collect();
+    if components.len() != 2
+        || components
+            .iter()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        bail!("Unsafe plugin directory `{raw}` in the lockfile");
+    }
+    Ok(path.to_path_buf())
+}
+
+pub fn code_root(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
+    Ok(state
+        .join(CODE_ROOT)
+        .join(checked_relative(&entry.install_dir)?))
+}
+
+/// The directory holding `spatial-plugin.toml` (the checkout root, or its
+/// subdirectory for a monorepo plugin).
+pub fn plugin_dir(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
+    let root = code_root(state, entry)?;
+    Ok(match entry.id.subdir() {
+        Some(subdir) => root.join(subdir),
+        None => root,
+    })
+}
+
+pub fn data_path(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
+    Ok(state
+        .join(DATA_ROOT)
+        .join(checked_relative(&entry.data_dir)?))
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<PluginsLockfile>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(
+            PluginsLockfile::from_toml_str(&text)
+                .with_context(|| format!("Parse {}", path.display()))?,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
+    }
+}
+
+pub fn load_current(state: &Path) -> Result<PluginsLockfile> {
+    Ok(read_optional(&state.join(LOCKFILE))?.unwrap_or_default())
+}
+
+pub fn load_prev(state: &Path) -> Result<Option<PluginsLockfile>> {
+    read_optional(&state.join(PREV_LOCKFILE))
+}
+
+#[cfg(unix)]
+pub fn sync_dir(path: &Path) -> Result<()> {
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn sync_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Writes `bytes` through a temporary file in the same directory, flushes it
+/// to disk and renames it over `path`.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Lockfile has no directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Makes `next` the current lockfile and the lockfile it replaces the
+/// rollback target. A crash at any point leaves two valid lockfiles.
+pub fn commit(state: &Path, next: &PluginsLockfile) -> Result<()> {
+    let current = match fs::read(state.join(LOCKFILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            PluginsLockfile::default().to_toml_string()?.into_bytes()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    write_atomic(&state.join(PREV_LOCKFILE), &current)?;
+    write_atomic(&state.join(LOCKFILE), next.to_toml_string()?.as_bytes())?;
+    sync_dir(state)
+}
+
+/// Reads and validates the manifest of an installed version.
+pub fn load_manifest(state: &Path, entry: &LockedPlugin) -> Result<PluginManifest> {
+    let path = plugin_dir(state, entry)?.join(MANIFEST);
+    let raw = fs::read_to_string(&path).with_context(|| format!("Read {}", path.display()))?;
+    if PluginManifest::sha256_of_raw(&raw) != entry.manifest_sha256 {
+        bail!(
+            "Installed manifest of {} does not match the lockfile digest",
+            entry.id
+        );
+    }
+    PluginManifest::parse_toml(&raw).with_context(|| format!("Parse {}", path.display()))
+}
+
+/// Builds the runtime registration of an installed version.
+pub fn plugin_from_lock(
+    state: &Path,
+    entry: &LockedPlugin,
+    enabled: bool,
+    settings: spatial_api::ControlValues,
+) -> Result<Plugin> {
+    let manifest = load_manifest(state, entry)?;
+    Ok(Plugin {
+        id: entry.id.clone(),
+        alias: entry.alias.clone(),
+        dir: plugin_dir(state, entry)?
+            .canonicalize()
+            .with_context(|| format!("Resolve installed plugin {}", entry.id))?,
+        data_dir: data_path(state, entry)?,
+        manifest,
+        enabled,
+        settings,
+        config_rev: 1,
+        worker_gen: 0,
+        status: if enabled {
+            PluginStatus::Starting
+        } else {
+            PluginStatus::Disabled
+        },
+        message: None,
+    })
+}
+
+fn referenced(lockfiles: &[&PluginsLockfile], pick: fn(&LockedPlugin) -> &str) -> BTreeSet<String> {
+    lockfiles
+        .iter()
+        .flat_map(|lockfile| lockfile.plugins.iter().map(pick))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_hash_dir(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn sweep(root: &Path, keep: &BTreeSet<String>) {
+    let Ok(groups) = fs::read_dir(root) else {
+        return;
+    };
+    for group in groups.filter_map(Result::ok) {
+        let name = group.file_name().to_string_lossy().into_owned();
+        if !is_hash_dir(&name) || !group.path().is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(group.path()) else {
+            continue;
+        };
+        for child in children.filter_map(Result::ok) {
+            let relative = format!("{name}/{}", child.file_name().to_string_lossy());
+            if !keep.contains(&relative) {
+                let _ = fs::remove_dir_all(child.path());
+            }
+        }
+        // Only succeeds when nothing is left in it.
+        let _ = fs::remove_dir(group.path());
+    }
+}
+
+fn sweep_temporaries(state: &Path) {
+    let Ok(entries) = fs::read_dir(state) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if (name.starts_with(".tmp") || name.ends_with(".tmp")) && entry.path().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Deletes every installed-plugin and data directory that neither lockfile
+/// references, plus stray temporary files. The caller holds the install lock.
+///
+/// Both lockfiles are read first and nothing is deleted if either is unreadable.
+pub fn collect_garbage(state: &Path) -> Result<()> {
+    let current = load_current(state)?;
+    let previous = load_prev(state)?;
+    let mut lockfiles = vec![&current];
+    lockfiles.extend(previous.as_ref());
+    sweep(
+        &state.join(CODE_ROOT),
+        &referenced(&lockfiles, |entry| &entry.install_dir),
+    );
+    sweep(
+        &state.join(DATA_ROOT),
+        &referenced(&lockfiles, |entry| &entry.data_dir),
+    );
+    sweep_temporaries(state);
+    Ok(())
+}
+
+/// Startup cleanup after a crash: runs only when no other process holds the
+/// install lock.
+pub fn startup_cleanup(state: &Path) {
+    match super::lock::InstallLock::try_acquire(state) {
+        Ok(Some(_lock)) => {
+            if let Err(error) = collect_garbage(state) {
+                eprintln!("Plugin cleanup skipped: {error:#}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("Plugin cleanup skipped: {error}"),
+    }
+}
+
+/// Recursively copies `from` into `to` (created if needed). Symbolic links
+/// are not followed or recreated.
+pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &CanonicalPluginId, version: &str, commit: &str) -> LockedPlugin {
+        let version = Version::parse(version).unwrap();
+        let relative = version_path(id, &version, commit);
+        LockedPlugin {
+            id: id.clone(),
+            alias: spatial_plugin_protocol::PluginAlias::new("demo").unwrap(),
+            version,
+            commit_sha: commit.to_owned(),
+            manifest_sha256: String::new(),
+            permissions_digest: String::new(),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "none".to_owned(),
+            install_dir: relative.clone(),
+            data_dir: relative,
+            dependencies: Vec::new(),
+            root: true,
+        }
+    }
+
+    #[test]
+    fn layout_names_carry_the_version_and_short_commit() {
+        let id = CanonicalPluginId::github("Owner", "Repo", None).unwrap();
+        let path = version_path(&id, &Version::parse("1.2.3").unwrap(), &"ab".repeat(20));
+        let (hash, version) = path.split_once('/').unwrap();
+        assert_eq!(hash.len(), 16);
+        assert_eq!(version, "1.2.3+abababababab");
+    }
+
+    #[test]
+    fn unsafe_lockfile_directories_are_refused() {
+        let id = CanonicalPluginId::github("o", "r", None).unwrap();
+        let mut bad = entry(&id, "1.0.0", &"a".repeat(40));
+        for raw in ["../x/y", "/abs/path", "one", "a/b/c", "a/../b"] {
+            bad.install_dir = raw.to_owned();
+            assert!(code_root(Path::new("/state"), &bad).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn garbage_collection_keeps_directories_of_either_lockfile() {
+        let state = tempfile::tempdir().unwrap();
+        let id = CanonicalPluginId::github("o", "r", None).unwrap();
+        let old = entry(&id, "1.0.0", &"a".repeat(40));
+        let new = entry(&id, "2.0.0", &"b".repeat(40));
+        let orphan = entry(&id, "9.0.0", &"c".repeat(40));
+        for item in [&old, &new, &orphan] {
+            fs::create_dir_all(code_root(state.path(), item).unwrap()).unwrap();
+            fs::create_dir_all(data_path(state.path(), item).unwrap()).unwrap();
+        }
+        let hash = state.path().join("plugins").join(id_hash(&id));
+        fs::create_dir_all(hash.join(".tmp-partial")).unwrap();
+        fs::write(state.path().join(".tmpAbC123"), "x").unwrap();
+        fs::write(state.path().join("plugins.lock.toml.tmp"), "x").unwrap();
+        // Directories that are not installed-plugin groups are never touched.
+        fs::create_dir_all(state.path().join("plugins/0123456789ab")).unwrap();
+        write_atomic(
+            &state.path().join(LOCKFILE),
+            PluginsLockfile {
+                generation: 2,
+                plugins: vec![new.clone()],
+                ..Default::default()
+            }
+            .to_toml_string()
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        write_atomic(
+            &state.path().join(PREV_LOCKFILE),
+            PluginsLockfile {
+                generation: 1,
+                plugins: vec![old.clone()],
+                ..Default::default()
+            }
+            .to_toml_string()
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        collect_garbage(state.path()).unwrap();
+        for kept in [&old, &new] {
+            assert!(code_root(state.path(), kept).unwrap().is_dir());
+            assert!(data_path(state.path(), kept).unwrap().is_dir());
+        }
+        assert!(!code_root(state.path(), &orphan).unwrap().exists());
+        assert!(!data_path(state.path(), &orphan).unwrap().exists());
+        assert!(!hash.join(".tmp-partial").exists());
+        assert!(!state.path().join(".tmpAbC123").exists());
+        assert!(!state.path().join("plugins.lock.toml.tmp").exists());
+        assert!(state.path().join("plugins/0123456789ab").is_dir());
+    }
+
+    #[test]
+    fn a_corrupt_lockfile_stops_the_sweep_before_deleting_anything() {
+        let state = tempfile::tempdir().unwrap();
+        let id = CanonicalPluginId::github("o", "r", None).unwrap();
+        let held = entry(&id, "1.0.0", &"a".repeat(40));
+        fs::create_dir_all(code_root(state.path(), &held).unwrap()).unwrap();
+        fs::write(state.path().join(LOCKFILE), "generation = [").unwrap();
+        assert!(collect_garbage(state.path()).is_err());
+        assert!(code_root(state.path(), &held).unwrap().is_dir());
+    }
+
+    #[test]
+    fn commit_keeps_the_replaced_lockfile_as_the_rollback_target() {
+        let state = tempfile::tempdir().unwrap();
+        let first = PluginsLockfile {
+            generation: 1,
+            ..Default::default()
+        };
+        let second = PluginsLockfile {
+            generation: 2,
+            ..Default::default()
+        };
+        commit(state.path(), &first).unwrap();
+        assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 0);
+        commit(state.path(), &second).unwrap();
+        assert_eq!(load_current(state.path()).unwrap().generation, 2);
+        assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 1);
+    }
+}

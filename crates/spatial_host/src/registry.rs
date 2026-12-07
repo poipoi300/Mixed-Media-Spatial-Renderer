@@ -35,11 +35,24 @@ impl Plugin {
     }
 }
 
+/// A set of installed-plugin changes the supervisor applies together.
+pub struct PluginChange {
+    /// Plugins to add, or whose installed version to replace.
+    pub upserts: Vec<Plugin>,
+    /// Canonical ids to remove.
+    pub removes: Vec<String>,
+    pub rollback_available: bool,
+    /// Plugins a rollback would change.
+    pub rollback_ids: BTreeSet<String>,
+}
+
 pub struct Registry {
     pub plugins: BTreeMap<String, Plugin>,
     config: PluginsConfig,
     path: PathBuf,
     pub view_controls: BTreeMap<String, Vec<String>>,
+    rollback_available: bool,
+    rollback_ids: BTreeSet<String>,
 }
 
 impl Registry {
@@ -58,6 +71,8 @@ impl Registry {
             config,
             path,
             view_controls: BTreeMap::new(),
+            rollback_available: false,
+            rollback_ids: BTreeSet::new(),
         };
         let mut dirs = Vec::new();
         if let Some(bundled) = bundled {
@@ -139,8 +154,128 @@ impl Registry {
                 },
             );
         }
+        registry.load_installed(state_dir)?;
+        registry.disable_unsatisfied()?;
+        (registry.rollback_available, registry.rollback_ids) =
+            crate::pkgmgr::rollback_state(state_dir);
         registry.save(&registry.config)?;
         Ok(registry)
+    }
+
+    /// Registers the plugins the lockfile pins. One that cannot be loaded is
+    /// reported and left out rather than failing the whole host.
+    fn load_installed(&mut self, state_dir: &Path) -> Result<()> {
+        let lockfile = crate::pkgmgr::lockfile::load_current(state_dir)?;
+        for entry in &lockfile.plugins {
+            let key = entry.id.to_string();
+            if self.plugins.contains_key(&key) {
+                bail!("Duplicate plugin {}", entry.id)
+            }
+            let enabled = self.config.is_enabled(&entry.id);
+            let settings = self.config.settings_for(&entry.id);
+            let plugin = match crate::pkgmgr::lockfile::plugin_from_lock(
+                state_dir, entry, enabled, settings,
+            ) {
+                Ok(plugin) => plugin,
+                Err(error) => {
+                    eprintln!("Skipping installed plugin {}: {error:#}", entry.id);
+                    continue;
+                }
+            };
+            if self
+                .plugins
+                .values()
+                .any(|other| other.alias == plugin.alias)
+            {
+                bail!("Duplicate configured plugin alias {}", plugin.alias);
+            }
+            self.config
+                .aliases
+                .insert(key.clone(), plugin.alias.clone());
+            fs::create_dir_all(&plugin.data_dir)?;
+            self.plugins.insert(key, plugin);
+        }
+        Ok(())
+    }
+
+    /// Disables installed plugins whose dependency on a bundled plugin the
+    /// bundled version no longer satisfies, and says why on each.
+    fn disable_unsatisfied(&mut self) -> Result<()> {
+        let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+        for (id, plugin) in &self.plugins {
+            if plugin.id.is_builtin() || !plugin.enabled {
+                continue;
+            }
+            for (key, spec) in &plugin.manifest.dependencies {
+                let Ok(dependency) = CanonicalPluginId::parse(key) else {
+                    continue;
+                };
+                if !dependency.is_builtin() {
+                    continue;
+                }
+                let reason = match self.plugins.get(key) {
+                    None => Some(format!(
+                        "Disabled: requires {key}, which this host does not bundle"
+                    )),
+                    Some(bundled) if !spec.version.matches(&bundled.manifest.version) => {
+                        Some(format!(
+                            "Disabled: requires {key} {} but {} is bundled",
+                            spec.version, bundled.manifest.version
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(reason) = reason {
+                    reasons.insert(id.clone(), reason);
+                    break;
+                }
+            }
+        }
+        for (id, reason) in reasons {
+            let affected = self.enabled(&id, false, true)?;
+            for dependent in affected.iter().filter(|dependent| **dependent != id) {
+                let plugin = self.plugins.get_mut(dependent).expect("affected plugin");
+                plugin.status = PluginStatus::Error;
+                plugin.message = Some(format!("Disabled: {id} is disabled"));
+            }
+            let plugin = self.plugins.get_mut(&id).expect("unsatisfied plugin");
+            plugin.status = PluginStatus::Error;
+            plugin.message = Some(reason);
+        }
+        Ok(())
+    }
+
+    /// Applies installs, replacements and removals made by the package manager.
+    pub fn apply(&mut self, change: &PluginChange) -> Result<()> {
+        let mut config = self.config.clone();
+        for plugin in &change.upserts {
+            config
+                .aliases
+                .insert(plugin.id.to_string(), plugin.alias.clone());
+        }
+        self.save(&config)?;
+        self.config = config;
+        for plugin in &change.upserts {
+            let key = plugin.id.to_string();
+            match self.plugins.get_mut(&key) {
+                Some(existing) => {
+                    existing.alias = plugin.alias.clone();
+                    existing.dir = plugin.dir.clone();
+                    existing.data_dir = plugin.data_dir.clone();
+                    existing.manifest = plugin.manifest.clone();
+                    existing.config_rev += 1;
+                }
+                None => {
+                    self.plugins.insert(key, plugin.clone());
+                }
+            }
+        }
+        for id in &change.removes {
+            self.plugins.remove(id);
+        }
+        self.rollback_available = change.rollback_available;
+        self.rollback_ids = change.rollback_ids.clone();
+        Ok(())
     }
 
     fn save(&self, config: &PluginsConfig) -> Result<()> {
@@ -280,12 +415,12 @@ impl Registry {
                 permissions: plugin.manifest.permissions.display_lines(),
                 os_trusted: plugin.manifest.os_trusted(),
                 config_panel: None,
-                can_rollback: false,
+                can_rollback: self.rollback_available && self.rollback_ids.contains(id),
             }
         }));
         PluginsListResponse {
             plugins,
-            rollback_available: false,
+            rollback_available: self.rollback_available,
         }
     }
 
@@ -293,6 +428,13 @@ impl Registry {
         for id in &request.plugin_ids {
             if !self.plugins.contains_key(id) {
                 bail!("Unknown or non-removable plugin {id}")
+            }
+        }
+        if request.op == PluginPreviewOp::Uninstall {
+            for id in &request.plugin_ids {
+                if self.plugins[id].id.is_builtin() {
+                    bail!("Built-in plugin {id} cannot be uninstalled")
+                }
             }
         }
         let dependents = self.dependents(&request.plugin_ids);
@@ -303,7 +445,9 @@ impl Registry {
         let enabling = request.op == PluginPreviewOp::Enable;
         let blocked: Vec<_> = dependents
             .iter()
-            .filter(|id| disabling && self.plugins[*id].enabled)
+            .filter(|id| {
+                disabling && (request.op == PluginPreviewOp::Uninstall || self.plugins[*id].enabled)
+            })
             .cloned()
             .collect();
         let mut response = PluginPreviewResponse {

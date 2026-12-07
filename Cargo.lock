@@ -6313,6 +6313,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -6323,6 +6324,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "toml",
+ "ureq",
  "walkdir",
  "windows-sys 0.61.2",
 ]
