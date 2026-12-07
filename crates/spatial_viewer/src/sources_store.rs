@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use spatial_api::{ControlValue, ControlValues, SourceEntry, UrlCatalog};
 
@@ -38,17 +38,53 @@ impl SourceReference {
     }
 }
 
-/// Config keys that hold a folder.
-const PATH_KEYS: [&str; 4] = ["path", "root", "folder", "directory"];
+/// Config keys that hold one folder.
+const PATH_KEYS: [&str; 5] = ["path", "root", "local_root", "folder", "directory"];
+/// Config keys that hold several folders as an OS path list.
+const PATH_LIST_KEYS: [&str; 2] = ["roots", "local_roots"];
+/// Config keys that hold several addresses.
+const URL_LIST_KEYS: [&str; 1] = ["urls"];
 
+/// Where `path` really points, so a link, a `..` or a trailing separator
+/// cannot hide a folder the user never approved. A folder that does not
+/// exist yet resolves through its deepest existing ancestor.
 fn normalized_local(path: &str) -> String {
     let trimmed = path.trim();
-    let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
-        trimmed.to_owned()
-    } else {
-        stripped.to_owned()
+    let path = Path::new(trimmed);
+    let Some((existing, mut resolved)) = path
+        .ancestors()
+        .find_map(|ancestor| Some((ancestor, ancestor.canonicalize().ok()?)))
+    else {
+        return lexical_local(path).to_string_lossy().into_owned();
+    };
+    let rest = path.strip_prefix(existing).unwrap_or(path);
+    for part in rest.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
     }
+    resolved.to_string_lossy().into_owned()
+}
+
+/// `path` with `.` and `..` folded away, for a path nothing of which exists.
+fn lexical_local(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() && !path.has_root() {
+                    resolved.push("..");
+                }
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
 }
 
 fn normalized_url(url: &str) -> String {
@@ -67,7 +103,7 @@ fn looks_like_web_address(text: &str) -> bool {
 
 /// Every folder and address `entry` reads from.
 pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
-    let mut references = Vec::new();
+    let mut found = Vec::new();
     for (key, value) in &entry.config {
         let ControlValue::Text(text) = value else {
             continue;
@@ -75,13 +111,28 @@ pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
         if text.trim().is_empty() {
             continue;
         }
-        let reference = if key == "url" || looks_like_web_address(text) {
-            SourceReference::Url(normalized_url(text))
-        } else if PATH_KEYS.contains(&key.as_str()) {
-            SourceReference::Local(normalized_local(text))
-        } else {
-            continue;
-        };
+        let key = key.as_str();
+        if PATH_LIST_KEYS.contains(&key) {
+            found.extend(
+                std::env::split_paths(text)
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .filter(|root| !root.trim().is_empty())
+                    .map(|root| SourceReference::Local(normalized_local(&root))),
+            );
+        } else if URL_LIST_KEYS.contains(&key) {
+            found.extend(
+                text.split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|url| !url.is_empty())
+                    .map(|url| SourceReference::Url(normalized_url(url))),
+            );
+        } else if key == "url" || looks_like_web_address(text) {
+            found.push(SourceReference::Url(normalized_url(text)));
+        } else if PATH_KEYS.contains(&key) {
+            found.push(SourceReference::Local(normalized_local(text)));
+        }
+    }
+    let mut references = Vec::new();
+    for reference in found {
         if !references.contains(&reference) {
             references.push(reference);
         }

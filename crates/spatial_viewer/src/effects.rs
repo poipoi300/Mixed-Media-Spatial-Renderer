@@ -1027,6 +1027,202 @@ mod tests {
         ));
     }
 
+    fn with_key(key: &str, value: &str) -> SourceEntry {
+        SourceEntry {
+            plugin_id: "example.plugin".to_owned(),
+            entry_id: String::new(),
+            config: ControlValues::from([(key.to_owned(), ControlValue::Text(value.to_owned()))]),
+        }
+    }
+
+    fn replace_with(entry: SourceEntry) -> TypedEffect {
+        TypedEffect::OpenSources {
+            entries: vec![entry],
+            mode: OpenSourcesMode::Replace,
+            push_history: true,
+        }
+    }
+
+    fn scratch_folder(scratch: &Scratch, name: &str) -> PathBuf {
+        let path = scratch.0.join(name);
+        std::fs::create_dir_all(&path).expect("scratch folder");
+        path
+    }
+
+    fn joined(paths: &[&Path]) -> String {
+        std::env::join_paths(paths)
+            .expect("joinable paths")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn asks(engine: &mut EffectEngine, current: &[SourceEntry], effect: TypedEffect) -> bool {
+        match engine.handle(&context(Some(PluginRuntimeKind::Rust), current), effect) {
+            EffectOutcome::Confirm(_) => true,
+            EffectOutcome::Run(SideEffect::ApplySources(_)) => false,
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_root_key_a_plugin_can_read_is_confirmed_when_new() {
+        let scratch = Scratch::new();
+        let approved = scratch_folder(&scratch, "approved");
+        let fresh = scratch_folder(&scratch, "fresh");
+        let current = vec![local(approved.to_str().unwrap())];
+        for key in ["path", "root", "local_root"] {
+            let mut engine = EffectEngine::default();
+            assert!(
+                asks(
+                    &mut engine,
+                    &current,
+                    replace_with(with_key(key, fresh.to_str().unwrap()))
+                ),
+                "{key}"
+            );
+            let prompt = engine.next_confirmation().unwrap().prompt_lines();
+            assert!(prompt.iter().any(|line| line.contains("fresh")), "{key}");
+            let mut engine = EffectEngine::default();
+            assert!(
+                !asks(
+                    &mut engine,
+                    &current,
+                    replace_with(with_key(key, approved.to_str().unwrap()))
+                ),
+                "{key} already approved"
+            );
+        }
+    }
+
+    #[test]
+    fn os_path_lists_are_confirmed_for_each_new_folder() {
+        let scratch = Scratch::new();
+        let approved = scratch_folder(&scratch, "approved");
+        let fresh = scratch_folder(&scratch, "fresh");
+        let current = vec![local(approved.to_str().unwrap())];
+        for key in ["roots", "local_roots"] {
+            let mut engine = EffectEngine::default();
+            let mixed = joined(&[&approved, &fresh]);
+            assert!(
+                asks(&mut engine, &current, replace_with(with_key(key, &mixed))),
+                "{key}"
+            );
+            let prompt = engine
+                .next_confirmation()
+                .unwrap()
+                .prompt_lines()
+                .join("\n");
+            assert!(prompt.contains("fresh"), "{key}");
+            assert!(!prompt.contains("approved"), "{key}");
+            let mut engine = EffectEngine::default();
+            let known = joined(&[&approved]);
+            assert!(
+                !asks(&mut engine, &current, replace_with(with_key(key, &known))),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_segments_and_missing_folders_cannot_hide_a_new_location() {
+        let scratch = Scratch::new();
+        let approved = scratch_folder(&scratch, "approved");
+        let current = vec![local(approved.to_str().unwrap())];
+        let mut engine = EffectEngine::default();
+        let sibling = format!("{}/../elsewhere", approved.display());
+        assert!(asks(
+            &mut engine,
+            &current,
+            replace_with(with_key("local_root", &sibling))
+        ));
+        let mut engine = EffectEngine::default();
+        let not_yet = format!("{}/not/yet/created/../there", approved.display());
+        assert!(asks(
+            &mut engine,
+            &current,
+            replace_with(with_key("root", &not_yet))
+        ));
+        let Some(ConfirmationKind::OpenSources { additions, .. }) =
+            engine.next_confirmation().map(|pending| &pending.kind)
+        else {
+            panic!("asks about sources");
+        };
+        let resolved = approved.join("not/yet/there");
+        assert_eq!(additions, &[format!("folder {}", resolved.display())]);
+        let same = format!("{}/./sub/../", approved.display());
+        let mut engine = EffectEngine::default();
+        assert!(!asks(
+            &mut engine,
+            &current,
+            replace_with(with_key("path", &same))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_new_folder_is_confirmed_and_a_link_to_a_known_one_is_not() {
+        let scratch = Scratch::new();
+        let approved = scratch_folder(&scratch, "approved");
+        let fresh = scratch_folder(&scratch, "fresh");
+        let to_fresh = scratch.0.join("to_fresh");
+        let to_approved = scratch.0.join("to_approved");
+        std::os::unix::fs::symlink(&fresh, &to_fresh).expect("link");
+        std::os::unix::fs::symlink(&approved, &to_approved).expect("link");
+        let current = vec![local(approved.to_str().unwrap())];
+        for key in ["path", "local_root", "roots"] {
+            let mut engine = EffectEngine::default();
+            assert!(
+                asks(
+                    &mut engine,
+                    &current,
+                    replace_with(with_key(key, to_fresh.to_str().unwrap()))
+                ),
+                "{key}"
+            );
+            let prompt = engine
+                .next_confirmation()
+                .unwrap()
+                .prompt_lines()
+                .join("\n");
+            assert!(
+                prompt.contains("fresh") && !prompt.contains("to_fresh"),
+                "{prompt}"
+            );
+            let mut engine = EffectEngine::default();
+            assert!(
+                !asks(
+                    &mut engine,
+                    &current,
+                    replace_with(with_key(key, to_approved.to_str().unwrap()))
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_address_in_a_list_key_is_confirmed() {
+        let current = vec![page("https://example.com/a")];
+        let mut engine = EffectEngine::default();
+        assert!(!asks(
+            &mut engine,
+            &current,
+            replace_with(with_key("urls", "https://example.com/a"))
+        ));
+        let mixed = "https://example.com/a, https://other.example/b".to_owned();
+        assert!(asks(
+            &mut engine,
+            &current,
+            replace_with(with_key("urls", &mixed))
+        ));
+        let prompt = engine
+            .next_confirmation()
+            .unwrap()
+            .prompt_lines()
+            .join("\n");
+        assert!(prompt.contains("other.example") && !prompt.contains("example.com/a"));
+    }
+
     #[test]
     fn sources_without_locations_need_no_confirmation() {
         let mut engine = EffectEngine::default();
