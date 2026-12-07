@@ -1064,6 +1064,51 @@ fn publish_change_serializes_with_settings_writes_across_hosts() {
 }
 
 #[test]
+fn registry_load_serializes_with_config_lock_and_preserves_live_settings() {
+    use spatial_host::pkgmgr::lock::ConfigLock;
+
+    let (scratch, remotes) = setup();
+    remotes
+        .repo("o", "app", None)
+        .publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+
+    let held = ConfigLock::acquire(&harness.state).unwrap();
+    let state_b = harness.state.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let host_b = thread::spawn(move || {
+        let supervisor = Supervisor::start(&state_b, None, &[]).unwrap();
+        let _ = started_tx.send(());
+        supervisor
+    });
+    assert!(
+        started_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "Registry::load must wait for ConfigLock before reading plugins.toml"
+    );
+
+    let saved = ControlValues::from([("shape".into(), ControlValue::Text("sphere".into()))]);
+    let config_path = harness.state.join("plugins.toml");
+    let mut on_disk: spatial_plugin_protocol::PluginsConfig =
+        toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    on_disk.plugins.entry(APP.to_owned()).or_default().settings = saved.clone();
+    fs::write(&config_path, toml::to_string_pretty(&on_disk).unwrap()).unwrap();
+    drop(held);
+
+    let host_b = host_b.join().unwrap();
+    let loaded = host_b
+        .plugins()
+        .unwrap()
+        .into_iter()
+        .find(|plugin| plugin.id.to_string() == APP)
+        .unwrap();
+    assert_eq!(loaded.settings, saved);
+    let after: spatial_plugin_protocol::PluginsConfig =
+        toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(after.settings_for(&harness.entry(APP).id), saved);
+}
+
+#[test]
 fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     let (scratch, remotes) = setup();
     let app = remotes.repo("o", "app", None);

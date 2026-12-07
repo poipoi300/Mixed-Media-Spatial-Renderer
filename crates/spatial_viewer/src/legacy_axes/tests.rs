@@ -379,7 +379,7 @@ fn an_answer_for_the_view_on_show_fills_it_unless_the_user_has_arranged_it() {
         if arranged_meanwhile {
             arrangement.start_view(Default::default(), 7);
         }
-        let settled = lookup.settle(&mut store, &mut arrangement, true);
+        let settled = lookup.settle(&mut store, &mut arrangement, true, Vec3::ZERO);
         if arranged_meanwhile {
             assert_eq!(arrangement.folders_made(), 7, "the user's work stays");
         } else {
@@ -427,7 +427,9 @@ fn listed(plugins: Vec<spatial_api::PluginSummary>) -> (&'static str, String) {
 fn settled(lookup: &mut LegacyAxesLookup, store: &mut ArrangementStore) -> AxesSettled {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(settled) = lookup.settle(store, &mut ManualArrangement::default(), true) {
+        if let Some(settled) =
+            lookup.settle(store, &mut ManualArrangement::default(), true, Vec3::ZERO)
+        {
             return settled;
         }
         assert!(std::time::Instant::now() < deadline, "no answer arrived");

@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use bevy::prelude::Vec3;
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use spatial_api::{
     ControlValue, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, SourceEntry,
@@ -169,6 +170,7 @@ impl LegacyAxesLookup {
         store: &mut ArrangementStore,
         arrangement: &mut ManualArrangement,
         camera_unchanged: bool,
+        origin: Vec3,
     ) -> Option<AxesSettled> {
         let (at, answer) =
             self.pending.iter().enumerate().find_map(|(at, pending)| {
@@ -188,7 +190,7 @@ impl LegacyAxesLookup {
         let unchanged = camera_unchanged && store.unchanged_since_kept(arrangement);
         let settled = settle_answer(store, &pending, answer, unchanged);
         if let AxesSettled::Migrated { live: true, .. } = &settled {
-            store.reload_current(arrangement);
+            store.reload_current(arrangement, origin);
         }
         Some(settled)
     }

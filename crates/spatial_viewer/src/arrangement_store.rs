@@ -891,13 +891,14 @@ impl ArrangementStore {
         self.kept_revision == Some(arrangement.revision())
     }
 
-    /// Starts the live arrangement again from what its view now holds.
-    pub(crate) fn reload_current(&mut self, arrangement: &mut ManualArrangement) {
+    /// Starts the live arrangement again from what its view now holds,
+    /// positioned relative to `origin` so an active scene keeps its origin.
+    pub(crate) fn reload_current(&mut self, arrangement: &mut ManualArrangement, origin: Vec3) {
         let Some(view) = &self.current_view else {
             return;
         };
         let saved = self.views.get(view).cloned().unwrap_or_default();
-        arrangement.start_view(live_contents(&saved, Vec3::ZERO), saved.folders_made);
+        arrangement.start_view(live_contents(&saved, origin), saved.folders_made);
         self.kept_revision = Some(arrangement.revision());
     }
 

@@ -956,10 +956,16 @@ pub(crate) fn poll_session_stream(
             });
     let camera_unchanged = !state.view_settings.remember_camera || live_camera_untouched;
     let mut migrated_live = false;
+    let reload_origin = if view_switched {
+        Vec3::ZERO
+    } else {
+        scene.folders.origin
+    };
     while let Some(settled) = session.axes_lookup.settle(
         &mut state.arrangements,
         &mut state.catalog.arrangement(),
         camera_unchanged,
+        reload_origin,
     ) {
         match settled {
             AxesSettled::Ambiguous(notice) => state.notices.post(notice),
@@ -975,7 +981,7 @@ pub(crate) fn poll_session_stream(
             .filter(|_| state.view_settings.remember_camera);
         menu.initial_player_placement.reset(remembered);
     } else if migrated_live {
-        state.folder_view.reset_to_first_open();
+        state.folder_view.relayout(None);
         if state.view_settings.remember_camera && live_camera_untouched {
             menu.initial_player_placement
                 .reset(state.arrangements.current_camera());

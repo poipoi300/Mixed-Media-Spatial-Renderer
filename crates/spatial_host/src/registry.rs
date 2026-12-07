@@ -61,14 +61,19 @@ pub struct Registry {
 impl Registry {
     pub fn load(state_dir: &Path, bundled: Option<&Path>, paths: &[PathBuf]) -> Result<Self> {
         fs::create_dir_all(state_dir)?;
+        let config_lock = crate::pkgmgr::lock::ConfigLock::acquire(state_dir)?;
         let path = state_dir.join("plugins.toml");
-        let config = match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("Parse {}", path.display()))?
+        let (config, existed) = match fs::read_to_string(&path) {
+            Ok(text) => (
+                toml::from_str(&text).with_context(|| format!("Parse {}", path.display()))?,
+                true,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (PluginsConfig::default(), false)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PluginsConfig::default(),
             Err(error) => return Err(error.into()),
         };
+        let initial_config = config.clone();
         let mut registry = Self {
             plugins: BTreeMap::new(),
             config,
@@ -158,10 +163,12 @@ impl Registry {
             );
         }
         registry.load_installed(state_dir)?;
-        registry.disable_unsatisfied()?;
+        if !existed || registry.config != initial_config {
+            registry.save(&registry.config)?;
+        }
+        registry.disable_unsatisfied(&config_lock)?;
         (registry.rollback_available, registry.rollback_ids) =
             crate::pkgmgr::rollback_state(state_dir);
-        registry.save(&registry.config)?;
         Ok(registry)
     }
 
@@ -203,7 +210,7 @@ impl Registry {
 
     /// Disables installed plugins whose dependency on a bundled plugin the
     /// bundled version no longer satisfies, and says why on each.
-    fn disable_unsatisfied(&mut self) -> Result<()> {
+    fn disable_unsatisfied(&mut self, config_lock: &crate::pkgmgr::lock::ConfigLock) -> Result<()> {
         let mut reasons: BTreeMap<String, String> = BTreeMap::new();
         for (id, plugin) in &self.plugins {
             if plugin.id.is_builtin() || !plugin.enabled {
@@ -235,7 +242,7 @@ impl Registry {
             }
         }
         for (id, reason) in reasons {
-            let affected = self.enabled(&id, false, true)?;
+            let affected = self.enabled_locked(&id, false, true, config_lock)?;
             for dependent in affected.iter().filter(|dependent| **dependent != id) {
                 let plugin = self.plugins.get_mut(dependent).expect("affected plugin");
                 plugin.status = PluginStatus::Error;
@@ -420,6 +427,17 @@ impl Registry {
     }
 
     pub fn enabled(&mut self, id: &str, enabled: bool, cascade: bool) -> Result<Vec<String>> {
+        let config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
+        self.enabled_locked(id, enabled, cascade, &config_lock)
+    }
+
+    fn enabled_locked(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        cascade: bool,
+        _config_lock: &crate::pkgmgr::lock::ConfigLock,
+    ) -> Result<Vec<String>> {
         let plugin = self
             .plugins
             .get(id)
@@ -440,7 +458,6 @@ impl Registry {
             }
             affected.extend(dependents);
         }
-        let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
         let mut config = self.read_live_config()?;
         for id in &affected {
             config.set_enabled(&self.plugins[id].id, enabled);

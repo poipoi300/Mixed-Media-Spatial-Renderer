@@ -1929,6 +1929,14 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
         "partial guess should initially place kept.png at x = 1.0"
     );
 
+    // Open a folder before the delayed lookup answers; same-view migration must
+    // preserve open folder state while updating billboard placement.
+    let folder = crate::folders::FolderKey::Group(Arc::from("cats"));
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .toggle(&folder, 0.0);
+    assert!(app.world().resource::<FolderViewState>().is_open(&folder));
+
     // Resolve delayed axis lookup with NO follow-up projection update.
     release_tx.send(()).unwrap();
     advance_until(&mut app, |app| {
@@ -1939,6 +1947,10 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
     });
     server.join().unwrap();
 
+    assert!(
+        app.world().resource::<FolderViewState>().is_open(&folder),
+        "same-view delayed migration must keep open folder state"
+    );
     let updated_x = app.world().resource::<ExplorerScene>().image_points[0]
         .position
         .x;

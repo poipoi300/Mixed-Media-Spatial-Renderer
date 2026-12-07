@@ -42,7 +42,7 @@ impl ConfigLock {
     /// Blocks until the exclusive config/publication lock is acquired.
     pub fn acquire(state: &Path) -> io::Result<Self> {
         let file = open_lock_file(&state.join(CONFIG_LOCK_FILE))?;
-        lock_blocking(&file)?;
+        file.lock()?;
         Ok(Self { _file: file })
     }
 }
@@ -102,47 +102,6 @@ fn try_lock(file: &File) -> io::Result<bool> {
         Ok(false)
     } else {
         Err(error)
-    }
-}
-
-#[cfg(unix)]
-fn lock_blocking(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    loop {
-        // The descriptor stays open for the lifetime of `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return Err(error);
-    }
-}
-
-#[cfg(windows)]
-fn lock_blocking(file: &File) -> io::Result<()> {
-    use std::mem::zeroed;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-    let mut overlapped: OVERLAPPED = unsafe { zeroed() };
-    let locked = unsafe {
-        LockFileEx(
-            file.as_raw_handle() as HANDLE,
-            LOCKFILE_EXCLUSIVE_LOCK,
-            0,
-            1,
-            0,
-            &mut overlapped,
-        )
-    };
-    if locked != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
