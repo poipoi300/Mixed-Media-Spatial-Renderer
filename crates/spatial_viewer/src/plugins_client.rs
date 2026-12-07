@@ -291,7 +291,7 @@ fn apply_outcome(
             plan_id,
             result: Ok(preview),
         } => {
-            let loss = arrangements.arrangement_loss(&preview);
+            let loss = arrangements.update_arrangement_loss(&preview);
             panel.resolve_plan_preview(&plan_id, loss.message());
         }
         Outcome::PlanPreview {
@@ -445,6 +445,45 @@ mod tests {
             Some("1 saved arrangements (0 cameras) won't carry over")
         );
         assert!(panel.take_requests().is_empty());
+    }
+
+    #[test]
+    fn an_update_plan_warns_about_layouts_whose_new_controls_are_unknown() {
+        let mut arrangements = ArrangementStore::in_memory();
+        arrangements.insert_test_view(
+            ViewKeyInput {
+                sources: Vec::new(),
+                layout_id: "embeddings".to_owned(),
+                view_values: ControlValues::from([("seed".to_owned(), ControlValue::Number(1.0))]),
+            }
+            .canonical_json(),
+        );
+        let mut panel = ready_panel(vec![summary("embeddings", true)]);
+        panel.show_plan(PluginResolveResponse {
+            plan_id: "plan-1".to_owned(),
+            lockfile_generation: 1,
+            nodes: Vec::new(),
+            disclosure: String::new(),
+            preflight_errors: vec!["pending".to_owned()],
+        });
+        apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::PlanPreview {
+                plan_id: "plan-1".to_owned(),
+                result: Ok(PluginPreviewResponse {
+                    proposed_layout_ids: vec!["embeddings".to_owned()],
+                    ..Default::default()
+                }),
+            },
+        );
+        assert_eq!(
+            panel
+                .plan()
+                .and_then(|plan| plan.arrangement_loss.as_deref()),
+            Some("1 saved arrangements (0 cameras) may not carry over")
+        );
     }
 
     #[test]

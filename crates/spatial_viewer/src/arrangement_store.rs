@@ -223,20 +223,28 @@ pub(crate) struct LegacyViewSources {
 pub(crate) struct ArrangementLoss {
     pub arrangements: usize,
     pub cameras: usize,
+    /// Arrangements and cameras the preview cannot vouch for: their layout
+    /// stays, but the controls its new version publishes are not known yet.
+    pub possible_arrangements: usize,
+    pub possible_cameras: usize,
 }
 
 impl ArrangementLoss {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.arrangements == 0 && self.cameras == 0
-    }
-
     pub(crate) fn message(&self) -> Option<String> {
-        (!self.is_empty()).then(|| {
-            format!(
+        let mut parts = Vec::new();
+        if self.arrangements != 0 || self.cameras != 0 {
+            parts.push(format!(
                 "{} saved arrangements ({} cameras) won't carry over",
                 self.arrangements, self.cameras
-            )
-        })
+            ));
+        }
+        if self.possible_arrangements != 0 || self.possible_cameras != 0 {
+            parts.push(format!(
+                "{} saved arrangements ({} cameras) may not carry over",
+                self.possible_arrangements, self.possible_cameras
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -706,6 +714,21 @@ impl ArrangementStore {
     /// keyed. A preview that lists no layouts, or none for a layout, says
     /// nothing about them.
     pub(crate) fn arrangement_loss(&self, preview: &PluginPreviewResponse) -> ArrangementLoss {
+        self.loss_of(preview, false)
+    }
+
+    /// [`Self::arrangement_loss`] for an update. A layout the update keeps
+    /// but lists no controls for has controls the preview cannot tell before
+    /// the new version runs, so the arrangements of it that carry a view
+    /// control are counted as possibly lost instead of as safe.
+    pub(crate) fn update_arrangement_loss(
+        &self,
+        preview: &PluginPreviewResponse,
+    ) -> ArrangementLoss {
+        self.loss_of(preview, true)
+    }
+
+    fn loss_of(&self, preview: &PluginPreviewResponse, controls_unknown: bool) -> ArrangementLoss {
         let mut loss = ArrangementLoss::default();
         for key in self.views.keys().chain(
             self.cameras
@@ -725,12 +748,23 @@ impl ArrangementStore {
             let rekeyed = preview.item_key_scheme_changes.iter().any(|changed| {
                 *changed == layout_id || sources.iter().any(|(plugin_id, _)| plugin_id == changed)
             });
+            let unknown_controls = controls_unknown
+                && !view_values.is_empty()
+                && preview.proposed_layout_ids.contains(&layout_id)
+                && !preview.proposed_view_controls.contains_key(&layout_id);
             if unlisted_layout || dropped_control || rekeyed {
                 if self.views.contains_key(key) {
                     loss.arrangements += 1;
                 }
                 if self.cameras.contains_key(key) {
                     loss.cameras += 1;
+                }
+            } else if unknown_controls {
+                if self.views.contains_key(key) {
+                    loss.possible_arrangements += 1;
+                }
+                if self.cameras.contains_key(key) {
+                    loss.possible_cameras += 1;
                 }
             }
         }
@@ -1441,7 +1475,8 @@ mod tests {
             loss,
             ArrangementLoss {
                 arrangements: 3,
-                cameras: 2
+                cameras: 2,
+                ..default()
             }
         );
         assert_eq!(
@@ -1457,6 +1492,56 @@ mod tests {
         assert_eq!(
             store.arrangement_loss(&kept_all),
             ArrangementLoss::default()
+        );
+        // An update that keeps a layout without listing its new controls
+        // cannot vouch for the arrangements that carry one of them; a listed
+        // layout is still matched exactly, and a view with no controls is safe.
+        let update = store.update_arrangement_loss(&kept_all);
+        assert_eq!(
+            update,
+            ArrangementLoss {
+                possible_arrangements: 1,
+                ..default()
+            }
+        );
+        assert_eq!(
+            update.message().as_deref(),
+            Some("1 saved arrangements (0 cameras) may not carry over")
+        );
+        let known_unchanged = PluginPreviewResponse {
+            proposed_view_controls: BTreeMap::from([(
+                "shapes".to_owned(),
+                vec!["shapes::seed".to_owned()],
+            )]),
+            ..kept_all.clone()
+        };
+        assert_eq!(
+            store.update_arrangement_loss(&known_unchanged),
+            ArrangementLoss::default()
+        );
+        let known_dropped = PluginPreviewResponse {
+            proposed_view_controls: BTreeMap::from([("shapes".to_owned(), Vec::new())]),
+            ..kept_all.clone()
+        };
+        assert_eq!(
+            store.update_arrangement_loss(&known_dropped),
+            ArrangementLoss {
+                arrangements: 1,
+                ..default()
+            }
+        );
+        let mixed = ArrangementLoss {
+            arrangements: 2,
+            cameras: 1,
+            possible_arrangements: 3,
+            possible_cameras: 0,
+        };
+        assert_eq!(
+            mixed.message().as_deref(),
+            Some(
+                "2 saved arrangements (1 cameras) won't carry over; \
+                 3 saved arrangements (0 cameras) may not carry over"
+            )
         );
         assert_eq!(
             store.arrangement_loss(&PluginPreviewResponse::default()),
