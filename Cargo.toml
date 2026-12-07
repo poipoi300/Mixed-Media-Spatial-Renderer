@@ -17,6 +17,8 @@ members = [
     "crates/url_catalog",
     "crates/desktop_windows",
     "plugins/embeddings",
+    "plugins/shapes",
+    "plugins/dimensions",
 ]
 resolver = "2"
 

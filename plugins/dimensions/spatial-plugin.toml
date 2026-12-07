@@ -1,0 +1,11 @@
+id = "dimensions"
+name = "Dimensions"
+version = "0.1.0"
+runtime = "rust"
+entry = "spatial-plugin-dimensions"
+host_api = "^1"
+
+[[layouts]]
+id = "dimensions"
+label = "Dimensions"
+score_axis = "axis"

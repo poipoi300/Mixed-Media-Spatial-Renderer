@@ -1,0 +1,396 @@
+use serde_json::json;
+use spatial_plugin_dimensions::project_layout;
+use spatial_sdk::api::{
+    ControlPanel, ControlPersist, ControlSection, ControlValue, ControlWidget, LocalActionKind,
+};
+use spatial_sdk::protocol::{
+    FacetColumn, LayoutProjectParams, LayoutProjectResult, PluginManifest, ScoreAxisPolicy,
+};
+use spatial_sdk::{encode_f32_le, encode_u32_le, AttachmentMap, CancelToken};
+
+const MISSING: u32 = 99;
+
+fn text(value: &str) -> ControlValue {
+    ControlValue::Text(value.into())
+}
+
+fn inline(key: &str, name: &str, dict: &[&str], codes: &[u32]) -> FacetColumn {
+    FacetColumn::CategoricalInline {
+        key: key.into(),
+        display_name: name.into(),
+        dict: dict.iter().map(|value| (*value).into()).collect(),
+        codes: codes.into(),
+        null_code: MISSING,
+    }
+}
+
+fn numeric(key: &str, attachment_id: u32, len: usize) -> FacetColumn {
+    FacetColumn::NumericF32 {
+        key: key.into(),
+        display_name: key.into(),
+        attachment_id,
+        len,
+    }
+}
+
+fn mixed() -> (LayoutProjectParams, AttachmentMap) {
+    let mut attachments = AttachmentMap::default();
+    attachments.insert(3, encode_u32_le(&[0, 0, 1, 0, MISSING, 1]));
+    attachments.insert(4, encode_f32_le(&[1.0, 1.0, -10.0, f32::NAN, -0.5, -10.0]));
+    attachments.insert(5, encode_f32_le(&[0.2, 0.2, 0.9, 0.6, f32::NAN, 0.9]));
+    let params = LayoutProjectParams {
+        layout_id: "dimensions".into(),
+        item_ids: (10..16).collect(),
+        facet_columns: vec![
+            FacetColumn::Categorical {
+                key: "library.collection".into(),
+                display_name: "Collection".into(),
+                dict: vec!["Winter".into(), "Autumn".into()],
+                codes_attachment_id: 3,
+                null_code: MISSING,
+                len: 6,
+            },
+            inline(
+                "std.created_at",
+                "Created at",
+                &["2025-11-07", "2025-09-05"],
+                &[0, 0, 1, 1, 0, 1],
+            ),
+            inline(
+                "std.media_length_bucket",
+                "Media length",
+                &["5-15 s"],
+                &[0, 0, 0, MISSING, 0, 0],
+            ),
+            numeric("camera.exposure", 4, 6),
+            numeric("score:quality:Sharpness", 5, 6),
+        ],
+        control_values: [
+            ("x_axis".into(), text("library.collection")),
+            ("y_axis".into(), text("std.created_at")),
+            ("z_axis".into(), text("std.media_length_bucket")),
+        ]
+        .into(),
+        activated: None,
+        offset: 0,
+        limit: 6,
+        place_score_channel: None,
+    };
+    (params, attachments)
+}
+
+fn run(params: &LayoutProjectParams, attachments: &AttachmentMap) -> LayoutProjectResult {
+    project_layout(params, attachments, &CancelToken::default()).unwrap()
+}
+
+fn panel(result: &LayoutProjectResult) -> ControlPanel {
+    ControlPanel {
+        widgets: vec![ControlWidget::Sections {
+            id: "plugin".into(),
+            sections: result
+                .sections
+                .iter()
+                .map(|section| serde_json::from_value::<ControlSection>(section.clone()).unwrap())
+                .collect(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn mixed_columns_pack_cuboids_and_axes_swap_by_facet_key() {
+    let (mut params, attachments) = mixed();
+    let first = run(&params, &attachments);
+    assert_eq!(
+        first.axis_labels,
+        ["Collection", "Created at", "Media length"].map(|label| Some(label.into()))
+    );
+    assert_eq!(
+        first.points[0].coordinate_labels,
+        ["Winter", "2025-11-07", "5-15 s"].map(|label| Some(label.into()))
+    );
+    assert_eq!(
+        first.points[2].coordinate_labels,
+        ["Autumn", "2025-09-05", "5-15 s"].map(|label| Some(label.into()))
+    );
+    let first_group = first.points[0].group.as_ref().unwrap();
+    assert_eq!(first_group.index, [1, 1, 0]);
+    assert_eq!(first_group.offset, [-0.5, 0.0, 0.0]);
+    let second_group = first.points[1].group.as_ref().unwrap();
+    assert_eq!(first_group.key, second_group.key);
+    assert_eq!(second_group.offset, [0.5, 0.0, 0.0]);
+    assert_eq!(first.points[0].position, [1.5, 1.0, 0.0]);
+    assert_eq!(first.points[1].position, [2.5, 1.0, 0.0]);
+    assert_eq!(
+        first
+            .stats
+            .iter()
+            .find(|line| line.label == "groups")
+            .unwrap()
+            .value,
+        "4"
+    );
+
+    let widgets = panel(&first);
+    for id in [
+        "x_axis",
+        "y_axis",
+        "z_axis",
+        "packing",
+        "spacing",
+        "bucket_count",
+        "unmapped_missing",
+    ] {
+        assert_eq!(
+            widgets.find(id).unwrap().own_persist(),
+            ControlPersist::View,
+            "{id}"
+        );
+        assert_eq!(widgets.submit_action_for(id), Some("apply"));
+    }
+    for (button, a, b) in [
+        ("swap_xy", "x_axis", "y_axis"),
+        ("swap_yz", "y_axis", "z_axis"),
+        ("swap_xz", "x_axis", "z_axis"),
+    ] {
+        let ControlWidget::LocalAction {
+            action: LocalActionKind::SwapValues { first, second },
+            ..
+        } = widgets.find(button).unwrap()
+        else {
+            panic!("expected SwapValues for {button}");
+        };
+        assert_eq!((first.as_str(), second.as_str()), (a, b));
+    }
+    let ControlWidget::Select { value, options, .. } = widgets.find("x_axis").unwrap() else {
+        panic!("expected an axis choice");
+    };
+    assert_eq!(value, "library.collection");
+    assert!(options
+        .iter()
+        .any(|option| option.value == "score:quality:Sharpness"));
+    assert!(options.iter().any(|option| option.value == "none"));
+    assert!(options
+        .iter()
+        .all(|option| option.value.parse::<u32>().is_err()));
+
+    params.facet_columns.reverse();
+    assert_eq!(run(&params, &attachments), first);
+    params
+        .control_values
+        .insert("x_axis".into(), text("std.created_at"));
+    params
+        .control_values
+        .insert("y_axis".into(), text("library.collection"));
+    params.activated = Some("apply".into());
+    let swapped = run(&params, &attachments);
+    assert_eq!(
+        swapped.points[0].coordinate_labels,
+        ["2025-11-07", "Winter", "5-15 s"].map(|label| Some(label.into()))
+    );
+    assert_ne!(swapped.frame_id, first.frame_id);
+    assert!(swapped.clear_drafts);
+}
+
+#[test]
+fn missing_values_are_grouped_or_docked_by_control() {
+    let (mut params, attachments) = mixed();
+    let first = run(&params, &attachments);
+    assert_eq!(
+        first.points[3].coordinate_labels[2].as_deref(),
+        Some("no length")
+    );
+    assert_eq!(
+        first.points[4].coordinate_labels[0].as_deref(),
+        Some("(missing)")
+    );
+    assert!(first.unmapped_reasons.is_empty());
+
+    params
+        .control_values
+        .insert("y_axis".into(), text("camera.exposure"));
+    let numeric = run(&params, &attachments);
+    assert_eq!(
+        numeric.points[3].coordinate_labels[1].as_deref(),
+        Some("(missing)")
+    );
+    assert!(
+        numeric.points[2].group.as_ref().unwrap().index[1]
+            < numeric.points[0].group.as_ref().unwrap().index[1]
+    );
+    assert_eq!(
+        numeric.points[2].coordinate_labels[1].as_deref(),
+        Some("[-10, -7.8)")
+    );
+
+    params
+        .control_values
+        .insert("unmapped_missing".into(), ControlValue::Bool(true));
+    let docked = run(&params, &attachments);
+    assert_eq!(docked.unmapped_reasons[&13], "Missing camera.exposure");
+    assert_eq!(docked.unmapped_reasons[&14], "Missing Collection");
+    assert_eq!(docked.points.len(), 4);
+    assert!(docked
+        .points
+        .iter()
+        .all(|point| !docked.unmapped_reasons.contains_key(&point.item_id)));
+}
+
+#[test]
+fn score_placement_overrides_z_and_preserves_its_saved_facet_key() {
+    let (mut params, attachments) = mixed();
+    let original = run(&params, &attachments);
+    params.place_score_channel = Some("score:quality:Sharpness".into());
+    params
+        .control_values
+        .insert("bucket_count".into(), ControlValue::Number(2.0));
+    let score = run(&params, &attachments);
+    assert_eq!(score.score_axis, ScoreAxisPolicy::Axis);
+    assert_eq!(score.axis_labels[2].as_deref(), Some("Sharpness"));
+    assert_ne!(score.frame_id, original.frame_id);
+    assert_eq!(
+        panel(&score).find("z_axis").unwrap().value(),
+        Some(text("std.media_length_bucket"))
+    );
+    assert!(score.points[0].coordinate_labels[2]
+        .as_deref()
+        .unwrap()
+        .starts_with('['));
+    assert_eq!(
+        score.points[0].coordinate_labels[2],
+        score.points[1].coordinate_labels[2]
+    );
+    assert_eq!(
+        score.points[0].group,
+        score.points[1].group.clone().map(|mut group| {
+            group.offset = [-0.5, 0.0, 0.0];
+            group
+        })
+    );
+    assert_ne!(
+        score.points[0].coordinate_labels[2],
+        score.points[2].coordinate_labels[2]
+    );
+    assert_eq!(
+        score.points[4].coordinate_labels[2].as_deref(),
+        Some("(missing)")
+    );
+    assert!(score.points.iter().all(|point| !point.mutable_position));
+
+    params.offset = 1;
+    params.limit = 2;
+    let second = run(&params, &attachments);
+    assert_eq!(score.frame_id, second.frame_id);
+    assert_eq!(second.points, score.points[1..3]);
+
+    params.offset = 0;
+    params.limit = 6;
+    params.place_score_channel = None;
+    let restored = run(&params, &attachments);
+    assert_eq!(restored.axis_labels, original.axis_labels);
+    assert_eq!(restored.points, original.points);
+    assert_eq!(restored.frame_id, original.frame_id);
+}
+
+#[test]
+fn numeric_timestamps_and_durations_use_calendar_and_length_buckets() {
+    let (mut params, mut attachments) = mixed();
+    params
+        .facet_columns
+        .retain(|column| !matches!(column, FacetColumn::CategoricalInline { .. }));
+    params.facet_columns.push(numeric("std.created_at", 10, 6));
+    params.facet_columns.push(numeric("std.duration_s", 11, 6));
+    attachments.insert(
+        10,
+        encode_f32_le(&[3600.0, 86399.0, 86400.0, -1.0, 0.0, f32::NAN]),
+    );
+    attachments.insert(11, encode_f32_le(&[4.99, 5.0, 15.0, 1200.0, f32::NAN, 0.0]));
+    let projection = run(&params, &attachments);
+    let expected = [
+        ("1970-01-01", "under 5 s"),
+        ("1970-01-01", "5-15 s"),
+        ("1970-01-02", "15-30 s"),
+        ("1969-12-31", "20-40 min"),
+        ("1970-01-01", "no length"),
+        ("(missing)", "no length"),
+    ];
+    for (point, (day, length)) in projection.points.iter().zip(expected) {
+        assert_eq!(point.coordinate_labels[1].as_deref(), Some(day));
+        assert_eq!(point.coordinate_labels[2].as_deref(), Some(length));
+    }
+    assert_eq!(projection.points[0].group.as_ref().unwrap().index[2], 0);
+    assert_eq!(projection.points[1].group.as_ref().unwrap().index[2], 1);
+}
+
+#[test]
+fn unavailable_facet_keys_survive_but_numeric_axis_indices_are_rejected() {
+    let (mut params, attachments) = mixed();
+    params
+        .control_values
+        .insert("x_axis".into(), text("custom.absent"));
+    let unavailable = run(&params, &attachments);
+    assert_eq!(
+        panel(&unavailable).find("x_axis").unwrap().value(),
+        Some(text("custom.absent"))
+    );
+    assert_eq!(
+        unavailable.points[0].coordinate_labels[0].as_deref(),
+        Some("(missing)")
+    );
+    params.activated = Some("apply".into());
+    params
+        .control_values
+        .insert("x_axis".into(), ControlValue::Number(1.0));
+    let rejected = run(&params, &attachments);
+    assert!(rejected.error.is_some());
+    assert!(!rejected.clear_drafts);
+    params.activated = None;
+    let initial = run(&params, &attachments);
+    assert!(initial.error.is_none());
+    assert_eq!(
+        panel(&initial).find("x_axis").unwrap().value(),
+        Some(text("none"))
+    );
+}
+
+#[test]
+fn packing_and_spacing_change_the_block_frame() {
+    let (mut params, attachments) = mixed();
+    params.control_values.clear();
+    let compact = run(&params, &attachments);
+    let points = &compact.points;
+    assert!(points.iter().any(|point| point.position[2] != 0.0));
+    params.control_values.insert("packing".into(), text("flat"));
+    params
+        .control_values
+        .insert("spacing".into(), ControlValue::Number(2.0));
+    let flat = run(&params, &attachments);
+    assert_ne!(flat.frame_id, compact.frame_id);
+    assert!(flat.points.iter().all(|point| point.position[2] == 0.0));
+    assert_eq!(flat.points[1].position[0] - flat.points[0].position[0], 2.0);
+    assert_eq!(flat.points[0].coordinate_labels, [None, None, None]);
+}
+
+#[test]
+fn manifest_declares_the_dimensions_layout() {
+    let manifest = PluginManifest::parse_toml(include_str!("../spatial-plugin.toml")).unwrap();
+    assert_eq!(manifest.id, "dimensions");
+    assert_eq!(manifest.entry, "spatial-plugin-dimensions");
+    assert_eq!(manifest.layouts[0].id, "dimensions");
+    assert_eq!(manifest.layouts[0].score_axis, ScoreAxisPolicy::Axis);
+}
+
+#[test]
+fn malformed_binary_attachment_is_an_rpc_error() {
+    let (mut params, mut attachments) = mixed();
+    params
+        .control_values
+        .insert("x_axis".into(), text("camera.exposure"));
+    attachments.insert(4, vec![0; 3]);
+    let result = project_layout(&params, &attachments, &CancelToken::default());
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("attachment length"));
+    assert!(serde_json::from_value::<LayoutProjectParams>(json!({"item_ids": []})).is_err());
+}

@@ -1,0 +1,20 @@
+id = "shapes"
+name = "Shapes"
+version = "0.1.0"
+runtime = "rust"
+entry = "spatial-plugin-shapes"
+host_api = "^1"
+
+[[layouts]]
+id = "shapes"
+label = "Shapes"
+score_axis = "z_override"
+
+[layouts.legacy_control_map]
+shape = "shapes::shape"
+fill = "shapes::fill"
+radius = "shapes::radius"
+debug_scores = "shapes::debug_scores"
+jitter = "shapes::jitter"
+seed = "shapes::seed"
+randomize = "shapes::randomize"
