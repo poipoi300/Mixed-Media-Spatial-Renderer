@@ -39,6 +39,7 @@ use crate::{
     folders::FolderViewState,
     image_loading::ImageLoadingState,
     indexed_projection::ProjectionIndex,
+    legacy_axes::{AxesSettled, LegacyAxesLookup},
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
     trajectories::TrajectoryPaths,
@@ -62,6 +63,8 @@ const CAPABILITIES: [&str; 15] = [
     CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV,
 ];
+/// The layout whose axes older viewers saved by number.
+const DIMENSIONS_LAYOUT_ID: &str = "dimensions";
 const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
@@ -163,6 +166,8 @@ pub(crate) struct SessionStreamTask {
     refresh_requested: bool,
     /// The refresh in flight, which only a lost session makes anything of.
     refresh: Option<Receiver<Result<SessionSubmitReply, String>>>,
+    /// The lookup of an older arrangement for the view on show.
+    axes_lookup: LegacyAxesLookup,
 }
 
 /// A job's progress as the stream reported it.
@@ -227,6 +232,7 @@ impl SessionStreamTask {
                 notice: None,
                 refresh_requested: false,
                 refresh: None,
+                axes_lookup: LegacyAxesLookup::default(),
             })
     }
 
@@ -899,6 +905,7 @@ pub(crate) fn poll_session_stream(
                     url_catalogs,
                     values: source.control_values.clone(),
                 };
+                let axes_view = view.clone();
                 state.arrangements.switch_view_migrating(
                     view,
                     &legacy,
@@ -908,7 +915,34 @@ pub(crate) fn poll_session_stream(
                     scene.folders.origin,
                 );
                 view_switched = true;
+                // A view with numbered axes may still have an older
+                // arrangement a plugin can name the facets of.
+                if let Some(input) = changes
+                    .view_key
+                    .as_ref()
+                    .filter(|input| input.layout_id == DIMENSIONS_LAYOUT_ID)
+                {
+                    if let Some(probe) = state.arrangements.legacy_axes_probe(&axes_view, &legacy) {
+                        let proxy = session.proxy.clone();
+                        session.axes_lookup.start(
+                            scene.client.clone(),
+                            axes_view,
+                            input.clone(),
+                            probe,
+                            move || wake(&proxy),
+                        );
+                    }
+                }
             }
+        }
+    }
+    if let Some(settled) = session
+        .axes_lookup
+        .settle(&mut state.arrangements, &mut state.catalog.arrangement())
+    {
+        match settled {
+            AxesSettled::Ambiguous(notice) => state.notices.post(notice),
+            AxesSettled::Migrated { .. } | AxesSettled::Nothing => {}
         }
     }
     if changes.new_session || view_switched {

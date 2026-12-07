@@ -161,6 +161,7 @@ fn is_quiet(request: &PluginsRequest) -> bool {
 }
 
 /// Hands the screen's requests to the host and its answers back.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_plugins(
     mut panel: ResMut<PluginsPanel>,
     mut task: ResMut<PluginsClientTask>,

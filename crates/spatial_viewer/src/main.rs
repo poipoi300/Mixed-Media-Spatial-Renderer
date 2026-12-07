@@ -84,6 +84,7 @@ mod folders;
 mod image_loading;
 mod indexed_projection;
 mod item_actions;
+mod legacy_axes;
 mod live_windows;
 mod load_sampling;
 mod log_file;

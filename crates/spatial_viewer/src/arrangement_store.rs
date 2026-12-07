@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use spatial_api::{ControlValues, PluginPreviewResponse, ProjectionPage, UrlCatalog, ViewKeyInput};
+use spatial_api::{
+    ControlValue, ControlValues, PluginPreviewResponse, ProjectionPage, UrlCatalog, ViewKeyInput,
+};
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement};
@@ -253,23 +255,60 @@ impl ArrangementLoss {
 struct DecodedLegacyKey {
     roots: Vec<String>,
     url_catalogs: Vec<UrlCatalog>,
+    values: ControlValues,
+}
+
+/// Control ids an older viewer saved its three axes under, by number.
+const LEGACY_AXIS_IDS: [&str; 3] = ["x", "y", "z"];
+/// What a view's axis controls end in, once a plugin namespaced them.
+const AXIS_CONTROL_IDS: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
+
+/// An older arrangement whose key named the axes by number.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LegacyAxesProbe {
+    pub legacy_key: String,
+    /// The number each axis was saved under, where it had one.
+    pub indices: [Option<i64>; 3],
+}
+
+/// `input` with its three axis controls set to `axes`, where there is one.
+fn with_axes(input: &ViewKeyInput, axes: &[Option<String>; 3]) -> ViewKeyInput {
+    let mut input = input.clone();
+    for (axis, wanted) in AXIS_CONTROL_IDS.iter().zip(axes) {
+        let Some(wanted) = wanted else {
+            continue;
+        };
+        let suffix = format!("::{axis}");
+        let id = input
+            .view_values
+            .keys()
+            .find(|id| *id == axis || id.ends_with(&suffix))
+            .cloned()
+            .unwrap_or_else(|| (*axis).to_owned());
+        input
+            .view_values
+            .insert(id, ControlValue::Text(wanted.clone()));
+    }
+    input
 }
 
 /// Decodes `(roots, values)`, `(roots, url_catalogs, values)`, and either one
 /// wrapped as `(session_id, view)`.
 fn decode_legacy_key(key: &str) -> Option<DecodedLegacyKey> {
-    if let Ok((roots, _)) = serde_json::from_str::<(Vec<String>, ControlValues)>(key) {
+    if let Ok((roots, values)) = serde_json::from_str::<(Vec<String>, ControlValues)>(key) {
         return Some(DecodedLegacyKey {
             roots,
             url_catalogs: Vec::new(),
+            values,
         });
     }
-    if let Ok((roots, url_catalogs, _)) =
+    if let Ok((roots, url_catalogs, values)) =
         serde_json::from_str::<(Vec<String>, Vec<UrlCatalog>, ControlValues)>(key)
     {
         return Some(DecodedLegacyKey {
             roots,
             url_catalogs,
+            values,
         });
     }
     let (_, inner) = serde_json::from_str::<(String, String)>(key).ok()?;
@@ -478,6 +517,8 @@ pub(crate) struct ArrangementStore {
     current_view: Option<String>,
     /// The live arrangement's revision last kept in `views`.
     kept_revision: Option<u64>,
+    /// Views already looked up for numeric axes in this run.
+    axes_asked: HashSet<String>,
     unsaved_since: Option<Instant>,
     writer: SettingsWriter,
 }
@@ -512,6 +553,7 @@ impl ArrangementStore {
             file,
             current_view: None,
             kept_revision: None,
+            axes_asked: HashSet::new(),
             unsaved_since: None,
             writer: SettingsWriter::new("arrangements"),
         }
@@ -599,6 +641,22 @@ impl ArrangementStore {
             .insert(view, arranged_for_test("kept.png", [1.0, 0.0, 0.0]));
     }
 
+    /// What `view` holds: its images, its manual folders and its camera.
+    #[cfg(test)]
+    pub(crate) fn test_contents(&self, view: &str) -> Option<(usize, usize, Option<SavedCamera>)> {
+        let camera = self.cameras.get(view).copied();
+        match self.views.get(view) {
+            Some(saved) => Some((saved.images.len(), saved.made_folders.len(), camera)),
+            None => camera.map(|camera| (0, 0, Some(camera))),
+        }
+    }
+
+    /// Saves `camera` under `view`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_camera(&mut self, view: String, camera: SavedCamera) {
+        self.cameras.insert(view, camera);
+    }
+
     /// Like [`Self::switch_view`], first filling a view that has nothing
     /// saved yet from what an older key held. Older entries are only read.
     pub(crate) fn switch_view_migrating(
@@ -683,12 +741,18 @@ impl ArrangementStore {
         if let Some(key) = fullest(exact) {
             return Some((key, MigrationOutcome::Migrated));
         }
+        let same_sources = self.same_source_keys(legacy);
+        fullest(same_sources).map(|key| (key, MigrationOutcome::Partial))
+    }
+
+    /// The stored older keys built from the sources of `legacy`, whatever
+    /// their control values.
+    fn same_source_keys(&self, legacy: &LegacyViewSources) -> Vec<&String> {
         let mut roots = legacy.roots.clone();
         roots.sort();
         let mut url_catalogs = legacy.url_catalogs.clone();
         url_catalogs.sort_by(|left, right| left.url.cmp(&right.url));
-        let same_sources: Vec<&String> = self
-            .views
+        self.views
             .keys()
             .chain(self.cameras.keys())
             .filter(|stored| {
@@ -700,8 +764,105 @@ impl ArrangementStore {
                     stored_roots == roots && stored_urls == url_catalogs
                 })
             })
-            .collect();
-        fullest(same_sources).map(|key| (key, MigrationOutcome::Partial))
+            .collect()
+    }
+
+    /// The older arrangement a view with numeric axes could still take its
+    /// arrangement from: one saved for the same sources whose key names an
+    /// axis by its number. `None` once the view has an arrangement of its
+    /// own, was matched exactly, or was already asked about in this run.
+    pub(crate) fn legacy_axes_probe(
+        &mut self,
+        view: &str,
+        legacy: &LegacyViewSources,
+    ) -> Option<LegacyAxesProbe> {
+        let outcome = self.migrations.get(view).copied();
+        let copied_without_axes = outcome == Some(MigrationOutcome::Partial);
+        let has_entry = self.views.contains_key(view) || self.cameras.contains_key(view);
+        if outcome == Some(MigrationOutcome::Migrated)
+            || (has_entry && !copied_without_axes)
+            || self.axes_asked.contains(view)
+        {
+            return None;
+        }
+        let (legacy_key, indices) = self
+            .same_source_keys(legacy)
+            .into_iter()
+            .filter_map(|key| {
+                let values = decode_legacy_key(key)?.values;
+                let indices = LEGACY_AXIS_IDS.map(|id| match values.get(id) {
+                    Some(ControlValue::Number(index)) if index.fract() == 0.0 => {
+                        Some(*index as i64)
+                    }
+                    _ => None,
+                });
+                indices
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some((key, indices))
+            })
+            .max_by_key(|(key, _)| (self.weight(key), std::cmp::Reverse((*key).clone())))?;
+        let legacy_key = legacy_key.clone();
+        self.axes_asked.insert(view.to_owned());
+        Some(LegacyAxesProbe {
+            legacy_key,
+            indices,
+        })
+    }
+
+    /// Copies what the older arrangement of `probe` saved to the view the
+    /// resolved `axes` name, which is `input` with those axes. The older
+    /// entry stays. A view with an arrangement of its own is left alone, and
+    /// so is one that has been changed since it opened (`view_unchanged`)
+    /// when the copy would replace what it started from. Returns the key
+    /// the arrangement went to.
+    pub(crate) fn migrate_legacy_axes(
+        &mut self,
+        input: &ViewKeyInput,
+        view: &str,
+        probe: &LegacyAxesProbe,
+        axes: &[Option<String>; 3],
+        view_unchanged: bool,
+    ) -> Option<String> {
+        let target = with_axes(input, axes).canonical_json();
+        let outcome = self.migrations.get(&target).copied();
+        let has_entry = self.views.contains_key(&target) || self.cameras.contains_key(&target);
+        let replaces_a_copy = has_entry
+            && outcome == Some(MigrationOutcome::Partial)
+            && (target != view || view_unchanged);
+        if outcome == Some(MigrationOutcome::Migrated) || (has_entry && !replaces_a_copy) {
+            return None;
+        }
+        let saved = self.views.get(&probe.legacy_key).cloned();
+        let camera = self.cameras.get(&probe.legacy_key).copied();
+        if saved.is_none() && camera.is_none() {
+            return None;
+        }
+        if let Some(saved) = saved {
+            self.views.insert(target.clone(), saved);
+        }
+        if let Some(camera) = camera {
+            self.cameras.insert(target.clone(), camera);
+        }
+        self.migrations
+            .insert(target.clone(), MigrationOutcome::Migrated);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+        Some(target)
+    }
+
+    /// Whether the live arrangement is as its view last kept it.
+    pub(crate) fn unchanged_since_kept(&self, arrangement: &ManualArrangement) -> bool {
+        self.kept_revision == Some(arrangement.revision())
+    }
+
+    /// Starts the live arrangement again from what its view now holds.
+    pub(crate) fn reload_current(&mut self, arrangement: &mut ManualArrangement) {
+        let Some(view) = &self.current_view else {
+            return;
+        };
+        let saved = self.views.get(view).cloned().unwrap_or_default();
+        arrangement.start_view(live_contents(&saved, Vec3::ZERO), saved.folders_made);
+        self.kept_revision = Some(arrangement.revision());
     }
 
     /// How much of what is saved a plugin change would strand, from the
