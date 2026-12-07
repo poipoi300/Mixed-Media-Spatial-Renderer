@@ -705,7 +705,8 @@ impl Actor {
         mut change: PluginChange,
         commit: CommitLock,
     ) -> Result<PublishOutcome> {
-        let current = self.registry.read_live_config();
+        let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.registry.state_dir())?;
+        let current = self.registry.read_live_config()?;
         if change
             .upserts
             .iter()
@@ -724,7 +725,8 @@ impl Actor {
     }
 
     fn apply(&mut self, change: PluginChange) -> Result<()> {
-        let current = self.registry.read_live_config();
+        let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.registry.state_dir())?;
+        let current = self.registry.read_live_config()?;
         self.apply_with_config(change, current)
     }
 

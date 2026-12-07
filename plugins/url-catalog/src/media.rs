@@ -1,8 +1,9 @@
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -39,9 +40,27 @@ struct CacheMetadata {
     config_fingerprint: String,
 }
 
+const FETCHED_LOCK_FILE: &str = ".fetched.lock";
+
 /// Ensures `<data_dir>/cache/v<CACHE_VERSION>/` exists, cleans superseded cache
-/// version entries under `<data_dir>/cache/`, and writes metadata.
+/// version entries under `<data_dir>/cache/`, writes metadata, and prunes
+/// orphaned/pre-v2 fetched files only when exclusive ownership of the cache
+/// lock is available (no live worker holds the shared lock).
 pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Result<CachePaths> {
+    let paths = refresh_versioned_cache(data_dir, settings)?;
+    let lock_file = open_fetched_lock(&paths.version_dir)?;
+    if lock_file.try_lock().is_ok() {
+        cleanup_fetched_cache(&paths.fetched_dir);
+    }
+    Ok(paths)
+}
+
+/// Ensures versioned cache directories exist and updates `cache-meta.json`
+/// without pruning any files inside `fetched/`.
+pub(crate) fn refresh_versioned_cache(
+    data_dir: &Path,
+    settings: &PluginSettings,
+) -> Result<CachePaths> {
     let cache_root = data_dir.join("cache");
     let version_dir = cache_root.join(CACHE_VERSION_DIR);
     let downloads_dir = version_dir.join("downloads");
@@ -59,7 +78,6 @@ pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Res
         .with_context(|| format!("create fetched cache dir {}", fetched_dir.display()))?;
 
     let _ = cleanup_old_cache_versions(&cache_root, CACHE_VERSION_DIR)?;
-    cleanup_fetched_cache(&fetched_dir);
 
     let meta = CacheMetadata {
         cache_version: CACHE_VERSION.to_owned(),
@@ -78,6 +96,57 @@ pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Res
         downloads_dir,
         fetched_dir,
     })
+}
+
+/// Initializes cache directories for a worker instance and returns a held
+/// shared advisory lock on `<version_dir>/.fetched.lock`. When
+/// `prune_if_exclusive` is true (startup before serving RPCs), attempts a
+/// non-blocking exclusive lock first to prune orphaned/pre-v2 fetched blobs,
+/// then downgrades to the shared lock so concurrent workers cannot prune while
+/// this worker serves requests.
+pub(crate) fn init_cache_for_worker(
+    data_dir: &Path,
+    settings: &PluginSettings,
+    prune_if_exclusive: bool,
+) -> Result<(CachePaths, File)> {
+    let paths = refresh_versioned_cache(data_dir, settings)?;
+    let lock_file = open_fetched_lock(&paths.version_dir)?;
+    if prune_if_exclusive {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                cleanup_fetched_cache(&paths.fetched_dir);
+                #[cfg(not(unix))]
+                let _ = lock_file.unlock();
+                lock_file
+                    .lock_shared()
+                    .context("downgrade fetched cache lock to shared")?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                lock_file
+                    .lock_shared()
+                    .context("acquire shared fetched cache lock")?;
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).context("lock fetched cache for startup cleanup");
+            }
+        }
+    } else {
+        lock_file
+            .lock_shared()
+            .context("acquire shared fetched cache lock")?;
+    }
+    Ok((paths, lock_file))
+}
+
+fn open_fetched_lock(version_dir: &Path) -> Result<File> {
+    let path = version_dir.join(FETCHED_LOCK_FILE);
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open fetched cache lock {}", path.display()))
 }
 
 /// Computes a [`ContentStamp::File`] matching the host's file-fencing format.
@@ -221,7 +290,7 @@ pub fn fetch_bounded_copy(
             .filter(|path| path.is_file())
     };
 
-    let (final_path, mime) = if let Some(local_path) = existing_local {
+    let ((canonical, stamp), mime) = if let Some(local_path) = existing_local {
         let mime = if !requested_mime.is_empty() && requested_mime != "*/*" {
             requested_mime.to_owned()
         } else {
@@ -264,8 +333,6 @@ pub fn fetch_bounded_copy(
         }
     };
 
-    let canonical = final_path.canonicalize().unwrap_or(final_path);
-    let stamp = file_stamp(&canonical)?;
     let path_str = canonical.to_string_lossy().into_owned();
 
     // Persist sidecar metadata containing only local path, mime, and file stamp (no credentials).
@@ -410,7 +477,7 @@ fn copy_file_bounded(
     ext: &str,
     max_bytes: u64,
     cancel: &CancelToken,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, ContentStamp)> {
     let metadata = fs::metadata(source_path)
         .with_context(|| format!("stat source file {}", source_path.display()))?;
     if metadata.len() > max_bytes {
@@ -431,7 +498,7 @@ fn download_http_bounded(
     media_kind: MediaKind,
     max_bytes: u64,
     cancel: &CancelToken,
-) -> Result<(PathBuf, String)> {
+) -> Result<((PathBuf, ContentStamp), String)> {
     let client = Client::builder()
         .timeout(FETCH_TIMEOUT)
         .build()
@@ -488,13 +555,50 @@ fn download_http_bounded(
     Ok((dest, mime))
 }
 
+struct DigestLockEntry {
+    key: PathBuf,
+    mutex: Arc<Mutex<()>>,
+}
+
+impl DigestLockEntry {
+    fn acquire(key: PathBuf) -> Self {
+        let mut map = digest_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mutex = map
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        Self { key, mutex }
+    }
+}
+
+impl Drop for DigestLockEntry {
+    fn drop(&mut self) {
+        let mut map = digest_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.mutex) && Arc::strong_count(entry) == 2)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn digest_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn stream_to_immutable_file(
     reader: &mut impl Read,
     fetched_dir: &Path,
     ext: &str,
     max_bytes: u64,
     cancel: &CancelToken,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, ContentStamp)> {
     let mut staging = NamedTempFile::new_in(fetched_dir)?;
     let mut digest = Sha256::new();
     let mut buf = [0u8; FETCH_CHUNK_BYTES];
@@ -515,10 +619,33 @@ fn stream_to_immutable_file(
     }
     staging.as_file().sync_all()?;
     let expected_digest: [u8; 32] = digest.finalize().into();
-    let dest = fetched_dir.join(format!("{}.{ext}", hex::encode(expected_digest)));
+    let file_name = format!("{}.{ext}", hex::encode(expected_digest));
+    let dest = fetched_dir.join(&file_name);
     match staging.persist_noclobber(&dest) {
-        Ok(_) => {}
+        Ok(_) => {
+            let canonical = dest.canonicalize().unwrap_or(dest);
+            let stamp = file_stamp(&canonical)?;
+            Ok((canonical, stamp))
+        }
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let lock_key = fetched_dir
+                .canonicalize()
+                .unwrap_or_else(|_| fetched_dir.to_path_buf())
+                .join(&file_name);
+            let entry = DigestLockEntry::acquire(lock_key);
+            let _thread_guard = entry
+                .mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            #[cfg(unix)]
+            let _dir_lock = {
+                let dir = File::open(fetched_dir).with_context(|| {
+                    format!("open {} for blob repair lock", fetched_dir.display())
+                })?;
+                dir.lock()
+                    .with_context(|| format!("lock {} for blob repair", fetched_dir.display()))?;
+                dir
+            };
             if !file_matches_digest(&dest, written, &expected_digest) {
                 error
                     .file
@@ -526,12 +653,12 @@ fn stream_to_immutable_file(
                     .map_err(|persist_err| persist_err.error)
                     .with_context(|| format!("Repair {}", dest.display()))?;
             }
+            let canonical = dest.canonicalize().unwrap_or(dest);
+            let stamp = file_stamp(&canonical)?;
+            Ok((canonical, stamp))
         }
-        Err(error) => {
-            return Err(error.error).with_context(|| format!("Publish {}", dest.display()))
-        }
+        Err(error) => Err(error.error).with_context(|| format!("Publish {}", dest.display())),
     }
-    Ok(dest)
 }
 
 fn file_matches_digest(path: &Path, expected_len: u64, expected_digest: &[u8; 32]) -> bool {
@@ -667,7 +794,7 @@ mod tests {
         let (started, ready) = mpsc::channel();
         let (resume, pause) = mpsc::channel();
         let bytes = b"video-ok";
-        let dest = thread::scope(|scope| {
+        let (dest, _stamp) = thread::scope(|scope| {
             let good = scope.spawn(|| {
                 stream_to_immutable_file(
                     &mut PausedReader {
@@ -922,5 +1049,50 @@ mod tests {
         assert!(!orphan_blob.exists());
         assert!(v2_meta.is_file());
         assert!(v2_blob.is_file());
+    }
+
+    #[test]
+    fn concurrent_repairs_of_damaged_blob_return_identical_stamp() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![0xCD_u8; 256];
+        let (initial_path, _) = stream_to_immutable_file(
+            &mut Cursor::new(&payload),
+            dir.path(),
+            "mp4",
+            1024,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        // Damage the existing blob in place.
+        fs::write(&initial_path, &payload[..16]).unwrap();
+
+        let workers = 6;
+        let barrier = Barrier::new(workers);
+        let outcomes: Vec<(PathBuf, ContentStamp)> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        stream_to_immutable_file(
+                            &mut Cursor::new(&payload),
+                            dir.path(),
+                            "mp4",
+                            1024,
+                            &CancelToken::default(),
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let final_stamp = file_stamp(&initial_path).unwrap();
+        assert_eq!(fs::read(&initial_path).unwrap(), payload);
+        for (path, stamp) in outcomes {
+            assert_eq!(path, initial_path);
+            assert_eq!(stamp, final_stamp);
+        }
     }
 }

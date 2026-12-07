@@ -1524,8 +1524,45 @@ fi
                 .count(),
             3
         );
+
+        // A third live media.fetch RPC and a concurrent worker's startup call
+        // must both leave earlier concurrent blob paths intact.
+        session.request(
+            5,
+            MEDIA_FETCH,
+            json!({
+                "item_key": items[0].item_key,
+                "handle": handle,
+                "role": "primary",
+                "mime": "video/mp4"
+            }),
+        );
+        let _ = session.ok(5);
+        let probe_worker = UrlCatalogPlugin::new();
+        probe_worker.prepare_cache_dir(&data_dir).unwrap();
+        for (id, body) in [3, 4].into_iter().zip(bodies) {
+            assert_eq!(
+                fs::read(&results[&id].path).unwrap(),
+                body,
+                "live request or sibling worker must not delete earlier blob"
+            );
+        }
+        drop(probe_worker);
+
         server.join().unwrap();
         session.finish();
+
+        // Once no worker holds the shared cache lock, exclusive maintenance
+        // prunes the unreferenced blob while keeping the sidecar target.
+        ensure_versioned_cache(&data_dir, &PluginSettings::default()).unwrap();
+        assert_eq!(
+            data_dir
+                .join("cache/v1/fetched")
+                .read_dir()
+                .unwrap()
+                .count(),
+            2
+        );
     }
 
     #[test]

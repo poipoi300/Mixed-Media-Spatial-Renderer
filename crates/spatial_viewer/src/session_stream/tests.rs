@@ -1705,3 +1705,245 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
         }
     }
 }
+
+#[test]
+fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot() {
+    use crate::arrangement_store::{MigrationOutcome, SavedCamera};
+
+    const FOLDER: &str = "/media/photos";
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut list, _) = listener.accept().unwrap();
+        read_request(&mut list);
+        reply(
+            &mut list,
+            "200 OK",
+            r#"{"plugins":[{"id":"example.layout","alias":"dimensions","name":"Layout",
+                "version":"1","runtime":"rust","enabled":true,"builtin":false,
+                "status":"running"}]}"#,
+        );
+        let (mut ask, _) = listener.accept().unwrap();
+        read_request(&mut ask);
+        asked_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        reply(
+            &mut ask,
+            "200 OK",
+            r#"{"axes":["std.created_at",null,null]}"#,
+        );
+    });
+
+    let source = crate::sources_store::local_root_entry(FOLDER);
+    let input = ViewKeyInput {
+        sources: vec![source.clone()],
+        layout_id: "dimensions::dimensions".to_owned(),
+        view_values: ControlValues::from([(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.created_at".to_owned()),
+        )]),
+    };
+    let view = input.canonical_json();
+    let numbered_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+    );
+    let guess_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("a".to_owned(), ControlValue::Bool(true))]),
+    );
+
+    let mut app = session_app();
+    app.world_mut()
+        .resource_mut::<ViewSettings>()
+        .remember_camera = false;
+    app.world_mut().resource_mut::<ExplorerScene>().client = client;
+    {
+        let mut store = app.world_mut().resource_mut::<ArrangementStore>();
+        store.insert_test_camera(
+            numbered_key,
+            SavedCamera {
+                position: [1.0, 2.0, 3.0],
+                yaw: 0.4,
+                pitch: -0.2,
+                base_speed: 4.0,
+            },
+        );
+        store.insert_test_view(guess_key);
+    }
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .source_request
+        .as_mut()
+        .unwrap()
+        .sources = vec![source];
+    let make_snapshot = |revision: u64| {
+        let mut event = snapshot(1, revision, &[(1, [0.0; 3])]);
+        if let CatalogStreamEvent::Snapshot {
+            view_key,
+            projection,
+            ..
+        } = &mut event
+        {
+            projection.points[0].path = "kept.png".to_owned();
+            *view_key = Some(input.clone());
+        }
+        event
+    };
+    send(&stream, make_snapshot(1));
+    app.update();
+    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // User moves the camera while Remember Camera is off.
+    let moved = Vec3::new(9.0, 7.0, 5.0);
+    app.world_mut()
+        .query_filtered::<&mut Transform, With<FlyCamera>>()
+        .single_mut(app.world_mut())
+        .unwrap()
+        .translation = moved;
+
+    // Deliver the lookup answer alongside a same-view snapshot.
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    send(&stream, make_snapshot(2));
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<ArrangementStore>()
+            .migration_outcome(&view)
+            == Some(MigrationOutcome::Migrated)
+    });
+
+    let current_pos = app
+        .world_mut()
+        .query_filtered::<&Transform, With<FlyCamera>>()
+        .single(app.world())
+        .unwrap()
+        .translation;
+    assert_eq!(
+        current_pos, moved,
+        "delayed migration must not recenter camera when remember_camera is off"
+    );
+}
+
+#[test]
+fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
+    use crate::arrangement_store::{MigrationOutcome, SavedCamera};
+
+    const FOLDER: &str = "/media/photos";
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut list, _) = listener.accept().unwrap();
+        read_request(&mut list);
+        reply(
+            &mut list,
+            "200 OK",
+            r#"{"plugins":[{"id":"example.layout","alias":"dimensions","name":"Layout",
+                "version":"1","runtime":"rust","enabled":true,"builtin":false,
+                "status":"running"}]}"#,
+        );
+        let (mut ask, _) = listener.accept().unwrap();
+        read_request(&mut ask);
+        asked_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        reply(
+            &mut ask,
+            "200 OK",
+            r#"{"axes":["std.created_at",null,null]}"#,
+        );
+    });
+
+    let source = crate::sources_store::local_root_entry(FOLDER);
+    let input = ViewKeyInput {
+        sources: vec![source.clone()],
+        layout_id: "dimensions::dimensions".to_owned(),
+        view_values: ControlValues::from([(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.created_at".to_owned()),
+        )]),
+    };
+    let view = input.canonical_json();
+    // Partial guess places `kept.png` at x = 1.0; exact numbered entry has no
+    // manual image placement (only a camera), so `kept.png` must return to x = 0.
+    let numbered_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+    );
+    let guess_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("a".to_owned(), ControlValue::Bool(true))]),
+    );
+
+    let mut app = session_app();
+    app.world_mut().resource_mut::<ExplorerScene>().client = client;
+    {
+        let mut store = app.world_mut().resource_mut::<ArrangementStore>();
+        store.insert_test_camera(
+            numbered_key,
+            SavedCamera {
+                position: [2.0, 2.0, 2.0],
+                yaw: 0.0,
+                pitch: 0.0,
+                base_speed: 2.0,
+            },
+        );
+        store.insert_test_view(guess_key);
+    }
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .source_request
+        .as_mut()
+        .unwrap()
+        .sources = vec![source];
+    let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
+    if let CatalogStreamEvent::Snapshot {
+        view_key,
+        projection,
+        ..
+    } = &mut opened
+    {
+        projection.points[0].path = "kept.png".to_owned();
+        *view_key = Some(input);
+    }
+    send(&stream, opened);
+    app.update();
+    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        (app.world().resource::<ExplorerScene>().image_points[0]
+            .position
+            .x
+            - 1.0)
+            .abs()
+            < 1e-4,
+        "partial guess should initially place kept.png at x = 1.0"
+    );
+
+    // Resolve delayed axis lookup with NO follow-up projection update.
+    release_tx.send(()).unwrap();
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<ArrangementStore>()
+            .migration_outcome(&view)
+            == Some(MigrationOutcome::Migrated)
+    });
+    server.join().unwrap();
+
+    let updated_x = app.world().resource::<ExplorerScene>().image_points[0]
+        .position
+        .x;
+    assert!(
+        updated_x.abs() < 1e-4,
+        "migrating to an unplaced exact arrangement must refresh rendered layout to x = 0, got {updated_x}"
+    );
+}

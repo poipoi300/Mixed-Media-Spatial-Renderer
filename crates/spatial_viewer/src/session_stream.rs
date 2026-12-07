@@ -941,8 +941,7 @@ pub(crate) fn poll_session_stream(
             }
         }
     }
-    let camera_unchanged = view_switched
-        || !state.view_settings.remember_camera
+    let live_camera_untouched = view_switched
         || queries
             .camera
             .single()
@@ -955,6 +954,7 @@ pub(crate) fn poll_session_stream(
                     navigation.base_speed,
                 )
             });
+    let camera_unchanged = !state.view_settings.remember_camera || live_camera_untouched;
     let mut migrated_live = false;
     while let Some(settled) = session.axes_lookup.settle(
         &mut state.arrangements,
@@ -975,49 +975,13 @@ pub(crate) fn poll_session_stream(
             .filter(|_| state.view_settings.remember_camera);
         menu.initial_player_placement.reset(remembered);
     } else if migrated_live {
-        let remembered = state
-            .arrangements
-            .current_camera()
-            .filter(|_| state.view_settings.remember_camera);
-        if changes.projection.is_some() || !menu.initial_player_placement.positioned {
-            menu.initial_player_placement.reset(remembered);
-        } else if let Some(saved) = remembered {
-            navigation.set_base_speed(saved.base_speed);
-            navigation.status.effective_speed = navigation.base_speed;
-            if let Ok((mut transform, mut camera)) = queries.camera.single_mut() {
-                crate::place_camera_at_pose(
-                    &mut transform,
-                    &mut camera,
-                    scene.folders.origin + Vec3::from_array(saved.position),
-                    saved.yaw,
-                    saved.pitch,
-                );
-                menu.initial_player_placement.record_placed(
-                    transform.translation,
-                    camera.yaw,
-                    camera.pitch,
-                    navigation.base_speed,
-                );
-            }
-        } else if state.view_settings.remember_camera {
-            if let (Some(point), Ok((mut transform, mut camera))) =
-                (scene.image_points.first(), queries.camera.single_mut())
-            {
-                navigation.base_speed = scene.camera_speed;
-                navigation.status.effective_speed = navigation.base_speed;
-                crate::place_camera_at_initial_view(
-                    &mut transform,
-                    &mut camera,
-                    point.position,
-                    scene.initial_view_distance,
-                );
-                menu.initial_player_placement.record_placed(
-                    transform.translation,
-                    camera.yaw,
-                    camera.pitch,
-                    navigation.base_speed,
-                );
-            }
+        state.folder_view.reset_to_first_open();
+        if state.view_settings.remember_camera && live_camera_untouched {
+            menu.initial_player_placement
+                .reset(state.arrangements.current_camera());
+        }
+        if changes.projection.is_none() && !scene.projection.points.is_empty() {
+            changes.projection = Some(scene.projection.clone());
         }
     }
 

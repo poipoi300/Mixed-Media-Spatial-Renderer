@@ -168,6 +168,7 @@ impl InstallJob {
                         )
                     },
                 )
+                .map_err(PublishError::into_anyhow)
             });
         let (list, publication) = match published {
             Ok(result) => result,
@@ -481,11 +482,31 @@ pub(super) fn rollback(
         &committed,
         |_| Ok(()),
     )
-    .map_err(|error| PkgError::Conflict(format!("{error:#}")))?;
+    .map_err(PublishError::into_pkg_error)?;
     if let Err(error) = publication.collect_garbage(&inner.state) {
         eprintln!("Plugin cleanup skipped: {error:#}");
     }
     Ok(list)
+}
+
+enum PublishError {
+    Conflict(anyhow::Error),
+    Internal(anyhow::Error),
+}
+
+impl PublishError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Conflict(error) | Self::Internal(error) => error,
+        }
+    }
+
+    fn into_pkg_error(self) -> PkgError {
+        match self {
+            Self::Conflict(error) => PkgError::Conflict(format!("{error:#}")),
+            Self::Internal(error) => PkgError::from(error),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,10 +519,12 @@ fn publish_probed(
     timeout_secs: u64,
     committed: &Arc<AtomicBool>,
     mut on_reprobe: impl FnMut(&Plugin) -> Result<()>,
-) -> Result<(PluginsListResponse, lockfile::Publication)> {
+) -> std::result::Result<(PluginsListResponse, lockfile::Publication), PublishError> {
     for _ in 0..MAX_CONFIG_RETRIES {
         if deadline.is_some_and(|limit| Instant::now() >= limit) {
-            bail!("The install ran longer than {timeout_secs} seconds and was stopped");
+            return Err(PublishError::Internal(anyhow::anyhow!(
+                "The install ran longer than {timeout_secs} seconds and was stopped"
+            )));
         }
         let state = inner.state.clone();
         let lock_next = next.clone();
@@ -512,12 +535,16 @@ fn publish_probed(
             rollback_available: false,
             rollback_ids: BTreeSet::new(),
         };
-        match inner.supervisor.publish_change(change, move || {
-            let publication = lockfile::commit(&state, &lock_next)?;
-            flag.store(true, Ordering::Release);
-            let (rollback_available, rollback_ids) = super::rollback_state(&state);
-            Ok((publication, rollback_available, rollback_ids))
-        })? {
+        let outcome = inner
+            .supervisor
+            .publish_change(change, move || {
+                let publication = lockfile::commit(&state, &lock_next)?;
+                flag.store(true, Ordering::Release);
+                let (rollback_available, rollback_ids) = super::rollback_state(&state);
+                Ok((publication, rollback_available, rollback_ids))
+            })
+            .map_err(PublishError::Internal)?;
+        match outcome {
             PublishOutcome::Applied {
                 plugins,
                 publication,
@@ -528,16 +555,20 @@ fn publish_probed(
                     if live != plugin.settings {
                         plugin.settings = live;
                         plugin.enabled = current.is_enabled(&plugin.id);
-                        on_reprobe(plugin)?;
-                        probe::probe(plugin).with_context(|| {
-                            format!("{} {} did not start", plugin.id, plugin.manifest.version)
-                        })?;
+                        on_reprobe(plugin).map_err(PublishError::Internal)?;
+                        probe::probe(plugin)
+                            .with_context(|| {
+                                format!("{} {} did not start", plugin.id, plugin.manifest.version)
+                            })
+                            .map_err(PublishError::Conflict)?;
                     }
                 }
             }
         }
     }
-    bail!("Plugin settings kept changing while switching versions; try again")
+    Err(PublishError::Conflict(anyhow::anyhow!(
+        "Plugin settings kept changing while switching versions; try again"
+    )))
 }
 
 fn same_install(left: &LockedPlugin, right: &LockedPlugin) -> bool {

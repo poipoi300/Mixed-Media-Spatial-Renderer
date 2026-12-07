@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -30,8 +31,8 @@ use crate::actions::{
     CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE, CAP_HAS_SOURCE_URL, CAP_ORIGIN, CAP_STREAMABLE,
 };
 use crate::media::{
-    default_mime_for_kind, ensure_versioned_cache, fetch_bounded_copy, file_stamp, mime_for_path,
-    CachePaths, MediaBackend, UrlCatalogBackend, CACHE_VERSION,
+    default_mime_for_kind, fetch_bounded_copy, file_stamp, init_cache_for_worker, mime_for_path,
+    refresh_versioned_cache, CachePaths, MediaBackend, UrlCatalogBackend, CACHE_VERSION,
 };
 use crate::schema::{
     parse_catalog_entry, require_http_url, source_schema, validate_source_config, PluginSettings,
@@ -68,13 +69,20 @@ struct IngestRegistry {
     items: HashMap<ItemKey, ItemRecord>,
 }
 
+struct CachedInit {
+    data_dir: PathBuf,
+    fingerprint: String,
+    paths: CachePaths,
+    _shared_lock: File,
+}
+
 struct Inner {
     backend: Arc<dyn MediaBackend>,
     settings: RwLock<PluginSettings>,
     registry: RwLock<IngestRegistry>,
     downloads: Arc<DownloadTracker>,
     handle_seq: AtomicU64,
-    cache_initialized: Mutex<Option<PathBuf>>,
+    cache_initialized: Mutex<Option<CachedInit>>,
 }
 
 /// Bundled `builtin:url-catalog` source and action plugin.
@@ -135,16 +143,40 @@ impl UrlCatalogPlugin {
         self.inner.downloads.state_for(item_key, existing_saved)
     }
 
-    /// Runs startup cache initialization/cleanup if a data directory is known.
+    /// Runs one-time startup cache initialization (and orphan cleanup when no
+    /// other worker holds the shared cache lock) before serving RPC requests.
     pub fn prepare_cache_dir(&self, data_dir: &Path) -> Result<CachePaths> {
+        self.ensure_cache_for_dir(data_dir, true)
+    }
+
+    fn ensure_cache_for_dir(
+        &self,
+        data_dir: &Path,
+        prune_if_exclusive: bool,
+    ) -> Result<CachePaths> {
         let settings = self.settings();
-        let paths = ensure_versioned_cache(data_dir, &settings)?;
+        let fingerprint = settings.fingerprint();
         let mut init = self
             .inner
             .cache_initialized
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *init = Some(data_dir.to_path_buf());
+        if let Some(cached) = init.as_mut() {
+            if cached.data_dir == data_dir {
+                if cached.fingerprint != fingerprint {
+                    cached.paths = refresh_versioned_cache(data_dir, &settings)?;
+                    cached.fingerprint = fingerprint;
+                }
+                return Ok(cached.paths.clone());
+            }
+        }
+        let (paths, shared_lock) = init_cache_for_worker(data_dir, &settings, prune_if_exclusive)?;
+        *init = Some(CachedInit {
+            data_dir: data_dir.to_path_buf(),
+            fingerprint,
+            paths: paths.clone(),
+            _shared_lock: shared_lock,
+        });
         Ok(paths)
     }
 
@@ -153,7 +185,7 @@ impl UrlCatalogPlugin {
         if data_dir.as_os_str().is_empty() {
             return Err(invalid_params("plugin data_dir is not configured"));
         }
-        self.prepare_cache_dir(data_dir)
+        self.ensure_cache_for_dir(data_dir, false)
     }
 
     fn lookup_handle(&self, item_key: &ItemKey, handle: &str) -> Result<HandleRecord> {
@@ -466,7 +498,7 @@ impl PluginLifecycle for UrlCatalogPlugin {
             *settings = parsed;
         }
         if !ctx.data_dir().as_os_str().is_empty() {
-            self.prepare_cache_dir(ctx.data_dir())?;
+            self.ensure_cache_for_dir(ctx.data_dir(), false)?;
         }
         Ok(())
     }

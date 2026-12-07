@@ -304,9 +304,23 @@ impl Registry {
         snapshot.preview(request)
     }
 
-    /// Reads the latest `plugins.toml` snapshot from the host state directory.
-    pub fn read_live_config(&self) -> PluginsConfig {
-        crate::pkgmgr::read_config(self.path.parent().expect("config parent"))
+    /// State directory holding `plugins.toml`, lockfiles, and advisory locks.
+    pub fn state_dir(&self) -> &Path {
+        self.path.parent().expect("config parent")
+    }
+
+    /// Reads and parses the latest `plugins.toml` snapshot from disk, returning
+    /// an empty config only when the file does not exist yet.
+    pub fn read_live_config(&self) -> Result<PluginsConfig> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("Parse {}", self.path.display()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(PluginsConfig::default())
+            }
+            Err(error) => Err(error).with_context(|| format!("Read {}", self.path.display())),
+        }
     }
 
     /// Applies installs, replacements and removals using a validated configuration snapshot.
@@ -426,7 +440,8 @@ impl Registry {
             }
             affected.extend(dependents);
         }
-        let mut config = self.config.clone();
+        let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
+        let mut config = self.read_live_config()?;
         for id in &affected {
             config.set_enabled(&self.plugins[id].id, enabled);
         }
@@ -448,13 +463,17 @@ impl Registry {
     }
 
     pub fn set_config(&mut self, id: &str, values: ControlValues) -> Result<()> {
-        let plugin = self
+        let canonical = self
             .plugins
             .get(id)
-            .with_context(|| format!("Unknown plugin {id}"))?;
-        let mut config = self.config.clone();
+            .with_context(|| format!("Unknown plugin {id}"))?
+            .id
+            .clone();
+        let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
+        let mut config = self.read_live_config()?;
+        let live_enabled = config.is_enabled(&canonical);
         let entry = config.plugins.entry(id.to_owned()).or_default();
-        entry.enabled = plugin.enabled;
+        entry.enabled = live_enabled;
         entry.settings = values.clone();
         self.save(&config)?;
         self.config = config;

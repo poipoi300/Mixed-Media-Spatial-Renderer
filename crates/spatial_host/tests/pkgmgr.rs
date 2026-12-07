@@ -981,6 +981,89 @@ fn install_reprobes_updated_settings_and_keeps_v1_when_v2_rejects_them() {
 }
 
 #[test]
+fn publish_change_serializes_with_settings_writes_across_hosts() {
+    use spatial_host::supervisor::{PluginChange, PublishOutcome};
+
+    let (scratch, remotes) = setup();
+    remotes
+        .repo("o", "app", None)
+        .publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+
+    let host_a = Supervisor::start(&harness.state, None, &[]).unwrap();
+    let host_b = Supervisor::start(&harness.state, None, &[]).unwrap();
+    let current_plugin = host_a
+        .plugins()
+        .unwrap()
+        .into_iter()
+        .find(|plugin| plugin.id.to_string() == APP)
+        .unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+    let rejected = ControlValues::from([("mode".into(), ControlValue::Text("reject-v2".into()))]);
+    let host_b_writer = host_b.clone();
+    let rejected_writer = rejected.clone();
+    let writer = thread::spawn(move || {
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        host_b_writer.configure(APP, rejected_writer).unwrap();
+        let _ = writer_done_tx.send(());
+    });
+
+    let state = harness.state.clone();
+    let lock = spatial_host::pkgmgr::lockfile::load_current(&state).unwrap();
+    let outcome = host_a
+        .publish_change(
+            PluginChange {
+                upserts: vec![current_plugin.clone()],
+                removes: Vec::new(),
+                rollback_available: false,
+                rollback_ids: std::collections::BTreeSet::new(),
+            },
+            move || {
+                entered_tx.send(()).unwrap();
+                // While host_a holds the cross-process config/publication lock,
+                // host_b's settings write must block instead of interleaving.
+                assert!(
+                    writer_done_rx
+                        .recv_timeout(Duration::from_millis(120))
+                        .is_err(),
+                    "second host wrote plugins.toml mid-publication"
+                );
+                let publication = spatial_host::pkgmgr::lockfile::commit(&state, &lock)?;
+                Ok((publication, false, std::collections::BTreeSet::new()))
+            },
+        )
+        .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Applied { .. }));
+    writer.join().unwrap();
+
+    // Once host_b's write commits, a subsequent publish carrying the stale
+    // probed settings snapshot must observe ConfigChanged without committing.
+    let commit_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let commit_flag = std::sync::Arc::clone(&commit_ran);
+    let stale = host_a
+        .publish_change(
+            PluginChange {
+                upserts: vec![current_plugin],
+                removes: Vec::new(),
+                rollback_available: false,
+                rollback_ids: std::collections::BTreeSet::new(),
+            },
+            move || {
+                commit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                unreachable!("commit closure must not run when settings changed")
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(stale, PublishOutcome::ConfigChanged(cfg) if cfg.settings_for(&harness.entry(APP).id) == rejected)
+    );
+    assert!(!commit_ran.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
 fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     let (scratch, remotes) = setup();
     let app = remotes.repo("o", "app", None);
