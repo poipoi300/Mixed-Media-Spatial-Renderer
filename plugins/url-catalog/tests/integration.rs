@@ -1390,6 +1390,108 @@ fi
     }
 
     #[test]
+    fn concurrent_media_fetches_publish_a_complete_bounded_copy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stream_url = format!("http://{}/media.mp4", listener.local_addr().unwrap());
+        let body = [0xAB; 512];
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + WAIT;
+            let mut connections = Vec::new();
+            while connections.len() < 2 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_read_timeout(Some(WAIT)).unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        connections.push(reader.into_inner());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "Both fetches must miss the cache"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept media request: {error}"),
+                }
+            }
+            for mut stream in connections {
+                write!(stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                ).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let backend = Arc::new(StubBackend {
+            items: vec![stub_video_item("https://example.com/watch/concurrent")],
+            stream_url,
+            save_behavior: SaveBehavior::FailOnceThenSucceed {
+                attempts: AtomicUsize::new(0),
+            },
+        });
+        let mut session = Session::spawn(UrlCatalogPlugin::with_backend(backend), data_dir.clone());
+        session.request(
+            1,
+            PLUGIN_CONFIGURE,
+            json!({
+                "config_rev": 1, "settings": {"max_fetch_bytes": body.len()}
+            }),
+        );
+        session.ok(1);
+        let entry = SourceEntry {
+            plugin_id: PLUGIN_ID.to_owned(),
+            entry_id: "e1".to_owned(),
+            config: BTreeMap::from([(
+                "url".to_owned(),
+                ControlValue::Text("https://example.com/gallery".to_owned()),
+            )]),
+        };
+        let items = session.collect_ingest(2, 1, vec![entry], 4);
+        let RepresentationAccess::PluginStream { handle } = &items[0].representations[0].access
+        else {
+            panic!("expected a stream handle");
+        };
+        let params = json!({
+            "item_key": items[0].item_key, "handle": handle, "role": "primary", "mime": "video/mp4"
+        });
+        session.request(3, MEDIA_FETCH, params.clone());
+        session.request(4, MEDIA_FETCH, params);
+        let mut paths = BTreeMap::new();
+        while paths.len() < 2 {
+            if let RpcMessage::Response(response) = session.next() {
+                assert!(response.error.is_none(), "{:?}", response.error);
+                let result: MediaFetchResult =
+                    serde_json::from_value(response.result.unwrap()).unwrap();
+                paths.insert(response.id.as_u64().unwrap(), result.path);
+            }
+        }
+        assert_eq!(paths[&3], paths[&4]);
+        assert_eq!(fs::read(&paths[&3]).unwrap(), body);
+        assert_eq!(
+            data_dir
+                .join("cache/v1/fetched")
+                .read_dir()
+                .unwrap()
+                .count(),
+            2
+        );
+        server.join().unwrap();
+        session.finish();
+    }
+
+    #[test]
     fn media_fetch_enforces_max_bytes_for_content_length_and_streaming_bodies() {
         let (addr, _, _) = serve_media_fixture();
         for endpoint in ["/media/large.mp4", "/media/chunked.mp4"] {

@@ -1,7 +1,7 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -63,9 +63,10 @@ pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Res
         config_fingerprint: settings.fingerprint(),
     };
     let meta_path = version_dir.join("cache-meta.json");
-    let staging = version_dir.join("cache-meta.json.tmp");
-    fs::write(&staging, serde_json::to_vec_pretty(&meta)?)?;
-    fs::rename(&staging, &meta_path)?;
+    publish_file(&meta_path, |file| {
+        serde_json::to_writer_pretty(file, &meta)?;
+        Ok(())
+    })?;
 
     Ok(CachePaths {
         cache_root,
@@ -272,9 +273,10 @@ pub fn fetch_bounded_copy(
         mime: mime.clone(),
         stamp: stamp.clone(),
     };
-    let staging = fetched_dir.join(format!("{key}.meta.json.tmp"));
-    let _ = fs::write(&staging, serde_json::to_vec(&sidecar)?)
-        .and_then(|()| fs::rename(&staging, &sidecar_path));
+    let _ = publish_file(&sidecar_path, |file| {
+        serde_json::to_writer(file, &sidecar)?;
+        Ok(())
+    });
 
     Ok(MediaFetchResult {
         path: path_str,
@@ -414,53 +416,48 @@ fn stream_to_atomic_file(
     max_bytes: u64,
     cancel: &CancelToken,
 ) -> Result<()> {
-    let partial = dest.with_extension(format!(
-        "{}.partial",
-        dest.extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("bin")
-    ));
-    let mut file = File::create(&partial)
-        .with_context(|| format!("create staging file {}", partial.display()))?;
-    let mut buf = [0u8; FETCH_CHUNK_BYTES];
-    let mut total = 0u64;
+    publish_file(dest, |file| {
+        let mut buf = [0u8; FETCH_CHUNK_BYTES];
+        let mut remaining = max_bytes;
+        loop {
+            cancel.check()?;
+            let read = reader.read(&mut buf)?;
+            if read == 0 {
+                return Ok(());
+            }
+            remaining = remaining.checked_sub(read as u64).with_context(|| {
+                format!("media stream exceeded max_fetch_bytes limit ({max_bytes} bytes)")
+            })?;
+            file.write_all(&buf[..read])?;
+        }
+    })
+}
 
-    let write_result: Result<()> = loop {
-        if let Err(err) = cancel.check() {
-            break Err(err);
-        }
-        let read = match reader.read(&mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(error) => break Err(error.into()),
-        };
-        total = total.saturating_add(read as u64);
-        if total > max_bytes {
-            break Err(anyhow::anyhow!(
-                "media stream exceeded max_fetch_bytes limit ({max_bytes} bytes)"
-            ));
-        }
-        if let Err(error) = file.write_all(&buf[..read]) {
-            break Err(error.into());
+fn publish_file(dest: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    static NEXT_STAGING_FILE: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dest
+        .parent()
+        .context("Cache file has no parent directory")?;
+    let (path, mut file) = loop {
+        let index = NEXT_STAGING_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".fetch-{}-{index}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("Create cache staging file"),
         }
     };
 
-    if let Err(error) = write_result {
-        drop(file);
-        let _ = fs::remove_file(&partial);
-        return Err(error);
-    }
-
-    file.flush()?;
+    let written = write(&mut file).and_then(|()| file.sync_all().map_err(Into::into));
     drop(file);
-    fs::rename(&partial, dest).with_context(|| {
-        format!(
-            "move fetched file {} into {}",
-            partial.display(),
-            dest.display()
-        )
-    })?;
-    Ok(())
+    let published = written.and_then(|()| {
+        fs::rename(&path, dest).with_context(|| format!("Publish cache file {}", dest.display()))
+    });
+    if published.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    published
 }
 
 pub fn default_mime_for_kind(kind: MediaKind) -> &'static str {
@@ -522,5 +519,67 @@ fn extension_for_mime(mime: &str, hint_path: Option<&Path>) -> &'static str {
             Some("mov") => "mov",
             _ => "bin",
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn an_oversized_fetch_does_not_remove_another_fetchs_staging_file() {
+        struct PausedReader<'a> {
+            started: Option<mpsc::Sender<()>>,
+            resume: mpsc::Receiver<()>,
+            bytes: Cursor<&'a [u8]>,
+        }
+
+        impl Read for PausedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.bytes.read(buf)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("shared.mp4");
+        let (started, ready) = mpsc::channel();
+        let (resume, pause) = mpsc::channel();
+        let bytes = b"video-ok";
+        thread::scope(|scope| {
+            let good = scope.spawn(|| {
+                stream_to_atomic_file(
+                    &mut PausedReader {
+                        started: Some(started),
+                        resume: pause,
+                        bytes: Cursor::new(bytes),
+                    },
+                    &dest,
+                    bytes.len() as u64,
+                    &CancelToken::default(),
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let too_large = stream_to_atomic_file(
+                &mut Cursor::new(b"video-too-long"),
+                &dest,
+                bytes.len() as u64,
+                &CancelToken::default(),
+            );
+            resume.send(()).unwrap();
+            assert!(too_large
+                .unwrap_err()
+                .to_string()
+                .contains("max_fetch_bytes"));
+            good.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

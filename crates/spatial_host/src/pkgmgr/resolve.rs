@@ -243,21 +243,10 @@ impl Resolver<'_> {
             self.candidates(&id, &reqs)?
         };
         for candidate in remote {
-            if let Some(locked) = installed {
-                if locked.entry.version == candidate.version {
-                    if locked.entry.commit_sha != candidate.sha {
-                        return Err(Fail::Fatal(anyhow!(
-                            "{} is locked at commit {} but its tag `{}` now points at {}",
-                            label(&id, &candidate.version),
-                            &locked.entry.commit_sha[..12.min(locked.entry.commit_sha.len())],
-                            candidate.tag,
-                            &candidate.sha[..12]
-                        )));
-                    }
-                    if !self.fresh(&id) {
-                        continue;
-                    }
-                }
+            if !self.fresh(&id)
+                && installed.is_some_and(|locked| locked.entry.version == candidate.version)
+            {
+                continue;
             }
             match self.load(&id, &candidate, &reqs)? {
                 Err(reason) => skipped.push(reason),
@@ -289,7 +278,14 @@ impl Resolver<'_> {
     /// Releases of `id` that satisfy every requirement, newest first.
     fn candidates(&self, id: &Id, reqs: &[Req]) -> Result<Vec<Candidate>, Fail> {
         if !self.tags.borrow().contains_key(id) {
-            let listed = self.request.source.tags(id)?;
+            let listed = self.request.source.tags(id).map_err(|error| {
+                let message = format!("Cannot list releases of {id}: {error:#}");
+                if reqs.iter().all(|req| req.by.len() > 1) {
+                    Fail::Conflict(message)
+                } else {
+                    Fail::Fatal(anyhow!(message))
+                }
+            })?;
             self.tags.borrow_mut().insert(id.clone(), listed);
         }
         let tags = self.tags.borrow();
@@ -317,6 +313,20 @@ impl Resolver<'_> {
                         &candidate.sha[..12]
                     )));
                 }
+            }
+        }
+        if let Some(locked) = self.locked.get(id) {
+            if let Some(candidate) = all.iter().find(|candidate| {
+                locked.entry.version == candidate.version
+                    && locked.entry.commit_sha != candidate.sha
+            }) {
+                return Err(Fail::Fatal(anyhow!(
+                    "{} is locked at commit {} but its tag `{}` now points at {}",
+                    label(id, &candidate.version),
+                    &locked.entry.commit_sha[..12.min(locked.entry.commit_sha.len())],
+                    candidate.tag,
+                    &candidate.sha[..12]
+                )));
             }
         }
         all.retain(|candidate| reqs.iter().all(|req| req.req.matches(&candidate.version)));
@@ -347,9 +357,10 @@ impl Resolver<'_> {
             Err(error) => return Ok(Err(format!("{name} (invalid manifest: {error})"))),
         };
         if manifest.version != candidate.version {
-            return Ok(Err(format!(
-                "{name} (tag `{}` does not match manifest version {})",
-                candidate.tag, manifest.version
+            return Err(Fail::Fatal(anyhow!(
+                "{id} tag `{}` does not match manifest version {}",
+                candidate.tag,
+                manifest.version
             )));
         }
         if manifest.yanked {
@@ -910,16 +921,25 @@ mod tests {
     fn a_tag_that_moved_since_it_was_locked_is_refused() {
         let mut fake = Fake::default();
         fake.add("app", "1.0.0", &[]);
+        fake.add("app", "1.1.0", &[]);
         let mut locked = installed(&fake, "app", "1.0.0", true);
         locked.entry.commit_sha = "e".repeat(40);
-        let error = solve(&fake, Some("o/app"), &[locked], false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("now points at"), "{error}");
+        let error = solve(&fake, Some("o/app@1.1.0"), &[locked], false).unwrap_err();
+        assert!(matches!(error, ResolveError::Failed(_)));
+        assert!(error.to_string().contains("now points at"), "{error}");
     }
 
     #[test]
-    fn a_tag_that_disagrees_with_its_manifest_is_passed_over() {
+    fn an_unavailable_transitive_repo_allows_an_older_release() {
+        let mut fake = Fake::default();
+        fake.add("app", "1.0.0", &[])
+            .add("app", "1.1.0", &[("github.com/o/missing", "^1")]);
+        let resolved = solve(&fake, Some("o/app@^1"), &[], false).unwrap();
+        assert_eq!(resolved.nodes[&gh("app")].version.to_string(), "1.0.0");
+    }
+
+    #[test]
+    fn a_tag_that_disagrees_with_its_manifest_fails_resolution() {
         let mut fake = Fake::default();
         fake.add("app", "1.0.0", &[]).add("app", "1.1.0", &[]);
         let id = gh("app");
@@ -928,8 +948,11 @@ mod tests {
             liar.clone(),
             fake.manifests[&liar].replace("version = \"1.1.0\"", "version = \"1.0.5\""),
         );
-        let resolved = solve(&fake, Some("o/app"), &[], false).unwrap();
-        assert_eq!(resolved.nodes[&id].version.to_string(), "1.0.0");
+        let error = solve(&fake, Some("o/app"), &[], false).unwrap_err();
+        assert!(matches!(error, ResolveError::Failed(_)));
+        assert!(error
+            .to_string()
+            .contains("does not match manifest version"));
     }
 
     #[test]

@@ -168,6 +168,7 @@ fn every_viewer_route_requires_authentication_and_guards_requests() {
         (Method::POST, "/plugins/builtin%3Ademo/disable"),
         (Method::POST, "/plugins/builtin%3Ademo/restart"),
         (Method::POST, "/plugins/builtin%3Ademo/uninstall"),
+        (Method::POST, "/plugins/builtin%3Ademo/legacy-axes"),
         (Method::PUT, "/plugins/builtin%3Ademo/config"),
         (Method::GET, "/plugins/builtin%3Ademo/logs"),
         (Method::GET, "/sources/schemas"),
@@ -195,19 +196,21 @@ fn every_viewer_route_requires_authentication_and_guards_requests() {
         .unwrap();
     assert_eq!(health["status"], "ok");
     assert_eq!(health.as_object().unwrap().len(), 2);
-    let endpoint = format!("{}/projection", harness.url);
-    for (name, value, status) in [
-        ("Origin", "http://example.invalid", 403),
-        ("Host", "example.invalid", 403),
-        ("Content-Type", "application/json-invalid", 403),
-    ] {
-        let request = harness
-            .client
-            .post(&endpoint)
-            .header("X-Spatial-Token", TOKEN)
-            .header(name, value)
-            .json(&projection());
-        assert_eq!(request.send().unwrap().status().as_u16(), status);
+    for route in ["/projection", "/plugins/builtin%3Ademo/legacy-axes"] {
+        let endpoint = format!("{}{route}", harness.url);
+        for (name, value, status) in [
+            ("Origin", "http://example.invalid", 403),
+            ("Host", "example.invalid", 403),
+            ("Content-Type", "application/json-invalid", 403),
+        ] {
+            let request = harness
+                .client
+                .post(&endpoint)
+                .header("X-Spatial-Token", TOKEN)
+                .header(name, value)
+                .json(&projection());
+            assert_eq!(request.send().unwrap().status().as_u16(), status);
+        }
     }
     let install = |body: Value| {
         harness

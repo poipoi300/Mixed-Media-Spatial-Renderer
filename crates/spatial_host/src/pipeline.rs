@@ -801,7 +801,7 @@ impl Pipeline {
         if let Some(mut pending) = self.pending_layout.take() {
             match pending.call.try_result::<LayoutProjectResult>() {
                 Some(Ok(result)) => self.handle_layout_result(pending, result),
-                Some(Err(Failure::Rejected(reason))) => {
+                Some(Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason))) => {
                     if let Some(submit) = pending.submit {
                         self.reject(&submit, reason, false);
                     }
@@ -1405,7 +1405,7 @@ impl Pipeline {
                     self.submits.push_front(submit);
                 }
             }
-            Err(Failure::Rejected(reason)) => {
+            Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason)) => {
                 for (id, (fence, _)) in work.fences {
                     self.catalog.settle(
                         enricher,

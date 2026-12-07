@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,9 +23,9 @@ use spatial_plugin_protocol::{
 };
 
 use super::build::{self, BuildJob, Tick};
+use super::fetch::{contained_path, verify_tree};
 use super::lock::InstallLock;
 use super::{lockfile, probe, read_config, Inner, PkgError, PlanNode, StoredPlan};
-use crate::core_builtin::GRID;
 use crate::registry::{Plugin, PluginChange};
 
 #[derive(Debug)]
@@ -141,13 +141,16 @@ impl InstallJob {
             generation: self.current.generation + 1,
             plugins: self.plan.lockfile.clone(),
         };
-        if let Err(error) = out
+        let publication = match out
             .progress(None, "Committing the new plugin set")
             .and_then(|()| lockfile::commit(&inner.state, &next))
         {
-            discard(&created);
-            return Err(error);
-        }
+            Ok(publication) => publication,
+            Err(error) => {
+                discard(&created);
+                return Err(error);
+            }
+        };
         let removes = removed_ids(&self.current, &next);
         let (rollback_available, rollback_ids) = super::rollback_state(&inner.state);
         let _ = out.progress(None, "Switching to the new versions");
@@ -157,7 +160,7 @@ impl InstallJob {
             rollback_available,
             rollback_ids,
         })?;
-        if let Err(error) = lockfile::collect_garbage(&inner.state) {
+        if let Err(error) = publication.collect_garbage(&inner.state) {
             let _ = out.progress(None, format!("Cleanup skipped: {error:#}"));
         }
         Ok(list.plugins)
@@ -230,8 +233,10 @@ impl InstallJob {
                 .checkout(id, &node.locked.commit_sha, &root)
                 .with_context(|| format!("Fetch {id}"))?;
         }
-        let dir = lockfile::plugin_dir(state, &node.locked)?;
-        let raw = fs::read_to_string(dir.join(lockfile::MANIFEST)).with_context(|| {
+        let dir = lockfile::verified_plugin_dir(state, &node.locked)?;
+        verify_tree(&dir)?;
+        let manifest_path = contained_path(&dir, Path::new(lockfile::MANIFEST), false)?;
+        let raw = fs::read_to_string(manifest_path).with_context(|| {
             format!("{id} has no {} at the approved commit", lockfile::MANIFEST)
         })?;
         if PluginManifest::sha256_of_raw(&raw) != node.locked.manifest_sha256 {
@@ -243,25 +248,14 @@ impl InstallJob {
         {
             bail!("{id} no longer matches the approved plan");
         }
-        let plain = Path::new(&manifest.entry)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-        if !plain {
-            bail!(
-                "The entry `{}` of {id} must be a relative path inside the plugin",
-                manifest.entry
-            );
-        }
+        let entry = Path::new(&manifest.entry);
+        contained_path(&dir, entry, true)?;
         if !reused {
             if let Some(asset) = &node.asset {
                 out.progress(Some(id), "Downloading the prebuilt release asset")?;
-                let target = dir.join(&manifest.entry);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
                 inner
                     .fetcher
-                    .download_asset(&asset.url, &target, &asset.sha256)
+                    .download_asset_in(&asset.url, &dir, entry, &asset.sha256)
                     .with_context(|| format!("Download the release asset of {id}"))?;
                 out.progress(Some(id), "Release asset digest verified")?;
             } else {
@@ -277,13 +271,7 @@ impl InstallJob {
                 })?;
             }
         }
-        let entry = dir.join(&manifest.entry);
-        let inside = entry
-            .canonicalize()
-            .ok()
-            .zip(dir.canonicalize().ok())
-            .is_some_and(|(entry, dir)| entry.starts_with(dir) && entry.is_file());
-        if !inside {
+        if !contained_path(&dir, entry, true)?.is_file() {
             bail!(
                 "{id} has no runnable entry `{}` after {}",
                 manifest.entry,
@@ -369,6 +357,7 @@ pub(super) fn uninstall(
         CanonicalPluginId::GitHub { .. } => {}
     }
     let current = lockfile::load_current(&inner.state)?;
+    inner.reconcile(&current)?;
     let entry = current
         .find(&id)
         .ok_or_else(|| PkgError::NotFound(format!("{id} is not installed.")))?;
@@ -404,7 +393,7 @@ pub(super) fn uninstall(
         generation: current.generation + 1,
         plugins,
     };
-    lockfile::commit(&inner.state, &next)?;
+    let publication = lockfile::commit(&inner.state, &next)?;
     let (rollback_available, rollback_ids) = super::rollback_state(&inner.state);
     let list = inner.supervisor.apply(PluginChange {
         upserts: Vec::new(),
@@ -412,7 +401,7 @@ pub(super) fn uninstall(
         rollback_available,
         rollback_ids,
     })?;
-    if let Err(error) = lockfile::collect_garbage(&inner.state) {
+    if let Err(error) = publication.collect_garbage(&inner.state) {
         eprintln!("Plugin cleanup skipped: {error:#}");
     }
     Ok(list)
@@ -422,8 +411,9 @@ pub(super) fn rollback(
     inner: &Arc<Inner>,
     _lock: InstallLock,
 ) -> Result<PluginsListResponse, PkgError> {
-    let current = lockfile::load_current(&inner.state)?;
-    let previous = lockfile::load_prev(&inner.state)?.ok_or_else(|| {
+    let (current, previous) = lockfile::load_generations(&inner.state)?;
+    inner.reconcile(&current)?;
+    let previous = previous.ok_or_else(|| {
         PkgError::NotFound("There is no earlier plugin state to roll back to.".to_owned())
     })?;
     let config = read_config(&inner.state);
@@ -431,7 +421,7 @@ pub(super) fn rollback(
     for entry in &previous.plugins {
         let unchanged = current
             .find(&entry.id)
-            .is_some_and(|now| now.version == entry.version && now.commit_sha == entry.commit_sha);
+            .is_some_and(|now| same_install(now, entry));
         if unchanged {
             continue;
         }
@@ -460,7 +450,7 @@ pub(super) fn rollback(
         generation: current.generation + 1,
         plugins: previous.plugins.clone(),
     };
-    lockfile::commit(&inner.state, &next)?;
+    let publication = lockfile::commit(&inner.state, &next)?;
     let (rollback_available, rollback_ids) = super::rollback_state(&inner.state);
     let list = inner.supervisor.apply(PluginChange {
         upserts,
@@ -468,106 +458,109 @@ pub(super) fn rollback(
         rollback_available,
         rollback_ids,
     })?;
-    if let Err(error) = lockfile::collect_garbage(&inner.state) {
+    if let Err(error) = publication.collect_garbage(&inner.state) {
         eprintln!("Plugin cleanup skipped: {error:#}");
     }
     Ok(list)
 }
 
-/// What a set of incoming and removed plugins does to the layouts and view
-/// controls saved arrangements depend on.
+fn same_install(left: &LockedPlugin, right: &LockedPlugin) -> bool {
+    left.install_dir == right.install_dir
+        && left.manifest_sha256 == right.manifest_sha256
+        && left.alias == right.alias
+        && left.commit_sha == right.commit_sha
+}
+
+/// What the proposed package set does to the layouts and controls saved
+/// arrangements depend on.
 pub(super) fn preview_change(
     inner: &Arc<Inner>,
-    incoming: Vec<(String, PluginManifest, String)>,
-    removed: Vec<String>,
+    current: &PluginsLockfile,
+    next: &[LockedPlugin],
+    planned: &[PlanNode],
 ) -> Result<PluginPreviewResponse, PkgError> {
-    let plugins = inner.supervisor.plugins()?;
-    let mut response = inner
-        .supervisor
-        .preview(PluginPreviewRequest {
+    let mut response = inner.supervisor.preview_locked(
+        PluginPreviewRequest {
             op: PluginPreviewOp::Enable,
             plugin_ids: Vec::new(),
             plan_id: None,
+        },
+        current,
+    )?;
+    let replaced: Vec<_> = current
+        .plugins
+        .iter()
+        .filter(|entry| {
+            !next
+                .iter()
+                .any(|new| new.id == entry.id && same_install(entry, new))
         })
-        .map_err(|error| PkgError::Internal(error.to_string()))?;
-    let touched: BTreeSet<String> = incoming
-        .iter()
-        .map(|(_, _, id)| id.clone())
-        .chain(removed.iter().cloned())
         .collect();
-    let mut gone_prefixes = Vec::new();
-    for plugin in plugins
-        .iter()
-        .filter(|plugin| touched.contains(&plugin.id.to_string()))
-    {
-        gone_prefixes.push(format!("{}::", plugin.alias));
-        if !plugin.manifest.sources.is_empty() {
-            response.item_key_scheme_changes.push(plugin.id.to_string());
+    let incoming = next.iter().filter(|entry| {
+        !current
+            .find(&entry.id)
+            .is_some_and(|old| same_install(old, entry))
+    });
+    let config = read_config(&inner.state);
+    for entry in &replaced {
+        let prefix = format!("{}::", entry.alias);
+        response
+            .proposed_layout_ids
+            .retain(|layout| !layout.starts_with(&prefix));
+        response
+            .proposed_view_controls
+            .retain(|layout, _| !layout.starts_with(&prefix));
+        if !lockfile::load_manifest(&inner.state, entry)?
+            .sources
+            .is_empty()
+        {
+            response.item_key_scheme_changes.push(entry.id.to_string());
         }
     }
-    let is_gone = |layout: &str| {
-        gone_prefixes
+    for layout in &response.proposed_layout_ids {
+        response
+            .proposed_view_controls
+            .entry(layout.clone())
+            .or_default();
+    }
+    for entry in incoming {
+        let manifest = match planned
             .iter()
-            .any(|prefix| layout.starts_with(prefix))
-    };
-    response
-        .proposed_layout_ids
-        .retain(|layout| layout == GRID || !is_gone(layout));
-    response
-        .proposed_view_controls
-        .retain(|layout, _| layout == GRID || !is_gone(layout));
-    for (alias, manifest, id) in &incoming {
-        let enabled = plugins
-            .iter()
-            .find(|plugin| plugin.id.to_string() == *id)
-            .is_none_or(|plugin| plugin.enabled);
-        if enabled {
-            response.proposed_layout_ids.extend(
-                manifest
-                    .layouts
-                    .iter()
-                    .map(|layout| format!("{alias}::{}", layout.id)),
-            );
+            .find(|node| node.locked.id == entry.id && node.fetch)
+        {
+            Some(node) => node.manifest.clone(),
+            None => lockfile::load_manifest(&inner.state, entry)
+                .map_err(|error| PkgError::Conflict(error.to_string()))?,
+        };
+        if config.is_enabled(&entry.id) {
+            for layout in &manifest.layouts {
+                let id = format!("{}::{}", entry.alias, layout.id);
+                if current.find(&entry.id).is_none() {
+                    response
+                        .proposed_view_controls
+                        .insert(id.clone(), Vec::new());
+                }
+                response.proposed_layout_ids.push(id);
+            }
         }
-        if !manifest.sources.is_empty() && !response.item_key_scheme_changes.contains(id) {
-            response.item_key_scheme_changes.push(id.clone());
+        if !manifest.sources.is_empty() {
+            response.item_key_scheme_changes.push(entry.id.to_string());
         }
     }
-    let existing: Vec<String> = touched
-        .iter()
-        .filter(|id| plugins.iter().any(|plugin| plugin.id.to_string() == **id))
-        .cloned()
-        .collect();
-    if !existing.is_empty() {
-        if let Ok(reach) = inner.supervisor.preview(PluginPreviewRequest {
-            op: PluginPreviewOp::Disable,
-            plugin_ids: existing,
-            plan_id: None,
-        }) {
-            response.affected_dependents = reach.affected_dependents;
-        }
+    if !replaced.is_empty() {
+        response.affected_dependents = inner
+            .supervisor
+            .preview_locked(
+                PluginPreviewRequest {
+                    op: PluginPreviewOp::Disable,
+                    plugin_ids: replaced.iter().map(|entry| entry.id.to_string()).collect(),
+                    plan_id: None,
+                },
+                current,
+            )?
+            .affected_dependents;
     }
-    response.blocked_by_dependents.clear();
     response.item_key_scheme_changes.sort();
     response.item_key_scheme_changes.dedup();
     Ok(response)
-}
-
-pub(super) fn preview_rollback(inner: &Arc<Inner>) -> Result<PluginPreviewResponse, PkgError> {
-    let current = lockfile::load_current(&inner.state)?;
-    let previous = lockfile::load_prev(&inner.state)?.ok_or_else(|| {
-        PkgError::NotFound("There is no earlier plugin state to roll back to.".to_owned())
-    })?;
-    let mut incoming = Vec::new();
-    for entry in &previous.plugins {
-        let unchanged = current
-            .find(&entry.id)
-            .is_some_and(|now| now.version == entry.version && now.commit_sha == entry.commit_sha);
-        if !unchanged {
-            let manifest = lockfile::load_manifest(&inner.state, entry)
-                .map_err(|error| PkgError::Conflict(error.to_string()))?;
-            incoming.push((entry.alias.to_string(), manifest, entry.id.to_string()));
-        }
-    }
-    preview_change(inner, incoming, removed_ids(&current, &previous))
 }

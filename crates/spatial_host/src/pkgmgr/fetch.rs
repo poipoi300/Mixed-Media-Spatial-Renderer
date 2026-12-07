@@ -107,9 +107,15 @@ pub trait RepoFetcher: PluginSource {
     /// Checks out commit `sha` (only `id`'s subdirectory for a monorepo
     /// plugin) into `dest` without git metadata.
     fn checkout(&self, id: &CanonicalPluginId, sha: &str, dest: &Path) -> Result<()>;
-    /// Downloads a release asset to `dest`, returning only when its SHA-256
-    /// equals `sha256`.
+    /// Downloads a release asset to `dest` and checks its pinned SHA-256.
     fn download_asset(&self, url: &str, dest: &Path, sha256: &str) -> Result<()>;
+    /// Downloads under the canonical plugin root after verifying every component.
+    fn download_asset_in(&self, url: &str, root: &Path, entry: &Path, sha256: &str) -> Result<()> {
+        let dest = asset_path(root, entry, true)?;
+        self.download_asset(url, &dest, sha256)?;
+        asset_path(root, entry, false)?;
+        Ok(())
+    }
     /// Whether a manifest's asset URL may be used by this fetcher.
     fn accepts_asset_url(&self, url: &str) -> bool {
         url.starts_with("https://")
@@ -327,9 +333,10 @@ fn is_commit(sha: &str) -> bool {
 impl PluginSource for GitFetcher {
     fn tags(&self, id: &CanonicalPluginId) -> Result<Vec<RemoteTag>> {
         let url = self.url(id)?;
-        Ok(parse_ls_remote(
-            &self.git(None, &["ls-remote", "--tags", "--quiet", &url])?,
-        ))
+        Ok(parse_ls_remote(&self.git(
+            None,
+            &["ls-remote", "--tags", "--quiet", "--", &url],
+        )?))
     }
 
     fn manifest(&self, id: &CanonicalPluginId, sha: &str) -> Result<String> {
@@ -350,11 +357,19 @@ impl PluginSource for GitFetcher {
         {
             self.fetch_commit(&cache, sha)?;
         }
-        let path = match id.subdir() {
-            Some(subdir) => format!("{sha}:{subdir}/{MANIFEST}"),
-            None => format!("{sha}:{MANIFEST}"),
-        };
-        self.git(Some(&cache), &["show", &path])
+        let relative = id.subdir().map_or_else(
+            || MANIFEST.to_owned(),
+            |subdir| format!("{subdir}/{MANIFEST}"),
+        );
+        let tree = self.git(
+            Some(&cache),
+            &["--literal-pathspecs", "ls-tree", sha, "--", &relative],
+        )?;
+        if !tree.starts_with("100644 blob ") && !tree.starts_with("100755 blob ") {
+            bail!("{id} has no regular {MANIFEST} at {}", &sha[..12]);
+        }
+        let object = format!("{sha}:{relative}");
+        self.git(Some(&cache), &["show", &object, "--"])
             .with_context(|| format!("{id} has no {MANIFEST} at {}", &sha[..12]))
     }
 }
@@ -372,10 +387,10 @@ impl RepoFetcher for GitFetcher {
         self.promisor_repo(dest, &self.url(id)?, false)?;
         if let Some(subdir) = id.subdir() {
             self.git(Some(dest), &["sparse-checkout", "init", "--cone"])?;
-            self.git(Some(dest), &["sparse-checkout", "set", subdir])?;
+            self.git(Some(dest), &["sparse-checkout", "set", "--", subdir])?;
         }
         self.fetch_commit(dest, sha)?;
-        self.git(Some(dest), &["checkout", "--quiet", "--detach", sha])?;
+        self.git(Some(dest), &["checkout", "--quiet", "--detach", sha, "--"])?;
         let head = self.git(Some(dest), &["rev-parse", "HEAD"])?;
         if head.trim() != sha {
             bail!("Checked out {} instead of {sha}", head.trim());
@@ -385,14 +400,24 @@ impl RepoFetcher for GitFetcher {
     }
 
     fn download_asset(&self, url: &str, dest: &Path, sha256: &str) -> Result<()> {
+        let parent = dest
+            .parent()
+            .context("Release asset has no parent directory")?
+            .canonicalize()?;
+        let entry = Path::new(dest.file_name().context("Release asset has no file name")?);
+        self.download_asset_in(url, &parent, entry, sha256)
+    }
+
+    fn download_asset_in(&self, url: &str, root: &Path, entry: &Path, sha256: &str) -> Result<()> {
         let allow_http = matches!(self.remote, Remote::Local(_));
         let scheme_ok = url.starts_with("https://") || (allow_http && url.starts_with("http://"));
         if !scheme_ok {
             bail!("Release assets must be downloaded over https: {url}");
         }
-        let anonymous = download(url, None, dest);
-        let actual = match anonymous {
-            Ok(digest) => digest,
+        asset_path(root, entry, true)?;
+        let anonymous = download(url, None, root, entry);
+        let (actual, file) = match anonymous {
+            Ok(downloaded) => downloaded,
             Err(Rejected::Status(code @ (401 | 403 | 404))) if is_github_host(url) => {
                 let token = github_token().ok_or_else(|| {
                     anyhow!(
@@ -400,15 +425,14 @@ impl RepoFetcher for GitFetcher {
                          `gh auth login` so the host can read it."
                     )
                 })?;
-                download(url, Some(&token), dest).map_err(|error| anyhow!("{error}"))?
+                download(url, Some(&token), root, entry).map_err(|error| anyhow!("{error}"))?
             }
             Err(error) => return Err(anyhow!("{error}")),
         };
         if !actual.eq_ignore_ascii_case(sha256) {
-            let _ = fs::remove_file(dest);
             bail!("Release asset digest mismatch: expected {sha256}, downloaded {actual}");
         }
-        set_executable(dest)?;
+        set_executable(&file)?;
         Ok(())
     }
 }
@@ -443,7 +467,12 @@ impl std::fmt::Display for Rejected {
     }
 }
 
-fn download(url: &str, token: Option<&str>, dest: &Path) -> Result<String, Rejected> {
+fn download(
+    url: &str,
+    token: Option<&str>,
+    root: &Path,
+    entry: &Path,
+) -> Result<(String, fs::File), Rejected> {
     let other =
         |error: &dyn std::fmt::Display| Rejected::Other(format!("Download failed: {error}"));
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -461,7 +490,7 @@ fn download(url: &str, token: Option<&str>, dest: &Path) -> Result<String, Rejec
         return Err(Rejected::Status(status));
     }
     let mut reader = response.into_body().into_reader().take(MAX_ASSET_BYTES + 1);
-    let mut file = fs::File::create(dest).map_err(|error| other(&error))?;
+    let mut file = open_asset(root, entry).map_err(|error| other(&error))?;
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
@@ -472,7 +501,6 @@ fn download(url: &str, token: Option<&str>, dest: &Path) -> Result<String, Rejec
         }
         size += count as u64;
         if size > MAX_ASSET_BYTES {
-            let _ = fs::remove_file(dest);
             return Err(Rejected::Other("The release asset is too large".to_owned()));
         }
         hasher.update(&buffer[..count]);
@@ -480,64 +508,134 @@ fn download(url: &str, token: Option<&str>, dest: &Path) -> Result<String, Rejec
             .map_err(|error| other(&error))?;
     }
     file.sync_all().map_err(|error| other(&error))?;
-    Ok(hex::encode(hasher.finalize()))
+    Ok((hex::encode(hasher.finalize()), file))
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> Result<()> {
+fn set_executable(file: &fs::File) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    file.set_permissions(fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> Result<()> {
+fn set_executable(_file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-/// Resolves `.` and `..` without touching the filesystem.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
+/// Checks each existing component, allowing build outputs to be absent before a build.
+pub(super) fn contained_path(root: &Path, relative: &Path, allow_missing: bool) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty() {
+        bail!("Expected a relative path inside the plugin");
+    }
+    let mut path = root.to_owned();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!(
+                "{} must be a relative path inside the plugin",
+                relative.display()
+            );
+        };
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                if !path.canonicalize()?.starts_with(root) {
+                    bail!("{} leaves the plugin", path.display());
+                }
             }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Resolve {}", path.display())),
         }
     }
-    out
+    Ok(path)
 }
 
-/// Rejects a checkout in which a symbolic link leaves the tree.
+/// Verifies symlink targets through the filesystem, including chains of links.
 pub fn verify_tree(root: &Path) -> Result<()> {
-    let root = normalize(root);
+    let root = root.canonicalize()?;
     for entry in WalkDir::new(&root).follow_links(false) {
         let entry = entry?;
-        if !entry.path_is_symlink() {
-            continue;
-        }
-        let target = fs::read_link(entry.path())?;
-        let parent = entry.path().parent().unwrap_or(&root);
-        let resolved = if target.is_absolute() {
-            normalize(&target)
-        } else {
-            normalize(&parent.join(&target))
-        };
-        if !resolved.starts_with(&root) {
+        if entry.path_is_symlink()
+            && !entry
+                .path()
+                .canonicalize()
+                .is_ok_and(|target| target.starts_with(&root))
+        {
             bail!(
-                "{} is a symbolic link that leaves the plugin ({})",
-                entry
-                    .path()
-                    .strip_prefix(&root)
-                    .unwrap_or(entry.path())
-                    .display(),
-                target.display()
+                "{} is an invalid symbolic link or leaves the plugin",
+                entry.path().display()
             );
         }
     }
     Ok(())
+}
+
+fn asset_path(root: &Path, entry: &Path, create_parents: bool) -> Result<PathBuf> {
+    let path = contained_path(root, entry, true)?;
+    let mut current = root.to_owned();
+    for component in entry.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "Release asset path contains a symbolic link: {}",
+                    current.display()
+                );
+            }
+            Ok(metadata) if current == path && !metadata.is_file() => {
+                bail!("Release asset is not a regular file: {}", current.display());
+            }
+            Ok(metadata) if current != path && !metadata.is_dir() => {
+                bail!(
+                    "Release asset parent is not a directory: {}",
+                    current.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && create_parents
+                    && current != path =>
+            {
+                fs::create_dir(&current)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && current == path => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Resolve {}", current.display()))
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn open_asset(root: &Path, entry: &Path) -> Result<fs::File> {
+    let path = asset_path(root, entry, true)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path)?;
+    asset_path(root, entry, false)?;
+    let metadata = fs::metadata(&path)?;
+    if !metadata.is_file() {
+        bail!("Release asset is not a regular file: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            bail!(
+                "Release asset path changed while opening {}",
+                path.display()
+            );
+        }
+    }
+    file.set_len(0)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -615,21 +713,69 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn plugin_paths_cannot_follow_links_to_checkout_siblings() {
+        use std::os::unix::fs::symlink;
+
+        let checkout = tempfile::tempdir().unwrap();
+        let plugin = checkout.path().join("plugin");
+        let sibling = checkout.path().join("sibling");
+        fs::create_dir(&plugin).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("fixture"), "unchanged").unwrap();
+        symlink("../sibling", plugin.join("alias")).unwrap();
+        symlink("alias/fixture", plugin.join(MANIFEST)).unwrap();
+        symlink("alias", plugin.join("bin")).unwrap();
+        let plugin = plugin.canonicalize().unwrap();
+
+        verify_tree(checkout.path()).unwrap();
+        assert!(verify_tree(&plugin).is_err());
+        assert!(contained_path(&plugin, Path::new(MANIFEST), false).is_err());
+        assert!(contained_path(&plugin, Path::new("bin/fixture"), false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asset_paths_check_parents_before_creating_directories() {
+        use std::os::unix::fs::symlink;
+
+        let checkout = tempfile::tempdir().unwrap();
+        let plugin = checkout.path().join("plugin");
+        let sibling = checkout.path().join("sibling");
+        fs::create_dir(&plugin).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::create_dir(plugin.join("assets")).unwrap();
+        symlink("../sibling", plugin.join("alias")).unwrap();
+        symlink("alias", plugin.join("bin")).unwrap();
+        symlink("assets", plugin.join("local")).unwrap();
+        let plugin = plugin.canonicalize().unwrap();
+
+        assert!(asset_path(&plugin, Path::new("bin/nested/worker"), true).is_err());
+        assert!(!sibling.join("nested").exists());
+        assert!(asset_path(&plugin, Path::new("local/nested/worker"), true).is_err());
+        assert!(!plugin.join("assets/nested").exists());
+        let path = open_asset(&plugin, Path::new("assets/nested/worker")).unwrap();
+        assert!(path.metadata().unwrap().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symbolic_links_may_not_leave_the_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("plugin");
         fs::create_dir_all(root.join("lib")).unwrap();
         fs::write(root.join("lib/real"), "x").unwrap();
+        fs::write(root.join("real"), "x").unwrap();
         std::os::unix::fs::symlink("lib/real", root.join("inside")).unwrap();
         std::os::unix::fs::symlink("../real", root.join("lib/up-but-inside")).unwrap();
         verify_tree(&root).unwrap();
-        std::os::unix::fs::symlink("../../etc/passwd", root.join("lib/out")).unwrap();
+        fs::write(dir.path().join("outside"), "fixture").unwrap();
+        std::os::unix::fs::symlink("../../outside", root.join("lib/out")).unwrap();
         assert!(verify_tree(&root)
             .unwrap_err()
             .to_string()
             .contains("leaves the plugin"));
         fs::remove_file(root.join("lib/out")).unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", root.join("abs")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), root.join("abs")).unwrap();
         assert!(verify_tree(&root).is_err());
     }
 }

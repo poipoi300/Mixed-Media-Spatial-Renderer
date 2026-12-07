@@ -1,5 +1,5 @@
 //! On-disk layout of installed plugins and the atomic, two-generation
-//! lockfile (`plugins.lock.toml` plus `plugins.lock.prev.toml`).
+//! lockfile. Legacy individual lockfiles are read until the first commit.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spatial_api::PluginStatus;
 use spatial_plugin_protocol::{CanonicalPluginId, LockedPlugin, PluginManifest, PluginsLockfile};
@@ -16,6 +17,7 @@ use crate::registry::Plugin;
 
 pub const LOCKFILE: &str = "plugins.lock.toml";
 pub const PREV_LOCKFILE: &str = "plugins.lock.prev.toml";
+const LOCK_STATE: &str = "plugins.lock.state.toml";
 pub const MANIFEST: &str = "spatial-plugin.toml";
 const CODE_ROOT: &str = "plugins";
 const DATA_ROOT: &str = "data";
@@ -65,6 +67,18 @@ pub fn plugin_dir(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
     })
 }
 
+pub(super) fn verified_plugin_dir(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
+    let code = state.join(CODE_ROOT).canonicalize()?;
+    let root = super::fetch::contained_path(&code, &checked_relative(&entry.install_dir)?, false)?
+        .canonicalize()?;
+    match entry.id.subdir() {
+        Some(subdir) => super::fetch::contained_path(&root, Path::new(subdir), false)?
+            .canonicalize()
+            .map_err(Into::into),
+        None => Ok(root),
+    }
+}
+
 pub fn data_path(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
     Ok(state
         .join(DATA_ROOT)
@@ -82,12 +96,41 @@ pub fn read_optional(path: &Path) -> Result<Option<PluginsLockfile>> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct LockState {
+    current: String,
+    previous: String,
+}
+
+pub fn load_generations(state: &Path) -> Result<(PluginsLockfile, Option<PluginsLockfile>)> {
+    let path = state.join(LOCK_STATE);
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let bundle: LockState =
+                toml::from_str(&text).with_context(|| format!("Parse {}", path.display()))?;
+            Ok((
+                PluginsLockfile::from_toml_str(&bundle.current)
+                    .context("Parse current lockfile")?,
+                Some(
+                    PluginsLockfile::from_toml_str(&bundle.previous)
+                        .context("Parse previous lockfile")?,
+                ),
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((
+            read_optional(&state.join(LOCKFILE))?.unwrap_or_default(),
+            read_optional(&state.join(PREV_LOCKFILE))?,
+        )),
+        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
+    }
+}
+
 pub fn load_current(state: &Path) -> Result<PluginsLockfile> {
-    Ok(read_optional(&state.join(LOCKFILE))?.unwrap_or_default())
+    Ok(load_generations(state)?.0)
 }
 
 pub fn load_prev(state: &Path) -> Result<Option<PluginsLockfile>> {
-    read_optional(&state.join(PREV_LOCKFILE))
+    Ok(load_generations(state)?.1)
 }
 
 #[cfg(unix)]
@@ -114,24 +157,50 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Makes `next` the current lockfile and the lockfile it replaces the
-/// rollback target. A crash at any point leaves two valid lockfiles.
-pub fn commit(state: &Path, next: &PluginsLockfile) -> Result<()> {
-    let current = match fs::read(state.join(LOCKFILE)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            PluginsLockfile::default().to_toml_string()?.into_bytes()
+/// Publishes the current and rollback generations in a single rename.
+pub fn commit(state: &Path, next: &PluginsLockfile) -> Result<Publication> {
+    commit_with_sync(state, next, sync_dir)
+}
+
+#[must_use]
+pub struct Publication {
+    durable: bool,
+}
+
+impl Publication {
+    pub fn collect_garbage(self, state: &Path) -> Result<()> {
+        // Following a failed directory sync, a crash could restore the older
+        // snapshot and still need its rollback directories.
+        if self.durable {
+            collect_garbage(state)?;
         }
-        Err(error) => return Err(error.into()),
+        Ok(())
+    }
+}
+
+fn commit_with_sync(
+    state: &Path,
+    next: &PluginsLockfile,
+    sync: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Publication> {
+    let current = next.to_toml_string()?;
+    let previous = load_current(state)?.to_toml_string()?;
+    let bytes = toml::to_string(&LockState { current, previous })?;
+    write_atomic(&state.join(LOCK_STATE), bytes.as_bytes())?;
+    let durable = match sync(state) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Plugin lockfile published, but directory sync failed: {error:#}");
+            false
+        }
     };
-    write_atomic(&state.join(PREV_LOCKFILE), &current)?;
-    write_atomic(&state.join(LOCKFILE), next.to_toml_string()?.as_bytes())?;
-    sync_dir(state)
+    Ok(Publication { durable })
 }
 
 /// Reads and validates the manifest of an installed version.
 pub fn load_manifest(state: &Path, entry: &LockedPlugin) -> Result<PluginManifest> {
-    let path = plugin_dir(state, entry)?.join(MANIFEST);
+    let dir = verified_plugin_dir(state, entry)?;
+    let path = super::fetch::contained_path(&dir, Path::new(MANIFEST), false)?;
     let raw = fs::read_to_string(&path).with_context(|| format!("Read {}", path.display()))?;
     if PluginManifest::sha256_of_raw(&raw) != entry.manifest_sha256 {
         bail!(
@@ -153,8 +222,7 @@ pub fn plugin_from_lock(
     Ok(Plugin {
         id: entry.id.clone(),
         alias: entry.alias.clone(),
-        dir: plugin_dir(state, entry)?
-            .canonicalize()
+        dir: verified_plugin_dir(state, entry)
             .with_context(|| format!("Resolve installed plugin {}", entry.id))?,
         data_dir: data_path(state, entry)?,
         manifest,
@@ -223,8 +291,8 @@ fn sweep_temporaries(state: &Path) {
 ///
 /// Both lockfiles are read first and nothing is deleted if either is unreadable.
 pub fn collect_garbage(state: &Path) -> Result<()> {
-    let current = load_current(state)?;
-    let previous = load_prev(state)?;
+    let (current, previous) = load_generations(state)?;
+    sync_dir(state)?;
     let mut lockfiles = vec![&current];
     lockfiles.extend(previous.as_ref());
     sweep(
@@ -379,6 +447,64 @@ mod tests {
     }
 
     #[test]
+    fn serialization_failure_preserves_both_generations() {
+        let state = tempfile::tempdir().unwrap();
+        for (file, generation) in [(LOCKFILE, 2), (PREV_LOCKFILE, 1)] {
+            fs::write(
+                state.path().join(file),
+                format!("generation = {generation}\n"),
+            )
+            .unwrap();
+        }
+        let invalid = PluginsLockfile {
+            generation: u64::MAX,
+            ..Default::default()
+        };
+        assert!(commit(state.path(), &invalid).is_err());
+        assert_eq!(load_current(state.path()).unwrap().generation, 2);
+        assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 1);
+        assert!(!state.path().join(LOCK_STATE).exists());
+    }
+
+    #[test]
+    fn a_failed_directory_sync_leaves_the_publication_and_directories_intact() {
+        let state = tempfile::tempdir().unwrap();
+        let id = CanonicalPluginId::github("o", "r", None).unwrap();
+        let old = entry(&id, "1.0.0", &"a".repeat(40));
+        let current = entry(&id, "2.0.0", &"b".repeat(40));
+        let next = entry(&id, "3.0.0", &"c".repeat(40));
+        for (generation, plugin) in [(1, &old), (2, &current), (3, &next)] {
+            fs::create_dir_all(code_root(state.path(), plugin).unwrap()).unwrap();
+            fs::create_dir_all(data_path(state.path(), plugin).unwrap()).unwrap();
+            let lockfile = PluginsLockfile {
+                generation,
+                plugins: vec![plugin.clone()],
+                ..Default::default()
+            };
+            let publication = commit_with_sync(state.path(), &lockfile, |_| {
+                if generation == 3 {
+                    bail!("injected directory sync failure");
+                }
+                Ok(())
+            })
+            .unwrap();
+            publication.collect_garbage(state.path()).unwrap();
+        }
+        assert_eq!(
+            load_current(state.path()).unwrap().plugins,
+            std::slice::from_ref(&next)
+        );
+        assert_eq!(
+            load_prev(state.path()).unwrap().unwrap().plugins,
+            std::slice::from_ref(&current)
+        );
+        for plugin in [&old, &current, &next] {
+            assert!(code_root(state.path(), plugin).unwrap().is_dir());
+            assert!(data_path(state.path(), plugin).unwrap().is_dir());
+        }
+    }
+
+    #[test]
     fn commit_keeps_the_replaced_lockfile_as_the_rollback_target() {
         let state = tempfile::tempdir().unwrap();
         let first = PluginsLockfile {
@@ -389,9 +515,9 @@ mod tests {
             generation: 2,
             ..Default::default()
         };
-        commit(state.path(), &first).unwrap();
+        let _publication = commit(state.path(), &first).unwrap();
         assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 0);
-        commit(state.path(), &second).unwrap();
+        let _publication = commit(state.path(), &second).unwrap();
         assert_eq!(load_current(state.path()).unwrap().generation, 2);
         assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 1);
     }

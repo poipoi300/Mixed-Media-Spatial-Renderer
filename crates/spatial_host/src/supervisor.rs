@@ -1,6 +1,6 @@
 //! Owns plugin lifecycles and routes framed RPC across process boundaries.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,12 +19,14 @@ use spatial_api::{
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
-    CancelParams, ContentStamp, FrameKind, MemoryReservation, PluginActivityNotice,
-    PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult, RpcError,
-    RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse, SourceIngestParams,
+    ActionCancelParams, ActionExecuteParams, ActionStateParams, CancelParams, ContentStamp,
+    FrameKind, ItemKey, MemoryReservation, PluginActivityNotice, PluginConfigureParams,
+    PluginHealthResult, PluginHelloParams, PluginHelloResult, PluginsLockfile, RpcError, RpcId,
+    RpcMessage, RpcNotification, RpcRequest, RpcResponse, SourceIngestParams,
     SourceItemsBatchParams, PROTOCOL_VERSION,
 };
 
+use crate::action_jobs::ActionJobs;
 use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
@@ -105,15 +107,17 @@ pub enum Failure {
     Crashed { attributed: bool, reason: String },
     Unavailable(String),
     Rejected(String),
+    MethodNotFound(String),
     Cancelled,
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Crashed { reason, .. } | Self::Unavailable(reason) | Self::Rejected(reason) => {
-                f.write_str(reason)
-            }
+            Self::Crashed { reason, .. }
+            | Self::Unavailable(reason)
+            | Self::Rejected(reason)
+            | Self::MethodNotFound(reason) => f.write_str(reason),
             Self::Cancelled => f.write_str("Plugin request cancelled"),
         }
     }
@@ -188,7 +192,10 @@ impl Drop for Handle {
 
 enum Admin {
     List,
-    Preview(PluginPreviewRequest),
+    Preview(PluginPreviewRequest, Option<PluginsLockfile>),
+    Reconcile(PluginsLockfile, bool, BTreeSet<String>),
+    ActionRunning(String, String, Vec<ItemKey>),
+    ActionOwner(String),
     Enable(String, bool, bool),
     Restart(String),
     Config(String, ControlValues),
@@ -203,6 +210,7 @@ enum Command {
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
     Call(String, Call),
+    CallRunning(String, Call),
     Notify(String, RpcNotification),
     Cancel(String, u64),
     ListenSource(String, u64, u64),
@@ -231,7 +239,14 @@ enum Reply {
     Health,
 }
 
+enum ActionCall {
+    Execute(ActionExecuteParams),
+    State(Vec<String>),
+    Cancel(String),
+}
+
 struct InFlight {
+    action: Option<ActionCall>,
     reply: Reply,
     method: String,
     grants: Vec<ReadGrant>,
@@ -252,6 +267,8 @@ struct Active {
     process: Process,
     writer: Option<SyncSender<Packet>>,
     ready: bool,
+    configured_rev: Option<u64>,
+    in_flight_config_rev: Option<u64>,
     deadline: Instant,
     next_check: Instant,
     in_flight: BTreeMap<u64, InFlight>,
@@ -263,11 +280,13 @@ struct SourceListener {
     session: u64,
     last_seq: Option<u64>,
     credits: u32,
+    pending_credits: u32,
     queued: VecDeque<Event>,
 }
 
 struct Actor {
     registry: Registry,
+    jobs: ActionJobs,
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, SyncSender<Event>>,
     sources: BTreeMap<u64, SourceListener>,
@@ -280,30 +299,7 @@ impl Supervisor {
     pub fn start(state_dir: &Path, bundled: Option<&Path>, paths: &[PathBuf]) -> Result<Self> {
         let registry = Registry::load(state_dir, bundled, paths)?;
         let (tx, rx) = mpsc::sync_channel(256);
-        let mut actor = Actor {
-            workers: registry
-                .plugins
-                .keys()
-                .map(|id| {
-                    (
-                        id.clone(),
-                        Worker {
-                            next_start: Instant::now(),
-                            crashes: VecDeque::new(),
-                            active: None,
-                            waiting: VecDeque::new(),
-                            logs: VecDeque::new(),
-                        },
-                    )
-                })
-                .collect(),
-            registry,
-            listeners: BTreeMap::new(),
-            sources: BTreeMap::new(),
-            activities: BTreeMap::new(),
-            tx: tx.clone(),
-            next_id: u64::MAX,
-        };
+        let mut actor = Actor::new(registry, tx.clone());
         thread::Builder::new()
             .name("spatial-plugin-supervisor".into())
             .spawn(move || actor.run(&rx))?;
@@ -344,8 +340,42 @@ impl Supervisor {
         self.admin(Admin::List)
     }
     pub fn preview(&self, request: PluginPreviewRequest) -> Result<PluginPreviewResponse> {
-        self.admin(Admin::Preview(request))
+        self.admin(Admin::Preview(request, None))
     }
+    pub(crate) fn preview_locked(
+        &self,
+        request: PluginPreviewRequest,
+        lock: &PluginsLockfile,
+    ) -> Result<PluginPreviewResponse> {
+        self.admin(Admin::Preview(request, Some(lock.clone())))
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        lock: &PluginsLockfile,
+        rollback_available: bool,
+        rollback_ids: BTreeSet<String>,
+    ) -> Result<()> {
+        self.admin::<Value>(Admin::Reconcile(
+            lock.clone(),
+            rollback_available,
+            rollback_ids,
+        ))?;
+        Ok(())
+    }
+
+    pub(crate) fn action_running(&self, id: &str, action: &str, items: &[ItemKey]) -> Result<bool> {
+        self.admin(Admin::ActionRunning(
+            id.into(),
+            action.into(),
+            items.to_vec(),
+        ))
+    }
+
+    pub(crate) fn action_owner(&self, job: &str) -> Result<String> {
+        self.admin(Admin::ActionOwner(job.into()))
+    }
+
     pub fn set_enabled(
         &self,
         id: &str,
@@ -427,22 +457,54 @@ impl Supervisor {
         params: &impl Serialize,
         options: CallOptions,
     ) -> Result<PendingCall> {
+        self.call_mode(plugin, method, params, options, false)
+    }
+
+    pub(crate) fn call_running(
+        &self,
+        plugin: &str,
+        method: &str,
+        params: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<PendingCall> {
+        self.call_mode(
+            plugin,
+            method,
+            params,
+            CallOptions {
+                timeout,
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    fn call_mode(
+        &self,
+        plugin: &str,
+        method: &str,
+        params: &impl Serialize,
+        options: CallOptions,
+        require_ready: bool,
+    ) -> Result<PendingCall> {
         let id = self.id();
         let (tx, rx) = mpsc::channel();
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.send(Command::Call(
-            plugin.into(),
-            Call {
-                id,
-                method: method.into(),
-                params: serde_json::to_value(params)?,
-                attachments: options.attachments,
-                grants: options.grants,
-                timeout: options.timeout,
-                reply: Reply::User(tx),
-                abandoned: abandoned.clone(),
-            },
-        ))?;
+        let call = Call {
+            id,
+            method: method.into(),
+            params: serde_json::to_value(params)?,
+            attachments: options.attachments,
+            grants: options.grants,
+            timeout: options.timeout,
+            reply: Reply::User(tx),
+            abandoned: abandoned.clone(),
+        };
+        self.send(if require_ready {
+            Command::CallRunning(plugin.into(), call)
+        } else {
+            Command::Call(plugin.into(), call)
+        })?;
         Ok(PendingCall {
             id,
             plugin: plugin.into(),
@@ -471,6 +533,34 @@ impl Default for CallOptions {
 }
 
 impl Actor {
+    fn new(registry: Registry, tx: SyncSender<Command>) -> Self {
+        Self {
+            workers: registry
+                .plugins
+                .keys()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        Worker {
+                            next_start: Instant::now(),
+                            crashes: VecDeque::new(),
+                            active: None,
+                            waiting: VecDeque::new(),
+                            logs: VecDeque::new(),
+                        },
+                    )
+                })
+                .collect(),
+            registry,
+            jobs: ActionJobs::default(),
+            listeners: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            activities: BTreeMap::new(),
+            tx,
+            next_id: u64::MAX,
+        }
+    }
+
     fn run(&mut self, rx: &Receiver<Command>) {
         let mut next_tick = Instant::now();
         loop {
@@ -510,6 +600,29 @@ impl Actor {
                 let _ = reply.send(self.admin(op));
             }
             Command::Call(id, call) => self.queue(&id, call),
+            Command::CallRunning(id, call) => {
+                if !self.active(&id).is_some_and(|active| active.ready)
+                    || self.registry.plugins[&id].status != PluginStatus::Running
+                {
+                    report(
+                        call.reply,
+                        Err(Failure::Unavailable(format!("Plugin {id} is unavailable"))),
+                    );
+                } else if self
+                    .active(&id)
+                    .is_some_and(|active| active.in_flight.len() >= MAX_IN_FLIGHT)
+                {
+                    report(
+                        call.reply,
+                        Err(Failure::Rejected("Plugin IPC is busy".into())),
+                    );
+                } else if let Some(call) = self.send_call(&id, call) {
+                    report(
+                        call.reply,
+                        Err(Failure::Rejected("Plugin IPC is busy".into())),
+                    );
+                }
+            }
             Command::Notify(id, note) => {
                 let _ = self.packet(&id, RpcMessage::Notification(note), 0, Vec::new());
             }
@@ -522,6 +635,7 @@ impl Actor {
                         session,
                         last_seq: None,
                         credits: 0,
+                        pending_credits: 0,
                         queued: VecDeque::new(),
                     },
                 );
@@ -538,12 +652,8 @@ impl Actor {
                     .get_mut(&ingest)
                     .filter(|source| source.plugin_id == id)
                 {
-                    source.credits = source.credits.saturating_add(1);
-                    let note = RpcNotification::new(
-                        "source.credit",
-                        json!({"ingest_id": ingest, "credits": 1}),
-                    );
-                    let _ = self.packet(&id, RpcMessage::Notification(note), 0, Vec::new());
+                    source.pending_credits = source.pending_credits.saturating_add(1);
+                    self.flush_credit(ingest);
                 }
             }
             Command::Io(id, generation, event) => {
@@ -578,9 +688,23 @@ impl Actor {
     fn admin(&mut self, op: Admin) -> Result<Value> {
         match op {
             Admin::List => {}
-            Admin::Preview(request) => {
-                return Ok(serde_json::to_value(self.registry.preview(request)?)?)
+            Admin::Preview(request, lock) => {
+                let preview = match lock {
+                    Some(lock) => self.registry.preview_locked(request, &lock)?,
+                    None => self.registry.preview(request)?,
+                };
+                return Ok(serde_json::to_value(preview)?);
             }
+            Admin::Reconcile(lock, rollback_available, rollback_ids) => {
+                let change =
+                    self.registry
+                        .installed_change(&lock, rollback_available, rollback_ids)?;
+                self.apply(change)?;
+            }
+            Admin::ActionRunning(id, action, items) => {
+                return Ok(json!(self.jobs.is_running(&id, &action, &items)));
+            }
+            Admin::ActionOwner(job) => return Ok(json!(self.jobs.owner(&job)?)),
             Admin::Enable(id, enabled, cascade) => {
                 for affected in self.registry.enabled(&id, enabled, cascade)? {
                     if enabled {
@@ -607,12 +731,8 @@ impl Actor {
             }
             Admin::Config(id, values) => {
                 self.registry.set_config(&id, values)?;
-                if let Some(active) = self.active(&id) {
-                    if active.ready {
-                        active.ready = false;
-                        active.deadline = Instant::now() + GRACE;
-                        self.configure(&id);
-                    }
+                if self.active(&id).is_some_and(|active| active.ready) {
+                    self.configure(&id);
                 }
             }
             Admin::Apply(change) => self.apply(change)?,
@@ -697,6 +817,15 @@ impl Actor {
 
     fn tick(&mut self, now: Instant) {
         self.flush_sources();
+        let pending: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.pending_credits > 0)
+            .map(|(&ingest, _)| ingest)
+            .collect();
+        for ingest in pending {
+            self.flush_credit(ingest);
+        }
         let ids: Vec<_> = self.workers.keys().cloned().collect();
         for id in ids {
             if !self.registry.plugins[&id].enabled {
@@ -775,6 +904,8 @@ impl Actor {
                     process,
                     writer: None,
                     ready: false,
+                    configured_rev: None,
+                    in_flight_config_rev: None,
                     deadline: now + GRACE,
                     next_check: now + HEALTH_INTERVAL,
                     in_flight: BTreeMap::new(),
@@ -807,6 +938,8 @@ impl Actor {
 
     fn reset(&mut self, id: &str, reason: &str, crashed: bool) {
         self.log(id, reason.to_owned());
+        self.jobs.reset(id);
+        self.sources.retain(|_, source| source.plugin_id != id);
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         let worker = self.workers.get_mut(id).expect("known worker");
         let active = worker.active.take();
@@ -906,29 +1039,39 @@ impl Actor {
     }
 
     fn pump(&mut self, id: &str) {
-        let worker = self.workers.get_mut(id).expect("known worker");
-        let Some(active) = &worker.active else { return };
-        if !active.ready || active.in_flight.len() >= MAX_IN_FLIGHT {
-            return;
-        }
-        let enriching = active
-            .in_flight
-            .values()
-            .any(|call| call.method == ENRICH_BATCH);
-        let index = worker
-            .waiting
-            .iter()
-            .position(|call| call.method != ENRICH_BATCH || !enriching);
-        if let Some(index) = index {
+        loop {
+            let worker = self.workers.get_mut(id).expect("known worker");
+            let Some(active) = &worker.active else { return };
+            if !active.ready || active.in_flight.len() >= MAX_IN_FLIGHT {
+                return;
+            }
+            let enriching = active
+                .in_flight
+                .values()
+                .any(|call| call.method == ENRICH_BATCH);
+            let Some(index) = worker
+                .waiting
+                .iter()
+                .position(|call| call.method != ENRICH_BATCH || !enriching)
+            else {
+                return;
+            };
             let call = worker.waiting.remove(index).expect("queued call");
-            self.send_call(id, call);
+            if let Some(call) = self.send_call(id, call) {
+                self.workers
+                    .get_mut(id)
+                    .expect("known worker")
+                    .waiting
+                    .insert(index, call);
+                return;
+            }
         }
     }
 
     fn internal(&mut self, id: &str, method: &str, params: Value, reply: Reply) {
         let request = self.next_id;
         self.next_id -= 1;
-        self.send_call(
+        let waiting = self.send_call(
             id,
             Call {
                 id: request,
@@ -941,37 +1084,66 @@ impl Actor {
                 abandoned: Default::default(),
             },
         );
+        debug_assert!(waiting.is_none());
     }
 
-    fn send_call(&mut self, id: &str, call: Call) {
+    fn send_call(&mut self, id: &str, mut call: Call) -> Option<Call> {
         if call.abandoned.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        if call.method == SOURCE_INGEST {
-            if let Ok(params) = serde_json::from_value::<SourceIngestParams>(call.params.clone()) {
-                if let Some(listener) = self.sources.get_mut(&params.ingest_id) {
-                    listener.credits = params.credit_window;
+        let action = match self.prepare_action(id, &mut call) {
+            Ok(action) => action,
+            Err(error) => {
+                report(call.reply, Err(Failure::Rejected(error.to_string())));
+                return None;
+            }
+        };
+        let ingest = (call.method == SOURCE_INGEST)
+            .then(|| serde_json::from_value::<SourceIngestParams>(call.params.clone()).ok())
+            .flatten();
+        let packet = Packet {
+            message: RpcMessage::Request(RpcRequest::new(call.id, &call.method, call.params)),
+            msg_id: call.id,
+            attachments: call.attachments,
+        };
+        let sent = match self.writer(id) {
+            Some(writer) => writer.try_send(packet),
+            None => Err(mpsc::TrySendError::Disconnected(packet)),
+        };
+        match sent {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(packet)) if matches!(call.reply, Reply::User(_)) => {
+                let RpcMessage::Request(request) = packet.message else {
+                    unreachable!()
+                };
+                call.params = request.params;
+                call.attachments = packet.attachments;
+                return Some(call);
+            }
+            Err(_) => {
+                let internal = !matches!(call.reply, Reply::User(_));
+                report(
+                    call.reply,
+                    Err(Failure::Unavailable(
+                        "Plugin IPC send queue is unavailable".into(),
+                    )),
+                );
+                if internal {
+                    self.reset(id, "Plugin IPC send queue is unavailable", true);
                 }
+                return None;
             }
         }
-        let message = RpcMessage::Request(RpcRequest::new(call.id, &call.method, call.params));
-        if self.packet(id, message, call.id, call.attachments).is_err() {
-            let internal = !matches!(call.reply, Reply::User(_));
-            report(
-                call.reply,
-                Err(Failure::Unavailable(
-                    "Plugin IPC send queue is unavailable".into(),
-                )),
-            );
-            if internal {
-                self.reset(id, "Plugin IPC send queue is unavailable", true);
+        if let Some(params) = ingest {
+            if let Some(listener) = self.sources.get_mut(&params.ingest_id) {
+                listener.credits = params.credit_window;
             }
-            return;
         }
         if let Some(active) = self.active(id) {
             active.in_flight.insert(
                 call.id,
                 InFlight {
+                    action,
                     reply: call.reply,
                     method: call.method,
                     grants: call.grants,
@@ -981,6 +1153,36 @@ impl Actor {
                 },
             );
         }
+        None
+    }
+
+    fn prepare_action(&self, id: &str, call: &mut Call) -> Result<Option<ActionCall>> {
+        match call.method.as_str() {
+            ACTION_EXECUTE => {
+                let mut params: ActionExecuteParams = serde_json::from_value(call.params.clone())?;
+                self.jobs.prepare(id, &mut params)?;
+                call.params = serde_json::to_value(&params)?;
+                Ok(Some(ActionCall::Execute(params)))
+            }
+            ACTION_STATE => {
+                let params: ActionStateParams = serde_json::from_value(call.params.clone())?;
+                Ok(Some(ActionCall::State(
+                    self.jobs.for_item(id, &params.item_key),
+                )))
+            }
+            ACTION_CANCEL => {
+                let params: ActionCancelParams = serde_json::from_value(call.params.clone())?;
+                if !self.jobs.contains(id, &params.job_id) {
+                    bail!("Unknown action job");
+                }
+                Ok(Some(ActionCall::Cancel(params.job_id)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn writer(&mut self, id: &str) -> Option<&SyncSender<Packet>> {
+        self.active(id)?.writer.as_ref()
     }
 
     fn packet(
@@ -990,8 +1192,7 @@ impl Actor {
         msg_id: u64,
         attachments: Attachments,
     ) -> Result<()> {
-        self.active(id)
-            .and_then(|active| active.writer.as_ref())
+        self.writer(id)
             .context("Plugin IPC is disconnected")?
             .try_send(Packet {
                 message,
@@ -1071,6 +1272,16 @@ impl Actor {
             settings: plugin.settings.clone(),
             config_rev: plugin.config_rev,
         };
+        let active = self.active(id).expect("configuring worker");
+        debug_assert!(active.in_flight_config_rev.is_none());
+        active.in_flight_config_rev = Some(params.config_rev);
+        active.ready = false;
+        active.deadline = Instant::now() + GRACE;
+        self.registry
+            .plugins
+            .get_mut(id)
+            .expect("known plugin")
+            .status = PluginStatus::Starting;
         self.internal(id, PLUGIN_CONFIGURE, json!(params), Reply::Configure);
     }
 
@@ -1089,7 +1300,11 @@ impl Actor {
                 let result = if call.cancelled {
                     Err(Failure::Cancelled)
                 } else if let Some(error) = response.error {
-                    Err(Failure::Rejected(error.message))
+                    if error.code == RpcError::METHOD_NOT_FOUND {
+                        Err(Failure::MethodNotFound(error.message))
+                    } else {
+                        Err(Failure::Rejected(error.message))
+                    }
                 } else {
                     Ok(response.result.unwrap_or(Value::Null))
                 };
@@ -1105,19 +1320,25 @@ impl Actor {
                         }
                     }
                     Reply::Configure => {
+                        let current = self.registry.plugins[id].config_rev;
+                        let active = self.active(id).expect("configuring worker");
+                        let revision = active.in_flight_config_rev.take().expect("sent revision");
                         if result.is_ok() {
-                            if let Some(active) = self.active(id) {
-                                active.ready = true;
-                            }
+                            active.configured_rev = Some(revision);
+                        }
+                        if revision != current {
+                            self.configure(id);
+                        } else if let Err(error) = result {
+                            self.reset(id, &error.to_string(), true);
+                        } else if active.configured_rev == Some(current) {
+                            active.ready = true;
                             let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
                             plugin.status = PluginStatus::Running;
                             plugin.message = None;
-                        } else {
-                            self.reset(id, &result.expect_err("configure error").to_string(), true);
                         }
                     }
                     Reply::Health => match result.and_then(decode::<PluginHealthResult>) {
-                        Ok(health) => {
+                        Ok(health) if self.active(id).is_some_and(|active| active.ready) => {
                             let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
                             plugin.status = if health.ok {
                                 PluginStatus::Running
@@ -1126,9 +1347,28 @@ impl Actor {
                             };
                             plugin.message = health.message;
                         }
+                        Ok(_) => {}
                         Err(error) => self.log(id, error.to_string()),
                     },
-                    reply => report(reply, result),
+                    reply => {
+                        let result = result.and_then(|value| {
+                            match call.action {
+                                Some(ActionCall::Execute(params)) => {
+                                    return self
+                                        .jobs
+                                        .execution(id, params, value)
+                                        .map_err(|error| Failure::Rejected(error.to_string()));
+                                }
+                                Some(ActionCall::State(observed)) => {
+                                    self.jobs.state(id, &observed, &value)
+                                }
+                                Some(ActionCall::Cancel(job)) => self.jobs.remove(id, &job),
+                                None => {}
+                            }
+                            Ok(value)
+                        });
+                        report(reply, result);
+                    }
                 }
                 self.pump(id);
             }
@@ -1201,6 +1441,24 @@ impl Actor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn flush_credit(&mut self, ingest: u64) {
+        let source = &self.sources[&ingest];
+        let credits = source.pending_credits;
+        let id = source.plugin_id.clone();
+        let note = RpcNotification::new(
+            "source.credit",
+            json!({"ingest_id": ingest, "credits": credits}),
+        );
+        if self
+            .packet(&id, RpcMessage::Notification(note), 0, Vec::new())
+            .is_ok()
+        {
+            let source = self.sources.get_mut(&ingest).expect("source listener");
+            source.credits = source.credits.saturating_add(credits);
+            source.pending_credits = 0;
         }
     }
 
@@ -1294,4 +1552,180 @@ fn record_crash(crashes: &mut VecDeque<Instant>, now: Instant) -> bool {
     }
     crashes.push_back(now);
     crashes.len() >= 5
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ID: &str = "builtin:fixture";
+
+    fn actor() -> (tempfile::TempDir, Actor) {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugin = scratch.path().join("fixture");
+        let state = scratch.path().join("state");
+        fs::create_dir(&plugin).unwrap();
+        fs::write(
+            plugin.join("spatial-plugin.toml"),
+            r#"
+            id = "fixture"
+            version = "1.0.0"
+            runtime = "rust"
+            entry = "worker"
+            host_api = "^1"
+        "#,
+        )
+        .unwrap();
+        let worker = plugin.join("worker");
+        fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = Registry::load(&state, Some(&plugin), &[]).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut actor = Actor::new(registry, tx);
+        actor.start(ID);
+        (scratch, actor)
+    }
+
+    fn writer(actor: &mut Actor, capacity: usize) -> Receiver<Packet> {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        actor.active(ID).unwrap().writer = Some(tx);
+        rx
+    }
+
+    fn request(packet: Packet) -> RpcRequest {
+        let RpcMessage::Request(request) = packet.message else {
+            panic!("expected a request")
+        };
+        request
+    }
+
+    #[test]
+    fn latest_saved_config_is_confirmed_before_the_worker_becomes_ready() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 4);
+        actor.configure(ID);
+        let first = request(packets.try_recv().unwrap());
+        let settings = ControlValues::from([(
+            "mode".into(),
+            spatial_api::ControlValue::Text("latest".into()),
+        )]);
+        actor
+            .admin(Admin::Config(ID.into(), settings.clone()))
+            .unwrap();
+
+        assert!(!actor.active(ID).unwrap().ready);
+        assert!(packets.try_recv().is_err());
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(first.id, Value::Null)),
+            None,
+        );
+        assert!(!actor.active(ID).unwrap().ready);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+
+        let latest = request(packets.try_recv().unwrap());
+        assert_eq!(latest.method, PLUGIN_CONFIGURE);
+        assert_eq!(
+            latest.params["config_rev"],
+            actor.registry.plugins[ID].config_rev
+        );
+        assert_eq!(latest.params["settings"], json!(settings));
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(latest.id, Value::Null)),
+            None,
+        );
+        assert!(actor.active(ID).unwrap().ready);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Running);
+    }
+
+    #[test]
+    fn source_credits_are_retried_without_crediting_an_unsent_packet() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 1);
+        actor
+            .packet(
+                ID,
+                RpcMessage::Notification(RpcNotification::new("test", Value::Null)),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        actor.command(Command::ListenSource(ID.into(), 1, 1));
+        actor.command(Command::Credit(ID.into(), 1));
+        actor.command(Command::Credit(ID.into(), 1));
+        assert_eq!(actor.sources[&1].credits, 0);
+        packets.try_recv().unwrap();
+
+        actor.tick(Instant::now());
+        let RpcMessage::Notification(note) = packets.try_recv().unwrap().message else {
+            panic!("expected a credit notification");
+        };
+        assert_eq!(note.method, "source.credit");
+        assert_eq!(note.params, json!({"ingest_id": 1, "credits": 2}));
+        assert_eq!(actor.sources[&1].credits, 2);
+        assert_eq!(actor.sources[&1].pending_credits, 0);
+    }
+
+    #[test]
+    fn one_pump_sends_all_eligible_calls_that_fit_and_retains_the_rest() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 2);
+        let (tx, _rx) = mpsc::channel();
+        for (id, method) in [
+            (1, ENRICH_BATCH),
+            (2, ENRICH_BATCH),
+            (3, PLUGIN_HEALTH),
+            (4, PLUGIN_HEALTH),
+        ] {
+            actor.queue(
+                ID,
+                Call {
+                    id,
+                    method: method.into(),
+                    params: Value::Null,
+                    attachments: Vec::new(),
+                    grants: Vec::new(),
+                    timeout: GRACE,
+                    reply: Reply::User(tx.clone()),
+                    abandoned: Default::default(),
+                },
+            );
+        }
+        actor.active(ID).unwrap().ready = true;
+        actor.pump(ID);
+        assert_eq!(request(packets.try_recv().unwrap()).id, RpcId::Number(1));
+        assert_eq!(request(packets.try_recv().unwrap()).id, RpcId::Number(3));
+        assert_eq!(
+            actor.workers[ID]
+                .waiting
+                .iter()
+                .map(|call| call.id)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+
+        actor.pump(ID);
+        assert_eq!(request(packets.try_recv().unwrap()).id, RpcId::Number(4));
+        assert!(packets.try_recv().is_err());
+        assert_eq!(actor.workers[ID].waiting[0].id, 2);
+    }
+
+    #[test]
+    fn a_worker_reset_forgets_its_action_jobs_only() {
+        let (_scratch, mut actor) = actor();
+        for (plugin, job) in [(ID, "J1"), ("builtin:other", "J2")] {
+            let params =
+                serde_json::from_value(json!({"action_id": "save", "job_id": job})).unwrap();
+            actor
+                .jobs
+                .execution(plugin, params, json!({"state": {"status": "running"}}))
+                .unwrap();
+        }
+        actor.admin(Admin::Restart(ID.into())).unwrap();
+        assert!(actor.jobs.owner("J1").is_err());
+        assert_eq!(actor.jobs.owner("J2").unwrap(), "builtin:other");
+    }
 }

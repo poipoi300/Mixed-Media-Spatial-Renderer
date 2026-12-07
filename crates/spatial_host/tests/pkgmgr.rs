@@ -31,7 +31,7 @@ use spatial_host::server::Host;
 use spatial_host::supervisor::Supervisor;
 use spatial_plugin_protocol::content::methods::{PLUGIN_CONFIGURE, PLUGIN_HEALTH, PLUGIN_HELLO};
 use spatial_plugin_protocol::{
-    read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcMessage, RpcResponse,
+    read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcError, RpcMessage, RpcResponse,
 };
 use tiny_http::Server;
 
@@ -73,6 +73,23 @@ fn plugin_process() {
                     PLUGIN_HEALTH if healthy => json!({"ok": true}),
                     PLUGIN_HEALTH => json!({"ok": false, "message": "broken on purpose"}),
                     PLUGIN_CONFIGURE => Value::Null,
+                    "action.execute" => json!({
+                        "effects": [{"kind": "set_action_state", "job_id": "J1", "state": {"status": "running"}}]
+                    }),
+                    "plugin.legacy_axes" if request.params["axes"] != "unsupported" => {
+                        json!({"mapped": request.params})
+                    }
+                    "plugin.legacy_axes" => {
+                        write_json_rpc(
+                            &mut socket,
+                            &RpcMessage::Response(RpcResponse::err(
+                                request.id,
+                                RpcError::new(RpcError::METHOD_NOT_FOUND, "Unsupported"),
+                            )),
+                        )
+                        .unwrap();
+                        continue;
+                    }
                     _ => Value::Null,
                 };
                 write_json_rpc(
@@ -134,6 +151,8 @@ struct Release {
     requires: Vec<String>,
     asset: Option<(String, String)>,
     entry: Option<String>,
+    layout: Option<String>,
+    action: bool,
 }
 
 impl Release {
@@ -147,6 +166,8 @@ impl Release {
             requires: Vec::new(),
             asset: None,
             entry: None,
+            layout: None,
+            action: false,
         }
     }
 
@@ -157,6 +178,11 @@ impl Release {
 
     fn network(mut self, host: &str) -> Self {
         self.network.push(host.to_owned());
+        self
+    }
+
+    fn layout(mut self, id: &str) -> Self {
+        self.layout = Some(id.to_owned());
         self
     }
 
@@ -252,6 +278,14 @@ impl Repo {
         for (id, req) in &release.deps {
             manifest.push_str(&format!("\"{id}\" = {{ version = \"{req}\" }}\n"));
         }
+        if let Some(layout) = &release.layout {
+            manifest.push_str(&format!(
+                "[[layouts]]\nid = \"{layout}\"\nlabel = \"Fixture layout\"\n"
+            ));
+        }
+        if release.action {
+            manifest.push_str("[[actions]]\nid = \"save\"\nlabel = \"Save\"\nscope = \"space\"\neffects = [\"set_action_state\"]\n");
+        }
         if let Some((url, sha)) = &release.asset {
             manifest.push_str(&format!(
                 "[[assets]]\ntarget = \"{}-unknown-linux-gnu\"\nurl = \"{url}\"\nsha256 = \"{sha}\"\n",
@@ -287,7 +321,14 @@ impl Repo {
             Some(subdir) => format!("{subdir}/v{}", release.version),
             None => format!("v{}", release.version),
         };
-        git(&self.work, &["tag", "-a", "-m", &tag, &tag]);
+        if tag.starts_with('-') {
+            git(
+                &self.work,
+                &["update-ref", &format!("refs/tags/{tag}"), "HEAD"],
+            );
+        } else {
+            git(&self.work, &["tag", "-a", "-m", &tag, &tag]);
+        }
         let bare = self.bare.to_str().unwrap().to_owned();
         git(
             &self.work,
@@ -603,6 +644,205 @@ fn an_update_that_adds_a_permission_needs_a_new_approval_and_plans_are_single_us
     let (status, _) = harness.post("/plugins/install", json!({"plan_id": update.plan_id}));
     assert_eq!(status, 409);
     assert_eq!(harness.lockfile().generation, 2);
+}
+
+#[test]
+fn resolving_again_cannot_revive_a_spent_plan() {
+    let (scratch, remotes) = setup();
+    remotes
+        .repo("owner", "demo", None)
+        .publish(&Release::new("1.0.0").unhealthy());
+    let harness = Harness::new(scratch.path(), None);
+    let first = harness.resolve("owner/demo");
+    let events = harness.install_plan(&first);
+    assert!(matches!(
+        events.last(),
+        Some(PluginInstallEvent::Error { .. })
+    ));
+    assert_eq!(harness.lockfile().generation, first.lockfile_generation);
+    let second = harness.resolve("owner/demo");
+    assert_ne!(first.plan_id, second.plan_id);
+    assert_eq!(
+        harness
+            .post("/plugins/install", json!({"plan_id": first.plan_id}))
+            .0,
+        409
+    );
+}
+
+#[test]
+fn a_hyphen_prefixed_subdirectory_is_a_literal_git_path() {
+    let (scratch, remotes) = setup();
+    remotes
+        .repo("owner", "demo", Some("-examples"))
+        .publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("owner/demo//-examples");
+    assert_eq!(harness.lockfile().plugins.len(), 1);
+}
+
+#[test]
+fn a_second_host_resolves_using_the_current_installed_manifest() {
+    let (scratch, remotes) = setup();
+    let app = remotes.repo("owner", "app", None);
+    app.publish(&Release::new("1.0.0"));
+    remotes
+        .repo("owner", "dep", None)
+        .publish(&Release::new("1.0.0"));
+    remotes
+        .repo("owner", "other", None)
+        .publish(&Release::new("1.0.0"));
+    let first = Harness::new(scratch.path(), None);
+    first.install("owner/app");
+    let second = Harness::new(scratch.path(), None);
+    app.publish(&Release::new("2.0.0").dep("github.com/owner/dep", "^1"));
+    first.install("owner/app");
+    second.install("owner/other");
+    let lock = second.lockfile();
+    assert_eq!(lock.plugins.len(), 3);
+    assert_eq!(
+        second.entry("github.com/owner/app").dependencies,
+        [CanonicalPluginId::parse("github.com/owner/dep").unwrap()]
+    );
+    second.running("github.com/owner/app", "2.0.0");
+    second.running("github.com/owner/dep", "1.0.0");
+}
+
+#[test]
+fn action_execute_returns_the_worker_job_id_on_repeated_requests() {
+    let (scratch, remotes) = setup();
+    let mut release = Release::new("1.0.0");
+    release.action = true;
+    remotes.repo("o", "app", None).publish(&release);
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+    harness.running(APP, "1.0.0");
+    let action = format!("{}::save", harness.entry(APP).alias);
+    for _ in 0..2 {
+        let (status, response) = harness.post("/items/action", json!({"action_id": action}));
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["job_id"], "J1");
+        assert_eq!(response["effects"][0]["job_id"], "J1");
+    }
+    assert_eq!(harness.post("/items/action/J1/cancel", json!({})).0, 200);
+    assert_eq!(harness.post("/items/action/J1/cancel", json!({})).0, 400);
+}
+
+#[test]
+fn legacy_axes_routes_to_the_named_running_plugin() {
+    let (scratch, remotes) = setup();
+    remotes
+        .repo("o", "app", None)
+        .publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    let route = "/plugins/github.com%2Fo%2Fapp/legacy-axes";
+    let body = json!({"axes": {"x": "width"}, "source_entries": []});
+    assert_eq!(harness.post(route, body.clone()).0, 404);
+    harness.install("o/app");
+    harness.running(APP, "1.0.0");
+    assert_eq!(
+        harness.post(route, body.clone()),
+        (200, json!({"mapped": body}))
+    );
+    assert_eq!(harness.post(route, json!({"axes": "unsupported"})).0, 501);
+    assert_eq!(harness.post(route, json!([])).0, 400);
+    assert_eq!(
+        harness
+            .post("/plugins/github.com%2Fo%2Fapp/disable", json!({}))
+            .0,
+        200
+    );
+    assert_eq!(harness.post(route, json!({})).0, 404);
+}
+
+#[test]
+fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
+    let (scratch, remotes) = setup();
+    let app = remotes.repo("o", "app", None);
+    app.publish(
+        &Release::new("1.0.0")
+            .dep("github.com/o/dep", "^1")
+            .layout("app"),
+    );
+    remotes
+        .repo("o", "dep", None)
+        .publish(&Release::new("1.0.0").layout("dependency"));
+    remotes
+        .repo("o", "other", None)
+        .publish(&Release::new("1.0.0").layout("unchanged"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+    harness.install("o/other");
+    remotes
+        .repo("o", "new-dep", None)
+        .publish(&Release::new("1.0.0").layout("replacement"));
+    app.publish(
+        &Release::new("2.0.0")
+            .dep("github.com/o/new-dep", "^1")
+            .layout("app"),
+    );
+
+    let supervisor = Supervisor::start(&harness.state, None, &[]).unwrap();
+    let layout = |plugin, layout| format!("{}::{layout}", harness.entry(plugin).alias);
+    let dep_layout = layout("github.com/o/dep", "dependency");
+    let app_layout = layout(APP, "app");
+    let survivor = layout("github.com/o/other", "unchanged");
+    let controls = vec!["fixture::zoom".to_owned()];
+    supervisor.view_controls(&survivor, controls.clone());
+    supervisor.view_controls(&app_layout, vec!["fixture::retired".to_owned()]);
+
+    let packages = PackageManager::new(
+        &harness.state,
+        supervisor,
+        PkgOptions {
+            fetcher: Some(Arc::new(GitFetcher::with_local_remotes(
+                &remotes.root,
+                &harness.state,
+            ))),
+            builder: Some(harness.builder.clone()),
+            ..Default::default()
+        },
+    );
+    let plan = packages
+        .resolve(PluginResolveRequest {
+            spec: "o/app".into(),
+            update_all: false,
+        })
+        .unwrap();
+    let preview = packages
+        .preview(&PluginPreviewRequest {
+            op: PluginPreviewOp::Update,
+            plugin_ids: Vec::new(),
+            plan_id: Some(plan.plan_id.clone()),
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!preview.proposed_layout_ids.contains(&dep_layout));
+    assert!(preview.proposed_layout_ids.contains(&app_layout));
+    assert!(preview.proposed_layout_ids.contains(&survivor));
+    assert_eq!(preview.proposed_view_controls[&survivor], controls);
+    assert!(!preview.proposed_view_controls.contains_key(&app_layout));
+
+    packages.begin_install(&plan.plan_id).unwrap().run(|event| {
+        assert!(
+            !matches!(event, PluginInstallEvent::Error { .. }),
+            "{event:?}"
+        );
+        true
+    });
+    let replacement = layout("github.com/o/new-dep", "replacement");
+    assert!(preview.proposed_layout_ids.contains(&replacement));
+    let rollback = packages
+        .preview(&PluginPreviewRequest {
+            op: PluginPreviewOp::Rollback,
+            plugin_ids: Vec::new(),
+            plan_id: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(rollback.proposed_layout_ids.contains(&dep_layout));
+    assert!(!rollback.proposed_layout_ids.contains(&replacement));
+    assert_eq!(rollback.proposed_view_controls[&survivor], controls);
 }
 
 #[test]

@@ -4,21 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionExecuteRequest, ActionExecuteResponse,
-    ActionTargetScope, HealthResponse, MediaDownload, MediaDownloadRequest, MediaInput,
-    MediaStream, MediaStreamRequest, PluginConfigRequest, PluginInstallEvent, PluginInstallRequest,
-    PluginMutateRequest, PluginPreviewRequest, PluginResolveRequest, ProjectionRequest,
-    SourceSchema, SourceValidateRequest, SourcesSchemasResponse, ViewportRequest,
-    AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
+    ActionJobStatus, ActionTargetScope, HealthResponse, MediaDownload, MediaDownloadRequest,
+    MediaInput, MediaStream, MediaStreamRequest, PluginConfigRequest, PluginInstallEvent,
+    PluginInstallRequest, PluginMutateRequest, PluginPreviewRequest, PluginResolveRequest,
+    ProjectionRequest, SourceSchema, SourceValidateRequest, SourcesSchemasResponse, TypedEffect,
+    ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1,
     CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ,
@@ -26,21 +26,20 @@ use spatial_api::{
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
-    ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
-    ActionStateParams, ItemKey, MediaDownloadParams, MediaResolveStreamParams,
-    SourceValidateParams, SourceValidateResult,
+    ActionCancelParams, ActionExecuteParams, ActionListResult, ActionStateParams, ItemKey,
+    MediaDownloadParams, MediaResolveStreamParams, SourceValidateParams, SourceValidateResult,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::action_jobs::ActionExecution;
 use crate::core_builtin::{self, LOCAL_FS};
 use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
 use crate::session::{self, MediaTarget, SessionExpired, Sessions};
-use crate::supervisor::{PendingCall, Plugin, Supervisor};
+use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(20);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
-const MAX_ACTION_JOBS: usize = 4096;
 
 pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_VIEWPORT,
@@ -63,7 +62,6 @@ pub struct Host {
     token: String,
     supervisor: Supervisor,
     sessions: Sessions,
-    jobs: Mutex<BTreeMap<String, String>>,
     packages: PackageManager,
 }
 
@@ -101,7 +99,6 @@ impl Host {
             token,
             supervisor,
             sessions,
-            jobs: Mutex::new(BTreeMap::new()),
             packages,
         })
     }
@@ -208,6 +205,33 @@ impl Host {
                 match self.packages.rollback() {
                     Ok(list) => json!(list),
                     Err(failure) => return Ok(refused(&failure)),
+                }
+            }
+            (Method::Post, ["plugins", id, "legacy-axes"]) => {
+                let body: serde_json::Map<String, Value> = read_body(request)?;
+                let result = self
+                    .supervisor
+                    .call_running(
+                        &decode_segment(id)?,
+                        "plugin.legacy_axes",
+                        &body,
+                        RPC_DEADLINE,
+                    )?
+                    .wait(RPC_DEADLINE);
+                match result {
+                    Ok(result) => result,
+                    Err(failure) => match failure.downcast_ref::<Failure>() {
+                        Some(
+                            Failure::Unavailable(message)
+                            | Failure::Crashed {
+                                reason: message, ..
+                            },
+                        ) => {
+                            return Ok((404, error(message)));
+                        }
+                        Some(Failure::MethodNotFound(message)) => return Ok((501, error(message))),
+                        _ => return Err(failure),
+                    },
                 }
             }
             (Method::Post, ["plugins", id, "uninstall"]) => {
@@ -509,7 +533,7 @@ impl Host {
         let action = actions
             .actions
             .iter()
-            .find(|candidate| candidate.id == request.action_id && !candidate.disabled)
+            .find(|candidate| candidate.id == request.action_id)
             .context("Action is unavailable")?;
         if (action.scope == ActionTargetScope::SingleBillboard && request.point_keys.len() != 1)
             || (action.scope == ActionTargetScope::Space && !request.point_keys.is_empty())
@@ -531,44 +555,25 @@ impl Host {
                     .unwrap_or(ItemKey::parse(key.clone())?))
             })
             .collect::<Result<Vec<_>>>()?;
-        let job_id = crate::token()?;
-        {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .map_err(|_| anyhow!("Job registry unavailable"))?;
-            if jobs.len() >= MAX_ACTION_JOBS {
-                bail!("Too many action jobs")
-            }
-            jobs.insert(job_id.clone(), id.clone());
+        if action.disabled && !self.supervisor.action_running(&id, action_id, &item_keys)? {
+            bail!("Action is unavailable");
         }
-        let result = self
+        let ActionExecution { mut result, job_id } = self
             .supervisor
             .call(
                 &id,
                 ACTION_EXECUTE,
                 &ActionExecuteParams {
                     action_id: action_id.into(),
-                    job_id: job_id.clone(),
+                    job_id: String::new(),
                     item_keys,
                     current_entries: request.current_entries,
                     download_directory: request.download_directory,
                     value: request.value,
                 },
                 RPC_DEADLINE,
-            )
-            .and_then(|call| call.wait::<ActionExecuteResult>(RPC_DEADLINE));
-        let keep = result
-            .as_ref()
-            .ok()
-            .and_then(|result| result.state.as_ref())
-            .is_some_and(|state| matches!(state.status, spatial_api::ActionJobStatus::Running));
-        if !keep {
-            if let Ok(mut jobs) = self.jobs.lock() {
-                jobs.remove(&job_id);
-            }
-        }
-        let mut result = result?;
+            )?
+            .wait(RPC_DEADLINE)?;
         let declared: BTreeSet<_> = action
             .effects
             .iter()
@@ -579,26 +584,27 @@ impl Host {
                 .as_str()
                 .is_some_and(|kind| declared.contains(&json!(kind).to_string()))
         });
-        if let Some(state) = &result.state {
+        if let (Some(state), Some(job_id)) = (&result.state, &job_id) {
             self.sessions.action(json!({
                 "kind": "action_state", "job_id": job_id, "action_id": request.action_id,
                 "point_key": request.point_keys.first(), "state": state,
             }));
         }
+        let expose_job_id = result
+            .state
+            .is_some_and(|state| state.status == ActionJobStatus::Running)
+            || result
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, TypedEffect::SetActionState { .. }));
         Ok(ActionExecuteResponse {
-            job_id: keep.then_some(job_id),
+            job_id: job_id.filter(|_| expose_job_id),
             effects: result.effects,
         })
     }
 
     fn action_cancel(&self, job_id: &str) -> Result<()> {
-        let id = self
-            .jobs
-            .lock()
-            .map_err(|_| anyhow!("Job registry unavailable"))?
-            .get(job_id)
-            .cloned()
-            .context("Unknown action job")?;
+        let id = self.supervisor.action_owner(job_id)?;
         self.supervisor
             .call(
                 &id,
@@ -609,9 +615,6 @@ impl Host {
                 RPC_DEADLINE,
             )?
             .wait::<Value>(RPC_DEADLINE)?;
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.remove(job_id);
-        }
         Ok(())
     }
 }

@@ -8,7 +8,9 @@ use spatial_api::{
     ControlValues, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse, PluginRole,
     PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
 };
-use spatial_plugin_protocol::{CanonicalPluginId, PluginAlias, PluginManifest, PluginsConfig};
+use spatial_plugin_protocol::{
+    CanonicalPluginId, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
+};
 
 use crate::core_builtin::{COLUMNS, GRID, LOCAL_FS, PROBE, SPACING};
 
@@ -46,6 +48,7 @@ pub struct PluginChange {
     pub rollback_ids: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 pub struct Registry {
     pub plugins: BTreeMap<String, Plugin>,
     config: PluginsConfig,
@@ -245,37 +248,99 @@ impl Registry {
         Ok(())
     }
 
+    pub fn installed_change(
+        &self,
+        lock: &PluginsLockfile,
+        rollback_available: bool,
+        rollback_ids: BTreeSet<String>,
+    ) -> Result<PluginChange> {
+        let state = self.path.parent().expect("config parent");
+        let config = crate::pkgmgr::read_config(state);
+        let mut upserts = Vec::new();
+        for entry in &lock.plugins {
+            let plugin = crate::pkgmgr::lockfile::plugin_from_lock(
+                state,
+                entry,
+                config.is_enabled(&entry.id),
+                config.settings_for(&entry.id),
+            )?;
+            let unchanged = self.plugins.get(&entry.id.to_string()).is_some_and(|old| {
+                old.dir == plugin.dir
+                    && old.data_dir == plugin.data_dir
+                    && old.alias == plugin.alias
+                    && old.manifest == plugin.manifest
+                    && old.enabled == plugin.enabled
+                    && old.settings == plugin.settings
+            });
+            if !unchanged {
+                upserts.push(plugin);
+            }
+        }
+        let removes = self
+            .plugins
+            .values()
+            .filter(|plugin| {
+                matches!(plugin.id, CanonicalPluginId::GitHub { .. })
+                    && lock.find(&plugin.id).is_none()
+            })
+            .map(|plugin| plugin.id.to_string())
+            .collect();
+        Ok(PluginChange {
+            upserts,
+            removes,
+            rollback_available,
+            rollback_ids,
+        })
+    }
+
+    pub fn preview_locked(
+        &self,
+        request: PluginPreviewRequest,
+        lock: &PluginsLockfile,
+    ) -> Result<PluginPreviewResponse> {
+        let change = self.installed_change(lock, false, BTreeSet::new())?;
+        let mut snapshot = self.clone();
+        snapshot.apply_plugins(&change);
+        snapshot.preview(request)
+    }
+
     /// Applies installs, replacements and removals made by the package manager.
     pub fn apply(&mut self, change: &PluginChange) -> Result<()> {
-        let mut config = self.config.clone();
+        let current = crate::pkgmgr::read_config(self.path.parent().expect("config parent"));
+        let mut config = current.clone();
         for plugin in &change.upserts {
             config
                 .aliases
                 .insert(plugin.id.to_string(), plugin.alias.clone());
         }
-        self.save(&config)?;
+        if config.aliases != current.aliases {
+            self.save(&config)?;
+        }
         self.config = config;
-        for plugin in &change.upserts {
-            let key = plugin.id.to_string();
-            match self.plugins.get_mut(&key) {
-                Some(existing) => {
-                    existing.alias = plugin.alias.clone();
-                    existing.dir = plugin.dir.clone();
-                    existing.data_dir = plugin.data_dir.clone();
-                    existing.manifest = plugin.manifest.clone();
-                    existing.config_rev += 1;
-                }
-                None => {
-                    self.plugins.insert(key, plugin.clone());
-                }
+        self.apply_plugins(change);
+        Ok(())
+    }
+
+    fn apply_plugins(&mut self, change: &PluginChange) {
+        for id in &change.removes {
+            if let Some(plugin) = self.plugins.remove(id) {
+                self.view_controls
+                    .retain(|layout, _| !layout.starts_with(&format!("{}::", plugin.alias)));
             }
         }
-        for id in &change.removes {
-            self.plugins.remove(id);
+        for plugin in &change.upserts {
+            let key = plugin.id.to_string();
+            let mut plugin = plugin.clone();
+            if let Some(existing) = self.plugins.get(&key) {
+                self.view_controls
+                    .retain(|layout, _| !layout.starts_with(&format!("{}::", existing.alias)));
+                plugin.config_rev = existing.config_rev + 1;
+                plugin.worker_gen = existing.worker_gen;
+            }
+            self.plugins.insert(key, plugin);
         }
         self.rollback_available = change.rollback_available;
         self.rollback_ids = change.rollback_ids.clone();
-        Ok(())
     }
 
     fn save(&self, config: &PluginsConfig) -> Result<()> {

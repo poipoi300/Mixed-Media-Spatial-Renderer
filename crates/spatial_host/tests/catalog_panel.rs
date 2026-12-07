@@ -7,7 +7,7 @@ use spatial_api::{ControlValue, ControlValues, PluginStatus, PointStatus};
 use spatial_host::catalog::{
     columns, generation, Catalog, Enricher, Fence, Origin, ScoreBindings, ScoreFilter,
 };
-use spatial_host::composer::{compose, status, PanelInput, Rejection};
+use spatial_host::composer::{compose, filter_id, status, PanelInput, Rejection, HIGHLIGHT, PLACE};
 use spatial_host::core_builtin::{file_stamp, GRID, LOCAL_FS};
 use spatial_plugin_protocol::panel_ast::PluginSectionInput;
 use spatial_plugin_protocol::{
@@ -370,6 +370,16 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
     let wire = panel.wire();
     let sections = wire["widgets"][0]["sections"].as_array().unwrap();
     let find = |id| sections.iter().find(|section| section["id"] == id).unwrap();
+    let score_controls = find("__scores")["children"].as_array().unwrap();
+    let persist = |id: &str| {
+        &score_controls
+            .iter()
+            .find(|control| control["id"] == id)
+            .unwrap()["persist"]
+    };
+    assert_eq!(persist(HIGHLIGHT), "none");
+    assert_eq!(persist(PLACE), "view");
+    assert_eq!(persist(&filter_id("score:alpha:rank")), "view");
     assert_eq!(find("alpha::first")["badge"], "Error");
     assert_eq!(find("alpha::first")["children"][0]["kind"], "info");
     assert!(find("alpha::first").get("error").is_none());

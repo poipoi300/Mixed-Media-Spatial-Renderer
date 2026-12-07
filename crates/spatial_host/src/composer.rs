@@ -141,7 +141,7 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
                 "Highlight",
                 text_value(input.values, HIGHLIGHT, ""),
                 options,
-                "view",
+                "none",
             ),
             place,
         ];

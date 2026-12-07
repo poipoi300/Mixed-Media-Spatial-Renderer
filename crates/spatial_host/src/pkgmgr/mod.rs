@@ -128,6 +128,7 @@ pub(crate) struct PlanNode {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredPlan {
     pub generation: u64,
+    pub content_digest: String,
     pub created: Instant,
     pub nodes: Vec<PlanNode>,
     /// The whole lockfile content after the install.
@@ -155,9 +156,7 @@ pub fn startup(state: &Path) {
 
 /// Whether a rollback target exists and which plugins it would change.
 pub fn rollback_state(state: &Path) -> (bool, BTreeSet<String>) {
-    let (Ok(current), Ok(Some(previous))) =
-        (lockfile::load_current(state), lockfile::load_prev(state))
-    else {
+    let Ok((current, Some(previous))) = lockfile::load_generations(state) else {
         return (false, BTreeSet::new());
     };
     let differing = current
@@ -318,10 +317,7 @@ impl PackageManager {
             .plugins
             .iter()
             .map(|entry| {
-                let manifest = match plugins.iter().find(|plugin| plugin.id == entry.id) {
-                    Some(plugin) => plugin.manifest.clone(),
-                    None => lockfile::load_manifest(&inner.state, entry)?,
-                };
+                let manifest = lockfile::load_manifest(&inner.state, entry)?;
                 Ok(resolve::LockedNode {
                     entry: entry.clone(),
                     manifest,
@@ -348,7 +344,18 @@ impl PackageManager {
             .aliases
             .values()
             .map(ToString::to_string)
-            .chain(plugins.iter().map(|plugin| plugin.alias.to_string()))
+            .chain(
+                current
+                    .plugins
+                    .iter()
+                    .map(|plugin| plugin.alias.to_string()),
+            )
+            .chain(
+                plugins
+                    .iter()
+                    .filter(|plugin| !matches!(plugin.id, CanonicalPluginId::GitHub { .. }))
+                    .map(|plugin| plugin.alias.to_string()),
+            )
             .collect();
         let mut nodes = Vec::new();
         let mut lockfile_after = Vec::new();
@@ -495,7 +502,8 @@ impl PackageManager {
             });
         }
         plan_nodes.sort_by(|left, right| left.id.cmp(&right.id));
-        let plan_id = plan_digest(current.generation, &plan_nodes, &permission_digests);
+        let content_digest = plan_digest(current.generation, &plan_nodes, &permission_digests);
+        let plan_id = format!("{content_digest}.{}", crate::token()?);
         let disclosure = if plan_nodes.iter().any(|node| node.os_trusted) {
             DISCLOSURE.to_owned()
         } else {
@@ -522,6 +530,7 @@ impl PackageManager {
                 plan_id.clone(),
                 StoredPlan {
                     generation: current.generation,
+                    content_digest,
                     created: Instant::now(),
                     nodes,
                     lockfile: lockfile_after,
@@ -547,7 +556,12 @@ impl PackageManager {
             .lock()
             .map_err(|_| PkgError::Internal("Plan store unavailable".into()))?
             .remove(plan_id)
-            .filter(|plan| plan.created.elapsed() < PLAN_TTL)
+            .filter(|plan| {
+                plan.created.elapsed() < PLAN_TTL
+                    && plan_id
+                        .split_once('.')
+                        .is_some_and(|(digest, _)| digest == plan.content_digest)
+            })
             .ok_or_else(|| {
                 PkgError::Conflict(
                     "This plan was already used, has expired or does not exist; resolve it again."
@@ -566,6 +580,7 @@ impl PackageManager {
                 "Built-in plugins cannot be replaced from GitHub.".to_owned(),
             ));
         }
+        self.inner.reconcile(&current)?;
         Ok(InstallJob::new(self.inner.clone(), plan, current, lock))
     }
 
@@ -577,12 +592,13 @@ impl PackageManager {
         install::rollback(&self.inner, self.lock()?)
     }
 
-    /// Previews updates and rollbacks; other operations are the registry's.
+    /// Previews package changes against the same on-disk snapshot as resolution.
     pub fn preview(
         &self,
         request: &PluginPreviewRequest,
     ) -> Result<Option<PluginPreviewResponse>, PkgError> {
-        match request.op {
+        let (current, previous) = lockfile::load_generations(&self.inner.state)?;
+        let preview = match request.op {
             PluginPreviewOp::Update => {
                 let plan_id = request.plan_id.as_deref().ok_or_else(|| {
                     PkgError::BadRequest("An update preview needs the plan to preview.".to_owned())
@@ -593,23 +609,38 @@ impl PackageManager {
                     .lock()
                     .map_err(|_| PkgError::Internal("Plan store unavailable".into()))?
                     .get(plan_id)
-                    .cloned()
-                    .ok_or_else(|| PkgError::Conflict("Unknown or expired plan.".to_owned()))?;
-                let incoming = plan
-                    .nodes
-                    .iter()
-                    .map(|node| {
-                        (
-                            node.locked.alias.to_string(),
-                            node.manifest.clone(),
-                            node.locked.id.to_string(),
-                        )
+                    .filter(|plan| {
+                        plan.generation == current.generation && plan.created.elapsed() < PLAN_TTL
                     })
-                    .collect();
-                install::preview_change(&self.inner, incoming, Vec::new()).map(Some)
+                    .cloned()
+                    .ok_or_else(|| {
+                        PkgError::Conflict("Unknown, stale or expired plan.".to_owned())
+                    })?;
+                install::preview_change(&self.inner, &current, &plan.lockfile, &plan.nodes)?
             }
-            PluginPreviewOp::Rollback => install::preview_rollback(&self.inner).map(Some),
-            _ => Ok(None),
-        }
+            PluginPreviewOp::Rollback => {
+                let previous = previous.ok_or_else(|| {
+                    PkgError::NotFound(
+                        "There is no earlier plugin state to roll back to.".to_owned(),
+                    )
+                })?;
+                install::preview_change(&self.inner, &current, &previous.plugins, &[])?
+            }
+            _ => self
+                .inner
+                .supervisor
+                .preview_locked(request.clone(), &current)
+                .map_err(|error| PkgError::BadRequest(error.to_string()))?,
+        };
+        Ok(Some(preview))
+    }
+}
+
+impl Inner {
+    fn reconcile(&self, current: &PluginsLockfile) -> Result<(), PkgError> {
+        let (rollback_available, rollback_ids) = rollback_state(&self.state);
+        self.supervisor
+            .reconcile(current, rollback_available, rollback_ids)?;
+        Ok(())
     }
 }
