@@ -1,0 +1,1188 @@
+//! Item actions: what a host's plugins offer in a billboard's menu.
+//!
+//! The host publishes a catalog of actions (`GET /actions/catalog`), each
+//! with a predicate over capability bits that decides which items it applies
+//! to. The viewer evaluates that locally against the item's `caps`, so a menu
+//! opens with no round trip. An action marked `dynamic_state` is also asked
+//! about per item as the menu opens (`GET /items/{key}/actions`), and a job
+//! it starts reports progress on the stream, which the menu shows live.
+//!
+//! An action answers with typed effects. They go through [`EffectEngine`],
+//! which decides what each may do; nothing here acts on the machine without
+//! its leave. An action that declares an effect this viewer does not know is
+//! never shown.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use bevy::{
+    ecs::system::SystemParam,
+    prelude::*,
+    winit::{EventLoopProxyWrapper, WinitUserEvent},
+};
+use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use spatial_api::{
+    ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
+    ActionExecuteResponse, ActionJobState, ActionJobStatus, ActionTargetScope, ControlValue,
+    EffectKind, PluginRuntimeKind, ProjectionPoint, SourceEntry, SpatialApiClient, TypedEffect,
+};
+use spatial_viewer_ui::{
+    ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection, DownloadSettings,
+    PluginsPanel, StartMenuState, ViewerNotices,
+};
+
+use crate::billboard_menu::{
+    open_in_default_app, open_url_in_browser, reveal_in_file_browser, BillboardMenuCommand,
+    ClipboardHandle,
+};
+use crate::download_folder::download_directory;
+use crate::effects::{
+    same_sources, EffectContext, EffectEngine, EffectOutcome, PendingConfirmation, SideEffect,
+    SourceChange,
+};
+use crate::session_stream::SessionStreamTask;
+use crate::sources_store::local_roots;
+use crate::ExplorerScene;
+
+/// Longest failure detail a menu row shows.
+const DETAIL_CHARS: usize = 80;
+
+/// What a picked menu row asks of the actions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ItemActionCommand {
+    /// Runs an action. A toggle carries its new value.
+    Execute {
+        action_id: String,
+        value: Option<bool>,
+    },
+    /// Stops a running job.
+    Cancel { job_id: String },
+    /// Shows a finished job's result in the file browser.
+    RevealResult { job_id: String },
+    /// The answer to a question put to the user.
+    Answer { id: u64, allow: bool },
+    /// Returns to the sources before the last `open_sources`.
+    GoBack,
+}
+
+/// Whether an action is something this viewer can show and run: its entry
+/// kind, scope and every effect it declares are known.
+pub(crate) fn is_supported(action: &ActionDescriptor) -> bool {
+    action.kind != ActionEntryKind::Unknown
+        && action.scope != ActionTargetScope::Unknown
+        && !action.effects.contains(&EffectKind::Unknown)
+}
+
+/// The catalog's actions that apply to an item of `scope` whose capability
+/// bits are `caps`, with the per-item answer laid over each action that has
+/// live state. Unsupported actions never appear.
+pub(crate) fn visible_actions(
+    catalog: &[ActionDescriptor],
+    live: Option<&[ActionDescriptor]>,
+    scope: ActionTargetScope,
+    caps: &[u16],
+    cap_table: &[String],
+) -> Vec<ActionDescriptor> {
+    catalog
+        .iter()
+        .filter(|action| is_supported(action))
+        .filter(|action| action.scope == scope)
+        .filter(|action| action.when.evaluate(caps, cap_table))
+        .map(|action| {
+            let overlay = action
+                .dynamic_state
+                .then(|| live.and_then(|live| live.iter().find(|item| item.id == action.id)))
+                .flatten()
+                .filter(|item| is_supported(item));
+            match overlay {
+                Some(item) => ActionDescriptor {
+                    label: item.label.clone(),
+                    kind: item.kind,
+                    value: item.value.clone(),
+                    disabled: item.disabled,
+                    ..action.clone()
+                },
+                None => action.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The newest state of a job an action started.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct JobRecord {
+    pub job_id: String,
+    pub point_key: Option<String>,
+    pub action_id: String,
+    pub state: ActionJobState,
+}
+
+fn percent(progress: f32) -> String {
+    format!("{:.0}%", (progress.clamp(0.0, 1.0) * 100.0))
+}
+
+fn cut(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
+
+/// The menu rows for one action, given the job it last started for this
+/// item, if any.
+pub(crate) fn action_items(
+    action: &ActionDescriptor,
+    job: Option<&JobRecord>,
+) -> Vec<ContextMenuItem<BillboardMenuCommand>> {
+    let command = |command| BillboardMenuCommand::Action(command);
+    let execute = |value| {
+        command(ItemActionCommand::Execute {
+            action_id: action.id.clone(),
+            value,
+        })
+    };
+    if let Some(job) = job {
+        match job.state.status {
+            ActionJobStatus::Running => {
+                let label = job
+                    .state
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| "Working...".to_owned());
+                let value = job
+                    .state
+                    .progress
+                    .map(percent)
+                    .or_else(|| job.state.detail.clone())
+                    .unwrap_or_default();
+                return vec![
+                    ContextMenuItem::Info {
+                        label,
+                        value: cut(&value, DETAIL_CHARS),
+                    },
+                    ContextMenuItem::Action {
+                        label: "Cancel".to_owned(),
+                        command: command(ItemActionCommand::Cancel {
+                            job_id: job.job_id.clone(),
+                        }),
+                    },
+                ];
+            }
+            ActionJobStatus::Completed => {
+                let label = job.state.label.clone();
+                return vec![match &job.state.result_path {
+                    Some(_) => ContextMenuItem::Action {
+                        label: label.unwrap_or_else(|| "Show in file browser".to_owned()),
+                        command: command(ItemActionCommand::RevealResult {
+                            job_id: job.job_id.clone(),
+                        }),
+                    },
+                    None => ContextMenuItem::Info {
+                        label: label.unwrap_or_else(|| action.label.clone()),
+                        value: "Done".to_owned(),
+                    },
+                }];
+            }
+            ActionJobStatus::Failed => {
+                let reason = job
+                    .state
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Failed".to_owned());
+                return vec![
+                    ContextMenuItem::Info {
+                        label: format!("{} failed", action.label),
+                        value: cut(&reason, DETAIL_CHARS),
+                    },
+                    ContextMenuItem::Action {
+                        label: job
+                            .state
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| "Try again".to_owned()),
+                        command: execute(None),
+                    },
+                ];
+            }
+            ActionJobStatus::Cancelled => {
+                return vec![
+                    ContextMenuItem::Info {
+                        label: action.label.clone(),
+                        value: "Cancelled".to_owned(),
+                    },
+                    ContextMenuItem::Action {
+                        label: job
+                            .state
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| "Try again".to_owned()),
+                        command: execute(None),
+                    },
+                ];
+            }
+            ActionJobStatus::Unknown => {}
+        }
+    }
+    if action.disabled {
+        return vec![ContextMenuItem::Info {
+            label: action.label.clone(),
+            value: action
+                .value
+                .clone()
+                .unwrap_or_else(|| "Unavailable".to_owned()),
+        }];
+    }
+    vec![match action.kind {
+        ActionEntryKind::Action => ContextMenuItem::Action {
+            label: action.label.clone(),
+            command: execute(None),
+        },
+        ActionEntryKind::Toggle => {
+            let on = matches!(action.value.as_deref(), Some("true" | "on" | "1"));
+            ContextMenuItem::Toggle {
+                label: action.label.clone(),
+                on,
+                command: execute(Some(!on)),
+            }
+        }
+        // A choice or stepper needs its options, which an entry does not
+        // carry: it shows what it holds.
+        ActionEntryKind::Choice | ActionEntryKind::Stepper | ActionEntryKind::Info => {
+            ContextMenuItem::Info {
+                label: action.label.clone(),
+                value: action.value.clone().unwrap_or_default(),
+            }
+        }
+        ActionEntryKind::Unknown => return Vec::new(),
+    }]
+}
+
+/// The menu sections of `actions`, one per heading in the order headings
+/// first appear.
+pub(crate) fn action_sections(
+    actions: &[ActionDescriptor],
+    job_of: impl Fn(&str) -> Option<JobRecord>,
+) -> Vec<ContextMenuSection<BillboardMenuCommand>> {
+    let mut sections: Vec<ContextMenuSection<BillboardMenuCommand>> = Vec::new();
+    for action in actions {
+        let items = action_items(action, job_of(&action.id).as_ref());
+        if items.is_empty() {
+            continue;
+        }
+        let heading = (!action.section.is_empty()).then(|| action.section.clone());
+        match sections
+            .iter_mut()
+            .find(|section| section.heading == heading)
+        {
+            Some(section) => section.items.extend(items),
+            None => sections.push(ContextMenuSection { heading, items }),
+        }
+    }
+    sections
+}
+
+/// The question a confirmation puts to the user.
+pub(crate) fn confirmation_model(
+    pending: &PendingConfirmation,
+) -> ContextMenuModel<BillboardMenuCommand> {
+    let answer = |allow| {
+        BillboardMenuCommand::Action(ItemActionCommand::Answer {
+            id: pending.id,
+            allow,
+        })
+    };
+    ContextMenuModel {
+        title: pending.title().to_owned(),
+        sections: vec![
+            ContextMenuSection {
+                heading: None,
+                items: pending
+                    .prompt_lines()
+                    .into_iter()
+                    .map(|line| ContextMenuItem::Info {
+                        label: line,
+                        value: String::new(),
+                    })
+                    .collect(),
+            },
+            ContextMenuSection {
+                heading: None,
+                items: vec![
+                    ContextMenuItem::Action {
+                        label: "Allow".to_owned(),
+                        command: answer(true),
+                    },
+                    ContextMenuItem::Action {
+                        label: "Cancel".to_owned(),
+                        command: answer(false),
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+type CatalogReply = Result<ActionCatalogResponse, String>;
+
+struct Execution {
+    action: ActionDescriptor,
+    point_keys: Vec<String>,
+    reply: Receiver<Result<ActionExecuteResponse, String>>,
+}
+
+enum CatalogState {
+    NotAsked,
+    Loading(Receiver<CatalogReply>),
+    Ready,
+    Failed,
+}
+
+/// The host's actions, the jobs they started, and the rules effects run by.
+#[derive(Resource)]
+pub(crate) struct ItemActions {
+    catalog: Vec<ActionDescriptor>,
+    state: CatalogState,
+    /// Per-item answers for actions with live state, by point key.
+    live: HashMap<String, Vec<ActionDescriptor>>,
+    live_fetches: Vec<(String, Receiver<CatalogReply>)>,
+    jobs: HashMap<String, JobRecord>,
+    executions: Vec<Execution>,
+    pub(crate) engine: EffectEngine,
+    /// Where a question to the user opens: where the last menu did.
+    anchor: Vec2,
+    asked: Option<u64>,
+    queue: Vec<SideEffect>,
+}
+
+impl Default for ItemActions {
+    fn default() -> Self {
+        Self {
+            catalog: Vec::new(),
+            state: CatalogState::NotAsked,
+            live: HashMap::new(),
+            live_fetches: Vec::new(),
+            jobs: HashMap::new(),
+            executions: Vec::new(),
+            engine: EffectEngine::default(),
+            anchor: Vec2::ZERO,
+            asked: None,
+            queue: Vec::new(),
+        }
+    }
+}
+
+impl ItemActions {
+    pub(crate) fn remember_anchor(&mut self, anchor: Vec2) {
+        self.anchor = anchor;
+    }
+
+    /// Forgets what a host said, as a new connection does.
+    fn forget_host(&mut self) {
+        self.catalog.clear();
+        self.state = CatalogState::NotAsked;
+        self.live.clear();
+        self.live_fetches.clear();
+        self.jobs.clear();
+        self.executions.clear();
+    }
+
+    /// The newest job of `action_id` on `point_key`.
+    pub(crate) fn job_for(&self, point_key: Option<&str>, action_id: &str) -> Option<JobRecord> {
+        self.jobs
+            .values()
+            .filter(|job| job.action_id == action_id && job.point_key.as_deref() == point_key)
+            .max_by(|left, right| left.job_id.cmp(&right.job_id))
+            .cloned()
+    }
+
+    fn upsert_job(
+        &mut self,
+        job_id: &str,
+        point_key: Option<&str>,
+        action_id: &str,
+        state: ActionJobState,
+    ) {
+        let record = self
+            .jobs
+            .entry(job_id.to_owned())
+            .or_insert_with(|| JobRecord {
+                job_id: job_id.to_owned(),
+                point_key: point_key.map(str::to_owned),
+                action_id: action_id.to_owned(),
+                state: state.clone(),
+            });
+        if record.point_key.is_none() {
+            record.point_key = point_key.map(str::to_owned);
+        }
+        if !action_id.is_empty() {
+            record.action_id = action_id.to_owned();
+        }
+        record.state = state;
+    }
+
+    /// The rows an item's menu gains: the actions that apply to it.
+    pub(crate) fn sections_for(
+        &self,
+        scope: ActionTargetScope,
+        point: Option<&ProjectionPoint>,
+        cap_table: &[String],
+    ) -> Vec<ContextMenuSection<BillboardMenuCommand>> {
+        let key = point.and_then(|point| point.point_key.as_deref());
+        let caps = point.map_or(&[][..], |point| point.caps.as_slice());
+        let live = key.and_then(|key| self.live.get(key)).map(Vec::as_slice);
+        let actions = visible_actions(&self.catalog, live, scope, caps, cap_table);
+        action_sections(&actions, |action_id| self.job_for(key, action_id))
+    }
+
+    /// Asks the host for the per-item state of `point_key`'s actions.
+    pub(crate) fn fetch_live(
+        &mut self,
+        client: &SpatialApiClient,
+        point_key: &str,
+        wake: Option<bevy::winit::EventLoopProxy<WinitUserEvent>>,
+    ) {
+        if !self.catalog.iter().any(|action| action.dynamic_state)
+            || self.live_fetches.iter().any(|(key, _)| key == point_key)
+        {
+            return;
+        }
+        let client = client.clone();
+        let key = point_key.to_owned();
+        let (send, reply) = bounded(1);
+        self.live_fetches.push((point_key.to_owned(), reply));
+        std::thread::spawn(move || {
+            let _ = send.send(client.item_actions(&key));
+            if let Some(wake) = wake {
+                let _ = wake.send_event(WinitUserEvent::WakeUp);
+            }
+        });
+    }
+
+    /// Starts `action` on `point_keys`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &mut self,
+        client: &SpatialApiClient,
+        action: ActionDescriptor,
+        point_keys: Vec<String>,
+        sources: Vec<SourceEntry>,
+        download_directory: Option<String>,
+        value: Option<bool>,
+        wake: Option<bevy::winit::EventLoopProxy<WinitUserEvent>>,
+    ) {
+        let request = ActionExecuteRequest {
+            action_id: action.id.clone(),
+            point_keys: point_keys.clone(),
+            current_entries: sources,
+            download_directory,
+            value: value.map(ControlValue::Bool),
+        };
+        let client = client.clone();
+        let (send, reply) = bounded(1);
+        std::thread::spawn(move || {
+            let _ = send.send(client.execute_action(&request));
+            if let Some(wake) = wake {
+                let _ = wake.send_event(WinitUserEvent::WakeUp);
+            }
+        });
+        self.executions.push(Execution {
+            action,
+            point_keys,
+            reply,
+        });
+    }
+
+    /// Answers a question put to the user.
+    fn answer(&mut self, id: u64, allow: bool) {
+        if let Some(effect) = self.engine.answer(id, allow) {
+            self.queue.push(effect);
+        }
+        if self.asked == Some(id) {
+            self.asked = None;
+        }
+    }
+
+    /// Runs `effects` of `action` through the engine.
+    fn run_effects(
+        &mut self,
+        action: &ActionDescriptor,
+        runtime: Option<PluginRuntimeKind>,
+        sources: &[SourceEntry],
+        effects: Vec<TypedEffect>,
+        notices: &mut ViewerNotices,
+    ) {
+        let context = EffectContext {
+            plugin_id: &action.plugin_id,
+            runtime,
+            current_sources: sources,
+        };
+        for effect in effects {
+            match self.engine.handle(&context, effect) {
+                EffectOutcome::Run(effect) => self.queue.push(effect),
+                EffectOutcome::Confirm(_) => {}
+                EffectOutcome::Refused(reason) => {
+                    notices.post(format!("{}: {reason}", action.label));
+                }
+            }
+        }
+    }
+}
+
+/// What a menu command needs beyond the item actions themselves.
+#[derive(SystemParam)]
+pub(crate) struct ItemActionParams<'w> {
+    pub(crate) actions: ResMut<'w, ItemActions>,
+    start_menu: ResMut<'w, StartMenuState>,
+    download_settings: Res<'w, DownloadSettings>,
+    scene: Res<'w, ExplorerScene>,
+    proxy: Option<Res<'w, EventLoopProxyWrapper>>,
+}
+
+impl ItemActionParams<'_> {
+    /// Carries out a picked menu row. `point_key` is the item the menu was
+    /// opened on, `scope` where.
+    pub(crate) fn handle_command(
+        &mut self,
+        command: ItemActionCommand,
+        scope: ActionTargetScope,
+        point_key: Option<&str>,
+    ) {
+        let wake = self.proxy.as_ref().map(|proxy| (***proxy).clone());
+        match command {
+            ItemActionCommand::Execute { action_id, value } => {
+                let Some(action) = self
+                    .actions
+                    .catalog
+                    .iter()
+                    .find(|action| action.id == action_id && action.scope == scope)
+                    .filter(|action| is_supported(action))
+                    .cloned()
+                else {
+                    return;
+                };
+                let point_keys: Vec<String> = point_key.map(str::to_owned).into_iter().collect();
+                let directory = download_directory(&self.download_settings.destination)
+                    .map(|directory| directory.to_string_lossy().into_owned());
+                let sources = self.start_menu.sources.clone();
+                let client = self.scene.client.clone();
+                self.actions
+                    .execute(&client, action, point_keys, sources, directory, value, wake);
+            }
+            ItemActionCommand::Cancel { job_id } => {
+                let client = self.scene.client.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = client.cancel_action(&job_id) {
+                        eprintln!("Failed to cancel action job {job_id}: {error}");
+                    }
+                    if let Some(wake) = wake {
+                        let _ = wake.send_event(WinitUserEvent::WakeUp);
+                    }
+                });
+            }
+            ItemActionCommand::RevealResult { job_id } => {
+                let path = self
+                    .actions
+                    .jobs
+                    .get(&job_id)
+                    .and_then(|job| job.state.result_path.clone());
+                if let Some(path) = path {
+                    let effect = TypedEffect::RevealPath { path };
+                    let context = EffectContext {
+                        plugin_id: "",
+                        runtime: None,
+                        current_sources: &[],
+                    };
+                    if let EffectOutcome::Run(effect) = self.actions.engine.handle(&context, effect)
+                    {
+                        self.actions.queue.push(effect);
+                    }
+                }
+            }
+            ItemActionCommand::Answer { id, allow } => self.actions.answer(id, allow),
+            ItemActionCommand::GoBack => {
+                if let Some(previous) = self.actions.engine.navigator.back() {
+                    self.start_menu.set_sources(previous);
+                    self.start_menu.request_load();
+                }
+            }
+        }
+    }
+}
+
+/// Fetches the catalog, collects what the host answers, runs effects and
+/// puts questions to the user. Runs after the menu's commands, so a command
+/// picked this frame is acted on this frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_item_actions(
+    mut actions: ResMut<ItemActions>,
+    mut session: Option<ResMut<SessionStreamTask>>,
+    scene: Res<ExplorerScene>,
+    mut start_menu: ResMut<StartMenuState>,
+    download_settings: Res<DownloadSettings>,
+    plugins: Res<PluginsPanel>,
+    mut notices: ResMut<ViewerNotices>,
+    mut clipboard: NonSendMut<ClipboardHandle>,
+    mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
+) {
+    let supported = session
+        .as_deref()
+        .is_some_and(|session| session.connected() && session.supports_item_actions());
+    if !supported {
+        if !matches!(actions.state, CatalogState::NotAsked) {
+            actions.forget_host();
+        }
+        return;
+    }
+    let wake = proxy.as_ref().map(|proxy| (***proxy).clone());
+
+    match &actions.state {
+        CatalogState::NotAsked => {
+            let client = scene.client.clone();
+            let (send, reply) = bounded(1);
+            let wake = wake.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(client.action_catalog());
+                if let Some(wake) = wake {
+                    let _ = wake.send_event(WinitUserEvent::WakeUp);
+                }
+            });
+            actions.state = CatalogState::Loading(reply);
+        }
+        CatalogState::Loading(reply) => match reply.try_recv() {
+            Ok(Ok(catalog)) => {
+                actions.catalog = catalog.actions;
+                actions.state = CatalogState::Ready;
+            }
+            Ok(Err(error)) => {
+                eprintln!("Failed to fetch the action catalog: {error}");
+                actions.state = CatalogState::Failed;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => actions.state = CatalogState::Failed,
+        },
+        CatalogState::Ready | CatalogState::Failed => {}
+    }
+
+    // Per-item answers.
+    let mut arrived = Vec::new();
+    actions
+        .live_fetches
+        .retain(|(key, reply)| match reply.try_recv() {
+            Ok(result) => {
+                arrived.push((key.clone(), result));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+    for (key, result) in arrived {
+        match result {
+            Ok(answer) => {
+                actions.live.insert(key, answer.actions);
+            }
+            Err(error) => eprintln!("Failed to fetch the actions of {key}: {error}"),
+        }
+    }
+
+    // Job progress from the stream.
+    // Progress the stream reports goes through the same checks as one an
+    // action answers with: a result outside the trusted folders is dropped.
+    if let Some(session) = session.as_deref_mut() {
+        for update in session.take_action_states() {
+            let context = EffectContext {
+                plugin_id: "",
+                runtime: None,
+                current_sources: &[],
+            };
+            let outcome = actions.engine.handle(
+                &context,
+                TypedEffect::SetActionState {
+                    job_id: update.job_id.clone(),
+                    state: update.state,
+                },
+            );
+            if let EffectOutcome::Run(SideEffect::JobState { state, .. }) = outcome {
+                actions.upsert_job(
+                    &update.job_id,
+                    update.point_key.as_deref(),
+                    &update.action_id,
+                    state,
+                );
+            }
+        }
+    }
+
+    // The folders effects may act on.
+    actions
+        .engine
+        .roots
+        .set_download_directory(download_directory(&download_settings.destination));
+    actions.engine.roots.set_source_roots(
+        local_roots(&start_menu.sources)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    );
+
+    // Actions that answered.
+    let mut finished = Vec::new();
+    actions
+        .executions
+        .retain(|execution| match execution.reply.try_recv() {
+            Ok(result) => {
+                finished.push((
+                    execution.action.clone(),
+                    execution.point_keys.clone(),
+                    result,
+                ));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                finished.push((
+                    execution.action.clone(),
+                    execution.point_keys.clone(),
+                    Err("The action request ended unexpectedly.".to_owned()),
+                ));
+                false
+            }
+        });
+    for (action, point_keys, result) in finished {
+        match result {
+            Ok(response) => {
+                if let Some(job_id) = &response.job_id {
+                    actions.upsert_job(
+                        job_id,
+                        point_keys.first().map(String::as_str),
+                        &action.id,
+                        ActionJobState {
+                            status: ActionJobStatus::Running,
+                            label: None,
+                            detail: None,
+                            result_path: None,
+                            progress: None,
+                        },
+                    );
+                }
+                let runtime = plugin_runtime(&plugins, &action.plugin_id);
+                let sources = start_menu.sources.clone();
+                actions.run_effects(&action, runtime, &sources, response.effects, &mut notices);
+            }
+            Err(error) => notices.post(format!("{} failed: {error}", action.label)),
+        }
+    }
+
+    // Questions to the user: one at a time, opened where the menu was.
+    if let Some(shown) = actions.asked {
+        if !menu.is_open() {
+            // Dismissed without an answer is a no.
+            actions.answer(shown, false);
+        }
+    }
+    if actions.asked.is_none() && !menu.is_open() {
+        if let Some(pending) = actions.engine.next_confirmation().cloned() {
+            actions.asked = Some(pending.id);
+            let anchor = actions.anchor;
+            menu.open(anchor, confirmation_model(&pending));
+        }
+    }
+
+    // What was decided.
+    let queue = std::mem::take(&mut actions.queue);
+    for effect in queue {
+        match effect {
+            SideEffect::CopyText(text) => clipboard.copy(&text),
+            SideEffect::OpenUrl(url) => open_url_in_browser(&url),
+            SideEffect::Reveal(path) => reveal_in_file_browser(&path.to_string_lossy()),
+            SideEffect::Open(path) => open_in_default_app(&path.to_string_lossy()),
+            SideEffect::Toast { message, .. } => notices.post(message),
+            SideEffect::ApplySources(change) => {
+                apply_source_change(&mut actions, &mut start_menu, &change);
+            }
+            SideEffect::JobState { job_id, state } => {
+                let (point_key, action_id) = actions
+                    .jobs
+                    .get(&job_id)
+                    .map(|job| (job.point_key.clone(), job.action_id.clone()))
+                    .unwrap_or_default();
+                actions.upsert_job(&job_id, point_key.as_deref(), &action_id, state);
+            }
+        }
+    }
+}
+
+fn plugin_runtime(plugins: &PluginsPanel, plugin_id: &str) -> Option<PluginRuntimeKind> {
+    plugins
+        .plugins()
+        .iter()
+        .find(|plugin| plugin.id == plugin_id)
+        .map(|plugin| plugin.runtime)
+}
+
+/// Replaces or extends the user's sources and loads them, giving up a load
+/// already running. A change that leaves the sources as they are, while they
+/// load, is the same request again and does nothing.
+fn apply_source_change(
+    actions: &mut ItemActions,
+    start_menu: &mut StartMenuState,
+    change: &SourceChange,
+) {
+    let next = actions.engine.navigator.apply(&start_menu.sources, change);
+    if same_sources(&next, &start_menu.sources) && start_menu.loading {
+        return;
+    }
+    start_menu.set_sources(next);
+    start_menu.request_load();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spatial_api::{CapPredicate, OpenSourcesMode};
+
+    fn action(id: &str, when: CapPredicate) -> ActionDescriptor {
+        ActionDescriptor {
+            id: id.to_owned(),
+            plugin_id: "example.plugin".to_owned(),
+            label: id.to_owned(),
+            section: String::new(),
+            kind: ActionEntryKind::Action,
+            scope: ActionTargetScope::SingleBillboard,
+            when,
+            effects: vec![EffectKind::Toast],
+            dynamic_state: false,
+            value: None,
+            disabled: false,
+        }
+    }
+
+    fn has(cap: &str) -> CapPredicate {
+        CapPredicate::Has {
+            cap: cap.to_owned(),
+        }
+    }
+
+    fn table() -> Vec<String> {
+        ["origin:web", "web:streamed", "web:downloaded"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    fn ids(actions: &[ActionDescriptor]) -> Vec<&str> {
+        actions.iter().map(|action| action.id.as_str()).collect()
+    }
+
+    #[test]
+    fn actions_are_filtered_by_the_items_capability_bits() {
+        let catalog = vec![
+            action("always", CapPredicate::Always),
+            action("web", has("origin:web")),
+            action("downloaded", has("web:downloaded")),
+            action(
+                "not-downloaded",
+                CapPredicate::Not {
+                    predicate: Box::new(has("web:downloaded")),
+                },
+            ),
+        ];
+        let table = table();
+        let visible = |caps: &[u16]| {
+            ids(&visible_actions(
+                &catalog,
+                None,
+                ActionTargetScope::SingleBillboard,
+                caps,
+                &table,
+            ))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&[]), ["always", "not-downloaded"]);
+        assert_eq!(visible(&[0]), ["always", "web", "not-downloaded"]);
+        assert_eq!(visible(&[0, 2]), ["always", "web", "downloaded"]);
+    }
+
+    #[test]
+    fn actions_declaring_an_effect_the_viewer_lacks_are_never_shown() {
+        let mut unknown_effect = action("odd", CapPredicate::Always);
+        unknown_effect.effects = vec![EffectKind::Toast, EffectKind::Unknown];
+        let mut unknown_kind = action("kind", CapPredicate::Always);
+        unknown_kind.kind = ActionEntryKind::Unknown;
+        let mut unknown_scope = action("scope", CapPredicate::Always);
+        unknown_scope.scope = ActionTargetScope::Unknown;
+        let unknown_predicate = action("predicate", CapPredicate::Unknown);
+        let fine = action("fine", CapPredicate::Always);
+        let catalog = vec![
+            unknown_effect,
+            unknown_kind,
+            unknown_scope,
+            unknown_predicate,
+            fine,
+        ];
+        assert_eq!(
+            ids(&visible_actions(
+                &catalog,
+                None,
+                ActionTargetScope::SingleBillboard,
+                &[],
+                &[]
+            )),
+            ["fine"]
+        );
+    }
+
+    #[test]
+    fn effects_decoded_from_the_wire_that_the_viewer_lacks_hide_the_action() {
+        let descriptor: ActionDescriptor = serde_json::from_value(serde_json::json!({
+            "id": "x", "plugin_id": "p", "label": "X",
+            "effects": ["toast", "format_disk"]
+        }))
+        .expect("descriptor decodes");
+        assert!(descriptor.effects.contains(&EffectKind::Unknown));
+        assert!(!is_supported(&descriptor));
+    }
+
+    #[test]
+    fn scope_decides_which_menu_an_action_belongs_to() {
+        let mut space = action("space", CapPredicate::Always);
+        space.scope = ActionTargetScope::Space;
+        let catalog = vec![space, action("item", CapPredicate::Always)];
+        assert_eq!(
+            ids(&visible_actions(
+                &catalog,
+                None,
+                ActionTargetScope::Space,
+                &[],
+                &[]
+            )),
+            ["space"]
+        );
+    }
+
+    #[test]
+    fn live_state_overrides_only_actions_that_ask_for_it() {
+        let mut dynamic = action("download", CapPredicate::Always);
+        dynamic.dynamic_state = true;
+        dynamic.label = "Download".to_owned();
+        let steady = action("steady", CapPredicate::Always);
+        let catalog = vec![dynamic, steady];
+        let live = vec![
+            ActionDescriptor {
+                label: "Download (already saved)".to_owned(),
+                disabled: true,
+                ..action("download", CapPredicate::Always)
+            },
+            ActionDescriptor {
+                label: "Hijacked".to_owned(),
+                ..action("steady", CapPredicate::Always)
+            },
+            ActionDescriptor {
+                effects: vec![EffectKind::Unknown],
+                ..action("download", CapPredicate::Always)
+            },
+        ];
+        let shown = visible_actions(
+            &catalog,
+            Some(&live),
+            ActionTargetScope::SingleBillboard,
+            &[],
+            &[],
+        );
+        assert_eq!(shown[0].label, "Download (already saved)");
+        assert!(shown[0].disabled);
+        assert_eq!(shown[1].label, "steady");
+    }
+
+    fn job(status: ActionJobStatus) -> JobRecord {
+        JobRecord {
+            job_id: "job-1".to_owned(),
+            point_key: Some("k1".to_owned()),
+            action_id: "download".to_owned(),
+            state: ActionJobState {
+                status,
+                label: None,
+                detail: None,
+                result_path: None,
+                progress: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_job_shows_its_progress_its_result_or_a_way_to_try_again() {
+        let download = action("download", CapPredicate::Always);
+        let mut running = job(ActionJobStatus::Running);
+        running.state.label = Some("Saving...".to_owned());
+        running.state.progress = Some(0.42);
+        let items = action_items(&download, Some(&running));
+        assert!(matches!(
+            &items[0],
+            ContextMenuItem::Info { label, value } if label == "Saving..." && value == "42%"
+        ));
+        assert!(matches!(
+            &items[1],
+            ContextMenuItem::Action { label, command }
+                if label == "Cancel"
+                    && *command == BillboardMenuCommand::Action(ItemActionCommand::Cancel {
+                        job_id: "job-1".to_owned()
+                    })
+        ));
+
+        let mut done = job(ActionJobStatus::Completed);
+        done.state.result_path = Some("/dl/a.mp4".to_owned());
+        let items = action_items(&download, Some(&done));
+        assert!(matches!(
+            &items[0],
+            ContextMenuItem::Action { label, command }
+                if label == "Show in file browser"
+                    && matches!(command, BillboardMenuCommand::Action(ItemActionCommand::RevealResult { .. }))
+        ));
+
+        let mut failed = job(ActionJobStatus::Failed);
+        failed.state.detail = Some("No space left".to_owned());
+        let items = action_items(&download, Some(&failed));
+        assert!(
+            matches!(&items[0], ContextMenuItem::Info { value, .. } if value == "No space left")
+        );
+        assert!(matches!(
+            &items[1],
+            ContextMenuItem::Action { label, command }
+                if label == "Try again"
+                    && matches!(command, BillboardMenuCommand::Action(ItemActionCommand::Execute { .. }))
+        ));
+
+        let cancelled = job(ActionJobStatus::Cancelled);
+        let items = action_items(&download, Some(&cancelled));
+        assert!(matches!(&items[0], ContextMenuItem::Info { value, .. } if value == "Cancelled"));
+        assert!(matches!(&items[1], ContextMenuItem::Action { label, .. } if label == "Try again"));
+    }
+
+    #[test]
+    fn entry_kinds_become_the_matching_rows() {
+        let mut toggle = action("t", CapPredicate::Always);
+        toggle.kind = ActionEntryKind::Toggle;
+        toggle.value = Some("true".to_owned());
+        assert!(matches!(
+            &action_items(&toggle, None)[0],
+            ContextMenuItem::Toggle { on: true, command, .. }
+                if *command == BillboardMenuCommand::Action(ItemActionCommand::Execute {
+                    action_id: "t".to_owned(),
+                    value: Some(false),
+                })
+        ));
+        let mut info = action("i", CapPredicate::Always);
+        info.kind = ActionEntryKind::Info;
+        info.value = Some("42".to_owned());
+        assert!(matches!(
+            &action_items(&info, None)[0],
+            ContextMenuItem::Info { value, .. } if value == "42"
+        ));
+        let mut off = action("o", CapPredicate::Always);
+        off.disabled = true;
+        assert!(matches!(
+            &action_items(&off, None)[0],
+            ContextMenuItem::Info { value, .. } if value == "Unavailable"
+        ));
+    }
+
+    #[test]
+    fn sections_group_actions_by_heading_in_order() {
+        let mut first = action("a", CapPredicate::Always);
+        first.section = "Web".to_owned();
+        let second = action("b", CapPredicate::Always);
+        let mut third = action("c", CapPredicate::Always);
+        third.section = "Web".to_owned();
+        let sections = action_sections(&[first, second, third], |_| None);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].heading.as_deref(), Some("Web"));
+        assert_eq!(sections[0].items.len(), 2);
+        assert_eq!(sections[1].heading, None);
+    }
+
+    #[test]
+    fn a_confirmation_menu_shows_the_exact_address_and_both_answers() {
+        let mut engine = EffectEngine::default();
+        let context = EffectContext {
+            plugin_id: "example.plugin",
+            runtime: Some(PluginRuntimeKind::Luau),
+            current_sources: &[],
+        };
+        let EffectOutcome::Confirm(id) = engine.handle(
+            &context,
+            TypedEffect::OpenUrl {
+                url: "https://example.com/path?q=1".to_owned(),
+            },
+        ) else {
+            panic!("asks");
+        };
+        let pending = engine.next_confirmation().expect("pending").clone();
+        let model = confirmation_model(&pending);
+        assert_eq!(model.title, "Open link?");
+        let shown: Vec<String> = model.sections[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ContextMenuItem::Info { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.join("").contains("https://example.com/path?q=1"));
+        let answers: Vec<&BillboardMenuCommand> = model.sections[1]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ContextMenuItem::Action { command, .. } => Some(command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                &BillboardMenuCommand::Action(ItemActionCommand::Answer { id, allow: true }),
+                &BillboardMenuCommand::Action(ItemActionCommand::Answer { id, allow: false }),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_changes_skip_a_repeat_while_loading_and_otherwise_load() {
+        let mut actions = ItemActions::default();
+        let mut start_menu = StartMenuState::default();
+        let entry = spatial_viewer_ui::local_folder_entry("/data/one");
+        let change = SourceChange {
+            entries: vec![entry.clone()],
+            mode: OpenSourcesMode::Replace,
+            push_history: true,
+        };
+        apply_source_change(&mut actions, &mut start_menu, &change);
+        assert_eq!(start_menu.sources, vec![entry.clone()]);
+        assert!(start_menu.take_load_request());
+
+        start_menu.loading = true;
+        apply_source_change(&mut actions, &mut start_menu, &change);
+        assert!(
+            !start_menu.take_load_request(),
+            "the same load is not restarted"
+        );
+
+        let other = spatial_viewer_ui::local_folder_entry("/data/two");
+        apply_source_change(
+            &mut actions,
+            &mut start_menu,
+            &SourceChange {
+                entries: vec![other.clone()],
+                mode: OpenSourcesMode::Replace,
+                push_history: true,
+            },
+        );
+        assert_eq!(start_menu.sources, vec![other]);
+        assert!(
+            start_menu.take_load_request(),
+            "a different one replaces it"
+        );
+        assert_eq!(
+            actions.engine.navigator.back(),
+            Some(vec![entry]),
+            "the sources before the last change are what back returns to"
+        );
+    }
+}

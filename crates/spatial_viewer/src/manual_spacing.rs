@@ -2469,6 +2469,8 @@ mod tests {
                 duration_seconds: None,
                 source_size: None,
                 coordinate_labels: [None, None, None],
+                media_rev: 0,
+                tile: None,
             },
             BillboardPoint {
                 image_id: 7,
@@ -2483,6 +2485,8 @@ mod tests {
                 duration_seconds: None,
                 source_size: None,
                 coordinate_labels: [None, None, None],
+                media_rev: 0,
+                tile: None,
             },
         ];
         let index = ImagePointIndex::new(&points);

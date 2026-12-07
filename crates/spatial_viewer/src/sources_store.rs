@@ -1,0 +1,479 @@
+//! The user's ordered source list: what each entry refers to, how it is
+//! remembered between runs, and how the two files older versions kept (one
+//! of folders, one of URL catalogs) become that list the first time it is
+//! read.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use spatial_api::{ControlValue, ControlValues, SourceEntry, UrlCatalog};
+
+use crate::catalog_session::user_state_directory;
+use crate::media_settings::read_state_file;
+
+pub(crate) use spatial_viewer_ui::{local_folder_entry as local_root_entry, local_folder_path};
+/// The plugin behind a web page's media, as older versions saved them.
+pub(crate) const URL_CATALOG_PLUGIN_ID: &str = "builtin:url-catalog";
+
+const LAST_SOURCES_FILE_NAME: &str = "last_sources.json";
+const LEGACY_ROOTS_FILE_NAME: &str = "last_catalog_roots.txt";
+const LEGACY_URL_CATALOGS_FILE_NAME: &str = "last_url_catalogs.json";
+
+/// A place a source reads from: what the user is asked about before a
+/// plugin adds one they did not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum SourceReference {
+    Local(String),
+    Url(String),
+}
+
+impl SourceReference {
+    /// How a prompt names it.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Local(path) => format!("folder {path}"),
+            Self::Url(url) => format!("address {url}"),
+        }
+    }
+}
+
+/// Config keys that hold a folder.
+const PATH_KEYS: [&str; 4] = ["path", "root", "folder", "directory"];
+
+fn normalized_local(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        trimmed.to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn normalized_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+fn looks_like_web_address(text: &str) -> bool {
+    let lowered = text.trim_start().to_ascii_lowercase();
+    lowered.starts_with("http://") || lowered.starts_with("https://")
+}
+
+/// Every folder and address `entry` reads from.
+pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
+    let mut references = Vec::new();
+    for (key, value) in &entry.config {
+        let ControlValue::Text(text) = value else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let reference = if key == "url" || looks_like_web_address(text) {
+            SourceReference::Url(normalized_url(text))
+        } else if PATH_KEYS.contains(&key.as_str()) {
+            SourceReference::Local(normalized_local(text))
+        } else {
+            continue;
+        };
+        if !references.contains(&reference) {
+            references.push(reference);
+        }
+    }
+    references
+}
+
+/// The local folders among `sources`, in order.
+pub(crate) fn local_roots(sources: &[SourceEntry]) -> Vec<String> {
+    sources
+        .iter()
+        .filter_map(local_folder_path)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The entry an older version's URL catalog becomes. A video height cap of
+/// "best available" is the number zero.
+pub(crate) fn url_catalog_entry(catalog: &UrlCatalog) -> SourceEntry {
+    let mut config = ControlValues::new();
+    config.insert("url".to_owned(), ControlValue::Text(catalog.url.clone()));
+    config.insert(
+        "search_depth".to_owned(),
+        ControlValue::Number(f64::from(catalog.search_depth)),
+    );
+    config.insert(
+        "first_page".to_owned(),
+        ControlValue::Number(f64::from(catalog.first_page)),
+    );
+    config.insert(
+        "page_limit".to_owned(),
+        ControlValue::Number(f64::from(catalog.page_limit)),
+    );
+    config.insert(
+        "save_videos_to_disk".to_owned(),
+        ControlValue::Bool(catalog.save_videos_to_disk),
+    );
+    config.insert(
+        "max_video_height".to_owned(),
+        ControlValue::Number(f64::from(catalog.max_video_height.unwrap_or(0))),
+    );
+    config.insert(
+        "scroll_for_more".to_owned(),
+        ControlValue::Bool(catalog.scroll_for_more),
+    );
+    config.insert(
+        "as_folder".to_owned(),
+        ControlValue::Bool(catalog.as_folder),
+    );
+    SourceEntry {
+        plugin_id: URL_CATALOG_PLUGIN_ID.to_owned(),
+        entry_id: String::new(),
+        config,
+    }
+}
+
+/// The URL catalog a URL catalog entry describes, for naming the view an
+/// older version would have named.
+pub(crate) fn url_catalog_of(entry: &SourceEntry) -> Option<UrlCatalog> {
+    if entry.plugin_id != URL_CATALOG_PLUGIN_ID {
+        return None;
+    }
+    let text = |key: &str| match entry.config.get(key) {
+        Some(ControlValue::Text(text)) => Some(text.clone()),
+        _ => None,
+    };
+    let number = |key: &str| match entry.config.get(key) {
+        Some(ControlValue::Number(number)) if *number >= 0.0 => Some(*number as u32),
+        _ => None,
+    };
+    let flag = |key: &str| match entry.config.get(key) {
+        Some(ControlValue::Bool(flag)) => Some(*flag),
+        _ => None,
+    };
+    let defaults = UrlCatalog::default();
+    Some(UrlCatalog {
+        url: text("url")?,
+        search_depth: number("search_depth").unwrap_or(defaults.search_depth),
+        first_page: number("first_page").unwrap_or(defaults.first_page),
+        page_limit: number("page_limit").unwrap_or(defaults.page_limit),
+        save_videos_to_disk: flag("save_videos_to_disk").unwrap_or(defaults.save_videos_to_disk),
+        max_video_height: match number("max_video_height") {
+            Some(0) => None,
+            Some(height) => Some(height),
+            None => defaults.max_video_height,
+        },
+        scroll_for_more: flag("scroll_for_more").unwrap_or(defaults.scroll_for_more),
+        as_folder: flag("as_folder").unwrap_or(defaults.as_folder),
+    })
+}
+
+/// The URL catalogs among `sources`, in order.
+pub(crate) fn legacy_url_catalogs(sources: &[SourceEntry]) -> Vec<UrlCatalog> {
+    sources.iter().filter_map(url_catalog_of).collect()
+}
+
+/// Gives every entry an id of its own, keeping the ones it has when they are
+/// unique.
+pub(crate) fn assign_entry_ids(sources: &mut [SourceEntry]) {
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in sources.iter() {
+        if !entry.entry_id.is_empty() {
+            taken.insert(entry.entry_id.clone());
+        }
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut counter = 0_u64;
+    for entry in sources.iter_mut() {
+        if entry.entry_id.is_empty() || !seen.insert(entry.entry_id.clone()) {
+            loop {
+                counter += 1;
+                let candidate = format!("source-{counter}");
+                if !taken.contains(&candidate) {
+                    taken.insert(candidate.clone());
+                    seen.insert(candidate.clone());
+                    entry.entry_id = candidate;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn parse_roots(contents: &str) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    for line in contents.lines() {
+        let root = line.trim();
+        if root.is_empty() || roots.iter().any(|existing| existing == root) {
+            continue;
+        }
+        roots.push(root.to_owned());
+    }
+    roots
+}
+
+/// The sources the two files of older versions held, folders first. Both
+/// files are only read.
+fn legacy_sources(directory: &Path) -> Vec<SourceEntry> {
+    let roots = fs::read_to_string(directory.join(LEGACY_ROOTS_FILE_NAME))
+        .map(|contents| parse_roots(&contents))
+        .unwrap_or_default();
+    let catalogs: Vec<UrlCatalog> =
+        fs::read_to_string(directory.join(LEGACY_URL_CATALOGS_FILE_NAME))
+            .ok()
+            .and_then(|contents| serde_json::from_str(&contents).ok())
+            .unwrap_or_default();
+    let mut sources: Vec<SourceEntry> = roots.iter().map(local_root_entry).collect();
+    sources.extend(catalogs.iter().map(url_catalog_entry));
+    assign_entry_ids(&mut sources);
+    sources
+}
+
+/// The sources remembered in `directory`. When none were saved in the
+/// current format, the older files are read instead and what they held is
+/// saved in the current one, leaving them where they are.
+pub(crate) fn load_sources_from(directory: &Path) -> Vec<SourceEntry> {
+    let file = directory.join(LAST_SOURCES_FILE_NAME);
+    match read_state_file::<Vec<SourceEntry>>(&file, "last sources") {
+        Ok(Some(mut sources)) => {
+            assign_entry_ids(&mut sources);
+            sources
+        }
+        Ok(None) => {
+            let migrated = legacy_sources(directory);
+            if !migrated.is_empty() {
+                if let Err(error) = save_sources_to(directory, &migrated) {
+                    eprintln!("Failed to save the migrated sources: {error}");
+                }
+            }
+            migrated
+        }
+        Err(()) => Vec::new(),
+    }
+}
+
+/// Remembers `sources` in `directory`.
+pub(crate) fn save_sources_to(directory: &Path, sources: &[SourceEntry]) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let contents = serde_json::to_string_pretty(sources).map_err(io::Error::other)?;
+    let file = directory.join(LAST_SOURCES_FILE_NAME);
+    let scratch = directory.join(format!("{LAST_SOURCES_FILE_NAME}.part"));
+    fs::write(&scratch, contents)?;
+    fs::rename(scratch, file)
+}
+
+fn state_directory() -> io::Result<PathBuf> {
+    user_state_directory().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no per-user config directory available",
+        )
+    })
+}
+
+/// The sources loaded in the previous session.
+pub(crate) fn load_last_sources() -> Vec<SourceEntry> {
+    match state_directory() {
+        Ok(directory) => load_sources_from(&directory),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Remembers `sources` as the ones to restore on the next launch.
+pub(crate) fn save_last_sources(sources: &[SourceEntry]) -> io::Result<()> {
+    save_sources_to(&state_directory()?, sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spatial-viewer-sources-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("scratch folder");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn both_legacy_files_become_one_ordered_list_and_stay_untouched() {
+        let scratch = Scratch::new();
+        let roots = "E:/one\nE:/two words\n\nE:/one\n";
+        let catalogs = serde_json::to_string(&vec![
+            UrlCatalog::new("https://site.example/a/*"),
+            UrlCatalog {
+                save_videos_to_disk: true,
+                max_video_height: None,
+                ..UrlCatalog::new("https://site.example/b")
+            },
+        ])
+        .expect("catalogs encode");
+        fs::write(scratch.0.join(LEGACY_ROOTS_FILE_NAME), roots).expect("roots");
+        fs::write(scratch.0.join(LEGACY_URL_CATALOGS_FILE_NAME), &catalogs).expect("catalogs");
+
+        let sources = load_sources_from(&scratch.0);
+
+        assert_eq!(sources.len(), 4);
+        assert_eq!(local_roots(&sources), ["E:/one", "E:/two words"]);
+        let migrated = legacy_url_catalogs(&sources);
+        assert_eq!(migrated[0], UrlCatalog::new("https://site.example/a/*"));
+        assert!(migrated[1].save_videos_to_disk);
+        assert_eq!(migrated[1].max_video_height, None);
+        let ids: std::collections::HashSet<_> =
+            sources.iter().map(|entry| entry.entry_id.clone()).collect();
+        assert_eq!(ids.len(), 4, "every entry has an id of its own");
+        assert!(ids.iter().all(|id| !id.is_empty()));
+
+        assert_eq!(
+            fs::read_to_string(scratch.0.join(LEGACY_ROOTS_FILE_NAME)).expect("roots kept"),
+            roots
+        );
+        assert_eq!(
+            fs::read_to_string(scratch.0.join(LEGACY_URL_CATALOGS_FILE_NAME))
+                .expect("catalogs kept"),
+            catalogs
+        );
+        assert!(scratch.0.join(LAST_SOURCES_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn the_new_file_wins_over_the_old_ones_once_it_exists() {
+        let scratch = Scratch::new();
+        fs::write(scratch.0.join(LEGACY_ROOTS_FILE_NAME), "E:/old\n").expect("roots");
+        let first = load_sources_from(&scratch.0);
+        assert_eq!(local_roots(&first), ["E:/old"]);
+
+        let mut changed = vec![local_root_entry("E:/new")];
+        assign_entry_ids(&mut changed);
+        save_sources_to(&scratch.0, &changed).expect("saved");
+        fs::write(scratch.0.join(LEGACY_ROOTS_FILE_NAME), "E:/older\n").expect("roots again");
+
+        assert_eq!(load_sources_from(&scratch.0), changed);
+    }
+
+    #[test]
+    fn migrating_from_only_one_legacy_file_works() {
+        let scratch = Scratch::new();
+        let catalogs =
+            serde_json::to_string(&vec![UrlCatalog::new("https://only.example")]).expect("encode");
+        fs::write(scratch.0.join(LEGACY_URL_CATALOGS_FILE_NAME), catalogs).expect("catalogs");
+        let sources = load_sources_from(&scratch.0);
+        assert_eq!(sources.len(), 1);
+        assert!(local_roots(&sources).is_empty());
+        assert_eq!(legacy_url_catalogs(&sources)[0].url, "https://only.example");
+    }
+
+    #[test]
+    fn nothing_saved_means_no_sources_and_no_file() {
+        let scratch = Scratch::new();
+        assert!(load_sources_from(&scratch.0).is_empty());
+        assert!(!scratch.0.join(LAST_SOURCES_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn an_unreadable_new_file_is_set_aside_and_the_legacy_files_are_not_used() {
+        let scratch = Scratch::new();
+        fs::write(scratch.0.join(LAST_SOURCES_FILE_NAME), "{not json").expect("broken");
+        fs::write(scratch.0.join(LEGACY_ROOTS_FILE_NAME), "E:/old\n").expect("roots");
+        // The broken file is moved aside, after which the older ones are
+        // the only record left.
+        let sources = load_sources_from(&scratch.0);
+        assert_eq!(local_roots(&sources), ["E:/old"]);
+        assert!(scratch.0.join("last_sources.json.unreadable").exists());
+    }
+
+    #[test]
+    fn url_catalogs_round_trip_through_entries() {
+        let catalog = UrlCatalog {
+            url: "https://example.com/*".to_owned(),
+            search_depth: 2,
+            first_page: 3,
+            page_limit: 50,
+            save_videos_to_disk: true,
+            max_video_height: Some(1080),
+            scroll_for_more: true,
+            as_folder: true,
+        };
+        assert_eq!(url_catalog_of(&url_catalog_entry(&catalog)), Some(catalog));
+        let best = UrlCatalog {
+            max_video_height: None,
+            ..UrlCatalog::new("https://example.com")
+        };
+        assert_eq!(url_catalog_of(&url_catalog_entry(&best)), Some(best));
+    }
+
+    #[test]
+    fn references_name_folders_and_addresses_only() {
+        let folder = local_root_entry("/data/one/");
+        assert_eq!(
+            entry_references(&folder),
+            vec![SourceReference::Local("/data/one".to_owned())]
+        );
+        let page = url_catalog_entry(&UrlCatalog::new("example.com/gallery"));
+        assert_eq!(
+            entry_references(&page),
+            vec![SourceReference::Url(
+                "https://example.com/gallery".to_owned()
+            )]
+        );
+        let neutral = SourceEntry {
+            plugin_id: "x".to_owned(),
+            entry_id: String::new(),
+            config: ControlValues::from([
+                ("depth".to_owned(), ControlValue::Number(2.0)),
+                ("label".to_owned(), ControlValue::Text("hello".to_owned())),
+            ]),
+        };
+        assert!(entry_references(&neutral).is_empty());
+        let odd = SourceEntry {
+            plugin_id: "x".to_owned(),
+            entry_id: String::new(),
+            config: ControlValues::from([(
+                "feed".to_owned(),
+                ControlValue::Text("HTTPS://feed.example/x".to_owned()),
+            )]),
+        };
+        assert_eq!(entry_references(&odd).len(), 1);
+    }
+
+    #[test]
+    fn entry_ids_keep_unique_ones_and_replace_blank_or_repeated_ones() {
+        let mut entries = vec![
+            SourceEntry {
+                entry_id: "keep".to_owned(),
+                ..local_root_entry("a")
+            },
+            local_root_entry("b"),
+            SourceEntry {
+                entry_id: "keep".to_owned(),
+                ..local_root_entry("c")
+            },
+        ];
+        assign_entry_ids(&mut entries);
+        assert_eq!(entries[0].entry_id, "keep");
+        let ids: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.entry_id.clone()).collect();
+        assert_eq!(ids.len(), 3);
+    }
+}

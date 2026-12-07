@@ -387,13 +387,18 @@ pub(crate) fn handle_video_strip_input(
         }
         VideoStripPart::SpeakerButton => playback
             .media_settings_mut()
-            .update(&billboard.path, VideoFileSettings::toggle_mute),
+            .update(&billboard.settings_key, VideoFileSettings::toggle_mute),
         VideoStripPart::VolumePopupPanel => {
             // The whole popup takes presses, read along the slider and
             // clamped, so a press past either end sets silence or full.
             if let Some(position) = slider_position(hit.image_id, StripSlider::Volume) {
                 let (controls, settings) = playback.state_and_settings();
-                controls.begin_volume_drag(hit.image_id, &billboard.path, position, settings);
+                controls.begin_volume_drag(
+                    hit.image_id,
+                    &billboard.settings_key,
+                    position,
+                    settings,
+                );
             }
         }
         _ => {}
@@ -484,7 +489,7 @@ pub(crate) fn sync_video_strips(
             image_id,
             duration_seconds,
             playback_settings.remember_position,
-            &media_settings.video(&billboard.path),
+            &media_settings.video(&billboard.settings_key),
         );
         spawn_video_strip(
             &mut commands,
@@ -605,7 +610,7 @@ fn strip_statuses(
                 billboard.image_id,
                 video_duration_seconds(billboard),
                 remember_position,
-                &media_settings.video(&billboard.path),
+                &media_settings.video(&billboard.settings_key),
             );
             (billboard.image_id, status)
         })

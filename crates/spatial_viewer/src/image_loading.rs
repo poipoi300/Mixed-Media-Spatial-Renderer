@@ -99,11 +99,28 @@ const BILLBOARD_FAR_PROBES_PER_FRAME: usize = 64;
 /// [`DisplacementBar::ToStart`].
 const BILLBOARD_REPLACEMENT_START_VALUE_RATIO: f32 = 4.0;
 
+/// What an item's saved settings are kept under: `point:` and its key when
+/// it has one, else its path. A path-keyed entry saved by an earlier version
+/// is adopted under the key the first time the item is seen (see
+/// [`crate::media_settings::MediaSettings::adopt`]).
+pub fn settings_key(point_key: Option<&str>, path: &str) -> Arc<str> {
+    match point_key {
+        Some(key) => Arc::from(format!("point:{key}")),
+        None => Arc::from(path),
+    }
+}
+
 /// Every billboard is drawn at its layout's size times its growth.
 #[derive(Component)]
 #[require(BillboardGrowth)]
 pub struct MediaBillboard {
     pub image_id: usize,
+    /// The item's key and media revision, which its cached textures, probes
+    /// and playback streams are valid for.
+    pub point_key: Option<Arc<str>>,
+    pub media_rev: u64,
+    /// What the item's saved settings are kept under.
+    pub settings_key: Arc<str>,
     pub path: Arc<str>,
     pub is_video: bool,
     pub duration_seconds: Option<f32>,
@@ -201,6 +218,11 @@ pub struct BillboardPoint {
     /// date or seed), aligned to the currently selected X/Y/Z dimensions;
     /// `None` where an axis has no dimension assigned.
     pub coordinate_labels: [Option<Arc<str>>; 3],
+    /// Bumped by the host whenever this item's visual media changes, so the
+    /// texture and what is derived from it reload.
+    pub media_rev: u64,
+    /// What an item with no picture of its own is drawn as.
+    pub tile: Option<crate::kind_tile::TileFace>,
 }
 
 /// Bytes charged for a point whose source dimensions the catalog does not
@@ -214,7 +236,14 @@ const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 3800;
 
 impl BillboardPoint {
     pub fn is_decodable(&self) -> bool {
-        self.status == PointStatus::Ready && !self.path.is_empty() && !self.is_query
+        !self.is_query
+            && (self.tile.is_some() || (self.status == PointStatus::Ready && !self.path.is_empty()))
+    }
+
+    /// What the point's settings are kept under: its key when it has one,
+    /// else its path.
+    pub fn settings_key(&self) -> Arc<str> {
+        settings_key(self.point_key.as_deref(), &self.path)
     }
 
     /// VRAM this point's texture will occupy once resident.
@@ -615,9 +644,11 @@ impl ImageLoadingState {
         points_by_id.retain(|_, point| point.is_decodable());
 
         let same_media = |point: &BillboardPoint| {
-            points_by_id
-                .get(&point.image_id)
-                .is_some_and(|next| next.point_key == point.point_key && next.path == point.path)
+            points_by_id.get(&point.image_id).is_some_and(|next| {
+                next.point_key == point.point_key
+                    && next.path == point.path
+                    && next.media_rev == point.media_rev
+            })
         };
         self.in_flight.retain(|_, load| {
             let kept = same_media(&load.point);
@@ -1377,6 +1408,9 @@ pub fn receive_image_loads(
                 );
                 commands.entity(entity).insert(MediaBillboard {
                     image_id: point.image_id,
+                    point_key: point.point_key.clone(),
+                    media_rev: point.media_rev,
+                    settings_key: point.settings_key(),
                     path: point.path.clone(),
                     is_video: point.is_video,
                     duration_seconds: point.duration_seconds,
@@ -1881,6 +1915,9 @@ fn decode_billboard_image(
 ) -> anyhow::Result<DecodedImage> {
     if cancel.is_cancelled() {
         anyhow::bail!("cancelled");
+    }
+    if let Some(face) = &point.tile {
+        return Ok(crate::kind_tile::render_tile(face));
     }
     if let Some(still_seconds) = video_still_seconds {
         // ffmpeg runs as one uninterruptible child process, so the only
@@ -2651,6 +2688,9 @@ pub(crate) fn make_test_resident(
             Transform::from_translation(point.position).with_scale(Vec3::splat(point.scale)),
             MediaBillboard {
                 image_id: point.image_id,
+                point_key: point.point_key.clone(),
+                media_rev: point.media_rev,
+                settings_key: point.settings_key(),
                 path: point.path.clone(),
                 is_video: false,
                 duration_seconds: None,
@@ -2889,6 +2929,8 @@ mod tests {
             duration_seconds: None,
             source_size: None,
             coordinate_labels: [None, None, None],
+            media_rev: 0,
+            tile: None,
         }
     }
 
@@ -3652,6 +3694,62 @@ mod tests {
     }
 
     #[test]
+    fn a_new_media_revision_reloads_the_texture_kept_under_the_same_key_and_path() {
+        let mut point = test_point(1, Vec3::ZERO);
+        point.point_key = Some("k1".into());
+        let mut state = ImageLoadingState::new(Vec::new(), 512 * 1024 * 1024, 1, 0);
+        state.loaded.insert(1, resident_record(point.clone()));
+
+        // The same revision keeps the resident texture.
+        let retired = state.update_points(vec![point.clone()]).expect("kept");
+        assert!(retired.is_empty());
+        assert!(state.loaded.contains_key(&1));
+
+        // A new revision of the same key and path replaces it: the old
+        // texture is retired and the item waits to load again.
+        point.media_rev = 1;
+        let retired = state.update_points(vec![point]).expect("reconciled");
+        assert_eq!(retired.len(), 1);
+        assert!(state.loaded.is_empty());
+        assert_eq!(state.pending.ids, HashSet::from([1]));
+    }
+
+    #[test]
+    fn items_without_a_picture_are_decodable_as_tiles_and_charged_a_tile() {
+        let mut point = test_point(1, Vec3::ZERO);
+        point.path = "".into();
+        point.status = PointStatus::Failed;
+        assert!(!point.is_decodable());
+        point.tile = Some(crate::kind_tile::TileFace {
+            kind: crate::kind_tile::face_for(&spatial_api::ProjectionPoint {
+                image_id: 1,
+                point_key: None,
+                path: "a.pdf".to_owned(),
+                position: [0.0; 3],
+                group: None,
+                width: None,
+                height: None,
+                media_type: "pdf".to_owned(),
+                duration_seconds: None,
+                coordinate_labels: [None, None, None],
+                web: None,
+                score: None,
+                status: PointStatus::Ready,
+                mutable_position: false,
+                media_rev: 0,
+                caps: Vec::new(),
+                face_label: None,
+            })
+            .expect("tile")
+            .kind,
+            label: "Report".into(),
+        });
+        assert!(point.is_decodable());
+        point.is_query = true;
+        assert!(!point.is_decodable());
+    }
+
+    #[test]
     fn placeholders_have_distinct_colors_and_promote_after_previously_failing() {
         let mut point = test_point(1, Vec3::ZERO);
         point.point_key = Some("point".into());
@@ -3911,6 +4009,9 @@ mod tests {
             let entity = world
                 .spawn(MediaBillboard {
                     image_id: point.image_id,
+                    point_key: point.point_key.clone(),
+                    media_rev: point.media_rev,
+                    settings_key: point.settings_key(),
                     path: point.path.clone(),
                     source_size: point.source_size,
                     is_video: false,
@@ -4432,6 +4533,9 @@ mod tests {
     fn content_half_extents_follow_the_letterboxed_source_aspect() {
         let billboard = |source_size| MediaBillboard {
             image_id: 0,
+            point_key: None,
+            media_rev: 0,
+            settings_key: "video.mp4".into(),
             path: "video.mp4".into(),
             is_video: true,
             duration_seconds: None,

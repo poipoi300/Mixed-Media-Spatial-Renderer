@@ -13,10 +13,11 @@ use bevy::{
 };
 use crossbeam_channel::{bounded, Receiver};
 use spatial_api::{
-    CatalogStreamEvent, ControlPanel, ControlValues, HealthResponse, ProjectionPage,
-    ProjectionRequest, SessionSubmitReply, SpatialApiClient, TrajectoryPath, ViewKeyInput,
-    ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
-    CAPABILITY_DELTA_STREAM, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
+    ActionJobState, CatalogStreamEvent, ControlPanel, ControlValues, HealthResponse,
+    ProjectionPage, ProjectionRequest, SessionSubmitReply, SpatialApiClient, TrajectoryPath,
+    ViewKeyInput, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
     CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
     CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
 };
@@ -37,12 +38,14 @@ use crate::{
     fit_view::{manual_camera_input, CameraFlight},
     folders::FolderViewState,
     image_loading::ImageLoadingState,
+    indexed_projection::ProjectionIndex,
     point_cloud::{PointCloud, ViewBounds},
+    sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
     trajectories::TrajectoryPaths,
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 12] = [
+const CAPABILITIES: [&str; 15] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
@@ -55,6 +58,9 @@ const CAPABILITIES: [&str; 12] = [
     CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_SUBMIT_SEQ,
     CAPABILITY_VIEW_KEY,
+    CAPABILITY_DYNAMIC_SOURCES_V1,
+    CAPABILITY_ITEM_ACTIONS_V1,
+    CAPABILITY_MEDIA_REV,
 ];
 const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
@@ -126,6 +132,11 @@ pub(crate) struct SessionStreamTask {
     retry: usize,
     frame: Option<SessionFrame>,
     stable_positions: StablePositions,
+    /// Where each keyed point of the scene's projection sits, kept in step
+    /// with it so a delta costs what it names.
+    index: ProjectionIndex,
+    /// Job progress the stream reported, for the item actions to take.
+    action_states: Vec<ActionStateUpdate>,
     connected: bool,
     /// Set by an explicit [`Self::stop`] until the next [`Self::start`]: no
     /// stream will come back to send submissions on.
@@ -152,6 +163,15 @@ pub(crate) struct SessionStreamTask {
     refresh_requested: bool,
     /// The refresh in flight, which only a lost session makes anything of.
     refresh: Option<Receiver<Result<SessionSubmitReply, String>>>,
+}
+
+/// A job's progress as the stream reported it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActionStateUpdate {
+    pub job_id: String,
+    pub point_key: Option<String>,
+    pub action_id: String,
+    pub state: ActionJobState,
 }
 
 /// Whether a server's refusal says the session it was sent is gone, which is
@@ -187,6 +207,8 @@ impl SessionStreamTask {
                 retry: 0,
                 frame: None,
                 stable_positions: HashMap::new(),
+                index: ProjectionIndex::default(),
+                action_states: Vec::new(),
                 connected: false,
                 stopped: false,
                 reset_scene: false,
@@ -211,6 +233,16 @@ impl SessionStreamTask {
     /// Whether the session is open on the server.
     pub(crate) fn connected(&self) -> bool {
         self.connected
+    }
+
+    /// Whether the host serves source schemas and validation.
+    pub(crate) fn supports_dynamic_sources(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_DYNAMIC_SOURCES_V1)
+    }
+
+    /// Whether the host serves item actions.
+    pub(crate) fn supports_item_actions(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_ITEM_ACTIONS_V1)
     }
 
     /// Asks the server to project the session again with the values it last
@@ -321,6 +353,11 @@ impl SessionStreamTask {
 
     pub(crate) fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
+    }
+
+    /// Job progress the stream reported since this was last called.
+    pub(crate) fn take_action_states(&mut self) -> Vec<ActionStateUpdate> {
+        std::mem::take(&mut self.action_states)
     }
 
     fn disconnect_and_retry(&mut self, client: &SpatialApiClient) {
@@ -575,7 +612,7 @@ impl SessionStreamTask {
         }
     }
 
-    fn receive_updates(&mut self, scene: &ExplorerScene) -> SessionChanges {
+    fn receive_updates(&mut self, scene: &mut ExplorerScene) -> SessionChanges {
         let mut changes = SessionChanges {
             clear_scene: std::mem::take(&mut self.reset_scene),
             ..default()
@@ -628,6 +665,7 @@ impl SessionStreamTask {
                         &mut projection,
                         &mut self.stable_positions,
                     );
+                    self.index = ProjectionIndex::build(&projection.points);
                     changes.projection = Some(*projection);
                     changes.panel = Some(panel);
                     changes.view_key = view_key;
@@ -652,15 +690,43 @@ impl SessionStreamTask {
                             && frame.coord_revision == coord_revision
                     }) =>
                 {
-                    if !upserts.is_empty() || !removals.is_empty() || score_label.is_some() {
-                        let projection = changes
-                            .projection
-                            .get_or_insert_with(|| scene.projection.clone());
-                        if !upserts.is_empty() || !removals.is_empty() {
-                            apply_delta(projection, upserts, removals, &mut self.stable_positions);
-                        }
+                    if (!upserts.is_empty() || !removals.is_empty() || score_label.is_some())
+                        && !changes.clear_scene
+                    {
+                        // The scene's own points are edited in place: only
+                        // a delta that changes what is laid out hands them
+                        // on, and nothing is copied either way.
+                        let mut taken = None;
+                        let axis_labels = scene.projection.axis_labels.clone();
+                        let projection = match changes.projection.as_mut() {
+                            Some(projection) => projection,
+                            // What stays behind keeps the axis labels, which
+                            // tell whether a relabel resets the billboards.
+                            None => taken.insert(std::mem::replace(
+                                &mut scene.projection,
+                                ProjectionPage {
+                                    axis_labels,
+                                    ..ProjectionPage::default()
+                                },
+                            )),
+                        };
+                        let report = self.index.apply_delta(
+                            projection,
+                            upserts,
+                            &removals,
+                            &mut self.stable_positions,
+                        );
+                        let mut rebuild = report.needs_scene_update();
                         if let Some(label) = score_label {
                             projection.score_label = label;
+                            rebuild = true;
+                        }
+                        if let Some(page) = taken {
+                            if rebuild {
+                                changes.projection = Some(page);
+                            } else {
+                                scene.projection = page;
+                            }
                         }
                     }
                     if panel.is_some() {
@@ -704,6 +770,17 @@ impl SessionStreamTask {
                     };
                     break;
                 }
+                CatalogStreamEvent::ActionState {
+                    job_id,
+                    point_key,
+                    action_id,
+                    state,
+                } => self.action_states.push(ActionStateUpdate {
+                    job_id,
+                    point_key,
+                    action_id,
+                    state,
+                }),
                 CatalogStreamEvent::Progress { message } => {
                     if !self.connected {
                         self.connection_status = Some(message);
@@ -741,50 +818,6 @@ impl SessionChanges {
     }
 }
 
-fn apply_delta(
-    projection: &mut ProjectionPage,
-    upserts: Vec<spatial_api::ProjectionPoint>,
-    removals: Vec<String>,
-    stable_positions: &mut StablePositions,
-) {
-    let previous_count = projection.points.len();
-    let removed: HashSet<_> = removals.into_iter().collect();
-    projection.points.retain(|point| {
-        point
-            .point_key
-            .as_ref()
-            .is_none_or(|key| !removed.contains(key))
-    });
-    for key in removed {
-        stable_positions.remove(&StreamPointIdentity::Key(key));
-    }
-
-    // Own the index keys so pushing or replacing points cannot invalidate it.
-    let mut slots: HashMap<_, _> = projection
-        .points
-        .iter()
-        .enumerate()
-        .filter_map(|(index, point)| Some((point.point_key.clone()?, index)))
-        .collect();
-    for point in upserts {
-        let Some(key) = point.point_key.clone() else {
-            continue;
-        };
-        let slot = slots.entry(key).or_insert(projection.points.len());
-        if *slot == projection.points.len() {
-            projection.points.push(point);
-        } else {
-            projection.points[*slot] = point;
-        }
-    }
-    projection.total = projection
-        .total
-        .max(previous_count)
-        .saturating_sub(previous_count)
-        .saturating_add(projection.points.len());
-    stabilize_streamed_projection_positions(projection, stable_positions);
-}
-
 #[derive(SystemParam)]
 pub(crate) struct SessionSceneState<'w> {
     catalog: ResMut<'w, CatalogLoadTask>,
@@ -818,7 +851,7 @@ pub(crate) fn poll_session_stream(
     let Some(mut session) = session else {
         return;
     };
-    let mut changes = session.receive_updates(&scene);
+    let mut changes = session.receive_updates(&mut scene);
     if changes.clear_scene {
         state.arrangements.end_view(
             &mut state.catalog.arrangement(),
@@ -847,16 +880,18 @@ pub(crate) fn poll_session_stream(
     // A server that sends no view key names the view once, as the session opens.
     if changes.snapshot && (changes.view_key.is_some() || changes.new_session) {
         if let Some(source) = &session.source_request {
+            let roots = local_roots(&source.sources);
+            let url_catalogs = legacy_url_catalogs(&source.sources);
             let view = ArrangementStore::session_view_key(
                 changes.view_key.as_ref(),
-                &source.roots,
-                &source.url_catalogs,
+                &roots,
+                &url_catalogs,
                 &source.control_values,
             );
             if state.arrangements.current_view() != Some(view.as_str()) {
                 let legacy = LegacyViewSources {
-                    roots: source.roots.clone(),
-                    url_catalogs: source.url_catalogs.clone(),
+                    roots,
+                    url_catalogs,
                     values: source.control_values.clone(),
                 };
                 state.arrangements.switch_view_migrating(
@@ -950,6 +985,13 @@ pub(crate) fn poll_session_stream(
             menu.start_menu.loading = false;
             menu.start_menu.set_status("Session connected.");
             menu.pause_menu.resume();
+            if let Some(sources) = state.catalog.take_sources_to_remember() {
+                if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
+                    if let Err(error) = save_last_sources(&sources) {
+                        eprintln!("Failed to remember sources: {error}");
+                    }
+                }
+            }
         } else if session.connection_status.is_none()
             && menu.start_menu.status != "Session connected."
         {

@@ -10,7 +10,7 @@
 //! the stream through the relay too.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -174,36 +174,53 @@ impl MediaProbe {
 pub struct MediaProbes {
     probes: HashMap<PathBuf, MediaProbe>,
     completed: CompletedWork<(PathBuf, Result<MediaInfo, String>)>,
-    /// The paths that stand for streamed videos, and the server that says
-    /// where they play from.
-    streamed: HashSet<PathBuf>,
+    /// What the catalog says each path is: the item's key and media
+    /// revision, and whether it streams. A probe is valid for one revision.
+    media: HashMap<PathBuf, ProbedMedia>,
+    /// The server that says where streamed videos play from.
     client: Option<SpatialApiClient>,
     /// Started with the first streamed video.
     relay: Option<StreamRelay>,
 }
 
+/// What the catalog says about a path's media.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbedMedia {
+    /// The item the path belongs to, which the server names streams by.
+    pub point_key: Option<String>,
+    /// The media revision the probe is valid for.
+    pub media_rev: u64,
+    /// The video is not on disk: it plays from where the server says.
+    pub streamed: bool,
+}
+
 impl MediaProbes {
-    /// Takes up which of the catalog's paths are streamed videos. A probe of
-    /// such a path made before it was known to stream read the thumbnail,
-    /// so it is dropped and made again.
-    pub fn set_streamed(&mut self, client: SpatialApiClient, streamed: HashSet<PathBuf>) {
-        for path in &streamed {
-            let read_the_thumbnail = self
-                .probes
+    /// Takes up what the catalog says about each path. A path whose media
+    /// revision moved on is probed again, as is a streamed one probed before
+    /// it was known to stream, which read its thumbnail.
+    pub fn set_media(&mut self, client: SpatialApiClient, media: HashMap<PathBuf, ProbedMedia>) {
+        for (path, now) in &media {
+            let moved_on = self
+                .media
                 .get(path)
-                .and_then(MediaProbe::info)
-                .is_some_and(|info| info.playback.is_none());
-            if read_the_thumbnail {
+                .is_some_and(|before| before.media_rev != now.media_rev);
+            let read_the_thumbnail = now.streamed
+                && self
+                    .probes
+                    .get(path)
+                    .and_then(MediaProbe::info)
+                    .is_some_and(|info| info.playback.is_none());
+            if moved_on || read_the_thumbnail {
                 self.probes.remove(path);
             }
         }
-        if !streamed.is_empty() && self.relay.is_none() {
+        if media.values().any(|media| media.streamed) && self.relay.is_none() {
             match StreamRelay::start() {
                 Ok(relay) => self.relay = Some(relay),
                 Err(error) => eprintln!("Could not start the stream relay: {error}"),
             }
         }
-        self.streamed = streamed;
+        self.media = media;
         self.client = Some(client);
     }
 
@@ -215,14 +232,16 @@ impl MediaProbes {
         self.probes.insert(path.to_owned(), MediaProbe::Pending);
         let completed = self.completed.clone();
         let path = path.to_owned();
+        let streamed = self.media.get(&path).filter(|media| media.streamed);
+        let point_key = streamed.and_then(|media| media.point_key.clone());
         let server = self
             .client
             .clone()
             .zip(self.relay.clone())
-            .filter(|_| self.streamed.contains(&path));
+            .filter(|_| streamed.is_some());
         spawn_background(move || {
             let result = match server {
-                Some((client, relay)) => probe_stream(&client, &relay, &path),
+                Some((client, relay)) => probe_stream(&client, &relay, &path, point_key.as_deref()),
                 None => probe_media(&MediaLocation::File(path.clone())),
             }
             .map_err(|error| format!("{error:#}"));
@@ -260,9 +279,14 @@ pub fn receive_media_probes(mut probes: ResMut<MediaProbes>) {
 /// Asks the server where the streamed video at `path` plays from, and
 /// probes it there through `relay`. Sound served apart from the picture is
 /// probed apart, and its tracks are the ones listed.
-fn probe_stream(client: &SpatialApiClient, relay: &StreamRelay, path: &Path) -> Result<MediaInfo> {
+fn probe_stream(
+    client: &SpatialApiClient,
+    relay: &StreamRelay,
+    path: &Path,
+    point_key: Option<&str>,
+) -> Result<MediaInfo> {
     let stream = client
-        .media_stream(&path.to_string_lossy())
+        .media_stream_for(&path.to_string_lossy(), point_key)
         .map_err(|error| {
             anyhow::anyhow!("the server could not say where it streams from: {error}")
         })?;
@@ -441,6 +465,54 @@ struct ProbeFormat {
     duration: Option<String>,
     size: Option<String>,
     start_time: Option<String>,
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    fn ready() -> MediaProbe {
+        MediaProbe::Ready(Arc::new(MediaInfo {
+            video: None,
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            duration_seconds: None,
+            size_bytes: None,
+            start_seconds: 0.0,
+            playback: None,
+        }))
+    }
+
+    fn media(rev: u64, streamed: bool) -> HashMap<PathBuf, ProbedMedia> {
+        HashMap::from([(
+            PathBuf::from("/m/a.mp4"),
+            ProbedMedia {
+                point_key: Some("k1".to_owned()),
+                media_rev: rev,
+                streamed,
+            },
+        )])
+    }
+
+    #[test]
+    fn a_probe_is_valid_for_one_media_revision() {
+        let client = SpatialApiClient::new("http://127.0.0.1:9");
+        let mut probes = MediaProbes::default();
+        probes.set_media(client.clone(), media(0, false));
+        probes.probes.insert(PathBuf::from("/m/a.mp4"), ready());
+
+        probes.set_media(client.clone(), media(0, false));
+        assert!(
+            probes.get(Path::new("/m/a.mp4")).is_some(),
+            "same revision keeps it"
+        );
+
+        probes.set_media(client, media(1, false));
+        assert!(
+            probes.get(Path::new("/m/a.mp4")).is_none(),
+            "a new revision is probed again"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -241,7 +241,11 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
 
 /// `value` moved one `step` through `field`, or `None` when the field has no
 /// step to take (text) or `value` is not one it understands.
-fn stepped(field: &ConfigField, value: &ControlValue, step: Step) -> Option<ControlValue> {
+pub(crate) fn stepped(
+    field: &ConfigField,
+    value: &ControlValue,
+    step: Step,
+) -> Option<ControlValue> {
     match (&field.kind, value) {
         (FieldKind::Toggle, ControlValue::Bool(on)) => Some(ControlValue::Bool(!on)),
         (FieldKind::Choice(options), ControlValue::Text(current)) => {
@@ -279,7 +283,7 @@ fn stepped(field: &ConfigField, value: &ControlValue, step: Step) -> Option<Cont
 }
 
 /// The text a field shows for `value`.
-fn field_text(field: &ConfigField, value: &ControlValue) -> String {
+pub(crate) fn field_text(field: &ConfigField, value: &ControlValue) -> String {
     match (&field.kind, value) {
         (FieldKind::Toggle, ControlValue::Bool(on)) => if *on { "On" } else { "Off" }.to_owned(),
         (FieldKind::Choice(options), ControlValue::Text(current)) => options

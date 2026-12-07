@@ -26,8 +26,8 @@ mod session_hud;
 pub use session_hud::{update_session_hud, SessionHudState};
 mod search_panel;
 mod selection_box;
+mod sources_panel;
 mod text_entry;
-mod url_catalog_form;
 mod windows_page;
 
 pub use animations_panel::{
@@ -88,11 +88,14 @@ pub use search_panel::{
 pub use selection_box::{
     spawn_selection_box, update_selection_box, SelectionBox, SelectionBoxNode,
 };
+pub use sources_panel::{
+    apply_source_typing, describe_source, local_folder_entry, local_folder_path, SourcesForm,
+    SourcesRequest, LOCAL_FS_PATH_KEY, LOCAL_FS_PLUGIN_ID, SOURCE_FIELD_ROWS, SOURCE_ROWS,
+};
 pub use text_entry::{
     handle_text_entry_keyboard, update_rename_prompt, RenamePromptPart, TextEntry, TextEntryBox,
     TextEntryTarget,
 };
-pub use url_catalog_form::{apply_url_typing, Step, UrlCatalogNumber, START_MENU_URL_ROWS};
 pub use windows_page::{
     handle_window_picker_buttons, update_window_picker_button_colors, update_window_picker_panels,
     update_window_picker_text, WindowPicker, WindowPickerEntry, WindowPlacement,
@@ -103,7 +106,7 @@ use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
-use spatial_api::UrlCatalog;
+use spatial_api::SourceEntry;
 
 use animations_panel::spawn_animations_screen;
 use bevy::ecs::query::QueryData;
@@ -119,8 +122,8 @@ use hud_chrome::{
 use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
 use menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_small_key, spawn_toggle_row, spawn_tray, well_row,
-    KeyRow, MenuInk, MenuScrim, MenuText, MENU_AREA_PADDING,
+    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuScrim,
+    MENU_AREA_PADDING,
 };
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
@@ -166,9 +169,6 @@ const MIN_RENDER_SCALE: f32 = 0.25;
 const MAX_RENDER_SCALE: f32 = 1.5;
 const RENDER_SCALE_STEP: f32 = 0.05;
 const AUDIO_VOLUME_STEP: f32 = 0.05;
-/// Number of folder rows the start menu can display individually; additional
-/// folders are summarized in an overflow line.
-pub const START_MENU_FOLDER_ROWS: usize = 8;
 
 #[derive(Resource)]
 pub struct NavigationSettings {
@@ -745,14 +745,19 @@ pub fn update_hud_panels(
     }
 }
 
+/// A stepper's direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Lower,
+    Higher,
+}
+
 #[derive(Resource)]
 pub struct StartMenuState {
     pub rootless: bool,
-    pub roots: Vec<String>,
-    /// Web pages the next load fetches media from, alongside the roots.
-    pub url_catalogs: Vec<UrlCatalog>,
-    /// The URL catalog the form is writing; "Add URL catalog" lists it.
-    pub url_draft: UrlCatalog,
+    /// The ordered sources the next load reads: local folders and whatever
+    /// the host's source plugins describe.
+    pub sources: Vec<SourceEntry>,
     pub status: String,
     /// A catalog load is running on a background thread. The options stay
     /// editable meanwhile: loading again replaces it, and stopping gives it
@@ -767,7 +772,6 @@ pub struct StartMenuState {
     use_current_requested: bool,
     clear_requested: bool,
     reset_layout_requested: bool,
-    remove_requested: Option<usize>,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -846,14 +850,15 @@ pub enum ViewerUiButton {
     StartStopLoad,
     StartUseCurrentCatalog,
     StartResetLayout,
-    StartRemoveFolder(usize),
-    /// The URL box: a click starts typing into it.
-    StartEditUrl,
-    StepUrlNumber(UrlCatalogNumber, Step),
-    ToggleUrlSaveVideos,
-    ToggleUrlScrollForMore,
-    StartAddUrlCatalog,
-    StartRemoveUrlCatalog(usize),
+    SourceRemove(usize),
+    SourceMoveUp(usize),
+    /// Picks the source type the form edits.
+    SourceTypeStep(Step),
+    /// A step key of a field of the source form.
+    SourceFieldStep(usize, Step),
+    /// A form field's value box: a click on a text field starts typing.
+    SourceFieldEdit(usize),
+    SourceAdd,
     RefreshWindowList,
     PlaceWindow(usize, WindowPlacement),
     PluginsRefresh,
@@ -917,15 +922,14 @@ pub enum ViewerUiText {
     ExperimentalDlssStatus,
     ExperimentalHdrMark,
     ExperimentalTonemappingLabel,
-    StartRoots,
     StartStatus,
-    StartFolderPath(usize),
-    StartUrlField,
-    StartUrlNumber(UrlCatalogNumber),
-    UrlSaveVideosMark,
-    UrlScrollForMoreMark,
-    StartUrlCatalogLabel(usize),
-    StartUrlCatalogsSummary,
+    SourcesSummary,
+    SourceRowLabel(usize),
+    SourceTypeLabel,
+    SourceTypeDetail,
+    SourceFieldLabel(usize),
+    SourceFieldValue(usize),
+    SourceFormStatus,
     WindowListStatus,
     WindowRowTitle(usize),
     WindowRowExecutable(usize),
@@ -973,10 +977,8 @@ pub enum ViewerUiPanel {
     AudioVolumeFill,
     AnimationScaleFill,
     StartOverlay,
-    StartFolderRow(usize),
-    /// The first page and page limit, shown once the URL has a `*`.
-    StartUrlPageOptions,
-    StartUrlCatalogRow(usize),
+    SourceRow(usize),
+    SourceField(usize),
     PauseWindows,
     WindowRow(usize),
     WindowKeyboardHint,
@@ -1653,10 +1655,8 @@ impl Default for StartMenuState {
     fn default() -> Self {
         Self {
             rootless: false,
-            roots: Vec::new(),
-            url_catalogs: Vec::new(),
-            url_draft: UrlCatalog::default(),
-            status: "Select folders or URLs, or use the current catalog.".to_owned(),
+            sources: Vec::new(),
+            status: "Select sources, or use the current catalog.".to_owned(),
             loading: false,
             picking_folder: false,
             add_folder_requested: false,
@@ -1665,76 +1665,55 @@ impl Default for StartMenuState {
             use_current_requested: false,
             clear_requested: false,
             reset_layout_requested: false,
-            remove_requested: None,
         }
     }
 }
 
 impl StartMenuState {
+    /// Lists the local folder `root` unless it already is listed.
     pub fn add_root(&mut self, root: impl Into<String>) {
         let root = root.into();
-        if !self.roots.iter().any(|existing| existing == &root) {
-            self.roots.push(root);
-        }
+        let entry = local_folder_entry(root);
+        self.add_source(entry);
     }
 
-    pub fn remove_root(&mut self, index: usize) {
-        if index < self.roots.len() {
-            self.roots.remove(index);
-        }
-    }
-
-    /// Lists `catalog` unless the same one already is; `false` if it was.
-    pub fn add_url_catalog(&mut self, catalog: UrlCatalog) -> bool {
-        if self.url_catalogs.contains(&catalog) {
+    /// Lists `entry` last unless an entry of the same plugin and
+    /// configuration already is; `false` if it was.
+    pub fn add_source(&mut self, entry: SourceEntry) -> bool {
+        if self
+            .sources
+            .iter()
+            .any(|held| held.plugin_id == entry.plugin_id && held.config == entry.config)
+        {
             return false;
         }
-        self.url_catalogs.push(catalog);
+        self.sources.push(entry);
         true
+    }
+
+    /// Replaces the list.
+    pub fn set_sources(&mut self, sources: Vec<SourceEntry>) {
+        self.sources = sources;
+    }
+
+    pub fn remove_source(&mut self, index: usize) {
+        if index < self.sources.len() {
+            self.sources.remove(index);
+            self.set_status("Source removed.");
+        }
+    }
+
+    /// Moves the source at `index` one place earlier in the list, which is
+    /// the order the host reads them in.
+    pub fn move_source_up(&mut self, index: usize) {
+        if index > 0 && index < self.sources.len() {
+            self.sources.swap(index, index - 1);
+        }
     }
 
     /// Whether the selected sources suffice to open a catalog.
     pub fn has_sources(&self) -> bool {
-        self.rootless || !self.roots.is_empty() || !self.url_catalogs.is_empty()
-    }
-
-    /// Lists the draft and clears its URL for the next one, keeping its
-    /// options, which neighbouring catalogs often share.
-    fn add_url_draft(&mut self) {
-        let Some(url) = url_catalog_form::normalized_url(&self.url_draft.url) else {
-            self.set_status("Type or paste a URL first.");
-            return;
-        };
-        let catalog = UrlCatalog {
-            url,
-            ..self.url_draft.clone()
-        };
-        if self.add_url_catalog(catalog) {
-            self.url_draft.url.clear();
-            self.set_status("URL catalog added.");
-        } else {
-            self.set_status("That URL catalog is already listed.");
-        }
-    }
-
-    /// Opens `url` as the next URL catalog and loads, as following a link
-    /// opens the next page: every catalog listed so far shows as one folder
-    /// from then on, and the new one takes the options of the last one
-    /// listed. A page listed already moves last and shows whole again.
-    /// A load already running is replaced.
-    pub fn open_linked_page(&mut self, url: &str) {
-        let options = self.url_catalogs.last().cloned().unwrap_or_default();
-        self.url_catalogs.retain(|catalog| catalog.url != url);
-        for catalog in &mut self.url_catalogs {
-            catalog.as_folder = true;
-        }
-        self.url_catalogs.push(UrlCatalog {
-            url: url.to_owned(),
-            as_folder: false,
-            ..options
-        });
-        self.set_status("Opening the linked page...");
-        self.request_load();
+        self.rootless || !self.sources.is_empty()
     }
 
     pub fn set_status(&mut self, status: impl Into<String>) {
@@ -1781,10 +1760,6 @@ impl StartMenuState {
     /// Whether "Reset layout" was pressed since this was last called.
     pub fn take_reset_layout_request(&mut self) -> bool {
         std::mem::take(&mut self.reset_layout_requested)
-    }
-
-    pub fn take_remove_request(&mut self) -> Option<usize> {
-        self.remove_requested.take()
     }
 }
 
@@ -2205,16 +2180,11 @@ pub fn handle_audio_buttons(
 
 pub fn handle_start_menu_buttons(
     mut start_menu: ResMut<StartMenuState>,
+    mut form: ResMut<SourcesForm>,
     mut text_entry: ResMut<TextEntry>,
     interaction_query: ButtonInteractionQuery,
 ) {
-    // Enter in the URL box adds the catalog, same as the button.
-    if let Some(typed) = text_entry.take_submitted(TextEntryTarget::CatalogUrl) {
-        start_menu.url_draft.url = typed;
-        if !start_menu.picking_folder {
-            start_menu.add_url_draft();
-        }
-    }
+    sources_panel::finish_source_edit(&mut form, &mut text_entry);
     if start_menu.picking_folder {
         return;
     }
@@ -2233,29 +2203,12 @@ pub fn handle_start_menu_buttons(
             }
             ViewerUiButton::StartUseCurrentCatalog => start_menu.use_current_requested = true,
             ViewerUiButton::StartResetLayout => start_menu.reset_layout_requested = true,
-            ViewerUiButton::StartRemoveFolder(index) => start_menu.remove_requested = Some(*index),
-            ViewerUiButton::StartEditUrl => {
-                let typed = start_menu.url_draft.url.clone();
-                text_entry.begin(TextEntryTarget::CatalogUrl, &typed);
-            }
-            ViewerUiButton::StepUrlNumber(number, step) => {
-                url_catalog_form::step_number(&mut start_menu.url_draft, *number, *step);
-            }
-            ViewerUiButton::ToggleUrlSaveVideos => {
-                start_menu.url_draft.save_videos_to_disk =
-                    !start_menu.url_draft.save_videos_to_disk;
-            }
-            ViewerUiButton::ToggleUrlScrollForMore => {
-                start_menu.url_draft.scroll_for_more = !start_menu.url_draft.scroll_for_more;
-            }
-            ViewerUiButton::StartAddUrlCatalog => start_menu.add_url_draft(),
-            ViewerUiButton::StartRemoveUrlCatalog(index) => {
-                if *index < start_menu.url_catalogs.len() {
-                    start_menu.url_catalogs.remove(*index);
-                    start_menu.set_status("URL catalog removed.");
-                }
-            }
-            _ => {}
+            other => sources_panel::handle_source_press(
+                other,
+                &mut start_menu,
+                &mut form,
+                &mut text_entry,
+            ),
         }
     }
 }
@@ -2429,42 +2382,21 @@ pub fn update_audio_text(
 
 pub fn update_start_text(
     start_menu: Res<StartMenuState>,
+    form: Res<SourcesForm>,
     text_entry: Res<TextEntry>,
     mut text_query: UiTextQuery,
 ) {
     for (mut text, text_kind) in &mut text_query {
         if let Some(form_text) =
-            url_catalog_form::url_form_text(*text_kind, &start_menu, &text_entry)
+            sources_panel::source_form_text(*text_kind, &start_menu, &form, &text_entry)
         {
             if **text != form_text {
                 **text = form_text;
             }
             continue;
         }
-        match text_kind {
-            ViewerUiText::StartRoots => {
-                **text = if start_menu.roots.is_empty() {
-                    "No folders selected".to_owned()
-                } else if start_menu.roots.len() > START_MENU_FOLDER_ROWS {
-                    format!(
-                        "+{} more folders",
-                        start_menu.roots.len() - START_MENU_FOLDER_ROWS
-                    )
-                } else {
-                    String::new()
-                };
-            }
-            ViewerUiText::StartStatus => {
-                **text = start_menu.status.clone();
-            }
-            ViewerUiText::StartFolderPath(row_index) => {
-                **text = start_menu
-                    .roots
-                    .get(*row_index)
-                    .map(|root| truncate_path_label(root, 48))
-                    .unwrap_or_default();
-            }
-            _ => {}
+        if let ViewerUiText::StartStatus = text_kind {
+            **text = start_menu.status.clone();
         }
     }
 }
@@ -2594,6 +2526,7 @@ pub fn update_pause_panels(
 pub fn update_start_panels(
     pause_menu: Res<PauseMenuState>,
     start_menu: Res<StartMenuState>,
+    form: Res<SourcesForm>,
     mut panel_query: UiPanelQuery,
 ) {
     for (mut node, panel) in &mut panel_query {
@@ -2601,11 +2534,9 @@ pub fn update_start_panels(
             ViewerUiPanel::StartOverlay => {
                 node.display = display_if(pause_menu.catalog_options_open());
             }
-            ViewerUiPanel::StartFolderRow(row_index) => {
-                node.display = display_if(*row_index < start_menu.roots.len());
-            }
             other => {
-                if let Some(display) = url_catalog_form::url_form_panel_display(*other, &start_menu)
+                if let Some(display) =
+                    sources_panel::source_form_panel_display(*other, &start_menu, &form)
                 {
                     node.display = display;
                 }
@@ -2750,6 +2681,7 @@ pub fn update_resolution_button_colors(mut button_query: UiButtonColorQuery) {
 
 pub fn update_start_button_colors(
     start_menu: Res<StartMenuState>,
+    form: Res<SourcesForm>,
     mut button_query: UiButtonColorQuery,
 ) {
     for (button, interaction, color) in &mut button_query {
@@ -2758,26 +2690,11 @@ pub fn update_start_button_colors(
             | ViewerUiButton::StartClearFolders
             | ViewerUiButton::StartLoadFolders
             | ViewerUiButton::StartUseCurrentCatalog
-            | ViewerUiButton::StartResetLayout
-            | ViewerUiButton::StartRemoveFolder(_)
-            | ViewerUiButton::StepUrlNumber(..)
-            | ViewerUiButton::StartAddUrlCatalog
-            | ViewerUiButton::StartRemoveUrlCatalog(_) => {
+            | ViewerUiButton::StartResetLayout => {
                 if start_menu.picking_folder {
                     set_disabled_button_color(color);
                 } else {
                     set_button_color(color, false, interaction);
-                }
-            }
-            ViewerUiButton::ToggleUrlSaveVideos | ViewerUiButton::ToggleUrlScrollForMore => {
-                let checked = match button {
-                    ViewerUiButton::ToggleUrlSaveVideos => start_menu.url_draft.save_videos_to_disk,
-                    _ => start_menu.url_draft.scroll_for_more,
-                };
-                if start_menu.picking_folder {
-                    set_disabled_switch(color, checked);
-                } else {
-                    set_button_color(color, checked, interaction);
                 }
             }
             ViewerUiButton::StartStopLoad => {
@@ -2787,7 +2704,16 @@ pub fn update_start_button_colors(
                     set_disabled_button_color(color);
                 }
             }
-            _ => {}
+            other => {
+                if let Some(enabled) = sources_panel::source_key_enabled(other, &start_menu, &form)
+                {
+                    if enabled && !start_menu.picking_folder {
+                        set_button_color(color, false, interaction);
+                    } else {
+                        set_disabled_button_color(color);
+                    }
+                }
+            }
         }
     }
 }
@@ -3135,11 +3061,12 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-/// The catalog options screen's status and its two kinds of source.
+/// The catalog options screen's status, the ordered list of sources and the
+/// form that adds one.
 fn spawn_catalog_sources(menu: &mut ChildSpawnerCommands) {
     spawn_menu_text(menu, ViewerUiText::StartStatus, MenuInk::SECONDARY);
-    // The two kinds of source side by side, so the screen
-    // stays within a window's height.
+    // The list and the form side by side, so the screen stays within a
+    // window's height.
     menu.spawn(Node {
         width: Val::Percent(100.0),
         align_items: AlignItems::FlexStart,
@@ -3147,23 +3074,8 @@ fn spawn_catalog_sources(menu: &mut ChildSpawnerCommands) {
         ..default()
     })
     .with_children(|sources| {
-        spawn_source_tray(sources, "Folders").with_children(|folders| {
-            for row_index in 0..START_MENU_FOLDER_ROWS {
-                spawn_start_folder_row(folders, row_index);
-            }
-            spawn_menu_text(folders, ViewerUiText::StartRoots, MenuInk::MUTED);
-            spawn_key_row(
-                folders,
-                &[
-                    (ViewerUiButton::StartAddFolder, "Add folder"),
-                    (ViewerUiButton::StartClearFolders, "Clear all folders"),
-                ],
-                KeyRow::Raised,
-            );
-        });
-        spawn_source_tray(sources, "URL catalogs").with_children(|urls| {
-            url_catalog_form::spawn_url_catalog_form(urls);
-        });
+        spawn_source_tray(sources, "Sources").with_children(sources_panel::spawn_source_list);
+        spawn_source_tray(sources, "Add a source").with_children(sources_panel::spawn_source_form);
     });
 }
 
@@ -3180,25 +3092,6 @@ fn spawn_source_tray<'a>(
         node.flex_basis = Val::Px(0.0);
     });
     tray
-}
-
-/// One selectable folder line: the (tail-truncated) path plus a remove
-/// key, hidden while the row has no folder to show.
-fn spawn_start_folder_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
-    parent
-        .spawn(well_row(ViewerUiPanel::StartFolderRow(row_index)))
-        .with_children(|row| {
-            row.spawn((
-                Text::default(),
-                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                ViewerUiText::StartFolderPath(row_index),
-            ));
-            spawn_small_key(
-                row,
-                ViewerUiButton::StartRemoveFolder(row_index),
-                "\u{00d7}",
-            );
-        });
 }
 
 fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
@@ -3920,49 +3813,32 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_linked_page_folds_the_pages_before_it_and_loads() {
+    fn sources_keep_their_order_and_never_repeat() {
         let mut start_menu = StartMenuState::default();
-        let first = UrlCatalog {
-            max_video_height: Some(1080),
-            ..UrlCatalog::new("https://site.example/watch?v=1")
-        };
-        start_menu.url_catalogs.push(first.clone());
+        start_menu.add_root("/data/one");
+        start_menu.add_root("/data/two");
+        start_menu.add_root("/data/one");
+        assert_eq!(start_menu.sources.len(), 2);
 
-        start_menu.open_linked_page("https://site.example/watch?v=2");
-        let listed: Vec<(&str, bool, Option<u32>)> = start_menu
-            .url_catalogs
+        start_menu.move_source_up(1);
+        let order: Vec<&str> = start_menu
+            .sources
             .iter()
-            .map(|catalog| {
-                (
-                    catalog.url.as_str(),
-                    catalog.as_folder,
-                    catalog.max_video_height,
-                )
-            })
+            .filter_map(local_folder_path)
             .collect();
-        assert_eq!(
-            listed,
-            [
-                ("https://site.example/watch?v=1", true, Some(1080)),
-                ("https://site.example/watch?v=2", false, Some(1080)),
-            ]
-        );
-        assert!(start_menu.take_load_request());
+        assert_eq!(order, ["/data/two", "/data/one"]);
 
-        // Going back to the first page moves it last and shows it whole.
-        start_menu.open_linked_page(&first.url);
-        let order: Vec<(&str, bool)> = start_menu
-            .url_catalogs
-            .iter()
-            .map(|catalog| (catalog.url.as_str(), catalog.as_folder))
-            .collect();
-        assert_eq!(
-            order,
-            [
-                ("https://site.example/watch?v=2", true),
-                ("https://site.example/watch?v=1", false),
-            ]
-        );
+        start_menu.move_source_up(0);
+        assert_eq!(local_folder_path(&start_menu.sources[0]), Some("/data/two"));
+        start_menu.remove_source(0);
+        assert_eq!(start_menu.sources.len(), 1);
+        start_menu.remove_source(7);
+        assert_eq!(start_menu.sources.len(), 1);
+        assert!(start_menu.has_sources());
+        start_menu.sources.clear();
+        assert!(!start_menu.has_sources());
+        start_menu.rootless = true;
+        assert!(start_menu.has_sources());
     }
 
     #[test]
@@ -4115,6 +3991,7 @@ mod tests {
         app.insert_resource(PlaybackSettings::default());
         app.insert_resource(StartMenuState::default());
         app.init_resource::<TextEntry>();
+        app.init_resource::<SourcesForm>();
         app.insert_resource(FolderControls::default());
         app.insert_resource(ControlBindings::default());
         app.init_resource::<AnimationSettings>();

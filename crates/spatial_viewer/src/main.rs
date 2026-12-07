@@ -23,17 +23,17 @@ use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::hud_style::{HudStylePlugin, USER_THEME_FILE_NAME};
 use spatial_viewer_ui::{
-    apply_search_typing, apply_url_typing, capture_binding, collect_performance_metrics,
-    fit_hud_right_column, handle_animation_buttons, handle_audio_buttons, handle_billboard_buttons,
-    handle_control_buttons, handle_control_dropdown_scroll, handle_control_keyboard,
-    handle_controls_sheet_buttons, handle_debug_buttons, handle_edit_buttons,
-    handle_experimental_buttons, handle_folder_buttons, handle_navigation_buttons,
-    handle_pause_menu_buttons, handle_performance_buttons, handle_resolution_buttons,
-    handle_score_buttons, handle_search_buttons, handle_start_menu_buttons,
-    handle_text_entry_keyboard, handle_window_picker_buttons, navigation_status,
-    rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
-    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
+    apply_search_typing, apply_source_typing, capture_binding, collect_performance_metrics,
+    describe_source, fit_hud_right_column, handle_animation_buttons, handle_audio_buttons,
+    handle_billboard_buttons, handle_control_buttons, handle_control_dropdown_scroll,
+    handle_control_keyboard, handle_controls_sheet_buttons, handle_debug_buttons,
+    handle_edit_buttons, handle_experimental_buttons, handle_folder_buttons,
+    handle_navigation_buttons, handle_pause_menu_buttons, handle_performance_buttons,
+    handle_resolution_buttons, handle_score_buttons, handle_search_buttons,
+    handle_start_menu_buttons, handle_text_entry_keyboard, handle_window_picker_buttons,
+    local_folder_entry, navigation_status, rebuild_control_widgets, scroll_controls_sheet,
+    scroll_experimental_screen, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui,
+    toggle_hud, update_animation_button_colors, update_animation_panels, update_animation_text,
     update_audio_text, update_billboard_button_colors, update_billboard_panels,
     update_billboard_text, update_control_button_colors, update_control_input_state,
     update_control_panels, update_control_text, update_controls_sheet,
@@ -56,8 +56,8 @@ use spatial_viewer_ui::{
     ExperimentalTonemapping, FolderControls, HudVisibility, LookCrosshair, NavigationRequest,
     NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
     RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox, SessionHudState,
-    StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    SourcesForm, StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
+    ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 mod arrangement_history;
@@ -70,15 +70,20 @@ mod billboard_menu;
 mod catalog_load;
 mod catalog_session;
 mod cli;
+mod kind_tile;
 mod label_font;
 use label_font::load_label_font;
 mod controls_store;
 mod decode_budget;
+mod download_folder;
+mod effects;
 mod ffmpeg_pipe;
 mod fit_view;
 mod folder_labels;
 mod folders;
 mod image_loading;
+mod indexed_projection;
+mod item_actions;
 mod live_windows;
 mod load_sampling;
 mod log_file;
@@ -93,6 +98,8 @@ mod point_cloud;
 mod scores;
 mod search;
 mod session_stream;
+mod sources_client;
+mod sources_store;
 mod splat;
 mod stream_relay;
 mod trajectories;
@@ -101,7 +108,6 @@ mod video_stream;
 mod video_strip;
 mod video_strip_layout;
 mod video_texture;
-mod web_media;
 
 use arrangement_history::{apply_edit_requests, ArrangementHistory};
 use arrangement_store::{
@@ -124,7 +130,6 @@ use catalog_load::{
     poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
     CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
 };
-use catalog_session::{load_last_catalog_roots, load_last_url_catalogs};
 use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
 use decode_budget::DecodeBudget;
@@ -162,6 +167,7 @@ use search::{run_search, SearchState};
 use session_stream::{
     apply_session_gpu_policy, poll_session_stream, report_session_viewport, SessionStreamTask,
 };
+use sources_store::load_last_sources;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
@@ -212,6 +218,9 @@ impl ExplorerScene {
             spatial_api::CAPABILITY_PANEL_V2.to_owned(),
             spatial_api::CAPABILITY_THEME_SPEC.to_owned(),
             spatial_api::CAPABILITY_AXIS_POLE_LABELS.to_owned(),
+            spatial_api::CAPABILITY_DYNAMIC_SOURCES_V1.to_owned(),
+            spatial_api::CAPABILITY_ITEM_ACTIONS_V1.to_owned(),
+            spatial_api::CAPABILITY_MEDIA_REV.to_owned(),
         ])
     }
 }
@@ -391,37 +400,33 @@ fn main() -> Result<()> {
     let restored_catalog = if rootless {
         RestoredCatalog::default()
     } else if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
-        RestoredCatalog {
-            roots: serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
+        let roots: Vec<String> =
+            serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
                 || format!("Performance run requires {}", performance::PERF_ROOTS_ENV),
             )?)
-            .context("Invalid performance catalog roots")?,
-            url_catalogs: Vec::new(),
+            .context("Invalid performance catalog roots")?;
+        RestoredCatalog {
+            sources: roots.into_iter().map(local_folder_entry).collect(),
             ..default()
         }
     } else {
         RestoredCatalog {
-            roots: load_last_catalog_roots(),
-            url_catalogs: load_last_url_catalogs(),
+            sources: load_last_sources(),
             ..default()
         }
     };
 
     if rootless {
         println!("Opening a catalog session.");
-    } else if restored_catalog.roots.is_empty() && restored_catalog.url_catalogs.is_empty() {
+    } else if restored_catalog.sources.is_empty() {
         println!("No previous catalog to restore; open Catalog options to load one.");
     } else {
         println!(
-            "Restoring last catalog from {} root(s) and {} URL catalog(s):",
-            restored_catalog.roots.len(),
-            restored_catalog.url_catalogs.len()
+            "Restoring last catalog from {} source(s):",
+            restored_catalog.sources.len()
         );
-        for root in &restored_catalog.roots {
-            println!("  {root}");
-        }
-        for catalog in &restored_catalog.url_catalogs {
-            println!("  {}", catalog.url);
+        for entry in &restored_catalog.sources {
+            println!("  {}", describe_source(entry, None).replace('\n', " | "));
         }
     }
     if let Some(session) = &session {
@@ -573,8 +578,7 @@ fn main() -> Result<()> {
         .init_resource::<HudVisibility>()
         .insert_resource(settings.media)
         .init_resource::<MediaProbes>()
-        .init_resource::<web_media::WebMediaIndex>()
-        .init_resource::<web_media::MediaDownloads>()
+        .init_resource::<item_actions::ItemActions>()
         .insert_resource(VideoPlaybackState::new(args.max_video_fps))
         .insert_resource(ExplorerScene {
             projection,
@@ -683,6 +687,9 @@ fn main() -> Result<()> {
         .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
         .init_resource::<plugins_client::PluginsClientTask>()
         .add_systems(Update, plugins_client::drive_plugins)
+        .init_resource::<sources_client::SourcesClientTask>()
+        .add_systems(Update, sources_client::drive_sources)
+        .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -708,9 +715,8 @@ fn main() -> Result<()> {
         .add_systems(
             Update,
             (
-                web_media::sync_web_media,
-                web_media::receive_media_downloads,
-                web_media::choose_download_folder,
+                download_folder::sync_media_probes,
+                download_folder::choose_download_folder,
             )
                 .before(billboard_menu::apply_billboard_menu_commands),
         )
@@ -775,7 +781,7 @@ fn main() -> Result<()> {
                     )
                         .chain(),
                     // Typing reaches the URL draft before the buttons read it.
-                    (apply_url_typing, handle_start_menu_buttons).chain(),
+                    (apply_source_typing, handle_start_menu_buttons).chain(),
                     (
                         handle_controls_sheet_buttons,
                         // After the sheet's buttons, so the click that begins
@@ -1205,6 +1211,7 @@ fn setup_scene(
     let mut start_menu = StartMenuState::default();
     start_menu.rootless = session.as_ref().is_some_and(|session| session.rootless());
     commands.insert_resource(start_menu);
+    commands.insert_resource(SourcesForm::default());
     commands.insert_resource(AxisGizmoState::default());
     commands.insert_resource(VideoControlsState::default());
     let label_font = Some(load_label_font());
@@ -1368,6 +1375,9 @@ fn spawn_debug_probe_billboard(
         },
         MediaBillboard {
             image_id: usize::MAX,
+            point_key: None,
+            media_rev: 0,
+            settings_key: "debug-probe".into(),
             path: "debug-probe".into(),
             is_video: false,
             duration_seconds: None,
@@ -3030,10 +3040,11 @@ mod tests {
         app.init_resource::<FolderHandles>();
         app.init_resource::<ArrangementHistory>();
         app.init_resource::<FolderControls>();
-        app.init_resource::<web_media::WebMediaIndex>();
-        app.init_resource::<web_media::MediaDownloads>();
+        app.init_resource::<item_actions::ItemActions>();
         app.init_resource::<DownloadSettings>();
         app.init_resource::<StartMenuState>();
+        app.init_resource::<spatial_viewer_ui::PluginsPanel>();
+        app.init_resource::<spatial_viewer_ui::ViewerNotices>();
         app.insert_resource(MediaSettings::in_memory());
         app.insert_resource(BillboardMenuTarget::video(7, PATH));
         app.init_non_send_resource::<ClipboardHandle>();

@@ -106,8 +106,12 @@ const VIDEO_PICTURE_WAIT_MAX_SECONDS: f32 = 2.0;
 /// One video's playback clock. Lives in `VideoControlsState` from the first
 /// play or seek until the video's billboard unloads.
 pub(crate) struct VideoPlaybackClock {
-    /// The video's file, which its settings are kept under.
+    /// The video's file.
     path: Arc<str>,
+    /// What the video's settings are kept under.
+    settings_key: Arc<str>,
+    /// The media revision the clock runs for.
+    media_rev: u64,
     time_seconds: f32,
     duration_seconds: f32,
     /// Whether `duration_seconds` is the file's, or a stand-in until its
@@ -134,10 +138,18 @@ impl VideoPlaybackClock {
     /// A paused clock at `start_seconds`. A video of unknown length plays as
     /// one second until its length is learned, and keeps its start time
     /// until then rather than clamping it to that stand-in.
-    fn new(path: Arc<str>, duration_seconds: Option<f32>, start_seconds: f32) -> Self {
+    fn new(
+        path: Arc<str>,
+        settings_key: Arc<str>,
+        media_rev: u64,
+        duration_seconds: Option<f32>,
+        start_seconds: f32,
+    ) -> Self {
         let start_seconds = start_seconds.max(0.0);
         Self {
             path,
+            settings_key,
+            media_rev,
             time_seconds: duration_seconds
                 .map_or(start_seconds, |duration| start_seconds.min(duration)),
             duration_seconds: duration_seconds.unwrap_or(1.0),
@@ -258,7 +270,9 @@ impl VideoPlaybackClock {
     fn remember_position(&self, settings: &mut MediaSettings) {
         if self.duration_known {
             let resume_seconds = self.resume_point();
-            settings.update(&self.path, |video| video.resume_seconds = resume_seconds);
+            settings.update(&self.settings_key, |video| {
+                video.resume_seconds = resume_seconds
+            });
         }
     }
 }
@@ -288,7 +302,7 @@ pub(crate) enum StripSlider {
 #[derive(Clone, Debug)]
 struct SliderDrag {
     image_id: usize,
-    /// The video's file, whose volume a volume drag sets.
+    /// What the video's settings are kept under: its volume is a setting.
     path: Arc<str>,
     slider: StripSlider,
     /// Normalized knob position minus pointer position at the grab.
@@ -335,6 +349,7 @@ impl VideoControlsState {
     /// The video's clock, created paused at `start_seconds` the first time.
     /// Only [`start_video`] calls this, alongside starting the decode
     /// pipelines.
+    #[cfg(test)]
     fn start_clock(
         &mut self,
         image_id: usize,
@@ -342,8 +357,28 @@ impl VideoControlsState {
         duration_seconds: Option<f32>,
         start_seconds: f32,
     ) -> &mut VideoPlaybackClock {
+        self.start_keyed_clock(image_id, path, path, 0, duration_seconds, start_seconds)
+    }
+
+    /// [`Self::start_clock`] for an item whose settings are kept under
+    /// `settings_key` and whose media is at revision `media_rev`.
+    fn start_keyed_clock(
+        &mut self,
+        image_id: usize,
+        path: &Arc<str>,
+        settings_key: &Arc<str>,
+        media_rev: u64,
+        duration_seconds: Option<f32>,
+        start_seconds: f32,
+    ) -> &mut VideoPlaybackClock {
         self.clocks.entry(image_id).or_insert_with(|| {
-            VideoPlaybackClock::new(path.clone(), duration_seconds, start_seconds)
+            VideoPlaybackClock::new(
+                path.clone(),
+                settings_key.clone(),
+                media_rev,
+                duration_seconds,
+                start_seconds,
+            )
         })
     }
 
@@ -485,7 +520,7 @@ impl VideoControlsState {
         };
         self.drag = Some(SliderDrag {
             image_id,
-            path: clock.path.clone(),
+            path: clock.settings_key.clone(),
             slider: StripSlider::Timeline,
             pointer_offset,
             deadzone_origin,
@@ -568,7 +603,7 @@ impl VideoControlsState {
                 let picture_ready = shows_frame_at(image_id, clock.time_seconds);
                 clock.follow(
                     delta_seconds,
-                    &settings.video(&clock.path),
+                    &settings.video(&clock.settings_key),
                     audio,
                     picture_ready,
                 );
@@ -590,7 +625,7 @@ impl VideoControlsState {
         let mut per_file: HashMap<&str, (usize, &VideoPlaybackClock)> = HashMap::new();
         for (&image_id, clock) in &self.clocks {
             per_file
-                .entry(&clock.path)
+                .entry(&clock.settings_key)
                 .and_modify(|kept| {
                     if image_id < kept.0 {
                         *kept = (image_id, clock);
@@ -725,8 +760,11 @@ pub(crate) struct VideoStart<'a> {
 /// pipelines. Every entry point that starts a video goes through here.
 pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_texture_side: u32) {
     let image_id = billboard.image_id;
-    if start.controls.clock(image_id).is_some() {
-        return;
+    match start.controls.clock(image_id) {
+        Some(clock) if clock.media_rev == billboard.media_rev => return,
+        // The host replaced the media: what played is not what plays now.
+        Some(_) => start.controls.forget(image_id),
+        None => {}
     }
     start.probes.request(Path::new(&*billboard.path));
     // The catalog's length, else the probe's if the file was probed before.
@@ -739,21 +777,27 @@ pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_tex
                 .and_then(|info| info.duration_seconds)
         })
         .map(|duration| duration.max(MIN_VIDEO_DURATION_SECONDS));
-    start.video_playback.activate(
+    start.video_playback.activate_revision(
         image_id,
         &*billboard.path,
+        billboard.media_rev,
         max_texture_side.min(BILLBOARD_VIDEO_TEXTURE_SIDE),
     );
     if let Some(audio_playback) = start.audio_playback {
-        audio_playback.activate(image_id, &*billboard.path);
+        audio_playback.activate_revision(image_id, &*billboard.path, billboard.media_rev);
     }
     let start_seconds = start
         .media_settings
-        .video(&billboard.path)
+        .video(&billboard.settings_key)
         .opening_seconds(start.remember_position);
-    start
-        .controls
-        .start_clock(image_id, &billboard.path, duration_seconds, start_seconds);
+    start.controls.start_keyed_clock(
+        image_id,
+        &billboard.path,
+        &billboard.settings_key,
+        billboard.media_rev,
+        duration_seconds,
+        start_seconds,
+    );
 }
 
 /// What a video billboard's still frame — the one it shows while it has no
@@ -1012,7 +1056,7 @@ pub(crate) fn sync_video_audio(
         Some((image_id, info.audio_location(path)))
     }));
     audio_playback.sync(controls.clocks.iter().map(|(&image_id, clock)| {
-        let settings = media_settings.video(&clock.path);
+        let settings = media_settings.video(&clock.settings_key);
         AudioClockSample {
             image_id,
             time_seconds: clock.time_seconds,
@@ -1061,7 +1105,7 @@ pub(crate) fn remember_playback_positions(
             continue;
         }
         let resume_seconds = clock.resume_point();
-        let remembered = media_settings.video(&clock.path).resume_seconds;
+        let remembered = media_settings.video(&clock.settings_key).resume_seconds;
         let stale = match (remembered, resume_seconds) {
             (Some(remembered), Some(current)) if controls_state.clock_advancing(image_id) => {
                 (current - remembered).abs() >= VIDEO_RESUME_REFRESH_SECONDS
@@ -1069,7 +1113,9 @@ pub(crate) fn remember_playback_positions(
             (remembered, current) => remembered != current,
         };
         if stale {
-            media_settings.update(&clock.path, |video| video.resume_seconds = resume_seconds);
+            media_settings.update(&clock.settings_key, |video| {
+                video.resume_seconds = resume_seconds
+            });
         }
     }
 }
@@ -1115,9 +1161,11 @@ pub(crate) fn apply_video_playback_frame(
         let Some(probe) = probes.get(Path::new(&*clock.path)) else {
             continue;
         };
-        let subtitles = probe
-            .info()
-            .and_then(|info| media_settings.video(&clock.path).subtitle_burn(info));
+        let subtitles = probe.info().and_then(|info| {
+            media_settings
+                .video(&clock.settings_key)
+                .subtitle_burn(info)
+        });
         let Some(frame) = video_playback.take_frame_for_time(
             image_id,
             PlaybackPosition {

@@ -437,6 +437,29 @@ impl MediaSettings {
         self.videos.get(path).copied().unwrap_or_default()
     }
 
+    /// How the item under `key` plays, falling back to the entry an earlier
+    /// version saved under its `path`, when it saved none under the key yet.
+    pub fn video_or_path(&self, key: &str, path: &str) -> VideoFileSettings {
+        self.videos
+            .get(key)
+            .or_else(|| self.videos.get(path))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Makes the settings an earlier version saved under `path` the item's
+    /// under `key`, unless it has some there already. The path's own entry
+    /// stays, for other items that share the file.
+    pub fn adopt(&mut self, key: &Arc<str>, path: &str) {
+        if &**key == path || self.videos.contains_key(key) {
+            return;
+        }
+        if let Some(saved) = self.videos.get(path).copied() {
+            self.videos.insert(key.clone(), saved);
+            self.mark_changed();
+        }
+    }
+
     /// Changes how the file at `path` plays.
     pub fn update(&mut self, path: &Arc<str>, edit: impl FnOnce(&mut VideoFileSettings)) {
         let before = self.video(path);
@@ -857,5 +880,62 @@ mod tests {
         settings.save(app, true);
         assert!(settings.writer.take_failure());
         let _ = fs::remove_dir_all(&directory);
+    }
+}
+
+/// Gives each billboard that appeared the settings an earlier version saved
+/// for its file, under the key it is kept under now.
+pub fn adopt_saved_settings(
+    new: Query<&crate::image_loading::MediaBillboard, Added<crate::image_loading::MediaBillboard>>,
+    mut settings: ResMut<MediaSettings>,
+) {
+    for billboard in &new {
+        settings.adopt(&billboard.settings_key, &billboard.path);
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    fn volume(settings: &MediaSettings, key: &str) -> f32 {
+        settings.video(key).volume
+    }
+
+    #[test]
+    fn settings_saved_under_a_path_are_adopted_under_the_items_key() {
+        let mut settings = MediaSettings::in_memory();
+        let path: Arc<str> = Arc::from("/m/a.mp4");
+        settings.update(&path, |video| video.set_volume(0.3));
+        let key: Arc<str> = Arc::from("point:k1");
+
+        assert_eq!(settings.video(&key), VideoFileSettings::default());
+        assert!(
+            (settings.video_or_path(&key, &path).volume - volume(&settings, &path)).abs() < 1e-6,
+            "reading falls back to the path's entry"
+        );
+
+        settings.adopt(&key, &path);
+        assert!((volume(&settings, &key) - volume(&settings, &path)).abs() < 1e-6);
+        assert!(volume(&settings, &key) < 1.0);
+
+        // Later changes follow the key and leave the path's entry alone.
+        settings.update(&key, |video| video.set_volume(0.9));
+        assert!((volume(&settings, &key) - 0.9).abs() < 1e-6);
+        assert!((volume(&settings, &path) - 0.3).abs() < 0.2);
+        settings.adopt(&key, &path);
+        assert!(
+            (volume(&settings, &key) - 0.9).abs() < 1e-6,
+            "an item with settings of its own keeps them"
+        );
+    }
+
+    #[test]
+    fn an_item_without_a_key_has_nothing_to_adopt() {
+        let mut settings = MediaSettings::in_memory();
+        let path: Arc<str> = Arc::from("/m/a.mp4");
+        settings.update(&path, |video| video.set_volume(0.3));
+        settings.adopt(&path, &path);
+        assert_eq!(settings.videos.len(), 1);
     }
 }

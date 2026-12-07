@@ -1,0 +1,1041 @@
+//! The catalog options screen's sources: the ordered list the next load
+//! reads, and a form, drawn from the host's source schemas, that adds to it.
+//!
+//! Nothing here knows what a source is. The host publishes one schema per
+//! source plugin (`GET /sources/schemas`): a label and widgets, some of them
+//! shown only while a predicate over their siblings holds ([`VisibleWhen`]).
+//! The form edits a draft of the picked schema, asks the host to validate and
+//! normalise it on a background thread, and lists the entry it answers with.
+//! A local folder is the one source with a native picker, so it has its own
+//! key and sits in the same list.
+//!
+//! The form holds no connection. Keys queue [`SourcesRequest`]s that the
+//! viewer runs, and the viewer hands the answers back through the methods of
+//! [`SourcesForm`].
+
+use std::collections::{BTreeMap, VecDeque};
+
+use bevy::prelude::*;
+use spatial_api::{
+    ControlPanel, ControlValue, ControlValues, SourceEntry, SourceSchema, SourceValidateResponse,
+};
+
+use crate::hud_style::{Chassis, TextRole};
+use crate::menu_style::{
+    spawn_key_row, spawn_menu_text, spawn_small_key, well_row, KeyRow, MenuInk, MenuText,
+    SMALL_KEY_HEIGHT,
+};
+use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
+use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
+use crate::{
+    display_if, truncate_path_label, StartMenuState, Step, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
+};
+
+/// The plugin behind a plain local folder.
+pub const LOCAL_FS_PLUGIN_ID: &str = "core.local_fs";
+/// Config key of a local folder entry's path.
+pub const LOCAL_FS_PATH_KEY: &str = "path";
+/// Sources listed by name; more are counted below the list.
+pub const SOURCE_ROWS: usize = 8;
+/// Form fields the screen has room for.
+pub const SOURCE_FIELD_ROWS: usize = 8;
+const ROW_CHARS: usize = 60;
+const VALUE_CHARS: usize = 36;
+
+/// The entry for the local folder `path`.
+pub fn local_folder_entry(path: impl Into<String>) -> SourceEntry {
+    SourceEntry {
+        plugin_id: LOCAL_FS_PLUGIN_ID.to_owned(),
+        entry_id: String::new(),
+        config: ControlValues::from([(
+            LOCAL_FS_PATH_KEY.to_owned(),
+            ControlValue::Text(path.into()),
+        )]),
+    }
+}
+
+/// The folder of a local folder entry.
+pub fn local_folder_path(entry: &SourceEntry) -> Option<&str> {
+    if entry.plugin_id != LOCAL_FS_PLUGIN_ID {
+        return None;
+    }
+    match entry.config.get(LOCAL_FS_PATH_KEY)? {
+        ControlValue::Text(path) if !path.trim().is_empty() => Some(path),
+        _ => None,
+    }
+}
+
+/// What the form asks the viewer to do. The viewer runs each in the
+/// background and answers through [`SourcesForm`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourcesRequest {
+    /// The source schemas.
+    Schemas,
+    /// Whether `config` is a valid entry of `plugin_id`, and its normal form.
+    Validate {
+        plugin_id: String,
+        config: ControlValues,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SchemaState {
+    #[default]
+    NotAsked,
+    Loading,
+    Loaded,
+    Failed,
+}
+
+/// The form: schemas from the host, the draft of the one picked, and the
+/// entries the host accepted.
+#[derive(Resource, Default)]
+pub struct SourcesForm {
+    connected: bool,
+    state: SchemaState,
+    error: Option<String>,
+    /// Every schema but the local folder's, which the folder key stands for.
+    schemas: Vec<SourceSchema>,
+    selected: usize,
+    /// The editable fields of the picked schema, visible or not.
+    fields: Vec<ConfigField>,
+    /// Edits not added yet, by plugin: only the values that differ.
+    drafts: BTreeMap<String, ControlValues>,
+    editing_field: Option<usize>,
+    validating: Option<String>,
+    status: String,
+    requests: VecDeque<SourcesRequest>,
+    accepted: Vec<SourceEntry>,
+}
+
+impl SourcesForm {
+    /// Whether the viewer is talking to a host.
+    pub fn set_connected(&mut self, connected: bool) {
+        if self.connected != connected {
+            self.connected = connected;
+            if !connected {
+                self.state = SchemaState::NotAsked;
+            }
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// A request is out, or the schemas are not known yet.
+    pub fn take_requests(&mut self) -> Vec<SourcesRequest> {
+        self.requests.drain(..).collect()
+    }
+
+    /// Asks for the schemas when they are not known and a host is there.
+    pub fn request_schemas(&mut self) {
+        if self.connected && matches!(self.state, SchemaState::NotAsked | SchemaState::Failed) {
+            self.state = SchemaState::Loading;
+            self.requests.push_back(SourcesRequest::Schemas);
+        }
+    }
+
+    /// Asks again, whatever the state.
+    pub fn refresh_schemas(&mut self) {
+        if self.connected && self.state != SchemaState::Loading {
+            self.state = SchemaState::Loading;
+            self.requests.push_back(SourcesRequest::Schemas);
+        }
+    }
+
+    /// The host's schemas arrived.
+    pub fn show_schemas(&mut self, schemas: Vec<SourceSchema>) {
+        let picked = self.selected_plugin().map(str::to_owned);
+        self.schemas = schemas
+            .into_iter()
+            .filter(|schema| schema.plugin_id != LOCAL_FS_PLUGIN_ID)
+            .collect();
+        self.selected = picked
+            .and_then(|id| {
+                self.schemas
+                    .iter()
+                    .position(|schema| schema.plugin_id == id)
+            })
+            .unwrap_or(0);
+        self.state = SchemaState::Loaded;
+        self.error = None;
+        let known: Vec<&str> = self
+            .schemas
+            .iter()
+            .map(|schema| schema.plugin_id.as_str())
+            .collect();
+        self.drafts.retain(|id, _| known.contains(&id.as_str()));
+        self.editing_field = None;
+        self.refresh_fields();
+    }
+
+    /// A request failed.
+    pub fn fail(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.validating = None;
+        if self.state == SchemaState::Loading {
+            self.state = SchemaState::Failed;
+            self.error = Some(message);
+        } else {
+            self.status = message;
+        }
+    }
+
+    pub fn schemas(&self) -> &[SourceSchema] {
+        &self.schemas
+    }
+
+    /// The schema of `plugin_id`, for naming the entries of a plugin.
+    pub fn schema_of(&self, plugin_id: &str) -> Option<&SourceSchema> {
+        self.schemas
+            .iter()
+            .find(|schema| schema.plugin_id == plugin_id)
+    }
+
+    fn selected_schema(&self) -> Option<&SourceSchema> {
+        self.schemas.get(self.selected)
+    }
+
+    pub fn selected_plugin(&self) -> Option<&str> {
+        self.selected_schema()
+            .map(|schema| schema.plugin_id.as_str())
+    }
+
+    fn refresh_fields(&mut self) {
+        self.fields = self
+            .selected_schema()
+            .map(|schema| {
+                config_fields(&ControlPanel {
+                    widgets: schema.widgets.clone(),
+                    ..ControlPanel::default()
+                })
+            })
+            .unwrap_or_default();
+        self.editing_field = None;
+    }
+
+    /// Picks the schema `step` away.
+    pub fn step_type(&mut self, step: Step) {
+        if self.schemas.is_empty() || self.validating.is_some() {
+            return;
+        }
+        self.selected = match step {
+            Step::Higher => (self.selected + 1).min(self.schemas.len() - 1),
+            Step::Lower => self.selected.saturating_sub(1),
+        };
+        self.status.clear();
+        self.refresh_fields();
+    }
+
+    /// The draft's values: each field's saved value under its edit.
+    fn values(&self) -> ControlValues {
+        let plugin = self.selected_plugin().unwrap_or_default();
+        let edits = self.drafts.get(plugin);
+        self.fields
+            .iter()
+            .map(|field| {
+                let value = edits
+                    .and_then(|edits| edits.get(&field.id))
+                    .cloned()
+                    .unwrap_or_else(|| field.saved.clone());
+                (field.id.clone(), value)
+            })
+            .collect()
+    }
+
+    /// The fields to show, in order: those whose predicate holds for the
+    /// draft's other values. A field with no predicate always shows.
+    pub fn visible_fields(&self) -> Vec<ConfigField> {
+        let Some(schema) = self.selected_schema() else {
+            return Vec::new();
+        };
+        let values = self.values();
+        self.fields
+            .iter()
+            .filter(|field| {
+                schema
+                    .visible_when
+                    .get(&field.id)
+                    .is_none_or(|predicate| predicate.evaluate(&values))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn effective(&self, field: &ConfigField) -> ControlValue {
+        let plugin = self.selected_plugin().unwrap_or_default();
+        self.drafts
+            .get(plugin)
+            .and_then(|edits| edits.get(&field.id))
+            .cloned()
+            .unwrap_or_else(|| field.saved.clone())
+    }
+
+    fn set_draft(&mut self, field: &ConfigField, value: ControlValue) {
+        let Some(plugin) = self.selected_plugin().map(str::to_owned) else {
+            return;
+        };
+        let edits = self.drafts.entry(plugin.clone()).or_default();
+        if value == field.saved {
+            edits.remove(&field.id);
+        } else {
+            edits.insert(field.id.clone(), value);
+        }
+        if edits.is_empty() {
+            self.drafts.remove(&plugin);
+        }
+        self.status.clear();
+    }
+
+    /// A step key of the visible field `index`.
+    pub fn step_field(&mut self, index: usize, step: Step) {
+        let visible = self.visible_fields();
+        let Some(field) = visible.get(index).filter(|field| !field.disabled) else {
+            return;
+        };
+        let current = self.effective(field);
+        if let Some(next) = stepped(field, &current, step) {
+            self.set_draft(field, next);
+        }
+    }
+
+    /// Sets the text field `index` from what was typed.
+    pub fn set_text_field(&mut self, index: usize, text: String) {
+        let visible = self.visible_fields();
+        let Some(field) = visible
+            .get(index)
+            .filter(|field| !field.disabled && field.kind == FieldKind::Text)
+        else {
+            return;
+        };
+        self.set_draft(field, ControlValue::Text(text));
+    }
+
+    /// The draft's non-empty text fields, as they stand while being typed.
+    pub fn typing_preview(&self, index: usize) -> Option<String> {
+        let visible = self.visible_fields();
+        let field = visible.get(index)?;
+        Some(self.effective(field).as_text())
+    }
+
+    /// The Add key: sends the visible fields to the host to validate.
+    pub fn begin_add(&mut self) {
+        if !self.connected || self.validating.is_some() {
+            return;
+        }
+        let Some(plugin_id) = self.selected_plugin().map(str::to_owned) else {
+            self.status = "Pick a source type first.".to_owned();
+            return;
+        };
+        let visible = self.visible_fields();
+        let config: ControlValues = visible
+            .iter()
+            .map(|field| (field.id.clone(), self.effective(field)))
+            .collect();
+        self.status = "Checking...".to_owned();
+        self.validating = Some(plugin_id.clone());
+        self.requests
+            .push_back(SourcesRequest::Validate { plugin_id, config });
+    }
+
+    /// The host's verdict on the draft sent for `plugin_id`, with the config
+    /// that was sent. A valid one becomes an entry to list, in the host's
+    /// normal form when it gave one, and clears the text fields for the next.
+    pub fn validated(
+        &mut self,
+        plugin_id: &str,
+        sent: ControlValues,
+        response: SourceValidateResponse,
+    ) {
+        if self.validating.as_deref() != Some(plugin_id) {
+            return;
+        }
+        self.validating = None;
+        if !response.valid {
+            self.status = response
+                .error
+                .unwrap_or_else(|| "The host did not accept this source.".to_owned());
+            return;
+        }
+        self.accepted.push(SourceEntry {
+            plugin_id: plugin_id.to_owned(),
+            entry_id: String::new(),
+            config: response.normalized.unwrap_or(sent),
+        });
+        self.status = "Source added.".to_owned();
+        if let Some(edits) = self.drafts.get_mut(plugin_id) {
+            let text_ids: Vec<String> = self
+                .fields
+                .iter()
+                .filter(|field| field.kind == FieldKind::Text)
+                .map(|field| field.id.clone())
+                .collect();
+            for id in text_ids {
+                edits.remove(&id);
+            }
+            if edits.is_empty() {
+                self.drafts.remove(plugin_id);
+            }
+        }
+        self.editing_field = None;
+    }
+
+    /// Entries the host accepted since this was last called.
+    pub fn take_accepted(&mut self) -> Vec<SourceEntry> {
+        std::mem::take(&mut self.accepted)
+    }
+
+    /// The validation request out, if any.
+    pub fn validating(&self) -> bool {
+        self.validating.is_some()
+    }
+
+    /// The line under the form's keys.
+    pub fn status_line(&self) -> String {
+        if !self.connected {
+            return "Not connected to a server: only folders can be added.".to_owned();
+        }
+        match self.state {
+            SchemaState::NotAsked | SchemaState::Loading => "Loading source types...".to_owned(),
+            SchemaState::Failed => format!(
+                "Source types unavailable: {}",
+                self.error.as_deref().unwrap_or("unknown error")
+            ),
+            SchemaState::Loaded if self.schemas.is_empty() => {
+                "This server offers no other source types.".to_owned()
+            }
+            SchemaState::Loaded => self.status.clone(),
+        }
+    }
+
+    fn type_label(&self) -> String {
+        match self.selected_schema() {
+            Some(schema) => format!(
+                "{} ({}/{})",
+                schema.label,
+                self.selected + 1,
+                self.schemas.len()
+            ),
+            None => "No source types".to_owned(),
+        }
+    }
+
+    fn type_detail(&self) -> String {
+        self.selected_schema()
+            .map(|schema| schema.description.clone())
+            .unwrap_or_default()
+    }
+
+    fn field_count(&self) -> usize {
+        self.visible_fields().len().min(SOURCE_FIELD_ROWS)
+    }
+}
+
+/// How an entry is listed: its plugin's label (or id) over a line of what it
+/// holds.
+pub fn describe_source(entry: &SourceEntry, schema: Option<&SourceSchema>) -> String {
+    if let Some(path) = local_folder_path(entry) {
+        return truncate_path_label(path, ROW_CHARS);
+    }
+    let title = schema.map_or(entry.plugin_id.as_str(), |schema| schema.label.as_str());
+    let fields: Vec<ConfigField> = schema
+        .map(|schema| {
+            config_fields(&ControlPanel {
+                widgets: schema.widgets.clone(),
+                ..ControlPanel::default()
+            })
+        })
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value) in &entry.config {
+        let text = value.as_text();
+        if text.is_empty() {
+            continue;
+        }
+        let field = fields.iter().find(|field| &field.id == key);
+        let shown = match field {
+            Some(field) => field_text(field, value),
+            None => text,
+        };
+        let label = field.map_or(key.as_str(), |field| field.label.as_str());
+        let shown = if matches!(value, ControlValue::Text(_)) && parts.is_empty() {
+            truncate_path_label(&shown, ROW_CHARS)
+        } else {
+            format!("{label} {shown}")
+        };
+        parts.push(shown);
+    }
+    format!(
+        "{title}\n{}",
+        truncate_path_label(&parts.join(" | "), ROW_CHARS)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Screen
+// ---------------------------------------------------------------------------
+
+/// The sources tray: the list, and the keys that add a folder or clear.
+pub(crate) fn spawn_source_list(parent: &mut ChildSpawnerCommands) {
+    for row_index in 0..SOURCE_ROWS {
+        spawn_source_row(parent, row_index);
+    }
+    spawn_menu_text(parent, ViewerUiText::SourcesSummary, MenuInk::MUTED);
+    spawn_key_row(
+        parent,
+        &[
+            (ViewerUiButton::StartAddFolder, "Add folder"),
+            (ViewerUiButton::StartClearFolders, "Clear all sources"),
+        ],
+        KeyRow::Raised,
+    );
+}
+
+fn spawn_source_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
+    parent
+        .spawn(well_row(ViewerUiPanel::SourceRow(row_index)))
+        .with_children(|row| {
+            row.spawn((
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                Node {
+                    flex_shrink: 1.0,
+                    overflow: Overflow::clip_x(),
+                    ..default()
+                },
+                ViewerUiText::SourceRowLabel(row_index),
+            ));
+            row.spawn(Node {
+                column_gap: Val::Px(4.0),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .with_children(|keys| {
+                spawn_small_key(keys, ViewerUiButton::SourceMoveUp(row_index), "\u{2191}");
+                spawn_small_key(keys, ViewerUiButton::SourceRemove(row_index), "\u{00d7}");
+            });
+        });
+}
+
+/// The form tray: the type picker, the schema's fields and the Add key.
+pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            column_gap: Val::Px(8.0),
+            ..default()
+        })
+        .with_children(|row| {
+            spawn_menu_text(row, ViewerUiText::SourceTypeLabel, MenuInk::PRIMARY);
+            row.spawn(Node {
+                column_gap: Val::Px(4.0),
+                ..default()
+            })
+            .with_children(|keys| {
+                spawn_small_key(
+                    keys,
+                    ViewerUiButton::SourceTypeStep(Step::Lower),
+                    "\u{2212}",
+                );
+                spawn_small_key(keys, ViewerUiButton::SourceTypeStep(Step::Higher), "+");
+            });
+        });
+    spawn_menu_text(parent, ViewerUiText::SourceTypeDetail, MenuInk::MUTED);
+    for field_index in 0..SOURCE_FIELD_ROWS {
+        spawn_source_field(parent, field_index);
+    }
+    spawn_menu_text(parent, ViewerUiText::SourceFormStatus, MenuInk::SECONDARY);
+    spawn_key_row(
+        parent,
+        &[(ViewerUiButton::SourceAdd, "Add source")],
+        KeyRow::Raised,
+    );
+}
+
+fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: Val::Px(8.0),
+                ..default()
+            },
+            ViewerUiPanel::SourceField(field_index),
+        ))
+        .with_children(|row| {
+            row.spawn((
+                Text::default(),
+                MenuText::body(MenuInk::PRIMARY),
+                Node {
+                    flex_shrink: 1.0,
+                    ..default()
+                },
+                ViewerUiText::SourceFieldLabel(field_index),
+            ));
+            row.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(4.0),
+                ..default()
+            })
+            .with_children(|controls| {
+                controls
+                    .spawn((
+                        Button,
+                        Node {
+                            min_width: Val::Px(180.0),
+                            min_height: Val::Px(SMALL_KEY_HEIGHT),
+                            padding: UiRect::horizontal(Val::Px(10.0)),
+                            align_items: AlignItems::Center,
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        Chassis::well(),
+                        ViewerUiButton::SourceFieldEdit(field_index),
+                        TextEntryBox(TextEntryTarget::SourceField),
+                    ))
+                    .with_child((
+                        Text::default(),
+                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                        ViewerUiText::SourceFieldValue(field_index),
+                    ));
+                spawn_small_key(
+                    controls,
+                    ViewerUiButton::SourceFieldStep(field_index, Step::Lower),
+                    "\u{2212}",
+                );
+                spawn_small_key(
+                    controls,
+                    ViewerUiButton::SourceFieldStep(field_index, Step::Higher),
+                    "+",
+                );
+            });
+        });
+}
+
+/// Carries the draft and the list through a click on a source key.
+pub(crate) fn handle_source_press(
+    button: &ViewerUiButton,
+    start_menu: &mut StartMenuState,
+    form: &mut SourcesForm,
+    text_entry: &mut TextEntry,
+) {
+    match *button {
+        ViewerUiButton::SourceRemove(index) => start_menu.remove_source(index),
+        ViewerUiButton::SourceMoveUp(index) => start_menu.move_source_up(index),
+        ViewerUiButton::SourceTypeStep(step) => form.step_type(step),
+        ViewerUiButton::SourceFieldStep(index, step) => {
+            let is_text = form
+                .visible_fields()
+                .get(index)
+                .is_some_and(|field| field.kind == FieldKind::Text);
+            if is_text {
+                begin_text_edit(form, text_entry, index);
+            } else {
+                form.step_field(index, step);
+            }
+        }
+        ViewerUiButton::SourceFieldEdit(index) => begin_text_edit(form, text_entry, index),
+        ViewerUiButton::SourceAdd => form.begin_add(),
+        _ => {}
+    }
+}
+
+fn begin_text_edit(form: &mut SourcesForm, text_entry: &mut TextEntry, index: usize) {
+    let visible = form.visible_fields();
+    let Some(field) = visible
+        .get(index)
+        .filter(|field| field.kind == FieldKind::Text && !field.disabled)
+    else {
+        return;
+    };
+    let current = form.effective(field).as_text();
+    form.editing_field = Some(index);
+    text_entry.begin(TextEntryTarget::SourceField, &current);
+}
+
+/// Carries what is typed into a field over to the draft as it is typed, so
+/// the text survives the click on Add that ends the edit, and takes entries
+/// the host accepted into the list.
+pub fn apply_source_typing(
+    text_entry: Res<TextEntry>,
+    mut form: ResMut<SourcesForm>,
+    mut start_menu: ResMut<StartMenuState>,
+) {
+    if let (Some(index), Some(typed)) = (
+        form.editing_field,
+        text_entry.text(TextEntryTarget::SourceField),
+    ) {
+        if form.typing_preview(index).as_deref() != Some(typed) {
+            form.set_text_field(index, typed.to_owned());
+        }
+    }
+    for entry in form.take_accepted() {
+        if !start_menu.add_source(entry) {
+            form.status = "That source is already listed.".to_owned();
+        }
+    }
+}
+
+/// An Enter in a field ends its edit.
+pub(crate) fn finish_source_edit(form: &mut SourcesForm, text_entry: &mut TextEntry) {
+    if let Some(typed) = text_entry.take_submitted(TextEntryTarget::SourceField) {
+        if let Some(index) = form.editing_field.take() {
+            form.set_text_field(index, typed);
+        }
+    }
+}
+
+/// The form's text for `text_kind`, or `None` for text it does not own.
+pub(crate) fn source_form_text(
+    text_kind: ViewerUiText,
+    start_menu: &StartMenuState,
+    form: &SourcesForm,
+    text_entry: &TextEntry,
+) -> Option<String> {
+    Some(match text_kind {
+        ViewerUiText::SourcesSummary => {
+            let count = start_menu.sources.len();
+            if count == 0 {
+                "No sources selected".to_owned()
+            } else if count > SOURCE_ROWS {
+                format!("+{} more sources", count - SOURCE_ROWS)
+            } else {
+                String::new()
+            }
+        }
+        ViewerUiText::SourceRowLabel(index) => start_menu
+            .sources
+            .get(index)
+            .map(|entry| describe_source(entry, form.schema_of(&entry.plugin_id)))
+            .unwrap_or_default(),
+        ViewerUiText::SourceTypeLabel => form.type_label(),
+        ViewerUiText::SourceTypeDetail => truncate_path_label(&form.type_detail(), 80),
+        ViewerUiText::SourceFormStatus => form.status_line(),
+        ViewerUiText::SourceFieldLabel(index) => form
+            .visible_fields()
+            .get(index)
+            .map(|field| field.label.clone())
+            .unwrap_or_default(),
+        ViewerUiText::SourceFieldValue(index) => {
+            let visible = form.visible_fields();
+            match visible.get(index) {
+                Some(field) if form.editing_field == Some(index) => {
+                    match text_entry.text(TextEntryTarget::SourceField) {
+                        Some(typed) => {
+                            format!("{}|", truncate_path_label(typed, VALUE_CHARS))
+                        }
+                        None => truncate_path_label(
+                            &field_text(field, &form.effective(field)),
+                            VALUE_CHARS,
+                        ),
+                    }
+                }
+                Some(field) => {
+                    let text = field_text(field, &form.effective(field));
+                    if text.is_empty() && field.kind == FieldKind::Text {
+                        "Click, then type or paste".to_owned()
+                    } else {
+                        truncate_path_label(&text, VALUE_CHARS)
+                    }
+                }
+                None => String::new(),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Shows the rows with a source to list and the fields that are visible.
+pub(crate) fn source_form_panel_display(
+    panel: ViewerUiPanel,
+    start_menu: &StartMenuState,
+    form: &SourcesForm,
+) -> Option<Display> {
+    match panel {
+        ViewerUiPanel::SourceRow(index) => Some(display_if(index < start_menu.sources.len())),
+        ViewerUiPanel::SourceField(index) => Some(display_if(index < form.field_count())),
+        _ => None,
+    }
+}
+
+/// Whether a source key takes presses now.
+pub(crate) fn source_key_enabled(
+    button: &ViewerUiButton,
+    start_menu: &StartMenuState,
+    form: &SourcesForm,
+) -> Option<bool> {
+    Some(match *button {
+        ViewerUiButton::SourceRemove(_) | ViewerUiButton::SourceMoveUp(_) => {
+            !start_menu.picking_folder
+        }
+        ViewerUiButton::SourceTypeStep(_) => form.schemas.len() > 1 && !form.validating(),
+        ViewerUiButton::SourceFieldStep(index, _) | ViewerUiButton::SourceFieldEdit(index) => form
+            .visible_fields()
+            .get(index)
+            .is_some_and(|field| !field.disabled),
+        ViewerUiButton::SourceAdd => {
+            form.connected && !form.schemas.is_empty() && !form.validating()
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spatial_api::{ControlWidget, VisibleWhen};
+
+    fn text_widget(id: &str, label: &str, value: &str) -> ControlWidget {
+        serde_json::from_value(serde_json::json!({
+            "kind": "text", "id": id, "label": label, "value": value
+        }))
+        .expect("text widget")
+    }
+
+    fn number_widget(id: &str, label: &str, value: f64) -> ControlWidget {
+        serde_json::from_value(serde_json::json!({
+            "kind": "slider", "id": id, "label": label, "value": value,
+            "minimum": 1.0, "maximum": 100.0, "step": 1.0
+        }))
+        .expect("slider widget")
+    }
+
+    fn url_schema() -> SourceSchema {
+        SourceSchema {
+            plugin_id: "builtin:url-catalog".to_owned(),
+            alias: "url".to_owned(),
+            label: "Web page".to_owned(),
+            description: "Media from a web page.".to_owned(),
+            widgets: vec![
+                text_widget("url", "Address", ""),
+                number_widget("first_page", "First page", 1.0),
+                number_widget("page_limit", "Most pages", 20.0),
+                number_widget("search_depth", "Link depth", 0.0),
+            ],
+            visible_when: BTreeMap::from([
+                (
+                    "first_page".to_owned(),
+                    VisibleWhen::Contains {
+                        field: "url".to_owned(),
+                        value: "*".to_owned(),
+                    },
+                ),
+                (
+                    "page_limit".to_owned(),
+                    VisibleWhen::Contains {
+                        field: "url".to_owned(),
+                        value: "*".to_owned(),
+                    },
+                ),
+            ]),
+            uses_browser_cookies: false,
+        }
+    }
+
+    fn local_schema() -> SourceSchema {
+        SourceSchema {
+            plugin_id: LOCAL_FS_PLUGIN_ID.to_owned(),
+            alias: "fs".to_owned(),
+            label: "Folder".to_owned(),
+            description: String::new(),
+            widgets: vec![text_widget("path", "Folder", "")],
+            visible_when: BTreeMap::new(),
+            uses_browser_cookies: false,
+        }
+    }
+
+    fn ready_form() -> SourcesForm {
+        let mut form = SourcesForm::default();
+        form.set_connected(true);
+        form.request_schemas();
+        form.take_requests();
+        form.show_schemas(vec![local_schema(), url_schema()]);
+        form
+    }
+
+    fn visible_ids(form: &SourcesForm) -> Vec<String> {
+        form.visible_fields()
+            .into_iter()
+            .map(|field| field.id)
+            .collect()
+    }
+
+    #[test]
+    fn paging_fields_show_only_once_the_address_has_a_star() {
+        let mut form = ready_form();
+        assert_eq!(visible_ids(&form), ["url", "search_depth"]);
+        form.set_text_field(0, "https://example.com/gallery".to_owned());
+        assert_eq!(visible_ids(&form), ["url", "search_depth"]);
+        form.set_text_field(0, "https://example.com/gallery/*".to_owned());
+        assert_eq!(
+            visible_ids(&form),
+            ["url", "first_page", "page_limit", "search_depth"]
+        );
+        form.set_text_field(0, "https://example.com/gallery".to_owned());
+        assert_eq!(visible_ids(&form), ["url", "search_depth"]);
+    }
+
+    #[test]
+    fn the_local_folder_schema_is_left_to_the_folder_key() {
+        let form = ready_form();
+        assert_eq!(form.schemas().len(), 1);
+        assert_eq!(form.selected_plugin(), Some("builtin:url-catalog"));
+    }
+
+    #[test]
+    fn schemas_are_asked_for_once_per_connection() {
+        let mut form = SourcesForm::default();
+        form.request_schemas();
+        assert!(form.take_requests().is_empty(), "nothing to ask offline");
+        form.set_connected(true);
+        form.request_schemas();
+        form.request_schemas();
+        assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
+        form.fail("down");
+        assert!(form.status_line().contains("down"));
+        form.request_schemas();
+        assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
+    }
+
+    #[test]
+    fn adding_sends_only_the_visible_fields_and_lists_what_the_host_normalised() {
+        let mut form = ready_form();
+        form.set_text_field(0, "example.com/g".to_owned());
+        form.begin_add();
+        let requests = form.take_requests();
+        let [SourcesRequest::Validate { plugin_id, config }] = requests.as_slice() else {
+            panic!("one validation");
+        };
+        assert_eq!(plugin_id, "builtin:url-catalog");
+        assert!(config.contains_key("url") && config.contains_key("search_depth"));
+        assert!(
+            !config.contains_key("first_page"),
+            "hidden fields are not sent"
+        );
+        assert!(form.validating());
+
+        // Asking again while the check runs does nothing.
+        form.begin_add();
+        assert!(form.take_requests().is_empty());
+
+        let normalised = ControlValues::from([(
+            "url".to_owned(),
+            ControlValue::Text("https://example.com/g".to_owned()),
+        )]);
+        form.validated(
+            "builtin:url-catalog",
+            config.clone(),
+            SourceValidateResponse {
+                valid: true,
+                normalized: Some(normalised.clone()),
+                error: None,
+            },
+        );
+        let accepted = form.take_accepted();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].config, normalised);
+        assert_eq!(
+            form.typing_preview(0).as_deref(),
+            Some(""),
+            "the address is cleared for the next one"
+        );
+    }
+
+    #[test]
+    fn a_rejected_draft_shows_the_hosts_reason_and_lists_nothing() {
+        let mut form = ready_form();
+        form.begin_add();
+        form.take_requests();
+        form.validated(
+            "builtin:url-catalog",
+            ControlValues::new(),
+            SourceValidateResponse {
+                valid: false,
+                normalized: None,
+                error: Some("Enter an address.".to_owned()),
+            },
+        );
+        assert!(form.take_accepted().is_empty());
+        assert_eq!(form.status_line(), "Enter an address.");
+        assert!(!form.validating());
+    }
+
+    #[test]
+    fn a_verdict_for_a_source_no_longer_awaited_is_ignored() {
+        let mut form = ready_form();
+        form.validated(
+            "builtin:url-catalog",
+            ControlValues::new(),
+            SourceValidateResponse {
+                valid: true,
+                normalized: None,
+                error: None,
+            },
+        );
+        assert!(form.take_accepted().is_empty());
+    }
+
+    #[test]
+    fn number_fields_step_within_their_range() {
+        let mut form = ready_form();
+        form.set_text_field(0, "https://example.com/*".to_owned());
+        // `first_page` is visible field 1.
+        form.step_field(1, Step::Higher);
+        assert_eq!(
+            form.values().get("first_page"),
+            Some(&ControlValue::Number(2.0))
+        );
+        for _ in 0..10 {
+            form.step_field(1, Step::Lower);
+        }
+        assert_eq!(
+            form.values().get("first_page"),
+            Some(&ControlValue::Number(1.0))
+        );
+    }
+
+    #[test]
+    fn entries_are_listed_by_what_they_hold() {
+        let schema = url_schema();
+        let entry = SourceEntry {
+            plugin_id: schema.plugin_id.clone(),
+            entry_id: String::new(),
+            config: ControlValues::from([
+                (
+                    "url".to_owned(),
+                    ControlValue::Text("https://example.com/*".to_owned()),
+                ),
+                ("page_limit".to_owned(), ControlValue::Number(20.0)),
+            ]),
+        };
+        let described = describe_source(&entry, Some(&schema));
+        assert!(described.starts_with("Web page\n"));
+        assert!(described.contains("https://example.com/*"));
+        assert!(described.contains("Most pages"));
+        assert_eq!(
+            describe_source(&local_folder_entry("/data/one"), None),
+            "/data/one"
+        );
+        assert!(describe_source(&entry, None).starts_with("builtin:url-catalog\n"));
+    }
+
+    #[test]
+    fn local_folder_entries_round_trip() {
+        let entry = local_folder_entry("/data/one");
+        assert_eq!(local_folder_path(&entry), Some("/data/one"));
+        assert_eq!(
+            local_folder_path(&SourceEntry {
+                plugin_id: "other".to_owned(),
+                ..entry
+            }),
+            None
+        );
+    }
+}

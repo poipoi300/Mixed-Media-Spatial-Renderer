@@ -12,9 +12,9 @@ use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
-/// Enough for any name or filter; URLs get [`MAX_URL_CHARS`].
+/// Enough for any name or filter; addresses get [`MAX_LONG_CHARS`].
 const MAX_CHARS: usize = 80;
-const MAX_URL_CHARS: usize = 2048;
+const MAX_LONG_CHARS: usize = 2048;
 const PROMPT_WIDTH: f32 = 360.0;
 const PROMPT_Z_INDEX: i32 = 90;
 
@@ -30,10 +30,9 @@ pub enum TextEntryTarget {
     /// The controls sheet's filter. The text applies as it is typed; Enter
     /// ends the edit.
     ControlsFilter,
-    /// A URL catalog's address on the catalog options screen. The text
-    /// applies as it is typed; Enter submits it, adding the catalog, and
-    /// ends the edit.
-    CatalogUrl,
+    /// A text field of the source form on the catalog options screen. The
+    /// text applies as it is typed; Enter hands it over and ends the edit.
+    SourceField,
     /// A text setting in a plugin's settings form. Enter hands the text
     /// over and ends the edit.
     PluginField,
@@ -42,7 +41,7 @@ pub enum TextEntryTarget {
 impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
-            Self::FolderName | Self::ControlsFilter | Self::CatalogUrl | Self::PluginField => true,
+            Self::FolderName | Self::ControlsFilter | Self::SourceField | Self::PluginField => true,
             Self::Search => false,
         }
     }
@@ -50,14 +49,14 @@ impl TextEntryTarget {
     /// Enter hands the text over, rather than only ending the edit.
     fn submits(self) -> bool {
         match self {
-            Self::FolderName | Self::Search | Self::CatalogUrl | Self::PluginField => true,
+            Self::FolderName | Self::Search | Self::SourceField | Self::PluginField => true,
             Self::ControlsFilter => false,
         }
     }
 
     fn max_chars(self) -> usize {
         match self {
-            Self::CatalogUrl => MAX_URL_CHARS,
+            Self::SourceField => MAX_LONG_CHARS,
             Self::FolderName | Self::Search | Self::ControlsFilter | Self::PluginField => MAX_CHARS,
         }
     }
@@ -362,16 +361,18 @@ mod tests {
     fn a_pasted_url_keeps_its_length_and_only_its_first_line() {
         let mut entry = TextEntry::default();
         let long_url = format!("https://example.com/{}", "a".repeat(200));
-        entry.begin(TextEntryTarget::CatalogUrl, "");
+        entry.begin(TextEntryTarget::SourceField, "");
         entry.paste(&format!("  {long_url}\nsecond line"));
         assert_eq!(
-            entry.text(TextEntryTarget::CatalogUrl),
+            entry.text(TextEntryTarget::SourceField),
             Some(long_url.as_str())
         );
         entry.submit();
         assert!(!entry.is_active());
         assert_eq!(
-            entry.take_submitted(TextEntryTarget::CatalogUrl).as_deref(),
+            entry
+                .take_submitted(TextEntryTarget::SourceField)
+                .as_deref(),
             Some(long_url.as_str())
         );
 

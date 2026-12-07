@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
-use spatial_api::{CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, UrlCatalog};
+use spatial_api::{CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, SourceEntry};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
@@ -39,7 +39,6 @@ use spatial_viewer_ui::{
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
 use crate::axis_gizmo::AxisGizmoLabels;
-use crate::catalog_session::{save_last_catalog_roots, save_last_url_catalogs};
 use crate::folders::{
     lay_out_points, BillboardGrowth, BillboardMotion, FolderLayoutInput, FolderScene,
     FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
@@ -51,6 +50,7 @@ use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState
 use crate::point_cloud::{PointCloud, PointCloudLayout, PointCloudPoint, ViewBounds};
 use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
+use crate::sources_store::{assign_entry_ids, legacy_url_catalogs, local_roots, save_last_sources};
 use crate::{
     axis_label, billboard_axis_labels, drop_in_background, initial_camera_distance,
     navigation_speed, place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
@@ -167,13 +167,13 @@ pub(crate) struct CatalogLoadTask {
     /// What the user arranged by hand since this load began, laid out over
     /// every later snapshot of it and every folder change.
     arrangement: Arc<Mutex<ManualArrangement>>,
-    /// The URL catalogs the current catalog was loaded with. Control changes
-    /// send these rather than the screen's list: only a load fetches, so a
-    /// catalog added since has nothing to show until the next one.
-    loaded_url_catalogs: Vec<UrlCatalog>,
-    /// Set while a catalog load runs, to remember its URL catalogs for the
-    /// next launch once it completes.
-    url_catalogs_to_remember: Option<Vec<UrlCatalog>>,
+    /// The sources the current catalog was loaded with. Control changes send
+    /// these rather than the screen's list: only a load fetches, so a source
+    /// added since has nothing to show until the next one.
+    loaded_sources: Vec<SourceEntry>,
+    /// Set while a catalog load runs, to remember its sources for the next
+    /// launch once it completes.
+    sources_to_remember: Option<Vec<SourceEntry>>,
     /// Shared with the running catalog load's stream thread.
     stream: Option<Arc<CatalogStreamControl>>,
 }
@@ -223,7 +223,18 @@ impl CatalogLoadTask {
             self.pending_submit.take().map(|submit| submit.seq),
         ];
         self.abandoned_submit = dropped.into_iter().fold(self.abandoned_submit, Option::max);
-        self.url_catalogs_to_remember = None;
+        self.sources_to_remember = None;
+    }
+
+    /// Remembers the sources of the load being started, once it succeeds.
+    pub(crate) fn remember_sources_on_success(&mut self, sources: Vec<SourceEntry>) {
+        self.sources_to_remember = Some(sources);
+    }
+
+    /// The sources to remember for the next launch, once, when the load that
+    /// named them has succeeded.
+    pub(crate) fn take_sources_to_remember(&mut self) -> Option<Vec<SourceEntry>> {
+        self.sources_to_remember.take()
     }
 
     /// No load or relayout is in flight.
@@ -320,8 +331,7 @@ pub(crate) struct LastPickedFolder(pub Option<String>);
 /// `restore_last_catalog` on the first frame to kick off the initial load.
 #[derive(Resource, Default)]
 pub(crate) struct RestoredCatalog {
-    pub roots: Vec<String>,
-    pub url_catalogs: Vec<UrlCatalog>,
+    pub sources: Vec<SourceEntry>,
     pub rootless_started: bool,
 }
 
@@ -397,14 +407,11 @@ pub(crate) fn restore_last_catalog(
         }
         return;
     }
-    if restored.roots.is_empty() && restored.url_catalogs.is_empty() {
+    if restored.sources.is_empty() {
         return;
     }
-    for root in std::mem::take(&mut restored.roots) {
-        start_menu.add_root(root);
-    }
-    for catalog in std::mem::take(&mut restored.url_catalogs) {
-        start_menu.add_url_catalog(catalog);
+    for entry in std::mem::take(&mut restored.sources) {
+        start_menu.add_source(entry);
     }
     start_menu.request_load();
     // Show the catalog screen while the restore runs so the status line and
@@ -442,13 +449,8 @@ pub(crate) fn handle_start_menu_requests(
     }
 
     if start_menu.take_clear_request() {
-        start_menu.roots.clear();
-        start_menu.set_status("Folder selection cleared.");
-    }
-
-    if let Some(index) = start_menu.take_remove_request() {
-        start_menu.remove_root(index);
-        start_menu.set_status("Folder removed.");
+        start_menu.sources.clear();
+        start_menu.set_status("Sources cleared.");
     }
 
     let pick_slot = folder_pick_task.0.get_mut().expect("folder pick task lock");
@@ -457,7 +459,7 @@ pub(crate) fn handle_start_menu_requests(
         let initial_directory = last_folder
             .0
             .clone()
-            .or_else(|| start_menu.roots.last().cloned());
+            .or_else(|| local_roots(&start_menu.sources).last().cloned());
         let wake_proxy = proxy.as_deref().map(|proxy| (**proxy).clone());
         // The native dialog blocks until dismissed, so it runs on its own
         // thread and reports back through the channel.
@@ -476,9 +478,10 @@ pub(crate) fn handle_start_menu_requests(
         return;
     }
     if !start_menu.has_sources() {
-        start_menu.set_status("Add a folder or a URL catalog first.");
+        start_menu.set_status("Add a source first.");
         return;
     }
+    assign_entry_ids(&mut start_menu.sources);
     // Loading again replaces a load still running, and whatever else is
     // in flight: the new load lays everything out afresh.
     catalog_load_task.stop();
@@ -492,11 +495,11 @@ pub(crate) fn handle_start_menu_requests(
     let submitted_values = controls.submitted_values();
     let request = scene
         .projection_request()
-        .with_roots(start_menu.roots.clone())
-        .with_url_catalogs(start_menu.url_catalogs.clone())
+        .with_sources(start_menu.sources.clone())
         .with_controls(submitted_values.clone(), None);
     if let Some(session) = session.as_deref_mut() {
         session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
+        catalog_load_task.remember_sources_on_success(start_menu.sources.clone());
         start_menu.loading = true;
         start_menu.set_status("Connecting to session...");
         return;
@@ -507,8 +510,8 @@ pub(crate) fn handle_start_menu_requests(
     folder_view.reset();
     arrangements.switch_view(
         ArrangementStore::view_key(
-            &start_menu.roots,
-            &start_menu.url_catalogs,
+            &local_roots(&start_menu.sources),
+            &legacy_url_catalogs(&start_menu.sources),
             &submitted_values,
         ),
         &mut catalog_load_task.arrangement(),
@@ -585,15 +588,12 @@ pub(crate) fn handle_start_menu_requests(
     catalog_load_task.first_snapshot = true;
     catalog_load_task.catalog = true;
     catalog_load_task.pending_submit = None;
-    catalog_load_task.loaded_url_catalogs = start_menu.url_catalogs.clone();
-    catalog_load_task.url_catalogs_to_remember = Some(start_menu.url_catalogs.clone());
+    catalog_load_task.loaded_sources = start_menu.sources.clone();
+    catalog_load_task.sources_to_remember = Some(start_menu.sources.clone());
     start_menu.loading = true;
-    let status = match start_menu.url_catalogs.len() {
-        0 => "Loading catalog...".to_owned(),
-        count => format!(
-            "Loading catalog; fetching {count} URL catalog{} can take minutes...",
-            if count == 1 { "" } else { "s" }
-        ),
+    let status = match start_menu.sources.len() {
+        0 | 1 => "Loading catalog...".to_owned(),
+        count => format!("Loading catalog from {count} sources; fetching can take minutes..."),
     };
     start_menu.set_status(status);
 }
@@ -730,7 +730,6 @@ pub(crate) fn poll_catalog_load_task(
                 !projection_preserves_billboards(&scene.projection, &loaded.projection)
             };
             let complete = loaded.complete;
-            let roots = loaded.roots.clone();
             catalog_load_task
                 .arrangement()
                 .index_points(&loaded.projection, false);
@@ -763,14 +762,9 @@ pub(crate) fn poll_catalog_load_task(
                 complete,
             ));
             if complete && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
-                if let Some(roots) = roots {
-                    if let Err(error) = save_last_catalog_roots(&roots) {
-                        eprintln!("Failed to remember catalog roots: {error}");
-                    }
-                }
-                if let Some(url_catalogs) = catalog_load_task.url_catalogs_to_remember.take() {
-                    if let Err(error) = save_last_url_catalogs(&url_catalogs) {
-                        eprintln!("Failed to remember URL catalogs: {error}");
+                if let Some(sources) = catalog_load_task.sources_to_remember.take() {
+                    if let Err(error) = save_last_sources(&sources) {
+                        eprintln!("Failed to remember sources: {error}");
                     }
                 }
             }
@@ -786,7 +780,7 @@ pub(crate) fn poll_catalog_load_task(
                 .receiver
                 .get_mut()
                 .expect("catalog load task lock") = None;
-            catalog_load_task.url_catalogs_to_remember = None;
+            catalog_load_task.sources_to_remember = None;
             catalog_load_task.stream = None;
             menu.start_menu.loading = false;
             match catalog_load_task.answering_submit.take() {
@@ -882,12 +876,20 @@ pub(crate) fn stabilize_streamed_projection_positions(
     stable_positions: &mut StablePositions,
 ) {
     for point in &mut projection.points {
-        let identity = StreamPointIdentity::of(point);
-        if point.group.is_some() || point.status != PointStatus::Ready || point.mutable_position {
-            stable_positions.remove(&identity);
-        } else {
-            point.position = *stable_positions.entry(identity).or_insert(point.position);
-        }
+        stabilize_streamed_point(point, stable_positions);
+    }
+}
+
+/// [`stabilize_streamed_projection_positions`] for one point.
+pub(crate) fn stabilize_streamed_point(
+    point: &mut spatial_api::ProjectionPoint,
+    stable_positions: &mut StablePositions,
+) {
+    let identity = StreamPointIdentity::of(point);
+    if point.group.is_some() || point.status != PointStatus::Ready || point.mutable_position {
+        stable_positions.remove(&identity);
+    } else {
+        point.position = *stable_positions.entry(identity).or_insert(point.position);
     }
 }
 
@@ -1108,7 +1110,6 @@ pub(crate) fn apply_control_submit_requests(
     mut controls: ResMut<ControlPanelState>,
     mut folder_view: ResMut<FolderViewState>,
     scene: Res<ExplorerScene>,
-    start_menu: Res<StartMenuState>,
     mut task: ResMut<CatalogLoadTask>,
     mut arrangements: ResMut<ArrangementStore>,
     mut session: Option<ResMut<SessionStreamTask>>,
@@ -1141,15 +1142,18 @@ pub(crate) fn apply_control_submit_requests(
     // A new projection starts from the origin, arranged as the user left
     // this view; folders that keep their key under it stay open.
     arrangements.switch_view(
-        ArrangementStore::view_key(&start_menu.roots, &task.loaded_url_catalogs, &submit.values),
+        ArrangementStore::view_key(
+            &local_roots(&task.loaded_sources),
+            &legacy_url_catalogs(&task.loaded_sources),
+            &submit.values,
+        ),
         &mut task.arrangement(),
         &scene.projection,
         scene.folders.origin,
     );
     let request = scene
         .projection_request()
-        .with_roots(start_menu.roots.clone())
-        .with_url_catalogs(task.loaded_url_catalogs.clone())
+        .with_sources(task.loaded_sources.clone())
         .with_controls(submit.values, submit.activated);
     let client = scene.client.clone();
     let input = folder_view.layout_input(
@@ -1751,7 +1755,7 @@ pub(crate) mod tests {
         let stream = Arc::new(CatalogStreamControl::default());
         let mut task = CatalogLoadTask {
             receiver: Mutex::new(Some(receiver)),
-            url_catalogs_to_remember: Some(Vec::new()),
+            sources_to_remember: Some(Vec::new()),
             stream: Some(stream.clone()),
             ..CatalogLoadTask::default()
         };
@@ -1767,7 +1771,7 @@ pub(crate) mod tests {
         assert!(stream.stopped());
         assert!(task.is_idle());
         assert!(task.stream.is_none());
-        assert!(task.url_catalogs_to_remember.is_none());
+        assert!(task.sources_to_remember.is_none());
     }
 
     #[test]
@@ -2012,7 +2016,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn billboard_stats_exclude_non_decodable_markers() {
+    fn billboard_stats_count_kind_tiles_and_exclude_query_markers() {
         let (mut app, _camera, sender) = catalog_app();
         let mut snapshot = test_snapshot(
             &[(0, [0.0; 3]), (1, [1.0, 0.0, 0.0]), (2, [2.0, 0.0, 0.0])],
@@ -2034,8 +2038,10 @@ pub(crate) mod tests {
         ));
         app.update();
         let stats = app.world().resource::<BillboardStats>();
-        assert_eq!(stats.entity_count, 1);
-        assert_eq!(stats.pending, 1);
+        // The picture, and the item with no file, which is drawn as a tile;
+        // the query marker is neither.
+        assert_eq!(stats.entity_count, 2);
+        assert_eq!(stats.pending, 2);
     }
 
     #[test]
@@ -2266,7 +2272,7 @@ pub(crate) mod tests {
             .unwrap();
         app.update();
         assert_eq!(
-            app.world().resource::<StartMenuState>().roots,
+            crate::sources_store::local_roots(&app.world().resource::<StartMenuState>().sources),
             vec!["/media/catalog"]
         );
         assert_eq!(

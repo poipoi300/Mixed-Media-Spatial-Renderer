@@ -236,6 +236,95 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
 }
 
 #[test]
+fn a_capability_only_delta_updates_the_points_in_place_and_lays_nothing_out_again() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        snapshot(
+            1,
+            1,
+            &[(1, [0.0; 3]), (2, [1.0, 0.0, 0.0]), (3, [2.0, 0.0, 0.0])],
+        ),
+    );
+    app.update();
+    let generation = |app: &App| app.world().resource::<ExplorerScene>().folder_generation;
+    let before = generation(&app);
+
+    let upsert_of = |caps: Vec<u16>, media_rev: u64| {
+        let CatalogStreamEvent::Snapshot { mut projection, .. } =
+            snapshot(1, 1, &[(2, [1.0, 0.0, 0.0])])
+        else {
+            unreachable!()
+        };
+        let mut point = projection.points.remove(0);
+        point.caps = caps;
+        point.media_rev = media_rev;
+        point
+    };
+    let mut caps_only = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut caps_only {
+        upserts.push(upsert_of(vec![4, 5], 0));
+    }
+    send(&stream, caps_only);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(
+        generation(&app),
+        before,
+        "no new layout for a capability change"
+    );
+    assert_eq!(scene.projection.points.len(), 3);
+    assert_eq!(
+        scene
+            .projection
+            .points
+            .iter()
+            .find(|point| point.point_key.as_deref() == Some("key-2"))
+            .map(|point| point.caps.clone()),
+        Some(vec![4, 5])
+    );
+    assert_eq!(scene.image_points.len(), 3);
+
+    // A new media revision is a change to what is drawn.
+    let mut revised = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut revised {
+        upserts.push(upsert_of(vec![4, 5], 1));
+    }
+    send(&stream, revised);
+    app.update();
+    assert!(generation(&app) > before);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.projection.points.len(), 3);
+    assert_eq!(
+        scene
+            .image_points
+            .iter()
+            .find(|point| point.point_key.as_deref() == Some("key-2"))
+            .map(|point| point.media_rev),
+        Some(1)
+    );
+
+    // An identical upsert changes nothing at all.
+    let settled = generation(&app);
+    let mut same = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut same {
+        upserts.push(upsert_of(vec![4, 5], 1));
+    }
+    send(&stream, same);
+    app.update();
+    assert_eq!(generation(&app), settled);
+    assert_eq!(
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .len(),
+        3
+    );
+}
+
+#[test]
 fn coordinate_revision_releases_pins_and_deltas_require_all_fences() {
     let mut app = session_app();
     let stream = install_test_stream(&mut app);

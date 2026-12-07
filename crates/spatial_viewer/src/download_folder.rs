@@ -1,99 +1,24 @@
-//! Media the catalog server fetched from the web: which billboards it is
-//! (some of them videos that stream), and saving copies of it, which a
-//! billboard's menu offers as "Download".
+//! Where saved copies go: the folder the settings screen chooses, which
+//! the viewer hands to an action that saves something, and tells effects
+//! they may act inside. Also keeps what the catalog says about each path's
+//! media (its key, revision and whether it streams) current for the probes.
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
-use spatial_api::{SpatialApiClient, WebMedia};
+use spatial_api::ProjectionPoint;
 use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 
-use crate::background_work::CompletedWork;
 use crate::catalog_load::{pick_folder_dialog, FolderPickOutcome};
-use crate::media_probe::MediaProbes;
+use crate::media_probe::{MediaProbes, ProbedMedia};
 use crate::ExplorerScene;
 
-/// Where downloads go under the user's Downloads folder; the server adds a
-/// folder per site inside it.
+/// Where downloads go under the user's Downloads folder; the plugin that
+/// saves adds a folder per site inside it.
 const DOWNLOADS_SUBFOLDER: &str = "URL catalogs";
-
-/// The scene's web media by path, rebuilt whenever a new catalog layout
-/// lands.
-#[derive(Resource, Default)]
-pub(crate) struct WebMediaIndex {
-    folder_generation: Option<u64>,
-    by_path: HashMap<PathBuf, WebMedia>,
-}
-
-impl WebMediaIndex {
-    pub(crate) fn get(&self, path: &Path) -> Option<&WebMedia> {
-        self.by_path.get(path)
-    }
-}
-
-/// How saving one billboard's media went.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DownloadState {
-    Running,
-    Saved(PathBuf),
-    Failed(String),
-}
-
-/// Downloads by the path of the billboard they were started from.
-#[derive(Resource, Default)]
-pub(crate) struct MediaDownloads {
-    states: HashMap<PathBuf, DownloadState>,
-    completed: CompletedWork<(PathBuf, Result<PathBuf, String>)>,
-}
-
-impl MediaDownloads {
-    pub(crate) fn state(&self, path: &Path) -> Option<&DownloadState> {
-        self.states.get(path)
-    }
-
-    /// Asks the server to save the media at `path` into `directory` (the
-    /// catalog cache for `None`), unless that is already under way. A
-    /// download can run for as long as a whole video takes, so it gets a
-    /// thread of its own rather than a decode worker.
-    pub(crate) fn start(
-        &mut self,
-        client: SpatialApiClient,
-        path: PathBuf,
-        directory: Option<PathBuf>,
-    ) {
-        if self.states.get(&path) == Some(&DownloadState::Running) {
-            return;
-        }
-        self.states.insert(path.clone(), DownloadState::Running);
-        let completed = self.completed.clone();
-        std::thread::spawn(move || {
-            let directory = directory.map(|directory| directory.to_string_lossy().into_owned());
-            let result = client
-                .media_download(&path.to_string_lossy(), directory.as_deref())
-                .map(|download| PathBuf::from(download.saved_path));
-            completed.push((path, result));
-        });
-    }
-
-    fn receive(&mut self) {
-        for (path, result) in self.completed.drain() {
-            let state = match result {
-                Ok(saved) => {
-                    println!("Downloaded {} to {}", path.display(), saved.display());
-                    DownloadState::Saved(saved)
-                }
-                Err(error) => {
-                    eprintln!("Download of {} failed: {error}", path.display());
-                    DownloadState::Failed(error)
-                }
-            };
-            self.states.insert(path, state);
-        }
-    }
-}
 
 /// The folder the server saves into for `destination`; `None` keeps copies
 /// in its catalog cache.
@@ -107,34 +32,36 @@ pub(crate) fn download_directory(destination: &DownloadDestination) -> Option<Pa
     }
 }
 
-/// Keeps the web media index, and which paths the probes resolve through
-/// the server, in step with the scene's catalog.
-pub(crate) fn sync_web_media(
-    scene: Res<ExplorerScene>,
-    mut index: ResMut<WebMediaIndex>,
-    mut probes: ResMut<MediaProbes>,
-) {
-    if index.folder_generation == Some(scene.folder_generation) {
-        return;
-    }
-    index.folder_generation = Some(scene.folder_generation);
-    index.by_path = scene
-        .projection
-        .points
+/// What the catalog says about each path's media.
+pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<PathBuf, ProbedMedia> {
+    points
         .iter()
-        .filter_map(|point| Some((PathBuf::from(&point.path), point.web.clone()?)))
-        .collect();
-    let streamed: HashSet<PathBuf> = index
-        .by_path
-        .iter()
-        .filter(|(_, web)| web.streamed)
-        .map(|(path, _)| path.clone())
-        .collect();
-    probes.set_streamed(scene.client.clone(), streamed);
+        .filter(|point| !point.path.is_empty())
+        .map(|point| {
+            (
+                PathBuf::from(&point.path),
+                ProbedMedia {
+                    point_key: point.point_key.clone(),
+                    media_rev: point.media_rev,
+                    streamed: point.web.as_ref().is_some_and(|web| web.streamed),
+                },
+            )
+        })
+        .collect()
 }
 
-pub(crate) fn receive_media_downloads(mut downloads: ResMut<MediaDownloads>) {
-    downloads.receive();
+/// Keeps the probes' view of the catalog's media in step with the scene:
+/// which paths stream, and the revision each probe is valid for.
+pub(crate) fn sync_media_probes(
+    scene: Res<ExplorerScene>,
+    mut synced: Local<Option<u64>>,
+    mut probes: ResMut<MediaProbes>,
+) {
+    if *synced == Some(scene.folder_generation) {
+        return;
+    }
+    *synced = Some(scene.folder_generation);
+    probes.set_media(scene.client.clone(), probed_media(&scene.projection.points));
 }
 
 fn apply_download_folder_outcome(settings: &mut DownloadSettings, outcome: FolderPickOutcome) {
@@ -194,6 +121,44 @@ pub(crate) fn choose_download_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_catalogs_media_is_described_by_key_revision_and_streaming() {
+        let point = |path: &str, key: &str, rev: u64, streamed: bool| ProjectionPoint {
+            image_id: 0,
+            point_key: Some(key.to_owned()),
+            path: path.to_owned(),
+            position: [0.0; 3],
+            group: None,
+            width: None,
+            height: None,
+            media_type: "video".to_owned(),
+            duration_seconds: None,
+            coordinate_labels: [None, None, None],
+            web: streamed.then(|| spatial_api::WebMedia {
+                source_url: "https://example.com/v".to_owned(),
+                streamed: true,
+                links_to: None,
+            }),
+            score: None,
+            status: spatial_api::PointStatus::Ready,
+            mutable_position: false,
+            media_rev: rev,
+            caps: Vec::new(),
+            face_label: None,
+        };
+        let media = probed_media(&[
+            point("/m/a.mp4", "k1", 3, true),
+            point("/m/b.mp4", "k2", 0, false),
+            point("", "k3", 0, false),
+        ]);
+        assert_eq!(media.len(), 2, "an item with no file has nothing to probe");
+        let a = &media[&PathBuf::from("/m/a.mp4")];
+        assert_eq!(a.point_key.as_deref(), Some("k1"));
+        assert_eq!(a.media_rev, 3);
+        assert!(a.streamed);
+        assert!(!media[&PathBuf::from("/m/b.mp4")].streamed);
+    }
 
     #[test]
     fn downloads_go_to_a_folder_of_their_own_unless_kept_in_the_cache() {

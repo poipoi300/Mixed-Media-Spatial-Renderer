@@ -1420,6 +1420,7 @@ pub(crate) fn lay_out_points(
         .zip(placements)
         .filter_map(|(point, placement)| {
             let (position, scale) = placement?;
+            let face = crate::kind_tile::face_for(point);
             Some(BillboardPoint {
                 image_id: point.image_id,
                 path: Arc::from(point.path.as_str()),
@@ -1431,14 +1432,19 @@ pub(crate) fn lay_out_points(
                 is_query: point.media_type == "query",
                 is_video: point.media_type == "video",
                 duration_seconds: point.duration_seconds,
-                source_size: point
-                    .width
-                    .zip(point.height)
-                    .map(|(width, height)| UVec2::new(width, height)),
+                source_size: match face {
+                    Some(_) => Some(UVec2::splat(crate::kind_tile::TILE_SIDE)),
+                    None => point
+                        .width
+                        .zip(point.height)
+                        .map(|(width, height)| UVec2::new(width, height)),
+                },
                 coordinate_labels: point
                     .coordinate_labels
                     .clone()
                     .map(|label| label.map(Arc::from)),
+                media_rev: point.media_rev,
+                tile: face,
             })
         })
         .collect();

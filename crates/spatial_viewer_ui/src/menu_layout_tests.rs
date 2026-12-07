@@ -178,9 +178,8 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PluginField(_)
             | ViewerUiPanel::PluginConfigActions
             | ViewerUiPanel::PluginLogs
-            | ViewerUiPanel::StartFolderRow(_)
-            | ViewerUiPanel::StartUrlCatalogRow(_)
-            | ViewerUiPanel::StartUrlPageOptions => true,
+            | ViewerUiPanel::SourceRow(_)
+            | ViewerUiPanel::SourceField(_) => true,
             other if same(&other, &screen) => true,
             ViewerUiPanel::PauseMain
             | ViewerUiPanel::PauseSettings

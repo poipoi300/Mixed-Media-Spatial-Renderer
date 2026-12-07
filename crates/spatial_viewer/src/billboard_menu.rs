@@ -7,8 +7,9 @@
 //! file actions. Everything that changes is a per-file setting in
 //! [`MediaSettings`], so it applies whether or not the video is playing. On
 //! an image it offers the file actions alone. Either can put the billboard
-//! in a new folder. Media the catalog server fetched from the web also
-//! offers a download and its source address. On a folder it offers to
+//! in a new folder. What the host's plugins offer for an item (a download,
+//! its source address, a link to open) comes from the item actions, which
+//! the menu lists after the viewer's own rows. On a folder it offers to
 //! rename, move or delete the folder and whether it shows its tag, and on
 //! empty space to make an empty folder there.
 
@@ -22,17 +23,17 @@ use std::{
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use spatial_api::WebMedia;
+use spatial_api::{ActionTargetScope, ProjectionPoint};
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuSection,
-    DownloadSettings, FolderControls, PauseMenuState, RenderResolutionSettings, StartMenuState,
-    UiInputCapture,
+    FolderControls, PauseMenuState, RenderResolutionSettings, UiInputCapture,
 };
 
 use crate::arrangement_history::ArrangementHistory;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::MediaBillboard;
+use crate::item_actions::{drive_item_actions, ItemActionCommand, ItemActionParams, ItemActions};
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit};
 use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
@@ -40,7 +41,6 @@ use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
 use crate::video_controls::{format_seconds_mmss, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
-use crate::web_media::{download_directory, DownloadState, MediaDownloads, WebMediaIndex};
 use crate::{ExplorerScene, FlyCamera};
 
 const VIDEO_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -70,13 +70,8 @@ pub(crate) enum BillboardMenuCommand {
     RevealInFileBrowser,
     OpenInDefaultApp,
     CopyPath,
-    /// Save a copy of web media where the settings say.
-    Download,
-    /// Show the saved copy in the file browser.
-    RevealDownload,
-    CopySourceAddress,
-    /// Open the page a link's preview opens as the next catalog.
-    OpenLinkedPage,
+    /// A row of what the host's plugins offer.
+    Action(ItemActionCommand),
     Folder(FolderCommand),
 }
 
@@ -98,6 +93,7 @@ pub(crate) fn billboard_menu_systems(
 ) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         apply_billboard_menu_commands,
+        drive_item_actions,
         open_billboard_menu,
         refresh_billboard_menu,
     )
@@ -108,6 +104,12 @@ pub(crate) fn billboard_menu_systems(
 enum MenuTarget {
     Billboard {
         image_id: usize,
+        /// The item's key and media revision: what a menu row acts on, and
+        /// what tells the menu the item was replaced under it.
+        point_key: Option<Arc<str>>,
+        media_rev: u64,
+        /// What the item's saved settings are kept under.
+        settings_key: Arc<str>,
         path: Arc<str>,
         is_video: bool,
     },
@@ -121,6 +123,9 @@ impl BillboardMenuTarget {
     pub(crate) fn video(image_id: usize, path: &str) -> Self {
         Self(Some(MenuTarget::Billboard {
             image_id,
+            point_key: None,
+            media_rev: 0,
+            settings_key: path.into(),
             path: path.into(),
             is_video: true,
         }))
@@ -131,8 +136,19 @@ impl BillboardMenuTarget {
 pub(crate) struct BillboardMenuMedia<'w> {
     probes: ResMut<'w, MediaProbes>,
     settings: Res<'w, MediaSettings>,
-    web_media: Res<'w, WebMediaIndex>,
-    downloads: Res<'w, MediaDownloads>,
+    actions: ResMut<'w, ItemActions>,
+    proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
+}
+
+/// The point named `key` in `projection`.
+fn find_point<'a>(
+    projection: &'a spatial_api::ProjectionPage,
+    key: &str,
+) -> Option<&'a ProjectionPoint> {
+    projection
+        .points
+        .iter()
+        .find(|point| point.point_key.as_deref() == Some(key))
 }
 
 /// Opens the menu of what is under a right-click: a folder, as a left press
@@ -205,10 +221,14 @@ pub(crate) fn open_billboard_menu(
     };
     if let Some(folder) = pressed_folder.and_then(|key| scene.folders.get(key)) {
         target.0 = Some(MenuTarget::Folder(folder.key.clone()));
-        menu.open(
-            cursor,
-            folder_menu_model(folder, folder_controls.display.tags),
-        );
+        media.actions.remember_anchor(cursor);
+        let mut model = folder_menu_model(folder, folder_controls.display.tags);
+        model.sections.extend(media.actions.sections_for(
+            ActionTargetScope::Folder,
+            None,
+            &scene.projection.cap_table,
+        ));
+        menu.open(cursor, model);
         return;
     }
     let billboard = image_id.and_then(|image_id| {
@@ -229,27 +249,50 @@ pub(crate) fn open_billboard_menu(
             scene.billboard_world_size,
         );
         target.0 = Some(MenuTarget::Space);
-        menu.open(
-            cursor,
-            space_menu_model(folder_center, history.can_undo(), history.can_redo()),
+        media.actions.remember_anchor(cursor);
+        let mut model = space_menu_model(
+            folder_center,
+            history.can_undo(),
+            history.can_redo(),
+            media.actions.engine.navigator.can_go_back(),
         );
+        model.sections.extend(media.actions.sections_for(
+            ActionTargetScope::Space,
+            None,
+            &scene.projection.cap_table,
+        ));
+        menu.open(cursor, model);
         return;
     };
     let path = billboard.path.clone();
     if billboard.is_video {
         media.probes.request(Path::new(&*path));
     }
+    let point = billboard
+        .point_key
+        .as_deref()
+        .and_then(|key| find_point(&scene.projection, key));
+    if let Some(key) = billboard.point_key.as_deref() {
+        let wake = media.proxy.as_ref().map(|proxy| (***proxy).clone());
+        media.actions.fetch_live(&scene.client, key, wake);
+    }
+    media.actions.remember_anchor(cursor);
     let model = billboard_menu_model(
         billboard.image_id,
         &path,
+        &billboard.settings_key,
         billboard.is_video,
         &media.probes,
         &media.settings,
-        &media.web_media,
-        &media.downloads,
+        &media.actions,
+        point,
+        &scene.projection.cap_table,
     );
     target.0 = Some(MenuTarget::Billboard {
         image_id: billboard.image_id,
+        point_key: billboard.point_key.clone(),
+        media_rev: billboard.media_rev,
+        settings_key: billboard.settings_key.clone(),
         path,
         is_video: billboard.is_video,
     });
@@ -265,8 +308,7 @@ pub(crate) fn refresh_billboard_menu(
     scene: Res<ExplorerScene>,
     probes: Res<MediaProbes>,
     media_settings: Res<MediaSettings>,
-    web_media: Res<WebMediaIndex>,
-    downloads: Res<MediaDownloads>,
+    actions: Res<ItemActions>,
     billboards: Query<&MediaBillboard>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
@@ -282,12 +324,15 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     }
-    let (image_id, path, is_video) = match current {
+    let (image_id, path, settings_key, point_key, media_rev, is_video) = match current {
         MenuTarget::Billboard {
             image_id,
             path,
+            settings_key,
+            point_key,
+            media_rev,
             is_video,
-        } => (image_id, path, is_video),
+        } => (image_id, path, settings_key, point_key, media_rev, is_video),
         MenuTarget::Folder(folder) => {
             if scene
                 .folders
@@ -300,100 +345,64 @@ pub(crate) fn refresh_billboard_menu(
         }
         MenuTarget::Space => return,
     };
-    let loaded = billboards
-        .iter()
-        .any(|billboard| billboard.image_id == *image_id && billboard.path == *path);
+    // An item replaced under the menu (a new revision of its media) is not
+    // the item the menu was opened for.
+    let loaded = billboards.iter().any(|billboard| {
+        billboard.image_id == *image_id
+            && billboard.path == *path
+            && billboard.point_key == *point_key
+            && billboard.media_rev == *media_rev
+    });
     if !loaded {
         menu.close();
         return;
     }
+    let point = point_key
+        .as_deref()
+        .and_then(|key| find_point(&scene.projection, key));
     menu.update(billboard_menu_model(
         *image_id,
         path,
+        settings_key,
         *is_video,
         &probes,
         &media_settings,
-        &web_media,
-        &downloads,
+        &actions,
+        point,
+        &scene.projection.cap_table,
     ));
 }
 
-/// A billboard's menu: a video's or an image's, with a section for web
-/// media.
+/// A billboard's menu: a video's or an image's, then what the host's
+/// plugins offer for it.
+#[allow(clippy::too_many_arguments)]
 fn billboard_menu_model(
     image_id: usize,
     path: &Arc<str>,
+    settings_key: &Arc<str>,
     is_video: bool,
     probes: &MediaProbes,
     media_settings: &MediaSettings,
-    web_media: &WebMediaIndex,
-    downloads: &MediaDownloads,
+    actions: &ItemActions,
+    point: Option<&ProjectionPoint>,
+    cap_table: &[String],
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let mut model = if is_video {
         video_menu_model(
             image_id,
             path,
             probes.get(Path::new(&**path)),
-            &media_settings.video(path),
+            &media_settings.video_or_path(settings_key, path),
         )
     } else {
         image_menu_model(image_id, path)
     };
-    if let Some(web) = web_media.get(Path::new(&**path)) {
-        model
-            .sections
-            .push(web_section(web, downloads.state(Path::new(&**path))));
-    }
-    model
-}
-
-/// What media fetched from the web offers: a download, which shows how it
-/// went, and its source address.
-fn web_section(
-    web: &WebMedia,
-    download: Option<&DownloadState>,
-) -> ContextMenuSection<BillboardMenuCommand> {
-    let action = |label: &str, command| ContextMenuItem::Action {
-        label: label.to_owned(),
-        command,
-    };
-    let what = if web.streamed { "video" } else { "file" };
-    let mut items = Vec::new();
-    if web.links_to.is_some() {
-        items.push(action(
-            "Open linked page",
-            BillboardMenuCommand::OpenLinkedPage,
-        ));
-    }
-    items.extend(match download {
-        None => vec![action(
-            &format!("Download {what}"),
-            BillboardMenuCommand::Download,
-        )],
-        Some(DownloadState::Running) => vec![ContextMenuItem::Info {
-            label: "Download".to_owned(),
-            value: "Saving...".to_owned(),
-        }],
-        Some(DownloadState::Saved(_)) => vec![action(
-            "Show download in file browser",
-            BillboardMenuCommand::RevealDownload,
-        )],
-        Some(DownloadState::Failed(error)) => vec![
-            ContextMenuItem::Info {
-                label: "Download failed".to_owned(),
-                value: error.chars().take(80).collect(),
-            },
-            action("Try download again", BillboardMenuCommand::Download),
-        ],
-    });
-    items.push(action(
-        "Copy source address",
-        BillboardMenuCommand::CopySourceAddress,
+    model.sections.extend(actions.sections_for(
+        ActionTargetScope::SingleBillboard,
+        point,
+        cap_table,
     ));
-    ContextMenuSection {
-        heading: Some("Web".to_owned()),
-        items,
-    }
+    model
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -402,11 +411,7 @@ pub(crate) fn apply_billboard_menu_commands(
     video_playback: Res<VideoPlaybackState>,
     probes: Res<MediaProbes>,
     mut media_settings: ResMut<MediaSettings>,
-    scene: Res<ExplorerScene>,
-    web_media: Res<WebMediaIndex>,
-    download_settings: Res<DownloadSettings>,
-    mut downloads: ResMut<MediaDownloads>,
-    mut start_menu: ResMut<StartMenuState>,
+    mut item_actions: ItemActionParams,
     mut clipboard: NonSendMut<ClipboardHandle>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
@@ -418,42 +423,60 @@ pub(crate) fn apply_billboard_menu_commands(
             folder_commands.write(folder_command);
             continue;
         }
-        let Some(MenuTarget::Billboard { image_id, path, .. }) = target.0.as_ref() else {
+        if let BillboardMenuCommand::Action(action) = command {
+            let (scope, point_key) = match target.0.as_ref() {
+                Some(MenuTarget::Billboard { point_key, .. }) => {
+                    (ActionTargetScope::SingleBillboard, point_key.as_deref())
+                }
+                Some(MenuTarget::Space) => (ActionTargetScope::Space, None),
+                Some(MenuTarget::Folder(_)) => (ActionTargetScope::Folder, None),
+                None => continue,
+            };
+            item_actions.handle_command(action, scope, point_key);
+            continue;
+        }
+        let Some(MenuTarget::Billboard {
+            image_id,
+            path,
+            settings_key,
+            ..
+        }) = target.0.as_ref()
+        else {
             continue;
         };
         let shift_delay =
             |delay_ms: i32, step_ms: i32| (delay_ms + step_ms).clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
         match command {
             BillboardMenuCommand::SetLooping(looping) => {
-                media_settings.update(path, |video| video.looping = looping);
+                media_settings.update(settings_key, |video| video.looping = looping);
             }
             BillboardMenuCommand::SetSpeed(speed) => {
-                media_settings.update(path, |video| video.speed = speed);
+                media_settings.update(settings_key, |video| video.speed = speed);
             }
             BillboardMenuCommand::SetAudioTrack(stream_index) => {
-                media_settings.update(path, |video| video.audio_track = Some(stream_index));
+                media_settings.update(settings_key, |video| video.audio_track = Some(stream_index));
             }
             BillboardMenuCommand::ShiftAudioDelay(step_ms) => {
-                media_settings.update(path, |video| {
+                media_settings.update(settings_key, |video| {
                     video.audio_delay_ms = shift_delay(video.audio_delay_ms, step_ms);
                 })
             }
             BillboardMenuCommand::ResetAudioDelay => {
-                media_settings.update(path, |video| video.audio_delay_ms = 0);
+                media_settings.update(settings_key, |video| video.audio_delay_ms = 0);
             }
             BillboardMenuCommand::SetSubtitles(choice) => {
-                media_settings.update(path, |video| video.subtitles = choice);
+                media_settings.update(settings_key, |video| video.subtitles = choice);
             }
             BillboardMenuCommand::ShiftSubtitleDelay(step_ms) => {
-                media_settings.update(path, |video| {
+                media_settings.update(settings_key, |video| {
                     video.subtitle_delay_ms = shift_delay(video.subtitle_delay_ms, step_ms);
                 });
             }
             BillboardMenuCommand::ResetSubtitleDelay => {
-                media_settings.update(path, |video| video.subtitle_delay_ms = 0);
+                media_settings.update(settings_key, |video| video.subtitle_delay_ms = 0);
             }
             BillboardMenuCommand::ResetVideoSettings => {
-                media_settings.update(path, VideoFileSettings::reset_playback);
+                media_settings.update(settings_key, VideoFileSettings::reset_playback);
             }
             BillboardMenuCommand::SaveFrame => {
                 // The frame on screen, not the clock's exact time, which
@@ -471,38 +494,16 @@ pub(crate) fn apply_billboard_menu_commands(
                     video_stream_index: info
                         .and_then(|info| info.video.as_ref())
                         .map(|video| video.stream_index),
-                    subtitles: info.and_then(|info| media_settings.video(path).subtitle_burn(info)),
+                    subtitles: info
+                        .and_then(|info| media_settings.video(settings_key).subtitle_burn(info)),
                 };
                 save_frame(source, Path::new(&**path), time_seconds);
             }
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
-            BillboardMenuCommand::Download => downloads.start(
-                scene.client.clone(),
-                PathBuf::from(&**path),
-                download_directory(&download_settings.destination),
-            ),
-            BillboardMenuCommand::RevealDownload => {
-                if let Some(DownloadState::Saved(saved)) = downloads.state(Path::new(&**path)) {
-                    reveal_in_file_browser(&saved.to_string_lossy());
-                }
-            }
-            BillboardMenuCommand::CopySourceAddress => {
-                if let Some(web) = web_media.get(Path::new(&**path)) {
-                    clipboard.copy(&web.source_url);
-                }
-            }
-            BillboardMenuCommand::OpenLinkedPage => {
-                let linked = web_media
-                    .get(Path::new(&**path))
-                    .and_then(|web| web.links_to.as_deref());
-                if let Some(url) = linked {
-                    start_menu.open_linked_page(url);
-                }
-            }
-            // Sent before a billboard target was required.
-            BillboardMenuCommand::Folder(_) => {}
+            // Handled before a billboard target was required.
+            BillboardMenuCommand::Folder(_) | BillboardMenuCommand::Action(_) => {}
         }
     }
 }
@@ -528,6 +529,7 @@ fn space_menu_model(
     folder_center: Vec3,
     can_undo: bool,
     can_redo: bool,
+    can_go_back: bool,
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let action = |label: &str, command: FolderCommand| ContextMenuItem::Action {
         label: label.to_owned(),
@@ -544,6 +546,12 @@ fn space_menu_model(
     }
     if can_redo {
         items.push(action("Redo", FolderCommand::Redo));
+    }
+    if can_go_back {
+        items.push(ContextMenuItem::Action {
+            label: "Back to previous sources".to_owned(),
+            command: BillboardMenuCommand::Action(ItemActionCommand::GoBack),
+        });
     }
     ContextMenuModel {
         title: "Empty space".to_owned(),
@@ -939,7 +947,7 @@ fn screenshot_directory() -> Option<PathBuf> {
     dirs::picture_dir().map(|pictures| pictures.join(SCREENSHOT_DIRECTORY_NAME))
 }
 
-fn reveal_in_file_browser(path: &str) {
+pub(crate) fn reveal_in_file_browser(path: &str) {
     #[cfg(target_os = "windows")]
     let result = {
         use std::os::windows::process::CommandExt;
@@ -961,7 +969,7 @@ fn reveal_in_file_browser(path: &str) {
     }
 }
 
-fn open_in_default_app(path: &str) {
+pub(crate) fn open_in_default_app(path: &str) {
     #[cfg(target_os = "windows")]
     let result = {
         use std::os::windows::process::CommandExt;
@@ -978,8 +986,25 @@ fn open_in_default_app(path: &str) {
     }
 }
 
+/// Opens `url`, which the caller has checked is an `http` or `https`
+/// address, in the default browser.
+pub(crate) fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let result = Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg(url).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let result = Command::new("xdg-open").arg(url).spawn();
+    if let Err(error) = result {
+        eprintln!("Failed to open {url}: {error}");
+    }
+}
+
 impl ClipboardHandle {
-    fn copy(&mut self, text: &str) {
+    pub(crate) fn copy(&mut self, text: &str) {
         let clipboard = match self.0.as_mut() {
             Some(clipboard) => clipboard,
             None => match arboard::Clipboard::new() {
