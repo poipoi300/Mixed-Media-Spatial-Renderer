@@ -365,16 +365,23 @@ impl YtDlp<'_> {
                 height: info["height"]
                     .as_u64()
                     .and_then(|height| height.try_into().ok()),
+                title: info["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned),
             };
-            match self.thumbnail(&info, directory, &source) {
-                Ok(path) => outcome.found.push(FoundMedia {
-                    path,
-                    stream: Some(source),
-                }),
+            let path = match self.thumbnail(&info, directory, &source) {
+                Ok(path) => path,
                 Err(error) => {
                     outcome.error.get_or_insert(error);
+                    PathBuf::new()
                 }
-            }
+            };
+            outcome.found.push(FoundMedia {
+                path,
+                stream: Some(source),
+            });
         }
         outcome
     }

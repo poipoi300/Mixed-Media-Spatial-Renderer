@@ -132,6 +132,9 @@ pub struct StreamSource {
     pub duration_seconds: Option<f32>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Human-readable title reported by yt-dlp when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// One downloaded file.
@@ -329,7 +332,11 @@ struct Fetch<'a> {
     /// a token that changes on every page load, the page they open does not.
     previewed_pages: HashSet<Url>,
     item_paths: HashSet<PathBuf>,
+    /// Stream URLs emitted without a cached thumbnail file, deduplicated apart
+    /// from file paths so multiple thumbnail-less streams are all kept.
+    seen_streams: HashSet<String>,
     items: Vec<FetchedItem>,
+    page_step: u32,
     page_limit_reported: bool,
     reached_any_page: bool,
 }
@@ -367,8 +374,9 @@ impl Fetch<'_> {
         }
         let first = self.catalog.first_page;
         let page_limit = self.catalog.page_limit.clamp(1, UrlCatalog::MAX_PAGE_LIMIT);
-        let numbers = first..first.saturating_add(page_limit);
-        let starts = numbers
+        let step = self.page_step.max(1);
+        let starts = (0..page_limit)
+            .filter_map(|index| first.checked_add(index.checked_mul(step)?))
             .map(|number| start_page(self.catalog, Some(number)))
             .collect::<Result<Vec<_>, _>>()?;
         self.numbered_start_pages = starts.iter().map(|start| start.url.clone()).collect();
@@ -725,8 +733,18 @@ impl Fetch<'_> {
         hierarchy: &UrlHierarchy,
         page_number: Option<u32>,
     ) {
-        // One file found from several pages belongs to the first.
-        if !self.item_paths.insert(new.path.clone()) {
+        // One file found from several pages belongs to the first. Streamed
+        // items without a thumbnail have no local path and deduplicate by
+        // stream URL instead.
+        if !new.path.as_os_str().is_empty() {
+            if !self.item_paths.insert(new.path.clone()) {
+                return;
+            }
+        } else if let Some(stream) = &new.stream {
+            if !self.seen_streams.insert(stream.url.clone()) {
+                return;
+            }
+        } else {
             return;
         }
         // A page's own small media go beside the rest; link previews are
@@ -735,10 +753,11 @@ impl Fetch<'_> {
         // unless yt-dlp could not tell; then the thumbnail, often a frame of
         // it, stands in.
         let size = match &new.stream {
-            Some(stream) => stream
-                .width
-                .zip(stream.height)
-                .or_else(|| media_size(&new.path, MediaKind::Image)),
+            Some(stream) => stream.width.zip(stream.height).or_else(|| {
+                (!new.path.as_os_str().is_empty())
+                    .then(|| media_size(&new.path, MediaKind::Image))
+                    .flatten()
+            }),
             None => media_size(&new.path, new.media_kind),
         };
         let hierarchy = match links_to {
@@ -824,7 +843,9 @@ fn read_manifest(directory: &Path) -> Vec<FetchedItem> {
         .map(|manifest| manifest.items)
         .unwrap_or_default()
         .into_iter()
-        .filter(|item| item.path.is_file())
+        .filter(|item| {
+            item.path.is_file() || (item.path.as_os_str().is_empty() && item.stream.is_some())
+        })
         .collect()
 }
 
@@ -857,6 +878,17 @@ fn write_manifest(directory: &Path, items: &[FetchedItem]) -> std::io::Result<()
 /// yt-dlp. Events arrive through `on_event` as the fetch goes.
 pub fn fetch_catalog(
     catalog: &UrlCatalog,
+    options: &FetchOptions,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(FetchEvent),
+) -> Result<FetchedCatalog, FetchError> {
+    fetch_catalog_stepped(catalog, 1, options, cancel, on_event)
+}
+
+/// Fetches `catalog`'s media using `page_step` between numbered start pages.
+pub fn fetch_catalog_stepped(
+    catalog: &UrlCatalog,
+    page_step: u32,
     options: &FetchOptions,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(FetchEvent),
@@ -924,7 +956,9 @@ pub fn fetch_catalog(
         seen_media: HashSet::new(),
         previewed_pages: HashSet::new(),
         item_paths: HashSet::new(),
+        seen_streams: HashSet::new(),
         items: Vec::new(),
+        page_step: page_step.max(1),
         page_limit_reported: false,
         reached_any_page: false,
     };
@@ -959,6 +993,12 @@ fn cookies_for_request(options: &FetchOptions) -> Option<BrowserCookies> {
     BrowserCookies::export(&options.yt_dlp, browser)
         .inspect_err(|error| eprintln!("{error}; continuing signed out."))
         .ok()
+}
+
+/// Returns the recorded saved copy for `source_url` inside `catalog_directory`
+/// if that file still exists on disk.
+pub fn saved_copy(catalog_directory: &Path, source_url: &str) -> Option<PathBuf> {
+    saved::saved_copy(catalog_directory, source_url)
 }
 
 /// Where `item` of the catalog in `catalog_directory` plays from: a saved
@@ -1416,5 +1456,83 @@ mod tests {
         .unwrap();
         assert_eq!(read_manifest(&directory), vec![item(present)]);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn stepped_pages_skip_by_step_and_preserve_page_numbers() {
+        let address = serve_gallery(5);
+        let cache = tempfile::tempdir().unwrap();
+        let options = FetchOptions {
+            cache_dir: cache.path().to_owned(),
+            yt_dlp: cache.path().join("no-yt-dlp"),
+            cookies_from_browser: None,
+        };
+        let catalog = UrlCatalog {
+            first_page: 1,
+            page_limit: 3,
+            ..UrlCatalog::new(format!("{address}/gallery/*"))
+        };
+        let fetched =
+            fetch_catalog_stepped(&catalog, 2, &options, &AtomicBool::new(false), &mut |_| {})
+                .unwrap();
+
+        let pages: Vec<Option<u32>> = fetched.items.iter().map(|item| item.page_number).collect();
+        assert_eq!(pages, [Some(1), Some(3), Some(5)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yt_dlp_entries_are_emitted_even_when_thumbnail_fetch_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let address = serve_gallery(1);
+        let cache = tempfile::tempdir().unwrap();
+        let fake_yt_dlp = cache.path().join("fake-yt-dlp");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' '{{\"webpage_url\":\"{address}/video/1\",\"title\":\"Clip One\",\"duration\":42.5,\"width\":1280,\"height\":720,\"filename\":\"missing1.mp4\",\"url\":\"{address}/missing-stream-1.mp4\"}}'\n\
+             printf '%s\\n' '{{\"webpage_url\":\"{address}/video/2\",\"title\":\"Clip Two\",\"duration\":15.0,\"filename\":\"missing2.mp4\",\"url\":\"{address}/missing-stream-2.mp4\"}}'\n"
+        );
+        fs::write(&fake_yt_dlp, script).unwrap();
+        let mut perms = fs::metadata(&fake_yt_dlp).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_yt_dlp, perms).unwrap();
+
+        let options = FetchOptions {
+            cache_dir: cache.path().to_owned(),
+            yt_dlp: fake_yt_dlp,
+            cookies_from_browser: None,
+        };
+        let catalog = UrlCatalog::new(format!("{address}/gallery/1"));
+        let mut warnings = Vec::new();
+        let fetched = fetch_catalog(&catalog, &options, &AtomicBool::new(false), &mut |event| {
+            if let FetchEvent::Warning(message) = event {
+                warnings.push(message);
+            }
+        })
+        .unwrap();
+
+        let streamed: Vec<&FetchedItem> = fetched
+            .items
+            .iter()
+            .filter(|item| item.stream.is_some())
+            .collect();
+        assert_eq!(streamed.len(), 2);
+        assert!(streamed[0].path.as_os_str().is_empty());
+        assert_eq!(
+            streamed[0].stream.as_ref().unwrap().title.as_deref(),
+            Some("Clip One")
+        );
+        assert!(streamed[1].path.as_os_str().is_empty());
+        assert_eq!(
+            streamed[1].stream.as_ref().unwrap().title.as_deref(),
+            Some("Clip Two")
+        );
+        assert!(!warnings.is_empty());
+
+        // Manifest preserves stream-only items without thumbnails across reloads.
+        let reloaded = read_manifest(&fetched.directory);
+        let reloaded_streams = reloaded.iter().filter(|item| item.stream.is_some()).count();
+        assert_eq!(reloaded_streams, 2);
     }
 }
