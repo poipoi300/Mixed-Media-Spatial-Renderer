@@ -135,11 +135,42 @@ pub fn walk_local(
         if !entry.file_type().is_file() {
             continue;
         }
-        if let Some(item) = source_item(entry.path(), extensions) {
+        if let Some(mut item) = source_item(entry.path(), extensions) {
+            item.facets.insert(
+                "std.folder_root".into(),
+                FacetValue::Text(root.to_string_lossy().into_owned()),
+            );
+            item.facets.insert(
+                "std.hierarchy".into(),
+                FacetValue::List(hierarchy_for_path(root, entry.path())),
+            );
             if !visit(item) {
                 break;
             }
         }
+    }
+}
+
+pub fn hierarchy_for_path(root: &Path, file: &Path) -> Vec<String> {
+    let source = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    let mut parts: Vec<String> = file
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::parent)
+        .into_iter()
+        .flat_map(Path::components)
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() {
+        vec![source]
+    } else if parts.len() == 1 {
+        vec![source, parts.remove(0)]
+    } else {
+        let section = parts.remove(0);
+        vec![source, section, parts.join("/")]
     }
 }
 
@@ -158,8 +189,22 @@ pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
         "mov" => "video/quicktime",
         "ogv" => "video/ogg",
         "webm" => "video/webm",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "csv" => "text/csv",
+        "htm" | "html" => "text/html",
+        "json" => "application/json",
+        "md" | "markdown" => "text/markdown",
         "txt" => "text/plain",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         _ => return None,
     })
 }
@@ -197,11 +242,56 @@ pub fn probe_file(
             representations.push(decorated);
         }
     } else if repr.mime.starts_with("video/") {
+        if let Some(duration) = media_duration_seconds(path) {
+            facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+        }
         if let Some(poster) = video_poster(path, cache) {
             representations.push(poster);
         }
+    } else if repr.mime.starts_with("audio/") {
+        if let Some(duration) = media_duration_seconds(path) {
+            facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+        }
     }
     (facets, representations)
+}
+
+fn media_duration_seconds(path: &Path) -> Option<f64> {
+    let mut child = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let parsed: f64 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
 }
 
 fn video_poster(path: &Path, cache: &Path) -> Option<Representation> {
@@ -324,4 +414,42 @@ pub fn canonical_roots(paths: impl IntoIterator<Item = String>) -> Vec<PathBuf> 
         .filter_map(|path| Path::new(&path).canonicalize().ok())
         .filter(|path| path.is_dir() && seen.insert(path.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hierarchy_matches_three_level_folder_layout() {
+        let root = Path::new("/media/library");
+        assert_eq!(
+            hierarchy_for_path(root, Path::new("/media/library/top.png")),
+            vec!["library"]
+        );
+        assert_eq!(
+            hierarchy_for_path(root, Path::new("/media/library/a/one.png")),
+            vec!["library", "a"]
+        );
+        assert_eq!(
+            hierarchy_for_path(root, Path::new("/media/library/a/b/c/deep.png")),
+            vec!["library", "a", "b/c"]
+        );
+    }
+
+    #[test]
+    fn mime_covers_common_plugin_extensions_without_admitting_by_default() {
+        for (ext, expected) in [
+            ("json", "application/json"),
+            ("mp3", "audio/mpeg"),
+            ("wav", "audio/wav"),
+            ("flac", "audio/flac"),
+            ("md", "text/markdown"),
+            ("pdf", "application/pdf"),
+        ] {
+            let mime = mime_for_extension(ext).expect("known mime");
+            assert_eq!(mime, expected);
+            assert!(!builtin_extensions(mime));
+        }
+    }
 }

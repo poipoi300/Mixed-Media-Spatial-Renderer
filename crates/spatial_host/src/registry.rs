@@ -414,7 +414,7 @@ impl Registry {
                     .collect(),
                 permissions: plugin.manifest.permissions.display_lines(),
                 os_trusted: plugin.manifest.os_trusted(),
-                config_panel: None,
+                config_panel: builtin_config_panel(id, &plugin.settings),
                 can_rollback: self.rollback_available && self.rollback_ids.contains(id),
             }
         }));
@@ -485,6 +485,14 @@ impl Registry {
             }
         }
         Ok(response)
+    }
+}
+
+fn builtin_config_panel(id: &str, settings: &ControlValues) -> Option<spatial_api::ControlPanel> {
+    match id {
+        "builtin:embeddings" => Some(spatial_plugin_embeddings::config_panel(settings)),
+        "builtin:url-catalog" => Some(spatial_plugin_url_catalog::config_panel(settings)),
+        _ => None,
     }
 }
 

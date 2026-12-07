@@ -57,17 +57,16 @@ impl Vector {
 // Independent accumulators allow the compiler to vectorize the dot product.
 fn dot(left: &[f32], right: &[f32]) -> f32 {
     let mut sums = [0.0; 8];
-    let mut left = left.chunks_exact(8);
-    let mut right = right.chunks_exact(8);
-    for (left, right) in left.by_ref().zip(right.by_ref()) {
+    let (left_chunks, left_rem) = left.as_chunks::<8>();
+    let (right_chunks, right_rem) = right.as_chunks::<8>();
+    for (left, right) in left_chunks.iter().zip(right_chunks.iter()) {
         for lane in 0..8 {
             sums[lane] += left[lane] * right[lane];
         }
     }
-    let tail = left
-        .remainder()
+    let tail = left_rem
         .iter()
-        .zip(right.remainder())
+        .zip(right_rem)
         .map(|(a, b)| a * b)
         .sum::<f32>();
     (sums.into_iter().sum::<f32>() + tail).clamp(-1.0, 1.0)

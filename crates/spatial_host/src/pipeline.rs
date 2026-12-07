@@ -30,6 +30,7 @@ use crate::core_builtin::{self, GRID, LOCAL_FS};
 use crate::supervisor::{CallOptions, Failure, PendingCall, Plugin, ReadGrant, Supervisor};
 
 const LOCAL_RESCAN: Duration = Duration::from_secs(3);
+const PENDING_RETRY_DELAY: Duration = Duration::from_secs(2);
 const JOB_TIMEOUT: Duration = Duration::from_secs(25);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
@@ -65,6 +66,7 @@ pub struct Pipeline {
     schemas: BTreeMap<String, FacetSchema>,
     enrichment: BTreeMap<(String, Enricher), EnrichWork>,
     retry_batches: BTreeMap<(String, Enricher), VecDeque<Vec<u64>>>,
+    pending_retry_due: BTreeMap<(String, Enricher, u64), Instant>,
     poisoned: BTreeMap<(Enricher, u64), String>,
     fetches: BTreeMap<(u64, usize), Fetch>,
     fetch_attempted: BTreeMap<(u64, usize), String>,
@@ -174,6 +176,7 @@ impl Pipeline {
             schemas: BTreeMap::new(),
             enrichment: BTreeMap::new(),
             retry_batches: BTreeMap::new(),
+            pending_retry_due: BTreeMap::new(),
             poisoned: BTreeMap::new(),
             fetches: BTreeMap::new(),
             fetch_attempted: BTreeMap::new(),
@@ -194,8 +197,13 @@ impl Pipeline {
         let default_frame = LayoutProjectResult::default();
         let frame = self.layouts.get(&layout).unwrap_or(&default_frame);
         let policy = self
-            .layout_plugin(&layout)
-            .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis);
+            .layouts
+            .get(&layout)
+            .map(|cached| cached.score_axis)
+            .unwrap_or_else(|| {
+                self.layout_plugin(&layout)
+                    .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
+            });
         let panel = self.panel(&layout, frame, policy)?;
         let unchanged_sources =
             request.roots == self.request.roots && request.sources == self.request.sources;
@@ -342,6 +350,8 @@ impl Pipeline {
                         self.supervisor.unlisten_source(work.ingest);
                     }
                     self.enrichment.retain(|(owner, _), _| owner != id);
+                    self.pending_retry_due
+                        .retain(|(owner, _, _), _| owner != id);
                     for decl in &plugin.manifest.enrichers {
                         self.catalog.withdraw(&enricher(plugin, decl));
                     }
@@ -377,6 +387,8 @@ impl Pipeline {
             .retain(|_, fetch| fetch.origin.plugin_id != plugin_id);
         self.fetch_attempted.clear();
         self.announced.retain(|(id, _, _, _)| id != plugin_id);
+        self.pending_retry_due
+            .retain(|(id, _, _), _| id != plugin_id);
         self.layout_attempt = None;
     }
 
@@ -1091,7 +1103,8 @@ impl Pipeline {
             })
             .flatten();
         let submit = submit_index.and_then(|index| self.submits.get(index));
-        let controls = self.current_plugin_controls(plugin, submit);
+        let controls = self.enrich_controls(plugin, submit);
+        let now = Instant::now();
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
         let mut batch = Vec::new();
@@ -1100,6 +1113,14 @@ impl Pipeline {
         for id in ids {
             if batch.len() >= BATCH_SIZE {
                 break;
+            }
+            let retry_key = (key.0.clone(), enricher.clone(), id);
+            if let Some(&due) = self.pending_retry_due.get(&retry_key) {
+                if now < due {
+                    continue;
+                }
+                self.pending_retry_due.remove(&retry_key);
+                self.catalog.clear_pending(id, &enricher);
             }
             let Some(item) = self.catalog.item(id) else {
                 continue;
@@ -1251,6 +1272,21 @@ impl Pipeline {
         }
     }
 
+    fn enrich_controls(&self, plugin: &Plugin, submit: Option<&Submit>) -> ControlValues {
+        let mut controls = self.current_plugin_controls(plugin, submit);
+        if !self.catalog.roots.is_empty() && !controls.contains_key("roots") {
+            let roots = self
+                .catalog
+                .roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            controls.insert("roots".into(), ControlValue::Text(roots));
+        }
+        controls
+    }
+
     fn enrich_fence(&self, id: u64, enricher: &Enricher, mut fence: Fence) -> Option<Fence> {
         let item = self.catalog.item(id)?;
         let (_, _, repr) = *item.representations().get(fence.repr_index)?;
@@ -1294,7 +1330,7 @@ impl Pipeline {
                 else {
                     return;
                 };
-                let controls = self.current_plugin_controls(plugin, work.submit.as_ref());
+                let controls = self.enrich_controls(plugin, work.submit.as_ref());
                 let mut remaining = work.fences;
                 for output in result.results {
                     let id = output.item_id;
@@ -1307,6 +1343,17 @@ impl Pipeline {
                     if input_gens(plugin, decl, enricher, item, &controls).0 != fence.gen {
                         continue;
                     }
+                    if output.state == Some(EnricherItemState::Pending)
+                        && output.request_id == fence.request_id
+                        && output.gen == fence.gen
+                    {
+                        remaining.remove(&id);
+                        self.pending_retry_due.insert(
+                            (plugin_id.clone(), enricher.clone(), id),
+                            Instant::now() + PENDING_RETRY_DELAY,
+                        );
+                        continue;
+                    }
                     let scores: Vec<_> = output
                         .scores
                         .keys()
@@ -1314,6 +1361,8 @@ impl Pipeline {
                         .collect();
                     if self.catalog.settle(enricher, output) {
                         remaining.remove(&id);
+                        self.pending_retry_due
+                            .remove(&(plugin_id.clone(), enricher.clone(), id));
                         self.known_scores.extend(scores);
                     }
                 }
@@ -1402,8 +1451,7 @@ impl Pipeline {
         let score_policy = if using_grid {
             ScoreAxisPolicy::ZOverride
         } else {
-            self.layout_plugin(&active)
-                .map_or(frame.score_axis, |(_, decl)| decl.score_axis)
+            frame.score_axis
         };
         let hidden = composer::text_value(&self.values, UNMAPPED, "dock") == "hide";
         let mut dock = BTreeMap::<String, Vec<&Item>>::new();

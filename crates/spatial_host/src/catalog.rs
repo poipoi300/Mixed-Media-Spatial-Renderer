@@ -132,6 +132,18 @@ impl Catalog {
         }
     }
 
+    pub fn clear_pending(&mut self, id: u64, enricher: &Enricher) {
+        if let Some(item) = self.item_mut(id) {
+            if item
+                .enrichment
+                .get(enricher)
+                .is_some_and(|state| state.state == EnricherItemState::Pending)
+            {
+                item.enrichment.remove(enricher);
+            }
+        }
+    }
+
     pub fn caps(&self) -> &[String] {
         &self.cap_table
     }

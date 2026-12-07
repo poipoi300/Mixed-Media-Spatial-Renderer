@@ -6317,6 +6317,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spatial-plugin-embeddings",
+ "spatial-plugin-url-catalog",
  "spatial_api",
  "spatial_luau_worker",
  "spatial_plugin_protocol",

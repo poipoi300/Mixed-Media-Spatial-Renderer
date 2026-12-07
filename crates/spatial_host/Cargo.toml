@@ -18,6 +18,8 @@ sha2 = "0.11"
 spatial_api = { path = "../spatial_api" }
 spatial_luau_worker = { path = "../spatial_luau_worker" }
 spatial_plugin_protocol = { path = "../spatial_plugin_protocol" }
+spatial-plugin-embeddings = { path = "../../plugins/embeddings" }
+spatial-plugin-url-catalog = { path = "../../plugins/url-catalog" }
 subtle = "2"
 tempfile = "3"
 tiny_http = { version = "0.12", default-features = false }

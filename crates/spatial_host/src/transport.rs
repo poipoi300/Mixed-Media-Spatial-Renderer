@@ -64,15 +64,47 @@ impl Drop for Process {
     }
 }
 
-fn command(plugin: &Plugin) -> Result<Command> {
-    let entry = plugin
-        .dir
-        .join(&plugin.manifest.entry)
-        .canonicalize()
-        .with_context(|| format!("Resolve entry for {}", plugin.id))?;
-    if !entry.starts_with(&plugin.dir) || !entry.is_file() {
-        bail!("Plugin entry must be a file inside its directory");
+fn resolve_builtin_sibling(plugin: &Plugin) -> Option<std::path::PathBuf> {
+    if !plugin.id.is_builtin()
+        || !matches!(
+            plugin.manifest.runtime,
+            PluginRuntimeKind::Rust | PluginRuntimeKind::Go
+        )
+    {
+        return None;
     }
+    let rel = Path::new(&plugin.manifest.entry);
+    let mut components = rel.components();
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let direct = exe_dir.join(name);
+    if direct.is_file() {
+        return direct.canonicalize().ok();
+    }
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() {
+        let mut with_suffix = name.to_os_string();
+        with_suffix.push(suffix);
+        let suffixed = exe_dir.join(with_suffix);
+        if suffixed.is_file() {
+            return suffixed.canonicalize().ok();
+        }
+    }
+    None
+}
+
+fn command(plugin: &Plugin) -> Result<Command> {
+    let entry = match plugin.dir.join(&plugin.manifest.entry).canonicalize() {
+        Ok(entry) if entry.starts_with(&plugin.dir) && entry.is_file() => entry,
+        Ok(_) => bail!("Plugin entry must be a file inside its directory"),
+        Err(err) => resolve_builtin_sibling(plugin)
+            .with_context(|| format!("Resolve entry for {}: {err}", plugin.id))?,
+    };
     let mut command = match plugin.manifest.runtime {
         PluginRuntimeKind::Rust | PluginRuntimeKind::Go => Command::new(&entry),
         PluginRuntimeKind::Python => {
