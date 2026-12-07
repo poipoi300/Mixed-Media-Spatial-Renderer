@@ -1,0 +1,51 @@
+id = "embeddings"
+name = "Embeddings"
+description = "Project and search media using multimodal embeddings."
+version = "0.1.0"
+runtime = "rust"
+entry = "spatial-plugin-embeddings"
+host_api = "^1"
+cache_version = "1"
+
+[[enrichers]]
+id = "embeddings"
+provides = ["score:similarity"]
+
+[[enrichers.accepts]]
+role = "primary"
+mime = ["image/*", "video/*", "audio/*", "application/pdf", "text/*", "application/rtf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.oasis.opendocument.text", "application/octet-stream", "document/*"]
+access = ["file_path"]
+extensions = [
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "avif",
+    "mp4", "mkv", "webm", "mov", "avi", "m4v",
+    "wav", "mp3", "flac", "ogg", "opus", "m4a", "aac", "wma",
+    "pdf", "md", "markdown", "txt", "rst", "org", "html", "htm", "rtf",
+    "docx", "odt", "csv", "tsv",
+]
+
+[[enrichers.accepts]]
+role = "thumbnail"
+mime = ["image/*"]
+access = ["file_path"]
+
+[[enrichers.accepts]]
+role = "poster"
+mime = ["image/*"]
+access = ["file_path"]
+
+[[enrichers.accepts]]
+role = "primary"
+mime = ["image/*", "video/*"]
+access = ["file_path"]
+fetch = true
+
+[[layouts]]
+id = "embeddings"
+label = "Embeddings"
+score_axis = "z_override"
+legacy_control_map = { layout = "mode", x_pc = "pc_x", y_pc = "pc_y", z_pc = "pc_z", x_source = "text_axis_x_source", y_source = "text_axis_y_source", z_source = "text_axis_z_source", x_neg = "text_axis_x_neg", y_neg = "text_axis_y_neg", z_neg = "text_axis_z_neg", x_pos = "text_axis_x_pos", y_pos = "text_axis_y_pos", z_pos = "text_axis_z_pos" }
+
+[permissions]
+gpu = true
+filesystem = ["read"]
+subprocesses = ["media-index"]

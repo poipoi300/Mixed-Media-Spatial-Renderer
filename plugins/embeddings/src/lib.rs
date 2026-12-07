@@ -1,0 +1,178 @@
+//! Bundled multimodal embedding, search, and layout worker.
+
+#[cfg(unix)]
+mod client;
+mod enricher;
+mod layout;
+mod panel;
+mod store;
+
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use anyhow::ensure;
+use spatial_plugin_protocol::{PluginConfigureParams, PluginHealthResult};
+use spatial_sdk::api::ControlValues;
+use spatial_sdk::{PluginContext, PluginLifecycle, PluginServer, Result};
+
+pub use panel::config_panel;
+
+pub const MANIFEST: &str = include_str!("../spatial-plugin.toml");
+const CACHE_VERSION: &str = "1";
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+struct Config {
+    socket_path: Option<PathBuf>,
+    daemon_command: String,
+    device: String,
+    roots: Vec<String>,
+    batch_time: Duration,
+    yield_timeout: Duration,
+}
+
+#[cfg(unix)]
+impl Config {
+    fn read(values: &ControlValues) -> Result<Self> {
+        let socket_path = panel::read(values, "socket_path");
+        let socket_path = if socket_path.is_empty() {
+            std::env::var_os("MEDIA_INDEX_SOCKET")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("XDG_RUNTIME_DIR")
+                        .map(|dir| PathBuf::from(dir).join("media-index.sock"))
+                })
+        } else {
+            Some(PathBuf::from(socket_path))
+        };
+        let device = panel::read(values, "device");
+        ensure!(
+            matches!(device.as_str(), "" | "auto" | "cpu" | "gpu"),
+            "Device must be auto, cpu, or gpu"
+        );
+        Ok(Self {
+            socket_path,
+            daemon_command: panel::read(values, "daemon_command"),
+            device: if device.is_empty() {
+                "auto".into()
+            } else {
+                device
+            },
+            roots: panel::roots(values),
+            batch_time: Duration::from_millis(panel::number(
+                values,
+                "batch_time_ms",
+                2000.0,
+                50.0,
+                10_000.0,
+            ) as u64),
+            yield_timeout: Duration::from_millis(panel::number(
+                values,
+                "yield_timeout_ms",
+                5000.0,
+                0.0,
+                5000.0,
+            ) as u64),
+        })
+    }
+}
+
+#[cfg(not(unix))]
+struct Config;
+
+#[cfg(not(unix))]
+impl Config {
+    fn read(_values: &ControlValues) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+struct Runtime {
+    #[cfg(unix)]
+    config: Config,
+    store: Mutex<store::Store>,
+    layout: Mutex<layout::LayoutState>,
+    #[cfg(unix)]
+    daemon: Arc<client::Daemon>,
+    #[cfg(unix)]
+    bulk: Mutex<enricher::BulkState>,
+    #[cfg(unix)]
+    enrich_query: Mutex<store::LatestQuery>,
+    layout_query: Mutex<store::LatestQuery>,
+    layout_request: std::sync::atomic::AtomicU64,
+}
+
+impl Runtime {
+    fn new(config: Config) -> Self {
+        #[cfg(not(unix))]
+        let _ = config;
+        Self {
+            #[cfg(unix)]
+            daemon: Arc::new(client::Daemon::new(config.clone())),
+            #[cfg(unix)]
+            config,
+            store: Mutex::default(),
+            layout: Mutex::default(),
+            #[cfg(unix)]
+            bulk: Mutex::default(),
+            #[cfg(unix)]
+            enrich_query: Mutex::default(),
+            layout_query: Mutex::default(),
+            layout_request: 0.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Embeddings(Arc<Mutex<(u64, Arc<Runtime>)>>);
+
+impl Embeddings {
+    fn runtime(&self) -> Arc<Runtime> {
+        self.0.lock().unwrap().1.clone()
+    }
+}
+
+impl PluginLifecycle for Embeddings {
+    fn plugin_version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        vec!["enricher".into(), "layout".into()]
+    }
+
+    fn cache_version(&self) -> Option<&str> {
+        Some(CACHE_VERSION)
+    }
+
+    fn configure(&self, _ctx: &PluginContext, params: PluginConfigureParams) -> Result<()> {
+        let runtime = Arc::new(Runtime::new(Config::read(&params.settings)?));
+        let mut current = self.0.lock().unwrap();
+        if params.config_rev >= current.0 {
+            #[cfg(unix)]
+            runtime.daemon.start_in_background()?;
+            *current = (params.config_rev, runtime);
+        }
+        Ok(())
+    }
+
+    fn health(&self, _ctx: &PluginContext) -> Result<PluginHealthResult> {
+        #[cfg(unix)]
+        let message = self.runtime().daemon.health();
+        #[cfg(not(unix))]
+        let message = Some(enricher::UNIX_ONLY.to_owned());
+        Ok(PluginHealthResult { ok: true, message })
+    }
+}
+
+pub fn server() -> PluginServer {
+    let runtime = Runtime::new(Config::read(&ControlValues::new()).expect("default config"));
+    let plugin = Embeddings(Arc::new(Mutex::new((0, Arc::new(runtime)))));
+    PluginServer::new(plugin.clone())
+        .with_enricher(plugin.clone())
+        .with_layout(plugin)
+}

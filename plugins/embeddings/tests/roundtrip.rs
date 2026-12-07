@@ -1,0 +1,1019 @@
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spatial_plugin_embeddings::{config_panel, server, MANIFEST};
+use spatial_plugin_protocol::content::methods::*;
+use spatial_plugin_protocol::*;
+use spatial_sdk::api::{ControlPanel, ControlPersist, ControlSection, ControlValues};
+use spatial_sdk::{PluginIdentity, Result};
+
+const WAIT: Duration = Duration::from_secs(3);
+const DIM: usize = 4;
+
+struct Session {
+    host: UnixStream,
+    server: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Session {
+    fn start() -> Self {
+        let (host, peer) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(WAIT)).unwrap();
+        let reader = peer.try_clone().unwrap();
+        let server = server().with_identity(PluginIdentity::default());
+        let mut session = Self {
+            host,
+            server: Some(thread::spawn(move || server.run_over_streams(reader, peer))),
+        };
+        session.send_request(1, PLUGIN_HELLO, json!({
+            "protocol_version": PROTOCOL_VERSION, "host_version": "1", "plugin_id": "builtin:embeddings",
+            "alias": "embeddings", "data_dir": ""
+        }));
+        let hello: PluginHelloResult = session.result(1);
+        assert_eq!(hello.cache_version.as_deref(), Some("1"));
+        assert_eq!(hello.capabilities, ["enricher", "layout"]);
+        session
+    }
+
+    fn configure(&mut self, socket: &Path, extra: Value) {
+        let mut settings = json!({"socket_path": socket, "device": "cpu"});
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        self.send_request(
+            2,
+            PLUGIN_CONFIGURE,
+            json!({"config_rev": 1, "settings": settings}),
+        );
+        self.result::<Value>(2);
+    }
+
+    fn send(&mut self, request: RpcMessage) {
+        write_json_rpc(&mut self.host, &request).unwrap();
+    }
+
+    fn send_request(&mut self, id: u64, method: &str, params: Value) {
+        self.send(RpcMessage::Request(RpcRequest::new(id, method, params)));
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(RpcMessage::Notification(RpcNotification::new(
+            method, params,
+        )));
+    }
+
+    fn next(&mut self) -> RpcMessage {
+        read_frame(&mut self.host, None)
+            .expect("read plugin message")
+            .expect("plugin ended")
+            .decode_json_rpc()
+            .unwrap()
+    }
+
+    fn response(&mut self, id: u64) -> RpcResponse {
+        let RpcMessage::Response(response) = self.next() else {
+            panic!("expected response for {id}")
+        };
+        assert_eq!(response.id, RpcId::Number(id));
+        response
+    }
+
+    fn result<T: DeserializeOwned>(&mut self, id: u64) -> T {
+        let reply = self.response(id);
+        assert_eq!(reply.error, None);
+        serde_json::from_value(reply.result.unwrap_or(Value::Null)).unwrap()
+    }
+
+    fn activity(&mut self) -> PluginActivityNotice {
+        let RpcMessage::Notification(activity) = self.next() else {
+            panic!("expected plugin activity")
+        };
+        assert_eq!(activity.method, PLUGIN_ACTIVITY);
+        serde_json::from_value(activity.params).unwrap()
+    }
+
+    fn enrich_async(&mut self, id: u64, items: &[EnrichBatchItem], controls: Value) {
+        self.send_request(id, ENRICH_BATCH, json!({
+            "enricher_id": "embeddings", "request_id": id, "items": items, "control_values": controls
+        }));
+    }
+
+    fn enrich(&mut self, id: u64, items: &[EnrichBatchItem], controls: Value) -> EnrichBatchResult {
+        self.enrich_async(id, items, controls);
+        self.result(id)
+    }
+
+    fn project(
+        &mut self,
+        id: u64,
+        items: &[u64],
+        controls: Value,
+        refit: bool,
+    ) -> LayoutProjectResult {
+        self.send_request(
+            id,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": items, "control_values": controls,
+                "activated": refit.then_some("refit"), "offset": 0, "limit": 100
+            }),
+        );
+        self.result(id)
+    }
+
+    fn finish(mut self) {
+        self.send_request(900, PLUGIN_SHUTDOWN, Value::Null);
+        self.result::<Value>(900);
+        self.host.shutdown(Shutdown::Both).unwrap();
+        self.server.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.host.shutdown(Shutdown::Both);
+    }
+}
+
+#[derive(Clone)]
+struct Request {
+    connection: usize,
+    body: Value,
+}
+
+type MockResponse = (Value, Vec<u8>);
+
+struct Mock {
+    requests: Arc<Mutex<Vec<Request>>>,
+    stopping: Arc<AtomicBool>,
+    accept: Option<thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(
+        socket: &Path,
+        handle: impl Fn(Value) -> MockResponse + Send + Sync + 'static,
+    ) -> Self {
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handle = Arc::new(handle);
+        let accept = {
+            let stopping = Arc::clone(&stopping);
+            let requests = Arc::clone(&requests);
+            thread::spawn(move || {
+                let mut connections = 0;
+                while !stopping.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            connections += 1;
+                            let requests = Arc::clone(&requests);
+                            let handle = Arc::clone(&handle);
+                            thread::spawn(move || {
+                                let mut socket = BufReader::new(socket);
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    if !matches!(socket.read_line(&mut line), Ok(n) if n > 0) {
+                                        break;
+                                    }
+                                    let body: Value = serde_json::from_str(&line).unwrap();
+                                    requests.lock().unwrap().push(Request {
+                                        connection: connections,
+                                        body: body.clone(),
+                                    });
+                                    let (header, binary) = handle(body);
+                                    let mut bytes = serde_json::to_vec(&header).unwrap();
+                                    bytes.push(b'\n');
+                                    bytes.extend(binary);
+                                    if socket.get_mut().write_all(&bytes).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(error) => panic!("accept mock connection: {error}"),
+                    }
+                }
+            })
+        };
+        Self {
+            requests,
+            stopping,
+            accept: Some(accept),
+        }
+    }
+
+    fn calls(&self, name: &str) -> Vec<Request> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.body["cmd"] == name)
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.accept.take().unwrap().join().unwrap();
+    }
+}
+
+fn ndjson(mut value: Value) -> MockResponse {
+    value["protocol_version"] = json!(1);
+    value["ok"] = json!(true);
+    (value, Vec::new())
+}
+
+fn hello_v2() -> MockResponse {
+    let modal = |id: &str, shared: &[&str]| {
+        json!({
+            "space_id": id, "model_id": "mock", "dimension": DIM, "dtype": "float32", "shared_with": shared
+        })
+    };
+    (
+        json!({
+            "protocol_version": 2, "ok": true, "embedding_spaces": {
+                "text": modal("visual", &["image", "pdf"]),
+                "image": modal("visual", &["text", "pdf"]),
+                "pdf": modal("visual", &["text", "image"]),
+                "audio": modal("audio-only", &[]),
+            }
+        }),
+        Vec::new(),
+    )
+}
+
+fn text(request: &Value) -> MockResponse {
+    let vectors: Vec<_> = request["texts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|text| match text.as_str().unwrap() {
+            "east" => [1.0f32, 0.0, 0.0, 0.0],
+            "west" => [-1.0, 0.0, 0.0, 0.0],
+            _ => [0.0, 1.0, 0.0, 0.0],
+        })
+        .collect();
+    ndjson(json!({"layout_space_id": "visual", "dim": DIM, "vectors": vectors}))
+}
+
+type BinaryRow<'a> = (String, &'a str, &'a str, Option<String>, Option<[f32; DIM]>);
+
+fn binary(rows: Vec<BinaryRow<'_>>) -> MockResponse {
+    let mut groups = BTreeMap::<(&str, &str), Vec<_>>::new();
+    let mut items = Vec::new();
+    for (path, modality, space, digest, values) in rows {
+        if let Some(values) = values {
+            groups
+                .entry((space, modality))
+                .or_default()
+                .push((path, digest, values));
+        } else {
+            items.push(json!({
+                "path": path, "status": "unchanged", "modality": modality,
+                "space_id": space, "dim": DIM, "sha256": digest, "stream_id": null, "vector_offset": null
+            }));
+        }
+    }
+    let mut raw = Vec::new();
+    let mut streams = Vec::new();
+    for ((space, modality), values) in groups {
+        let id = format!("s{}", streams.len());
+        streams.push(json!({
+            "stream_id": id, "space_id": space, "modality": modality,
+            "dtype": "float32", "endianness": "little", "dim": DIM, "count": values.len(),
+            "byte_offset": raw.len(), "byte_length": values.len() * DIM * 4,
+        }));
+        for (offset, (path, digest, values)) in values.into_iter().enumerate() {
+            items.push(json!({
+                "path": path, "modality": modality, "space_id": space,
+                "dim": DIM, "sha256": digest, "stream_id": id, "vector_offset": offset,
+            }));
+            for value in values {
+                raw.extend(value.to_le_bytes());
+            }
+        }
+    }
+    (
+        json!({
+            "protocol_version": 2, "ok": true, "items": items, "binary_streams": streams,
+            "total_binary_bytes": raw.len(),
+        }),
+        raw,
+    )
+}
+
+fn ephemeral(request: &Value) -> MockResponse {
+    let rows = request["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| {
+            let path = path.as_str().unwrap();
+            let bytes = fs::read(path).unwrap();
+            let digest = hex::encode(Sha256::digest(&bytes));
+            let (modality, space) = if path.ends_with(".wav") {
+                ("audio", "audio-only")
+            } else {
+                ("image", "visual")
+            };
+            let values = if request["known_digests"][path] == digest {
+                None
+            } else {
+                Some(match bytes[0] {
+                    b'a' => [1.0, 0.0, 0.0, 0.0],
+                    b'b' => [-1.0, 0.0, 0.0, 0.0],
+                    b'c' => [0.0, 1.0, 0.0, 0.0],
+                    _ => [0.0, 0.0, 1.0, 0.0],
+                })
+            };
+            (path.to_owned(), modality, space, Some(digest), values)
+        })
+        .collect();
+    binary(rows)
+}
+
+fn file(dir: &Path, name: &str, contents: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, contents).unwrap();
+    fs::canonicalize(path).unwrap()
+}
+
+fn item(
+    id: u64,
+    path: &Path,
+    local: bool,
+    role: RepresentationRole,
+    mime: &str,
+) -> EnrichBatchItem {
+    EnrichBatchItem {
+        item_id: id,
+        item_key: if local {
+            ItemKey::file(path)
+        } else {
+            ItemKey::url_catalog("test", &id.to_string())
+        },
+        item_rev: 1,
+        gen: format!("gen-{id}"),
+        repr: Representation {
+            role,
+            mime: mime.to_owned(),
+            access: RepresentationAccess::FilePath {
+                path: path.to_str().unwrap().to_owned(),
+            },
+            width: None,
+            height: None,
+            duration_seconds: None,
+            stamp: None,
+        },
+        facets: BTreeMap::new(),
+    }
+}
+
+fn collect_widgets(value: &Value, fields: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| collect_widgets(item, fields)),
+        Value::Object(object) => {
+            if let Some(id) = value["id"].as_str().filter(|_| value["kind"].is_string()) {
+                fields.insert(id.into(), value["persist"].as_str().expect(id).into());
+            }
+            object
+                .values()
+                .for_each(|item| collect_widgets(item, fields));
+        }
+        _ => {}
+    }
+}
+
+fn assert_sections(result: &LayoutProjectResult) -> BTreeMap<String, String> {
+    let mut widgets = BTreeMap::new();
+    collect_widgets(&json!(result.sections), &mut widgets);
+    let typed: Vec<ControlSection> = serde_json::from_value(json!(result.sections)).unwrap();
+    assert!(!typed.is_empty());
+    for id in ["mode", "scale"] {
+        assert_eq!(widgets[id], "view");
+    }
+    for id in ["query", "search_mode", "threshold", "top_k", "refit"] {
+        assert_eq!(widgets[id], "none");
+    }
+    widgets
+}
+
+#[test]
+fn manifest_selects_multimodal_files_and_explicit_stream_fetch() {
+    use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
+    let manifest = PluginManifest::parse_toml(MANIFEST).unwrap();
+    assert_eq!(manifest.entry, "spatial-plugin-embeddings");
+    assert_eq!(manifest.enrichers[0].provides, ["score:similarity"]);
+    assert_eq!(manifest.layouts[0].score_axis, ScoreAxisPolicy::ZOverride);
+    let selectors = &manifest.enrichers[0].accepts;
+    let extensions: BTreeSet<_> = selectors
+        .iter()
+        .flat_map(|selector| &selector.extensions)
+        .map(String::as_str)
+        .collect();
+    for ext in ["tiff", "webm", "wav", "pdf", "docx", "txt", "csv"] {
+        assert!(extensions.contains(ext));
+    }
+    let mut image = item(
+        1,
+        Path::new("/fixture/image.png"),
+        false,
+        RepresentationRole::Primary,
+        "image/png",
+    )
+    .repr;
+    image.access = RepresentationAccess::PluginStream {
+        handle: "stream".into(),
+    };
+    let thumb = item(
+        2,
+        Path::new("/fixture/thumb.png"),
+        false,
+        RepresentationRole::Thumbnail,
+        "image/png",
+    )
+    .repr;
+    assert_eq!(
+        match_representations(selectors, &[image.clone(), thumb]),
+        SelectorMatch::Direct(1)
+    );
+    assert_eq!(
+        match_representations(selectors, &[image]),
+        SelectorMatch::NeedsFetch(0)
+    );
+    let panel: ControlPanel = config_panel(&ControlValues::new());
+    let fields: BTreeMap<_, _> = panel
+        .walk()
+        .into_iter()
+        .filter(|(widget, _)| widget.value().is_some())
+        .map(|(widget, _)| (widget.id(), widget.own_persist()))
+        .collect();
+    for id in ["daemon_command", "socket_path", "device", "batch_time_ms"] {
+        assert_eq!(fields[id], ControlPersist::None);
+    }
+}
+
+#[test]
+fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let pdf = file(&root, "local.pdf", b"doc");
+    let picture = file(&root, "local.png", b"a");
+    let thumb = file(folder.path(), "thumb.png", b"c");
+    let audio = file(folder.path(), "voice.wav", b"d");
+    let added = file(folder.path(), "added.png", b"d");
+
+    let daemon = Mock::start(&socket, {
+        let pdf = pdf.to_str().unwrap().to_owned();
+        let picture = picture.to_str().unwrap().to_owned();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "index_folders" => ndjson(json!({"state": "idle", "indexed": 2, "remaining": 0})),
+            "vectors" => binary(vec![
+                (
+                    pdf.clone(),
+                    "pdf",
+                    "visual",
+                    None,
+                    Some([-1.0, 0.0, 0.0, 0.0]),
+                ),
+                (
+                    picture.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                ),
+            ]),
+            "embed_paths" => ephemeral(&request),
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root}));
+    let items = [
+        item(
+            11,
+            &pdf,
+            true,
+            RepresentationRole::Primary,
+            "application/pdf",
+        ),
+        item(12, &picture, true, RepresentationRole::Primary, "image/png"),
+        item(
+            13,
+            &thumb,
+            false,
+            RepresentationRole::Thumbnail,
+            "image/png",
+        ),
+        item(14, &audio, false, RepresentationRole::Primary, "audio/wav"),
+    ];
+    let output = session.enrich(3, &items, json!({"query": "east"}));
+    assert_eq!(output.results.len(), 4);
+    assert_eq!(output.results[0].scores["similarity"], 0.0);
+    assert_eq!(output.results[1].scores["similarity"], 1.0);
+    assert_eq!(output.results[2].scores["similarity"], 0.5);
+    assert_eq!(
+        output.results[3].state,
+        Some(EnricherItemState::NotApplicable {
+            reason: "distinct embedding space: audio-only".into()
+        })
+    );
+    assert_eq!(output.results[3].gen, "gen-14");
+    assert_eq!(output.results[3].request_id, 3);
+    let wire_output = serde_json::to_value(output).unwrap();
+    assert!(wire_output["results"][1].get("vector").is_none());
+    assert!(wire_output["results"][1].get("attributes").is_none());
+    assert_eq!(daemon.calls("vectors")[0].body["binary"], true);
+    assert_eq!(daemon.calls("vectors")[0].body["roots"], json!([root]));
+    assert_eq!(daemon.calls("index_folders")[0].body["steps"], 1);
+    let requests = daemon.calls("embed_paths");
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.body["binary"] == true && request.body["persist"] == false));
+
+    let first = session.project(4, &[11, 12, 13, 14, 99], json!({}), false);
+    assert_eq!(first.points.len(), 3);
+    assert_ne!(first.points[0].position, first.points[1].position);
+    assert_eq!(
+        first.unmapped_reasons[&14],
+        "distinct embedding space: audio-only"
+    );
+    assert_eq!(first.unmapped_reasons[&99], "Waiting for an embedding");
+    assert_sections(&first);
+
+    let addition = item(15, &added, false, RepresentationRole::Poster, "image/png");
+    session.enrich(5, &[addition], json!({}));
+    let new = session.project(6, &[11, 12, 13, 15], json!({}), false);
+    assert_eq!(new.frame_id, first.frame_id);
+    assert_eq!(&new.points[..3], first.points.as_slice());
+    let refit = session.project(7, &[11, 12, 13, 15], json!({}), true);
+    assert_ne!(refit.frame_id, new.frame_id);
+    assert_ne!(refit.points[0].position, new.points[0].position);
+
+    let pick = session.project(
+        8,
+        &[11, 12, 13, 15],
+        json!({"mode": "pick_components", "pc_x": "1", "pc_y": "0", "pc_z": "1"}),
+        false,
+    );
+    assert_ne!(pick.frame_id, refit.frame_id);
+    for id in ["pc_x", "pc_y", "pc_z"] {
+        assert_eq!(assert_sections(&pick)[id], "view");
+    }
+    assert!(pick.axis_labels[0].as_deref().unwrap().starts_with("PC2"));
+    assert!(pick.axis_labels[1].as_deref().unwrap().starts_with("PC1"));
+
+    let text_controls = json!({
+        "mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east", "text_axis_y_source": "pc:0"
+    });
+    let axes = session.project(9, &[11, 12, 13, 15], text_controls.clone(), false);
+    assert_ne!(axes.frame_id, pick.frame_id);
+    assert_eq!(
+        axes.axis_pole_labels.as_ref().unwrap()[0],
+        Some(["west".into(), "east".into()])
+    );
+    assert_eq!(axes.points[0].position[0], -12.0);
+    assert_eq!(axes.points[1].position[0], 12.0);
+    let fields = assert_sections(&axes);
+    for id in ["text_axis_x_neg", "text_axis_x_pos", "text_axis_y_source"] {
+        assert_eq!(fields[id], "view");
+    }
+    let mut place = text_controls;
+    place["query"] = json!("east");
+    place["search_mode"] = json!("place");
+    let placed = session.project(10, &[11, 12, 13, 15], place, false);
+    assert_eq!(placed.frame_id, axes.frame_id);
+    assert_eq!(placed.synthetic_points[0].media_type, "query");
+    assert_eq!(
+        placed.synthetic_points[0].position,
+        placed.points[1].position
+    );
+    assert!(placed.points.iter().all(|point| point.mutable_position));
+
+    let unchanged = session.enrich(11, &items[2..3], json!({"query": "east"}));
+    assert_eq!(unchanged.results[0].scores["similarity"], 0.5);
+    fs::write(&thumb, b"b").unwrap();
+    let replaced = session.enrich(12, &items[2..3], json!({"query": "east"}));
+    assert_eq!(replaced.results[0].scores["similarity"], 0.0);
+    let last = daemon.calls("embed_paths");
+    let digest = hex::encode(Sha256::digest(b"c"));
+    assert!(last[last.len() - 2..]
+        .iter()
+        .all(|call| call.body["known_digests"][thumb.to_str().unwrap()] == digest));
+    let filtered = session.project(
+        13,
+        &[11, 12, 13, 15],
+        json!({"query": "east", "search_mode": "filter", "threshold": 0.6, "top_k": 1}),
+        false,
+    );
+    assert_eq!(
+        filtered
+            .points
+            .iter()
+            .map(|point| point.item_id)
+            .collect::<Vec<_>>(),
+        [12]
+    );
+    assert_eq!(filtered.unmapped_reasons[&13], "Below similarity threshold");
+    let hello = daemon.calls("hello");
+    assert_eq!(hello.len(), 2);
+    assert_ne!(hello[0].connection, hello[1].connection);
+    session.finish();
+}
+
+#[test]
+fn v1_fallback_indexes_multimodal_root_and_embeds_selected_representations() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let pdf = file(&root, "local.pdf", b"pdf");
+    let audio = file(&root, "local.wav", b"audio");
+    let thumb = file(folder.path(), "thumbnail.png", b"thumb");
+    let poster = file(folder.path(), "poster.png", b"poster");
+    let fetched = file(folder.path(), "fetched.png", b"fetched");
+    let daemon = Mock::start(&socket, {
+        let root = root.clone();
+        let pdf = pdf.clone();
+        let audio = audio.clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => (
+                json!({"ok": false, "protocol_version": 1, "error": {"code": "unknown_command", "message": "hello"}}),
+                Vec::new(),
+            ),
+            "status" => ndjson(json!({"indexing": {"roots": [root]}})),
+            "index_folders" => ndjson(json!({"state": "idle", "indexed": 2, "remaining": 0})),
+            "vectors" => ndjson(json!({"layout_space_id": "visual", "dim": DIM, "vectors": {
+                pdf.to_str().unwrap(): [1.0, 0.0, 0.0, 0.0],
+                audio.to_str().unwrap(): [0.0, 0.0, 1.0, 0.0]
+            }})),
+            "embed_images" => {
+                let vectors: BTreeMap<_, _> = request["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| (path.as_str().unwrap(), [-1.0, 0.0, 0.0, 0.0]))
+                    .collect();
+                ndjson(json!({"layout_space_id": "visual", "dim": DIM, "vectors": vectors}))
+            }
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let items = [
+        item(
+            1,
+            &pdf,
+            true,
+            RepresentationRole::Primary,
+            "application/pdf",
+        ),
+        item(2, &audio, true, RepresentationRole::Primary, "audio/wav"),
+        item(3, &thumb, false, RepresentationRole::Thumbnail, "image/png"),
+        item(4, &poster, false, RepresentationRole::Poster, "image/png"),
+        item(5, &fetched, false, RepresentationRole::Primary, "image/png"),
+    ];
+    let result = session.enrich(3, &items, json!({"query": "east"}));
+    assert_eq!(result.results.len(), 5);
+    assert!(result
+        .results
+        .iter()
+        .all(|item| item.state == Some(EnricherItemState::Done)));
+    assert_eq!(result.results[0].scores["similarity"], 1.0);
+    assert_eq!(result.results[1].scores["similarity"], 0.5);
+    assert_eq!(result.results[2].scores["similarity"], 0.0);
+    assert_eq!(
+        daemon.calls("index_folders")[0].body["roots"],
+        json!([root])
+    );
+    assert_ne!(daemon.calls("vectors")[0].body["binary"], true);
+    let images = daemon.calls("embed_images");
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|call| call.body["persist"] == false));
+    assert_eq!(
+        images
+            .iter()
+            .map(|call| call.body["paths"].as_array().unwrap().len())
+            .sum::<usize>(),
+        3
+    );
+    assert!(daemon.calls("embed_paths").is_empty());
+    session.finish();
+}
+
+#[test]
+fn queries_finish_while_bulk_is_blocked_and_cancel_stops_the_slice() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let ready = file(folder.path(), "ready.png", b"a");
+    let slow = file(folder.path(), "slow.png", b"c");
+    let slow_path = slow.to_str().unwrap().to_owned();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => {
+                if request["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|path| *path == slow_path)
+                {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
+                }
+                ephemeral(&request)
+            }
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"batch_time_ms": 50}));
+    let ready = item(1, &ready, false, RepresentationRole::Thumbnail, "image/png");
+    session.enrich(3, &[ready], json!({}));
+    let slow = item(2, &slow, false, RepresentationRole::Poster, "image/png");
+    session.enrich_async(4, &[slow], json!({}));
+    entered.recv_timeout(WAIT).unwrap();
+
+    let start = Instant::now();
+    let result = session.project(
+        5,
+        &[1, 2],
+        json!({"query": "east", "search_mode": "place"}),
+        false,
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(result.synthetic_points.len(), 1);
+    assert_eq!(result.unmapped_reasons[&2], "Waiting for an embedding");
+    assert_ne!(
+        daemon.calls("embed_text")[0].connection,
+        daemon.calls("embed_paths")[1].connection
+    );
+
+    let start = Instant::now();
+    session.notify(CANCEL_REQUEST, json!({"request_id": 4}));
+    assert_eq!(session.response(4).error.unwrap().code, RpcError::CANCELLED);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    release.send(()).unwrap();
+    session.finish();
+}
+
+#[test]
+fn gpu_yield_ack_and_timeout_clear_activity() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "image.png", b"a");
+    let daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "embed_paths" => ephemeral(&request),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let sample = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "yield_timeout_ms": 650}));
+    session.enrich_async(3, std::slice::from_ref(&sample), json!({}));
+    let activity = session.activity();
+    assert!(activity.busy_local_gpu && activity.local_gpu_shared);
+    assert_eq!(activity.active_jobs, 1);
+    assert!(daemon.calls("embed_paths").is_empty());
+    let start = Instant::now();
+    session.notify("host.yield_ack", json!({"seq": 1}));
+    assert!(!session.activity().busy_local_gpu);
+    assert!(start.elapsed() < Duration::from_millis(400));
+    assert_eq!(
+        session.result::<EnrichBatchResult>(3).results[0].state,
+        Some(EnricherItemState::Done)
+    );
+
+    let start = Instant::now();
+    session.enrich_async(4, &[sample], json!({}));
+    assert!(session.activity().busy_local_gpu);
+    let done = session.activity();
+    assert!(!done.busy_local_gpu && done.local_gpu_shared);
+    assert_eq!(done.active_jobs, 0);
+    assert!(start.elapsed() >= Duration::from_millis(630));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    session.result::<EnrichBatchResult>(4);
+    assert!(daemon
+        .calls("embed_paths")
+        .iter()
+        .all(|call| call.body["device"] == "auto"));
+    let sample = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    session.enrich_async(5, &[sample], json!({}));
+    assert!(session.activity().busy_local_gpu);
+    session.notify(CANCEL_REQUEST, json!({"request_id": 5}));
+    assert!(!session.activity().busy_local_gpu);
+    assert_eq!(session.response(5).error.unwrap().code, RpcError::CANCELLED);
+    assert_eq!(daemon.calls("embed_paths").len(), 2);
+    session.finish();
+}
+
+#[test]
+fn unavailable_daemon_leaves_items_pending_and_recovers() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "image.png", b"a");
+    let mut session = Session::start();
+    let start = Instant::now();
+    session.configure(&socket, json!({}));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    let item = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    let pending = session.enrich(3, std::slice::from_ref(&item), json!({}));
+    assert_eq!(pending.results[0].state, Some(EnricherItemState::Pending));
+    let _daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "embed_paths" => ephemeral(&request),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let ready = session.enrich(4, &[item], json!({}));
+    assert_eq!(ready.results[0].state, Some(EnricherItemState::Done));
+    session.finish();
+}
+
+#[test]
+fn search_uses_text_space_even_when_default_pca_is_in_another_space() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let audio_a = file(folder.path(), "audio-a.wav", b"a");
+    let audio_b = file(folder.path(), "audio-b.wav", b"b");
+    let image = file(folder.path(), "image.png", b"a");
+    let _daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "embed_paths" => ephemeral(&request),
+        "embed_text" => text(&request),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let items = [
+        item(1, &audio_a, false, RepresentationRole::Primary, "audio/wav"),
+        item(2, &audio_b, false, RepresentationRole::Primary, "audio/wav"),
+        item(3, &image, false, RepresentationRole::Thumbnail, "image/png"),
+    ];
+    session.enrich(3, &items, json!({}));
+    let default = session.project(4, &[1, 2, 3], json!({}), false);
+    assert_eq!(
+        default
+            .points
+            .iter()
+            .map(|point| point.item_id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let query = session.project(
+        5,
+        &[1, 2, 3],
+        json!({"query": "east", "search_mode": "place"}),
+        false,
+    );
+    assert_eq!(
+        query
+            .points
+            .iter()
+            .map(|point| point.item_id)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    assert_eq!(query.synthetic_points.len(), 1);
+    assert_eq!(
+        query.unmapped_reasons[&1],
+        "distinct embedding space: audio-only"
+    );
+    assert_eq!(
+        query.unmapped_reasons[&2],
+        "distinct embedding space: audio-only"
+    );
+    assert_eq!(query.frame_id, default.frame_id);
+    let cleared = session.project(6, &[1, 2, 3], json!({}), false);
+    assert_eq!(cleared.points, default.points);
+    assert_eq!(cleared.frame_id, default.frame_id);
+    session.finish();
+}
+
+#[test]
+fn a_new_query_fences_the_blocked_query_even_without_a_host_cancel() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "image.png", b"a");
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => ephemeral(&request),
+            "embed_text" => {
+                if request["texts"] == json!(["west"]) {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
+                }
+                text(&request)
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let mut sample = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    session.enrich_async(3, std::slice::from_ref(&sample), json!({"query": "west"}));
+    entered.recv_timeout(WAIT).unwrap();
+    sample.gen = "current".into();
+    session.enrich_async(4, &[sample], json!({"query": "east"}));
+
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let RpcMessage::Response(reply) = session.next() else {
+            panic!("expected response")
+        };
+        assert!(seen.insert(reply.id.clone()));
+        match reply.id {
+            RpcId::Number(3) => assert_eq!(reply.error.unwrap().code, RpcError::CANCELLED),
+            RpcId::Number(4) => {
+                assert!(reply.error.is_none());
+                let batch: EnrichBatchResult =
+                    serde_json::from_value(reply.result.unwrap()).unwrap();
+                assert_eq!(batch.results[0].gen, "current");
+                assert_eq!(batch.results[0].request_id, 4);
+                assert_eq!(batch.results[0].scores["similarity"], 1.0);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+    let queries = daemon.calls("embed_text");
+    assert_ne!(queries[0].connection, queries[1].connection);
+    release.send(()).unwrap();
+    session.finish();
+}
+
+#[test]
+fn malformed_binary_offsets_fail_without_consuming_the_next_connection() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "image.png", b"a");
+    let malformed = AtomicBool::new(true);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => {
+                let (mut header, raw) = ephemeral(&request);
+                if malformed.swap(false, Ordering::Relaxed) {
+                    header["binary_streams"][0]["byte_offset"] = json!(1);
+                }
+                (header, raw)
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let sample = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    let bad = session.enrich(3, std::slice::from_ref(&sample), json!({}));
+    let reason = "Invalid media-index stream offsets or sizes";
+    assert_eq!(
+        bad.results[0].state,
+        Some(EnricherItemState::Failed {
+            reason: reason.into()
+        })
+    );
+    let project = session.project(4, &[1], json!({}), false);
+    assert_eq!(project.unmapped_reasons[&1], reason);
+    let recovered = session.enrich(5, &[sample], json!({}));
+    assert_eq!(recovered.results[0].state, Some(EnricherItemState::Done));
+    let requests = daemon.calls("embed_paths");
+    assert_ne!(requests[0].connection, requests[1].connection);
+    session.finish();
+}

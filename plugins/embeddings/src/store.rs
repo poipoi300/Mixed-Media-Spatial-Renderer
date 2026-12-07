@@ -1,0 +1,151 @@
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
+
+use anyhow::Result;
+use spatial_plugin_protocol::EnricherItemState;
+use spatial_sdk::CancelToken;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Space {
+    pub id: String,
+    pub dim: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Vector {
+    pub space: Space,
+    pub values: Vec<f32>,
+    #[cfg(unix)]
+    pub sha256: Option<String>,
+}
+
+impl Vector {
+    #[cfg(any(unix, test))]
+    pub fn normalized(space: Space, mut values: Vec<f32>, sha256: Option<String>) -> Result<Self> {
+        anyhow::ensure!(
+            !space.id.is_empty() && space.dim > 0 && space.dim == values.len(),
+            "Invalid embedding space or dimension"
+        );
+        let squared = values
+            .iter()
+            .map(|&value| f64::from(value).powi(2))
+            .sum::<f64>();
+        anyhow::ensure!(
+            squared.is_finite() && squared > 0.0,
+            "Embedding has zero or non-finite norm"
+        );
+        let norm = squared.sqrt();
+        for value in &mut values {
+            *value = (f64::from(*value) / norm) as f32;
+        }
+        #[cfg(not(unix))]
+        let _ = sha256;
+        Ok(Self {
+            space,
+            values,
+            #[cfg(unix)]
+            sha256,
+        })
+    }
+
+    pub fn cosine(&self, other: &Self) -> Option<f32> {
+        (self.space == other.space).then(|| dot(&self.values, &other.values))
+    }
+}
+
+// Independent accumulators allow the compiler to vectorize the dot product.
+fn dot(left: &[f32], right: &[f32]) -> f32 {
+    let mut sums = [0.0; 8];
+    let mut left = left.chunks_exact(8);
+    let mut right = right.chunks_exact(8);
+    for (left, right) in left.by_ref().zip(right.by_ref()) {
+        for lane in 0..8 {
+            sums[lane] += left[lane] * right[lane];
+        }
+    }
+    let tail = left
+        .remainder()
+        .iter()
+        .zip(right.remainder())
+        .map(|(a, b)| a * b)
+        .sum::<f32>();
+    (sums.into_iter().sum::<f32>() + tail).clamp(-1.0, 1.0)
+}
+
+pub(crate) fn similarity(cosine: f32) -> f32 {
+    (cosine + 1.0) * 0.5
+}
+
+pub(crate) fn distinct_space(space: &Space) -> String {
+    format!("distinct embedding space: {}", space.id)
+}
+
+#[derive(Default)]
+pub(crate) struct Store {
+    pub items: BTreeMap<u64, StoredItem>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StoredItem {
+    #[cfg(unix)]
+    pub request_id: u64,
+    #[cfg(unix)]
+    pub gen: String,
+    #[cfg(unix)]
+    pub item_rev: u64,
+    #[cfg(unix)]
+    pub repr: spatial_plugin_protocol::Representation,
+    pub state: EnricherItemState,
+    pub vector: Option<std::sync::Arc<Vector>>,
+}
+
+impl StoredItem {
+    pub fn reason(&self) -> &str {
+        match &self.state {
+            EnricherItemState::Pending => "Waiting for an embedding",
+            EnricherItemState::NotApplicable { reason } | EnricherItemState::Failed { reason } => {
+                reason
+            }
+            EnricherItemState::Done => "No embedding available",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LatestQuery {
+    request: u64,
+    key: Vec<String>,
+    cancel: CancelToken,
+}
+
+impl LatestQuery {
+    pub fn begin(&mut self, request: u64, key: &[String]) -> CancelToken {
+        if request < self.request && self.key != key {
+            let stale = CancelToken::default();
+            stale.cancel();
+            return stale;
+        }
+        if self.key != key {
+            self.cancel.cancel();
+            self.cancel = CancelToken::default();
+            self.key = key.to_vec();
+        }
+        self.request = self.request.max(request);
+        self.cancel.clone()
+    }
+}
+
+pub(crate) fn lock_cancellable<'a, T>(
+    lock: &'a Mutex<T>,
+    check: impl Fn() -> Result<()>,
+) -> Result<MutexGuard<'a, T>> {
+    loop {
+        check()?;
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}

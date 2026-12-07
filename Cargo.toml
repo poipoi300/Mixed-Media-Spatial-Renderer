@@ -16,6 +16,7 @@ members = [
     "crates/embedding_api",
     "crates/url_catalog",
     "crates/desktop_windows",
+    "plugins/embeddings",
 ]
 resolver = "2"
 
