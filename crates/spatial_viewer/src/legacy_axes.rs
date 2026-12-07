@@ -7,47 +7,29 @@
 //! (`POST /plugins/{id}/legacy-axes`), in the background, and copies the old
 //! arrangement to the view the answer names only when every axis it needs
 //! resolved to one facet. A plugin without the route answers 404 or 501 and
-//! is skipped.
+//! is skipped. A view counts as asked only once the host gave a definite
+//! answer, so one that failed is asked again when the view next opens.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
-use serde::{Deserialize, Serialize};
-use spatial_api::{SourceEntry, SpatialApiClient, ViewKeyInput, AUTH_TOKEN_HEADER};
+use spatial_api::{
+    ControlValue, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, PluginStatus,
+    SourceEntry, SpatialApiClient, ViewKeyInput, AUTH_TOKEN_HEADER,
+};
 
 use crate::arrangement_store::{ArrangementStore, LegacyAxesProbe};
 use crate::folders::ManualArrangement;
 
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 const AXIS_KEYS: [&str; 3] = ["x", "y", "z"];
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long enough for a plugin's first answer after an upgrade, which may have
+/// to read every source before it can tell.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What a plugin answers: the facet each axis meant, and the axes it could
-/// not tell apart.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub(crate) struct LegacyAxesAnswer {
-    #[serde(default)]
-    pub axes: Vec<Option<String>>,
-    #[serde(default)]
-    pub ambiguous: Vec<AmbiguousAxis>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub(crate) struct AmbiguousAxis {
-    #[serde(default)]
-    pub index: usize,
-    #[serde(default)]
-    pub candidates: Vec<String>,
-    #[serde(default)]
-    pub reason: String,
-}
-
-#[derive(Serialize)]
-struct LegacyAxesBody<'a> {
-    axes: BTreeMap<&'static str, i64>,
-    source_entries: &'a [SourceEntry],
-}
+/// A definite answer is `Ok`: a plugin's reply, or `None` when no enabled
+/// plugin offers the route. Anything that may pass is `Err`.
+type LookupReply = Result<Option<LegacyAxesResponse>, String>;
 
 /// Asks one plugin. `None` when it does not offer the route.
 fn ask(
@@ -55,7 +37,7 @@ fn ask(
     client: &SpatialApiClient,
     plugin_id: &str,
     body: &[u8],
-) -> Result<Option<LegacyAxesAnswer>, String> {
+) -> LookupReply {
     let mut url = reqwest::Url::parse(client.base_url()).map_err(|error| error.to_string())?;
     url.path_segments_mut()
         .map_err(|()| "The host address cannot take a path.".to_owned())?
@@ -84,30 +66,45 @@ fn ask(
 }
 
 /// The first answer an enabled plugin other than a core one gives for the
-/// numbered `indices` of a view over `sources`.
+/// numbered `indices` of a view over `sources`. A host that lists no plugins
+/// yet, or has one still on its way up, has not answered.
 pub(crate) fn lookup(
     client: &SpatialApiClient,
     indices: &[Option<i64>; 3],
     sources: &[SourceEntry],
-) -> Result<Option<LegacyAxesAnswer>, String> {
+) -> LookupReply {
     let axes = AXIS_KEYS
         .iter()
         .zip(indices)
-        .filter_map(|(key, index)| index.map(|index| (*key, index)))
+        .filter_map(|(key, index)| {
+            index.map(|index| ((*key).to_owned(), ControlValue::Number(index as f64)))
+        })
         .collect();
-    let body = serde_json::to_vec(&LegacyAxesBody {
+    let body = serde_json::to_vec(&LegacyAxesRequest {
         axes,
-        source_entries: sources,
+        source_entries: sources.to_vec(),
     })
     .map_err(|error| error.to_string())?;
     let http = reqwest::blocking::Client::new();
     let mut failure = None;
-    for plugin in client.list_plugins()?.plugins {
+    let plugins = client.list_plugins()?.plugins;
+    if plugins.is_empty() {
+        return Err("The host has not listed its plugins yet.".to_owned());
+    }
+    for plugin in plugins {
         if !plugin.enabled || plugin.id.starts_with("core.") {
             continue;
         }
         match ask(&http, client, &plugin.id, &body) {
             Ok(Some(answer)) => return Ok(Some(answer)),
+            Ok(None)
+                if matches!(
+                    plugin.status,
+                    PluginStatus::Starting | PluginStatus::Building
+                ) =>
+            {
+                failure = Some(format!("{} is not running yet.", plugin.id));
+            }
             Ok(None) => {}
             Err(error) => failure = Some(error),
         }
@@ -135,17 +132,17 @@ pub(crate) struct PendingAxes {
     view: String,
     input: ViewKeyInput,
     probe: LegacyAxesProbe,
-    reply: Receiver<Result<Option<LegacyAxesAnswer>, String>>,
+    reply: Receiver<LookupReply>,
 }
 
-/// The one lookup of the view on show.
+/// The lookups in flight, at most one per view.
 #[derive(Default)]
 pub(crate) struct LegacyAxesLookup {
-    pending: Option<PendingAxes>,
+    pending: Vec<PendingAxes>,
 }
 
 impl LegacyAxesLookup {
-    /// Asks in the background. A lookup for another view is dropped.
+    /// Asks in the background, unless `view` is already being asked about.
     pub(crate) fn start(
         &mut self,
         client: SpatialApiClient,
@@ -154,6 +151,9 @@ impl LegacyAxesLookup {
         probe: LegacyAxesProbe,
         wake: impl FnOnce() + Send + 'static,
     ) {
+        if self.pending.iter().any(|pending| pending.view == view) {
+            return;
+        }
         let (send, reply) = bounded(1);
         let indices = probe.indices;
         let sources = input.sources.clone();
@@ -161,7 +161,7 @@ impl LegacyAxesLookup {
             let _ = send.send(lookup(&client, &indices, &sources));
             wake();
         });
-        self.pending = Some(PendingAxes {
+        self.pending.push(PendingAxes {
             view,
             input,
             probe,
@@ -169,19 +169,27 @@ impl LegacyAxesLookup {
         });
     }
 
-    /// Settles an answer that arrived, against `store`.
+    /// Settles one answer that arrived, against `store`.
     pub(crate) fn settle(
         &mut self,
         store: &mut ArrangementStore,
         arrangement: &mut ManualArrangement,
     ) -> Option<AxesSettled> {
-        let pending = self.pending.as_ref()?;
-        let answer = match pending.reply.try_recv() {
-            Ok(answer) => answer,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Ok(None),
-        };
-        let pending = self.pending.take()?;
+        let (at, answer) =
+            self.pending.iter().enumerate().find_map(|(at, pending)| {
+                match pending.reply.try_recv() {
+                    Ok(answer) => Some((at, answer)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        Some((at, Err("The lookup ended unexpectedly.".to_owned())))
+                    }
+                }
+            })?;
+        let pending = self.pending.remove(at);
+        match &answer {
+            Ok(_) => store.mark_axes_asked(&pending.view),
+            Err(error) => eprintln!("Failed to look up older axes: {error}"),
+        }
         let unchanged = store.unchanged_since_kept(arrangement);
         let settled = settle_answer(store, &pending, answer, unchanged);
         if let AxesSettled::Migrated { live: true, .. } = &settled {
@@ -192,7 +200,7 @@ impl LegacyAxesLookup {
 }
 
 /// The notice naming what an ambiguous answer could not choose between.
-fn ambiguity_notice(ambiguous: &[AmbiguousAxis]) -> String {
+fn ambiguity_notice(ambiguous: &[LegacyAxisAmbiguity]) -> String {
     let parts: Vec<String> = ambiguous
         .iter()
         .map(|axis| {
@@ -213,7 +221,7 @@ fn ambiguity_notice(ambiguous: &[AmbiguousAxis]) -> String {
 fn settle_answer(
     store: &mut ArrangementStore,
     pending: &PendingAxes,
-    answer: Result<Option<LegacyAxesAnswer>, String>,
+    answer: LookupReply,
     view_unchanged: bool,
 ) -> AxesSettled {
     let Ok(Some(answer)) = answer else {
@@ -232,13 +240,7 @@ fn settle_answer(
             _ => return AxesSettled::Nothing,
         }
     }
-    match store.migrate_legacy_axes(
-        &pending.input,
-        &pending.view,
-        &pending.probe,
-        &axes,
-        view_unchanged,
-    ) {
+    match store.migrate_legacy_axes(&pending.input, &pending.probe, &axes, view_unchanged) {
         Some(target) => {
             let live = view_unchanged && store.current_view() == Some(target.as_str());
             AxesSettled::Migrated { target, live }

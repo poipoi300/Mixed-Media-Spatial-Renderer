@@ -85,14 +85,14 @@ fn pending(store: &mut ArrangementStore) -> PendingAxes {
     }
 }
 
-fn answer(axes: [Option<&str>; 3]) -> LegacyAxesAnswer {
-    LegacyAxesAnswer {
+fn answer(axes: [Option<&str>; 3]) -> LegacyAxesResponse {
+    LegacyAxesResponse {
         axes: axes.map(|axis| axis.map(str::to_owned)).to_vec(),
         ambiguous: Vec::new(),
     }
 }
 
-fn resolved() -> LegacyAxesAnswer {
+fn resolved() -> LegacyAxesResponse {
     answer(FACETS.map(Some))
 }
 
@@ -148,9 +148,9 @@ fn an_ambiguous_answer_names_the_candidates_and_changes_nothing() {
     let mut store = store_with_legacy_entry();
     let pending = pending(&mut store);
     let target = target_of(&pending);
-    let ambiguous = LegacyAxesAnswer {
+    let ambiguous = LegacyAxesResponse {
         axes: vec![Some(FACETS[0].to_owned()), None, Some(FACETS[2].to_owned())],
-        ambiguous: vec![AmbiguousAxis {
+        ambiguous: vec![LegacyAxisAmbiguity {
             index: 1,
             candidates: vec!["std.created_at".to_owned(), "std.modified_at".to_owned()],
             reason: "two facets tie".to_owned(),
@@ -197,7 +197,7 @@ fn an_answer_that_leaves_a_needed_axis_open_or_no_answer_copies_nothing() {
 }
 
 #[test]
-fn a_view_with_its_own_arrangement_or_one_already_asked_is_not_looked_up() {
+fn a_view_with_its_own_arrangement_or_one_already_answered_is_not_looked_up() {
     let mut store = store_with_legacy_entry();
     let own = view_input().canonical_json();
     store.insert_test_view(own.clone());
@@ -205,10 +205,11 @@ fn a_view_with_its_own_arrangement_or_one_already_asked_is_not_looked_up() {
 
     let mut store = store_with_legacy_entry();
     let first = pending(&mut store);
+    store.mark_axes_asked(&first.view);
     assert_eq!(
         store.legacy_axes_probe(&first.view, &legacy_sources()),
         None,
-        "asked once per run"
+        "answered once per run"
     );
 }
 
@@ -329,7 +330,7 @@ fn the_lookup_skips_core_disabled_and_unsupporting_plugins_and_sends_the_token()
         requests[2].0
     );
     let body: serde_json::Value = serde_json::from_slice(&requests[2].1).unwrap();
-    assert_eq!(body["axes"], serde_json::json!({"x": 0, "y": 1}));
+    assert_eq!(body["axes"], serde_json::json!({"x": 0.0, "y": 1.0}));
     assert_eq!(body["source_entries"][0]["plugin_id"], "core.local_fs");
     let found = found.expect("the second plugin answered");
     assert_eq!(found.ambiguous[0].candidates.len(), 2);
@@ -368,12 +369,12 @@ fn an_answer_for_the_view_on_show_fills_it_unless_the_user_has_arranged_it() {
         let (send, reply) = bounded(1);
         send.send(Ok(Some(resolved()))).unwrap();
         let mut lookup = LegacyAxesLookup {
-            pending: Some(PendingAxes {
+            pending: vec![PendingAxes {
                 view: view.clone(),
                 input,
                 probe,
                 reply,
-            }),
+            }],
         };
         if arranged_meanwhile {
             arrangement.start_view(Default::default(), 7);
@@ -396,4 +397,139 @@ fn an_answer_for_the_view_on_show_fills_it_unless_the_user_has_arranged_it() {
             Some((1, 1, Some(camera())))
         );
     }
+}
+
+/// Answers each request in turn with the next of `replies`; an empty status
+/// drops the connection unanswered.
+fn serve(replies: Vec<(&'static str, String)>) -> (SpatialApiClient, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        for (status, body) in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            if !status.is_empty() {
+                reply(&mut socket, status, &body);
+            }
+        }
+    });
+    (client, server)
+}
+
+fn listed(plugins: Vec<spatial_api::PluginSummary>) -> (&'static str, String) {
+    let list = PluginsListResponse {
+        plugins,
+        rollback_available: false,
+    };
+    ("200 OK", serde_json::to_string(&list).unwrap())
+}
+
+fn settled(lookup: &mut LegacyAxesLookup, store: &mut ArrangementStore) -> AxesSettled {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(settled) = lookup.settle(store, &mut ManualArrangement::default()) {
+            return settled;
+        }
+        assert!(std::time::Instant::now() < deadline, "no answer arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Asks about the view `view_input` opens, as the session does, and waits.
+fn ask_once(client: &SpatialApiClient, store: &mut ArrangementStore) -> AxesSettled {
+    let input = view_input();
+    let view = input.canonical_json();
+    let probe = store
+        .legacy_axes_probe(&view, &legacy_sources())
+        .expect("the view is still to be asked about");
+    let mut lookup = LegacyAxesLookup::default();
+    lookup.start(client.clone(), view, input, probe, || {});
+    settled(&mut lookup, store)
+}
+
+fn still_to_ask(store: &ArrangementStore) -> bool {
+    store
+        .legacy_axes_probe(&view_input().canonical_json(), &legacy_sources())
+        .is_some()
+}
+
+#[test]
+fn a_passing_failure_is_asked_again_and_the_retry_migrates() {
+    let plugin = || listed(vec![summary("example.layout", true)]);
+    let answered = serde_json::to_string(&resolved()).unwrap();
+    let (client, server) = serve(vec![
+        // The list fails, then comes empty, then the plugin is busy, hangs
+        // up, and finally is still starting.
+        ("503 Service Unavailable", "{}".to_owned()),
+        listed(Vec::new()),
+        plugin(),
+        ("503 Service Unavailable", "{}".to_owned()),
+        plugin(),
+        ("", String::new()),
+        listed(vec![{
+            let mut starting = summary("example.layout", true);
+            starting.status = PluginStatus::Starting;
+            starting
+        }]),
+        ("404 Not Found", "{}".to_owned()),
+        plugin(),
+        ("200 OK", answered),
+    ]);
+    let mut store = store_with_legacy_entry();
+    for attempt in 0..5 {
+        assert_eq!(ask_once(&client, &mut store), AxesSettled::Nothing);
+        assert!(still_to_ask(&store), "attempt {attempt} was not final");
+    }
+    assert!(matches!(
+        ask_once(&client, &mut store),
+        AxesSettled::Migrated { .. }
+    ));
+    assert!(!still_to_ask(&store));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_host_whose_plugins_do_not_offer_the_route_is_a_final_answer() {
+    let (client, server) = serve(vec![
+        listed(vec![
+            summary("example.plain", true),
+            summary("example.other", true),
+        ]),
+        ("404 Not Found", "{}".to_owned()),
+        ("501 Not Implemented", "{}".to_owned()),
+    ]);
+    let mut store = store_with_legacy_entry();
+    assert_eq!(ask_once(&client, &mut store), AxesSettled::Nothing);
+    assert!(!still_to_ask(&store));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_view_being_asked_about_is_not_asked_about_twice() {
+    let (client, server) = serve(vec![
+        listed(vec![summary("example.layout", true)]),
+        ("200 OK", serde_json::to_string(&resolved()).unwrap()),
+    ]);
+    let mut store = store_with_legacy_entry();
+    let input = view_input();
+    let view = input.canonical_json();
+    let probe = store
+        .legacy_axes_probe(&view, &legacy_sources())
+        .expect("a candidate");
+    let mut lookup = LegacyAxesLookup::default();
+    for _ in 0..2 {
+        lookup.start(
+            client.clone(),
+            view.clone(),
+            input.clone(),
+            probe.clone(),
+            || {},
+        );
+    }
+    assert_eq!(lookup.pending.len(), 1);
+    assert!(matches!(
+        settled(&mut lookup, &mut store),
+        AxesSettled::Migrated { .. }
+    ));
+    server.join().unwrap();
 }

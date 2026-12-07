@@ -8,7 +8,7 @@ use crate::{
     image_loading::make_test_resident,
     tests::test_scene,
 };
-use spatial_api::{ControlValue, PointStatus, SourceEntry};
+use spatial_api::{ControlValue, ControlValues, PointStatus, SourceEntry, ViewKeyInput};
 use spatial_viewer_ui::StartMenuState;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -1306,4 +1306,79 @@ fn a_delta_after_a_reset_snapshot_in_one_poll_is_applied() {
         .collect();
     keys.sort();
     assert_eq!(keys, ["key-6", "key-7"]);
+}
+
+#[test]
+fn a_host_qualified_dimensions_view_asks_for_its_older_axes() {
+    const FOLDER: &str = "/media/photos";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut list, _) = listener.accept().unwrap();
+        read_request(&mut list);
+        reply(
+            &mut list,
+            "200 OK",
+            r#"{"plugins":[{"id":"example.layout","alias":"dimensions","name":"Layout",
+                "version":"1","runtime":"rust","enabled":true,"builtin":false,
+                "status":"running"}]}"#,
+        );
+        let (mut ask, _) = listener.accept().unwrap();
+        let (request, _) = read_request(&mut ask);
+        assert!(
+            request.starts_with("POST /plugins/example.layout/legacy-axes "),
+            "{request}"
+        );
+        reply(
+            &mut ask,
+            "200 OK",
+            r#"{"axes":["std.created_at",null,null]}"#,
+        );
+    });
+
+    let source = crate::sources_store::local_root_entry(FOLDER);
+    let input = ViewKeyInput {
+        sources: vec![source.clone()],
+        layout_id: "dimensions::dimensions".to_owned(),
+        view_values: ControlValues::from([(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.hierarchy".to_owned()),
+        )]),
+    };
+    let mut wanted = input.clone();
+    wanted.view_values.insert(
+        "dimensions::x_axis".to_owned(),
+        ControlValue::Text("std.created_at".to_owned()),
+    );
+    let target = wanted.canonical_json();
+
+    let mut app = session_app();
+    app.world_mut().resource_mut::<ExplorerScene>().client = client;
+    app.world_mut()
+        .resource_mut::<ArrangementStore>()
+        .insert_test_view(ArrangementStore::view_key(
+            &[FOLDER.to_owned()],
+            &[],
+            &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+        ));
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .source_request
+        .as_mut()
+        .unwrap()
+        .sources = vec![source];
+    let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { view_key, .. } = &mut opened {
+        *view_key = Some(input);
+    }
+    send(&stream, opened);
+
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<ArrangementStore>()
+            .test_contents(&target)
+            .is_some()
+    });
+    server.join().unwrap();
 }

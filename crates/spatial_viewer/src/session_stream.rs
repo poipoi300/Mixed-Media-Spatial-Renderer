@@ -69,6 +69,12 @@ const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
 
+/// Whether `layout_id` is the layout with three axes, bare or as a plugin
+/// host qualifies it (`<alias>::dimensions`).
+fn is_dimensions_layout(layout_id: &str) -> bool {
+    layout_id.rsplit("::").next() == Some(DIMENSIONS_LAYOUT_ID)
+}
+
 fn mib_bytes(mib: u32) -> usize {
     (mib as usize).saturating_mul(1024 * 1024)
 }
@@ -920,7 +926,7 @@ pub(crate) fn poll_session_stream(
                 if let Some(input) = changes
                     .view_key
                     .as_ref()
-                    .filter(|input| input.layout_id == DIMENSIONS_LAYOUT_ID)
+                    .filter(|input| is_dimensions_layout(&input.layout_id))
                 {
                     if let Some(probe) = state.arrangements.legacy_axes_probe(&axes_view, &legacy) {
                         let proxy = session.proxy.clone();
@@ -936,7 +942,7 @@ pub(crate) fn poll_session_stream(
             }
         }
     }
-    if let Some(settled) = session
+    while let Some(settled) = session
         .axes_lookup
         .settle(&mut state.arrangements, &mut state.catalog.arrangement())
     {

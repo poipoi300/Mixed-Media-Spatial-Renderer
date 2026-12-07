@@ -292,7 +292,7 @@ fn apply_outcome(
             plan_id,
             result: Ok(preview),
         } => {
-            let loss = arrangements.update_arrangement_loss(&preview);
+            let loss = arrangements.arrangement_loss(&preview);
             panel.resolve_plan_preview(&plan_id, loss.message());
         }
         Outcome::PlanPreview {
@@ -475,6 +475,7 @@ mod tests {
                 plan_id: "plan-1".to_owned(),
                 result: Ok(PluginPreviewResponse {
                     proposed_layout_ids: vec!["embeddings".to_owned()],
+                    changed_layout_ids: vec!["embeddings".to_owned()],
                     ..Default::default()
                 }),
             },
@@ -485,6 +486,67 @@ mod tests {
                 .and_then(|plan| plan.arrangement_loss.as_deref()),
             Some("1 saved arrangements (0 cameras) may not carry over")
         );
+    }
+
+    #[test]
+    fn only_a_changing_layout_with_unlisted_controls_warns_on_update_and_rollback() {
+        let mut arrangements = ArrangementStore::in_memory();
+        arrangements.insert_test_view(
+            ViewKeyInput {
+                sources: Vec::new(),
+                layout_id: "embeddings".to_owned(),
+                view_values: ControlValues::from([("seed".to_owned(), ControlValue::Number(1.0))]),
+            }
+            .canonical_json(),
+        );
+        for (changed, expected) in [
+            (Vec::new(), None),
+            (vec!["other".to_owned()], None),
+            (
+                vec!["embeddings".to_owned()],
+                Some("1 saved arrangements (0 cameras) may not carry over"),
+            ),
+        ] {
+            let preview = PluginPreviewResponse {
+                proposed_layout_ids: vec!["embeddings".to_owned()],
+                changed_layout_ids: changed,
+                ..Default::default()
+            };
+            let mut panel = ready_panel(Vec::new());
+            panel.show_list(PluginsListResponse {
+                plugins: vec![summary("embeddings", true)],
+                rollback_available: true,
+            });
+            panel.begin_rollback();
+            apply_outcome(
+                &mut panel,
+                &arrangements,
+                None,
+                Outcome::RollbackPreview(Ok(preview.clone())),
+            );
+            let rollback = panel.pending_rollback().expect("asks first");
+            assert_eq!(rollback.arrangement_loss.as_deref(), expected);
+
+            panel.cancel_rollback();
+            panel.show_plan(PluginResolveResponse {
+                plan_id: "plan-1".to_owned(),
+                lockfile_generation: 1,
+                nodes: Vec::new(),
+                disclosure: String::new(),
+                preflight_errors: vec!["pending".to_owned()],
+            });
+            apply_outcome(
+                &mut panel,
+                &arrangements,
+                None,
+                Outcome::PlanPreview {
+                    plan_id: "plan-1".to_owned(),
+                    result: Ok(preview),
+                },
+            );
+            let plan = panel.plan().expect("under review");
+            assert_eq!(plan.arrangement_loss.as_deref(), expected);
+        }
     }
 
     #[test]

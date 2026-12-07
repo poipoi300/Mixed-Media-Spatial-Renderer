@@ -94,12 +94,18 @@ struct StoreFile {
     /// arrangement from an older key. Kept so the lookup runs once.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     migrations: BTreeMap<String, MigrationOutcome>,
+    /// What each partially migrated view was given, as
+    /// [`ArrangementStore::entry_json`] writes it. A later, better copy may
+    /// only replace an entry that still reads the same.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    partial_baselines: BTreeMap<String, String>,
 }
 
 impl Default for StoreFile {
     fn default() -> Self {
         Self::new(
             FolderDisplay::default(),
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -113,6 +119,7 @@ impl StoreFile {
         views: BTreeMap<String, SavedArrangement>,
         cameras: BTreeMap<String, SavedCamera>,
         migrations: BTreeMap<String, MigrationOutcome>,
+        partial_baselines: BTreeMap<String, String>,
     ) -> Self {
         Self {
             show_folder_tags: display.tags,
@@ -121,6 +128,7 @@ impl StoreFile {
             views,
             cameras,
             migrations,
+            partial_baselines,
         }
     }
 
@@ -511,13 +519,14 @@ pub(crate) struct ArrangementStore {
     views: BTreeMap<String, SavedArrangement>,
     cameras: BTreeMap<String, SavedCamera>,
     migrations: BTreeMap<String, MigrationOutcome>,
+    partial_baselines: BTreeMap<String, String>,
     /// Where the arrangements are saved; `None` keeps them in memory only.
     file: Option<PathBuf>,
     /// The view the live arrangement belongs to.
     current_view: Option<String>,
     /// The live arrangement's revision last kept in `views`.
     kept_revision: Option<u64>,
-    /// Views already looked up for numeric axes in this run.
+    /// Views whose numeric axes got a definite answer in this run.
     axes_asked: HashSet<String>,
     unsaved_since: Option<Instant>,
     writer: SettingsWriter,
@@ -550,6 +559,7 @@ impl ArrangementStore {
             views: saved.views,
             cameras: saved.cameras,
             migrations: saved.migrations,
+            partial_baselines: saved.partial_baselines,
             file,
             current_view: None,
             kept_revision: None,
@@ -694,8 +704,18 @@ impl ArrangementStore {
             }
             None => MigrationOutcome::Orphaned,
         };
+        if outcome == MigrationOutcome::Partial {
+            self.partial_baselines
+                .insert(view.to_owned(), self.entry_json(view));
+        }
         self.migrations.insert(view.to_owned(), outcome);
         self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// What `view` holds, its arrangement and camera, written one way.
+    fn entry_json(&self, view: &str) -> String {
+        serde_json::to_string(&(self.views.get(view), self.cameras.get(view)))
+            .expect("arrangements and cameras encode")
     }
 
     /// How much an entry has, to pick the fullest of several candidates.
@@ -770,9 +790,9 @@ impl ArrangementStore {
     /// The older arrangement a view with numeric axes could still take its
     /// arrangement from: one saved for the same sources whose key names an
     /// axis by its number. `None` once the view has an arrangement of its
-    /// own, was matched exactly, or was already asked about in this run.
+    /// own, was matched exactly, or was already answered in this run.
     pub(crate) fn legacy_axes_probe(
-        &mut self,
+        &self,
         view: &str,
         legacy: &LegacyViewSources,
     ) -> Option<LegacyAxesProbe> {
@@ -802,35 +822,40 @@ impl ArrangementStore {
                     .then_some((key, indices))
             })
             .max_by_key(|(key, _)| (self.weight(key), std::cmp::Reverse((*key).clone())))?;
-        let legacy_key = legacy_key.clone();
-        self.axes_asked.insert(view.to_owned());
         Some(LegacyAxesProbe {
-            legacy_key,
+            legacy_key: legacy_key.clone(),
             indices,
         })
     }
 
+    /// Records that `view`'s numeric axes got a definite answer.
+    pub(crate) fn mark_axes_asked(&mut self, view: &str) {
+        self.axes_asked.insert(view.to_owned());
+    }
+
     /// Copies what the older arrangement of `probe` saved to the view the
     /// resolved `axes` name, which is `input` with those axes. The older
-    /// entry stays. A view with an arrangement of its own is left alone, and
-    /// so is one that has been changed since it opened (`view_unchanged`)
-    /// when the copy would replace what it started from. Returns the key
-    /// the arrangement went to.
+    /// entry stays. A view with an arrangement of its own is left alone. A
+    /// partial copy is replaced only while it still reads as it was made,
+    /// and, for the view on show, while no change waits to be kept
+    /// (`view_unchanged`). Returns the key the arrangement went to.
     pub(crate) fn migrate_legacy_axes(
         &mut self,
         input: &ViewKeyInput,
-        view: &str,
         probe: &LegacyAxesProbe,
         axes: &[Option<String>; 3],
         view_unchanged: bool,
     ) -> Option<String> {
         let target = with_axes(input, axes).canonical_json();
-        let outcome = self.migrations.get(&target).copied();
-        let has_entry = self.views.contains_key(&target) || self.cameras.contains_key(&target);
-        let replaces_a_copy = has_entry
-            && outcome == Some(MigrationOutcome::Partial)
-            && (target != view || view_unchanged);
-        if outcome == Some(MigrationOutcome::Migrated) || (has_entry && !replaces_a_copy) {
+        let blocked = match self.migrations.get(&target) {
+            Some(MigrationOutcome::Migrated) => true,
+            Some(MigrationOutcome::Partial) => {
+                self.partial_baselines.get(&target) != Some(&self.entry_json(&target))
+                    || (!view_unchanged && self.current_view() == Some(target.as_str()))
+            }
+            _ => self.views.contains_key(&target) || self.cameras.contains_key(&target),
+        };
+        if blocked {
             return None;
         }
         let saved = self.views.get(&probe.legacy_key).cloned();
@@ -844,6 +869,7 @@ impl ArrangementStore {
         if let Some(camera) = camera {
             self.cameras.insert(target.clone(), camera);
         }
+        self.partial_baselines.remove(&target);
         self.migrations
             .insert(target.clone(), MigrationOutcome::Migrated);
         self.unsaved_since.get_or_insert_with(Instant::now);
@@ -872,24 +898,13 @@ impl ArrangementStore {
     /// An arrangement is stranded when its layout is not among
     /// `proposed_layout_ids`, when it names a view control its layout would no
     /// longer publish, or when a source or layout of it changes how items are
-    /// keyed. A preview that lists no layouts, or none for a layout, says
-    /// nothing about them.
+    /// keyed. A preview that lists no layouts says nothing about them.
+    ///
+    /// A layout in `changed_layout_ids` that lists no controls has controls
+    /// the preview cannot tell before that version runs, so the arrangements
+    /// of it that carry a view control count as possibly lost. Any other
+    /// layout without a list is untouched.
     pub(crate) fn arrangement_loss(&self, preview: &PluginPreviewResponse) -> ArrangementLoss {
-        self.loss_of(preview, false)
-    }
-
-    /// [`Self::arrangement_loss`] for an update. A layout the update keeps
-    /// but lists no controls for has controls the preview cannot tell before
-    /// the new version runs, so the arrangements of it that carry a view
-    /// control are counted as possibly lost instead of as safe.
-    pub(crate) fn update_arrangement_loss(
-        &self,
-        preview: &PluginPreviewResponse,
-    ) -> ArrangementLoss {
-        self.loss_of(preview, true)
-    }
-
-    fn loss_of(&self, preview: &PluginPreviewResponse, controls_unknown: bool) -> ArrangementLoss {
         let mut loss = ArrangementLoss::default();
         for key in self.views.keys().chain(
             self.cameras
@@ -909,9 +924,8 @@ impl ArrangementStore {
             let rekeyed = preview.item_key_scheme_changes.iter().any(|changed| {
                 *changed == layout_id || sources.iter().any(|(plugin_id, _)| plugin_id == changed)
             });
-            let unknown_controls = controls_unknown
-                && !view_values.is_empty()
-                && preview.proposed_layout_ids.contains(&layout_id)
+            let unknown_controls = !view_values.is_empty()
+                && preview.changed_layout_ids.contains(&layout_id)
                 && !preview.proposed_view_controls.contains_key(&layout_id);
             if unlisted_layout || dropped_control || rekeyed {
                 if self.views.contains_key(key) {
@@ -1006,6 +1020,7 @@ impl ArrangementStore {
             self.views.clone(),
             self.cameras.clone(),
             self.migrations.clone(),
+            self.partial_baselines.clone(),
         );
         match serde_json::to_string_pretty(&store) {
             Ok(contents) => self.writer.write(file, contents, blocking),
@@ -1315,11 +1330,13 @@ mod tests {
             BTreeMap::from([("view".to_owned(), saved.clone())]),
             BTreeMap::from([("view".to_owned(), camera)]),
             BTreeMap::from([("view".to_owned(), MigrationOutcome::Partial)]),
+            BTreeMap::from([("view".to_owned(), "[null,null]".to_owned())]),
         );
         let text = serde_json::to_string(&file).expect("encodes");
         let read: StoreFile = serde_json::from_str(&text).expect("decodes");
         assert_eq!(read.views.get("view"), Some(&saved));
         assert_eq!(read.cameras.get("view"), Some(&camera));
+        assert_eq!(read.partial_baselines, file.partial_baselines);
         assert_eq!(read.display(), display);
         // A file from before the settings existed shows everything.
         let older: StoreFile = serde_json::from_str(r#"{"views": {}}"#).expect("decodes");
@@ -1654,10 +1671,14 @@ mod tests {
             store.arrangement_loss(&kept_all),
             ArrangementLoss::default()
         );
-        // An update that keeps a layout without listing its new controls
-        // cannot vouch for the arrangements that carry one of them; a listed
+        // A change to a layout that does not list its new controls cannot
+        // vouch for the arrangements that carry one of them; a listed
         // layout is still matched exactly, and a view with no controls is safe.
-        let update = store.update_arrangement_loss(&kept_all);
+        let changing = PluginPreviewResponse {
+            changed_layout_ids: vec!["shapes".to_owned()],
+            ..kept_all.clone()
+        };
+        let update = store.arrangement_loss(&changing);
         assert_eq!(
             update,
             ArrangementLoss {
@@ -1674,18 +1695,18 @@ mod tests {
                 "shapes".to_owned(),
                 vec!["shapes::seed".to_owned()],
             )]),
-            ..kept_all.clone()
+            ..changing.clone()
         };
         assert_eq!(
-            store.update_arrangement_loss(&known_unchanged),
+            store.arrangement_loss(&known_unchanged),
             ArrangementLoss::default()
         );
         let known_dropped = PluginPreviewResponse {
             proposed_view_controls: BTreeMap::from([("shapes".to_owned(), Vec::new())]),
-            ..kept_all.clone()
+            ..changing.clone()
         };
         assert_eq!(
-            store.update_arrangement_loss(&known_dropped),
+            store.arrangement_loss(&known_dropped),
             ArrangementLoss {
                 arrangements: 1,
                 ..default()
@@ -1710,5 +1731,104 @@ mod tests {
         );
         assert!(store.views.contains_key(&rekeyed));
         assert!(ArrangementLoss::default().message().is_none());
+    }
+
+    #[test]
+    fn a_late_axis_answer_replaces_a_partial_copy_only_while_it_reads_as_copied() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Meanwhile {
+            Nothing,
+            MovedAnImage,
+            MovedTheCamera,
+            ClearedEverything,
+        }
+        let legacy = legacy_sources(ControlValues::new());
+        let numbered = ArrangementStore::view_key(
+            &legacy.roots,
+            &[],
+            &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+        );
+        // A fuller older entry, which the view is first given as the best
+        // guess for these sources.
+        let fuller = ArrangementStore::view_key(
+            &legacy.roots,
+            &[],
+            &ControlValues::from([("other".to_owned(), ControlValue::Bool(true))]),
+        );
+        let mut guess = arranged("image_1.png", [5.0; 3]);
+        guess
+            .images
+            .insert("image_2.png".to_owned(), SavedPlacement::Loose([6.0; 3]));
+        let axes = [Some("std.created_at".to_owned()), None, None];
+        let mut input = view_input("dimensions::dimensions");
+        input.view_values.insert(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.created_at".to_owned()),
+        );
+        let view = input.canonical_json();
+
+        for meanwhile in [
+            Meanwhile::Nothing,
+            Meanwhile::MovedAnImage,
+            Meanwhile::MovedTheCamera,
+            Meanwhile::ClearedEverything,
+        ] {
+            let mut store = store_with(
+                [
+                    (numbered.clone(), arranged("image_0.png", [1.0; 3])),
+                    (fuller.clone(), guess.clone()),
+                ],
+                [
+                    (numbered.clone(), camera(1.0)),
+                    (fuller.clone(), camera(5.0)),
+                ],
+            );
+            let mut arrangement = ManualArrangement::default();
+            let page = projection();
+            store.switch_view_migrating(
+                view.clone(),
+                &legacy,
+                &LegacyControlIds::shapes(),
+                &mut arrangement,
+                &page,
+                Vec3::ZERO,
+            );
+            assert_eq!(
+                store.migration_outcome(&view),
+                Some(MigrationOutcome::Partial)
+            );
+            arrangement.index_points(&page, true);
+            let probe = store
+                .legacy_axes_probe(&view, &legacy)
+                .expect("numbered axes");
+
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::MovedAnImage => {
+                    arrangement.place(1, ManualPlacement::Loose(Vec3::splat(9.0)));
+                }
+                Meanwhile::MovedTheCamera => store.remember_camera(camera(9.0)),
+                Meanwhile::ClearedEverything => {
+                    arrangement.clear();
+                    store.cameras.remove(&view);
+                }
+            }
+            // The save loop runs before the answer arrives.
+            store.keep(&arrangement, &page, Vec3::ZERO);
+            store.save(false);
+            let unchanged = store.unchanged_since_kept(&arrangement);
+            assert!(unchanged);
+            let edited = store.entry_json(&view);
+
+            let target = store.migrate_legacy_axes(&input, &probe, &axes, unchanged);
+            if meanwhile == Meanwhile::Nothing {
+                assert_eq!(target.as_deref(), Some(view.as_str()));
+                assert_eq!(store.views.get(&view), store.views.get(&numbered));
+                assert_eq!(store.cameras.get(&view), Some(&camera(1.0)));
+            } else {
+                assert_eq!(target, None, "{meanwhile:?}");
+                assert_eq!(store.entry_json(&view), edited, "{meanwhile:?}");
+            }
+        }
     }
 }
