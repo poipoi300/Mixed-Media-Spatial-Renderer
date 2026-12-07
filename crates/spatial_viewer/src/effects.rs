@@ -195,16 +195,20 @@ impl AllowedRoots {
         if canonical.is_dir() {
             return Ok(PathDisposition::Reveal(canonical));
         }
+        if !std::fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_file()) {
+            return Err("Only regular files are opened.".to_owned());
+        }
         // Both names are judged: a link named like a picture that leads to a
         // script is refused by where it leads, and the reverse by its name.
-        if is_executable_extension(Path::new(raw)) || is_executable_extension(&canonical) {
+        // Nothing runnable is handed on, whatever its extension says.
+        if is_executable_extension(Path::new(raw))
+            || is_executable_extension(&canonical)
+            || has_execute_bit(&canonical)
+        {
             return Err("Programs and scripts are never opened.".to_owned());
         }
         if is_openable_extension(&canonical) && is_openable_extension(Path::new(raw)) {
             return Ok(PathDisposition::Open(canonical));
-        }
-        if has_execute_bit(&canonical) {
-            return Err("Programs and scripts are never opened.".to_owned());
         }
         Ok(PathDisposition::Reveal(canonical))
     }
@@ -820,8 +824,26 @@ mod tests {
         std::fs::set_permissions(&picture, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_eq!(
             engine.roots.plan_open(&picture.to_string_lossy()),
-            Ok(PathDisposition::Open(picture)),
-            "media stays openable even with the mode bit set"
+            Err("Programs and scripts are never opened.".to_owned()),
+            "an executable mode bit is judged before the media extension"
+        );
+        std::fs::set_permissions(&picture, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(
+            engine.roots.plan_open(&picture.to_string_lossy()),
+            Ok(PathDisposition::Open(picture))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_never_handed_on() {
+        let scratch = Scratch::new();
+        let engine = engine_with_download(&scratch);
+        let socket = scratch.0.join("downloads/picture.png");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        assert_eq!(
+            engine.roots.plan_open(&socket.to_string_lossy()),
+            Err("Only regular files are opened.".to_owned())
         );
     }
 
