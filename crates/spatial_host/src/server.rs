@@ -664,6 +664,8 @@ fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
             dynamic_state: action.dynamic_state,
             value: None,
             disabled: false,
+            state_authoritative: false,
+            job_state: None,
         })
         .collect()
 }

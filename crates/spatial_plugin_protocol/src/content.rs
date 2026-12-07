@@ -23,6 +23,7 @@ pub mod methods {
     pub const PLUGIN_SHUTDOWN: &str = "plugin.shutdown";
     pub const PLUGIN_HEARTBEAT: &str = "plugin.heartbeat";
     pub const PLUGIN_ACTIVITY: &str = "plugin.activity";
+    pub const PLUGIN_LEGACY_AXES: &str = "plugin.legacy_axes";
 
     pub const SOURCE_SCHEMA: &str = "source.schema";
     pub const SOURCE_VALIDATE: &str = "source.validate";

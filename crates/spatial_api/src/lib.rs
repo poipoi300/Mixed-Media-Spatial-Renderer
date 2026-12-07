@@ -28,12 +28,13 @@ pub use controls::{
 pub use plugins::{
     ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
     ActionExecuteResponse, ActionJobState, ActionJobStatus, ActionTargetScope, CapPredicate,
-    EffectKind, OpenSourcesMode, PluginConfigRequest, PluginInstallEvent, PluginInstallPlanNode,
-    PluginInstallRequest, PluginLogsResponse, PluginMutateRequest, PluginPreviewOp,
-    PluginPreviewRequest, PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse,
-    PluginRole, PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse, SourceEntry,
-    SourceSchema, SourceValidateRequest, SourceValidateResponse, SourcesSchemasResponse,
-    TypedEffect, ViewKeyInput, VisibleWhen,
+    EffectKind, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, OpenSourcesMode,
+    PluginConfigRequest, PluginInstallEvent, PluginInstallPlanNode, PluginInstallRequest,
+    PluginLogsResponse, PluginMutateRequest, PluginPreviewOp, PluginPreviewRequest,
+    PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginRole,
+    PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse, SourceEntry, SourceSchema,
+    SourceValidateRequest, SourceValidateResponse, SourcesSchemasResponse, TypedEffect,
+    ViewKeyInput, VisibleWhen,
 };
 /// What a session server said about submitted control values.
 #[derive(Debug, Clone, PartialEq, Eq)]

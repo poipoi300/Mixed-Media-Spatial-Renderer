@@ -914,6 +914,8 @@ mod tests {
             dynamic_state: false,
             value: None,
             disabled: false,
+            state_authoritative: false,
+            job_state: None,
         }
     }
 

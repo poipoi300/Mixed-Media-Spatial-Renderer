@@ -52,6 +52,8 @@ pub fn action_descriptors(plugin_id: &str) -> Vec<ActionDescriptor> {
             dynamic_state: false,
             value: None,
             disabled: false,
+            state_authoritative: false,
+            job_state: None,
         },
         ActionDescriptor {
             id: ACTION_OPEN_SOURCE_URL.to_owned(),
@@ -67,6 +69,8 @@ pub fn action_descriptors(plugin_id: &str) -> Vec<ActionDescriptor> {
             dynamic_state: false,
             value: None,
             disabled: false,
+            state_authoritative: false,
+            job_state: None,
         },
         ActionDescriptor {
             id: ACTION_OPEN_LINKED_PAGE.to_owned(),
@@ -82,6 +86,8 @@ pub fn action_descriptors(plugin_id: &str) -> Vec<ActionDescriptor> {
             dynamic_state: false,
             value: None,
             disabled: false,
+            state_authoritative: false,
+            job_state: None,
         },
     ]
 }
@@ -128,6 +134,8 @@ pub fn download_descriptor(
         dynamic_state: true,
         value,
         disabled,
+        state_authoritative: false,
+        job_state: None,
     }
 }
 

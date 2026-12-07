@@ -252,6 +252,13 @@ pub struct ActionDescriptor {
     pub value: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// `true` only when populated by an authoritative live `action.state` reply
+    /// rather than a static catalog or error fallback.
+    #[serde(default)]
+    pub state_authoritative: bool,
+    /// Explicit per-item job state when reported by a live `action.state` reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_state: Option<ActionJobState>,
 }
 
 fn default_cap_predicate() -> CapPredicate {
@@ -463,6 +470,11 @@ pub struct PluginPreviewRequest {
 pub struct PluginPreviewResponse {
     #[serde(default)]
     pub proposed_layout_ids: Vec<String>,
+    /// Layout IDs belonging to plugins whose version or commit changes in this
+    /// preview (so an absent `proposed_view_controls` entry marks unknown
+    /// incoming controls only for changing layouts, not untouched ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_layout_ids: Vec<String>,
     #[serde(default)]
     pub proposed_view_controls: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -564,6 +576,37 @@ pub struct PluginLogsResponse {
     pub plugin_id: String,
     #[serde(default)]
     pub lines: Vec<String>,
+}
+
+/// Request body for `POST /plugins/{id}/legacy-axes` (`plugin.legacy_axes` RPC).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegacyAxesRequest {
+    #[serde(default)]
+    pub axes: ControlValues,
+    #[serde(default)]
+    pub source_entries: Vec<SourceEntry>,
+}
+
+/// One axis position (`0` = X, `1` = Y, `2` = Z) whose legacy index could not be
+/// resolved unambiguously to a single facet key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyAxisAmbiguity {
+    /// Axis position in X/Y/Z order (`0`, `1`, or `2`).
+    pub index: usize,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Typed reply from `POST /plugins/{id}/legacy-axes` (`plugin.legacy_axes` RPC).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyAxesResponse {
+    /// Resolved facet keys in X/Y/Z order; `None` when unresolved or ambiguous.
+    #[serde(default)]
+    pub axes: Vec<Option<String>>,
+    #[serde(default)]
+    pub ambiguous: Vec<LegacyAxisAmbiguity>,
 }
 
 #[cfg(test)]
