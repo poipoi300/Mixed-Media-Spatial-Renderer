@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use spatial_api::{
-    ControlValue, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, PluginStatus,
-    SourceEntry, SpatialApiClient, ViewKeyInput, AUTH_TOKEN_HEADER,
+    ControlValue, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, SourceEntry,
+    SpatialApiClient, ViewKeyInput, AUTH_TOKEN_HEADER,
 };
 
 use crate::arrangement_store::{ArrangementStore, LegacyAxesProbe};
@@ -67,7 +67,7 @@ fn ask(
 
 /// The first answer an enabled plugin other than a core one gives for the
 /// numbered `indices` of a view over `sources`. A host that lists no plugins
-/// yet, or has one still on its way up, has not answered.
+/// yet has not answered; enabled plugins still starting are queued by the host.
 pub(crate) fn lookup(
     client: &SpatialApiClient,
     indices: &[Option<i64>; 3],
@@ -97,14 +97,6 @@ pub(crate) fn lookup(
         }
         match ask(&http, client, &plugin.id, &body) {
             Ok(Some(answer)) => return Ok(Some(answer)),
-            Ok(None)
-                if matches!(
-                    plugin.status,
-                    PluginStatus::Starting | PluginStatus::Building
-                ) =>
-            {
-                failure = Some(format!("{} is not running yet.", plugin.id));
-            }
             Ok(None) => {}
             Err(error) => failure = Some(error),
         }
@@ -169,11 +161,14 @@ impl LegacyAxesLookup {
         });
     }
 
-    /// Settles one answer that arrived, against `store`.
+    /// Settles one answer that arrived, against `store`. `camera_unchanged`
+    /// is false once the user has moved the live camera away from automatic
+    /// placement, even before the idle camera save runs.
     pub(crate) fn settle(
         &mut self,
         store: &mut ArrangementStore,
         arrangement: &mut ManualArrangement,
+        camera_unchanged: bool,
     ) -> Option<AxesSettled> {
         let (at, answer) =
             self.pending.iter().enumerate().find_map(|(at, pending)| {
@@ -190,7 +185,7 @@ impl LegacyAxesLookup {
             Ok(_) => store.mark_axes_asked(&pending.view),
             Err(error) => eprintln!("Failed to look up older axes: {error}"),
         }
-        let unchanged = store.unchanged_since_kept(arrangement);
+        let unchanged = camera_unchanged && store.unchanged_since_kept(arrangement);
         let settled = settle_answer(store, &pending, answer, unchanged);
         if let AxesSettled::Migrated { live: true, .. } = &settled {
             store.reload_current(arrangement);

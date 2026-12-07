@@ -876,8 +876,7 @@ pub(crate) fn poll_session_stream(
             scene.folders.origin,
         );
         state.folder_view.reset_to_first_open();
-        menu.initial_player_placement.positioned = false;
-        menu.initial_player_placement.remembered = None;
+        menu.initial_player_placement.reset(None);
         controls.reset_session();
         changes
             .projection
@@ -942,22 +941,84 @@ pub(crate) fn poll_session_stream(
             }
         }
     }
-    while let Some(settled) = session
-        .axes_lookup
-        .settle(&mut state.arrangements, &mut state.catalog.arrangement())
-    {
+    let camera_unchanged = view_switched
+        || !state.view_settings.remember_camera
+        || queries
+            .camera
+            .single()
+            .ok()
+            .is_none_or(|(transform, camera)| {
+                menu.initial_player_placement.untouched(
+                    transform.translation,
+                    camera.yaw,
+                    camera.pitch,
+                    navigation.base_speed,
+                )
+            });
+    let mut migrated_live = false;
+    while let Some(settled) = session.axes_lookup.settle(
+        &mut state.arrangements,
+        &mut state.catalog.arrangement(),
+        camera_unchanged,
+    ) {
         match settled {
             AxesSettled::Ambiguous(notice) => state.notices.post(notice),
-            AxesSettled::Migrated { .. } | AxesSettled::Nothing => {}
+            AxesSettled::Migrated { live: true, .. } => migrated_live = true,
+            AxesSettled::Migrated { live: false, .. } | AxesSettled::Nothing => {}
         }
     }
     if changes.new_session || view_switched {
         state.folder_view.reset_to_first_open();
-        menu.initial_player_placement.positioned = false;
-        menu.initial_player_placement.remembered = state
+        let remembered = state
             .arrangements
             .current_camera()
             .filter(|_| state.view_settings.remember_camera);
+        menu.initial_player_placement.reset(remembered);
+    } else if migrated_live {
+        let remembered = state
+            .arrangements
+            .current_camera()
+            .filter(|_| state.view_settings.remember_camera);
+        if changes.projection.is_some() || !menu.initial_player_placement.positioned {
+            menu.initial_player_placement.reset(remembered);
+        } else if let Some(saved) = remembered {
+            navigation.set_base_speed(saved.base_speed);
+            navigation.status.effective_speed = navigation.base_speed;
+            if let Ok((mut transform, mut camera)) = queries.camera.single_mut() {
+                crate::place_camera_at_pose(
+                    &mut transform,
+                    &mut camera,
+                    scene.folders.origin + Vec3::from_array(saved.position),
+                    saved.yaw,
+                    saved.pitch,
+                );
+                menu.initial_player_placement.record_placed(
+                    transform.translation,
+                    camera.yaw,
+                    camera.pitch,
+                    navigation.base_speed,
+                );
+            }
+        } else if state.view_settings.remember_camera {
+            if let (Some(point), Ok((mut transform, mut camera))) =
+                (scene.image_points.first(), queries.camera.single_mut())
+            {
+                navigation.base_speed = scene.camera_speed;
+                navigation.status.effective_speed = navigation.base_speed;
+                crate::place_camera_at_initial_view(
+                    &mut transform,
+                    &mut camera,
+                    point.position,
+                    scene.initial_view_distance,
+                );
+                menu.initial_player_placement.record_placed(
+                    transform.translation,
+                    camera.yaw,
+                    camera.pitch,
+                    navigation.base_speed,
+                );
+            }
+        }
     }
 
     if let Some(trajectories) = changes.trajectories {
@@ -997,7 +1058,7 @@ pub(crate) fn poll_session_stream(
             },
             &input,
         );
-        apply_projection_to_scene(
+        let placed = apply_projection_to_scene(
             &mut commands,
             &mut scene,
             &mut controls,
@@ -1017,6 +1078,9 @@ pub(crate) fn poll_session_stream(
             reset,
             player_placement,
         );
+        if let Some(placed) = placed {
+            menu.initial_player_placement.placed = Some(placed);
+        }
     }
     if let Some(panel) = changes.panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);

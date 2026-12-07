@@ -1382,3 +1382,326 @@ fn a_host_qualified_dimensions_view_asks_for_its_older_axes() {
     });
     server.join().unwrap();
 }
+
+#[test]
+fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
+    use crate::arrangement_store::{remember_camera_pose, MigrationOutcome, SavedCamera};
+
+    const FOLDER: &str = "/media/photos";
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut list, _) = listener.accept().unwrap();
+        read_request(&mut list);
+        reply(
+            &mut list,
+            "200 OK",
+            r#"{"plugins":[{"id":"example.layout","alias":"dimensions","name":"Layout",
+                "version":"1","runtime":"rust","enabled":true,"builtin":false,
+                "status":"running"}]}"#,
+        );
+        let (mut ask, _) = listener.accept().unwrap();
+        read_request(&mut ask);
+        asked_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        reply(
+            &mut ask,
+            "200 OK",
+            r#"{"axes":["std.created_at",null,null]}"#,
+        );
+    });
+
+    let source = crate::sources_store::local_root_entry(FOLDER);
+    let input = ViewKeyInput {
+        sources: vec![source.clone()],
+        layout_id: "dimensions::dimensions".to_owned(),
+        view_values: ControlValues::from([(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.created_at".to_owned()),
+        )]),
+    };
+    let view = input.canonical_json();
+    let legacy_cam = SavedCamera {
+        position: [12.0, 4.5, -7.25],
+        yaw: 0.75,
+        pitch: -0.25,
+        base_speed: 6.0,
+    };
+    // Numbered key holds only the legacy camera (weight 1); an unnumbered key
+    // holds a saved view with NO camera (weight 1, wins tie lexicographically
+    // because `"a"` < `"x"`), so initial Partial migration has camera = None.
+    let numbered_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+    );
+    let guess_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("a".to_owned(), ControlValue::Bool(true))]),
+    );
+
+    let mut app = session_app();
+    app.add_systems(Update, remember_camera_pose.after(poll_session_stream));
+    app.world_mut()
+        .resource_mut::<ViewSettings>()
+        .remember_camera = true;
+    app.world_mut().resource_mut::<ExplorerScene>().client = client;
+    {
+        let mut store = app.world_mut().resource_mut::<ArrangementStore>();
+        store.insert_test_camera(numbered_key, legacy_cam);
+        store.insert_test_view(guess_key);
+    }
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .source_request
+        .as_mut()
+        .unwrap()
+        .sources = vec![source];
+    let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { view_key, .. } = &mut opened {
+        *view_key = Some(input);
+    }
+    send(&stream, opened);
+
+    app.update();
+    asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Run several idle frames with remember_camera_pose active before the
+    // axis lookup answers: the default placed camera must not be saved.
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(
+        app.world()
+            .resource::<ArrangementStore>()
+            .migration_outcome(&view),
+        Some(MigrationOutcome::Partial)
+    );
+    assert_eq!(
+        app.world().resource::<ArrangementStore>().current_camera(),
+        None,
+        "automatic default placement must not save over a partial baseline"
+    );
+
+    release_tx.send(()).unwrap();
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<ArrangementStore>()
+            .migration_outcome(&view)
+            == Some(MigrationOutcome::Migrated)
+    });
+    server.join().unwrap();
+
+    // Subsequent idle frames must keep the exact restored camera and pose.
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(
+        app.world().resource::<ArrangementStore>().current_camera(),
+        Some(legacy_cam)
+    );
+    let origin = app.world().resource::<ExplorerScene>().folders.origin;
+    let mut query = app.world_mut().query::<(&Transform, &FlyCamera)>();
+    let (transform, camera) = query.single(app.world()).unwrap();
+    assert_eq!(
+        transform.translation,
+        origin + Vec3::from_array(legacy_cam.position)
+    );
+    assert_eq!(camera.yaw, legacy_cam.yaw);
+    assert_eq!(camera.pitch, legacy_cam.pitch);
+    assert_eq!(
+        app.world().resource::<NavigationSettings>().base_speed,
+        legacy_cam.base_speed
+    );
+}
+
+#[test]
+fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move() {
+    use crate::arrangement_store::{remember_camera_pose, MigrationOutcome, SavedCamera};
+
+    // Confirm the f32 round-trip actually shifts low bits on this platform.
+    assert_ne!((1.1_f32 + 3.3_f32) - 3.3_f32, 1.1_f32);
+
+    const FOLDER: &str = "/media/photos";
+    let partial_cam = SavedCamera {
+        position: [1.1, 1.1, 1.1],
+        yaw: 0.2,
+        pitch: -0.1,
+        base_speed: 3.0,
+    };
+    let exact_cam = SavedCamera {
+        position: [8.0, 2.0, -4.0],
+        yaw: 1.0,
+        pitch: 0.1,
+        base_speed: 5.0,
+    };
+    let source = crate::sources_store::local_root_entry(FOLDER);
+    let input = ViewKeyInput {
+        sources: vec![source.clone()],
+        layout_id: "dimensions::dimensions".to_owned(),
+        view_values: ControlValues::from([(
+            "dimensions::x_axis".to_owned(),
+            ControlValue::Text("std.created_at".to_owned()),
+        )]),
+    };
+    let view = input.canonical_json();
+    let numbered_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+    );
+    let guess_key = ArrangementStore::view_key(
+        &[FOLDER.to_owned()],
+        &[],
+        &ControlValues::from([("a".to_owned(), ControlValue::Bool(true))]),
+    );
+
+    for move_camera in [false, true] {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (mut list, _) = listener.accept().unwrap();
+            read_request(&mut list);
+            reply(
+                &mut list,
+                "200 OK",
+                r#"{"plugins":[{"id":"example.layout","alias":"dimensions","name":"Layout",
+                    "version":"1","runtime":"rust","enabled":true,"builtin":false,
+                    "status":"running"}]}"#,
+            );
+            let (mut ask, _) = listener.accept().unwrap();
+            read_request(&mut ask);
+            asked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            reply(
+                &mut ask,
+                "200 OK",
+                r#"{"axes":["std.created_at",null,null]}"#,
+            );
+        });
+
+        let mut app = session_app();
+        app.add_systems(Update, remember_camera_pose.after(poll_session_stream));
+        app.world_mut()
+            .resource_mut::<ViewSettings>()
+            .remember_camera = true;
+        app.world_mut().resource_mut::<ExplorerScene>().client = client;
+        {
+            let mut store = app.world_mut().resource_mut::<ArrangementStore>();
+            store.insert_test_camera(numbered_key.clone(), exact_cam);
+            store.insert_test_view(guess_key.clone());
+            store.insert_test_camera(guess_key.clone(), partial_cam);
+        }
+        let stream = install_test_stream(&mut app);
+        app.world_mut()
+            .resource_mut::<SessionStreamTask>()
+            .source_request
+            .as_mut()
+            .unwrap()
+            .sources = vec![source.clone()];
+        let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
+        if let CatalogStreamEvent::Snapshot { view_key, .. } = &mut opened {
+            *view_key = Some(input.clone());
+        }
+        send(&stream, opened);
+        app.update();
+        asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate a non-zero folder origin at which `(origin + pos) - origin != pos`.
+        let origin = Vec3::splat(3.3);
+        let placed_translation = origin + Vec3::from_array(partial_cam.position);
+        app.world_mut()
+            .resource_mut::<ExplorerScene>()
+            .folders
+            .origin = origin;
+        {
+            let mut query = app.world_mut().query::<(&mut Transform, &mut FlyCamera)>();
+            let (mut transform, mut camera) = query.single_mut(app.world_mut()).unwrap();
+            transform.translation = placed_translation;
+            camera.yaw = partial_cam.yaw;
+            camera.pitch = partial_cam.pitch;
+        }
+        app.world_mut()
+            .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
+            .record_placed(
+                placed_translation,
+                partial_cam.yaw,
+                partial_cam.pitch,
+                partial_cam.base_speed,
+            );
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<ArrangementStore>().current_camera(),
+            Some(partial_cam),
+            "non-zero origin round-trip must not echo into stored camera"
+        );
+
+        let moved_translation = placed_translation + Vec3::new(2.0, 0.0, 0.0);
+        if move_camera {
+            // Move the camera right before releasing the delayed lookup, even
+            // before remember_camera_pose has had two matching idle frames.
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&mut Transform, With<FlyCamera>>();
+            query.single_mut(app.world_mut()).unwrap().translation = moved_translation;
+        }
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.update();
+            if app
+                .world()
+                .resource::<ArrangementStore>()
+                .legacy_axes_probe(
+                    &view,
+                    &LegacyViewSources {
+                        roots: vec![FOLDER.to_owned()],
+                        url_catalogs: Vec::new(),
+                        values: ControlValues::new(),
+                    },
+                )
+                .is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
+
+        if move_camera {
+            assert_eq!(
+                app.world()
+                    .resource::<ArrangementStore>()
+                    .migration_outcome(&view),
+                Some(MigrationOutcome::Partial),
+                "a live camera move must block delayed migration"
+            );
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&Transform, With<FlyCamera>>();
+            assert_eq!(
+                query.single(app.world()).unwrap().translation,
+                moved_translation
+            );
+        } else {
+            assert_eq!(
+                app.world()
+                    .resource::<ArrangementStore>()
+                    .migration_outcome(&view),
+                Some(MigrationOutcome::Migrated)
+            );
+            assert_eq!(
+                app.world().resource::<ArrangementStore>().current_camera(),
+                Some(exact_cam)
+            );
+        }
+    }
+}

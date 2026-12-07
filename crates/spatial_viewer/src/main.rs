@@ -1281,6 +1281,12 @@ fn setup_scene(
             distance,
         );
         initial_player_placement.positioned = true;
+        initial_player_placement.record_placed(
+            camera_transform.translation,
+            fly_camera.yaw,
+            fly_camera.pitch,
+            scene.camera_speed,
+        );
     }
     let scene_camera = commands
         .spawn((

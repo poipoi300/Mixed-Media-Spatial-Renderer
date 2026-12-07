@@ -512,10 +512,8 @@ impl Host {
                         action.state_authoritative = true;
                     }
                 }
-                actions.extend(listed);
-            } else {
-                actions.extend(manifest_actions(&plugin).into_iter().filter(applicable));
             }
+            actions.extend(listed);
         }
         Ok(ActionCatalogResponse { actions })
     }
@@ -585,7 +583,7 @@ impl Host {
             .wait(RPC_DEADLINE)?;
         for effect in &mut result.effects {
             if let TypedEffect::SetActionState { job_id, .. } = effect {
-                *job_id = qualify_id(&plugin, job_id);
+                *job_id = qualify_job_id(&plugin, job_id);
             }
         }
         let job_id = match result.effects.iter().find_map(|effect| match effect {
@@ -599,7 +597,7 @@ impl Host {
             None => result
                 .state
                 .as_ref()
-                .map(|_| qualify_id(&plugin, &requested_job_id)),
+                .map(|_| qualify_job_id(&plugin, &requested_job_id)),
         };
         let declared: BTreeSet<_> = action
             .effects
@@ -703,6 +701,10 @@ fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
             job_state: None,
         })
         .collect()
+}
+
+fn qualify_job_id(plugin: &Plugin, id: &str) -> String {
+    format!("{}::{id}", plugin.alias)
 }
 
 fn qualify_id(plugin: &Plugin, id: &str) -> String {

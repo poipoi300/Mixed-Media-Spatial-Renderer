@@ -281,6 +281,18 @@ pub(crate) fn prepare_loaded_catalog(
         .is_ok()
 }
 
+/// Exact world-space camera state written by automatic placement. While the
+/// live camera still holds these exact values, no user camera edit has
+/// happened yet, so `remember_camera_pose` skips saving (preventing both
+/// premature default-pose saves and `(origin + pos) - origin` rounding echo).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlacedCamera {
+    pub translation: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub base_speed: f32,
+}
+
 /// Lifetime guard for automatic player placement. The camera may be placed
 /// when the first non-empty coordinate set arrives, but catalog streaming,
 /// reloads, and projection changes never own its position afterward.
@@ -290,6 +302,9 @@ pub(crate) struct InitialPlayerPlacement {
     /// Where the camera was left in the view being loaded, placed instead of
     /// the initial view.
     pub remembered: Option<SavedCamera>,
+    /// The exact camera state written by the most recent automatic placement,
+    /// cleared once the camera moves or its speed changes.
+    pub placed: Option<PlacedCamera>,
 }
 
 impl InitialPlayerPlacement {
@@ -297,6 +312,46 @@ impl InitialPlayerPlacement {
     /// to place it.
     pub(crate) fn settled(&self) -> bool {
         self.positioned && self.remembered.is_none()
+    }
+
+    pub(crate) fn reset(&mut self, remembered: Option<SavedCamera>) {
+        self.positioned = false;
+        self.remembered = remembered;
+        self.placed = None;
+    }
+
+    pub(crate) fn record_placed(
+        &mut self,
+        translation: Vec3,
+        yaw: f32,
+        pitch: f32,
+        base_speed: f32,
+    ) {
+        self.placed = Some(PlacedCamera {
+            translation,
+            yaw,
+            pitch,
+            base_speed,
+        });
+    }
+
+    /// True before the view has placed the camera, or while the camera still
+    /// sits at the exact automatically placed pose.
+    pub(crate) fn untouched(
+        &self,
+        translation: Vec3,
+        yaw: f32,
+        pitch: f32,
+        base_speed: f32,
+    ) -> bool {
+        !self.positioned
+            || self.placed
+                == Some(PlacedCamera {
+                    translation,
+                    yaw,
+                    pitch,
+                    base_speed,
+                })
     }
 }
 
@@ -366,7 +421,7 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     billboard_motion: BillboardMotionQuery<'w, 's>,
     /// Whether a toggled folder's images leave in a stagger.
     animations: Res<'w, AnimationSettings>,
-    camera: FlyCameraTransformQuery<'w, 's>,
+    pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
 }
 
@@ -524,6 +579,7 @@ pub(crate) fn handle_start_menu_requests(
         .filter(|_| view_settings.remember_camera);
     if remembered.is_some() {
         initial_player_placement.positioned = false;
+        initial_player_placement.placed = None;
     }
     initial_player_placement.remembered = remembered;
     let input = folder_view.layout_input(
@@ -615,8 +671,7 @@ pub(crate) fn reset_catalog_layout(
     task.arrangement().clear();
     folder_view.reset_to_first_open();
     selection.clear();
-    initial_player_placement.positioned = false;
-    initial_player_placement.remembered = None;
+    initial_player_placement.reset(None);
     start_menu.set_status(
         "Layout reset as the catalog first opened. Undo brings back what you arranged.",
     );
@@ -733,7 +788,7 @@ pub(crate) fn poll_catalog_load_task(
             catalog_load_task
                 .arrangement()
                 .index_points(&loaded.projection, false);
-            apply_projection_to_scene(
+            let placed = apply_projection_to_scene(
                 &mut commands,
                 &mut scene,
                 &mut controls,
@@ -753,6 +808,9 @@ pub(crate) fn poll_catalog_load_task(
                 reset,
                 player_placement,
             );
+            if let Some(placed) = placed {
+                menu.initial_player_placement.placed = Some(placed);
+            }
             if let Some(seq) = catalog_load_task.answering_submit.take() {
                 controls.settle_submit(seq);
             }
@@ -916,7 +974,7 @@ pub(crate) fn apply_projection_to_scene(
     prepared: PreparedProjection,
     reset_billboards: bool,
     player_placement: Option<PlayerPlacement>,
-) {
+) -> Option<PlacedCamera> {
     let PreparedProjection {
         panel,
         projection,
@@ -1044,6 +1102,7 @@ pub(crate) fn apply_projection_to_scene(
         }
     }
 
+    let mut placed = None;
     if let (Some(placement), Ok((mut transform, mut camera))) =
         (player_placement, scene_queries.camera.single_mut())
     {
@@ -1066,10 +1125,17 @@ pub(crate) fn apply_projection_to_scene(
                 saved.pitch,
             ),
         }
+        placed = Some(PlacedCamera {
+            translation: transform.translation,
+            yaw: camera.yaw,
+            pitch: camera.pitch,
+            base_speed: navigation_settings.base_speed,
+        });
     }
     if let Ok(mut camera_projection) = scene_queries.camera_projection.single_mut() {
         set_scene_camera_far_plane(&mut camera_projection, scene.bounds.max_extent);
     }
+    placed
 }
 
 /// Starts every retained billboard springing to where and how large its

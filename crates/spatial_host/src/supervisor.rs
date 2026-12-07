@@ -20,7 +20,7 @@ use spatial_api::{
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     CancelParams, ContentStamp, FrameKind, MemoryReservation, PluginActivityNotice,
-    PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult,
+    PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult, PluginsConfig,
     PluginsLockfile, RpcError, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
     SourceIngestParams, SourceItemsBatchParams, PROTOCOL_VERSION,
 };
@@ -203,12 +203,31 @@ enum Admin {
     Apply(PluginChange),
 }
 
+/// Result of atomically validating live settings, publishing a lockfile, and
+/// activating a [`PluginChange`] on the supervisor's admin thread.
+pub enum PublishOutcome {
+    Applied {
+        plugins: PluginsListResponse,
+        publication: crate::pkgmgr::lockfile::Publication,
+    },
+    ConfigChanged(PluginsConfig),
+}
+
+type CommitLock = Box<
+    dyn FnOnce() -> Result<(crate::pkgmgr::lockfile::Publication, bool, BTreeSet<String>)> + Send,
+>;
+
 enum Command {
     Stop,
     Plugins(mpsc::Sender<Vec<Plugin>>),
     Subscribe(u64, SyncSender<Event>),
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
+    PublishChange(
+        PluginChange,
+        CommitLock,
+        mpsc::Sender<Result<PublishOutcome>>,
+    ),
     Call(String, Call),
     Notify(String, RpcNotification),
     Cancel(String, u64),
@@ -378,6 +397,20 @@ impl Supervisor {
         self.admin(Admin::Apply(change))
     }
 
+    /// Runs `commit` and activates `change` only if every upserted plugin's
+    /// live settings still match the probed snapshot carried in `change`.
+    pub fn publish_change(
+        &self,
+        change: PluginChange,
+        commit: impl FnOnce() -> Result<(crate::pkgmgr::lockfile::Publication, bool, BTreeSet<String>)>
+            + Send
+            + 'static,
+    ) -> Result<PublishOutcome> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::PublishChange(change, Box::new(commit), tx))?;
+        rx.recv().context("Supervisor stopped")?
+    }
+
     pub fn subscribe(&self, session: u64) -> Result<Receiver<Event>> {
         let (tx, rx) = mpsc::sync_channel(64);
         self.send(Command::Subscribe(session, tx))?;
@@ -543,6 +576,9 @@ impl Actor {
             Command::Admin(op, reply) => {
                 let _ = reply.send(self.admin(op));
             }
+            Command::PublishChange(change, commit, reply) => {
+                let _ = reply.send(self.publish_change(change, commit));
+            }
             Command::Call(id, call) => self.queue(&id, call),
             Command::Notify(id, note) => {
                 let _ = self.packet(&id, RpcMessage::Notification(note), 0, Vec::new());
@@ -664,7 +700,39 @@ impl Actor {
         Ok(serde_json::to_value(self.registry.list())?)
     }
 
-    fn apply(&mut self, mut change: PluginChange) -> Result<()> {
+    fn publish_change(
+        &mut self,
+        mut change: PluginChange,
+        commit: CommitLock,
+    ) -> Result<PublishOutcome> {
+        let current = self.registry.read_live_config();
+        if change
+            .upserts
+            .iter()
+            .any(|plugin| current.settings_for(&plugin.id) != plugin.settings)
+        {
+            return Ok(PublishOutcome::ConfigChanged(current));
+        }
+        let (publication, rollback_available, rollback_ids) = commit()?;
+        change.rollback_available = rollback_available;
+        change.rollback_ids = rollback_ids;
+        self.apply_with_config(change, current)?;
+        Ok(PublishOutcome::Applied {
+            plugins: self.registry.list(),
+            publication,
+        })
+    }
+
+    fn apply(&mut self, change: PluginChange) -> Result<()> {
+        let current = self.registry.read_live_config();
+        self.apply_with_config(change, current)
+    }
+
+    fn apply_with_config(
+        &mut self,
+        mut change: PluginChange,
+        current: PluginsConfig,
+    ) -> Result<()> {
         let leaving: Vec<String> = change
             .removes
             .iter()
@@ -693,7 +761,7 @@ impl Actor {
                 worker.crashes.clear();
             }
         }
-        self.registry.apply(&mut change)?;
+        self.registry.apply(&mut change, current)?;
         for id in &change.removes {
             self.workers.remove(id);
             self.activities.remove(id);

@@ -304,9 +304,13 @@ impl Registry {
         snapshot.preview(request)
     }
 
-    /// Applies installs, replacements and removals made by the package manager.
-    pub fn apply(&mut self, change: &mut PluginChange) -> Result<()> {
-        let current = crate::pkgmgr::read_config(self.path.parent().expect("config parent"));
+    /// Reads the latest `plugins.toml` snapshot from the host state directory.
+    pub fn read_live_config(&self) -> PluginsConfig {
+        crate::pkgmgr::read_config(self.path.parent().expect("config parent"))
+    }
+
+    /// Applies installs, replacements and removals using a validated configuration snapshot.
+    pub fn apply(&mut self, change: &mut PluginChange, current: PluginsConfig) -> Result<()> {
         let mut config = current.clone();
         for plugin in &mut change.upserts {
             plugin.enabled = current.is_enabled(&plugin.id);

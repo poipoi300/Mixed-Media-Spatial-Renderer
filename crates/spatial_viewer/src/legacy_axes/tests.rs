@@ -379,7 +379,7 @@ fn an_answer_for_the_view_on_show_fills_it_unless_the_user_has_arranged_it() {
         if arranged_meanwhile {
             arrangement.start_view(Default::default(), 7);
         }
-        let settled = lookup.settle(&mut store, &mut arrangement);
+        let settled = lookup.settle(&mut store, &mut arrangement, true);
         if arranged_meanwhile {
             assert_eq!(arrangement.folders_made(), 7, "the user's work stays");
         } else {
@@ -427,7 +427,7 @@ fn listed(plugins: Vec<spatial_api::PluginSummary>) -> (&'static str, String) {
 fn settled(lookup: &mut LegacyAxesLookup, store: &mut ArrangementStore) -> AxesSettled {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(settled) = lookup.settle(store, &mut ManualArrangement::default()) {
+        if let Some(settled) = lookup.settle(store, &mut ManualArrangement::default(), true) {
             return settled;
         }
         assert!(std::time::Instant::now() < deadline, "no answer arrived");
@@ -458,25 +458,18 @@ fn a_passing_failure_is_asked_again_and_the_retry_migrates() {
     let plugin = || listed(vec![summary("example.layout", true)]);
     let answered = serde_json::to_string(&resolved()).unwrap();
     let (client, server) = serve(vec![
-        // The list fails, then comes empty, then the plugin is busy, hangs
-        // up, and finally is still starting.
+        // The list fails, then comes empty, then the plugin is busy, then hangs up.
         ("503 Service Unavailable", "{}".to_owned()),
         listed(Vec::new()),
         plugin(),
         ("503 Service Unavailable", "{}".to_owned()),
         plugin(),
         ("", String::new()),
-        listed(vec![{
-            let mut starting = summary("example.layout", true);
-            starting.status = PluginStatus::Starting;
-            starting
-        }]),
-        ("404 Not Found", "{}".to_owned()),
         plugin(),
         ("200 OK", answered),
     ]);
     let mut store = store_with_legacy_entry();
-    for attempt in 0..5 {
+    for attempt in 0..4 {
         assert_eq!(ask_once(&client, &mut store), AxesSettled::Nothing);
         assert!(still_to_ask(&store), "attempt {attempt} was not final");
     }
@@ -490,11 +483,10 @@ fn a_passing_failure_is_asked_again_and_the_retry_migrates() {
 
 #[test]
 fn a_host_whose_plugins_do_not_offer_the_route_is_a_final_answer() {
+    let mut starting = summary("example.other", true);
+    starting.status = spatial_api::PluginStatus::Starting;
     let (client, server) = serve(vec![
-        listed(vec![
-            summary("example.plain", true),
-            summary("example.other", true),
-        ]),
+        listed(vec![summary("example.plain", true), starting]),
         ("404 Not Found", "{}".to_owned()),
         ("501 Not Implemented", "{}".to_owned()),
     ]);

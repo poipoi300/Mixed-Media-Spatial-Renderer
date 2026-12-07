@@ -73,6 +73,22 @@ fn plugin_process() {
                     PLUGIN_HEALTH if healthy => json!({"ok": true}),
                     PLUGIN_HEALTH => json!({"ok": false, "message": "broken on purpose"}),
                     PLUGIN_CONFIGURE => {
+                        if version == "2.0.0"
+                            && request.params["settings"]["mode"].as_str() == Some("reject-v2")
+                        {
+                            write_json_rpc(
+                                &mut socket,
+                                &RpcMessage::Response(RpcResponse::err(
+                                    request.id,
+                                    RpcError::new(
+                                        RpcError::INVALID_PARAMS,
+                                        "mode=reject-v2 is unsupported in 2.0.0",
+                                    ),
+                                )),
+                            )
+                            .unwrap();
+                            continue;
+                        }
                         let deadline = Instant::now() + Duration::from_secs(4);
                         let hold = data.join("hold-config");
                         if hold.exists() {
@@ -788,24 +804,33 @@ fn action_execute_qualifies_worker_ids_and_cancel_routes_raw_ids() {
     harness.running(APP, "1.0.0");
     let alias = harness.entry(APP).alias;
     let action = format!("{alias}::save");
-    let qualified_job = format!("{alias}::J1");
-    for value in ["raw", "qualified"] {
+    for (value, raw_job) in [
+        ("raw", "J1".to_owned()),
+        ("qualified", format!("{alias}::J1")),
+    ] {
+        let expected_qualified = format!("{alias}::{raw_job}");
         let (status, response) = harness.post(
             "/items/action",
             json!({"action_id": action, "value": value}),
         );
         assert_eq!(status, 200, "{response}");
-        assert_eq!(response["job_id"], qualified_job);
-        assert_eq!(response["effects"][0]["job_id"], qualified_job);
-    }
-    for raw_job in ["J1", "never-seen::worker-job"] {
-        let route = format!("/items/action/{alias}%3A%3A{raw_job}/cancel");
+        assert_eq!(response["job_id"], expected_qualified);
+        assert_eq!(response["effects"][0]["job_id"], expected_qualified);
+        let encoded = expected_qualified.replace("::", "%3A%3A");
+        let route = format!("/items/action/{encoded}/cancel");
         assert_eq!(harness.post(&route, json!({})).0, 200);
         assert_eq!(
             fs::read_to_string(harness.data_dir(APP).join("cancelled-job")).unwrap(),
             raw_job
         );
     }
+    let raw_job = "never-seen::worker-job";
+    let route = format!("/items/action/{alias}%3A%3A{raw_job}/cancel");
+    assert_eq!(harness.post(&route, json!({})).0, 200);
+    assert_eq!(
+        fs::read_to_string(harness.data_dir(APP).join("cancelled-job")).unwrap(),
+        raw_job
+    );
 }
 
 #[test]
@@ -907,6 +932,55 @@ fn install_applies_live_configuration_after_staging() {
 }
 
 #[test]
+fn install_reprobes_updated_settings_and_keeps_v1_when_v2_rejects_them() {
+    let (scratch, remotes) = setup();
+    let app = remotes.repo("o", "app", None);
+    app.publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+
+    let supervisor = Supervisor::start(&harness.state, None, &[]).unwrap();
+    let packages = harness.packages(supervisor.clone());
+    app.publish(&Release::new("2.0.0"));
+    let plan = packages
+        .resolve(PluginResolveRequest {
+            spec: "o/app".into(),
+            update_all: false,
+        })
+        .unwrap();
+    let rejected = ControlValues::from([("mode".into(), ControlValue::Text("reject-v2".into()))]);
+    let mut changed_config = false;
+    let mut saw_error = false;
+    packages.begin_install(&plan.plan_id).unwrap().run(|event| {
+        match &event {
+            PluginInstallEvent::Progress { message, .. }
+                if message.contains("Committing") && !changed_config =>
+            {
+                supervisor.configure(APP, rejected.clone()).unwrap();
+                changed_config = true;
+            }
+            PluginInstallEvent::Error { .. } => saw_error = true,
+            _ => {}
+        }
+        true
+    });
+    assert!(changed_config);
+    assert!(
+        saw_error,
+        "update must fail when v2 rejects settings changed after staging"
+    );
+    let plugin = supervisor
+        .plugins()
+        .unwrap()
+        .into_iter()
+        .find(|plugin| plugin.id.to_string() == APP)
+        .unwrap();
+    assert_eq!(plugin.manifest.version.to_string(), "1.0.0");
+    assert_eq!(plugin.settings, rejected);
+    assert_eq!(harness.entry(APP).version.to_string(), "1.0.0");
+}
+
+#[test]
 fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     let (scratch, remotes) = setup();
     let app = remotes.repo("o", "app", None);
@@ -977,6 +1051,7 @@ fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     });
     let replacement = layout("github.com/o/new-dep", "replacement");
     assert!(preview.proposed_layout_ids.contains(&replacement));
+    assert!(preview.changed_layout_ids.contains(&replacement));
     assert!(!preview.proposed_view_controls.contains_key(&replacement));
     let rollback = packages
         .preview(&PluginPreviewRequest {

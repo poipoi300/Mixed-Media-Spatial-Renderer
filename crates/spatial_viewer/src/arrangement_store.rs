@@ -19,7 +19,7 @@ use spatial_api::{
 };
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
-use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement};
+use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement, PlacedCamera};
 use crate::catalog_session::user_state_directory;
 use crate::folders::{ArrangedContents, FolderKey, ManualArrangement, ManualPlacement};
 use crate::manual_spacing::SelectionState;
@@ -863,11 +863,21 @@ impl ArrangementStore {
         if saved.is_none() && camera.is_none() {
             return None;
         }
-        if let Some(saved) = saved {
-            self.views.insert(target.clone(), saved);
+        match saved {
+            Some(saved) => {
+                self.views.insert(target.clone(), saved);
+            }
+            None => {
+                self.views.remove(&target);
+            }
         }
-        if let Some(camera) = camera {
-            self.cameras.insert(target.clone(), camera);
+        match camera {
+            Some(camera) => {
+                self.cameras.insert(target.clone(), camera);
+            }
+            None => {
+                self.cameras.remove(&target);
+            }
         }
         self.partial_baselines.remove(&target);
         self.migrations
@@ -1034,7 +1044,7 @@ impl ArrangementStore {
 /// while a load is yet to place the camera in the view.
 pub(crate) fn remember_camera_pose(
     view_settings: Res<ViewSettings>,
-    placement: Res<InitialPlayerPlacement>,
+    mut placement: ResMut<InitialPlayerPlacement>,
     scene: Res<ExplorerScene>,
     navigation: Res<NavigationSettings>,
     camera: Query<(&Transform, &FlyCamera)>,
@@ -1049,6 +1059,17 @@ pub(crate) fn remember_camera_pose(
         *last_frame = None;
         return;
     }
+    let current = PlacedCamera {
+        translation: transform.translation,
+        yaw: camera.yaw,
+        pitch: camera.pitch,
+        base_speed: navigation.base_speed,
+    };
+    if placement.placed == Some(current) {
+        *last_frame = None;
+        return;
+    }
+    placement.placed = None;
     let pose = SavedCamera {
         position: (transform.translation - scene.folders.origin).to_array(),
         yaw: camera.yaw,

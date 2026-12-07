@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,7 @@ pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Res
         .with_context(|| format!("create fetched cache dir {}", fetched_dir.display()))?;
 
     let _ = cleanup_old_cache_versions(&cache_root, CACHE_VERSION_DIR)?;
+    cleanup_fetched_cache(&fetched_dir);
 
     let meta = CacheMetadata {
         cache_version: CACHE_VERSION.to_owned(),
@@ -322,6 +324,86 @@ fn try_reuse_cached(
     })
 }
 
+fn is_lower_hex(stem: &str, len: usize) -> bool {
+    stem.len() == len
+        && stem
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_sidecar_target(sidecar_path: &Path, canonical_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(sidecar_path).ok()?;
+    let sidecar: FetchSidecar = serde_json::from_str(&raw).ok()?;
+    let canonical_file = PathBuf::from(&sidecar.path).canonicalize().ok()?;
+    canonical_file
+        .starts_with(canonical_dir)
+        .then_some(canonical_file)
+}
+
+/// Removes pre-v2 mutable request-keyed fetched files (`<32-hex>.meta.json` and
+/// `<32-hex>.<ext>`) and unreferenced SHA-256 blobs (`<64-hex>.<ext>`) left
+/// behind by earlier sessions. Kept out of the live fetch path so concurrent
+/// callers holding distinct immutable blob paths are never unlinked underneath
+/// them.
+fn cleanup_fetched_cache(fetched_dir: &Path) {
+    let Ok(canonical_dir) = fetched_dir.canonicalize() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(fetched_dir) else {
+        return;
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return;
+        };
+        paths.push(entry.path());
+    }
+    let mut referenced = HashSet::new();
+    let mut sidecars_complete = true;
+    for path in &paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".v2.meta.json") {
+            continue;
+        }
+        match read_sidecar_target(path, &canonical_dir) {
+            Some(target) => {
+                referenced.insert(target);
+            }
+            None => sidecars_complete = false,
+        }
+    }
+    for path in &paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".v2.meta.json") {
+            continue;
+        }
+        let is_legacy = name
+            .strip_suffix(".meta.json")
+            .is_some_and(|stem| is_lower_hex(stem, 32))
+            || name
+                .split_once('.')
+                .is_some_and(|(stem, ext)| !ext.is_empty() && is_lower_hex(stem, 32));
+        let is_orphaned_blob = sidecars_complete
+            && name
+                .split_once('.')
+                .is_some_and(|(stem, ext)| !ext.is_empty() && is_lower_hex(stem, 64))
+            && path
+                .canonicalize()
+                .ok()
+                .is_some_and(|canonical| !referenced.contains(&canonical));
+        if (is_legacy || is_orphaned_blob)
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn copy_file_bounded(
     source_path: &Path,
     fetched_dir: &Path,
@@ -417,6 +499,7 @@ fn stream_to_immutable_file(
     let mut digest = Sha256::new();
     let mut buf = [0u8; FETCH_CHUNK_BYTES];
     let mut remaining = max_bytes;
+    let mut written: u64 = 0;
     loop {
         cancel.check()?;
         let read = reader.read(&mut buf)?;
@@ -428,17 +511,56 @@ fn stream_to_immutable_file(
         })?;
         staging.write_all(&buf[..read])?;
         digest.update(&buf[..read]);
+        written += read as u64;
     }
     staging.as_file().sync_all()?;
-    let dest = fetched_dir.join(format!("{}.{ext}", hex::encode(digest.finalize())));
+    let expected_digest: [u8; 32] = digest.finalize().into();
+    let dest = fetched_dir.join(format!("{}.{ext}", hex::encode(expected_digest)));
     match staging.persist_noclobber(&dest) {
         Ok(_) => {}
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !file_matches_digest(&dest, written, &expected_digest) {
+                error
+                    .file
+                    .persist(&dest)
+                    .map_err(|persist_err| persist_err.error)
+                    .with_context(|| format!("Repair {}", dest.display()))?;
+            }
+        }
         Err(error) => {
             return Err(error.error).with_context(|| format!("Publish {}", dest.display()))
         }
     }
     Ok(dest)
+}
+
+fn file_matches_digest(path: &Path, expected_len: u64, expected_digest: &[u8; 32]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected_len {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; FETCH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                total += read as u64;
+                if total > expected_len {
+                    return false;
+                }
+                hasher.update(&buf[..read]);
+            }
+            Err(_) => return false,
+        }
+    }
+    total == expected_len && hasher.finalize().as_slice() == expected_digest
 }
 
 fn publish_file(dest: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -576,5 +698,229 @@ mod tests {
         });
         assert_eq!(fs::read(dest).unwrap(), bytes);
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    struct LocalStubBackend;
+
+    impl MediaBackend for LocalStubBackend {
+        fn fetch_catalog(
+            &self,
+            _: &UrlCatalog,
+            _: u32,
+            _: &FetchOptions,
+            _: &AtomicBool,
+            _: &mut dyn FnMut(FetchEvent),
+        ) -> Result<FetchedCatalog, FetchError> {
+            unreachable!()
+        }
+
+        fn resolve_stream(
+            &self,
+            _: &FetchedItem,
+            _: &Path,
+            _: &FetchOptions,
+        ) -> Result<MediaStream, String> {
+            unreachable!()
+        }
+
+        fn save_media(
+            &self,
+            _: &FetchedItem,
+            _: &Path,
+            _: Option<&Path>,
+            _: &FetchOptions,
+            _: &AtomicBool,
+        ) -> Result<PathBuf, String> {
+            unreachable!()
+        }
+
+        fn saved_copy(&self, _: &Path, _: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    fn local_item(url: &str, path: PathBuf) -> FetchedItem {
+        FetchedItem {
+            path,
+            media_kind: MediaKind::Video,
+            media_url: url.to_owned(),
+            page_url: "https://example.com/gallery".to_owned(),
+            links_to: None,
+            stream: None,
+            hierarchy: url_catalog::UrlHierarchy {
+                catalog: "example.com/gallery".to_owned(),
+                page: "start".to_owned(),
+                linked_page: "/gallery".to_owned(),
+            },
+            page_number: None,
+        }
+    }
+
+    #[test]
+    fn refetch_repairs_damaged_blob_at_matching_digest_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let fetched = dir.path().join("fetched");
+        let payload = vec![0xAB_u8; 128];
+        fs::write(&source, &payload).unwrap();
+        let item = local_item("https://example.com/video.mp4", source);
+
+        let first = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            1024,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let blob_path = PathBuf::from(&first.path);
+        assert_eq!(fs::read(&blob_path).unwrap(), payload);
+
+        // Corrupt/truncate the immutable blob in place so its stamp changes.
+        fs::write(&blob_path, &payload[..16]).unwrap();
+        assert_eq!(fs::metadata(&blob_path).unwrap().len(), 16);
+
+        let repaired = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            1024,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert_eq!(repaired.path, first.path);
+        assert_eq!(fs::read(&blob_path).unwrap(), payload);
+        assert_eq!(repaired.stamp, Some(file_stamp(&blob_path).unwrap()));
+    }
+
+    #[test]
+    fn rewriting_sidecar_prunes_unreferenced_blob_and_keeps_shared_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_a = dir.path().join("a.mp4");
+        let source_b = dir.path().join("b.mp4");
+        let fetched = dir.path().join("fetched");
+        fs::write(&source_a, b"shared-payload-v1").unwrap();
+        fs::write(&source_b, b"shared-payload-v1").unwrap();
+
+        let item_one = local_item("https://example.com/one.mp4", source_a.clone());
+        let item_two = local_item("https://example.com/two.mp4", source_b.clone());
+        let first_one = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item_one,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            1024,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let first_two = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item_two,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            1024,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let blob_v1 = PathBuf::from(&first_one.path);
+        assert_eq!(first_one.path, first_two.path);
+        assert!(blob_v1.is_file());
+
+        // Replace source content and force refetch with a tighter byte limit
+        // smaller than the 17-byte v1 blob so both sidecars rewrite to v2.
+        fs::write(&source_a, b"small-v2").unwrap();
+        fs::write(&source_b, b"small-v2").unwrap();
+        let second_one = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item_one,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            10,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let blob_v2 = PathBuf::from(&second_one.path);
+        assert_ne!(blob_v1, blob_v2);
+        // Live refetches keep prior blobs for in-flight readers; startup cleanup
+        // preserves blobs still referenced by another sidecar and removes orphans.
+        cleanup_fetched_cache(&fetched);
+        assert!(blob_v1.is_file(), "blob still referenced by second sidecar");
+
+        let second_two = fetch_bounded_copy(
+            &LocalStubBackend,
+            &item_two,
+            dir.path(),
+            &FetchOptions::new(dir.path()),
+            &fetched,
+            RepresentationRole::Primary,
+            "video/mp4",
+            10,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert_eq!(second_two.path, second_one.path);
+        assert!(blob_v1.is_file(), "live fetch does not unlink prior blob");
+        cleanup_fetched_cache(&fetched);
+        assert!(
+            !blob_v1.exists(),
+            "unreferenced previous blob pruned on startup cleanup"
+        );
+        assert!(blob_v2.is_file());
+    }
+
+    #[test]
+    fn ensure_versioned_cache_cleans_legacy_fetched_files_and_orphan_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = dir
+            .path()
+            .join("cache")
+            .join(CACHE_VERSION_DIR)
+            .join("fetched");
+        fs::create_dir_all(&fetched).unwrap();
+        let legacy_key = "0123456789abcdef0123456789abcdef";
+        let sha_live = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha_orphan = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let legacy_meta = fetched.join(format!("{legacy_key}.meta.json"));
+        let legacy_blob = fetched.join(format!("{legacy_key}.jpg"));
+        let v2_meta = fetched.join(format!("{legacy_key}.v2.meta.json"));
+        let v2_blob = fetched.join(format!("{sha_live}.jpg"));
+        let orphan_blob = fetched.join(format!("{sha_orphan}.jpg"));
+        for path in [&legacy_meta, &legacy_blob, &v2_blob, &orphan_blob] {
+            fs::write(path, b"x").unwrap();
+        }
+        let sidecar = FetchSidecar {
+            path: v2_blob
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            mime: "image/jpeg".to_owned(),
+            stamp: file_stamp(&v2_blob).unwrap(),
+        };
+        fs::write(&v2_meta, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+
+        ensure_versioned_cache(dir.path(), &PluginSettings::default()).unwrap();
+        assert!(!legacy_meta.exists());
+        assert!(!legacy_blob.exists());
+        assert!(!orphan_blob.exists());
+        assert!(v2_meta.is_file());
+        assert!(v2_blob.is_file());
     }
 }

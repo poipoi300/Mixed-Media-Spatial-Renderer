@@ -580,14 +580,23 @@ mod live_plugin {
                     );
                     reply(&mut socket, &request, Value::Null);
                 }
-                ACTION_LIST => reply(
-                    &mut socket,
-                    &request,
-                    json!({"actions": [{
-                        "id": "save", "plugin_id": "builtin:demo", "label": "Listed save",
-                        "dynamic_state": true, "effects": ["set_action_state"]
-                    }]}),
-                ),
+                ACTION_LIST => {
+                    let disabled = data.join("list-disabled").exists();
+                    let label = if disabled {
+                        "Disabled save"
+                    } else {
+                        "Listed save"
+                    };
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"actions": [{
+                            "id": "save", "plugin_id": "builtin:demo", "label": label,
+                            "disabled": disabled, "dynamic_state": true,
+                            "effects": ["set_action_state"]
+                        }]}),
+                    );
+                }
                 ACTION_STATE => {
                     let state = fs::read_to_string(data.join("action-state")).unwrap();
                     let (label, value, disabled) = match state.as_str() {
@@ -783,9 +792,22 @@ effects = ["set_action_state"]
 
         fs::write(data.join("action-state"), "error").unwrap();
         let fallback = action();
-        assert_eq!(fallback.label, "Save");
+        assert_eq!(fallback.label, "Listed save");
+        assert!(!fallback.disabled);
         assert!(!fallback.state_authoritative);
         assert!(fallback.job_state.is_none());
+
+        fs::write(data.join("list-disabled"), "1").unwrap();
+        let disabled = action();
+        assert_eq!(disabled.label, "Disabled save");
+        assert!(disabled.disabled);
+        assert!(!disabled.state_authoritative);
+        assert!(disabled.job_state.is_none());
+        let err = harness.api.execute_action(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("unavailable"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

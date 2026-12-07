@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,6 +28,9 @@ use super::fetch::{contained_path, verify_tree};
 use super::lock::InstallLock;
 use super::{lockfile, probe, read_config, Inner, PkgError, PlanNode, StoredPlan};
 use crate::registry::{Plugin, PluginChange};
+use crate::supervisor::PublishOutcome;
+
+const MAX_CONFIG_RETRIES: usize = 8;
 
 #[derive(Debug)]
 struct Cancelled;
@@ -129,7 +133,7 @@ impl InstallJob {
         let deadline = Instant::now() + inner.timeout;
         let mut created: Vec<PathBuf> = Vec::new();
         let staged = self.stage(out, deadline, &mut created);
-        let plugins = match staged {
+        let mut plugins = match staged {
             Ok(plugins) => plugins,
             Err(error) => {
                 discard(&created);
@@ -141,25 +145,40 @@ impl InstallJob {
             generation: self.current.generation + 1,
             plugins: self.plan.lockfile.clone(),
         };
-        let publication = match out
+        let removes = removed_ids(&self.current, &next);
+        let committed = Arc::new(AtomicBool::new(false));
+        let published = out
             .progress(None, "Committing the new plugin set")
-            .and_then(|()| lockfile::commit(&inner.state, &next))
-        {
-            Ok(publication) => publication,
+            .and_then(|()| {
+                publish_probed(
+                    inner,
+                    &mut plugins,
+                    &removes,
+                    &next,
+                    Some(deadline),
+                    inner.timeout.as_secs(),
+                    &committed,
+                    |plugin| {
+                        out.progress(
+                            Some(&plugin.id),
+                            format!(
+                                "Re-checking {} with updated settings",
+                                plugin.manifest.version
+                            ),
+                        )
+                    },
+                )
+            });
+        let (list, publication) = match published {
+            Ok(result) => result,
             Err(error) => {
-                discard(&created);
+                if !committed.load(Ordering::Acquire) {
+                    discard(&created);
+                }
                 return Err(error);
             }
         };
-        let removes = removed_ids(&self.current, &next);
-        let (rollback_available, rollback_ids) = super::rollback_state(&inner.state);
         let _ = out.progress(None, "Switching to the new versions");
-        let list = inner.supervisor.apply(PluginChange {
-            upserts: plugins,
-            removes,
-            rollback_available,
-            rollback_ids,
-        })?;
         if let Err(error) = publication.collect_garbage(&inner.state) {
             let _ = out.progress(None, format!("Cleanup skipped: {error:#}"));
         }
@@ -174,7 +193,6 @@ impl InstallJob {
         deadline: Instant,
         created: &mut Vec<PathBuf>,
     ) -> Result<Vec<Plugin>> {
-        let config = read_config(&self.inner.state);
         let mut plugins = Vec::new();
         for node in self.plan.nodes.iter().filter(|node| node.fetch) {
             if Instant::now() >= deadline {
@@ -186,6 +204,7 @@ impl InstallJob {
             let id = &node.locked.id;
             out.progress(Some(id), format!("Installing {id} {}", node.locked.version))?;
             self.fetch_and_build(node, out, deadline, created)?;
+            let config = read_config(&self.inner.state);
             let plugin = lockfile::plugin_from_lock(
                 &self.inner.state,
                 &node.locked,
@@ -416,7 +435,6 @@ pub(super) fn rollback(
     let previous = previous.ok_or_else(|| {
         PkgError::NotFound("There is no earlier plugin state to roll back to.".to_owned())
     })?;
-    let config = read_config(&inner.state);
     let mut upserts = Vec::new();
     for entry in &previous.plugins {
         let unchanged = current
@@ -425,6 +443,7 @@ pub(super) fn rollback(
         if unchanged {
             continue;
         }
+        let config = read_config(&inner.state);
         let plugin = lockfile::plugin_from_lock(
             &inner.state,
             entry,
@@ -450,18 +469,75 @@ pub(super) fn rollback(
         generation: current.generation + 1,
         plugins: previous.plugins.clone(),
     };
-    let publication = lockfile::commit(&inner.state, &next)?;
-    let (rollback_available, rollback_ids) = super::rollback_state(&inner.state);
-    let list = inner.supervisor.apply(PluginChange {
-        upserts,
-        removes: removed_ids(&current, &next),
-        rollback_available,
-        rollback_ids,
-    })?;
+    let removes = removed_ids(&current, &next);
+    let committed = Arc::new(AtomicBool::new(false));
+    let (list, publication) = publish_probed(
+        inner,
+        &mut upserts,
+        &removes,
+        &next,
+        None,
+        0,
+        &committed,
+        |_| Ok(()),
+    )
+    .map_err(|error| PkgError::Conflict(format!("{error:#}")))?;
     if let Err(error) = publication.collect_garbage(&inner.state) {
         eprintln!("Plugin cleanup skipped: {error:#}");
     }
     Ok(list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_probed(
+    inner: &Inner,
+    plugins: &mut [Plugin],
+    removes: &[String],
+    next: &PluginsLockfile,
+    deadline: Option<Instant>,
+    timeout_secs: u64,
+    committed: &Arc<AtomicBool>,
+    mut on_reprobe: impl FnMut(&Plugin) -> Result<()>,
+) -> Result<(PluginsListResponse, lockfile::Publication)> {
+    for _ in 0..MAX_CONFIG_RETRIES {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            bail!("The install ran longer than {timeout_secs} seconds and was stopped");
+        }
+        let state = inner.state.clone();
+        let lock_next = next.clone();
+        let flag = Arc::clone(committed);
+        let change = PluginChange {
+            upserts: plugins.to_vec(),
+            removes: removes.to_vec(),
+            rollback_available: false,
+            rollback_ids: BTreeSet::new(),
+        };
+        match inner.supervisor.publish_change(change, move || {
+            let publication = lockfile::commit(&state, &lock_next)?;
+            flag.store(true, Ordering::Release);
+            let (rollback_available, rollback_ids) = super::rollback_state(&state);
+            Ok((publication, rollback_available, rollback_ids))
+        })? {
+            PublishOutcome::Applied {
+                plugins,
+                publication,
+            } => return Ok((plugins, publication)),
+            PublishOutcome::ConfigChanged(current) => {
+                for plugin in plugins.iter_mut() {
+                    let live = current.settings_for(&plugin.id);
+                    if live != plugin.settings {
+                        plugin.settings = live;
+                        plugin.enabled = current.is_enabled(&plugin.id);
+                        on_reprobe(plugin)?;
+                        probe::probe(plugin).with_context(|| {
+                            format!("{} {} did not start", plugin.id, plugin.manifest.version)
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+    bail!("Plugin settings kept changing while switching versions; try again")
 }
 
 fn same_install(left: &LockedPlugin, right: &LockedPlugin) -> bool {
@@ -528,12 +604,9 @@ pub(super) fn preview_change(
                 .map_err(|error| PkgError::Conflict(error.to_string()))?,
         };
         if config.is_enabled(&entry.id) {
-            let replacing = current.find(&entry.id).is_some();
             for layout in &manifest.layouts {
                 let id = format!("{}::{}", entry.alias, layout.id);
-                if replacing {
-                    response.changed_layout_ids.push(id.clone());
-                }
+                response.changed_layout_ids.push(id.clone());
                 response.proposed_layout_ids.push(id);
             }
         }
