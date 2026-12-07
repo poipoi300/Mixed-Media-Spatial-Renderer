@@ -17,10 +17,11 @@ use spatial_api::{
     PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
     SpatialApiClient,
 };
-use spatial_viewer_ui::{PluginsPanel, PluginsRequest};
+use spatial_viewer_ui::{PluginsPanel, PluginsRequest, SourcesForm};
 
 use crate::{
-    arrangement_store::ArrangementStore, session_stream::SessionStreamTask, ExplorerScene,
+    arrangement_store::ArrangementStore, item_actions::ItemActions,
+    session_stream::SessionStreamTask, ExplorerScene,
 };
 
 /// What a finished request brings back.
@@ -165,6 +166,8 @@ pub(crate) fn drive_plugins(
     mut task: ResMut<PluginsClientTask>,
     scene: Res<ExplorerScene>,
     arrangements: Res<ArrangementStore>,
+    mut sources: ResMut<SourcesForm>,
+    mut item_actions: ResMut<ItemActions>,
     mut session: Option<ResMut<SessionStreamTask>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
@@ -212,7 +215,9 @@ pub(crate) fn drive_plugins(
         task.in_flight = None;
     }
     for outcome in outcomes {
-        apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome);
+        if apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome) {
+            invalidate_catalogs(&mut sources, &mut item_actions);
+        }
     }
     if disconnected {
         panel.fail("The plugin request ended unexpectedly.");
@@ -242,12 +247,22 @@ pub(crate) fn drive_plugins(
     panel.set_busy(busy);
 }
 
+/// What the host serves for adding sources and for item menus comes from its
+/// plugins, so both are asked for again after a plugin change.
+fn invalidate_catalogs(sources: &mut SourcesForm, item_actions: &mut ItemActions) {
+    sources.refresh_schemas();
+    item_actions.invalidate();
+}
+
+/// Shows `outcome` on the screen. Returns whether it was a change that
+/// reached the host, after which the session and the catalogs it serves are
+/// stale.
 fn apply_outcome(
     panel: &mut PluginsPanel,
     arrangements: &ArrangementStore,
     session: Option<&mut SessionStreamTask>,
     outcome: Outcome,
-) {
+) -> bool {
     match outcome {
         Outcome::List(Ok(list)) => panel.show_list(list),
         Outcome::List(Err(error)) => panel.fail(error),
@@ -329,11 +344,13 @@ fn apply_outcome(
             result: Err(error),
         } => panel.fail(format!("Could not read the log of {plugin_id}: {error}")),
     }
-    if panel.take_projection_refresh() {
+    let changed = panel.take_projection_refresh();
+    if changed {
         if let Some(session) = session {
             session.request_refresh();
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -343,6 +360,7 @@ mod tests {
         ControlValue, ControlValues, PluginRole, PluginRuntimeKind, PluginStatus, PluginSummary,
         SourceEntry, ViewKeyInput,
     };
+    use spatial_viewer_ui::SourcesRequest;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -466,6 +484,58 @@ mod tests {
         assert!(panel.plugins()[0].enabled);
         // The refresh request was spent on the (absent) session.
         assert!(!panel.take_projection_refresh());
+    }
+
+    #[test]
+    fn a_plugin_change_asks_for_the_source_schemas_and_the_action_catalog_again() {
+        let arrangements = ArrangementStore::in_memory();
+        let list = || PluginsListResponse {
+            plugins: vec![summary("a", true)],
+            rollback_available: false,
+        };
+        let outcomes = [
+            Outcome::Changed {
+                message: "Enabled a.".to_owned(),
+                result: Ok(list()),
+            },
+            Outcome::Configured {
+                plugin_id: "a".to_owned(),
+                result: Ok(list()),
+            },
+        ];
+        for outcome in outcomes {
+            let mut panel = ready_panel(vec![summary("a", false)]);
+            let mut sources = SourcesForm::default();
+            sources.set_connected(true);
+            sources.request_schemas();
+            sources.take_requests();
+            sources.show_schemas(Vec::new());
+            let mut actions = ItemActions::default();
+            actions.mark_fresh();
+            assert!(!actions.is_stale());
+
+            if apply_outcome(&mut panel, &arrangements, None, outcome) {
+                invalidate_catalogs(&mut sources, &mut actions);
+            }
+            assert_eq!(sources.take_requests(), vec![SourcesRequest::Schemas]);
+            assert!(actions.is_stale());
+        }
+    }
+
+    #[test]
+    fn a_failed_plugin_change_leaves_both_catalogs_alone() {
+        let arrangements = ArrangementStore::in_memory();
+        let mut panel = ready_panel(vec![summary("a", true)]);
+        let changed = apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::Changed {
+                message: "Disabled a.".to_owned(),
+                result: Err("refused".to_owned()),
+            },
+        );
+        assert!(!changed);
     }
 
     #[test]

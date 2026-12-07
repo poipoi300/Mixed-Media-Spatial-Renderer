@@ -392,6 +392,26 @@ impl ItemActions {
         self.executions.clear();
     }
 
+    /// Asks the host for its catalog again, and for the per-item answers
+    /// again as menus open, after a plugin change may have altered both.
+    pub(crate) fn invalidate(&mut self) {
+        self.state = CatalogState::NotAsked;
+        self.live.clear();
+        self.live_fetches.clear();
+    }
+
+    /// Whether the catalog is to be fetched again.
+    #[cfg(test)]
+    pub(crate) fn is_stale(&self) -> bool {
+        matches!(self.state, CatalogState::NotAsked)
+    }
+
+    /// A catalog that was fetched and is current.
+    #[cfg(test)]
+    pub(crate) fn mark_fresh(&mut self) {
+        self.state = CatalogState::Ready;
+    }
+
     /// The newest job of `action_id` on `point_key`.
     pub(crate) fn job_for(&self, point_key: Option<&str>, action_id: &str) -> Option<JobRecord> {
         self.jobs

@@ -137,9 +137,10 @@ impl SourcesForm {
         }
     }
 
-    /// Asks again, whatever the state.
+    /// Asks again, whatever the state, so an answer already on its way does
+    /// not leave the older schemas in place.
     pub fn refresh_schemas(&mut self) {
-        if self.connected && self.state != SchemaState::Loading {
+        if self.connected && !self.requests.contains(&SourcesRequest::Schemas) {
             self.state = SchemaState::Loading;
             self.requests.push_back(SourcesRequest::Schemas);
         }
