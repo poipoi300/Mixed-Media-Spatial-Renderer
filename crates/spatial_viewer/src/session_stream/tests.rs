@@ -1220,3 +1220,90 @@ fn an_expired_session_on_a_control_post_reopens_with_the_values_sent() {
     });
     server.join().unwrap();
 }
+
+fn source_entry(entry_id: &str, path: &str) -> SourceEntry {
+    SourceEntry {
+        plugin_id: "core.local_fs".to_owned(),
+        entry_id: entry_id.to_owned(),
+        config: ControlValues::from([("path".to_owned(), ControlValue::Text(path.to_owned()))]),
+    }
+}
+
+#[test]
+fn changing_dynamic_sources_opens_a_fresh_session() {
+    let client = SpatialApiClient::new("http://127.0.0.1:1");
+    let mut request = ProjectionRequest::new(10);
+    request.sources = vec![source_entry("one", "/media/first")];
+    let frame = SessionFrame {
+        id: "session-1".to_owned(),
+        epoch: 1,
+        coord_revision: 1,
+    };
+
+    let mut session = session();
+    session.start(client.clone(), request.clone(), None);
+    session.frame = Some(frame.clone());
+    session.reset_scene = false;
+    session.start(client.clone(), request.clone(), None);
+    assert_eq!(session.frame, Some(frame.clone()), "same sources reattach");
+    assert!(!session.reset_scene);
+
+    let mut second = request;
+    second.sources = vec![source_entry("one", "/media/second")];
+    session.start(client, second, None);
+    assert_eq!(
+        session.frame, None,
+        "other sources must not reuse the session"
+    );
+    assert!(session.reset_scene);
+    session.stop();
+}
+
+#[test]
+fn a_delta_after_a_reset_snapshot_in_one_poll_is_applied() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0, 0.0, 0.0])]),
+    );
+    app.update();
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .reset_session();
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .reset_scene = true;
+
+    let CatalogStreamEvent::Snapshot { mut projection, .. } =
+        snapshot(1, 1, &[(7, [3.0, 0.0, 0.0])])
+    else {
+        unreachable!()
+    };
+    let added = projection.points.remove(0);
+    send(
+        &stream,
+        snapshot(1, 1, &[(5, [0.0; 3]), (6, [1.0, 0.0, 0.0])]),
+    );
+    let mut follow_up = delta(1, 1);
+    if let CatalogStreamEvent::Delta {
+        upserts, removals, ..
+    } = &mut follow_up
+    {
+        upserts.push(added);
+        removals.push("key-5".to_owned());
+    }
+    send(&stream, follow_up);
+    app.update();
+
+    let mut keys: Vec<_> = app
+        .world()
+        .resource::<ExplorerScene>()
+        .projection
+        .points
+        .iter()
+        .filter_map(|point| point.point_key.clone())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["key-6", "key-7"]);
+}

@@ -271,7 +271,9 @@ impl SessionStreamTask {
     ) {
         self.stop();
         if self.source_request.as_ref().is_some_and(|previous| {
-            previous.roots != request.roots || previous.url_catalogs != request.url_catalogs
+            previous.sources != request.sources
+                || previous.roots != request.roots
+                || previous.url_catalogs != request.url_catalogs
         }) {
             self.reset_session();
             self.reset_scene = true;
@@ -690,8 +692,11 @@ impl SessionStreamTask {
                             && frame.coord_revision == coord_revision
                     }) =>
                 {
+                    // A reset clears the old scene, so a delta only has points
+                    // to edit once this batch has accepted a fresh baseline.
+                    let has_baseline = !changes.clear_scene || changes.projection.is_some();
                     if (!upserts.is_empty() || !removals.is_empty() || score_label.is_some())
-                        && !changes.clear_scene
+                        && has_baseline
                     {
                         // The scene's own points are edited in place: only
                         // a delta that changes what is laid out hands them
