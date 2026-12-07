@@ -2,6 +2,8 @@
 members = [
     "crates/spatial_api",
     "crates/spatial_plugin_protocol",
+    "crates/spatial_sdk",
+    "crates/spatial_luau_worker",
     "crates/spatial_geometry",
     "crates/spatial_pca",
     "crates/spatial_splat",

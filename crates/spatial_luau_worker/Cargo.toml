@@ -1,0 +1,18 @@
+[package]
+name = "spatial_luau_worker"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+mlua = { version = "=0.12.3", features = ["luau", "serialize", "send"] }
+serde.workspace = true
+spatial_sdk = { path = "../spatial_sdk" }
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
+url = "2"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
