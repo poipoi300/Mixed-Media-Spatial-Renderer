@@ -1,0 +1,18 @@
+schema_version = 1
+id = "go-conformance"
+name = "Go Conformance Plugin"
+version = "0.1.0"
+description = "Full-featured Go plugin exercising the cross-language conformance suite."
+host_api = "^1"
+runtime = "go"
+entry = "bin/go-conformance"
+
+[[enrichers]]
+id = "conformance"
+accepts = [{ role = "primary", mime = ["image/*"], access = ["file_path"] }]
+provides = ["score:aspect", "go-conformance.tag"]
+
+[[layouts]]
+id = "conformance"
+label = "Conformance Grid"
+score_axis = "z_override"

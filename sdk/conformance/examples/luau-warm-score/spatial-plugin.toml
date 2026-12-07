@@ -1,0 +1,14 @@
+schema_version = 1
+id = "warm-score"
+name = "Warm Color Score"
+version = "0.1.0"
+description = "Scores images by warm red-minus-blue luminance bias inside the Luau sandbox."
+host_api = "^1"
+runtime = "luau"
+entry = "main.lua"
+
+[[enrichers]]
+id = "warm"
+accepts = [{ role = "thumbnail", mime = ["image/*"] }, { role = "primary", mime = ["image/*"] }]
+requires_facets = ["std.width", "std.height"]
+provides = ["score:warm"]

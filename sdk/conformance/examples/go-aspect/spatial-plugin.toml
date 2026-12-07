@@ -1,0 +1,13 @@
+schema_version = 1
+id = "go-aspect"
+name = "Aspect Ratio"
+version = "0.1.0"
+description = "Minimal Go enricher computing image aspect ratios."
+host_api = "^1"
+runtime = "go"
+entry = "bin/go-aspect"
+
+[[enrichers]]
+id = "aspect"
+accepts = [{ role = "primary", mime = ["image/*"], access = ["file_path"] }]
+provides = ["score:aspect"]

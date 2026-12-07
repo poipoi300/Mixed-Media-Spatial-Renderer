@@ -1,0 +1,16 @@
+schema_version = 1
+id = "exif-camera"
+name = "EXIF Camera Model"
+version = "0.1.0"
+description = "Extracts the JPEG EXIF camera model tag using Python stdlib."
+host_api = "^1"
+runtime = "python"
+entry = "main.py"
+
+[[enrichers]]
+id = "exif"
+accepts = [{ role = "primary", mime = ["image/jpeg"], access = ["file_path"] }]
+provides = ["exif-camera.model"]
+
+[permissions]
+filesystem = ["catalog_read"]

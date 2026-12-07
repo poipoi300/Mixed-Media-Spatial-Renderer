@@ -1,0 +1,12 @@
+[project]
+name = "exif-camera-plugin"
+version = "0.1.0"
+description = "Minimal Python EXIF camera model enricher plugin"
+requires-python = ">=3.12"
+dependencies = ["spatial-plugin-sdk"]
+
+# Local monorepo path source for in-repo testing.
+# Third-party GitHub plugins should pin the SDK by immutable public git commit SHA:
+# spatial-plugin-sdk = { git = "https://github.com/poipoi300/Mixed-Media-Spatial-Renderer.git", subdirectory = "viewer/sdk/python", rev = "<commit-sha>" }
+[tool.uv.sources]
+spatial-plugin-sdk = { path = "../../../python", editable = true }
