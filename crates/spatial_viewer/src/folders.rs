@@ -250,7 +250,12 @@ pub(crate) enum ManualPlacement {
 
 #[derive(Debug)]
 enum PointPlacementKey {
-    Key(Arc<str>),
+    /// A session point. Its path, when it has one, is the fallback for a
+    /// placement kept before points had keys.
+    Key {
+        key: Arc<str>,
+        path: Option<Arc<str>>,
+    },
     Path(Arc<str>),
 }
 
@@ -283,14 +288,15 @@ pub(crate) struct ArrangedContents {
 
 impl ArrangedContents {
     fn placement_of(&self, point: &spatial_api::ProjectionPoint) -> Option<&ManualPlacement> {
-        if let Some(key) = &point.point_key {
-            return self.keyed_placements.get(key.as_str());
-        }
-        self.placements.get(&point.image_id).or_else(|| {
+        let by_path = || {
             (!point.path.is_empty())
                 .then(|| self.saved_placements.get(point.path.as_str()))
                 .flatten()
-        })
+        };
+        if let Some(key) = &point.point_key {
+            return self.keyed_placements.get(key.as_str()).or_else(by_path);
+        }
+        self.placements.get(&point.image_id).or_else(by_path)
     }
 }
 
@@ -314,7 +320,7 @@ pub(crate) struct ManualArrangement {
 impl ManualArrangement {
     pub(crate) fn place(&mut self, image_id: usize, placement: ManualPlacement) {
         match self.point_keys.get(&image_id) {
-            Some(PointPlacementKey::Key(key)) => {
+            Some(PointPlacementKey::Key { key, .. }) => {
                 Arc::make_mut(&mut self.contents.keyed_placements).insert(key.clone(), placement);
             }
             Some(PointPlacementKey::Path(path)) => {
@@ -329,7 +335,12 @@ impl ManualArrangement {
 
     pub(crate) fn placement(&self, image_id: usize) -> Option<&ManualPlacement> {
         match self.point_keys.get(&image_id) {
-            Some(PointPlacementKey::Key(key)) => self.contents.keyed_placements.get(key),
+            Some(PointPlacementKey::Key { key, path }) => {
+                self.contents.keyed_placements.get(key).or_else(|| {
+                    path.as_ref()
+                        .and_then(|path| self.contents.saved_placements.get(path))
+                })
+            }
             Some(PointPlacementKey::Path(path)) => self.contents.saved_placements.get(path),
             None => self.contents.placements.get(&image_id),
         }
@@ -341,7 +352,10 @@ impl ManualArrangement {
             .iter()
             .filter_map(|point| {
                 let key = if let Some(key) = &point.point_key {
-                    PointPlacementKey::Key(Arc::from(key.as_str()))
+                    PointPlacementKey::Key {
+                        key: Arc::from(key.as_str()),
+                        path: (!point.path.is_empty()).then(|| Arc::from(point.path.as_str())),
+                    }
                 } else if session && !point.path.is_empty() {
                     PointPlacementKey::Path(Arc::from(point.path.as_str()))
                 } else {
@@ -3518,5 +3532,63 @@ mod tests {
         // Only the first layout after the reset starts over.
         let next = folder_view.layout_input(1.0, &shifted, &arrangement);
         assert_eq!(next.origin, shifted.origin);
+    }
+
+    #[test]
+    fn a_keyed_point_finds_its_placement_by_key_then_by_path() {
+        let mut keyed = point(1, "g", [0; 3], [0.0; 3]);
+        keyed.point_key = Some("key-1".to_owned());
+        keyed.path = "one.png".to_owned();
+        let by_key = ManualPlacement::Loose(Vec3::X);
+        let by_path = ManualPlacement::Loose(Vec3::Y);
+        let mut contents = ArrangedContents {
+            saved_placements: Arc::new(HashMap::from([(Arc::from("one.png"), by_path.clone())])),
+            ..default()
+        };
+        // Kept before points had keys: the path is all there is.
+        assert_eq!(contents.placement_of(&keyed), Some(&by_path));
+        contents.keyed_placements = Arc::new(HashMap::from([(Arc::from("key-1"), by_key.clone())]));
+        assert_eq!(contents.placement_of(&keyed), Some(&by_key));
+        // A key with no entry and a path with none either.
+        keyed.path = "other.png".to_owned();
+        keyed.point_key = Some("key-2".to_owned());
+        assert_eq!(contents.placement_of(&keyed), None);
+        // An empty path is never a fallback.
+        contents.saved_placements = Arc::new(HashMap::from([(Arc::from(""), by_path.clone())]));
+        keyed.path.clear();
+        assert_eq!(contents.placement_of(&keyed), None);
+    }
+
+    #[test]
+    fn the_arrangement_looks_a_keyed_point_up_by_path_too() {
+        let mut keyed = point(7, "g", [0; 3], [0.0; 3]);
+        keyed.point_key = Some("key-7".to_owned());
+        keyed.path = "seven.png".to_owned();
+        let page = ProjectionPage {
+            points: vec![keyed],
+            ..default()
+        };
+        let mut arrangement = ManualArrangement::default();
+        arrangement.start_view(
+            ArrangedContents {
+                saved_placements: Arc::new(HashMap::from([(
+                    Arc::from("seven.png"),
+                    ManualPlacement::Loose(Vec3::Z),
+                )])),
+                ..default()
+            },
+            0,
+        );
+        arrangement.index_points(&page, true);
+        assert_eq!(
+            arrangement.placement(7),
+            Some(&ManualPlacement::Loose(Vec3::Z))
+        );
+        // Placing it again keeps the key's own entry, which wins from now on.
+        arrangement.place(7, ManualPlacement::Loose(Vec3::X));
+        assert_eq!(
+            arrangement.placement(7),
+            Some(&ManualPlacement::Loose(Vec3::X))
+        );
     }
 }

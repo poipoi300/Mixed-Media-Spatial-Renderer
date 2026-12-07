@@ -71,6 +71,14 @@ const SCREENS: &[Screen] = &[
         ],
     },
     Screen {
+        name: "plugins",
+        panel: ViewerUiPanel::PausePlugins,
+        footer: &[
+            Footer::Viewer(ViewerUiButton::PauseBack),
+            Footer::Viewer(ViewerUiButton::PluginsRefresh),
+        ],
+    },
+    Screen {
         name: "controls",
         panel: ViewerUiPanel::PauseControls,
         footer: &[
@@ -164,6 +172,12 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             ViewerUiPanel::PauseOverlay => true,
             ViewerUiPanel::StartOverlay => same(&screen, &ViewerUiPanel::StartOverlay),
             ViewerUiPanel::WindowRow(_)
+            | ViewerUiPanel::PluginRow(_)
+            | ViewerUiPanel::PluginConfirm(_)
+            | ViewerUiPanel::PluginDetail
+            | ViewerUiPanel::PluginField(_)
+            | ViewerUiPanel::PluginConfigActions
+            | ViewerUiPanel::PluginLogs
             | ViewerUiPanel::StartFolderRow(_)
             | ViewerUiPanel::StartUrlCatalogRow(_)
             | ViewerUiPanel::StartUrlPageOptions => true,
@@ -172,6 +186,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PauseSettings
             | ViewerUiPanel::PauseAnimations
             | ViewerUiPanel::PauseWindows
+            | ViewerUiPanel::PausePlugins
             | ViewerUiPanel::PauseControls
             | ViewerUiPanel::PauseExperimental => false,
             _ => continue,

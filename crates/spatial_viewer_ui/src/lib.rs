@@ -20,6 +20,7 @@ mod menu_layout_tests;
 mod menu_style;
 pub use menu_style::MenuStylePlugin;
 mod notices;
+mod plugins_panel;
 mod score_hud;
 mod session_hud;
 pub use session_hud::{update_session_hud, SessionHudState};
@@ -70,6 +71,12 @@ pub use input_bindings::{
     Input, Modifier, Modifiers, Slots, TypingFocus, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
+pub use plugins_panel::{
+    badges as plugin_badges, config_fields, handle_plugins_buttons, tick_plugins_panel,
+    update_plugins_button_colors, update_plugins_panels, update_plugins_text, ConfigField,
+    FieldKind, PendingToggle, PluginDetail, PluginsPanel, PluginsPanelPlugin, PluginsRequest,
+    PLUGIN_FIELD_ROWS, PLUGIN_ROWS,
+};
 pub use score_hud::{
     handle_score_buttons, update_score_hud, ScoreHud, ScoreHudNavigation, ScoreHudState,
     ScoreNavigationRequest,
@@ -117,6 +124,7 @@ use menu_style::{
 };
 use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
+use plugins_panel::spawn_plugins_screen;
 use search_panel::spawn_search_pill;
 use text_entry::spawn_rename_prompt;
 use windows_page::{spawn_window_keyboard_hint, spawn_windows_screen};
@@ -540,6 +548,7 @@ pub enum PauseScreen {
     Controls,
     Animations,
     Windows,
+    Plugins,
     Experimental,
 }
 
@@ -807,6 +816,7 @@ pub enum ViewerUiButton {
     PauseControls,
     PauseAnimations,
     PauseWindows,
+    PausePlugins,
     PauseExperimental,
     PauseQuit,
     ToggleGaussianSplats,
@@ -846,6 +856,21 @@ pub enum ViewerUiButton {
     StartRemoveUrlCatalog(usize),
     RefreshWindowList,
     PlaceWindow(usize, WindowPlacement),
+    PluginsRefresh,
+    PluginEnable(usize),
+    PluginDisable(usize),
+    PluginRestart(usize),
+    PluginToggleConfig(usize),
+    PluginToggleLogs(usize),
+    PluginConfirm(usize),
+    PluginCancel(usize),
+    /// A step key of a settings field of the open plugin form.
+    PluginFieldStep(usize, Step),
+    /// A settings field's value box: a click on a text field starts typing.
+    PluginFieldEdit(usize),
+    PluginSaveConfig,
+    PluginResetConfig,
+    PluginRefreshLogs,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -905,6 +930,16 @@ pub enum ViewerUiText {
     WindowRowTitle(usize),
     WindowRowExecutable(usize),
     WindowKeyboardHint,
+    PluginsStatus,
+    PluginRowTitle(usize),
+    PluginRowBadges(usize),
+    PluginRowDetail(usize),
+    PluginRowStatus(usize),
+    PluginConfirmText(usize),
+    PluginDetailTitle,
+    PluginFieldLabel(usize),
+    PluginFieldValue(usize),
+    PluginLogText,
     Notices,
 }
 
@@ -945,6 +980,13 @@ pub enum ViewerUiPanel {
     PauseWindows,
     WindowRow(usize),
     WindowKeyboardHint,
+    PausePlugins,
+    PluginRow(usize),
+    PluginConfirm(usize),
+    PluginDetail,
+    PluginField(usize),
+    PluginConfigActions,
+    PluginLogs,
     Notices,
 }
 
@@ -1467,6 +1509,7 @@ impl PauseMenuState {
             | PauseScreen::Controls
             | PauseScreen::Animations
             | PauseScreen::Windows
+            | PauseScreen::Plugins
             | PauseScreen::Experimental => self.screen = PauseScreen::Main,
             PauseScreen::CatalogOptions => self.screen = PauseScreen::Settings,
         }
@@ -1494,6 +1537,10 @@ impl PauseMenuState {
 
     pub(crate) fn open_windows(&mut self) {
         self.screen = PauseScreen::Windows;
+    }
+
+    pub(crate) fn open_plugins(&mut self) {
+        self.screen = PauseScreen::Plugins;
     }
 
     fn open_catalog_options(&mut self) {
@@ -2929,6 +2976,7 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                                 (ViewerUiButton::PauseResume, "Resume"),
                                 (ViewerUiButton::PauseSettings, "Settings"),
                                 (ViewerUiButton::PauseWindows, "Windows"),
+                                (ViewerUiButton::PausePlugins, "Plugins"),
                                 (ViewerUiButton::PauseAnimations, "Animations"),
                                 (ViewerUiButton::PauseControls, "Controls"),
                                 (ViewerUiButton::PauseExperimental, "Experimental"),
@@ -2951,6 +2999,7 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
             spawn_controls_sheet(overlay);
             spawn_animations_screen(overlay);
             spawn_windows_screen(overlay);
+            spawn_plugins_screen(overlay);
             spawn_experimental_screen(overlay);
             overlay
                 .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))

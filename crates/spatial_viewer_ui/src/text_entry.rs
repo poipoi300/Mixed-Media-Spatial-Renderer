@@ -34,12 +34,15 @@ pub enum TextEntryTarget {
     /// applies as it is typed; Enter submits it, adding the catalog, and
     /// ends the edit.
     CatalogUrl,
+    /// A text setting in a plugin's settings form. Enter hands the text
+    /// over and ends the edit.
+    PluginField,
 }
 
 impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
-            Self::FolderName | Self::ControlsFilter | Self::CatalogUrl => true,
+            Self::FolderName | Self::ControlsFilter | Self::CatalogUrl | Self::PluginField => true,
             Self::Search => false,
         }
     }
@@ -47,7 +50,7 @@ impl TextEntryTarget {
     /// Enter hands the text over, rather than only ending the edit.
     fn submits(self) -> bool {
         match self {
-            Self::FolderName | Self::Search | Self::CatalogUrl => true,
+            Self::FolderName | Self::Search | Self::CatalogUrl | Self::PluginField => true,
             Self::ControlsFilter => false,
         }
     }
@@ -55,7 +58,7 @@ impl TextEntryTarget {
     fn max_chars(self) -> usize {
         match self {
             Self::CatalogUrl => MAX_URL_CHARS,
-            Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
+            Self::FolderName | Self::Search | Self::ControlsFilter | Self::PluginField => MAX_CHARS,
         }
     }
 }

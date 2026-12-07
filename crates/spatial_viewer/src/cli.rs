@@ -40,6 +40,12 @@ impl std::str::FromStr for RendererKind {
 #[derive(Debug, Clone)]
 pub struct ViewerArgs {
     pub api: String,
+    /// File holding the API's per-launch token, from `--api-token-file`.
+    pub api_token_file: Option<std::path::PathBuf>,
+    /// The token every API request carries, once resolved from the flag and
+    /// the environment by [`ViewerArgs::parse`]. `None` for an API that asks
+    /// for none.
+    pub api_token: Option<String>,
     /// Initial values for server-described controls, from `--control
     /// id=value`. Applied over the first panel a server sends, so a scripted
     /// run starts where it asked to; ids the server never defines are
@@ -95,13 +101,21 @@ pub struct ViewerArgs {
 
 impl ViewerArgs {
     pub fn parse() -> Result<Self> {
-        Self::parse_args(std::env::args().skip(1))
+        let mut parsed = Self::parse_args(std::env::args().skip(1))?;
+        parsed.api_token = resolve_api_token(
+            parsed.api_token_file.as_deref(),
+            std::env::var_os(API_TOKEN_ENV),
+            std::env::var_os(API_TOKEN_FILE_ENV).map(std::path::PathBuf::from),
+        )?;
+        Ok(parsed)
     }
 
     fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut control_assignments: Vec<String> = Vec::new();
         let mut parsed = Self {
             api: "http://127.0.0.1:8765".to_owned(),
+            api_token_file: None,
+            api_token: None,
             controls: ControlValues::new(),
             limit: 10_000,
             texture_budget_mib: spatial_viewer_ui::DEFAULT_TEXTURE_BUDGET_MIB,
@@ -132,6 +146,12 @@ impl ViewerArgs {
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--api" => parsed.api = required_value(&flag, args.next())?,
+                "--api-token-file" => {
+                    parsed.api_token_file = Some(std::path::PathBuf::from(required_value(
+                        &flag,
+                        args.next(),
+                    )?));
+                }
                 "--control" => control_assignments.push(required_value(&flag, args.next())?),
                 "--limit" => parsed.limit = parse_value(&flag, args.next())?,
                 "--texture-budget-mib" => {
@@ -242,6 +262,53 @@ impl ViewerArgs {
     }
 }
 
+/// Environment variable holding the API token itself.
+pub const API_TOKEN_ENV: &str = "SPATIAL_API_TOKEN";
+/// Environment variable naming a file that holds the API token.
+pub const API_TOKEN_FILE_ENV: &str = "SPATIAL_API_TOKEN_FILE";
+
+/// The token the API asks for, from the first source that names one:
+/// `--api-token-file`, then `SPATIAL_API_TOKEN`, then
+/// `SPATIAL_API_TOKEN_FILE`. A source that is named but cannot be read, or
+/// holds nothing, is an error rather than a fall through to the next one.
+fn resolve_api_token(
+    flag_file: Option<&std::path::Path>,
+    env_token: Option<std::ffi::OsString>,
+    env_file: Option<std::path::PathBuf>,
+) -> Result<Option<String>> {
+    if let Some(file) = flag_file {
+        return read_token_file(file, "--api-token-file").map(Some);
+    }
+    if let Some(token) = env_token {
+        let token = token
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("{API_TOKEN_ENV} is not valid text"))?;
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("{API_TOKEN_ENV} is set but empty");
+        }
+        return Ok(Some(token.to_owned()));
+    }
+    if let Some(file) = env_file {
+        return read_token_file(&file, API_TOKEN_FILE_ENV).map(Some);
+    }
+    Ok(None)
+}
+
+fn read_token_file(path: &std::path::Path, source: &str) -> Result<String> {
+    let contents = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "Cannot read the API token file {} ({source})",
+            path.display()
+        )
+    })?;
+    let token = contents.trim();
+    if token.is_empty() {
+        bail!("The API token file {} ({source}) is empty", path.display());
+    }
+    Ok(token.to_owned())
+}
+
 fn required_value(flag: &str, value: Option<String>) -> Result<String> {
     value.with_context(|| format!("Missing value for {flag}"))
 }
@@ -266,6 +333,11 @@ USAGE:
 
 OPTIONS:
     --api <URL>           Viewer API base URL [default: http://127.0.0.1:8765]
+    --api-token-file <PATH>
+                          File holding the API's per-launch token, sent as
+                          X-Spatial-Token on every request but the health check.
+                          Without it, SPATIAL_API_TOKEN (the token) and then
+                          SPATIAL_API_TOKEN_FILE (a file holding it) are read
     --control <ID=VALUE>  Initial value for a server-described control, repeatable
                           (e.g. --control x=0 --control shape=sphere). Which controls
                           exist is up to the API; open the View pill to see them
@@ -412,5 +484,57 @@ mod tests {
         assert!(parse(&["--dlss", "fast"]).is_err());
         assert!(parse(&["--dlss-feature", "fg"]).is_err());
         assert!(parse(&["--tonemapping", "filmic"]).is_err());
+    }
+
+    fn token_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "spatial_viewer_token_{}_{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("token");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_token_file_flag_beats_the_environment() {
+        let flag = token_file("flag", "  from-flag\n");
+        let env_file = token_file("env_file", "from-env-file");
+        let resolved =
+            resolve_api_token(Some(&flag), Some("from-env".into()), Some(env_file.clone()))
+                .unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-flag"));
+        let resolved =
+            resolve_api_token(None, Some(" from-env \n".into()), Some(env_file.clone())).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-env"));
+        let resolved = resolve_api_token(None, None, Some(env_file)).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-env-file"));
+        assert_eq!(resolve_api_token(None, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unreadable_or_empty_token_source_is_an_error() {
+        let missing = std::env::temp_dir().join("spatial_viewer_token_missing/none");
+        assert!(resolve_api_token(Some(&missing), None, None).is_err());
+        let empty = token_file("empty", " \n\t");
+        assert!(resolve_api_token(Some(&empty), None, None).is_err());
+        assert!(resolve_api_token(None, None, Some(empty.clone())).is_err());
+        assert!(resolve_api_token(None, Some("  ".into()), None).is_err());
+        // A named source that fails does not fall through to the next one.
+        let good = token_file("good", "token");
+        assert!(resolve_api_token(Some(&empty), Some("env".into()), Some(good)).is_err());
+    }
+
+    #[test]
+    fn the_token_file_flag_parses() {
+        assert_eq!(
+            parse(&["--api-token-file", "t.txt"])
+                .unwrap()
+                .api_token_file,
+            Some(std::path::PathBuf::from("t.txt"))
+        );
+        assert!(parse(&["--api-token-file"]).is_err());
+        assert_eq!(parse(&[]).unwrap().api_token, None);
     }
 }

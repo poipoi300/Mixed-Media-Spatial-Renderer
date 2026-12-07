@@ -13,20 +13,20 @@ use bevy::{
 };
 use crossbeam_channel::{bounded, Receiver};
 use spatial_api::{
-    CatalogStreamEvent, ControlPanel, HealthResponse, ProjectionPage, ProjectionRequest,
-    SessionSubmitReply, SpatialApiClient, TrajectoryPath, ViewportRequest,
-    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
-    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
-    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
-    CAPABILITY_TRAJECTORIES,
+    CatalogStreamEvent, ControlPanel, ControlValues, HealthResponse, ProjectionPage,
+    ProjectionRequest, SessionSubmitReply, SpatialApiClient, TrajectoryPath, ViewKeyInput,
+    ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_DELTA_STREAM, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
+    CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
 };
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
-    NavigationTargets, PauseMenuState, PendingSubmit, SessionHudState, ViewSettings,
+    NavigationTargets, PauseMenuState, PendingSubmit, SessionHudState, ViewSettings, ViewerNotices,
 };
 
 use crate::{
-    arrangement_store::ArrangementStore,
+    arrangement_store::{ArrangementStore, LegacyControlIds, LegacyViewSources},
     axis_gizmo::AxisGizmoLabels,
     background_work::CancelToken,
     catalog_load::{
@@ -42,7 +42,7 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 12] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
@@ -54,6 +54,7 @@ const CAPABILITIES: [&str; 11] = [
     CAPABILITY_THEME_SPEC,
     CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_SUBMIT_SEQ,
+    CAPABILITY_VIEW_KEY,
 ];
 const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
@@ -110,6 +111,8 @@ struct ControlRequest {
     /// Sent with `submit_seq`, so the stream, not this reply, reports
     /// acceptance.
     sequenced: bool,
+    /// What the request submitted, which a reopened session starts from.
+    values: ControlValues,
 }
 
 #[derive(Resource)]
@@ -142,6 +145,27 @@ pub(crate) struct SessionStreamTask {
     server_budget: Option<usize>,
     manual_yield: bool,
     cadence: ViewportCadence,
+    /// A short message for the viewer about what the session did on its own,
+    /// taken by the next poll.
+    notice: Option<String>,
+    /// Set by [`Self::request_refresh`] until the request goes out.
+    refresh_requested: bool,
+    /// The refresh in flight, which only a lost session makes anything of.
+    refresh: Option<Receiver<Result<SessionSubmitReply, String>>>,
+}
+
+/// Whether a server's refusal says the session it was sent is gone, which is
+/// how a restarted host answers a control submission.
+fn is_session_expired_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "session_expired",
+        "session expired",
+        "unknown session",
+        "session not found",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 impl SessionStreamTask {
@@ -178,7 +202,21 @@ impl SessionStreamTask {
                 server_budget: None,
                 manual_yield: false,
                 cadence: ViewportCadence::default(),
+                notice: None,
+                refresh_requested: false,
+                refresh: None,
             })
+    }
+
+    /// Whether the session is open on the server.
+    pub(crate) fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Asks the server to project the session again with the values it last
+    /// accepted, so layouts and controls a plugin change reached show up.
+    pub(crate) fn request_refresh(&mut self) {
+        self.refresh_requested = true;
     }
 
     pub(crate) fn rootless(&self) -> bool {
@@ -262,6 +300,27 @@ impl SessionStreamTask {
             }
         });
         self.stream = Some(StreamConnection { cancel, updates });
+    }
+
+    /// Opens a fresh session after the host dropped this one: the sources and
+    /// the control values last sent stay, the session, its points and its
+    /// fences do not.
+    fn reopen_expired_session(&mut self, client: &SpatialApiClient, reason: &str) {
+        self.reset_session();
+        self.stream = None;
+        self.connected = false;
+        self.retry = 0;
+        self.connection_status = Some(if reason.is_empty() {
+            "Session expired. Opening a new session...".to_owned()
+        } else {
+            format!("Session expired. {reason}")
+        });
+        self.notice = Some("Session expired; reopened with your sources and controls.".to_owned());
+        self.connect(client, Duration::ZERO);
+    }
+
+    pub(crate) fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     fn disconnect_and_retry(&mut self, client: &SpatialApiClient) {
@@ -386,6 +445,7 @@ impl SessionStreamTask {
         if let Some(seq) = self.abandoned_submit.take() {
             controls.abandon_submit(seq);
         }
+        self.poll_refresh(scene);
         if let Some(submit) = controls.take_pending_submit() {
             if self.stopped {
                 controls.abandon_submit(submit.seq);
@@ -393,39 +453,50 @@ impl SessionStreamTask {
                 self.pending_submit = Some(submit);
             }
         }
-        if let Some(submission) = &self.submission {
-            match submission.reply.try_recv() {
-                Ok(result) => {
+        if let Some(submission) = self.submission.take() {
+            let result = match submission.reply.try_recv() {
+                Ok(result) => Some(result),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.submission = Some(submission);
+                    return;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+            };
+            match result {
+                Some(result)
                     if self.frame.as_ref().is_some_and(|frame| {
                         frame.matches(&submission.frame.id, submission.frame.epoch)
-                    }) {
-                        match result {
-                            // The stream settles it from `applied_submit_seq`.
-                            Ok(SessionSubmitReply::Accepted) if submission.sequenced => {
-                                controls.mark_submit_accepted(submission.seq);
-                            }
-                            Ok(SessionSubmitReply::Accepted) => {
-                                controls.acknowledge_submit(submission.seq);
-                            }
-                            Ok(SessionSubmitReply::Rejected {
-                                error,
-                                clear_drafts,
-                            }) => controls.reject_submit(submission.seq, error, clear_drafts),
-                            Err(error) => controls.fail_submit(submission.seq, error),
+                    }) =>
+                {
+                    match result {
+                        // The stream settles it from `applied_submit_seq`.
+                        Ok(SessionSubmitReply::Accepted) if submission.sequenced => {
+                            self.keep_submitted_values(&submission.values);
+                            controls.mark_submit_accepted(submission.seq);
                         }
-                    } else {
-                        controls.abandon_submit(submission.seq);
+                        Ok(SessionSubmitReply::Accepted) => {
+                            self.keep_submitted_values(&submission.values);
+                            controls.acknowledge_submit(submission.seq);
+                        }
+                        Ok(SessionSubmitReply::Rejected {
+                            error,
+                            clear_drafts,
+                        }) => controls.reject_submit(submission.seq, error, clear_drafts),
+                        Err(error) if is_session_expired_error(&error) => {
+                            self.keep_submitted_values(&submission.values);
+                            controls.abandon_submit(submission.seq);
+                            self.reset_scene = true;
+                            self.reopen_expired_session(&scene.client, "");
+                        }
+                        Err(error) => controls.fail_submit(submission.seq, error),
                     }
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => return,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    controls.fail_submit(
-                        submission.seq,
-                        "Session control request ended unexpectedly.",
-                    );
-                }
+                Some(_) => controls.abandon_submit(submission.seq),
+                None => controls.fail_submit(
+                    submission.seq,
+                    "Session control request ended unexpectedly.",
+                ),
             }
-            self.submission = None;
         }
         if !self.connected {
             return;
@@ -451,12 +522,57 @@ impl SessionStreamTask {
             frame: frame.clone(),
             seq,
             sequenced,
+            values: request.control_values.clone(),
         });
         std::thread::spawn(move || {
             let result = client.session_projection_reply(&request);
             let _ = send.send(result);
             wake(&proxy);
         });
+    }
+
+    /// Sends a requested refresh when nothing else is in flight, and reads
+    /// the answer of one that is: only an expired session matters in it.
+    fn poll_refresh(&mut self, scene: &ExplorerScene) {
+        if let Some(reply) = &self.refresh {
+            match reply.try_recv() {
+                Ok(Err(error)) if is_session_expired_error(&error) => {
+                    self.refresh = None;
+                    self.reset_scene = true;
+                    self.reopen_expired_session(&scene.client, "");
+                    return;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Ok(_) | Err(crossbeam_channel::TryRecvError::Disconnected) => self.refresh = None,
+            }
+        }
+        if !self.refresh_requested || !self.connected || self.submission.is_some() {
+            return;
+        }
+        let (Some(frame), Some(source)) = (&self.frame, &self.source_request) else {
+            return;
+        };
+        self.refresh_requested = false;
+        let request = source
+            .clone()
+            .with_session(&frame.id, frame.epoch)
+            .with_controls(source.control_values.clone(), None);
+        let client = scene.client.clone();
+        let proxy = self.proxy.clone();
+        let (send, reply) = bounded(1);
+        self.refresh = Some(reply);
+        std::thread::spawn(move || {
+            let _ = send.send(client.session_projection_reply(&request));
+            wake(&proxy);
+        });
+    }
+
+    /// Remembers the values the server accepted, so a session opened after
+    /// this one expires starts from them.
+    fn keep_submitted_values(&mut self, values: &ControlValues) {
+        if let Some(source) = &mut self.source_request {
+            source.control_values = values.clone();
+        }
     }
 
     fn receive_updates(&mut self, scene: &ExplorerScene) -> SessionChanges {
@@ -487,6 +603,7 @@ impl SessionStreamTask {
                     coord_revision,
                     trajectories,
                     applied_submit_seq,
+                    view_key,
                     ..
                 } => {
                     let new_session = self.frame.is_none();
@@ -513,6 +630,7 @@ impl SessionStreamTask {
                     );
                     changes.projection = Some(*projection);
                     changes.panel = Some(panel);
+                    changes.view_key = view_key;
                     changes.note_applied_submit(applied_submit_seq);
                     if self.capabilities.contains(CAPABILITY_TRAJECTORIES) {
                         changes.trajectories = Some(trajectories);
@@ -579,20 +697,11 @@ impl SessionStreamTask {
                         .as_ref()
                         .is_some_and(|frame| frame.id == session_id) =>
                 {
-                    self.reset_session();
-                    self.stream = None;
-                    self.connected = false;
-                    self.retry = 0;
-                    self.connection_status = Some(if reason.is_empty() {
-                        "Session expired. Opening a new session...".to_owned()
-                    } else {
-                        format!("Session expired. {reason}")
-                    });
+                    self.reopen_expired_session(&scene.client, &reason);
                     changes = SessionChanges {
                         clear_scene: true,
                         ..default()
                     };
-                    self.connect(&scene.client, Duration::ZERO);
                     break;
                 }
                 CatalogStreamEvent::Progress { message } => {
@@ -616,6 +725,8 @@ struct SessionChanges {
     panel: Option<ControlPanel>,
     trajectories: Option<Vec<TrajectoryPath>>,
     snapshot: bool,
+    /// The newest snapshot's inputs to the arrangement key, when it had them.
+    view_key: Option<ViewKeyInput>,
     new_session: bool,
     clear_scene: bool,
     /// Highest `applied_submit_seq` reported in this batch of events.
@@ -682,6 +793,7 @@ pub(crate) struct SessionSceneState<'w> {
     trajectories: ResMut<'w, TrajectoryPaths>,
     flight: ResMut<'w, CameraFlight>,
     view_settings: Res<'w, ViewSettings>,
+    notices: ResMut<'w, ViewerNotices>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,27 +837,47 @@ pub(crate) fn poll_session_stream(
         state.trajectories.reset();
         state.flight.cancel();
     }
-    if changes.new_session {
-        if let (Some(frame), Some(source)) = (&session.frame, &session.source_request) {
+    if let Some(notice) = session.take_notice() {
+        state.notices.post(notice);
+    }
+    // Every accepted snapshot names its view, so a layout switch inside one
+    // session opens that layout's arrangement, and one reached again after a
+    // reconnect or a host restart finds the same one.
+    let mut view_switched = false;
+    // A server that sends no view key names the view once, as the session opens.
+    if changes.snapshot && (changes.view_key.is_some() || changes.new_session) {
+        if let Some(source) = &session.source_request {
             let view = ArrangementStore::session_view_key(
-                &frame.id,
+                changes.view_key.as_ref(),
                 &source.roots,
                 &source.url_catalogs,
                 &source.control_values,
             );
-            state.arrangements.switch_view(
-                view,
-                &mut state.catalog.arrangement(),
-                &scene.projection,
-                scene.folders.origin,
-            );
-            state.folder_view.reset_to_first_open();
-            menu.initial_player_placement.positioned = false;
-            menu.initial_player_placement.remembered = state
-                .arrangements
-                .current_camera()
-                .filter(|_| state.view_settings.remember_camera);
+            if state.arrangements.current_view() != Some(view.as_str()) {
+                let legacy = LegacyViewSources {
+                    roots: source.roots.clone(),
+                    url_catalogs: source.url_catalogs.clone(),
+                    values: source.control_values.clone(),
+                };
+                state.arrangements.switch_view_migrating(
+                    view,
+                    &legacy,
+                    &LegacyControlIds::shapes(),
+                    &mut state.catalog.arrangement(),
+                    &scene.projection,
+                    scene.folders.origin,
+                );
+                view_switched = true;
+            }
         }
+    }
+    if changes.new_session || view_switched {
+        state.folder_view.reset_to_first_open();
+        menu.initial_player_placement.positioned = false;
+        menu.initial_player_placement.remembered = state
+            .arrangements
+            .current_camera()
+            .filter(|_| state.view_settings.remember_camera);
     }
 
     if let Some(trajectories) = changes.trajectories {
@@ -774,6 +906,7 @@ pub(crate) fn poll_session_stream(
             });
         let reset = changes.clear_scene
             || changes.new_session
+            || view_switched
             || projection.axis_labels != scene.projection.axis_labels;
         let prepared = PreparedProjection::new(
             LoadedCatalog {

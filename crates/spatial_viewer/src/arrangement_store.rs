@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use spatial_api::{ControlValues, ProjectionPage, UrlCatalog};
+use spatial_api::{ControlValues, PluginPreviewResponse, ProjectionPage, UrlCatalog, ViewKeyInput};
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement};
@@ -88,11 +88,20 @@ struct StoreFile {
     views: BTreeMap<String, SavedArrangement>,
     /// Where the camera was left in each view, by view key.
     cameras: BTreeMap<String, SavedCamera>,
+    /// How each view that was opened without an entry of its own got its
+    /// arrangement from an older key. Kept so the lookup runs once.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    migrations: BTreeMap<String, MigrationOutcome>,
 }
 
 impl Default for StoreFile {
     fn default() -> Self {
-        Self::new(FolderDisplay::default(), BTreeMap::new(), BTreeMap::new())
+        Self::new(
+            FolderDisplay::default(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
     }
 }
 
@@ -101,6 +110,7 @@ impl StoreFile {
         display: FolderDisplay,
         views: BTreeMap<String, SavedArrangement>,
         cameras: BTreeMap<String, SavedCamera>,
+        migrations: BTreeMap<String, MigrationOutcome>,
     ) -> Self {
         Self {
             show_folder_tags: display.tags,
@@ -108,6 +118,7 @@ impl StoreFile {
             show_folder_backgrounds: display.backgrounds,
             views,
             cameras,
+            migrations,
         }
     }
 
@@ -129,6 +140,148 @@ pub(crate) struct SavedCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub base_speed: f32,
+}
+
+#[cfg(test)]
+fn arranged_for_test(path: &str, at: [f32; 3]) -> SavedArrangement {
+    SavedArrangement {
+        images: BTreeMap::from([(path.to_owned(), SavedPlacement::Loose(at))]),
+        folders_made: 1,
+        made_folders: vec![0],
+        folders: vec![(SavedFolderKey::Manual(0), SavedPlacement::Loose(at))],
+        names: vec![(SavedFolderKey::Manual(0), "Kept".to_owned())],
+        ..Default::default()
+    }
+}
+
+/// How a view's saved arrangement was found under an older key.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MigrationOutcome {
+    /// A key built from the same sources and control values held it.
+    Migrated,
+    /// Only a key built from the same sources held it, under other control
+    /// values, so the arrangement may not match every control.
+    Partial,
+    /// No older key held anything for this view.
+    Orphaned,
+}
+
+/// Control ids as older keys wrote them, by the namespaced id a plugin host
+/// publishes them under now.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyControlIds {
+    namespaced_to_legacy: BTreeMap<String, String>,
+}
+
+impl LegacyControlIds {
+    /// The shape source's controls, which older hosts published without a
+    /// namespace.
+    pub(crate) fn shapes() -> Self {
+        Self::default().with_namespace(
+            "shapes",
+            ["shape", "fill", "radius", "debug_scores", "jitter", "seed"],
+        )
+    }
+
+    /// Adds `ids` as controls of `namespace`, for a plugin whose manifest
+    /// names the ids it used to publish without one.
+    pub(crate) fn with_namespace<'a>(
+        mut self,
+        namespace: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        for id in ids {
+            self.namespaced_to_legacy
+                .insert(format!("{namespace}::{id}"), id.to_owned());
+        }
+        self
+    }
+
+    fn legacy_values(&self, values: &ControlValues) -> ControlValues {
+        values
+            .iter()
+            .map(|(id, value)| {
+                let id = self.namespaced_to_legacy.get(id).unwrap_or(id);
+                (id.clone(), value.clone())
+            })
+            .collect()
+    }
+}
+
+/// What an older viewer would have keyed a view by, for finding what it
+/// saved when a view opens under a view key for the first time.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyViewSources {
+    pub roots: Vec<String>,
+    pub url_catalogs: Vec<UrlCatalog>,
+    pub values: ControlValues,
+}
+
+/// How much of the saved arrangements a plugin change would strand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArrangementLoss {
+    pub arrangements: usize,
+    pub cameras: usize,
+}
+
+impl ArrangementLoss {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.arrangements == 0 && self.cameras == 0
+    }
+
+    pub(crate) fn message(&self) -> Option<String> {
+        (!self.is_empty()).then(|| {
+            format!(
+                "{} saved arrangements ({} cameras) won't carry over",
+                self.arrangements, self.cameras
+            )
+        })
+    }
+}
+
+/// A key as an older viewer wrote it, decoded.
+#[derive(Debug)]
+struct DecodedLegacyKey {
+    roots: Vec<String>,
+    url_catalogs: Vec<UrlCatalog>,
+}
+
+/// Decodes `(roots, values)`, `(roots, url_catalogs, values)`, and either one
+/// wrapped as `(session_id, view)`.
+fn decode_legacy_key(key: &str) -> Option<DecodedLegacyKey> {
+    if let Ok((roots, _)) = serde_json::from_str::<(Vec<String>, ControlValues)>(key) {
+        return Some(DecodedLegacyKey {
+            roots,
+            url_catalogs: Vec::new(),
+        });
+    }
+    if let Ok((roots, url_catalogs, _)) =
+        serde_json::from_str::<(Vec<String>, Vec<UrlCatalog>, ControlValues)>(key)
+    {
+        return Some(DecodedLegacyKey {
+            roots,
+            url_catalogs,
+        });
+    }
+    let (_, inner) = serde_json::from_str::<(String, String)>(key).ok()?;
+    decode_legacy_key(&inner)
+}
+
+/// The view an older viewer wrapped in a session id.
+fn unwrap_session_key(key: &str) -> Option<String> {
+    serde_json::from_str::<(String, String)>(key)
+        .ok()
+        .map(|(_, view)| view)
+}
+
+/// The inputs of a view key: its sources as plugin id and config, its layout,
+/// and its view values.
+#[derive(Deserialize)]
+struct DecodedViewKey(Vec<(String, ControlValues)>, String, ControlValues);
+
+fn decode_view_key(key: &str) -> Option<DecodedViewKey> {
+    serde_json::from_str(key).ok()
 }
 
 fn saved_key(key: &FolderKey) -> SavedFolderKey {
@@ -310,6 +463,7 @@ pub(crate) struct ArrangementStore {
     folder_display: FolderDisplay,
     views: BTreeMap<String, SavedArrangement>,
     cameras: BTreeMap<String, SavedCamera>,
+    migrations: BTreeMap<String, MigrationOutcome>,
     /// Where the arrangements are saved; `None` keeps them in memory only.
     file: Option<PathBuf>,
     /// The view the live arrangement belongs to.
@@ -346,6 +500,7 @@ impl ArrangementStore {
             folder_display: saved.display(),
             views: saved.views,
             cameras: saved.cameras,
+            migrations: saved.migrations,
             file,
             current_view: None,
             kept_revision: None,
@@ -401,14 +556,185 @@ impl ArrangementStore {
             .expect("roots, URL catalogs and control values encode")
     }
 
+    /// Names the view a session shows. A server that sends a view key names
+    /// it by that, which holds no session id, so the arrangement outlives
+    /// reconnects and host restarts, and changes with the sources, layout and
+    /// view values. Any other server's view is named by what the session was
+    /// opened with.
     pub(crate) fn session_view_key(
-        session_id: &str,
+        view_key: Option<&ViewKeyInput>,
         roots: &[String],
         url_catalogs: &[UrlCatalog],
         values: &ControlValues,
     ) -> String {
-        let view = Self::view_key(roots, url_catalogs, values);
-        serde_json::to_string(&(session_id, view)).expect("session view key encodes")
+        match view_key {
+            Some(view_key) => view_key.canonical_json(),
+            None => Self::view_key(roots, url_catalogs, values),
+        }
+    }
+
+    /// The view the live arrangement belongs to.
+    pub(crate) fn current_view(&self) -> Option<&str> {
+        self.current_view.as_deref()
+    }
+
+    /// How `view` got its arrangement from an older key, if it needed to.
+    #[cfg(test)]
+    pub(crate) fn migration_outcome(&self, view: &str) -> Option<MigrationOutcome> {
+        self.migrations.get(view).copied()
+    }
+
+    /// Saves a one-image arrangement under `view`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_view(&mut self, view: String) {
+        self.views
+            .insert(view, arranged_for_test("kept.png", [1.0, 0.0, 0.0]));
+    }
+
+    /// Like [`Self::switch_view`], first filling a view that has nothing
+    /// saved yet from what an older key held. Older entries are only read.
+    pub(crate) fn switch_view_migrating(
+        &mut self,
+        view: String,
+        legacy: &LegacyViewSources,
+        ids: &LegacyControlIds,
+        arrangement: &mut ManualArrangement,
+        projection: &ProjectionPage,
+        origin: Vec3,
+    ) {
+        self.migrate_legacy(&view, legacy, ids);
+        self.switch_view(view, arrangement, projection, origin);
+    }
+
+    /// Copies what an older key saved for `legacy` to `view`, once: only a
+    /// view with no entry and no recorded outcome looks.
+    fn migrate_legacy(&mut self, view: &str, legacy: &LegacyViewSources, ids: &LegacyControlIds) {
+        if self.views.contains_key(view)
+            || self.cameras.contains_key(view)
+            || self.migrations.contains_key(view)
+        {
+            return;
+        }
+        let found = self.find_legacy_key(legacy, ids);
+        let outcome = match found {
+            Some((key, outcome)) => {
+                if let Some(saved) = self.views.get(&key).cloned() {
+                    self.views.insert(view.to_owned(), saved);
+                }
+                if let Some(camera) = self.cameras.get(&key).copied() {
+                    self.cameras.insert(view.to_owned(), camera);
+                }
+                outcome
+            }
+            None => MigrationOutcome::Orphaned,
+        };
+        self.migrations.insert(view.to_owned(), outcome);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// How much an entry has, to pick the fullest of several candidates.
+    fn weight(&self, key: &str) -> usize {
+        let arranged = self.views.get(key).map_or(0, |saved| {
+            saved.images.len()
+                + saved.keyed_images.len()
+                + saved.folders.len()
+                + saved.made_folders.len()
+        });
+        arranged + usize::from(self.cameras.contains_key(key))
+    }
+
+    /// The stored key whose arrangement an older viewer saved for `legacy`:
+    /// by exact value first, then by sources alone.
+    fn find_legacy_key(
+        &self,
+        legacy: &LegacyViewSources,
+        ids: &LegacyControlIds,
+    ) -> Option<(String, MigrationOutcome)> {
+        let mut value_sets = vec![legacy.values.clone(), ids.legacy_values(&legacy.values)];
+        value_sets.dedup();
+        let candidates: Vec<String> = value_sets
+            .iter()
+            .map(|values| Self::view_key(&legacy.roots, &legacy.url_catalogs, values))
+            .collect();
+        let fullest = |keys: Vec<&String>| {
+            keys.into_iter()
+                .max_by_key(|key| (self.weight(key), std::cmp::Reverse((*key).clone())))
+                .cloned()
+        };
+        let exact: Vec<&String> = self
+            .views
+            .keys()
+            .chain(self.cameras.keys())
+            .filter(|stored| {
+                candidates.iter().any(|candidate| {
+                    candidate == *stored
+                        || unwrap_session_key(stored).is_some_and(|inner| &inner == candidate)
+                })
+            })
+            .collect();
+        if let Some(key) = fullest(exact) {
+            return Some((key, MigrationOutcome::Migrated));
+        }
+        let mut roots = legacy.roots.clone();
+        roots.sort();
+        let mut url_catalogs = legacy.url_catalogs.clone();
+        url_catalogs.sort_by(|left, right| left.url.cmp(&right.url));
+        let same_sources: Vec<&String> = self
+            .views
+            .keys()
+            .chain(self.cameras.keys())
+            .filter(|stored| {
+                decode_legacy_key(stored).is_some_and(|decoded| {
+                    let mut stored_roots = decoded.roots;
+                    stored_roots.sort();
+                    let mut stored_urls = decoded.url_catalogs;
+                    stored_urls.sort_by(|left, right| left.url.cmp(&right.url));
+                    stored_roots == roots && stored_urls == url_catalogs
+                })
+            })
+            .collect();
+        fullest(same_sources).map(|key| (key, MigrationOutcome::Partial))
+    }
+
+    /// How much of what is saved a plugin change would strand, from the
+    /// server's preview of it. Reads only: a disabled plugin's arrangements
+    /// stay saved, and come back when it is enabled again.
+    ///
+    /// An arrangement is stranded when its layout is not among
+    /// `proposed_layout_ids`, when it names a view control its layout would no
+    /// longer publish, or when a source or layout of it changes how items are
+    /// keyed. A preview that lists no layouts, or none for a layout, says
+    /// nothing about them.
+    pub(crate) fn arrangement_loss(&self, preview: &PluginPreviewResponse) -> ArrangementLoss {
+        let mut loss = ArrangementLoss::default();
+        for key in self.views.keys().chain(
+            self.cameras
+                .keys()
+                .filter(|key| !self.views.contains_key(*key)),
+        ) {
+            let Some(DecodedViewKey(sources, layout_id, view_values)) = decode_view_key(key) else {
+                continue;
+            };
+            let unlisted_layout = !preview.proposed_layout_ids.is_empty()
+                && !layout_id.is_empty()
+                && !preview.proposed_layout_ids.contains(&layout_id);
+            let dropped_control = preview
+                .proposed_view_controls
+                .get(&layout_id)
+                .is_some_and(|controls| view_values.keys().any(|id| !controls.contains(id)));
+            let rekeyed = preview.item_key_scheme_changes.iter().any(|changed| {
+                *changed == layout_id || sources.iter().any(|(plugin_id, _)| plugin_id == changed)
+            });
+            if unlisted_layout || dropped_control || rekeyed {
+                if self.views.contains_key(key) {
+                    loss.arrangements += 1;
+                }
+                if self.cameras.contains_key(key) {
+                    loss.cameras += 1;
+                }
+            }
+        }
+        loss
     }
 
     /// Keeps the live arrangement for the view it belongs to, then starts
@@ -484,6 +810,7 @@ impl ArrangementStore {
             self.folder_display,
             self.views.clone(),
             self.cameras.clone(),
+            self.migrations.clone(),
         );
         match serde_json::to_string_pretty(&store) {
             Ok(contents) => self.writer.write(file, contents, blocking),
@@ -561,7 +888,53 @@ pub(crate) fn keep_arrangements_on_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spatial_api::ProjectionPoint;
+    use spatial_api::{ControlValue, ProjectionPoint, SourceEntry};
+
+    fn view_input(layout_id: &str) -> ViewKeyInput {
+        ViewKeyInput {
+            sources: vec![SourceEntry {
+                plugin_id: "core.local_fs".to_owned(),
+                entry_id: "one".to_owned(),
+                config: ControlValues::from([(
+                    "path".to_owned(),
+                    ControlValue::Text("E:/images".to_owned()),
+                )]),
+            }],
+            layout_id: layout_id.to_owned(),
+            view_values: ControlValues::new(),
+        }
+    }
+
+    fn arranged(path: &str, at: [f32; 3]) -> SavedArrangement {
+        arranged_for_test(path, at)
+    }
+
+    fn camera(x: f32) -> SavedCamera {
+        SavedCamera {
+            position: [x, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            base_speed: 1.0,
+        }
+    }
+
+    fn store_with(
+        views: impl IntoIterator<Item = (String, SavedArrangement)>,
+        cameras: impl IntoIterator<Item = (String, SavedCamera)>,
+    ) -> ArrangementStore {
+        let mut store = ArrangementStore::in_memory();
+        store.views.extend(views);
+        store.cameras.extend(cameras);
+        store
+    }
+
+    fn legacy_sources(values: ControlValues) -> LegacyViewSources {
+        LegacyViewSources {
+            roots: vec!["E:/b".to_owned(), "E:/a".to_owned()],
+            url_catalogs: Vec::new(),
+            values,
+        }
+    }
 
     fn projection() -> ProjectionPage {
         ProjectionPage {
@@ -595,8 +968,10 @@ mod tests {
         let mut store = ArrangementStore::in_memory();
         let mut arrangement = ManualArrangement::default();
         let values = ControlValues::new();
-        let first = ArrangementStore::session_view_key("one", &[], &[], &values);
-        let second = ArrangementStore::session_view_key("two", &[], &[], &values);
+        let first =
+            ArrangementStore::session_view_key(Some(&view_input("shapes")), &[], &[], &values);
+        let second =
+            ArrangementStore::session_view_key(Some(&view_input("dimensions")), &[], &[], &values);
         assert_ne!(first, second);
         assert_eq!(
             ArrangementStore::view_key(&["folder".to_owned()], &[], &values),
@@ -744,6 +1119,7 @@ mod tests {
             display,
             BTreeMap::from([("view".to_owned(), saved.clone())]),
             BTreeMap::from([("view".to_owned(), camera)]),
+            BTreeMap::from([("view".to_owned(), MigrationOutcome::Partial)]),
         );
         let text = serde_json::to_string(&file).expect("encodes");
         let read: StoreFile = serde_json::from_str(&text).expect("decodes");
@@ -789,5 +1165,304 @@ mod tests {
             ArrangementStore::view_key(&roots, &[deeper], &values),
             ArrangementStore::view_key(&roots, &[UrlCatalog::new("https://one.example")], &values)
         );
+    }
+
+    #[test]
+    fn session_view_keys_hold_no_session_and_follow_the_layout() {
+        let values = ControlValues::new();
+        let shapes = ArrangementStore::session_view_key(
+            Some(&view_input("shapes")),
+            &["ignored".to_owned()],
+            &[],
+            &values,
+        );
+        assert_eq!(shapes, view_input("shapes").canonical_json());
+        assert_ne!(
+            shapes,
+            ArrangementStore::session_view_key(Some(&view_input("embeddings")), &[], &[], &values)
+        );
+        // A server without view keys keeps the name its view always had.
+        assert_eq!(
+            ArrangementStore::session_view_key(None, &["a".to_owned()], &[], &values),
+            ArrangementStore::view_key(&["a".to_owned()], &[], &values)
+        );
+    }
+
+    #[test]
+    fn layouts_switch_and_restore_their_own_arrangement_and_camera() {
+        let mut store = ArrangementStore::in_memory();
+        let mut arrangement = ManualArrangement::default();
+        let page = projection();
+        let shapes = view_input("shapes").canonical_json();
+        let dimensions = view_input("dimensions").canonical_json();
+        store.switch_view(shapes.clone(), &mut arrangement, &page, Vec3::ZERO);
+        arrangement.index_points(&page, true);
+        arrangement.place(0, ManualPlacement::Loose(Vec3::X));
+        store.remember_camera(camera(1.0));
+        store.switch_view(dimensions.clone(), &mut arrangement, &page, Vec3::ZERO);
+        arrangement.index_points(&page, true);
+        assert_eq!(arrangement.snapshot().contents, ArrangedContents::default());
+        assert_eq!(store.current_camera(), None);
+        arrangement.place(1, ManualPlacement::Loose(Vec3::Y));
+        store.remember_camera(camera(2.0));
+        store.switch_view(shapes, &mut arrangement, &page, Vec3::ZERO);
+        arrangement.index_points(&page, true);
+        assert_eq!(
+            arrangement.placement(0),
+            Some(&ManualPlacement::Loose(Vec3::X))
+        );
+        assert_eq!(arrangement.placement(1), None);
+        assert_eq!(store.current_camera(), Some(camera(1.0)));
+        store.switch_view(dimensions, &mut arrangement, &page, Vec3::ZERO);
+        arrangement.index_points(&page, true);
+        assert_eq!(
+            arrangement.placement(1),
+            Some(&ManualPlacement::Loose(Vec3::Y))
+        );
+        assert_eq!(store.current_camera(), Some(camera(2.0)));
+    }
+
+    #[test]
+    fn legacy_arrangements_migrate_by_exact_key_and_stay_in_place() {
+        let values = ControlValues::from([("seed".to_owned(), ControlValue::Number(3.0))]);
+        let legacy = legacy_sources(values.clone());
+        let plain = ArrangementStore::view_key(&legacy.roots, &[], &values);
+        let mut store = store_with(
+            [(plain.clone(), arranged("a.png", [1.0, 0.0, 0.0]))],
+            [(plain.clone(), camera(5.0))],
+        );
+        let view = "new-view".to_owned();
+        let mut arrangement = ManualArrangement::default();
+        store.switch_view_migrating(
+            view.clone(),
+            &legacy,
+            &LegacyControlIds::shapes(),
+            &mut arrangement,
+            &projection(),
+            Vec3::ZERO,
+        );
+        assert_eq!(
+            store.migration_outcome(&view),
+            Some(MigrationOutcome::Migrated)
+        );
+        assert_eq!(store.current_camera(), Some(camera(5.0)));
+        let contents = arrangement.snapshot().contents;
+        assert_eq!(
+            contents.saved_placements.get("a.png"),
+            Some(&ManualPlacement::Loose(Vec3::X))
+        );
+        assert_eq!(
+            contents
+                .names
+                .get(&FolderKey::Manual(0))
+                .map(String::as_str),
+            Some("Kept")
+        );
+        assert!(contents
+            .folder_placements
+            .contains_key(&FolderKey::Manual(0)));
+        // Nothing was removed.
+        assert_eq!(
+            store.views.get(&plain),
+            Some(&arranged("a.png", [1.0, 0.0, 0.0]))
+        );
+        assert_eq!(store.cameras.get(&plain), Some(&camera(5.0)));
+    }
+
+    #[test]
+    fn legacy_url_catalog_and_session_wrapped_keys_migrate() {
+        let values = ControlValues::new();
+        let mut legacy = legacy_sources(values.clone());
+        legacy.url_catalogs = vec![UrlCatalog::new("https://one.example")];
+        let inner = ArrangementStore::view_key(&legacy.roots, &legacy.url_catalogs, &values);
+        let wrapped = serde_json::to_string(&("old-session", &inner)).unwrap();
+        let mut store = store_with([(wrapped.clone(), arranged("w.png", [2.0, 0.0, 0.0]))], []);
+        store.migrate_legacy("v", &legacy, &LegacyControlIds::shapes());
+        assert_eq!(
+            store.migration_outcome("v"),
+            Some(MigrationOutcome::Migrated)
+        );
+        assert_eq!(
+            store.views.get("v"),
+            Some(&arranged("w.png", [2.0, 0.0, 0.0]))
+        );
+        assert!(store.views.contains_key(&wrapped));
+    }
+
+    #[test]
+    fn unprefixed_shape_ids_map_to_their_namespaced_ids() {
+        let legacy_values = ControlValues::from([
+            ("shape".to_owned(), ControlValue::Text("sphere".to_owned())),
+            ("seed".to_owned(), ControlValue::Number(7.0)),
+            ("other".to_owned(), ControlValue::Bool(true)),
+        ]);
+        let namespaced = ControlValues::from([
+            (
+                "shapes::shape".to_owned(),
+                ControlValue::Text("sphere".to_owned()),
+            ),
+            ("shapes::seed".to_owned(), ControlValue::Number(7.0)),
+            ("other".to_owned(), ControlValue::Bool(true)),
+        ]);
+        let legacy = legacy_sources(namespaced);
+        let key = ArrangementStore::view_key(&legacy.roots, &[], &legacy_values);
+        let mut store = store_with([(key, arranged("s.png", [0.0, 3.0, 0.0]))], []);
+        store.migrate_legacy("v", &legacy, &LegacyControlIds::shapes());
+        assert_eq!(
+            store.migration_outcome("v"),
+            Some(MigrationOutcome::Migrated)
+        );
+        // A manifest can name more ids to map.
+        let mut store = store_with(
+            [(
+                ArrangementStore::view_key(
+                    &legacy.roots,
+                    &[],
+                    &ControlValues::from([("mode".to_owned(), ControlValue::Bool(true))]),
+                ),
+                arranged("m.png", [0.0; 3]),
+            )],
+            [],
+        );
+        let legacy = legacy_sources(ControlValues::from([(
+            "plug::mode".to_owned(),
+            ControlValue::Bool(true),
+        )]));
+        store.migrate_legacy(
+            "v",
+            &legacy,
+            &LegacyControlIds::shapes().with_namespace("plug", ["mode"]),
+        );
+        assert_eq!(
+            store.migration_outcome("v"),
+            Some(MigrationOutcome::Migrated)
+        );
+    }
+
+    #[test]
+    fn same_sources_under_other_values_migrate_partially_and_unknown_ones_orphan() {
+        let legacy = legacy_sources(ControlValues::from([(
+            "seed".to_owned(),
+            ControlValue::Number(1.0),
+        )]));
+        let other_values = ControlValues::from([("seed".to_owned(), ControlValue::Number(9.0))]);
+        let stored = ArrangementStore::view_key(&legacy.roots, &[], &other_values);
+        let mut store = store_with([(stored, arranged("p.png", [1.0; 3]))], []);
+        store.migrate_legacy("partial", &legacy, &LegacyControlIds::shapes());
+        assert_eq!(
+            store.migration_outcome("partial"),
+            Some(MigrationOutcome::Partial)
+        );
+        assert!(store.views.contains_key("partial"));
+
+        let unrelated = LegacyViewSources {
+            roots: vec!["E:/elsewhere".to_owned()],
+            ..default()
+        };
+        store.migrate_legacy("orphan", &unrelated, &LegacyControlIds::shapes());
+        assert_eq!(
+            store.migration_outcome("orphan"),
+            Some(MigrationOutcome::Orphaned)
+        );
+        assert!(!store.views.contains_key("orphan"));
+    }
+
+    #[test]
+    fn a_view_with_an_entry_or_a_recorded_outcome_is_never_migrated_over() {
+        let values = ControlValues::new();
+        let legacy = legacy_sources(values.clone());
+        let plain = ArrangementStore::view_key(&legacy.roots, &[], &values);
+        let own = arranged("own.png", [9.0; 3]);
+        let mut store = store_with(
+            [
+                (plain, arranged("old.png", [1.0; 3])),
+                ("v".to_owned(), own.clone()),
+            ],
+            [],
+        );
+        store.migrate_legacy("v", &legacy, &LegacyControlIds::shapes());
+        assert_eq!(store.views.get("v"), Some(&own));
+        assert_eq!(store.migration_outcome("v"), None);
+        store
+            .migrations
+            .insert("w".to_owned(), MigrationOutcome::Orphaned);
+        store.migrate_legacy("w", &legacy, &LegacyControlIds::shapes());
+        assert!(!store.views.contains_key("w"));
+    }
+
+    fn keyed(layout: &str, plugin: &str, view_values: ControlValues) -> String {
+        ViewKeyInput {
+            sources: vec![SourceEntry {
+                plugin_id: plugin.to_owned(),
+                entry_id: String::new(),
+                config: ControlValues::new(),
+            }],
+            layout_id: layout.to_owned(),
+            view_values,
+        }
+        .canonical_json()
+    }
+
+    #[test]
+    fn the_dry_run_counts_the_arrangements_and_cameras_a_change_strands() {
+        let gone = keyed("embeddings", "core.local_fs", ControlValues::new());
+        let kept = keyed("shapes", "core.local_fs", ControlValues::new());
+        let control = keyed(
+            "shapes",
+            "core.local_fs",
+            ControlValues::from([("shapes::seed".to_owned(), ControlValue::Number(1.0))]),
+        );
+        let rekeyed = keyed("shapes", "core.web", ControlValues::new());
+        let camera_only = keyed("embeddings", "core.web", ControlValues::new());
+        let store = store_with(
+            [
+                (gone.clone(), arranged("a.png", [0.0; 3])),
+                (kept.clone(), arranged("b.png", [0.0; 3])),
+                (control.clone(), arranged("c.png", [0.0; 3])),
+                (rekeyed.clone(), arranged("d.png", [0.0; 3])),
+                ("legacy-key".to_owned(), arranged("e.png", [0.0; 3])),
+            ],
+            [
+                (gone, camera(1.0)),
+                (kept, camera(2.0)),
+                (camera_only, camera(3.0)),
+            ],
+        );
+        let preview = PluginPreviewResponse {
+            proposed_layout_ids: vec!["shapes".to_owned()],
+            proposed_view_controls: BTreeMap::from([("shapes".to_owned(), Vec::new())]),
+            item_key_scheme_changes: vec!["core.web".to_owned()],
+            ..default()
+        };
+        let loss = store.arrangement_loss(&preview);
+        // embeddings (+camera), the dropped control, the re-keyed source, and a
+        // camera whose arrangement was empty.
+        assert_eq!(
+            loss,
+            ArrangementLoss {
+                arrangements: 3,
+                cameras: 2
+            }
+        );
+        assert_eq!(
+            loss.message().as_deref(),
+            Some("3 saved arrangements (2 cameras) won't carry over")
+        );
+        // Keeping everything the views name loses nothing, and the store is
+        // never changed, so disabling then enabling restores them.
+        let kept_all = PluginPreviewResponse {
+            proposed_layout_ids: vec!["shapes".to_owned(), "embeddings".to_owned()],
+            ..default()
+        };
+        assert_eq!(
+            store.arrangement_loss(&kept_all),
+            ArrangementLoss::default()
+        );
+        assert_eq!(
+            store.arrangement_loss(&PluginPreviewResponse::default()),
+            ArrangementLoss::default()
+        );
+        assert!(store.views.contains_key(&rekeyed));
+        assert!(ArrangementLoss::default().message().is_none());
     }
 }

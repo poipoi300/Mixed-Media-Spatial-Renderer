@@ -88,6 +88,7 @@ mod media_probe;
 mod media_settings;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
 mod performance;
+mod plugins_client;
 mod point_cloud;
 mod scores;
 mod search;
@@ -346,7 +347,10 @@ type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, W
 
 fn main() -> Result<()> {
     let args = ViewerArgs::parse()?;
-    let client = SpatialApiClient::new(&args.api);
+    let client = match &args.api_token {
+        Some(token) => SpatialApiClient::new(&args.api).with_token(token),
+        None => SpatialApiClient::new(&args.api),
+    };
     let health = client
         .health()
         .with_context(|| format!("Failed to reach viewer API at {}", args.api))?;
@@ -354,6 +358,10 @@ fn main() -> Result<()> {
         bail!("Viewer API returned non-ok status: {}", health.status);
     }
 
+    let plugins_supported = health
+        .capabilities
+        .iter()
+        .any(|capability| capability == spatial_api::CAPABILITY_PLUGINS_V1);
     let session = SessionStreamTask::from_health(health, args.session_vram_budget_mib);
     let rootless = session.as_ref().is_some_and(SessionStreamTask::rootless);
 
@@ -672,6 +680,9 @@ fn main() -> Result<()> {
         })
         .add_plugins(spatial_viewer_ui::HudFramePlugin)
         .add_plugins(spatial_viewer_ui::MenuStylePlugin)
+        .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
+        .init_resource::<plugins_client::PluginsClientTask>()
+        .add_systems(Update, plugins_client::drive_plugins)
         .add_plugins(FolderWallPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -1041,6 +1052,10 @@ fn main() -> Result<()> {
             PostUpdate,
             performance::stamp_stage("update_end").before(TransformSystems::Propagate),
         );
+
+    app.world_mut()
+        .resource_mut::<spatial_viewer_ui::PluginsPanel>()
+        .set_supported(plugins_supported);
 
     match app.run() {
         AppExit::Success => Ok(()),

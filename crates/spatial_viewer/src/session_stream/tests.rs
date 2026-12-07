@@ -1,4 +1,5 @@
 use super::*;
+use crate::folders::ManualPlacement;
 use crate::{
     catalog_load::{
         apply_control_submit_requests,
@@ -7,7 +8,7 @@ use crate::{
     image_loading::make_test_resident,
     tests::test_scene,
 };
-use spatial_api::PointStatus;
+use spatial_api::{ControlValue, PointStatus, SourceEntry};
 use spatial_viewer_ui::StartMenuState;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -82,6 +83,7 @@ fn session_app() -> App {
     app.world_mut().resource_mut::<CatalogLoadTask>().stop();
     app.insert_resource(ArrangementStore::in_memory())
         .init_resource::<ViewSettings>()
+        .init_resource::<ViewerNotices>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<CameraFlight>()
         .add_systems(
@@ -918,4 +920,214 @@ fn viewer_advertises_v2_panel_theme_and_pole_label_capabilities_on_all_paths() {
             "session capabilities missing {cap}"
         );
     }
+}
+
+fn viewed(session: &str, layout: &str, event: CatalogStreamEvent) -> CatalogStreamEvent {
+    let CatalogStreamEvent::Snapshot {
+        panel,
+        projection,
+        complete,
+        roots,
+        stream_epoch,
+        coord_revision,
+        trajectories,
+        applied_submit_seq,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    CatalogStreamEvent::Snapshot {
+        panel,
+        projection,
+        complete,
+        roots,
+        session_id: Some(session.to_owned()),
+        stream_epoch,
+        coord_revision,
+        trajectories,
+        applied_submit_seq,
+        view_key: Some(ViewKeyInput {
+            sources: vec![SourceEntry {
+                plugin_id: "core.local_fs".to_owned(),
+                entry_id: "one".to_owned(),
+                config: ControlValues::from([(
+                    "path".to_owned(),
+                    ControlValue::Text("E:/images".to_owned()),
+                )]),
+            }],
+            layout_id: layout.to_owned(),
+            view_values: ControlValues::new(),
+        }),
+    }
+}
+
+fn place_key_1(app: &mut App, at: Vec3) {
+    let mut arrangement = app.world().resource::<CatalogLoadTask>().arrangement();
+    arrangement.index_points(&app.world().resource::<ExplorerScene>().projection, true);
+    let id = app.world().resource::<ExplorerScene>().projection.points[0].image_id;
+    arrangement.place(id, ManualPlacement::Loose(at));
+}
+
+fn key_1_placement(app: &App) -> Option<ManualPlacement> {
+    let scene = app.world().resource::<ExplorerScene>();
+    let arrangement = app.world().resource::<CatalogLoadTask>().arrangement();
+    arrangement
+        .placement(scene.projection.points[0].image_id)
+        .cloned()
+}
+
+#[test]
+fn layouts_inside_one_session_switch_arrangements_and_come_back() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        viewed("session-1", "shapes", snapshot(1, 1, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    place_key_1(&mut app, Vec3::X);
+    let shapes_view = app
+        .world()
+        .resource::<ArrangementStore>()
+        .current_view()
+        .map(str::to_owned);
+    assert!(shapes_view
+        .as_deref()
+        .is_some_and(|view| !view.contains("session-1")));
+
+    send(
+        &stream,
+        viewed("session-1", "dimensions", snapshot(2, 2, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    assert_eq!(key_1_placement(&app), None);
+    place_key_1(&mut app, Vec3::Y);
+
+    send(
+        &stream,
+        viewed("session-1", "shapes", snapshot(3, 3, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    assert_eq!(key_1_placement(&app), Some(ManualPlacement::Loose(Vec3::X)));
+    assert_eq!(
+        app.world()
+            .resource::<ArrangementStore>()
+            .current_view()
+            .map(str::to_owned),
+        shapes_view
+    );
+    send(
+        &stream,
+        viewed("session-1", "dimensions", snapshot(4, 4, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    assert_eq!(key_1_placement(&app), Some(ManualPlacement::Loose(Vec3::Y)));
+}
+
+#[test]
+fn a_host_restart_reopens_the_same_arrangement_under_a_new_session() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        viewed("session-1", "shapes", snapshot(1, 1, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    place_key_1(&mut app, Vec3::Z);
+
+    send(
+        &stream,
+        CatalogStreamEvent::SessionExpired {
+            session_id: "session-1".to_owned(),
+            reason: String::new(),
+        },
+    );
+    app.update();
+    let session = app.world().resource::<SessionStreamTask>();
+    assert!(session.frame.is_none(), "the expired session is forgotten");
+    assert_eq!(
+        app.world().resource::<ArrangementStore>().current_view(),
+        None
+    );
+
+    // The reconnect is a stream of its own; feed its answer directly.
+    let (reopened, updates) = bounded(32);
+    app.world_mut().resource_mut::<SessionStreamTask>().stream = Some(StreamConnection {
+        cancel: CancelToken::new(),
+        updates,
+    });
+    send(
+        &reopened,
+        viewed("session-2", "shapes", snapshot(1, 1, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    assert_eq!(key_1_placement(&app), Some(ManualPlacement::Loose(Vec3::Z)));
+    assert!(!app
+        .world()
+        .resource::<ArrangementStore>()
+        .current_view()
+        .unwrap()
+        .contains("session-"));
+}
+
+#[test]
+fn session_expired_answers_are_recognized() {
+    assert!(is_session_expired_error("session_expired"));
+    assert!(is_session_expired_error("Session expired: idle"));
+    assert!(is_session_expired_error("Unknown session s-1"));
+    assert!(!is_session_expired_error("Session request conflict"));
+}
+
+#[test]
+fn an_expired_session_on_a_control_post_reopens_with_the_values_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (route, _) = read_request(&mut stream);
+        assert!(route.starts_with("POST /catalog/stream"));
+        write_stream(&mut stream, &[snapshot(1, 1, &[(1, [0.0; 3])])], true);
+
+        let (mut socket, _) = listener.accept().unwrap();
+        let (route, _) = read_request(&mut socket);
+        assert!(route.starts_with("POST /projection"));
+        reply(&mut socket, "410 Gone", r#"{"error":"session_expired"}"#);
+
+        let (mut fresh, _) = listener.accept().unwrap();
+        let (route, body) = read_request(&mut fresh);
+        assert!(route.starts_with("POST /catalog/stream"));
+        let request: ProjectionRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request.session_id, None);
+        assert_eq!(
+            request.control_values.get("size"),
+            Some(&ControlValue::Number(4.0))
+        );
+        write_stream(&mut fresh, &[snapshot(1, 1, &[(9, [0.0; 3])])], false);
+    });
+    let mut app = session_app();
+    app.world_mut().resource_mut::<ExplorerScene>().client = client.clone();
+    let mut session = session();
+    session.start(client, ProjectionRequest::new(10), None);
+    app.insert_resource(session).add_systems(
+        Update,
+        apply_control_submit_requests.after(poll_session_stream),
+    );
+    advance_until(&mut app, |app| {
+        app.world().resource::<SessionStreamTask>().connected
+    });
+    {
+        let mut controls = app.world_mut().resource_mut::<ControlPanelState>();
+        controls.set_value("size", ControlValue::Number(4.0));
+        controls.submit(None);
+    }
+    advance_until(&mut app, |app| {
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .first()
+            .is_some_and(|point| point.image_id == 9)
+    });
+    server.join().unwrap();
 }
