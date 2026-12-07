@@ -74,8 +74,9 @@ pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
 pub use plugins_panel::{
     badges as plugin_badges, config_fields, handle_plugins_buttons, tick_plugins_panel,
     update_plugins_button_colors, update_plugins_panels, update_plugins_text, ConfigField,
-    FieldKind, PendingToggle, PluginDetail, PluginsPanel, PluginsPanelPlugin, PluginsRequest,
-    PLUGIN_FIELD_ROWS, PLUGIN_ROWS,
+    FieldKind, PendingToggle, PendingUninstall, PlanReview, PluginDetail, PluginsPanel,
+    PluginsPanelPlugin, PluginsRequest, OS_TRUST_DISCLOSURE, PLAN_ROWS, PLUGIN_FIELD_ROWS,
+    PLUGIN_ROWS,
 };
 pub use score_hud::{
     handle_score_buttons, update_score_hud, ScoreHud, ScoreHudNavigation, ScoreHudState,
@@ -876,6 +877,17 @@ pub enum ViewerUiButton {
     PluginSaveConfig,
     PluginResetConfig,
     PluginRefreshLogs,
+    /// The install bar's specifier box: a click starts typing.
+    PluginSpecEdit,
+    PluginResolve,
+    PluginCheckUpdates,
+    PluginRollback,
+    PluginRollbackConfirm,
+    PluginRollbackCancel,
+    PluginPlanApprove,
+    PluginPlanCancel,
+    PluginInstallDismiss,
+    PluginUninstall(usize),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -944,6 +956,18 @@ pub enum ViewerUiText {
     PluginFieldLabel(usize),
     PluginFieldValue(usize),
     PluginLogText,
+    PluginSpecValue,
+    PluginRollbackText,
+    PluginPlanSummary,
+    PluginPlanDisclosure,
+    PluginPlanPreflight,
+    PluginPlanLoss,
+    PluginPlanNodeTitle(usize),
+    PluginPlanNodeMeta(usize),
+    PluginPlanNodePermissions(usize),
+    PluginPlanNodeAdded(usize),
+    PluginPlanMore,
+    PluginInstallText,
     Notices,
 }
 
@@ -989,6 +1013,11 @@ pub enum ViewerUiPanel {
     PluginField(usize),
     PluginConfigActions,
     PluginLogs,
+    PluginInstallBar,
+    PluginRollbackPrompt,
+    PluginPlan,
+    PluginPlanNode(usize),
+    PluginInstallProgress,
     Notices,
 }
 

@@ -36,12 +36,19 @@ pub enum TextEntryTarget {
     /// A text setting in a plugin's settings form. Enter hands the text
     /// over and ends the edit.
     PluginField,
+    /// The plugin install bar's GitHub specifier or local path. Enter hands
+    /// it over and ends the edit.
+    PluginSpec,
 }
 
 impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
-            Self::FolderName | Self::ControlsFilter | Self::SourceField | Self::PluginField => true,
+            Self::FolderName
+            | Self::ControlsFilter
+            | Self::SourceField
+            | Self::PluginField
+            | Self::PluginSpec => true,
             Self::Search => false,
         }
     }
@@ -49,14 +56,18 @@ impl TextEntryTarget {
     /// Enter hands the text over, rather than only ending the edit.
     fn submits(self) -> bool {
         match self {
-            Self::FolderName | Self::Search | Self::SourceField | Self::PluginField => true,
+            Self::FolderName
+            | Self::Search
+            | Self::SourceField
+            | Self::PluginField
+            | Self::PluginSpec => true,
             Self::ControlsFilter => false,
         }
     }
 
     fn max_chars(self) -> usize {
         match self {
-            Self::SourceField => MAX_LONG_CHARS,
+            Self::SourceField | Self::PluginSpec => MAX_LONG_CHARS,
             Self::FolderName | Self::Search | Self::ControlsFilter | Self::PluginField => MAX_CHARS,
         }
     }

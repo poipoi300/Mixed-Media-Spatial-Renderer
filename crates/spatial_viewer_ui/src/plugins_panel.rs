@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
 use spatial_api::{
-    ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, PluginPreviewOp,
-    PluginRole, PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
+    ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, PluginInstallEvent,
+    PluginInstallPlanNode, PluginPreviewOp, PluginResolveResponse, PluginRole, PluginRuntimeKind,
+    PluginStatus, PluginSummary, PluginsListResponse,
 };
 
 use crate::hud_style::HudKey;
@@ -42,6 +43,16 @@ const LOG_LINE_CHARS: usize = 96;
 /// How often an open log asks the host for new lines.
 const LOG_REFRESH_SECONDS: f64 = 2.0;
 const DETAIL_VALUE_CHARS: usize = 36;
+/// Plan nodes the approval view has room for; the rest are counted below them.
+pub const PLAN_ROWS: usize = 6;
+/// Install log lines shown, newest last.
+const INSTALL_LINES_SHOWN: usize = 10;
+/// Install log lines kept.
+const INSTALL_LINES_KEPT: usize = 200;
+const PLAN_LINE_CHARS: usize = 110;
+/// Said whenever an install runs native, Python or Go code.
+pub const OS_TRUST_DISCLOSURE: &str =
+    "Building and running native, Python or Go plugins executes their code with your user privileges.";
 
 /// What the viewer is asked to do for the screen. The viewer runs each in
 /// the background and answers through [`PluginsPanel`].
@@ -72,6 +83,26 @@ pub enum PluginsRequest {
     Logs {
         plugin_id: String,
     },
+    /// What installing a resolved plan would change for saved arrangements.
+    PreviewPlan {
+        plan_id: String,
+        plugin_ids: Vec<String>,
+    },
+    /// What rolling back would change for saved arrangements.
+    PreviewRollback,
+    /// Resolves a GitHub specifier, or every installed plugin's updates.
+    Resolve {
+        spec: String,
+        update_all: bool,
+    },
+    /// Installs an approved plan, streaming its progress.
+    Install {
+        plan_id: String,
+    },
+    Uninstall {
+        plugin_id: String,
+    },
+    Rollback,
 }
 
 /// Whether the host answers for plugins at all.
@@ -122,6 +153,251 @@ impl PendingToggle {
         }
         parts.join(" ")
     }
+}
+
+/// An uninstall awaiting the user's word, or refused because other plugins
+/// still need the plugin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUninstall {
+    pub plugin_id: String,
+    pub name: String,
+    /// Installed plugins that depend on it; any of them blocks the uninstall.
+    pub blocked_by: Vec<String>,
+    pub arrangement_loss: Option<String>,
+}
+
+impl PendingUninstall {
+    pub fn blocked(&self) -> bool {
+        !self.blocked_by.is_empty()
+    }
+
+    /// What the row says while it waits for Confirm or Cancel.
+    pub fn text(&self) -> String {
+        if self.blocked() {
+            return format!(
+                "{} cannot be uninstalled while these installed plugins depend on it: {}. \
+                 Uninstall or disable them first.",
+                self.name,
+                self.blocked_by.join(", ")
+            );
+        }
+        let mut text = format!("Uninstall {}? Its files are removed.", self.name);
+        if let Some(loss) = &self.arrangement_loss {
+            text.push_str(&format!(
+                " {}. They stay saved and return if it is installed again.",
+                capitalized(loss)
+            ));
+        }
+        text
+    }
+}
+
+/// A resolved install or update waiting for approval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanReview {
+    pub response: PluginResolveResponse,
+    /// How much saved arrangement the plan would strand, already worded.
+    pub arrangement_loss: Option<String>,
+    /// The host is still working out what the plan changes.
+    pub previewing: bool,
+}
+
+impl PlanReview {
+    /// Whether the plan can be approved: it changes something, nothing blocks
+    /// it, and the arrangement check is back.
+    pub fn approvable(&self) -> bool {
+        !self.response.nodes.is_empty()
+            && self.response.preflight_errors.is_empty()
+            && !self.response.plan_id.is_empty()
+            && !self.previewing
+    }
+
+    pub fn summary(&self) -> String {
+        let changes = self.response.nodes.len();
+        let updates = self
+            .response
+            .nodes
+            .iter()
+            .filter(|node| node.is_update)
+            .count();
+        let mut text = format!(
+            "{changes} plugin{} to install or update",
+            if changes == 1 { "" } else { "s" }
+        );
+        if updates > 0 {
+            text.push_str(&format!(
+                " ({updates} update{})",
+                if updates == 1 { "" } else { "s" }
+            ));
+        }
+        if self.previewing {
+            text.push_str(". Checking saved arrangements...");
+        }
+        text
+    }
+
+    /// The trust sentence to show: always when something runs native code.
+    pub fn disclosure(&self) -> String {
+        if self.response.nodes.iter().any(|node| node.os_trusted) {
+            OS_TRUST_DISCLOSURE.to_owned()
+        } else {
+            self.response.disclosure.clone()
+        }
+    }
+
+    /// What blocks approval, one per line.
+    pub fn preflight(&self) -> String {
+        if self.response.preflight_errors.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec!["Cannot install yet:".to_owned()];
+        lines.extend(
+            self.response
+                .preflight_errors
+                .iter()
+                .map(|error| format!("- {}", truncated(error, PLAN_LINE_CHARS))),
+        );
+        lines.join("\n")
+    }
+
+    pub fn loss(&self) -> String {
+        self.arrangement_loss
+            .as_ref()
+            .map(|loss| {
+                format!(
+                    "{}. They stay saved and return if the change is undone.",
+                    capitalized(loss)
+                )
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// `1.0.0` or, for an update, `1.0.0 -> 1.1.0`.
+pub fn node_version_text(node: &PluginInstallPlanNode) -> String {
+    match (&node.previous_version, node.is_update) {
+        (Some(previous), true) if *previous != node.version => {
+            format!("{previous} -> {}", node.version)
+        }
+        (Some(_), true) => format!("{} (reinstall)", node.version),
+        _ => node.version.clone(),
+    }
+}
+
+/// A node's name and version change.
+pub fn node_title(node: &PluginInstallPlanNode) -> String {
+    let name = if node.name.is_empty() {
+        &node.id
+    } else {
+        &node.name
+    };
+    truncated(
+        &format!("{name}  {}", node_version_text(node)),
+        PLAN_LINE_CHARS,
+    )
+}
+
+/// A node's id, runtime, commit and how its contents are verified. The
+/// digests are pinned and checked; nothing here claims a signature.
+pub fn node_meta(node: &PluginInstallPlanNode) -> String {
+    let commit: String = node.commit_sha.chars().take(7).collect();
+    let mut parts = vec![
+        node.id.clone(),
+        runtime_label(node.runtime).to_owned(),
+        format!("commit {commit}"),
+        if node.digest_verified {
+            "Digest verified".to_owned()
+        } else {
+            "Digest not verified".to_owned()
+        },
+    ];
+    if node.os_trusted {
+        parts.push("runs with your user privileges".to_owned());
+    }
+    truncated(&parts.join(" · "), PLAN_LINE_CHARS)
+}
+
+/// Every permission a node asks for.
+pub fn node_permissions(node: &PluginInstallPlanNode) -> String {
+    if node.permissions.is_empty() {
+        return "Asks for no permissions.".to_owned();
+    }
+    truncated(
+        &format!("Permissions: {}", node.permissions.join(", ")),
+        PLAN_LINE_CHARS,
+    )
+}
+
+/// The permissions an update adds, for highlighting.
+pub fn node_added_permissions(node: &PluginInstallPlanNode) -> String {
+    if node.added_permissions.is_empty() {
+        return String::new();
+    }
+    truncated(
+        &format!("New in this update: {}", node.added_permissions.join(", ")),
+        PLAN_LINE_CHARS,
+    )
+}
+
+/// The progress of an install the host is streaming.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InstallProgress {
+    pub lines: VecDeque<String>,
+    /// How it ended: what was installed, or why not.
+    pub outcome: Option<Result<String, String>>,
+}
+
+impl InstallProgress {
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= INSTALL_LINES_KEPT {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    pub fn finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    /// The newest lines, then how it ended.
+    pub fn text(&self) -> String {
+        let from = self.lines.len().saturating_sub(INSTALL_LINES_SHOWN);
+        let mut lines: Vec<String> = self
+            .lines
+            .iter()
+            .skip(from)
+            .map(|line| truncated(line, PLAN_LINE_CHARS))
+            .collect();
+        match &self.outcome {
+            None => lines.push("Working...".to_owned()),
+            Some(Ok(message)) => lines.push(message.clone()),
+            Some(Err(message)) => lines.push(format!("Failed: {message}")),
+        }
+        lines.join("\n")
+    }
+}
+
+/// A rollback awaiting the user's word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRollback {
+    pub arrangement_loss: Option<String>,
+}
+
+impl PendingRollback {
+    pub fn text(&self) -> String {
+        let mut text = "Roll back to the previous plugin set? Plugins return to the versions \
+                        and data they had before the last change."
+            .to_owned();
+        if let Some(loss) = &self.arrangement_loss {
+            text.push_str(&format!(" {}.", capitalized(loss)));
+        }
+        text
+    }
+}
+
+/// Whether the package manager can remove `plugin`: only GitHub installs.
+pub fn can_uninstall(plugin: &PluginSummary) -> bool {
+    !plugin.builtin && plugin.id.starts_with("github.com/")
 }
 
 fn capitalized(text: &str) -> String {
@@ -319,6 +595,14 @@ pub struct PluginsPanel {
     log_asked_at: Option<f64>,
     requests: VecDeque<PluginsRequest>,
     refresh_projection: bool,
+    /// The GitHub specifier or local path typed in the install bar.
+    spec: String,
+    rollback_available: bool,
+    plan: Option<PlanReview>,
+    install: Option<InstallProgress>,
+    uninstall: Option<PendingUninstall>,
+    rollback: Option<PendingRollback>,
+    rollback_previewing: bool,
 }
 
 impl PluginsPanel {
@@ -366,6 +650,7 @@ impl PluginsPanel {
     /// with the list as it is now.
     pub fn show_list(&mut self, list: PluginsListResponse) {
         self.plugins = list.plugins;
+        self.rollback_available = list.rollback_available;
         self.loaded = true;
         self.error = None;
         let known: Vec<&str> = self
@@ -391,7 +676,10 @@ impl PluginsPanel {
         self.show_list(list);
         self.status = message.into();
         self.confirm = None;
+        self.uninstall = None;
+        self.rollback = None;
         self.previewing = None;
+        self.rollback_previewing = false;
         self.refresh_projection = true;
     }
 
@@ -400,6 +688,10 @@ impl PluginsPanel {
     pub fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.previewing = None;
+        self.rollback_previewing = false;
+        if let Some(plan) = &mut self.plan {
+            plan.previewing = false;
+        }
         if self.loaded {
             self.status = message;
         } else {
@@ -457,7 +749,11 @@ impl PluginsPanel {
     /// The Enable or Disable key of row `index`: asks the host what the
     /// change would reach before it happens.
     pub fn begin_toggle(&mut self, index: usize, enable: bool) {
-        if !self.actionable() || self.confirm.is_some() || self.previewing.is_some() {
+        if !self.actionable()
+            || self.confirm.is_some()
+            || self.uninstall.is_some()
+            || self.previewing.is_some()
+        {
             return;
         }
         let Some(plugin) = self.plugin_at(index) else {
@@ -519,8 +815,15 @@ impl PluginsPanel {
         });
     }
 
-    /// Confirm: the switch goes ahead, taking the plugins it reaches along.
+    /// Confirm: the switch or uninstall goes ahead, taking the plugins a
+    /// switch reaches along.
     pub fn confirm_pending(&mut self) {
+        if let Some(pending) = self.uninstall.take_if(|pending| !pending.blocked()) {
+            self.requests.push_back(PluginsRequest::Uninstall {
+                plugin_id: pending.plugin_id,
+            });
+            return;
+        }
         let Some(pending) = self.confirm.take() else {
             return;
         };
@@ -538,6 +841,250 @@ impl PluginsPanel {
 
     pub fn cancel_pending(&mut self) {
         self.confirm = None;
+        self.uninstall = None;
+    }
+
+    pub fn spec(&self) -> &str {
+        &self.spec
+    }
+
+    /// The install bar's box was edited.
+    pub fn set_spec(&mut self, spec: String) {
+        self.spec = spec.trim().to_owned();
+    }
+
+    fn flow_idle(&self) -> bool {
+        self.actionable()
+            && self.confirm.is_none()
+            && self.uninstall.is_none()
+            && self.previewing.is_none()
+            && self.plan.is_none()
+            && self.install.is_none()
+            && self.rollback.is_none()
+            && !self.rollback_previewing
+    }
+
+    /// The Resolve key: asks the host what installing the typed plugin needs.
+    pub fn begin_resolve(&mut self) {
+        if !self.flow_idle() || self.spec.is_empty() {
+            return;
+        }
+        self.status = format!("Resolving {}...", self.spec);
+        self.requests.push_back(PluginsRequest::Resolve {
+            spec: self.spec.clone(),
+            update_all: false,
+        });
+    }
+
+    /// The Check updates key: resolves every installed plugin's newest release.
+    pub fn begin_check_updates(&mut self) {
+        if !self.flow_idle() {
+            return;
+        }
+        self.status = "Checking for updates...".to_owned();
+        self.requests.push_back(PluginsRequest::Resolve {
+            spec: String::new(),
+            update_all: true,
+        });
+    }
+
+    /// The host's plan arrived. Updates are first checked against saved
+    /// arrangements; nothing installs before the user approves.
+    pub fn show_plan(&mut self, response: PluginResolveResponse) {
+        self.status = String::new();
+        if response.nodes.is_empty() && response.preflight_errors.is_empty() {
+            self.plan = None;
+            self.status = "Everything is up to date.".to_owned();
+            return;
+        }
+        let updated: Vec<String> = response
+            .nodes
+            .iter()
+            .filter(|node| node.is_update)
+            .map(|node| node.id.clone())
+            .collect();
+        let previewing = !updated.is_empty()
+            && response.preflight_errors.is_empty()
+            && !response.plan_id.is_empty();
+        if previewing {
+            self.requests.push_back(PluginsRequest::PreviewPlan {
+                plan_id: response.plan_id.clone(),
+                plugin_ids: updated,
+            });
+        }
+        self.plan = Some(PlanReview {
+            response,
+            arrangement_loss: None,
+            previewing,
+        });
+    }
+
+    /// What the plan does to saved arrangements, worded by the viewer.
+    pub fn resolve_plan_preview(&mut self, plan_id: &str, arrangement_loss: Option<String>) {
+        if let Some(plan) = self
+            .plan
+            .as_mut()
+            .filter(|plan| plan.response.plan_id == plan_id)
+        {
+            plan.arrangement_loss = arrangement_loss;
+            plan.previewing = false;
+        }
+    }
+
+    pub fn plan(&self) -> Option<&PlanReview> {
+        self.plan.as_ref()
+    }
+
+    /// Approve & Install: spends the plan and starts the streamed install.
+    pub fn approve_plan(&mut self) {
+        if !self.actionable() || self.install.is_some() {
+            return;
+        }
+        let Some(plan) = self.plan.take_if(|plan| plan.approvable()) else {
+            return;
+        };
+        self.install = Some(InstallProgress::default());
+        self.requests.push_back(PluginsRequest::Install {
+            plan_id: plan.response.plan_id,
+        });
+    }
+
+    pub fn cancel_plan(&mut self) {
+        self.plan = None;
+    }
+
+    pub fn install(&self) -> Option<&InstallProgress> {
+        self.install.as_ref()
+    }
+
+    /// One event of the streamed install.
+    pub fn install_event(&mut self, event: PluginInstallEvent) {
+        let Some(progress) = self.install.as_mut() else {
+            return;
+        };
+        match event {
+            PluginInstallEvent::Progress { plugin_id, message } => progress.push(match plugin_id {
+                Some(id) => format!("{id}: {message}"),
+                None => message,
+            }),
+            PluginInstallEvent::Log { plugin_id, line } => {
+                progress.push(format!("[{plugin_id}] {line}"));
+            }
+            PluginInstallEvent::Done { plugins } => {
+                progress.outcome = Some(Ok("Done.".to_owned()));
+                let list = PluginsListResponse {
+                    plugins,
+                    rollback_available: true,
+                };
+                self.changed(list, "Plugins installed.");
+                self.request_list();
+            }
+            PluginInstallEvent::Error { message } => {
+                progress.outcome = Some(Err(message));
+                self.status = "The install failed; nothing was changed.".to_owned();
+            }
+            PluginInstallEvent::Heartbeat | PluginInstallEvent::Unknown => {}
+        }
+    }
+
+    /// The stream broke before the host said how the install ended.
+    pub fn install_interrupted(&mut self, message: impl Into<String>) {
+        if let Some(progress) = self
+            .install
+            .as_mut()
+            .filter(|progress| !progress.finished())
+        {
+            progress.outcome = Some(Err(message.into()));
+            self.status = "The install was interrupted; check the plugin list.".to_owned();
+            self.request_list();
+        }
+    }
+
+    /// Dismisses the finished install's report.
+    pub fn dismiss_install(&mut self) {
+        if self.install.as_ref().is_some_and(InstallProgress::finished) {
+            self.install = None;
+        }
+    }
+
+    /// The Uninstall key of row `index`: asks the host what depends on the
+    /// plugin before anything is offered.
+    pub fn begin_uninstall(&mut self, index: usize) {
+        if !self.flow_idle() {
+            return;
+        }
+        let Some(plugin) = self.plugin_at(index).filter(|plugin| can_uninstall(plugin)) else {
+            return;
+        };
+        let plugin_id = plugin.id.clone();
+        self.previewing = Some(plugin_id.clone());
+        self.status = String::new();
+        self.requests.push_back(PluginsRequest::Preview {
+            plugin_id,
+            op: PluginPreviewOp::Uninstall,
+        });
+    }
+
+    /// The host's uninstall preview arrived. Dependents block it outright;
+    /// otherwise the row asks for confirmation.
+    pub fn resolve_uninstall(
+        &mut self,
+        plugin_id: &str,
+        blocked_by: Vec<String>,
+        arrangement_loss: Option<String>,
+    ) {
+        if self.previewing.as_deref() != Some(plugin_id) {
+            return;
+        }
+        self.previewing = None;
+        let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id == plugin_id) else {
+            return;
+        };
+        self.uninstall = Some(PendingUninstall {
+            plugin_id: plugin_id.to_owned(),
+            name: plugin.name.clone(),
+            blocked_by,
+            arrangement_loss,
+        });
+    }
+
+    pub fn pending_uninstall(&self) -> Option<&PendingUninstall> {
+        self.uninstall.as_ref()
+    }
+
+    pub fn rollback_available(&self) -> bool {
+        self.rollback_available
+    }
+
+    /// The Rollback key: asks what the earlier plugin set would change.
+    pub fn begin_rollback(&mut self) {
+        if !self.flow_idle() || !self.rollback_available {
+            return;
+        }
+        self.rollback_previewing = true;
+        self.status = String::new();
+        self.requests.push_back(PluginsRequest::PreviewRollback);
+    }
+
+    pub fn resolve_rollback_preview(&mut self, arrangement_loss: Option<String>) {
+        if self.rollback_previewing {
+            self.rollback_previewing = false;
+            self.rollback = Some(PendingRollback { arrangement_loss });
+        }
+    }
+
+    pub fn pending_rollback(&self) -> Option<&PendingRollback> {
+        self.rollback.as_ref()
+    }
+
+    pub fn confirm_rollback(&mut self) {
+        if self.actionable() && self.rollback.take().is_some() {
+            self.requests.push_back(PluginsRequest::Rollback);
+        }
+    }
+
+    pub fn cancel_rollback(&mut self) {
+        self.rollback = None;
     }
 
     pub fn restart(&mut self, index: usize) {
@@ -813,6 +1360,9 @@ pub(crate) fn spawn_plugins_screen(overlay: &mut ChildSpawnerCommands) {
             spawn_menu_head(screen, "Plugins", &[]);
             spawn_menu_body(screen, PauseScreen::Plugins, |body| {
                 spawn_menu_text(body, ViewerUiText::PluginsStatus, MenuInk::SECONDARY);
+                spawn_install_bar(body);
+                spawn_plan_panel(body);
+                spawn_install_progress(body);
                 body.spawn(Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(6.0),
@@ -908,6 +1458,7 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                     (ViewerUiButton::PluginRestart(row_index), "Restart"),
                     (ViewerUiButton::PluginToggleConfig(row_index), "Settings"),
                     (ViewerUiButton::PluginToggleLogs(row_index), "Logs"),
+                    (ViewerUiButton::PluginUninstall(row_index), "Uninstall"),
                 ] {
                     spawn_plugin_key(keys, button, label);
                 }
@@ -939,6 +1490,194 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                     });
             });
         });
+}
+
+/// The specifier box and the Resolve, Check updates and Rollback keys, with
+/// the rollback confirmation under them.
+fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
+    body.spawn((
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            ..default()
+        },
+        Chassis::tray(),
+        ViewerUiPanel::PluginInstallBar,
+    ))
+    .with_children(|bar| {
+        bar.spawn((
+            Button,
+            Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(SMALL_KEY_HEIGHT),
+                padding: UiRect::horizontal(Val::Px(10.0)),
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            Chassis::well(),
+            ViewerUiButton::PluginSpecEdit,
+            TextEntryBox(TextEntryTarget::PluginSpec),
+        ))
+        .with_child((
+            Text::default(),
+            MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+            ViewerUiText::PluginSpecValue,
+        ));
+        bar.spawn(Node {
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: Val::Px(6.0),
+            row_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|keys| {
+            spawn_plugin_key(keys, ViewerUiButton::PluginResolve, "Resolve");
+            spawn_plugin_key(keys, ViewerUiButton::PluginCheckUpdates, "Check updates");
+            spawn_plugin_key(keys, ViewerUiButton::PluginRollback, "Rollback");
+        });
+        bar.spawn((
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+            ViewerUiPanel::PluginRollbackPrompt,
+        ))
+        .with_children(|prompt| {
+            prompt.spawn((
+                Text::default(),
+                MenuText::body(MenuInk::Highlight),
+                ViewerUiText::PluginRollbackText,
+            ));
+            prompt
+                .spawn(Node {
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|keys| {
+                    spawn_plugin_key(keys, ViewerUiButton::PluginRollbackConfirm, "Confirm");
+                    spawn_plugin_key(keys, ViewerUiButton::PluginRollbackCancel, "Cancel");
+                });
+        });
+    });
+}
+
+/// The approval view: every node of the resolved plan with what it asks for.
+fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
+    body.spawn((
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            ..default()
+        },
+        Chassis::tray(),
+        ViewerUiPanel::PluginPlan,
+    ))
+    .with_children(|plan| {
+        spawn_menu_text(plan, ViewerUiText::PluginPlanSummary, MenuInk::PRIMARY);
+        for node_index in 0..PLAN_ROWS {
+            plan.spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    padding: UiRect::all(Val::Px(8.0)),
+                    ..default()
+                },
+                Chassis::well(),
+                ViewerUiPanel::PluginPlanNode(node_index),
+            ))
+            .with_children(|node| {
+                node.spawn((
+                    Text::default(),
+                    MenuText::body(MenuInk::PRIMARY),
+                    ViewerUiText::PluginPlanNodeTitle(node_index),
+                ));
+                node.spawn((
+                    Text::default(),
+                    MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+                    Node {
+                        overflow: Overflow::clip_x(),
+                        ..default()
+                    },
+                    ViewerUiText::PluginPlanNodeMeta(node_index),
+                ));
+                node.spawn((
+                    Text::default(),
+                    MenuText::new(TextRole::Mono, MenuInk::MUTED),
+                    Node {
+                        overflow: Overflow::clip_x(),
+                        ..default()
+                    },
+                    ViewerUiText::PluginPlanNodePermissions(node_index),
+                ));
+                node.spawn((
+                    Text::default(),
+                    MenuText::new(TextRole::Mono, MenuInk::Highlight),
+                    Node {
+                        overflow: Overflow::clip_x(),
+                        ..default()
+                    },
+                    ViewerUiText::PluginPlanNodeAdded(node_index),
+                ));
+            });
+        }
+        spawn_menu_text(plan, ViewerUiText::PluginPlanMore, MenuInk::MUTED);
+        spawn_menu_text(plan, ViewerUiText::PluginPlanDisclosure, MenuInk::Highlight);
+        spawn_menu_text(plan, ViewerUiText::PluginPlanPreflight, MenuInk::Error);
+        spawn_menu_text(plan, ViewerUiText::PluginPlanLoss, MenuInk::Highlight);
+        plan.spawn(Node {
+            column_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|keys| {
+            spawn_plugin_key(keys, ViewerUiButton::PluginPlanApprove, "Approve & Install");
+            spawn_plugin_key(keys, ViewerUiButton::PluginPlanCancel, "Cancel");
+        });
+    });
+}
+
+/// The live log of a streamed install and, when it ends, how it ended.
+fn spawn_install_progress(body: &mut ChildSpawnerCommands) {
+    body.spawn((
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            ..default()
+        },
+        Chassis::tray(),
+        ViewerUiPanel::PluginInstallProgress,
+    ))
+    .with_children(|progress| {
+        progress
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::all(Val::Px(8.0)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                Chassis::well(),
+            ))
+            .with_child((
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+                ViewerUiText::PluginInstallText,
+            ));
+        spawn_plugin_key(progress, ViewerUiButton::PluginInstallDismiss, "Dismiss");
+    });
 }
 
 fn spawn_plugin_key(parent: &mut ChildSpawnerCommands, button: ViewerUiButton, label: &str) {
@@ -1095,6 +1834,9 @@ pub fn handle_plugins_buttons(
             panel.set_text_field(field_index, typed);
         }
     }
+    if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginSpec) {
+        panel.set_spec(typed);
+    }
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
             continue;
@@ -1133,6 +1875,25 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginSaveConfig => panel.save_config(),
             ViewerUiButton::PluginResetConfig => panel.reset_config(),
             ViewerUiButton::PluginRefreshLogs => panel.refresh_logs(),
+            ViewerUiButton::PluginSpecEdit => {
+                let current = panel.spec().to_owned();
+                text_entry.begin(TextEntryTarget::PluginSpec, &current);
+            }
+            ViewerUiButton::PluginResolve => {
+                // A press that ends the edit may land before its text does.
+                if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginSpec) {
+                    panel.set_spec(typed);
+                }
+                panel.begin_resolve();
+            }
+            ViewerUiButton::PluginCheckUpdates => panel.begin_check_updates(),
+            ViewerUiButton::PluginRollback => panel.begin_rollback(),
+            ViewerUiButton::PluginRollbackConfirm => panel.confirm_rollback(),
+            ViewerUiButton::PluginRollbackCancel => panel.cancel_rollback(),
+            ViewerUiButton::PluginPlanApprove => panel.approve_plan(),
+            ViewerUiButton::PluginPlanCancel => panel.cancel_plan(),
+            ViewerUiButton::PluginInstallDismiss => panel.dismiss_install(),
+            ViewerUiButton::PluginUninstall(index) => panel.begin_uninstall(index),
             _ => {}
         }
     }
@@ -1194,15 +1955,103 @@ pub fn update_plugins_text(
                     .to_owned();
             }
             ViewerUiText::PluginConfirmText(index) => {
+                let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
                 **text = panel
                     .confirm
                     .as_ref()
-                    .filter(|pending| {
-                        panel
-                            .plugin_at(index)
-                            .is_some_and(|plugin| plugin.id == pending.plugin_id)
-                    })
+                    .filter(|pending| here(&pending.plugin_id))
                     .map(PendingToggle::text)
+                    .or_else(|| {
+                        panel
+                            .uninstall
+                            .as_ref()
+                            .filter(|pending| here(&pending.plugin_id))
+                            .map(PendingUninstall::text)
+                    })
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginSpecValue => {
+                **text = if text_entry.text(TextEntryTarget::PluginSpec).is_some() {
+                    format!(
+                        "{}|",
+                        truncated(
+                            text_entry
+                                .text(TextEntryTarget::PluginSpec)
+                                .unwrap_or_default(),
+                            PLAN_LINE_CHARS
+                        )
+                    )
+                } else if panel.spec.is_empty() {
+                    "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir".to_owned()
+                } else {
+                    truncated(&panel.spec, PLAN_LINE_CHARS)
+                };
+            }
+            ViewerUiText::PluginRollbackText => {
+                **text = panel
+                    .rollback
+                    .as_ref()
+                    .map(PendingRollback::text)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanSummary => {
+                **text = panel
+                    .plan
+                    .as_ref()
+                    .map(PlanReview::summary)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanDisclosure => {
+                **text = panel
+                    .plan
+                    .as_ref()
+                    .map(PlanReview::disclosure)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanPreflight => {
+                **text = panel
+                    .plan
+                    .as_ref()
+                    .map(PlanReview::preflight)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanLoss => {
+                **text = panel
+                    .plan
+                    .as_ref()
+                    .map(PlanReview::loss)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanMore => {
+                **text = panel
+                    .plan
+                    .as_ref()
+                    .map(|plan| plan.response.nodes.len().saturating_sub(PLAN_ROWS))
+                    .filter(|hidden| *hidden > 0)
+                    .map(|hidden| format!("+{hidden} more not shown"))
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanNodeTitle(index) => {
+                **text = plan_node(&panel, index).map(node_title).unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanNodeMeta(index) => {
+                **text = plan_node(&panel, index).map(node_meta).unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanNodePermissions(index) => {
+                **text = plan_node(&panel, index)
+                    .map(node_permissions)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginPlanNodeAdded(index) => {
+                **text = plan_node(&panel, index)
+                    .map(node_added_permissions)
+                    .unwrap_or_default();
+            }
+            ViewerUiText::PluginInstallText => {
+                **text = panel
+                    .install
+                    .as_ref()
+                    .map(InstallProgress::text)
                     .unwrap_or_default();
             }
             ViewerUiText::PluginDetailTitle => {
@@ -1265,6 +2114,10 @@ pub fn update_plugins_text(
     }
 }
 
+fn plan_node(panel: &PluginsPanel, index: usize) -> Option<&PluginInstallPlanNode> {
+    panel.plan.as_ref()?.response.nodes.get(index)
+}
+
 /// Colors each row's status badge by its plugin's status.
 fn style_plugin_status(
     panel: Res<PluginsPanel>,
@@ -1316,11 +2169,32 @@ pub fn update_plugins_panels(
                 node.display = display_if(index < panel.plugins.len().min(PLUGIN_ROWS));
             }
             ViewerUiPanel::PluginConfirm(index) => {
-                node.display = display_if(panel.confirm.as_ref().is_some_and(|pending| {
+                let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
+                node.display = display_if(
                     panel
-                        .plugin_at(index)
-                        .is_some_and(|plugin| plugin.id == pending.plugin_id)
-                }));
+                        .confirm
+                        .as_ref()
+                        .is_some_and(|pending| here(&pending.plugin_id))
+                        || panel
+                            .uninstall
+                            .as_ref()
+                            .is_some_and(|pending| here(&pending.plugin_id)),
+                );
+            }
+            ViewerUiPanel::PluginInstallBar => {
+                node.display = display_if(
+                    panel.connected && panel.support == Support::Supported && panel.loaded,
+                );
+            }
+            ViewerUiPanel::PluginRollbackPrompt => {
+                node.display = display_if(panel.rollback.is_some());
+            }
+            ViewerUiPanel::PluginPlan => node.display = display_if(panel.plan.is_some()),
+            ViewerUiPanel::PluginPlanNode(index) => {
+                node.display = display_if(plan_node(&panel, index).is_some());
+            }
+            ViewerUiPanel::PluginInstallProgress => {
+                node.display = display_if(panel.install.is_some());
             }
             ViewerUiPanel::PluginDetail => node.display = display_if(detail.is_some()),
             ViewerUiPanel::PluginField(index) => {
@@ -1404,8 +2278,68 @@ pub fn update_plugins_button_colors(
                 });
                 set_button_color(color, open, interaction);
             }
-            ViewerUiButton::PluginConfirm(_) | ViewerUiButton::PluginCancel(_) => {
+            ViewerUiButton::PluginConfirm(_) => {
+                if panel
+                    .uninstall
+                    .as_ref()
+                    .is_some_and(PendingUninstall::blocked)
+                {
+                    set_disabled_button_color(color);
+                } else {
+                    set_button_color(color, false, interaction);
+                }
+            }
+            ViewerUiButton::PluginCancel(_) => set_button_color(color, false, interaction),
+            ViewerUiButton::PluginSpecEdit => set_button_color(color, false, interaction),
+            ViewerUiButton::PluginResolve => {
+                if panel.flow_idle() && !panel.spec.is_empty() {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginCheckUpdates => {
+                if panel.flow_idle() {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginRollback => {
+                if panel.flow_idle() && panel.rollback_available {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginRollbackConfirm | ViewerUiButton::PluginRollbackCancel => {
                 set_button_color(color, false, interaction);
+            }
+            ViewerUiButton::PluginPlanApprove => {
+                if panel.actionable() && panel.plan.as_ref().is_some_and(PlanReview::approvable) {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginPlanCancel => set_button_color(color, false, interaction),
+            ViewerUiButton::PluginInstallDismiss => {
+                if panel
+                    .install
+                    .as_ref()
+                    .is_some_and(InstallProgress::finished)
+                {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginUninstall(index) => {
+                if panel.flow_idle() && panel.plugin_at(index).is_some_and(can_uninstall) {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
             }
             ViewerUiButton::PluginFieldStep(index, _) | ViewerUiButton::PluginFieldEdit(index) => {
                 let editable = config_open
@@ -1896,5 +2830,386 @@ mod tests {
             panel.status_line(),
             "Plugins unavailable: connection refused"
         );
+    }
+
+    fn node(id: &str, version: &str) -> PluginInstallPlanNode {
+        PluginInstallPlanNode {
+            id: id.to_owned(),
+            alias: "alias".to_owned(),
+            name: "Demo".to_owned(),
+            version: version.to_owned(),
+            commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            runtime: PluginRuntimeKind::Rust,
+            manifest_sha256: "m".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "cargo build --release --locked".to_owned(),
+            permissions: vec!["network:example.com".to_owned()],
+            added_permissions: Vec::new(),
+            os_trusted: true,
+            digest_verified: true,
+            is_update: false,
+            previous_version: None,
+        }
+    }
+
+    fn plan(nodes: Vec<PluginInstallPlanNode>) -> PluginResolveResponse {
+        PluginResolveResponse {
+            plan_id: "plan-1".to_owned(),
+            lockfile_generation: 3,
+            nodes,
+            disclosure: OS_TRUST_DISCLOSURE.to_owned(),
+            preflight_errors: Vec::new(),
+        }
+    }
+
+    fn github(id: &str) -> PluginSummary {
+        plugin(id, true)
+    }
+
+    #[test]
+    fn resolving_needs_a_specifier_and_an_idle_screen() {
+        let mut panel = ready(vec![]);
+        panel.begin_resolve();
+        assert!(panel.take_requests().is_empty(), "nothing typed yet");
+        panel.set_spec("  owner/repo//tools/one@1.2.0 ".to_owned());
+        assert_eq!(panel.spec(), "owner/repo//tools/one@1.2.0");
+        panel.begin_resolve();
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Resolve {
+                spec: "owner/repo//tools/one@1.2.0".to_owned(),
+                update_all: false
+            }]
+        );
+        panel.begin_check_updates();
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Resolve {
+                spec: String::new(),
+                update_all: true
+            }]
+        );
+        panel.set_busy(true);
+        panel.begin_resolve();
+        panel.begin_check_updates();
+        assert!(
+            panel.take_requests().is_empty(),
+            "a busy screen takes no new work"
+        );
+    }
+
+    #[test]
+    fn the_approval_view_shows_digest_verification_disclosure_and_versions_without_claiming_a_signature(
+    ) {
+        let mut panel = ready(vec![]);
+        let mut updated = node("github.com/o/app", "1.1.0");
+        updated.is_update = true;
+        updated.previous_version = Some("1.0.0".to_owned());
+        updated.added_permissions = vec!["network:example.com".to_owned()];
+        let mut sandboxed = node("github.com/o/lib", "2.0.0");
+        sandboxed.runtime = PluginRuntimeKind::Luau;
+        sandboxed.os_trusted = false;
+        sandboxed.permissions.clear();
+        panel.show_plan(plan(vec![updated.clone(), sandboxed.clone()]));
+        let review = panel.plan().expect("a plan is waiting").clone();
+        assert!(
+            review.previewing,
+            "an update is checked against saved arrangements first"
+        );
+        assert!(!review.approvable());
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::PreviewPlan {
+                plan_id: "plan-1".to_owned(),
+                plugin_ids: vec!["github.com/o/app".to_owned()]
+            }]
+        );
+
+        assert_eq!(node_title(&updated), "Demo  1.0.0 -> 1.1.0");
+        assert_eq!(node_title(&sandboxed), "Demo  2.0.0");
+        let meta = node_meta(&updated);
+        assert!(meta.contains("github.com/o/app"), "{meta}");
+        assert!(
+            meta.contains("rust") && meta.contains("commit 0123456"),
+            "{meta}"
+        );
+        assert!(meta.contains("Digest verified"), "{meta}");
+        assert!(!meta.to_lowercase().contains("signed"), "{meta}");
+        assert!(meta.contains("your user privileges"), "{meta}");
+        assert!(!node_meta(&sandboxed).contains("user privileges"));
+        assert_eq!(
+            node_permissions(&updated),
+            "Permissions: network:example.com"
+        );
+        assert_eq!(node_permissions(&sandboxed), "Asks for no permissions.");
+        assert_eq!(
+            node_added_permissions(&updated),
+            "New in this update: network:example.com"
+        );
+        assert_eq!(node_added_permissions(&sandboxed), "");
+        assert_eq!(review.disclosure(), OS_TRUST_DISCLOSURE);
+        assert_eq!(
+            OS_TRUST_DISCLOSURE,
+            "Building and running native, Python or Go plugins executes their code with your user privileges."
+        );
+
+        panel.resolve_plan_preview(
+            "plan-1",
+            Some("2 saved arrangements (1 cameras) won't carry over".to_owned()),
+        );
+        let review = panel.plan().unwrap();
+        assert!(review.approvable());
+        assert_eq!(
+            review.loss(),
+            "2 saved arrangements (1 cameras) won't carry over. They stay saved and return if the change is undone."
+        );
+        assert!(review
+            .summary()
+            .starts_with("2 plugins to install or update (1 update)"));
+    }
+
+    #[test]
+    fn a_sandboxed_only_plan_carries_no_native_disclosure() {
+        let mut panel = ready(vec![]);
+        let mut lua = node("github.com/o/lua", "1.0.0");
+        lua.runtime = PluginRuntimeKind::Luau;
+        lua.os_trusted = false;
+        let mut response = plan(vec![lua]);
+        response.disclosure = String::new();
+        panel.show_plan(response);
+        let review = panel.plan().unwrap();
+        assert_eq!(review.disclosure(), "");
+        assert!(
+            review.approvable(),
+            "a fresh install has nothing to preview"
+        );
+        assert!(panel.take_requests().is_empty());
+    }
+
+    #[test]
+    fn preflight_errors_are_shown_and_block_approval() {
+        let mut panel = ready(vec![]);
+        let mut blocked = plan(vec![node("github.com/o/app", "1.0.0")]);
+        blocked.preflight_errors =
+            vec!["github.com/o/app needs `cargo` on PATH. Install Rust.".to_owned()];
+        panel.show_plan(blocked);
+        let review = panel.plan().unwrap();
+        assert!(!review.approvable());
+        assert!(review
+            .preflight()
+            .starts_with("Cannot install yet:\n- github.com/o/app needs `cargo`"));
+        panel.approve_plan();
+        assert!(panel.take_requests().is_empty());
+        assert!(panel.install().is_none());
+        panel.cancel_plan();
+        assert!(panel.plan().is_none());
+    }
+
+    #[test]
+    fn nothing_to_change_says_so_instead_of_asking_for_approval() {
+        let mut panel = ready(vec![]);
+        panel.show_plan(plan(Vec::new()));
+        assert!(panel.plan().is_none());
+        assert!(panel.status_line().ends_with("Everything is up to date."));
+    }
+
+    #[test]
+    fn approving_spends_the_plan_and_streams_progress_to_the_end() {
+        let mut panel = ready(vec![]);
+        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        panel.approve_plan();
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Install {
+                plan_id: "plan-1".to_owned()
+            }]
+        );
+        assert!(panel.plan().is_none());
+        assert!(panel.install().is_some_and(|install| !install.finished()));
+        panel.install_event(PluginInstallEvent::Progress {
+            plugin_id: Some("github.com/o/app".to_owned()),
+            message: "Fetching".to_owned(),
+        });
+        panel.install_event(PluginInstallEvent::Log {
+            plugin_id: "github.com/o/app".to_owned(),
+            line: "compiling".to_owned(),
+        });
+        panel.install_event(PluginInstallEvent::Heartbeat);
+        let shown = panel.install().unwrap().text();
+        assert!(shown.contains("github.com/o/app: Fetching"), "{shown}");
+        assert!(shown.contains("[github.com/o/app] compiling"), "{shown}");
+        assert!(shown.ends_with("Working..."), "{shown}");
+        panel.dismiss_install();
+        assert!(
+            panel.install().is_some(),
+            "an unfinished install stays on screen"
+        );
+
+        panel.install_event(PluginInstallEvent::Done {
+            plugins: vec![github("github.com/o/app")],
+        });
+        assert!(panel.install().unwrap().finished());
+        assert_eq!(panel.plugins().len(), 1);
+        assert!(panel.rollback_available(), "an install can be rolled back");
+        assert!(panel.take_projection_refresh());
+        assert_eq!(panel.take_requests(), vec![PluginsRequest::List]);
+        assert!(panel.status_line().ends_with("Plugins installed."));
+        panel.dismiss_install();
+        assert!(panel.install().is_none());
+    }
+
+    #[test]
+    fn a_failed_or_broken_install_says_what_happened() {
+        let mut panel = ready(vec![]);
+        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        panel.approve_plan();
+        panel.take_requests();
+        panel.install_event(PluginInstallEvent::Error {
+            message: "app 1.0.0 did not start".to_owned(),
+        });
+        let shown = panel.install().unwrap().text();
+        assert!(
+            shown.ends_with("Failed: app 1.0.0 did not start"),
+            "{shown}"
+        );
+        assert!(panel.status_line().contains("nothing was changed"));
+        panel.dismiss_install();
+
+        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        panel.approve_plan();
+        panel.take_requests();
+        panel.install_interrupted("connection reset");
+        assert!(panel
+            .install()
+            .unwrap()
+            .text()
+            .ends_with("Failed: connection reset"));
+        assert_eq!(panel.take_requests(), vec![PluginsRequest::List]);
+        // A stream that already ended is not overwritten.
+        panel.install_interrupted("again");
+        assert!(panel
+            .install()
+            .unwrap()
+            .text()
+            .ends_with("Failed: connection reset"));
+    }
+
+    #[test]
+    fn uninstall_is_offered_only_for_github_installs() {
+        let mut builtin = plugin("builtin:shapes", true);
+        builtin.builtin = true;
+        let mut panel = ready(vec![
+            builtin,
+            plugin("path:/plugins/one", true),
+            plugin("github.com/o/app", true),
+        ]);
+        panel.begin_uninstall(0);
+        panel.begin_uninstall(1);
+        assert!(panel.take_requests().is_empty());
+        panel.begin_uninstall(2);
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Preview {
+                plugin_id: "github.com/o/app".to_owned(),
+                op: PluginPreviewOp::Uninstall,
+            }]
+        );
+    }
+
+    #[test]
+    fn dependents_block_an_uninstall_with_a_notice_that_cannot_be_confirmed() {
+        let mut panel = ready(vec![plugin("github.com/o/dep", true)]);
+        panel.begin_uninstall(0);
+        panel.take_requests();
+        panel.resolve_uninstall(
+            "github.com/o/dep",
+            vec![
+                "github.com/o/app".to_owned(),
+                "github.com/o/other".to_owned(),
+            ],
+            None,
+        );
+        let pending = panel.pending_uninstall().unwrap();
+        assert!(pending.blocked());
+        let text = pending.text();
+        assert!(text.contains("cannot be uninstalled"), "{text}");
+        assert!(
+            text.contains("github.com/o/app, github.com/o/other"),
+            "{text}"
+        );
+        panel.confirm_pending();
+        assert!(
+            panel.take_requests().is_empty(),
+            "Confirm does nothing while blocked"
+        );
+        assert!(panel.pending_uninstall().is_some());
+        panel.cancel_pending();
+        assert!(panel.pending_uninstall().is_none());
+    }
+
+    #[test]
+    fn an_unblocked_uninstall_asks_first_and_names_stranded_arrangements() {
+        let mut panel = ready(vec![plugin("github.com/o/app", true)]);
+        panel.begin_uninstall(0);
+        panel.take_requests();
+        // A stale preview for another plugin is ignored.
+        panel.resolve_uninstall("github.com/o/other", Vec::new(), None);
+        assert!(panel.pending_uninstall().is_none());
+        panel.resolve_uninstall(
+            "github.com/o/app",
+            Vec::new(),
+            Some("1 saved arrangements (0 cameras) won't carry over".to_owned()),
+        );
+        let text = panel.pending_uninstall().unwrap().text();
+        assert!(text.starts_with("Uninstall github.com/o/app?"), "{text}");
+        assert!(
+            text.contains("1 saved arrangements (0 cameras) won't carry over"),
+            "{text}"
+        );
+        assert!(panel.take_requests().is_empty());
+        panel.confirm_pending();
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Uninstall {
+                plugin_id: "github.com/o/app".to_owned()
+            }]
+        );
+        panel.changed(list(vec![]), "Uninstalled github.com/o/app.");
+        assert!(panel.pending_uninstall().is_none());
+    }
+
+    #[test]
+    fn rollback_needs_something_to_roll_back_to_and_a_confirmation() {
+        let mut panel = ready(vec![plugin("github.com/o/app", true)]);
+        panel.begin_rollback();
+        assert!(panel.take_requests().is_empty(), "nothing to roll back to");
+        panel.show_list(PluginsListResponse {
+            plugins: vec![plugin("github.com/o/app", true)],
+            rollback_available: true,
+        });
+        panel.begin_rollback();
+        assert_eq!(panel.take_requests(), vec![PluginsRequest::PreviewRollback]);
+        panel.resolve_rollback_preview(Some(
+            "1 saved arrangements (0 cameras) won't carry over".to_owned(),
+        ));
+        let text = panel.pending_rollback().unwrap().text();
+        assert!(
+            text.starts_with("Roll back to the previous plugin set?"),
+            "{text}"
+        );
+        assert!(text.contains("won't carry over"), "{text}");
+        assert!(panel.take_requests().is_empty());
+        panel.cancel_rollback();
+        assert!(panel.pending_rollback().is_none());
+
+        panel.begin_rollback();
+        panel.take_requests();
+        panel.resolve_rollback_preview(None);
+        panel.confirm_rollback();
+        assert_eq!(panel.take_requests(), vec![PluginsRequest::Rollback]);
+        panel.changed(list(vec![]), "Rolled back to the previous plugin set.");
+        assert!(panel.pending_rollback().is_none());
+        assert!(panel.take_projection_refresh());
     }
 }

@@ -11,9 +11,10 @@ use bevy::{
     prelude::*,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
-use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use spatial_api::{
-    PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse, PluginsListResponse,
+    PluginInstallEvent, PluginInstallRequest, PluginPreviewOp, PluginPreviewRequest,
+    PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
     SpatialApiClient,
 };
 use spatial_viewer_ui::{PluginsPanel, PluginsRequest};
@@ -27,9 +28,19 @@ enum Outcome {
     List(Result<PluginsListResponse, String>),
     Preview {
         plugin_id: String,
-        enable: bool,
+        op: PluginPreviewOp,
         result: Result<PluginPreviewResponse, String>,
     },
+    PlanPreview {
+        plan_id: String,
+        result: Result<PluginPreviewResponse, String>,
+    },
+    RollbackPreview(Result<PluginPreviewResponse, String>),
+    Resolved(Result<PluginResolveResponse, String>),
+    /// One event of a streamed install.
+    Install(PluginInstallEvent),
+    /// The install stream ended, with how.
+    InstallEnded(Result<(), String>),
     Changed {
         message: String,
         result: Result<PluginsListResponse, String>,
@@ -67,8 +78,11 @@ fn reached_plugins(preview: &PluginPreviewResponse) -> Vec<String> {
     reached
 }
 
-fn run(client: SpatialApiClient, request: PluginsRequest) -> Outcome {
-    match request {
+/// Runs `request` against the host, handing each outcome to `emit`; a request
+/// gives one outcome, an install gives one per event and then its end.
+/// `emit` returning `false` stops an install.
+fn run(client: SpatialApiClient, request: PluginsRequest, emit: &mut dyn FnMut(Outcome) -> bool) {
+    let outcome = match request {
         PluginsRequest::List => Outcome::List(client.list_plugins()),
         PluginsRequest::Preview { plugin_id, op } => {
             let result = client.preview_plugins(&PluginPreviewRequest {
@@ -78,10 +92,45 @@ fn run(client: SpatialApiClient, request: PluginsRequest) -> Outcome {
             });
             Outcome::Preview {
                 plugin_id,
-                enable: op == PluginPreviewOp::Enable,
+                op,
                 result,
             }
         }
+        PluginsRequest::PreviewPlan {
+            plan_id,
+            plugin_ids,
+        } => Outcome::PlanPreview {
+            result: client.preview_plugins(&PluginPreviewRequest {
+                op: PluginPreviewOp::Update,
+                plugin_ids,
+                plan_id: Some(plan_id.clone()),
+            }),
+            plan_id,
+        },
+        PluginsRequest::PreviewRollback => {
+            Outcome::RollbackPreview(client.preview_plugins(&PluginPreviewRequest {
+                op: PluginPreviewOp::Rollback,
+                plugin_ids: Vec::new(),
+                plan_id: None,
+            }))
+        }
+        PluginsRequest::Resolve { spec, update_all } => {
+            Outcome::Resolved(client.resolve_plugin(&PluginResolveRequest { spec, update_all }))
+        }
+        PluginsRequest::Install { plan_id } => {
+            let result = client.install_plugin_stream(&PluginInstallRequest { plan_id }, |event| {
+                emit(Outcome::Install(event))
+            });
+            Outcome::InstallEnded(result)
+        }
+        PluginsRequest::Uninstall { plugin_id } => Outcome::Changed {
+            message: format!("Uninstalled {plugin_id}."),
+            result: client.uninstall_plugin(&plugin_id, false),
+        },
+        PluginsRequest::Rollback => Outcome::Changed {
+            message: "Rolled back to the previous plugin set.".to_owned(),
+            result: client.rollback_plugins(),
+        },
         PluginsRequest::Enable { plugin_id } => Outcome::Changed {
             message: format!("Enabled {plugin_id}."),
             result: client.enable_plugin(&plugin_id),
@@ -102,7 +151,8 @@ fn run(client: SpatialApiClient, request: PluginsRequest) -> Outcome {
             result: client.plugin_logs(&plugin_id).map(|logs| logs.lines),
             plugin_id,
         },
-    }
+    };
+    emit(outcome);
 }
 
 fn is_quiet(request: &PluginsRequest) -> bool {
@@ -134,18 +184,39 @@ pub(crate) fn drive_plugins(
         }
     }
 
+    let mut outcomes = Vec::new();
+    let mut ended = false;
+    let mut disconnected = false;
     if let Some(flight) = &task.in_flight {
-        match flight.outcome.try_recv() {
-            Ok(outcome) => {
-                task.in_flight = None;
-                apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                task.in_flight = None;
-                panel.fail("The plugin request ended unexpectedly.");
+        loop {
+            match flight.outcome.try_recv() {
+                Ok(outcome) => {
+                    // Install events stream in; anything else is the answer.
+                    let last = !matches!(outcome, Outcome::Install(_));
+                    outcomes.push(outcome);
+                    if last {
+                        ended = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    ended = true;
+                    disconnected = true;
+                    break;
+                }
             }
         }
+    }
+    if ended {
+        task.in_flight = None;
+    }
+    for outcome in outcomes {
+        apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome);
+    }
+    if disconnected {
+        panel.fail("The plugin request ended unexpectedly.");
+        panel.install_interrupted("The plugin request ended unexpectedly.");
     }
 
     if task.in_flight.is_none() {
@@ -153,12 +224,16 @@ pub(crate) fn drive_plugins(
             let quiet = is_quiet(&request);
             let client = scene.client.clone();
             let wake = proxy.map(|proxy| (**proxy).clone());
-            let (send, outcome) = bounded(1);
+            let (send, outcome) = unbounded();
             std::thread::spawn(move || {
-                let _ = send.send(run(client, request));
-                if let Some(wake) = wake {
-                    let _ = wake.send_event(WinitUserEvent::WakeUp);
-                }
+                let tell = |outcome| {
+                    let delivered = send.send(outcome).is_ok();
+                    if let Some(wake) = &wake {
+                        let _ = wake.send_event(WinitUserEvent::WakeUp);
+                    }
+                    delivered
+                };
+                run(client, request, &mut { tell });
             });
             task.in_flight = Some(InFlight { outcome, quiet });
         }
@@ -178,16 +253,53 @@ fn apply_outcome(
         Outcome::List(Err(error)) => panel.fail(error),
         Outcome::Preview {
             plugin_id,
-            enable,
+            op: PluginPreviewOp::Uninstall,
+            result: Ok(preview),
+        } => {
+            let loss = arrangements.arrangement_loss(&preview);
+            panel.resolve_uninstall(&plugin_id, preview.blocked_by_dependents, loss.message());
+        }
+        Outcome::Preview {
+            plugin_id,
+            op,
             result: Ok(preview),
         } => {
             let loss = arrangements.arrangement_loss(&preview);
             panel.resolve_preview(
                 &plugin_id,
-                enable,
+                op == PluginPreviewOp::Enable,
                 reached_plugins(&preview),
                 loss.message(),
             );
+        }
+        Outcome::PlanPreview {
+            plan_id,
+            result: Ok(preview),
+        } => {
+            let loss = arrangements.arrangement_loss(&preview);
+            panel.resolve_plan_preview(&plan_id, loss.message());
+        }
+        Outcome::PlanPreview {
+            plan_id,
+            result: Err(error),
+        } => panel.resolve_plan_preview(
+            &plan_id,
+            Some(format!("Could not check saved arrangements ({error})")),
+        ),
+        Outcome::RollbackPreview(Ok(preview)) => {
+            let loss = arrangements.arrangement_loss(&preview);
+            panel.resolve_rollback_preview(loss.message());
+        }
+        Outcome::RollbackPreview(Err(error)) => {
+            panel.fail(format!("Could not check the rollback: {error}"));
+        }
+        Outcome::Resolved(Ok(plan)) => panel.show_plan(plan),
+        Outcome::Resolved(Err(error)) => panel.fail(error),
+        Outcome::Install(event) => panel.install_event(event),
+        Outcome::InstallEnded(Ok(())) => {}
+        Outcome::InstallEnded(Err(error)) => {
+            panel.install_interrupted(error.clone());
+            panel.fail(error);
         }
         Outcome::Preview {
             plugin_id,
@@ -304,7 +416,7 @@ mod tests {
             None,
             Outcome::Preview {
                 plugin_id: "embeddings".to_owned(),
-                enable: false,
+                op: PluginPreviewOp::Disable,
                 result: Ok(preview),
             },
         );
@@ -329,7 +441,7 @@ mod tests {
             None,
             Outcome::Preview {
                 plugin_id: "a".to_owned(),
-                enable: true,
+                op: PluginPreviewOp::Enable,
                 result: Ok(PluginPreviewResponse::default()),
             },
         );
@@ -387,9 +499,11 @@ mod tests {
             )
             .unwrap();
         });
-        let (send, outcome) = bounded(1);
+        let (send, outcome) = unbounded();
         std::thread::spawn(move || {
-            let _ = send.send(run(client, PluginsRequest::List));
+            run(client, PluginsRequest::List, &mut |outcome| {
+                send.send(outcome).is_ok()
+            });
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let outcome = loop {
@@ -403,5 +517,226 @@ mod tests {
         };
         assert!(matches!(outcome, Outcome::List(Ok(list)) if list.plugins.is_empty()));
         server.join().unwrap();
+    }
+
+    fn github_summary(id: &str) -> PluginSummary {
+        PluginSummary {
+            builtin: false,
+            ..summary(id, true)
+        }
+    }
+
+    #[test]
+    fn a_resolved_plan_waits_for_approval_and_an_update_preview_gates_it() {
+        let arrangements = ArrangementStore::in_memory();
+        let mut panel = ready_panel(vec![github_summary("github.com/o/app")]);
+        let node = spatial_api::PluginInstallPlanNode {
+            id: "github.com/o/app".to_owned(),
+            alias: "app".to_owned(),
+            name: "App".to_owned(),
+            version: "1.1.0".to_owned(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Rust,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "cargo build --release --locked".to_owned(),
+            permissions: vec!["network:example.com".to_owned()],
+            added_permissions: vec!["network:example.com".to_owned()],
+            os_trusted: true,
+            digest_verified: true,
+            is_update: true,
+            previous_version: Some("1.0.0".to_owned()),
+        };
+        apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::Resolved(Ok(spatial_api::PluginResolveResponse {
+                plan_id: "plan-1".to_owned(),
+                lockfile_generation: 1,
+                nodes: vec![node],
+                disclosure: String::new(),
+                preflight_errors: Vec::new(),
+            })),
+        );
+        assert!(!panel.plan().unwrap().approvable());
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::PreviewPlan {
+                plan_id: "plan-1".to_owned(),
+                plugin_ids: vec!["github.com/o/app".to_owned()],
+            }]
+        );
+        apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::PlanPreview {
+                plan_id: "plan-1".to_owned(),
+                result: Ok(PluginPreviewResponse::default()),
+            },
+        );
+        assert!(panel.plan().unwrap().approvable());
+        // A preview that cannot be had still lets the user decide, informed.
+        let mut other = ready_panel(vec![]);
+        other.set_spec("o/app".to_owned());
+        other.begin_resolve();
+        assert!(matches!(
+            other.take_requests().as_slice(),
+            [PluginsRequest::Resolve {
+                update_all: false,
+                ..
+            }]
+        ));
+        apply_outcome(
+            &mut other,
+            &arrangements,
+            None,
+            Outcome::Resolved(Err("repository not found".to_owned())),
+        );
+        assert!(other.status_line().ends_with("repository not found"));
+    }
+
+    #[test]
+    fn an_uninstall_preview_with_dependents_blocks_and_one_without_asks() {
+        let arrangements = ArrangementStore::in_memory();
+        let mut panel = ready_panel(vec![github_summary("github.com/o/dep")]);
+        panel.begin_uninstall(0);
+        panel.take_requests();
+        apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::Preview {
+                plugin_id: "github.com/o/dep".to_owned(),
+                op: PluginPreviewOp::Uninstall,
+                result: Ok(PluginPreviewResponse {
+                    blocked_by_dependents: vec!["github.com/o/app".to_owned()],
+                    ..Default::default()
+                }),
+            },
+        );
+        assert!(panel.pending_uninstall().unwrap().blocked());
+        panel.cancel_pending();
+        panel.begin_uninstall(0);
+        panel.take_requests();
+        apply_outcome(
+            &mut panel,
+            &arrangements,
+            None,
+            Outcome::Preview {
+                plugin_id: "github.com/o/dep".to_owned(),
+                op: PluginPreviewOp::Uninstall,
+                result: Ok(PluginPreviewResponse::default()),
+            },
+        );
+        assert!(!panel.pending_uninstall().unwrap().blocked());
+        panel.confirm_pending();
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Uninstall {
+                plugin_id: "github.com/o/dep".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_install_streams_its_events_to_the_screen_without_waiting_for_the_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_token("launch-token");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            assert_eq!(String::from_utf8(body).unwrap(), r#"{"plan_id":"plan-1"}"#);
+            let events = concat!(
+                "{\"kind\":\"progress\",\"message\":\"Fetching\"}\n",
+                "{\"kind\":\"heartbeat\"}\n",
+                "{\"kind\":\"done\",\"plugins\":[]}\n",
+            );
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{events}",
+                events.len()
+            )
+            .unwrap();
+        });
+        let mut outcomes = Vec::new();
+        run(
+            client,
+            PluginsRequest::Install {
+                plan_id: "plan-1".to_owned(),
+            },
+            &mut |outcome| {
+                outcomes.push(outcome);
+                true
+            },
+        );
+        server.join().unwrap();
+        assert!(matches!(
+            outcomes[0],
+            Outcome::Install(PluginInstallEvent::Progress { .. })
+        ));
+        assert!(matches!(
+            outcomes[1],
+            Outcome::Install(PluginInstallEvent::Heartbeat)
+        ));
+        assert!(matches!(
+            outcomes[2],
+            Outcome::Install(PluginInstallEvent::Done { .. })
+        ));
+        assert!(matches!(
+            outcomes.last(),
+            Some(Outcome::InstallEnded(Ok(())))
+        ));
+
+        // The screen follows the same events.
+        let arrangements = ArrangementStore::in_memory();
+        let mut panel = ready_panel(vec![]);
+        let node = spatial_api::PluginInstallPlanNode {
+            id: "github.com/o/app".to_owned(),
+            alias: "app".to_owned(),
+            name: "App".to_owned(),
+            version: "1.0.0".to_owned(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Luau,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "none".to_owned(),
+            permissions: Vec::new(),
+            added_permissions: Vec::new(),
+            os_trusted: false,
+            digest_verified: true,
+            is_update: false,
+            previous_version: None,
+        };
+        panel.show_plan(spatial_api::PluginResolveResponse {
+            plan_id: "plan-1".to_owned(),
+            lockfile_generation: 0,
+            nodes: vec![node],
+            disclosure: String::new(),
+            preflight_errors: Vec::new(),
+        });
+        panel.approve_plan();
+        for outcome in outcomes {
+            apply_outcome(&mut panel, &arrangements, None, outcome);
+        }
+        assert!(panel.install().unwrap().finished());
+        assert!(panel.status_line().ends_with("Plugins installed."));
     }
 }
