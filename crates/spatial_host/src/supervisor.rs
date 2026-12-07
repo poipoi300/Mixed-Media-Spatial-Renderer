@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,14 +19,12 @@ use spatial_api::{
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
-    ActionCancelParams, ActionExecuteParams, ActionStateParams, CancelParams, ContentStamp,
-    FrameKind, ItemKey, MemoryReservation, PluginActivityNotice, PluginConfigureParams,
-    PluginHealthResult, PluginHelloParams, PluginHelloResult, PluginsLockfile, RpcError, RpcId,
-    RpcMessage, RpcNotification, RpcRequest, RpcResponse, SourceIngestParams,
-    SourceItemsBatchParams, PROTOCOL_VERSION,
+    CancelParams, ContentStamp, FrameKind, MemoryReservation, PluginActivityNotice,
+    PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult,
+    PluginsLockfile, RpcError, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+    SourceIngestParams, SourceItemsBatchParams, PROTOCOL_VERSION,
 };
 
-use crate::action_jobs::ActionJobs;
 use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
@@ -106,8 +104,10 @@ pub enum Event {
 pub enum Failure {
     Crashed { attributed: bool, reason: String },
     Unavailable(String),
+    NotEnabled(String),
     Rejected(String),
     MethodNotFound(String),
+    TimedOut,
     Cancelled,
 }
 
@@ -116,8 +116,10 @@ impl fmt::Display for Failure {
         match self {
             Self::Crashed { reason, .. }
             | Self::Unavailable(reason)
+            | Self::NotEnabled(reason)
             | Self::Rejected(reason)
             | Self::MethodNotFound(reason) => f.write_str(reason),
+            Self::TimedOut => f.write_str("Plugin request timed out"),
             Self::Cancelled => f.write_str("Plugin request cancelled"),
         }
     }
@@ -150,10 +152,10 @@ impl PendingCall {
     }
 
     pub fn wait<T: DeserializeOwned>(mut self, timeout: Duration) -> Result<T> {
-        let result = self
-            .rx
-            .recv_timeout(timeout)
-            .context("Plugin request timed out")?;
+        let result = self.rx.recv_timeout(timeout).map_err(|error| match error {
+            RecvTimeoutError::Timeout => Failure::TimedOut,
+            RecvTimeoutError::Disconnected => Failure::Unavailable("Supervisor stopped".into()),
+        })?;
         self.settled = true;
         Ok(decode(result?)?)
     }
@@ -194,8 +196,6 @@ enum Admin {
     List,
     Preview(PluginPreviewRequest, Option<PluginsLockfile>),
     Reconcile(PluginsLockfile, bool, BTreeSet<String>),
-    ActionRunning(String, String, Vec<ItemKey>),
-    ActionOwner(String),
     Enable(String, bool, bool),
     Restart(String),
     Config(String, ControlValues),
@@ -210,7 +210,6 @@ enum Command {
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
     Call(String, Call),
-    CallRunning(String, Call),
     Notify(String, RpcNotification),
     Cancel(String, u64),
     ListenSource(String, u64, u64),
@@ -239,14 +238,7 @@ enum Reply {
     Health,
 }
 
-enum ActionCall {
-    Execute(ActionExecuteParams),
-    State(Vec<String>),
-    Cancel(String),
-}
-
 struct InFlight {
-    action: Option<ActionCall>,
     reply: Reply,
     method: String,
     grants: Vec<ReadGrant>,
@@ -286,7 +278,6 @@ struct SourceListener {
 
 struct Actor {
     registry: Registry,
-    jobs: ActionJobs,
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, SyncSender<Event>>,
     sources: BTreeMap<u64, SourceListener>,
@@ -319,7 +310,7 @@ impl Supervisor {
         self.handle
             .tx
             .send(command)
-            .map_err(|_| anyhow!("Supervisor stopped"))
+            .map_err(|_| Failure::Unavailable("Supervisor stopped".into()).into())
     }
 
     pub fn plugins(&self) -> Result<Vec<Plugin>> {
@@ -362,18 +353,6 @@ impl Supervisor {
             rollback_ids,
         ))?;
         Ok(())
-    }
-
-    pub(crate) fn action_running(&self, id: &str, action: &str, items: &[ItemKey]) -> Result<bool> {
-        self.admin(Admin::ActionRunning(
-            id.into(),
-            action.into(),
-            items.to_vec(),
-        ))
-    }
-
-    pub(crate) fn action_owner(&self, job: &str) -> Result<String> {
-        self.admin(Admin::ActionOwner(job.into()))
     }
 
     pub fn set_enabled(
@@ -457,36 +436,6 @@ impl Supervisor {
         params: &impl Serialize,
         options: CallOptions,
     ) -> Result<PendingCall> {
-        self.call_mode(plugin, method, params, options, false)
-    }
-
-    pub(crate) fn call_running(
-        &self,
-        plugin: &str,
-        method: &str,
-        params: &impl Serialize,
-        timeout: Duration,
-    ) -> Result<PendingCall> {
-        self.call_mode(
-            plugin,
-            method,
-            params,
-            CallOptions {
-                timeout,
-                ..Default::default()
-            },
-            true,
-        )
-    }
-
-    fn call_mode(
-        &self,
-        plugin: &str,
-        method: &str,
-        params: &impl Serialize,
-        options: CallOptions,
-        require_ready: bool,
-    ) -> Result<PendingCall> {
         let id = self.id();
         let (tx, rx) = mpsc::channel();
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -500,11 +449,7 @@ impl Supervisor {
             reply: Reply::User(tx),
             abandoned: abandoned.clone(),
         };
-        self.send(if require_ready {
-            Command::CallRunning(plugin.into(), call)
-        } else {
-            Command::Call(plugin.into(), call)
-        })?;
+        self.send(Command::Call(plugin.into(), call))?;
         Ok(PendingCall {
             id,
             plugin: plugin.into(),
@@ -552,7 +497,6 @@ impl Actor {
                 })
                 .collect(),
             registry,
-            jobs: ActionJobs::default(),
             listeners: BTreeMap::new(),
             sources: BTreeMap::new(),
             activities: BTreeMap::new(),
@@ -600,29 +544,6 @@ impl Actor {
                 let _ = reply.send(self.admin(op));
             }
             Command::Call(id, call) => self.queue(&id, call),
-            Command::CallRunning(id, call) => {
-                if !self.active(&id).is_some_and(|active| active.ready)
-                    || self.registry.plugins[&id].status != PluginStatus::Running
-                {
-                    report(
-                        call.reply,
-                        Err(Failure::Unavailable(format!("Plugin {id} is unavailable"))),
-                    );
-                } else if self
-                    .active(&id)
-                    .is_some_and(|active| active.in_flight.len() >= MAX_IN_FLIGHT)
-                {
-                    report(
-                        call.reply,
-                        Err(Failure::Rejected("Plugin IPC is busy".into())),
-                    );
-                } else if let Some(call) = self.send_call(&id, call) {
-                    report(
-                        call.reply,
-                        Err(Failure::Rejected("Plugin IPC is busy".into())),
-                    );
-                }
-            }
             Command::Notify(id, note) => {
                 let _ = self.packet(&id, RpcMessage::Notification(note), 0, Vec::new());
             }
@@ -701,10 +622,6 @@ impl Actor {
                         .installed_change(&lock, rollback_available, rollback_ids)?;
                 self.apply(change)?;
             }
-            Admin::ActionRunning(id, action, items) => {
-                return Ok(json!(self.jobs.is_running(&id, &action, &items)));
-            }
-            Admin::ActionOwner(job) => return Ok(json!(self.jobs.owner(&job)?)),
             Admin::Enable(id, enabled, cascade) => {
                 for affected in self.registry.enabled(&id, enabled, cascade)? {
                     if enabled {
@@ -747,7 +664,7 @@ impl Actor {
         Ok(serde_json::to_value(self.registry.list())?)
     }
 
-    fn apply(&mut self, change: PluginChange) -> Result<()> {
+    fn apply(&mut self, mut change: PluginChange) -> Result<()> {
         let leaving: Vec<String> = change
             .removes
             .iter()
@@ -776,7 +693,7 @@ impl Actor {
                 worker.crashes.clear();
             }
         }
-        self.registry.apply(&change)?;
+        self.registry.apply(&mut change)?;
         for id in &change.removes {
             self.workers.remove(id);
             self.activities.remove(id);
@@ -938,7 +855,6 @@ impl Actor {
 
     fn reset(&mut self, id: &str, reason: &str, crashed: bool) {
         self.log(id, reason.to_owned());
-        self.jobs.reset(id);
         self.sources.retain(|_, source| source.plugin_id != id);
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         let worker = self.workers.get_mut(id).expect("known worker");
@@ -1022,20 +938,30 @@ impl Actor {
     }
 
     fn queue(&mut self, id: &str, call: Call) {
-        let worker = self.workers.get_mut(id);
-        let plugin = self.registry.plugins.get(id);
-        match (worker, plugin) {
-            (Some(worker), Some(plugin))
-                if plugin.enabled && worker.waiting.len() < MAX_QUEUED_CALLS =>
-            {
-                worker.waiting.push_back(call);
-                self.pump(id);
-            }
-            _ => report(
+        if !self
+            .registry
+            .plugins
+            .get(id)
+            .is_some_and(|plugin| plugin.enabled)
+        {
+            report(
                 call.reply,
-                Err(Failure::Unavailable(format!("Plugin {id} is unavailable"))),
-            ),
+                Err(Failure::NotEnabled(format!(
+                    "Plugin {id} is unknown or disabled"
+                ))),
+            );
+            return;
         }
+        let worker = self.workers.get_mut(id).expect("known worker");
+        if worker.waiting.len() >= MAX_QUEUED_CALLS {
+            report(
+                call.reply,
+                Err(Failure::Unavailable("Plugin IPC queue is full".into())),
+            );
+            return;
+        }
+        worker.waiting.push_back(call);
+        self.pump(id);
     }
 
     fn pump(&mut self, id: &str) {
@@ -1091,13 +1017,6 @@ impl Actor {
         if call.abandoned.load(Ordering::Acquire) {
             return None;
         }
-        let action = match self.prepare_action(id, &mut call) {
-            Ok(action) => action,
-            Err(error) => {
-                report(call.reply, Err(Failure::Rejected(error.to_string())));
-                return None;
-            }
-        };
         let ingest = (call.method == SOURCE_INGEST)
             .then(|| serde_json::from_value::<SourceIngestParams>(call.params.clone()).ok())
             .flatten();
@@ -1143,7 +1062,6 @@ impl Actor {
             active.in_flight.insert(
                 call.id,
                 InFlight {
-                    action,
                     reply: call.reply,
                     method: call.method,
                     grants: call.grants,
@@ -1154,31 +1072,6 @@ impl Actor {
             );
         }
         None
-    }
-
-    fn prepare_action(&self, id: &str, call: &mut Call) -> Result<Option<ActionCall>> {
-        match call.method.as_str() {
-            ACTION_EXECUTE => {
-                let mut params: ActionExecuteParams = serde_json::from_value(call.params.clone())?;
-                self.jobs.prepare(id, &mut params)?;
-                call.params = serde_json::to_value(&params)?;
-                Ok(Some(ActionCall::Execute(params)))
-            }
-            ACTION_STATE => {
-                let params: ActionStateParams = serde_json::from_value(call.params.clone())?;
-                Ok(Some(ActionCall::State(
-                    self.jobs.for_item(id, &params.item_key),
-                )))
-            }
-            ACTION_CANCEL => {
-                let params: ActionCancelParams = serde_json::from_value(call.params.clone())?;
-                if !self.jobs.contains(id, &params.job_id) {
-                    bail!("Unknown action job");
-                }
-                Ok(Some(ActionCall::Cancel(params.job_id)))
-            }
-            _ => Ok(None),
-        }
     }
 
     fn writer(&mut self, id: &str) -> Option<&SyncSender<Packet>> {
@@ -1350,25 +1243,7 @@ impl Actor {
                         Ok(_) => {}
                         Err(error) => self.log(id, error.to_string()),
                     },
-                    reply => {
-                        let result = result.and_then(|value| {
-                            match call.action {
-                                Some(ActionCall::Execute(params)) => {
-                                    return self
-                                        .jobs
-                                        .execution(id, params, value)
-                                        .map_err(|error| Failure::Rejected(error.to_string()));
-                                }
-                                Some(ActionCall::State(observed)) => {
-                                    self.jobs.state(id, &observed, &value)
-                                }
-                                Some(ActionCall::Cancel(job)) => self.jobs.remove(id, &job),
-                                None => {}
-                            }
-                            Ok(value)
-                        });
-                        report(reply, result);
-                    }
+                    reply => report(reply, result),
                 }
                 self.pump(id);
             }
@@ -1711,21 +1586,5 @@ mod tests {
         assert_eq!(request(packets.try_recv().unwrap()).id, RpcId::Number(4));
         assert!(packets.try_recv().is_err());
         assert_eq!(actor.workers[ID].waiting[0].id, 2);
-    }
-
-    #[test]
-    fn a_worker_reset_forgets_its_action_jobs_only() {
-        let (_scratch, mut actor) = actor();
-        for (plugin, job) in [(ID, "J1"), ("builtin:other", "J2")] {
-            let params =
-                serde_json::from_value(json!({"action_id": "save", "job_id": job})).unwrap();
-            actor
-                .jobs
-                .execution(plugin, params, json!({"state": {"status": "running"}}))
-                .unwrap();
-        }
-        actor.admin(Admin::Restart(ID.into())).unwrap();
-        assert!(actor.jobs.owner("J1").is_err());
-        assert_eq!(actor.jobs.owner("J2").unwrap(), "builtin:other");
     }
 }

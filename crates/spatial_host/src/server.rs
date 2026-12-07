@@ -14,24 +14,24 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionExecuteRequest, ActionExecuteResponse,
-    ActionJobStatus, ActionTargetScope, HealthResponse, MediaDownload, MediaDownloadRequest,
-    MediaInput, MediaStream, MediaStreamRequest, PluginConfigRequest, PluginInstallEvent,
-    PluginInstallRequest, PluginMutateRequest, PluginPreviewRequest, PluginResolveRequest,
-    ProjectionRequest, SourceSchema, SourceValidateRequest, SourcesSchemasResponse, TypedEffect,
-    ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
-    CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
-    CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1,
-    CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ,
-    CAPABILITY_VIEW_KEY,
+    ActionJobStatus, ActionTargetScope, HealthResponse, LegacyAxesRequest, LegacyAxesResponse,
+    MediaDownload, MediaDownloadRequest, MediaInput, MediaStream, MediaStreamRequest,
+    PluginConfigRequest, PluginInstallEvent, PluginInstallRequest, PluginMutateRequest,
+    PluginPreviewRequest, PluginResolveRequest, ProjectionRequest, SourceSchema,
+    SourceValidateRequest, SourcesSchemasResponse, TypedEffect, ViewportRequest, AUTH_TOKEN_HEADER,
+    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
+    CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
+    CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
-    ActionCancelParams, ActionExecuteParams, ActionListResult, ActionStateParams, ItemKey,
-    MediaDownloadParams, MediaResolveStreamParams, SourceValidateParams, SourceValidateResult,
+    ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
+    ActionStateParams, ItemKey, MediaDownloadParams, MediaResolveStreamParams,
+    SourceValidateParams, SourceValidateResult,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::action_jobs::ActionExecution;
 use crate::core_builtin::{self, LOCAL_FS};
 use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
 use crate::session::{self, MediaTarget, SessionExpired, Sessions};
@@ -39,6 +39,7 @@ use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(20);
+const LEGACY_AXES_DEADLINE: Duration = Duration::from_secs(60);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITIES: &[&str] = &[
@@ -208,30 +209,24 @@ impl Host {
                 }
             }
             (Method::Post, ["plugins", id, "legacy-axes"]) => {
-                let body: serde_json::Map<String, Value> = read_body(request)?;
+                let body: LegacyAxesRequest = read_body(request)?;
+                let id = decode_segment(id)?;
                 let result = self
                     .supervisor
-                    .call_running(
-                        &decode_segment(id)?,
-                        "plugin.legacy_axes",
-                        &body,
-                        RPC_DEADLINE,
-                    )?
-                    .wait(RPC_DEADLINE);
+                    .call(&id, PLUGIN_LEGACY_AXES, &body, LEGACY_AXES_DEADLINE)
+                    .and_then(|call| call.wait::<LegacyAxesResponse>(LEGACY_AXES_DEADLINE));
                 match result {
-                    Ok(result) => result,
-                    Err(failure) => match failure.downcast_ref::<Failure>() {
-                        Some(
-                            Failure::Unavailable(message)
-                            | Failure::Crashed {
-                                reason: message, ..
-                            },
-                        ) => {
-                            return Ok((404, error(message)));
-                        }
-                        Some(Failure::MethodNotFound(message)) => return Ok((501, error(message))),
-                        _ => return Err(failure),
-                    },
+                    Ok(result) => json!(result),
+                    Err(failure) => {
+                        let status = match failure.downcast_ref::<Failure>() {
+                            Some(Failure::NotEnabled(_)) => 404,
+                            Some(Failure::MethodNotFound(_)) => 501,
+                            Some(Failure::Unavailable(_) | Failure::Crashed { .. }) => 503,
+                            Some(Failure::TimedOut | Failure::Cancelled) => 504,
+                            _ => return Err(failure),
+                        };
+                        return Ok((status, error(&failure.to_string())));
+                    }
                 }
             }
             (Method::Post, ["plugins", id, "uninstall"]) => {
@@ -449,6 +444,10 @@ impl Host {
         let item = key
             .map(|key| self.sessions.item(key).context("Unknown item"))
             .transpose()?;
+        let applicable = |action: &ActionDescriptor| {
+            item.as_ref()
+                .is_none_or(|item| action.when.evaluate(&item.caps, &item.cap_table))
+        };
         let deadline = InstantDeadline::new();
         let mut actions = Vec::new();
         let mut calls = Vec::new();
@@ -472,10 +471,12 @@ impl Host {
                 listed.map_or_else(|_| manifest_actions(&plugin), |result| result.actions);
             for action in &mut listed {
                 action.plugin_id = id.clone();
-                action.id = qualify_action(&plugin, &action.id);
+                action.id = qualify_id(&plugin, &action.id);
+                action.state_authoritative = false;
+                action.job_state = None;
             }
+            listed.retain(applicable);
             if let Some(item) = &item {
-                listed.retain(|action| action.when.evaluate(&item.caps, &item.cap_table));
                 if listed.iter().any(|action| action.dynamic_state) {
                     let local_key = item
                         .origins
@@ -501,18 +502,20 @@ impl Host {
             if let Ok(state) =
                 state.and_then(|call| call.wait::<ActionListResult>(deadline.remaining()))
             {
-                for action in &mut listed {
-                    if let Some(update) = state
-                        .actions
-                        .iter()
-                        .find(|update| qualify_action(&plugin, &update.id) == action.id)
-                    {
+                for update in state.actions {
+                    let id = qualify_id(&plugin, &update.id);
+                    if let Some(action) = listed.iter_mut().find(|action| action.id == id) {
+                        action.label = update.label;
                         action.disabled = update.disabled;
-                        action.value = update.value.clone();
+                        action.value = update.value;
+                        action.job_state = update.job_state;
+                        action.state_authoritative = true;
                     }
                 }
+                actions.extend(listed);
+            } else {
+                actions.extend(manifest_actions(&plugin).into_iter().filter(applicable));
             }
-            actions.extend(listed);
         }
         Ok(ActionCatalogResponse { actions })
     }
@@ -555,17 +558,23 @@ impl Host {
                     .unwrap_or(ItemKey::parse(key.clone())?))
             })
             .collect::<Result<Vec<_>>>()?;
-        if action.disabled && !self.supervisor.action_running(&id, action_id, &item_keys)? {
+        if action.disabled
+            && !action
+                .job_state
+                .as_ref()
+                .is_some_and(|state| state.status == ActionJobStatus::Running)
+        {
             bail!("Action is unavailable");
         }
-        let ActionExecution { mut result, job_id } = self
+        let requested_job_id = crate::token()?;
+        let mut result: ActionExecuteResult = self
             .supervisor
             .call(
                 &id,
                 ACTION_EXECUTE,
                 &ActionExecuteParams {
                     action_id: action_id.into(),
-                    job_id: String::new(),
+                    job_id: requested_job_id.clone(),
                     item_keys,
                     current_entries: request.current_entries,
                     download_directory: request.download_directory,
@@ -574,6 +583,24 @@ impl Host {
                 RPC_DEADLINE,
             )?
             .wait(RPC_DEADLINE)?;
+        for effect in &mut result.effects {
+            if let TypedEffect::SetActionState { job_id, .. } = effect {
+                *job_id = qualify_id(&plugin, job_id);
+            }
+        }
+        let job_id = match result.effects.iter().find_map(|effect| match effect {
+            TypedEffect::SetActionState { job_id, state } => Some((job_id, state)),
+            _ => None,
+        }) {
+            Some((job_id, state)) => {
+                result.state = Some(state.clone());
+                Some(job_id.clone())
+            }
+            None => result
+                .state
+                .as_ref()
+                .map(|_| qualify_id(&plugin, &requested_job_id)),
+        };
         let declared: BTreeSet<_> = action
             .effects
             .iter()
@@ -604,10 +631,18 @@ impl Host {
     }
 
     fn action_cancel(&self, job_id: &str) -> Result<()> {
-        let id = self.supervisor.action_owner(job_id)?;
+        let (alias, job_id) = job_id
+            .split_once("::")
+            .context("Expected a qualified job id")?;
+        let plugin = self
+            .supervisor
+            .plugins()?
+            .into_iter()
+            .find(|plugin| plugin.enabled && alias == plugin.alias.as_str())
+            .context("Unknown action plugin")?;
         self.supervisor
             .call(
-                &id,
+                &plugin.id.to_string(),
                 ACTION_CANCEL,
                 &ActionCancelParams {
                     job_id: job_id.into(),
@@ -653,7 +688,7 @@ fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
         .actions
         .iter()
         .map(|action| ActionDescriptor {
-            id: action.id.clone(),
+            id: qualify_id(plugin, &action.id),
             plugin_id: plugin.id.to_string(),
             label: action.label.clone(),
             section: action.section.clone(),
@@ -670,12 +705,12 @@ fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
         .collect()
 }
 
-fn qualify_action(plugin: &Plugin, action: &str) -> String {
+fn qualify_id(plugin: &Plugin, id: &str) -> String {
     let prefix = format!("{}::", plugin.alias);
-    if action.starts_with(&prefix) {
-        action.into()
+    if id.starts_with(&prefix) {
+        id.into()
     } else {
-        format!("{prefix}{action}")
+        format!("{prefix}{id}")
     }
 }
 

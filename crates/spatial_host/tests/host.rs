@@ -407,13 +407,16 @@ mod live_plugin {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
-    use spatial_api::PluginStatus;
+    use spatial_api::{
+        ActionExecuteRequest, ActionJobStatus, PluginStatus, TypedEffect, CAPABILITY_POINT_KEYS,
+    };
     use spatial_host::catalog::approved_path;
     use spatial_host::supervisor::{CallOptions, ReadGrant, Supervisor};
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
         read_frame, write_json_rpc, EnrichBatchParams, FrameKind, LayoutProjectParams,
-        MemoryBudget, RpcMessage, RpcNotification, RpcRequest, RpcResponse, SourceIngestParams,
+        MemoryBudget, RpcError, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+        SourceIngestParams,
     };
 
     fn executable(root: &Path, name: &str) {
@@ -577,6 +580,57 @@ mod live_plugin {
                     );
                     reply(&mut socket, &request, Value::Null);
                 }
+                ACTION_LIST => reply(
+                    &mut socket,
+                    &request,
+                    json!({"actions": [{
+                        "id": "save", "plugin_id": "builtin:demo", "label": "Listed save",
+                        "dynamic_state": true, "effects": ["set_action_state"]
+                    }]}),
+                ),
+                ACTION_STATE => {
+                    let state = fs::read_to_string(data.join("action-state")).unwrap();
+                    let (label, value, disabled) = match state.as_str() {
+                        "completed" => ("Show in file browser", "saved.mp4", false),
+                        "failed" => ("Try again", "Download failed", false),
+                        "running" => ("Saving", "Saving 10%", true),
+                        _ => {
+                            write_json_rpc(
+                                &mut socket,
+                                &RpcMessage::Response(RpcResponse::err(
+                                    request.id,
+                                    RpcError::new(RpcError::INTERNAL_ERROR, "State unavailable"),
+                                )),
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                    };
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"actions": [{
+                            "id": "save", "plugin_id": "builtin:demo", "label": label, "value": value,
+                            "disabled": disabled, "job_state": {"status": state}
+                        }]}),
+                    );
+                }
+                ACTION_EXECUTE => {
+                    let job_file = data.join("job");
+                    let job_id = fs::read_to_string(&job_file).unwrap_or_else(|_| {
+                        let job_id = request.params["job_id"].as_str().unwrap().to_owned();
+                        fs::write(job_file, &job_id).unwrap();
+                        fs::write(data.join("action-state"), "running").unwrap();
+                        job_id
+                    });
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"effects": [{
+                            "kind": "set_action_state", "job_id": job_id, "state": {"status": "running"}
+                        }]}),
+                    );
+                }
                 LAYOUT_PROJECT if alias == "alpha" => {
                     let params: LayoutProjectParams =
                         serde_json::from_value(request.params.clone()).unwrap();
@@ -635,6 +689,103 @@ mod live_plugin {
                 _ => reply(&mut socket, &request, Value::Null),
             }
         }
+    }
+
+    #[test]
+    fn item_actions_preserve_live_descriptors_and_fall_back_to_static_state() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        manifest(
+            &plugins,
+            "demo",
+            r#"[[sources]]
+id = "demo"
+label = "Demo"
+[[actions]]
+id = "save"
+label = "Save"
+dynamic_state = true
+effects = ["set_action_state"]
+"#,
+        );
+        executable(&plugins, "demo");
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = projection()
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_POINT_KEYS.into(),
+            ])
+            .with_sources(vec![spatial_api::SourceEntry {
+                plugin_id: "builtin:demo".into(),
+                entry_id: "a".into(),
+                config: ControlValues::new(),
+            }]);
+        let (_, _, _, frame) = full_frame(&harness.api, &request, 1);
+        let point_key = frame.points[0].point_key.as_deref().unwrap();
+        let data = fs::read_dir(state.join("plugins"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let action = || {
+            harness
+                .api
+                .item_actions(point_key)
+                .unwrap()
+                .actions
+                .into_iter()
+                .find(|action| action.id == "demo::save")
+                .unwrap()
+        };
+        for (worker_state, status, label, value, disabled) in [
+            (
+                "completed",
+                ActionJobStatus::Completed,
+                "Show in file browser",
+                "saved.mp4",
+                false,
+            ),
+            (
+                "failed",
+                ActionJobStatus::Failed,
+                "Try again",
+                "Download failed",
+                false,
+            ),
+        ] {
+            fs::write(data.join("action-state"), worker_state).unwrap();
+            let action = action();
+            assert_eq!(action.label, label);
+            assert_eq!(action.value.as_deref(), Some(value));
+            assert_eq!(action.disabled, disabled);
+            assert!(action.state_authoritative);
+            assert_eq!(action.job_state.unwrap().status, status);
+        }
+        let request = ActionExecuteRequest {
+            action_id: "demo::save".into(),
+            point_keys: vec![point_key.into()],
+            current_entries: Vec::new(),
+            download_directory: None,
+            value: None,
+        };
+        let first = harness.api.execute_action(&request).unwrap();
+        assert!(action().disabled);
+        let duplicate = harness.api.execute_action(&request).unwrap();
+        let raw_job = fs::read_to_string(data.join("job")).unwrap();
+        let qualified = format!("demo::{raw_job}");
+        assert_eq!(first, duplicate);
+        assert_eq!(duplicate.job_id.as_deref(), Some(qualified.as_str()));
+        assert!(
+            matches!(&duplicate.effects[..], [TypedEffect::SetActionState { job_id, .. }] if job_id == &qualified)
+        );
+
+        fs::write(data.join("action-state"), "error").unwrap();
+        let fallback = action();
+        assert_eq!(fallback.label, "Save");
+        assert!(!fallback.state_authoritative);
+        assert!(fallback.job_state.is_none());
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! Plugin host and viewer-facing catalog service.
 
-mod action_jobs;
 pub mod catalog;
 pub mod composer;
 pub mod core_builtin;

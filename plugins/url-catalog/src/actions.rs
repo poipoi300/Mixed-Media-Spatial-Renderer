@@ -312,7 +312,8 @@ impl DownloadTracker {
         item_key: &ItemKey,
         existing_saved: Option<PathBuf>,
     ) -> ActionDescriptor {
-        match self.state_for(item_key, existing_saved) {
+        let job_state = self.state_for(item_key, existing_saved);
+        let mut descriptor = match &job_state {
             Some(state) => match state.status {
                 ActionJobStatus::Completed => download_descriptor(
                     plugin_id,
@@ -356,7 +357,10 @@ impl DownloadTracker {
                 }
             },
             None => download_descriptor(plugin_id, LABEL_DOWNLOAD, None, false),
-        }
+        };
+        descriptor.state_authoritative = true;
+        descriptor.job_state = job_state;
+        descriptor
     }
 
     pub fn begin(

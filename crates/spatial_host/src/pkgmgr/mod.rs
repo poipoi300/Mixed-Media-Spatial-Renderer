@@ -128,7 +128,6 @@ pub(crate) struct PlanNode {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredPlan {
     pub generation: u64,
-    pub content_digest: String,
     pub created: Instant,
     pub nodes: Vec<PlanNode>,
     /// The whole lockfile content after the install.
@@ -460,13 +459,13 @@ impl PackageManager {
             let lines = node.manifest.permissions.display_lines();
             let added = match &node.previous {
                 Some(previous) => {
-                    let before = plugins
+                    let before = locked
                         .iter()
-                        .find(|plugin| plugin.id == previous.id)
-                        .map(|plugin| plugin.manifest.clone())
-                        .or_else(|| lockfile::load_manifest(&inner.state, previous).ok())
-                        .map(|manifest| manifest.permissions.display_lines())
-                        .unwrap_or_default();
+                        .find(|node| node.entry.id == previous.id)
+                        .expect("previous plugin is in the resolved lockfile")
+                        .manifest
+                        .permissions
+                        .display_lines();
                     lines
                         .iter()
                         .filter(|line| !before.contains(line))
@@ -530,7 +529,6 @@ impl PackageManager {
                 plan_id.clone(),
                 StoredPlan {
                     generation: current.generation,
-                    content_digest,
                     created: Instant::now(),
                     nodes,
                     lockfile: lockfile_after,
@@ -556,12 +554,7 @@ impl PackageManager {
             .lock()
             .map_err(|_| PkgError::Internal("Plan store unavailable".into()))?
             .remove(plan_id)
-            .filter(|plan| {
-                plan.created.elapsed() < PLAN_TTL
-                    && plan_id
-                        .split_once('.')
-                        .is_some_and(|(digest, _)| digest == plan.content_digest)
-            })
+            .filter(|plan| plan.created.elapsed() < PLAN_TTL)
             .ok_or_else(|| {
                 PkgError::Conflict(
                     "This plan was already used, has expired or does not exist; resolve it again."

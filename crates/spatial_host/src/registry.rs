@@ -305,10 +305,17 @@ impl Registry {
     }
 
     /// Applies installs, replacements and removals made by the package manager.
-    pub fn apply(&mut self, change: &PluginChange) -> Result<()> {
+    pub fn apply(&mut self, change: &mut PluginChange) -> Result<()> {
         let current = crate::pkgmgr::read_config(self.path.parent().expect("config parent"));
         let mut config = current.clone();
-        for plugin in &change.upserts {
+        for plugin in &mut change.upserts {
+            plugin.enabled = current.is_enabled(&plugin.id);
+            plugin.settings = current.settings_for(&plugin.id);
+            plugin.status = if plugin.enabled {
+                PluginStatus::Starting
+            } else {
+                PluginStatus::Disabled
+            };
             config
                 .aliases
                 .insert(plugin.id.to_string(), plugin.alias.clone());

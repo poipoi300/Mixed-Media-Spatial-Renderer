@@ -936,6 +936,10 @@ fi
 
         session.request(10, ACTION_LIST, json!({}));
         let listed: ActionListResult = serde_json::from_value(session.ok(10)).unwrap();
+        assert!(listed
+            .actions
+            .iter()
+            .all(|action| !action.state_authoritative && action.job_state.is_none()));
         assert_eq!(listed.actions.len(), 4);
 
         session.request(
@@ -1055,6 +1059,11 @@ fi
         // action.state reports "Show in file browser".
         session.request(15, ACTION_STATE, json!({ "item_key": video.item_key }));
         let state_res: ActionListResult = serde_json::from_value(session.ok(15)).unwrap();
+        assert!(state_res.actions[0].state_authoritative);
+        assert_eq!(
+            state_res.actions[0].job_state.as_ref().unwrap().status,
+            ActionJobStatus::Completed
+        );
         assert_eq!(state_res.actions[0].label, LABEL_SHOW_IN_FILE_BROWSER);
         assert!(!state_res.actions[0].disabled);
 
@@ -1080,6 +1089,8 @@ fi
         fs::remove_file(&saved_path).unwrap();
         session.request(17, ACTION_STATE, json!({ "item_key": video.item_key }));
         let after_delete: ActionListResult = serde_json::from_value(session.ok(17)).unwrap();
+        assert!(after_delete.actions[0].state_authoritative);
+        assert!(after_delete.actions[0].job_state.is_none());
         assert_eq!(
             after_delete.actions[0].label,
             spatial_plugin_url_catalog::LABEL_DOWNLOAD
@@ -1300,6 +1311,11 @@ fi
         session.request(3, ACTION_STATE, json!({ "item_key": key }));
         let state_res: ActionListResult = serde_json::from_value(session.ok(3)).unwrap();
         assert_eq!(state_res.actions[0].label, LABEL_TRY_AGAIN);
+        assert!(state_res.actions[0].state_authoritative);
+        assert_eq!(
+            state_res.actions[0].job_state.as_ref().unwrap().status,
+            ActionJobStatus::Failed
+        );
         assert!(!state_res.actions[0].disabled);
 
         // Retry succeeds -> Completed("Show in file browser").
@@ -1376,6 +1392,11 @@ fi
         // action.state reports Running("Saving…") while in flight.
         session.request(3, ACTION_STATE, json!({ "item_key": key }));
         let running_state: ActionListResult = serde_json::from_value(session.ok(3)).unwrap();
+        assert!(running_state.actions[0].state_authoritative);
+        assert_eq!(
+            running_state.actions[0].job_state.as_ref().unwrap().status,
+            ActionJobStatus::Running
+        );
         assert_eq!(running_state.actions[0].label, LABEL_SAVING);
         assert!(running_state.actions[0].disabled);
 
@@ -1383,18 +1404,24 @@ fi
         session.request(4, ACTION_CANCEL, json!({ "job_id": "job-cancel-1" }));
         session.ok(4);
 
-        let state = plugin.download_state(&key).unwrap();
-        assert_eq!(state.status, ActionJobStatus::Cancelled);
+        session.request(5, ACTION_STATE, json!({ "item_key": key }));
+        let cancelled: ActionListResult = serde_json::from_value(session.ok(5)).unwrap();
+        assert!(cancelled.actions[0].state_authoritative);
+        assert_eq!(
+            cancelled.actions[0].job_state.as_ref().unwrap().status,
+            ActionJobStatus::Cancelled
+        );
 
         session.finish();
     }
 
     #[test]
-    fn concurrent_media_fetches_publish_a_complete_bounded_copy() {
+    fn concurrent_media_fetches_keep_their_own_bytes_and_stamps() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let stream_url = format!("http://{}/media.mp4", listener.local_addr().unwrap());
-        let body = [0xAB; 512];
+        let bodies: [&[u8]; 2] = [b"one", b"second"];
+        let (first_connected, first_request) = mpsc::channel();
         let server = thread::spawn(move || {
             let deadline = Instant::now() + WAIT;
             let mut connections = Vec::new();
@@ -1411,6 +1438,9 @@ fi
                                 break;
                             }
                         }
+                        if connections.is_empty() {
+                            first_connected.send(()).unwrap();
+                        }
                         connections.push(reader.into_inner());
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1423,12 +1453,12 @@ fi
                     Err(error) => panic!("accept media request: {error}"),
                 }
             }
-            for mut stream in connections {
+            for (mut stream, body) in connections.into_iter().zip(bodies) {
                 write!(stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len(),
                 ).unwrap();
-                stream.write_all(&body).unwrap();
+                stream.write_all(body).unwrap();
             }
         });
 
@@ -1446,7 +1476,7 @@ fi
             1,
             PLUGIN_CONFIGURE,
             json!({
-                "config_rev": 1, "settings": {"max_fetch_bytes": body.len()}
+                "config_rev": 1, "settings": {"max_fetch_bytes": bodies[1].len()}
             }),
         );
         session.ok(1);
@@ -1467,25 +1497,32 @@ fi
             "item_key": items[0].item_key, "handle": handle, "role": "primary", "mime": "video/mp4"
         });
         session.request(3, MEDIA_FETCH, params.clone());
+        first_request.recv_timeout(WAIT).unwrap();
         session.request(4, MEDIA_FETCH, params);
-        let mut paths = BTreeMap::new();
-        while paths.len() < 2 {
+        let mut results = BTreeMap::new();
+        while results.len() < 2 {
             if let RpcMessage::Response(response) = session.next() {
                 assert!(response.error.is_none(), "{:?}", response.error);
                 let result: MediaFetchResult =
                     serde_json::from_value(response.result.unwrap()).unwrap();
-                paths.insert(response.id.as_u64().unwrap(), result.path);
+                results.insert(response.id.as_u64().unwrap(), result);
             }
         }
-        assert_eq!(paths[&3], paths[&4]);
-        assert_eq!(fs::read(&paths[&3]).unwrap(), body);
+        assert_ne!(results[&3].path, results[&4].path);
+        for (id, body) in [3, 4].into_iter().zip(bodies) {
+            let result = &results[&id];
+            assert_eq!(fs::read(&result.path).unwrap(), body);
+            assert!(
+                matches!(result.stamp, Some(ContentStamp::File { size, .. }) if size == body.len() as u64)
+            );
+        }
         assert_eq!(
             data_dir
                 .join("cache/v1/fetched")
                 .read_dir()
                 .unwrap()
                 .count(),
-            2
+            3
         );
         server.join().unwrap();
         session.finish();

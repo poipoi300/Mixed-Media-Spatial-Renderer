@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,16 +20,16 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
-    PluginInstallEvent, PluginInstallRequest, PluginPreviewOp, PluginPreviewRequest,
-    PluginResolveRequest, PluginResolveResponse, PluginStatus, PluginsListResponse,
-    SpatialApiClient,
+    ControlValue, ControlValues, LegacyAxesResponse, PluginInstallEvent, PluginInstallRequest,
+    PluginPreviewOp, PluginPreviewRequest, PluginResolveRequest, PluginResolveResponse,
+    PluginStatus, PluginsListResponse, SpatialApiClient,
 };
 use spatial_host::pkgmgr::build::{BuildJob, Builder, Tick};
 use spatial_host::pkgmgr::lockfile;
 use spatial_host::pkgmgr::{GitFetcher, InstallLock, PackageManager, PkgOptions, HOST_API_VERSION};
 use spatial_host::server::Host;
 use spatial_host::supervisor::Supervisor;
-use spatial_plugin_protocol::content::methods::{PLUGIN_CONFIGURE, PLUGIN_HEALTH, PLUGIN_HELLO};
+use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcError, RpcMessage, RpcResponse,
 };
@@ -72,14 +72,45 @@ fn plugin_process() {
                     PLUGIN_HELLO => json!({"protocol_version": 1, "plugin_version": version}),
                     PLUGIN_HEALTH if healthy => json!({"ok": true}),
                     PLUGIN_HEALTH => json!({"ok": false, "message": "broken on purpose"}),
-                    PLUGIN_CONFIGURE => Value::Null,
-                    "action.execute" => json!({
-                        "effects": [{"kind": "set_action_state", "job_id": "J1", "state": {"status": "running"}}]
-                    }),
-                    "plugin.legacy_axes" if request.params["axes"] != "unsupported" => {
-                        json!({"mapped": request.params})
+                    PLUGIN_CONFIGURE => {
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        let hold = data.join("hold-config");
+                        if hold.exists() {
+                            fs::write(data.join("config-started"), "").unwrap();
+                        }
+                        while hold.exists() {
+                            assert!(Instant::now() < deadline, "fixture config timed out");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Value::Null
                     }
-                    "plugin.legacy_axes" => {
+                    ACTION_EXECUTE => {
+                        let job_id = match request.params["value"].as_str() {
+                            Some("qualified") => {
+                                let alias = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap();
+                                format!("{alias}::J1")
+                            }
+                            _ => "J1".into(),
+                        };
+                        json!({
+                            "effects": [{"kind": "set_action_state", "job_id": job_id, "state": {"status": "running"}}]
+                        })
+                    }
+                    ACTION_CANCEL => {
+                        fs::write(
+                            data.join("cancelled-job"),
+                            request.params["job_id"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        Value::Null
+                    }
+                    PLUGIN_LEGACY_AXES if request.params["axes"]["x"] == "crash" => {
+                        std::process::exit(17);
+                    }
+                    PLUGIN_LEGACY_AXES if request.params["axes"]["x"] != "unsupported" => {
+                        json!({"axes": [request.params["axes"]["x"]], "ambiguous": []})
+                    }
+                    PLUGIN_LEGACY_AXES => {
                         write_json_rpc(
                             &mut socket,
                             &RpcMessage::Response(RpcResponse::err(
@@ -417,6 +448,21 @@ impl Harness {
         }
     }
 
+    fn packages(&self, supervisor: Supervisor) -> PackageManager {
+        PackageManager::new(
+            &self.state,
+            supervisor,
+            PkgOptions {
+                fetcher: Some(Arc::new(GitFetcher::with_local_remotes(
+                    self.state.parent().unwrap().join("remotes"),
+                    &self.state,
+                ))),
+                builder: Some(self.builder.clone()),
+                ..Default::default()
+            },
+        )
+    }
+
     fn post(&self, route: &str, body: Value) -> (u16, Value) {
         let response = self
             .client
@@ -709,7 +755,30 @@ fn a_second_host_resolves_using_the_current_installed_manifest() {
 }
 
 #[test]
-fn action_execute_returns_the_worker_job_id_on_repeated_requests() {
+fn permission_diff_uses_the_shared_pinned_manifest() {
+    let (scratch, remotes) = setup();
+    let app = remotes.repo("o", "app", None);
+    app.publish(&Release::new("1.0.0").network("restored.example"));
+    let first = Harness::new(scratch.path(), None);
+    first.install("o/app");
+    let second = Harness::new(scratch.path(), None);
+    app.publish(&Release::new("2.0.0").network("retained.example"));
+    first.install("o/app");
+    app.publish(
+        &Release::new("3.0.0")
+            .network("retained.example")
+            .network("restored.example"),
+    );
+
+    let plan = second.resolve("o/app");
+    let node = &plan.nodes[0];
+    assert_eq!(node.previous_version.as_deref(), Some("2.0.0"));
+    assert_eq!(node.added_permissions.len(), 1);
+    assert!(node.added_permissions[0].contains("restored.example"));
+}
+
+#[test]
+fn action_execute_qualifies_worker_ids_and_cancel_routes_raw_ids() {
     let (scratch, remotes) = setup();
     let mut release = Release::new("1.0.0");
     release.action = true;
@@ -717,35 +786,73 @@ fn action_execute_returns_the_worker_job_id_on_repeated_requests() {
     let harness = Harness::new(scratch.path(), None);
     harness.install("o/app");
     harness.running(APP, "1.0.0");
-    let action = format!("{}::save", harness.entry(APP).alias);
-    for _ in 0..2 {
-        let (status, response) = harness.post("/items/action", json!({"action_id": action}));
+    let alias = harness.entry(APP).alias;
+    let action = format!("{alias}::save");
+    let qualified_job = format!("{alias}::J1");
+    for value in ["raw", "qualified"] {
+        let (status, response) = harness.post(
+            "/items/action",
+            json!({"action_id": action, "value": value}),
+        );
         assert_eq!(status, 200, "{response}");
-        assert_eq!(response["job_id"], "J1");
-        assert_eq!(response["effects"][0]["job_id"], "J1");
+        assert_eq!(response["job_id"], qualified_job);
+        assert_eq!(response["effects"][0]["job_id"], qualified_job);
     }
-    assert_eq!(harness.post("/items/action/J1/cancel", json!({})).0, 200);
-    assert_eq!(harness.post("/items/action/J1/cancel", json!({})).0, 400);
+    for raw_job in ["J1", "never-seen::worker-job"] {
+        let route = format!("/items/action/{alias}%3A%3A{raw_job}/cancel");
+        assert_eq!(harness.post(&route, json!({})).0, 200);
+        assert_eq!(
+            fs::read_to_string(harness.data_dir(APP).join("cancelled-job")).unwrap(),
+            raw_job
+        );
+    }
 }
 
 #[test]
-fn legacy_axes_routes_to_the_named_running_plugin() {
+fn legacy_axes_queues_during_startup_and_reports_worker_errors() {
     let (scratch, remotes) = setup();
     remotes
         .repo("o", "app", None)
         .publish(&Release::new("1.0.0"));
-    let harness = Harness::new(scratch.path(), None);
     let route = "/plugins/github.com%2Fo%2Fapp/legacy-axes";
     let body = json!({"axes": {"x": "width"}, "source_entries": []});
-    assert_eq!(harness.post(route, body.clone()).0, 404);
-    harness.install("o/app");
-    harness.running(APP, "1.0.0");
+    let installed = Harness::new(scratch.path(), None);
+    assert_eq!(installed.post(route, body.clone()).0, 404);
+    installed.install("o/app");
+    installed.running(APP, "1.0.0");
+    let data = installed.data_dir(APP);
+    drop(installed);
+
+    let hold = data.join("hold-config");
+    fs::write(&hold, "").unwrap();
+    let harness = Harness::new(scratch.path(), None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !data.join("config-started").exists() {
+        assert!(Instant::now() < deadline, "worker did not begin configure");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::scope(|scope| {
+        let (respond, response) = mpsc::channel();
+        let harness = &harness;
+        scope.spawn(move || respond.send(harness.post(route, body)).unwrap());
+        let early = response.recv_timeout(Duration::from_millis(150));
+        fs::remove_file(&hold).unwrap();
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        let (status, result) = response.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(status, 200, "{result}");
+        let mapped: LegacyAxesResponse = serde_json::from_value(result).unwrap();
+        assert_eq!(mapped.axes, [Some("width".into())]);
+        assert!(mapped.ambiguous.is_empty());
+    });
     assert_eq!(
-        harness.post(route, body.clone()),
-        (200, json!({"mapped": body}))
+        harness.post(route, json!({"axes": {"x": "unsupported"}})).0,
+        501
     );
-    assert_eq!(harness.post(route, json!({"axes": "unsupported"})).0, 501);
-    assert_eq!(harness.post(route, json!([])).0, 400);
+    assert_eq!(harness.post(route, json!({"axes": "invalid"})).0, 400);
+    assert_eq!(harness.post(route, json!({"axes": {"x": "crash"}})).0, 503);
     assert_eq!(
         harness
             .post("/plugins/github.com%2Fo%2Fapp/disable", json!({}))
@@ -753,6 +860,50 @@ fn legacy_axes_routes_to_the_named_running_plugin() {
         200
     );
     assert_eq!(harness.post(route, json!({})).0, 404);
+}
+
+#[test]
+fn install_applies_live_configuration_after_staging() {
+    let (scratch, remotes) = setup();
+    let app = remotes.repo("o", "app", None);
+    app.publish(&Release::new("1.0.0"));
+    let harness = Harness::new(scratch.path(), None);
+    harness.install("o/app");
+
+    let supervisor = Supervisor::start(&harness.state, None, &[]).unwrap();
+    let packages = harness.packages(supervisor.clone());
+    app.publish(&Release::new("2.0.0"));
+    let plan = packages
+        .resolve(PluginResolveRequest {
+            spec: "o/app".into(),
+            update_all: false,
+        })
+        .unwrap();
+    let values = ControlValues::from([("style".into(), ControlValue::Text("current".into()))]);
+    let mut changed_config = false;
+    packages.begin_install(&plan.plan_id).unwrap().run(|event| {
+        assert!(
+            !matches!(event, PluginInstallEvent::Error { .. }),
+            "{event:?}"
+        );
+        if matches!(event, PluginInstallEvent::Log { .. }) && !changed_config {
+            supervisor.set_enabled(APP, false, false).unwrap();
+            supervisor.configure(APP, values.clone()).unwrap();
+            changed_config = true;
+        }
+        true
+    });
+    assert!(changed_config);
+    let plugin = supervisor
+        .plugins()
+        .unwrap()
+        .into_iter()
+        .find(|plugin| plugin.id.to_string() == APP)
+        .unwrap();
+    assert_eq!(plugin.manifest.version.to_string(), "2.0.0");
+    assert!(!plugin.enabled);
+    assert_eq!(plugin.status, PluginStatus::Disabled);
+    assert_eq!(plugin.settings, values);
 }
 
 #[test]
@@ -770,9 +921,13 @@ fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     remotes
         .repo("o", "other", None)
         .publish(&Release::new("1.0.0").layout("unchanged"));
+    remotes
+        .repo("o", "unprojected", None)
+        .publish(&Release::new("1.0.0").layout("idle"));
     let harness = Harness::new(scratch.path(), None);
     harness.install("o/app");
     harness.install("o/other");
+    harness.install("o/unprojected");
     remotes
         .repo("o", "new-dep", None)
         .publish(&Release::new("1.0.0").layout("replacement"));
@@ -787,22 +942,12 @@ fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     let dep_layout = layout("github.com/o/dep", "dependency");
     let app_layout = layout(APP, "app");
     let survivor = layout("github.com/o/other", "unchanged");
+    let unprojected = layout("github.com/o/unprojected", "idle");
     let controls = vec!["fixture::zoom".to_owned()];
     supervisor.view_controls(&survivor, controls.clone());
     supervisor.view_controls(&app_layout, vec!["fixture::retired".to_owned()]);
 
-    let packages = PackageManager::new(
-        &harness.state,
-        supervisor,
-        PkgOptions {
-            fetcher: Some(Arc::new(GitFetcher::with_local_remotes(
-                &remotes.root,
-                &harness.state,
-            ))),
-            builder: Some(harness.builder.clone()),
-            ..Default::default()
-        },
-    );
+    let packages = harness.packages(supervisor);
     let plan = packages
         .resolve(PluginResolveRequest {
             spec: "o/app".into(),
@@ -832,6 +977,7 @@ fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     });
     let replacement = layout("github.com/o/new-dep", "replacement");
     assert!(preview.proposed_layout_ids.contains(&replacement));
+    assert!(!preview.proposed_view_controls.contains_key(&replacement));
     let rollback = packages
         .preview(&PluginPreviewRequest {
             op: PluginPreviewOp::Rollback,
@@ -843,6 +989,13 @@ fn update_preview_drops_pruned_layouts_and_keeps_known_controls() {
     assert!(rollback.proposed_layout_ids.contains(&dep_layout));
     assert!(!rollback.proposed_layout_ids.contains(&replacement));
     assert_eq!(rollback.proposed_view_controls[&survivor], controls);
+    for preview in [preview, rollback] {
+        assert!(preview.proposed_layout_ids.contains(&unprojected));
+        assert!(!preview.proposed_view_controls.contains_key(&unprojected));
+        assert!(!preview.changed_layout_ids.contains(&unprojected));
+        assert!(!preview.changed_layout_ids.contains(&survivor));
+        assert!(preview.changed_layout_ids.contains(&app_layout));
+    }
 }
 
 #[test]

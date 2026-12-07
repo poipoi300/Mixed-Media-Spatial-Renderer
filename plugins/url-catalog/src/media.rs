@@ -1,7 +1,7 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use spatial_api::{MediaStream, UrlCatalog};
 use spatial_plugin_protocol::{ContentStamp, MediaFetchResult, RepresentationRole};
 use spatial_sdk::{cleanup_old_cache_versions, CancelToken};
+use tempfile::NamedTempFile;
 use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind};
 
 use crate::schema::PluginSettings;
@@ -201,7 +202,8 @@ pub fn fetch_bounded_copy(
         .as_ref()
         .map_or(item.media_url.as_str(), |stream| stream.url.as_str());
     let key = fetch_cache_key(origin_url, role, requested_mime);
-    let sidecar_path = fetched_dir.join(format!("{key}.meta.json"));
+    // Older indexes point to mutable files named by the request key.
+    let sidecar_path = fetched_dir.join(format!("{key}.v2.meta.json"));
 
     if let Some(cached) = try_reuse_cached(&sidecar_path, fetched_dir, max_bytes) {
         return Ok(cached);
@@ -224,8 +226,7 @@ pub fn fetch_bounded_copy(
             mime_for_path(&local_path, item.media_kind)
         };
         let ext = extension_for_mime(&mime, Some(&local_path));
-        let dest = fetched_dir.join(format!("{key}.{ext}"));
-        copy_file_bounded(&local_path, &dest, max_bytes, cancel)?;
+        let dest = copy_file_bounded(&local_path, fetched_dir, ext, max_bytes, cancel)?;
         (dest, mime)
     } else {
         let stream = backend
@@ -237,7 +238,6 @@ pub fn fetch_bounded_copy(
                 &stream.video.url,
                 &stream.video.http_headers,
                 fetched_dir,
-                &key,
                 requested_mime,
                 item.media_kind,
                 max_bytes,
@@ -257,8 +257,7 @@ pub fn fetch_bounded_copy(
                 mime_for_path(&local_path, item.media_kind)
             };
             let ext = extension_for_mime(&mime, Some(&local_path));
-            let dest = fetched_dir.join(format!("{key}.{ext}"));
-            copy_file_bounded(&local_path, &dest, max_bytes, cancel)?;
+            let dest = copy_file_bounded(&local_path, fetched_dir, ext, max_bytes, cancel)?;
             (dest, mime)
         }
     };
@@ -325,10 +324,11 @@ fn try_reuse_cached(
 
 fn copy_file_bounded(
     source_path: &Path,
-    dest_path: &Path,
+    fetched_dir: &Path,
+    ext: &str,
     max_bytes: u64,
     cancel: &CancelToken,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let metadata = fs::metadata(source_path)
         .with_context(|| format!("stat source file {}", source_path.display()))?;
     if metadata.len() > max_bytes {
@@ -338,15 +338,13 @@ fn copy_file_bounded(
         );
     }
     let mut reader = File::open(source_path)?;
-    stream_to_atomic_file(&mut reader, dest_path, max_bytes, cancel)
+    stream_to_immutable_file(&mut reader, fetched_dir, ext, max_bytes, cancel)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn download_http_bounded(
     url: &str,
     http_headers: &[(String, String)],
     fetched_dir: &Path,
-    key: &str,
     requested_mime: &str,
     media_kind: MediaKind,
     max_bytes: u64,
@@ -404,60 +402,56 @@ fn download_http_bounded(
         .ok()
         .map(|parsed| PathBuf::from(parsed.path()));
     let ext = extension_for_mime(&mime, url_path_hint.as_deref());
-    let dest = fetched_dir.join(format!("{key}.{ext}"));
-
-    stream_to_atomic_file(&mut response, &dest, max_bytes, cancel)?;
+    let dest = stream_to_immutable_file(&mut response, fetched_dir, ext, max_bytes, cancel)?;
     Ok((dest, mime))
 }
 
-fn stream_to_atomic_file(
+fn stream_to_immutable_file(
     reader: &mut impl Read,
-    dest: &Path,
+    fetched_dir: &Path,
+    ext: &str,
     max_bytes: u64,
     cancel: &CancelToken,
-) -> Result<()> {
-    publish_file(dest, |file| {
-        let mut buf = [0u8; FETCH_CHUNK_BYTES];
-        let mut remaining = max_bytes;
-        loop {
-            cancel.check()?;
-            let read = reader.read(&mut buf)?;
-            if read == 0 {
-                return Ok(());
-            }
-            remaining = remaining.checked_sub(read as u64).with_context(|| {
-                format!("media stream exceeded max_fetch_bytes limit ({max_bytes} bytes)")
-            })?;
-            file.write_all(&buf[..read])?;
+) -> Result<PathBuf> {
+    let mut staging = NamedTempFile::new_in(fetched_dir)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; FETCH_CHUNK_BYTES];
+    let mut remaining = max_bytes;
+    loop {
+        cancel.check()?;
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
         }
-    })
+        remaining = remaining.checked_sub(read as u64).with_context(|| {
+            format!("media stream exceeded max_fetch_bytes limit ({max_bytes} bytes)")
+        })?;
+        staging.write_all(&buf[..read])?;
+        digest.update(&buf[..read]);
+    }
+    staging.as_file().sync_all()?;
+    let dest = fetched_dir.join(format!("{}.{ext}", hex::encode(digest.finalize())));
+    match staging.persist_noclobber(&dest) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error.error).with_context(|| format!("Publish {}", dest.display()))
+        }
+    }
+    Ok(dest)
 }
 
 fn publish_file(dest: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    static NEXT_STAGING_FILE: AtomicU64 = AtomicU64::new(0);
-
     let parent = dest
         .parent()
         .context("Cache file has no parent directory")?;
-    let (path, mut file) = loop {
-        let index = NEXT_STAGING_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".fetch-{}-{index}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("Create cache staging file"),
-        }
-    };
-
-    let written = write(&mut file).and_then(|()| file.sync_all().map_err(Into::into));
-    drop(file);
-    let published = written.and_then(|()| {
-        fs::rename(&path, dest).with_context(|| format!("Publish cache file {}", dest.display()))
-    });
-    if published.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    published
+    let mut staging = NamedTempFile::new_in(parent)?;
+    write(staging.as_file_mut())?;
+    staging.as_file().sync_all()?;
+    staging
+        .persist(dest)
+        .with_context(|| format!("Publish {}", dest.display()))?;
+    Ok(())
 }
 
 pub fn default_mime_for_kind(kind: MediaKind) -> &'static str {
@@ -548,27 +542,28 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("shared.mp4");
         let (started, ready) = mpsc::channel();
         let (resume, pause) = mpsc::channel();
         let bytes = b"video-ok";
-        thread::scope(|scope| {
+        let dest = thread::scope(|scope| {
             let good = scope.spawn(|| {
-                stream_to_atomic_file(
+                stream_to_immutable_file(
                     &mut PausedReader {
                         started: Some(started),
                         resume: pause,
                         bytes: Cursor::new(bytes),
                     },
-                    &dest,
+                    dir.path(),
+                    "mp4",
                     bytes.len() as u64,
                     &CancelToken::default(),
                 )
             });
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
-            let too_large = stream_to_atomic_file(
+            let too_large = stream_to_immutable_file(
                 &mut Cursor::new(b"video-too-long"),
-                &dest,
+                dir.path(),
+                "mp4",
                 bytes.len() as u64,
                 &CancelToken::default(),
             );
@@ -577,7 +572,7 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("max_fetch_bytes"));
-            good.join().unwrap().unwrap();
+            good.join().unwrap().unwrap()
         });
         assert_eq!(fs::read(dest).unwrap(), bytes);
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);

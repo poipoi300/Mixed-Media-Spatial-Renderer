@@ -465,7 +465,8 @@ pub(super) fn rollback(
 }
 
 fn same_install(left: &LockedPlugin, right: &LockedPlugin) -> bool {
-    left.install_dir == right.install_dir
+    left.version == right.version
+        && left.install_dir == right.install_dir
         && left.manifest_sha256 == right.manifest_sha256
         && left.alias == right.alias
         && left.commit_sha == right.commit_sha
@@ -517,12 +518,6 @@ pub(super) fn preview_change(
             response.item_key_scheme_changes.push(entry.id.to_string());
         }
     }
-    for layout in &response.proposed_layout_ids {
-        response
-            .proposed_view_controls
-            .entry(layout.clone())
-            .or_default();
-    }
     for entry in incoming {
         let manifest = match planned
             .iter()
@@ -533,12 +528,11 @@ pub(super) fn preview_change(
                 .map_err(|error| PkgError::Conflict(error.to_string()))?,
         };
         if config.is_enabled(&entry.id) {
+            let replacing = current.find(&entry.id).is_some();
             for layout in &manifest.layouts {
                 let id = format!("{}::{}", entry.alias, layout.id);
-                if current.find(&entry.id).is_none() {
-                    response
-                        .proposed_view_controls
-                        .insert(id.clone(), Vec::new());
+                if replacing {
+                    response.changed_layout_ids.push(id.clone());
                 }
                 response.proposed_layout_ids.push(id);
             }
