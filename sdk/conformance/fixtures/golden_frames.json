@@ -1,0 +1,241 @@
+{
+  "protocol_version": 1,
+  "frames": [
+    {
+      "name": "plugin_auth",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "plugin.auth",
+        "params": {
+          "token": "conformance-token-01"
+        }
+      },
+      "wire_hex": "00000052007b226a736f6e727063223a22322e30222c226d6574686f64223a22706c7567696e2e61757468222c22706172616d73223a7b22746f6b656e223a22636f6e666f726d616e63652d746f6b656e2d3031227d7d"
+    },
+    {
+      "name": "plugin_hello_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "plugin.hello",
+        "params": {
+          "protocol_version": 1,
+          "host_version": "0.1.0",
+          "plugin_id": "path:/plugins/demo",
+          "alias": "demo",
+          "data_dir": "/tmp/spatial-data"
+        }
+      },
+      "wire_hex": "000000b6007b226a736f6e727063223a22322e30222c226964223a312c226d6574686f64223a22706c7567696e2e68656c6c6f222c22706172616d73223a7b2270726f746f636f6c5f76657273696f6e223a312c22686f73745f76657273696f6e223a22302e312e30222c22706c7567696e5f6964223a22706174683a2f706c7567696e732f64656d6f222c22616c696173223a2264656d6f222c22646174615f646972223a222f746d702f7370617469616c2d64617461227d7d"
+    },
+    {
+      "name": "plugin_hello_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocol_version": 1,
+          "plugin_version": "0.1.0",
+          "capabilities": [
+            "enricher"
+          ]
+        }
+      },
+      "wire_hex": "0000006d007b226a736f6e727063223a22322e30222c226964223a312c22726573756c74223a7b2270726f746f636f6c5f76657273696f6e223a312c22706c7567696e5f76657273696f6e223a22302e312e30222c226361706162696c6974696573223a5b22656e726963686572225d7d7d"
+    },
+    {
+      "name": "enrich_batch_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "enrich.batch",
+        "params": {
+          "enricher_id": "exif",
+          "request_id": 2,
+          "items": [
+            {
+              "item_id": 10,
+              "item_key": "file:/photos/a.jpg",
+              "item_rev": 1,
+              "gen": "gen-001",
+              "repr": {
+                "role": "primary",
+                "mime": "image/jpeg",
+                "access": {
+                  "kind": "file_path",
+                  "path": "/photos/a.jpg"
+                },
+                "stamp": {
+                  "kind": "file",
+                  "dev": 1,
+                  "ino": 2,
+                  "size": 1024,
+                  "mtime_ns": 1700000000000000000
+                },
+                "width": 1920,
+                "height": 1080
+              },
+              "facets": {}
+            }
+          ],
+          "control_values": {}
+        }
+      },
+      "wire_hex": "000001a6007b226a736f6e727063223a22322e30222c226964223a322c226d6574686f64223a22656e726963682e6261746368222c22706172616d73223a7b22656e7269636865725f6964223a2265786966222c22726571756573745f6964223a322c226974656d73223a5b7b226974656d5f6964223a31302c226974656d5f6b6579223a2266696c653a2f70686f746f732f612e6a7067222c226974656d5f726576223a312c2267656e223a2267656e2d303031222c2272657072223a7b22726f6c65223a227072696d617279222c226d696d65223a22696d6167652f6a706567222c22616363657373223a7b226b696e64223a2266696c655f70617468222c2270617468223a222f70686f746f732f612e6a7067227d2c227374616d70223a7b226b696e64223a2266696c65222c22646576223a312c22696e6f223a322c2273697a65223a313032342c226d74696d655f6e73223a313730303030303030303030303030303030307d2c227769647468223a313932302c22686569676874223a313038307d2c22666163657473223a7b7d7d5d2c22636f6e74726f6c5f76616c756573223a7b7d7d7d"
+    },
+    {
+      "name": "enrich_batch_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "results": [
+            {
+              "item_id": 10,
+              "request_id": 2,
+              "gen": "gen-001",
+              "attributes": {
+                "model": "SpatialCam X1"
+              }
+            },
+            {
+              "item_id": 11,
+              "request_id": 2,
+              "gen": "gen-002",
+              "state": {
+                "state": "n/a",
+                "reason": "no EXIF"
+              }
+            }
+          ]
+        }
+      },
+      "wire_hex": "000000dd007b226a736f6e727063223a22322e30222c226964223a322c22726573756c74223a7b22726573756c7473223a5b7b226974656d5f6964223a31302c22726571756573745f6964223a322c2267656e223a2267656e2d303031222c2261747472696275746573223a7b226d6f64656c223a225370617469616c43616d205831227d7d2c7b226974656d5f6964223a31312c22726571756573745f6964223a322c2267656e223a2267656e2d303032222c227374617465223a7b227374617465223a226e2f61222c22726561736f6e223a226e6f2045584946227d7d5d7d7d"
+    },
+    {
+      "name": "layout_numeric_f32_attachment",
+      "kind": 1,
+      "msg_id": 42,
+      "attachment_id": 0,
+      "payload_hex": "0000c03f0000c07f000010c0",
+      "wire_hex": "0000001801000000000000002a000000000000c03f0000c07f000010c0"
+    },
+    {
+      "name": "layout_categorical_u32_attachment",
+      "kind": 1,
+      "msg_id": 42,
+      "attachment_id": 1,
+      "payload_hex": "000000000200000001000000",
+      "wire_hex": "0000001801000000000000002a00000001000000000200000001000000"
+    },
+    {
+      "name": "layout_project_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "layout.project",
+        "params": {
+          "layout_id": "conformance",
+          "item_ids": [
+            1,
+            2,
+            3
+          ],
+          "facet_columns": [
+            {
+              "encoding": "numeric_f32",
+              "key": "std.x",
+              "display_name": "X",
+              "attachment_id": 0,
+              "len": 3
+            },
+            {
+              "encoding": "categorical",
+              "key": "exif.model",
+              "display_name": "Model",
+              "dict": [
+                "CamA",
+                "CamB"
+              ],
+              "codes_attachment_id": 1,
+              "null_code": 2,
+              "len": 3
+            }
+          ],
+          "control_values": {},
+          "offset": 0,
+          "limit": 100
+        }
+      },
+      "wire_hex": "00000188007b226a736f6e727063223a22322e30222c226964223a34322c226d6574686f64223a226c61796f75742e70726f6a656374222c22706172616d73223a7b226c61796f75745f6964223a22636f6e666f726d616e6365222c226974656d5f696473223a5b312c322c335d2c2266616365745f636f6c756d6e73223a5b7b22656e636f64696e67223a226e756d657269635f663332222c226b6579223a227374642e78222c22646973706c61795f6e616d65223a2258222c226174746163686d656e745f6964223a302c226c656e223a337d2c7b22656e636f64696e67223a2263617465676f726963616c222c226b6579223a22657869662e6d6f64656c222c22646973706c61795f6e616d65223a224d6f64656c222c2264696374223a5b2243616d41222c2243616d42225d2c22636f6465735f6174746163686d656e745f6964223a312c226e756c6c5f636f6465223a322c226c656e223a337d5d2c22636f6e74726f6c5f76616c756573223a7b7d2c226f6666736574223a302c226c696d6974223a3130307d7d"
+    },
+    {
+      "name": "cancel_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "$/cancelRequest",
+        "params": {
+          "request_id": 42
+        }
+      },
+      "wire_hex": "00000047007b226a736f6e727063223a22322e30222c226d6574686f64223a22242f63616e63656c52657175657374222c22706172616d73223a7b22726571756573745f6964223a34327d7d"
+    },
+    {
+      "name": "host_read_item_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "host.read_item",
+        "params": {
+          "item_id": 10,
+          "repr_index": 0,
+          "max_bytes": 4096
+        }
+      },
+      "wire_hex": "0000006a007b226a736f6e727063223a22322e30222c226964223a392c226d6574686f64223a22686f73742e726561645f6974656d222c22706172616d73223a7b226974656d5f6964223a31302c22726570725f696e646578223a302c226d61785f6279746573223a343039367d7d"
+    },
+    {
+      "name": "host_read_item_attachment",
+      "kind": 1,
+      "msg_id": 9,
+      "attachment_id": 0,
+      "payload_hex": "ffd8ffd9",
+      "wire_hex": "0000001001000000000000000900000000ffd8ffd9"
+    },
+    {
+      "name": "host_read_item_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "mime": "image/jpeg",
+          "size": 4,
+          "attachment_id": 0
+        }
+      },
+      "wire_hex": "00000052007b226a736f6e727063223a22322e30222c226964223a392c22726573756c74223a7b226d696d65223a22696d6167652f6a706567222c2273697a65223a342c226174746163686d656e745f6964223a307d7d"
+    },
+    {
+      "name": "host_read_item_access_denied",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32001,
+          "message": "access denied"
+        }
+      },
+      "wire_hex": "0000004b007b226a736f6e727063223a22322e30222c226964223a31302c226572726f72223a7b22636f6465223a2d33323030312c226d657373616765223a226163636573732064656e696564227d7d"
+    }
+  ]
+}
