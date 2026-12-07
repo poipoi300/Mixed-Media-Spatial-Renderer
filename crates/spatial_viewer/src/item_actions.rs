@@ -341,8 +341,14 @@ pub(crate) struct ItemActions {
     state: CatalogState,
     /// Per-item answers for actions with live state, by point key.
     live: HashMap<String, Vec<ActionDescriptor>>,
-    live_fetches: Vec<(String, Receiver<CatalogReply>)>,
+    /// Per-item questions in flight: the key, the [`Self::clock`] reading
+    /// when it was asked, and where the answer arrives.
+    live_fetches: Vec<(String, u64, Receiver<CatalogReply>)>,
     jobs: HashMap<String, JobRecord>,
+    /// Counts job updates and live questions, so an answer can tell the jobs
+    /// it already knew about from the ones that began after it was asked.
+    clock: u64,
+    job_stamps: HashMap<String, u64>,
     executions: Vec<Execution>,
     pub(crate) engine: EffectEngine,
     /// Where a question to the user opens: where the last menu did.
@@ -359,6 +365,8 @@ impl Default for ItemActions {
             live: HashMap::new(),
             live_fetches: Vec::new(),
             jobs: HashMap::new(),
+            clock: 0,
+            job_stamps: HashMap::new(),
             executions: Vec::new(),
             engine: EffectEngine::default(),
             anchor: Vec2::ZERO,
@@ -380,6 +388,7 @@ impl ItemActions {
         self.live.clear();
         self.live_fetches.clear();
         self.jobs.clear();
+        self.job_stamps.clear();
         self.executions.clear();
     }
 
@@ -399,6 +408,8 @@ impl ItemActions {
         action_id: &str,
         state: ActionJobState,
     ) {
+        self.clock += 1;
+        self.job_stamps.insert(job_id.to_owned(), self.clock);
         let record = self
             .jobs
             .entry(job_id.to_owned())
@@ -415,6 +426,38 @@ impl ItemActions {
             record.action_id = action_id.to_owned();
         }
         record.state = state;
+    }
+
+    /// Takes the host's per-item answer over what the viewer cached. A job
+    /// still marked running whose action the host now offers again was
+    /// finished while the viewer was not told (a missed or late stream
+    /// update), and the menu shows the host's word for it instead. A job
+    /// started after the question was asked is left alone.
+    fn apply_live(&mut self, key: &str, asked_at: u64, answer: Vec<ActionDescriptor>) {
+        let finished: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.state.status == ActionJobStatus::Running
+                    && job.point_key.as_deref() == Some(key)
+                    && self
+                        .job_stamps
+                        .get(&job.job_id)
+                        .is_some_and(|at| *at < asked_at)
+                    && self.catalog.iter().any(|action| {
+                        action.id == job.action_id && action.dynamic_state && is_supported(action)
+                    })
+                    && answer.iter().any(|item| {
+                        item.id == job.action_id && is_supported(item) && !item.disabled
+                    })
+            })
+            .map(|job| job.job_id.clone())
+            .collect();
+        for job_id in finished {
+            self.jobs.remove(&job_id);
+            self.job_stamps.remove(&job_id);
+        }
+        self.live.insert(key.to_owned(), answer);
     }
 
     /// The rows an item's menu gains: the actions that apply to it.
@@ -439,14 +482,16 @@ impl ItemActions {
         wake: Option<bevy::winit::EventLoopProxy<WinitUserEvent>>,
     ) {
         if !self.catalog.iter().any(|action| action.dynamic_state)
-            || self.live_fetches.iter().any(|(key, _)| key == point_key)
+            || self.live_fetches.iter().any(|(key, ..)| key == point_key)
         {
             return;
         }
         let client = client.clone();
         let key = point_key.to_owned();
         let (send, reply) = bounded(1);
-        self.live_fetches.push((point_key.to_owned(), reply));
+        self.clock += 1;
+        self.live_fetches
+            .push((point_key.to_owned(), self.clock, reply));
         std::thread::spawn(move || {
             let _ = send.send(client.item_actions(&key));
             if let Some(wake) = wake {
@@ -665,19 +710,17 @@ pub(crate) fn drive_item_actions(
     let mut arrived = Vec::new();
     actions
         .live_fetches
-        .retain(|(key, reply)| match reply.try_recv() {
+        .retain(|(key, asked_at, reply)| match reply.try_recv() {
             Ok(result) => {
-                arrived.push((key.clone(), result));
+                arrived.push((key.clone(), *asked_at, result));
                 false
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => false,
         });
-    for (key, result) in arrived {
+    for (key, asked_at, result) in arrived {
         match result {
-            Ok(answer) => {
-                actions.live.insert(key, answer.actions);
-            }
+            Ok(answer) => actions.apply_live(&key, asked_at, answer.actions),
             Err(error) => eprintln!("Failed to fetch the actions of {key}: {error}"),
         }
     }
@@ -1054,6 +1097,108 @@ mod tests {
         let items = action_items(&download, Some(&cancelled));
         assert!(matches!(&items[0], ContextMenuItem::Info { value, .. } if value == "Cancelled"));
         assert!(matches!(&items[1], ContextMenuItem::Action { label, .. } if label == "Try again"));
+    }
+
+    fn dynamic_download() -> ActionDescriptor {
+        ActionDescriptor {
+            dynamic_state: true,
+            label: "Download".to_owned(),
+            ..action("download", CapPredicate::Always)
+        }
+    }
+
+    fn running_download(actions: &mut ItemActions) {
+        actions.catalog = vec![dynamic_download()];
+        actions.upsert_job(
+            "job-1",
+            Some("k1"),
+            "download",
+            ActionJobState {
+                status: ActionJobStatus::Running,
+                label: Some("Saving\u{2026}".to_owned()),
+                detail: None,
+                result_path: None,
+                progress: Some(0.5),
+            },
+        );
+    }
+
+    fn menu_labels(actions: &ItemActions) -> Vec<String> {
+        let live = actions.live.get("k1").map(Vec::as_slice);
+        let visible = visible_actions(
+            &actions.catalog,
+            live,
+            ActionTargetScope::SingleBillboard,
+            &[],
+            &[],
+        );
+        action_sections(&visible, |id| actions.job_for(Some("k1"), id))
+            .into_iter()
+            .flat_map(|section| section.items)
+            .map(|item| match item {
+                ContextMenuItem::Action { label, .. } | ContextMenuItem::Info { label, .. } => {
+                    label
+                }
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_terminal_answer_for_the_item_supersedes_a_cached_running_job() {
+        for (label, value) in [
+            ("Show in file browser", Some("/dl/a.mp4")),
+            ("Try again", Some("No space left")),
+        ] {
+            let mut actions = ItemActions::default();
+            running_download(&mut actions);
+            assert_eq!(menu_labels(&actions)[0], "Saving\u{2026}");
+
+            // A question asked after the job began and answered not running.
+            actions.clock += 1;
+            let asked_at = actions.clock;
+            let mut answer = dynamic_download();
+            answer.label = label.to_owned();
+            answer.value = value.map(str::to_owned);
+            actions.apply_live("k1", asked_at, vec![answer]);
+
+            assert!(actions.job_for(Some("k1"), "download").is_none());
+            assert_eq!(menu_labels(&actions), [label]);
+        }
+    }
+
+    #[test]
+    fn a_running_answer_or_a_newer_job_keeps_the_cached_running_job() {
+        let mut actions = ItemActions::default();
+        running_download(&mut actions);
+        let mut still_running = dynamic_download();
+        still_running.label = "Saving\u{2026} 50%".to_owned();
+        still_running.disabled = true;
+        actions.clock += 1;
+        actions.apply_live("k1", actions.clock, vec![still_running]);
+        assert!(actions.job_for(Some("k1"), "download").is_some());
+
+        // The question went out before the job began, so its answer is stale.
+        let asked_at = actions.clock;
+        actions.upsert_job(
+            "job-2",
+            Some("k1"),
+            "download",
+            ActionJobState {
+                status: ActionJobStatus::Running,
+                label: None,
+                detail: None,
+                result_path: None,
+                progress: None,
+            },
+        );
+        actions.apply_live("k1", asked_at, vec![dynamic_download()]);
+        assert_eq!(
+            actions
+                .job_for(Some("k1"), "download")
+                .map(|job| job.job_id),
+            Some("job-2".to_owned())
+        );
     }
 
     #[test]
