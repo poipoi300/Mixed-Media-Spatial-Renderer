@@ -741,11 +741,7 @@ fn begin_text_edit(form: &mut SourcesForm, text_entry: &mut TextEntry, index: us
     };
     let current = form.effective(field).as_text();
     form.editing_field = Some(index);
-    if field.submit_on_enter {
-        text_entry.begin(TextEntryTarget::SourceField, &current);
-    } else {
-        text_entry.begin_multiline(TextEntryTarget::SourceField, &current);
-    }
+    text_entry.begin(TextEntryTarget::SourceField, &current);
 }
 
 /// Carries what is typed into a field over to the draft as it is typed, so
@@ -1246,5 +1242,28 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn source_path_paste_trims_trailing_newline() {
+        let mut form = SourcesForm::default();
+        form.set_connected(true);
+        form.request_schemas();
+        form.take_requests();
+        form.show_schemas(vec![SourceSchema {
+            plugin_id: "example:plot".to_owned(),
+            alias: "plot".to_owned(),
+            label: "Plot".to_owned(),
+            description: String::new(),
+            widgets: vec![text_widget("path", "Folder", "")],
+            visible_when: BTreeMap::new(),
+            numeric_presets: Default::default(),
+            uses_browser_cookies: false,
+        }]);
+        assert!(!form.visible_fields()[0].submit_on_enter);
+        let mut text_entry = TextEntry::default();
+        begin_text_edit(&mut form, &mut text_entry, 0);
+        text_entry.paste("/x\n");
+        assert_eq!(text_entry.text(TextEntryTarget::SourceField), Some("/x"));
     }
 }

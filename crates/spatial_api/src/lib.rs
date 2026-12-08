@@ -64,9 +64,10 @@ use std::time::Duration;
 /// body read — not to the whole request, so a catalog stream may run for any
 /// length of time as long as the server keeps sending heartbeats inside it.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Resolving an upstream media stream can wait on the host's 120 s plugin deadline.
+const STREAM_RESOLVE_TIMEOUT: Duration = Duration::from_secs(130);
 /// A download saves a whole video before it answers, which can take a
 /// while for a long one.
-const STREAM_RESOLVE_TIMEOUT: Duration = Duration::from_secs(130);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITY_SESSION_VIEWPORT: &str = "session_viewport";

@@ -143,7 +143,7 @@ impl TextEntry {
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    pub(crate) fn paste(&mut self, text: &str) {
         let Some(target) = self.editing else {
             return;
         };

@@ -976,21 +976,30 @@ pub(crate) fn stabilize_streamed_point(
     }
 }
 
-/// Tears down the current projection scene (markers, billboards, gizmo) and
-/// rebuilds it for `projection`, updating navigation, loading, and camera
-/// state to match. Shared by catalog reloads and dimension changes.
 fn preserve_capabilities(relayout: &mut ProjectionPage, current: &ProjectionPage) {
     // Only a delta that preserves point membership and order can leave a
-    // relayout running. Its bits are indexed against the current table.
-    debug_assert_eq!(relayout.points.len(), current.points.len());
+    // relayout running. Guard at runtime so release builds never copy caps
+    // onto the wrong point if a future caller violates that assumption.
+    if relayout.points.len() != current.points.len()
+        || relayout
+            .points
+            .iter()
+            .zip(&current.points)
+            .any(|(point, latest)| {
+                point.point_key != latest.point_key || point.image_id != latest.image_id
+            })
+    {
+        return;
+    }
     relayout.cap_table.clone_from(&current.cap_table);
     for (point, latest) in relayout.points.iter_mut().zip(&current.points) {
-        debug_assert_eq!(point.point_key, latest.point_key);
-        debug_assert_eq!(point.image_id, latest.image_id);
         point.caps.clone_from(&latest.caps);
     }
 }
 
+/// Tears down the current projection scene (markers, billboards, gizmo) and
+/// rebuilds it for `projection`, updating navigation, loading, and camera
+/// state to match. Shared by catalog reloads and dimension changes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_projection_to_scene(
     commands: &mut Commands,
