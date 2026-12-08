@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use spatial_api::{ProjectionRequest, ViewportRequest, CAPABILITY_PANEL_V2};
+use spatial_api::{
+    ProjectionRequest, SubmitRejection, ViewportRequest, CAPABILITY_PANEL_V2,
+    CAPABILITY_SESSION_SETTLEMENT,
+};
 use spatial_plugin_protocol::{ItemKey, PluginActivityNotice, RepresentationAccess};
 
 use crate::catalog::Identities;
@@ -23,6 +26,8 @@ const TICK: Duration = Duration::from_millis(250);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_SCENES: usize = 16;
+const MAX_PENDING_NOTICES: usize = 128;
 const MAX_DELTA_BYTES: usize = 512 * 1024;
 const MAX_SESSIONS: usize = 64;
 
@@ -44,7 +49,7 @@ struct SessionHandle {
 }
 
 enum Command {
-    Attach(ProjectionRequest, SyncSender<Vec<u8>>, Sender<Result<()>>),
+    Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
     Media(Option<String>, String, Sender<Option<MediaTarget>>),
@@ -63,7 +68,7 @@ impl Drop for Manager {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaTarget {
     File(String),
     Stream {
@@ -73,9 +78,9 @@ pub enum MediaTarget {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ItemTarget {
-    pub origins: BTreeMap<String, ItemKey>,
+    pub origins: BTreeMap<String, (ItemKey, Option<u64>)>,
     pub caps: Vec<u16>,
     pub cap_table: Vec<String>,
 }
@@ -89,6 +94,28 @@ impl std::fmt::Display for SessionExpired {
     }
 }
 impl std::error::Error for SessionExpired {}
+
+#[derive(Debug)]
+pub struct SessionBusy(pub String);
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Catalog session {} is busy", self.0)
+    }
+}
+impl std::error::Error for SessionBusy {}
+
+pub(crate) fn wait_for_command<T>(
+    response: Receiver<Result<T>>,
+    id: &str,
+    timeout: Duration,
+) -> Result<T> {
+    match response.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(SessionBusy(id.into()).into()),
+        Err(RecvTimeoutError::Disconnected) => Err(SessionExpired(id.into()).into()),
+    }
+}
 
 pub fn require_panel(request: &ProjectionRequest) -> Result<()> {
     if !request.has_capability(CAPABILITY_PANEL_V2) {
@@ -121,7 +148,7 @@ impl Sessions {
 
     pub fn stream(&self, request: ProjectionRequest) -> Result<Stream> {
         require_panel(&request)?;
-        let (tx, rx) = mpsc::sync_channel(8);
+        let (tx, stream) = Stream::channel();
         if let Some(id) = &request.session_id {
             let expiration = || SessionExpired(id.clone());
             let handle = self.handle(id)?;
@@ -130,16 +157,11 @@ impl Sessions {
                 .tx
                 .send(Command::Attach(request.clone(), tx, reply))
                 .map_err(|_| expiration())?;
-            response
-                .recv_timeout(COMMAND_TIMEOUT)
-                .map_err(|_| expiration())??;
+            wait_for_command(response, id, COMMAND_TIMEOUT)?;
         } else {
             self.start(request, Startup::Stream(tx))?;
         }
-        Ok(Stream {
-            rx,
-            cursor: Cursor::new(Vec::new()),
-        })
+        Ok(stream)
     }
 
     fn start(&self, request: ProjectionRequest, startup: Startup) -> Result<()> {
@@ -177,7 +199,9 @@ impl Sessions {
         thread::Builder::new()
             .name(format!("spatial-session-{}", &id[..8]))
             .spawn(move || {
-                let _ = worker.run(&rx);
+                if let Err(error) = worker.run(&rx) {
+                    eprintln!("Catalog session {cleanup} stopped: {error:#}");
+                }
                 if let Some(manager) = manager.upgrade() {
                     if let Ok(mut sessions) = manager.sessions.lock() {
                         sessions.remove(&cleanup);
@@ -197,10 +221,7 @@ impl Sessions {
                 .tx
                 .send(Command::Submit(request.clone(), reply))
                 .map_err(|_| expiration())?;
-            return Ok(rx
-                .recv_timeout(COMMAND_TIMEOUT)
-                .map_err(|_| expiration())??
-                .unwrap_or_else(|| json!({})));
+            return Ok(wait_for_command(rx, id, COMMAND_TIMEOUT)?.unwrap_or_else(|| json!({})));
         }
         let deadline = Instant::now() + PROJECTION_DEADLINE;
         let (tx, rx) = mpsc::channel();
@@ -227,65 +248,90 @@ impl Sessions {
             .tx
             .send(Command::Viewport(viewport.clone(), reply))
             .map_err(|_| expiration())?;
-        rx.recv_timeout(COMMAND_TIMEOUT).map_err(|_| expiration())?
+        wait_for_command(rx, &viewport.session_id, COMMAND_TIMEOUT)
     }
 
-    fn all(&self) -> Vec<SessionHandle> {
+    fn all(&self) -> Vec<(String, SessionHandle)> {
         self.manager
             .sessions
             .lock()
-            .map(|sessions| sessions.values().cloned().collect())
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .map(|(id, handle)| (id.clone(), handle.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    pub fn media(&self, key: Option<String>, path: String) -> Option<MediaTarget> {
-        let results: Vec<_> = self
-            .all()
-            .into_iter()
-            .filter_map(|session| {
-                let (reply, rx) = mpsc::channel();
-                session
-                    .tx
-                    .send(Command::Media(key.clone(), path.clone(), reply))
-                    .ok()?;
-                Some(rx)
-            })
-            .collect();
+    fn lookup<T: Eq>(
+        &self,
+        session: Option<&str>,
+        query: impl Fn(Sender<Option<T>>) -> Command,
+    ) -> Result<Option<T>> {
+        let handles = match session {
+            Some(id) => vec![(id.to_owned(), self.handle(id)?)],
+            None => self.all(),
+        };
+        let mut replies = Vec::with_capacity(handles.len());
+        for (id, handle) in handles {
+            let (reply, response) = mpsc::channel();
+            if handle.tx.send(query(reply)).is_ok() {
+                replies.push((id, response));
+            } else if session.is_some() {
+                return Err(SessionExpired(id).into());
+            }
+        }
         let deadline = Instant::now() + COMMAND_TIMEOUT;
-        results.into_iter().find_map(|rx| {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()
-                .flatten()
+        let mut found = None;
+        for (id, reply) in replies {
+            match reply.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Some(value)) => {
+                    if found.as_ref().is_some_and(|previous| previous != &value) {
+                        bail!("Catalog target belongs to multiple sessions");
+                    }
+                    found = Some(value);
+                }
+                Err(RecvTimeoutError::Timeout) => return Err(SessionBusy(id).into()),
+                Err(RecvTimeoutError::Disconnected) if session.is_some() => {
+                    return Err(SessionExpired(id).into());
+                }
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn media(
+        &self,
+        key: Option<String>,
+        path: String,
+        session: Option<&str>,
+    ) -> Result<Option<MediaTarget>> {
+        self.lookup(session, |reply| {
+            Command::Media(key.clone(), path.clone(), reply)
         })
     }
 
-    pub fn item(&self, key: &str) -> Option<ItemTarget> {
-        let results: Vec<_> = self
-            .all()
-            .into_iter()
-            .filter_map(|session| {
-                let (reply, rx) = mpsc::channel();
-                session.tx.send(Command::Item(key.into(), reply)).ok()?;
-                Some(rx)
-            })
-            .collect();
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        results.into_iter().find_map(|rx| {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()
-                .flatten()
-        })
+    pub fn item(&self, key: &str, session: Option<&str>) -> Result<Option<ItemTarget>> {
+        self.lookup(session, |reply| Command::Item(key.into(), reply))
     }
 
-    pub fn action(&self, event: Value) {
-        for session in self.all() {
-            let _ = session.tx.send(Command::Action(event.clone()));
+    pub fn action(&self, event: Value, session: Option<&str>) {
+        if let Some(id) = session {
+            if let Ok(handle) = self.handle(id) {
+                let _ = handle.tx.send(Command::Action(event));
+            }
+        } else {
+            for (_, handle) in self.all() {
+                let _ = handle.tx.send(Command::Action(event.clone()));
+            }
         }
     }
 }
 
 enum Startup {
-    Stream(SyncSender<Vec<u8>>),
+    Stream(StreamTarget),
     Finite {
         tx: Sender<(Value, bool)>,
         deadline: Instant,
@@ -301,18 +347,23 @@ struct WorkerStart {
     identities: Identities,
 }
 
+struct YieldCover {
+    generation: u64,
+    request: u64,
+}
+
 struct Worker {
     pipeline: Pipeline,
     stream: StreamState,
-    target: Option<SyncSender<Vec<u8>>>,
+    target: Option<StreamTarget>,
     last_contact: Instant,
-    last_heartbeat: Instant,
-    activities: BTreeMap<String, PluginActivityNotice>,
+    activities: BTreeMap<String, (u64, PluginActivityNotice)>,
     activity_seq: u64,
     activity_dirty: bool,
     publication: Publication,
-    covers: VecDeque<(u64, Vec<String>)>,
-    acknowledged: BTreeMap<String, u64>,
+    submit_replies: BTreeMap<u64, Result<Option<Value>, String>>,
+    settlement: bool,
+    covers: VecDeque<(u64, BTreeMap<String, YieldCover>)>,
 }
 
 struct Publication {
@@ -364,22 +415,23 @@ impl WorkerStart {
         let session = supervisor.id();
         let events = supervisor.subscribe(session)?;
         let now = Instant::now();
+        let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
         let mut worker = Worker {
             pipeline: Pipeline::new(supervisor, session, cache, request, identities),
             stream: StreamState::new(id),
             target: None,
             last_contact: now,
-            last_heartbeat: now,
             activities: BTreeMap::new(),
             activity_seq: 0,
             activity_dirty: false,
             publication: Publication::new(now),
+            submit_replies: BTreeMap::new(),
+            settlement,
             covers: VecDeque::new(),
-            acknowledged: BTreeMap::new(),
         };
         let finite = match startup {
             Startup::Stream(target) => {
-                worker.target = Some(target);
+                worker.attach(target);
                 worker.publish(true)?;
                 None
             }
@@ -405,16 +457,20 @@ impl WorkerStart {
                     {
                         return Ok(());
                     }
-                } else if worker.target.is_some() {
-                    worker.publish(false)?;
-                    if now.duration_since(worker.last_heartbeat) >= HEARTBEAT {
-                        worker.send(json!({"kind": "heartbeat"}));
+                } else {
+                    if worker
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| !target.connected())
+                    {
+                        worker.detach();
                     }
                     if worker.target.is_some() {
+                        worker.publish(false)?;
                         worker.last_contact = now;
+                    } else if now.duration_since(worker.last_contact) >= IDLE_TIMEOUT {
+                        return Ok(());
                     }
-                } else if now.duration_since(worker.last_contact) >= IDLE_TIMEOUT {
-                    return Ok(());
                 }
                 next_tick = now + TICK;
             }
@@ -428,16 +484,32 @@ impl WorkerStart {
 }
 
 impl Worker {
+    fn attach(&mut self, target: StreamTarget) {
+        self.target = Some(target);
+        self.pipeline
+            .supervisor
+            .viewer_presence(self.pipeline.session_id(), true);
+    }
+
+    fn detach(&mut self) {
+        self.target = None;
+        self.pipeline
+            .supervisor
+            .viewer_presence(self.pipeline.session_id(), false);
+    }
+
     fn command(&mut self, command: Command) {
         self.last_contact = Instant::now();
         match command {
             Command::Stop => unreachable!(),
             Command::Attach(request, target, reply) => {
+                if !target.connected() {
+                    return;
+                }
                 self.stream.resync(request.stream_epoch);
-                self.target = Some(target);
-                self.activity_seq = 0;
+                self.settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
+                self.attach(target);
                 self.covers.clear();
-                self.acknowledged.clear();
                 self.activity_dirty = !self.activities.is_empty();
                 let result = self.publish(true);
                 let _ = reply.send(result);
@@ -446,11 +518,7 @@ impl Worker {
                 let result = if request.stream_epoch != self.stream.epoch {
                     Err(SessionExpired(self.stream.id.clone()).into())
                 } else {
-                    self.pipeline.update_request(request).and_then(|rejection| {
-                        rejection
-                            .map(|rejection| self.rejection_wire(&rejection))
-                            .transpose()
-                    })
+                    self.submit(request)
                 };
                 let _ = reply.send(result);
             }
@@ -458,6 +526,7 @@ impl Worker {
                 let result = if viewport.stream_epoch != self.stream.epoch {
                     Err(SessionExpired(self.stream.id.clone()).into())
                 } else {
+                    self.stream.acknowledge_rejections(viewport.rejection_ack);
                     if viewport.coord_revision == self.stream.coord_revision {
                         self.acknowledge(viewport.yield_ack_seq);
                     }
@@ -475,6 +544,40 @@ impl Worker {
         }
     }
 
+    fn submit(&mut self, request: ProjectionRequest) -> Result<Option<Value>> {
+        let seq = request.submit_seq;
+        if let Some(previous) = self.submit_replies.get(&seq) {
+            return previous.clone().map_err(anyhow::Error::msg);
+        }
+        if self.settlement
+            && self.pipeline.is_new_submit(seq)
+            && self.stream.rejections.len() + self.pipeline.pending_submit_count()
+                >= MAX_PENDING_NOTICES
+        {
+            return Err(SessionBusy(self.stream.id.clone()).into());
+        }
+        let result = self.pipeline.update_request(request).and_then(|rejection| {
+            rejection
+                .map(|rejection| self.rejection_wire(&rejection))
+                .transpose()
+        });
+        // A timed-out caller retries the same sequence. Replay validation
+        // failures after the pipeline has recorded that sequence.
+        if seq != 0 && !matches!(result, Ok(None)) {
+            self.submit_replies.insert(
+                seq,
+                result
+                    .as_ref()
+                    .map(Clone::clone)
+                    .map_err(ToString::to_string),
+            );
+            if self.submit_replies.len() > MAX_PENDING_NOTICES {
+                self.submit_replies.pop_first();
+            }
+        }
+        result
+    }
+
     fn rejection_wire(&self, rejection: &Rejection) -> Result<Value> {
         let scene = self.pipeline.scene()?;
         let mut wire = scene.panel.wire();
@@ -484,11 +587,15 @@ impl Worker {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Activity { plugin_id, notice } => {
+            Event::Activity {
+                plugin_id,
+                generation,
+                notice,
+            } => {
                 if notice == PluginActivityNotice::default() {
                     self.activities.remove(&plugin_id);
                 } else {
-                    self.activities.insert(plugin_id, notice);
+                    self.activities.insert(plugin_id, (generation, notice));
                 }
                 self.activity_dirty = true;
             }
@@ -510,16 +617,31 @@ impl Worker {
 
     fn send(&mut self, value: Value) {
         if let Some(target) = &self.target {
-            if target.try_send(line(&value)).is_err() {
-                self.target = None;
-            } else {
-                self.last_heartbeat = Instant::now();
+            if !target.send(value, &self.stream) {
+                self.detach();
             }
         }
     }
 
     fn publish(&mut self, force_baseline: bool) -> Result<()> {
         let now = Instant::now();
+        let deferred = std::mem::take(&mut self.pipeline.deferred_rejections);
+        let rejected = !deferred.is_empty();
+        for rejection in deferred {
+            self.stream.rejection_serial += 1;
+            self.stream.rejections.push_back(SubmitRejection {
+                serial: self.stream.rejection_serial,
+                submit_seq: rejection.submit_seq,
+                message: rejection.message,
+                clear_drafts: rejection.clear_drafts,
+            });
+        }
+        if !self.settlement {
+            while self.stream.rejections.len() > MAX_PENDING_NOTICES {
+                self.stream.rejections.pop_front();
+            }
+        }
+        self.stream.rejections_dirty |= rejected;
         let count = self.pipeline.catalog.items().count();
         let previous = self.stream.previous.as_ref();
         let handoff_pending = previous.is_some_and(|scene| {
@@ -527,7 +649,7 @@ impl Worker {
                 .layout_handoff_pending(&scene.view_key.layout_id)
         });
         let submit_finished = previous
-            .is_some_and(|scene| scene.submit_seq != self.pipeline.applied_submit)
+            .is_some_and(|scene| scene.submit_seq != self.pipeline.published_submit())
             || self.publication.rejection != self.pipeline.rejection;
         if !handoff_pending
             && (force_baseline
@@ -542,7 +664,7 @@ impl Worker {
             if let Some(value) = self.stream.publish(scene) {
                 self.send(value);
             }
-        } else if force_baseline {
+        } else if force_baseline || rejected {
             if let Some(scene) = previous.cloned() {
                 if let Some(value) = self.stream.publish(scene) {
                     self.send(value);
@@ -557,33 +679,44 @@ impl Worker {
     }
 
     fn publish_activity(&mut self) {
-        self.activity_seq += 1;
+        self.activity_seq = self.pipeline.supervisor.id();
         let seq = self.activity_seq;
         let plus: Vec<_> = self
             .activities
             .iter()
-            .filter(|(_, notice)| notice.busy_local_gpu && notice.local_gpu_shared)
+            .filter(|(_, (_, notice))| notice.busy_local_gpu && notice.local_gpu_shared)
             .collect();
-        let active_jobs = self
-            .activities
-            .values()
-            .fold(0u32, |sum, notice| sum.saturating_add(notice.active_jobs));
+        let active_jobs = self.activities.values().fold(0u32, |sum, (_, notice)| {
+            sum.saturating_add(notice.active_jobs)
+        });
         let evict_to_mib = plus
             .iter()
-            .filter_map(|(_, notice)| notice.evict_to_mib)
+            .filter_map(|(_, (_, notice))| notice.evict_to_mib)
             .min();
         let message = self
             .activities
             .values()
-            .find_map(|notice| notice.message.as_deref());
-        self.covers
-            .push_back((seq, plus.iter().map(|(id, _)| (*id).clone()).collect()));
+            .find_map(|(_, notice)| notice.message.as_deref());
+        self.covers.push_back((
+            seq,
+            plus.iter()
+                .map(|(id, (generation, notice))| {
+                    (
+                        (*id).clone(),
+                        YieldCover {
+                            generation: *generation,
+                            request: notice.yield_request.unwrap_or(seq),
+                        },
+                    )
+                })
+                .collect(),
+        ));
         if self.covers.len() > 128 {
             self.covers.pop_front();
         }
         self.send(json!({
             "kind": "activity", "session_id": self.stream.id, "stream_epoch": self.stream.epoch,
-            "seq": seq, "busy_local_gpu": self.activities.values().any(|notice| notice.busy_local_gpu),
+            "seq": seq, "busy_local_gpu": self.activities.values().any(|(_, notice)| notice.busy_local_gpu),
             "local_gpu_shared": !plus.is_empty(), "evict_to_mib": evict_to_mib,
             "active_jobs": active_jobs, "message": message,
         }));
@@ -599,25 +732,17 @@ impl Worker {
             .front()
             .is_some_and(|(covered, _)| *covered <= seq)
         {
-            if let Some((covered, ids)) = self.covers.pop_front() {
-                for id in ids {
-                    newest.insert(id, covered);
-                }
+            if let Some((_, requests)) = self.covers.pop_front() {
+                newest.extend(requests);
             }
         }
-        for (id, covered) in newest {
-            if self
-                .acknowledged
-                .get(&id)
-                .is_none_or(|previous| *previous < covered)
-                && self
-                    .pipeline
-                    .supervisor
-                    .notify(&id, "host.yield_ack", &json!({"seq": covered}))
-                    .is_ok()
-            {
-                self.acknowledged.insert(id, covered);
-            }
+        for (id, cover) in newest {
+            self.pipeline.supervisor.yield_ack(
+                self.pipeline.session_id(),
+                &id,
+                cover.generation,
+                cover.request,
+            );
         }
     }
 
@@ -646,10 +771,12 @@ impl Worker {
         let key = ItemKey::parse(key).ok()?;
         let catalog = &self.pipeline.catalog;
         let item = catalog.by_key(&key)?;
-        let origins = item
-            .origins()
-            .map(|(origin, key)| (origin.plugin_id.clone(), key.clone()))
-            .collect();
+        let mut origins = BTreeMap::new();
+        for (origin, key) in item.origins() {
+            origins
+                .entry(origin.plugin_id.clone())
+                .or_insert_with(|| (key.clone(), self.pipeline.ingest_for_origin(origin)));
+        }
         let caps = item
             .capabilities()
             .iter()
@@ -682,6 +809,9 @@ pub struct StreamState {
     started: bool,
     previous: Option<Scene>,
     baseline: bool,
+    rejections: VecDeque<SubmitRejection>,
+    rejections_dirty: bool,
+    rejection_serial: u64,
 }
 
 impl StreamState {
@@ -692,7 +822,22 @@ impl StreamState {
             coord_revision: 1,
             previous: None,
             baseline: true,
+            rejections: VecDeque::new(),
+            rejections_dirty: false,
+            rejection_serial: 0,
             started: false,
+        }
+    }
+
+    fn acknowledge_rejections(&mut self, serial: u64) {
+        if serial <= self.rejection_serial {
+            while self
+                .rejections
+                .front()
+                .is_some_and(|rejection| rejection.serial <= serial)
+            {
+                self.rejections.pop_front();
+            }
         }
     }
 
@@ -734,18 +879,23 @@ impl StreamState {
                 })
         };
         self.baseline = false;
+        self.rejections_dirty = false;
         self.started = true;
         self.previous = Some(scene);
         event
     }
 
     fn snapshot(&self, scene: &Scene) -> Value {
-        json!({
+        let mut value = json!({
             "kind": "snapshot", "session_id": self.id, "stream_epoch": self.epoch,
             "coord_revision": self.coord_revision, "applied_submit_seq": scene.submit_seq,
             "view_key": scene.view_key, "roots": scene.roots, "panel": scene.panel.wire(),
             "projection": scene.page, "complete": false,
-        })
+        });
+        if !self.rejections.is_empty() {
+            value["submit_rejections"] = json!(self.rejections);
+        }
+        value
     }
 
     fn delta(&self, old: &Scene, new: &Scene) -> Option<Value> {
@@ -781,6 +931,7 @@ impl StreamState {
             && !score_changed
             && !seq_changed
             && !total_changed
+            && !self.rejections_dirty
         {
             return None;
         }
@@ -789,6 +940,9 @@ impl StreamState {
             "coord_revision": self.coord_revision, "upserts": upserts, "removals": removals,
             "applied_submit_seq": new.submit_seq,
         });
+        if self.rejections_dirty {
+            event["submit_rejections"] = json!(self.rejections);
+        }
         if total_changed {
             event["total"] = json!(new.page.total);
         }
@@ -802,9 +956,105 @@ impl StreamState {
     }
 }
 
+#[derive(Default)]
+struct StreamQueue {
+    scenes: usize,
+    events: VecDeque<(bool, Value)>,
+    closed: bool,
+}
+
+struct StreamTarget(Arc<(Mutex<StreamQueue>, Condvar)>);
+
+impl StreamTarget {
+    fn connected(&self) -> bool {
+        !self.0 .0.lock().unwrap().closed
+    }
+
+    fn send(&self, mut value: Value, state: &StreamState) -> bool {
+        let (queue, changed) = &*self.0;
+        let mut queue = queue.lock().unwrap();
+        if queue.closed {
+            return false;
+        }
+        let kind = value["kind"].as_str();
+        let scene = matches!(kind, Some("snapshot" | "delta"));
+        if scene {
+            if queue.scenes == MAX_PENDING_SCENES || (queue.scenes > 0 && kind == Some("snapshot"))
+            {
+                // A full snapshot can replace every pending delta independently
+                // of which prefix of the stream the reader already consumed.
+                queue.events.retain(|(is_scene, _)| !is_scene);
+                if kind != Some("snapshot") {
+                    value = state.snapshot(state.previous.as_ref().expect("published scene"));
+                }
+                queue.scenes = 0;
+                // The first snapshot establishes the frame for queued notices.
+                queue.events.push_front((true, value));
+                queue.scenes = 1;
+                changed.notify_one();
+                return true;
+            }
+            queue.scenes += 1;
+        } else {
+            if let Some(index) = queue.events.iter().position(|(is_scene, old)| {
+                !is_scene
+                    && old["kind"] == value["kind"]
+                    && match kind {
+                        Some("activity") => true,
+                        Some("action_state") => old["job_id"] == value["job_id"],
+                        _ => false,
+                    }
+            }) {
+                queue.events.remove(index);
+            }
+            if queue.events.len() - queue.scenes >= MAX_PENDING_NOTICES {
+                let index = queue
+                    .events
+                    .iter()
+                    .position(|(is_scene, _)| !is_scene)
+                    .unwrap();
+                queue.events.remove(index);
+            }
+        }
+        queue.events.push_back((scene, value));
+        changed.notify_one();
+        true
+    }
+}
+
+impl Drop for StreamTarget {
+    fn drop(&mut self) {
+        close_stream(&self.0);
+    }
+}
+
 pub struct Stream {
-    rx: Receiver<Vec<u8>>,
+    queue: Arc<(Mutex<StreamQueue>, Condvar)>,
     cursor: Cursor<Vec<u8>>,
+}
+
+impl Stream {
+    fn channel() -> (StreamTarget, Self) {
+        let queue = Arc::new((Mutex::new(StreamQueue::default()), Condvar::new()));
+        (
+            StreamTarget(Arc::clone(&queue)),
+            Self {
+                queue,
+                cursor: Cursor::default(),
+            },
+        )
+    }
+}
+
+fn close_stream(shared: &(Mutex<StreamQueue>, Condvar)) {
+    shared.0.lock().unwrap().closed = true;
+    shared.1.notify_one();
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        close_stream(&self.queue);
+    }
 }
 
 impl Read for Stream {
@@ -816,13 +1066,22 @@ impl Read for Stream {
         if read != 0 {
             return Ok(read);
         }
-        match self.rx.recv_timeout(HEARTBEAT) {
-            Ok(bytes) => self.cursor = Cursor::new(bytes),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.cursor = Cursor::new(line(&json!({"kind": "heartbeat"})))
+        let (queue, changed) = &*self.queue;
+        let (mut queue, _) = changed
+            .wait_timeout_while(queue.lock().unwrap(), HEARTBEAT, |queue| {
+                !queue.closed && queue.events.is_empty()
+            })
+            .unwrap();
+        let value = match queue.events.pop_front() {
+            Some((scene, value)) => {
+                queue.scenes -= usize::from(scene);
+                value
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-        }
+            None if queue.closed => return Ok(0),
+            None => json!({"kind": "heartbeat"}),
+        };
+        drop(queue);
+        self.cursor = Cursor::new(line(&value));
         self.cursor.read(buf)
     }
 }
@@ -836,6 +1095,93 @@ pub fn line(value: &Value) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retried_submit_replays_its_validation_failure() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
+        let request =
+            ProjectionRequest::new(10).with_client_capabilities(vec![CAPABILITY_PANEL_V2.into()]);
+        let mut reader = io::BufReader::new(sessions.stream(request.clone()).unwrap());
+        let mut line = String::new();
+        io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let initial: Value = serde_json::from_str(&line).unwrap();
+        let id = initial["session_id"].as_str().unwrap();
+        let request = request
+            .with_session(id, 1)
+            .with_submit_seq(1)
+            .with_controls(Default::default(), Some("missing".into()));
+        let (reply, receiver) = mpsc::channel();
+        drop(receiver);
+        sessions
+            .handle(id)
+            .unwrap()
+            .tx
+            .send(Command::Submit(request.clone(), reply))
+            .unwrap();
+        let failure = sessions.projection(request).unwrap_err().to_string();
+        assert!(failure.contains("Unknown control missing"));
+    }
+
+    #[test]
+    fn rejection_history_acknowledges_delivery_order_instead_of_submit_order() {
+        let mut stream = StreamState::new("fixture".into());
+        stream.rejection_serial = 2;
+        stream.rejections = [(1, 3), (2, 1)]
+            .into_iter()
+            .map(|(serial, submit_seq)| SubmitRejection {
+                serial,
+                submit_seq,
+                message: "Rejected".into(),
+                clear_drafts: false,
+            })
+            .collect();
+        stream.acknowledge_rejections(3);
+        assert_eq!(stream.rejections.len(), 2);
+        stream.acknowledge_rejections(1);
+        assert_eq!(stream.rejections.front().unwrap().submit_seq, 1);
+        stream.acknowledge_rejections(2);
+        assert!(stream.rejections.is_empty());
+    }
+
+    #[test]
+    fn slow_reader_gets_a_current_baseline_without_detaching() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().into(),
+            ProjectionRequest::new(10),
+            Identities::default(),
+        );
+        let mut state = StreamState::new("slow".into());
+        let (target, stream) = Stream::channel();
+        let mut reader = io::BufReader::new(stream);
+        let mut initial = String::new();
+        assert!(target.send(state.publish(pipeline.scene().unwrap()).unwrap(), &state));
+        io::BufRead::read_line(&mut reader, &mut initial).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&initial).unwrap()["kind"],
+            "snapshot"
+        );
+
+        for seq in 1..=(MAX_PENDING_SCENES as u64 + 1) {
+            let mut scene = pipeline.scene().unwrap();
+            scene.submit_seq = seq;
+            assert!(target.send(state.publish(scene).unwrap(), &state));
+        }
+        let mut coalesced = String::new();
+        io::BufRead::read_line(&mut reader, &mut coalesced).unwrap();
+        let event: Value = serde_json::from_str(&coalesced).unwrap();
+        assert_eq!(event["kind"], "snapshot");
+        assert_eq!(event["stream_epoch"], 1);
+        assert_eq!(event["applied_submit_seq"], MAX_PENDING_SCENES + 1);
+        assert!(target.connected());
+        drop(reader);
+        assert!(!target.send(json!({"kind": "heartbeat"}), &state));
+    }
 
     #[test]
     fn active_ingest_publishes_at_milestones_timeout_and_settlement() {

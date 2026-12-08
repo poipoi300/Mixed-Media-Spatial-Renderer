@@ -19,6 +19,118 @@ pub struct SourceEntry {
     pub config: ControlValues,
 }
 
+impl crate::UrlCatalog {
+    pub const SOURCE_PLUGIN_ID: &str = "builtin:url-catalog";
+
+    pub fn to_source_entry(&self) -> SourceEntry {
+        let number = |n| ControlValue::Number(f64::from(n));
+        let mut config = BTreeMap::from([
+            ("url".into(), ControlValue::Text(self.url.clone())),
+            ("search_depth".into(), number(self.search_depth)),
+            (
+                "save_videos_to_disk".into(),
+                ControlValue::Bool(self.save_videos_to_disk),
+            ),
+            (
+                "max_video_height".into(),
+                ControlValue::Text(
+                    self.max_video_height
+                        .map_or_else(|| "best".into(), |height| height.to_string()),
+                ),
+            ),
+            (
+                "scroll_for_more".into(),
+                ControlValue::Bool(self.scroll_for_more),
+            ),
+            ("as_folder".into(), ControlValue::Bool(self.as_folder)),
+        ]);
+        if self.is_paged() {
+            let last = self.first_page.saturating_add(
+                self.page_limit
+                    .saturating_sub(1)
+                    .saturating_mul(self.page_step.unwrap_or(1)),
+            );
+            config.insert("page_start".into(), number(self.first_page));
+            config.insert("page_end".into(), number(self.page_end.unwrap_or(last)));
+        } else {
+            config.insert("first_page".into(), number(self.first_page));
+            config.insert("page_limit".into(), number(self.page_limit));
+        }
+        if let Some(step) = self.page_step {
+            config.insert("page_step".into(), number(step));
+        }
+        if let Some(limit) = self.max_items {
+            config.insert("max_items".into(), number(limit));
+        }
+        if let Some(cookies) = &self.cookies_from_browser {
+            config.insert(
+                "cookies_from_browser".into(),
+                ControlValue::Text(cookies.clone()),
+            );
+        }
+        SourceEntry {
+            plugin_id: Self::SOURCE_PLUGIN_ID.into(),
+            entry_id: String::new(),
+            config,
+        }
+    }
+
+    pub fn from_source_entry(entry: &SourceEntry) -> Option<Self> {
+        if entry.plugin_id != Self::SOURCE_PLUGIN_ID {
+            return None;
+        }
+        let text = |key: &str| entry.config.get(key).map(ControlValue::as_text);
+        let number = |key: &str| {
+            entry
+                .config
+                .get(key)
+                .and_then(ControlValue::as_number)
+                .and_then(|value| {
+                    (value >= 0.0 && value <= f64::from(u32::MAX) && value.fract() == 0.0)
+                        .then_some(value as u32)
+                })
+        };
+        let flag = |key: &str| entry.config.get(key).is_some_and(ControlValue::as_bool);
+        let defaults = Self::default();
+        let first_page = number("page_start")
+            .or_else(|| number("first_page"))
+            .unwrap_or(defaults.first_page);
+        let page_end = number("page_end");
+        let page_step = number("page_step");
+        let step = page_step.unwrap_or(1).max(1);
+        let page_limit = page_end
+            .map(|end| (end.saturating_sub(first_page) / step).saturating_add(1))
+            .or_else(|| number("page_limit"))
+            .unwrap_or(defaults.page_limit);
+        let canonical_end =
+            first_page.saturating_add(page_limit.saturating_sub(1).saturating_mul(step));
+        Some(Self {
+            url: text("url")?,
+            search_depth: number("search_depth").unwrap_or(defaults.search_depth),
+            first_page,
+            page_limit,
+            save_videos_to_disk: flag("save_videos_to_disk"),
+            max_video_height: match text("max_video_height").as_deref().map(str::trim) {
+                Some(height)
+                    if height.is_empty()
+                        || height.eq_ignore_ascii_case("best")
+                        || height == "0" =>
+                {
+                    None
+                }
+                Some(height) => height.parse().ok().or(defaults.max_video_height),
+                None => defaults.max_video_height,
+            },
+            scroll_for_more: flag("scroll_for_more"),
+            as_folder: flag("as_folder"),
+            page_end: page_end.filter(|end| *end != canonical_end),
+            page_step,
+            max_items: number("max_items"),
+            cookies_from_browser: text("cookies_from_browser"),
+        })
+    }
+}
+
 /// Server-provided inputs to the viewer's saved-arrangement key.
 ///
 /// The viewer builds canonical JSON from this on every accepted snapshot and
@@ -344,6 +456,8 @@ pub struct ActionJobState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionExecuteRequest {
     pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub point_keys: Vec<String>,
     #[serde(default)]

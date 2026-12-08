@@ -11,7 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlPersist, ControlValue, ControlValues, ControlWidget, ProjectionPage, ProjectionRequest,
-    SourceEntry, ViewKeyInput,
+    SourceEntry, UrlCatalog, ViewKeyInput,
 };
 use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
@@ -34,6 +34,7 @@ const LOCAL_RESCAN: Duration = Duration::from_secs(3);
 const PENDING_RETRY_DELAY: Duration = Duration::from_secs(2);
 const JOB_TIMEOUT: Duration = Duration::from_secs(25);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(120);
+const SOURCE_CONCURRENCY: usize = 4;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const BATCH_SIZE: usize = 16;
 const MAX_PAGE: usize = 100_000;
@@ -42,6 +43,7 @@ pub struct Pipeline {
     pub catalog: Catalog,
     pub values: ControlValues,
     pub rejection: Option<Rejection>,
+    pub deferred_rejections: VecDeque<Rejection>,
     pub applied_submit: u64,
     pub request: ProjectionRequest,
     pub plugins: BTreeMap<String, Plugin>,
@@ -49,6 +51,8 @@ pub struct Pipeline {
     cache: PathBuf,
     session: u64,
     entries: Vec<SourceEntry>,
+    source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
+    next_origin: usize,
     scan: Option<Receiver<ScanEvent>>,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_due: Instant,
@@ -56,7 +60,8 @@ pub struct Pipeline {
     extensions: BTreeSet<String>,
     probe: Option<Probe>,
     probed: BTreeMap<u64, u64>,
-    sources: BTreeMap<String, SourceWork>,
+    unapproved_probes: BTreeSet<u64>,
+    sources: BTreeMap<SourceKey, SourceWork>,
     layouts: BTreeMap<String, LayoutProjectResult>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
@@ -75,6 +80,8 @@ pub struct Pipeline {
     known_scores: BTreeSet<String>,
     announced: BTreeSet<(String, String, u64, u64)>,
 }
+
+type SourceKey = (String, String, usize);
 
 struct SourceWork {
     origin: Origin,
@@ -104,6 +111,7 @@ struct Submit {
     seq: u64,
     section: String,
     alias: String,
+    layout: Option<String>,
     activated: String,
     changes: ControlValues,
 }
@@ -153,6 +161,7 @@ impl Pipeline {
             catalog: Catalog::with_identities(identities),
             values: request.control_values.clone(),
             rejection: None,
+            deferred_rejections: VecDeque::new(),
             applied_submit: 0,
             request,
             plugins: BTreeMap::new(),
@@ -160,6 +169,8 @@ impl Pipeline {
             cache,
             session,
             entries: Vec::new(),
+            source_specs: BTreeMap::new(),
+            next_origin: 0,
             scan: None,
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
@@ -167,6 +178,7 @@ impl Pipeline {
             extensions: BTreeSet::new(),
             probe: None,
             probed: BTreeMap::new(),
+            unapproved_probes: BTreeSet::new(),
             sources: BTreeMap::new(),
             layouts: BTreeMap::new(),
             pending_layout: None,
@@ -208,14 +220,16 @@ impl Pipeline {
                     .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
             });
         let panel = self.panel(&layout, frame, policy)?;
-        let unchanged_sources =
-            request.roots == self.request.roots && request.sources == self.request.sources;
+        let unchanged_sources = request.roots == self.request.roots
+            && request.sources == self.request.sources
+            && request.url_catalogs == self.request.url_catalogs;
         if let Some(activated) = request.activated.as_deref() {
             let Some((section, ids)) = panel.submit_scope(activated) else {
                 anyhow::bail!("Unknown control {activated}");
             };
             let widget = panel.typed.find(activated).expect("scoped widget");
             let rejected = |message| Rejection {
+                submit_seq: request.submit_seq,
                 section: section.into(),
                 message,
                 clear_drafts: false,
@@ -252,6 +266,7 @@ impl Pipeline {
                     seq: request.submit_seq,
                     section: section.into(),
                     alias: alias.into(),
+                    layout: (active_alias == Some(alias)).then_some(active),
                     activated: activated.into(),
                     changes,
                 });
@@ -272,18 +287,41 @@ impl Pipeline {
     }
 
     fn configure_sources(&mut self) {
+        self.entries = if self.request.sources.is_empty() {
+            self.request
+                .url_catalogs
+                .iter()
+                .map(UrlCatalog::to_source_entry)
+                .collect()
+        } else {
+            self.request.sources.clone()
+        };
         let local_entries = self
-            .request
-            .sources
+            .entries
             .iter()
             .filter(|entry| entry.plugin_id == LOCAL_FS)
             .filter_map(|entry| core_builtin::local_path(&entry.config));
-        self.catalog.roots = core_builtin::canonical_roots(
+        let roots = core_builtin::canonical_roots(
             local_entries
                 .map(str::to_owned)
                 .chain(self.request.roots.clone()),
         );
-        self.entries = self.request.sources.clone();
+        if roots != self.catalog.roots {
+            self.catalog.roots = roots;
+            self.unapproved_probes.retain(|id| {
+                self.catalog
+                    .item(*id)
+                    .and_then(Item::primary_file)
+                    .is_some_and(|(_, _, path)| {
+                        if approved_path(Path::new(path), &self.catalog.roots).is_some() {
+                            self.probed.remove(id);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+            });
+        }
         for root in &self.catalog.roots {
             if !self.entries.iter().any(|entry| {
                 entry.plugin_id == LOCAL_FS
@@ -302,25 +340,62 @@ impl Pipeline {
                 });
             }
         }
-        let previous = std::mem::take(&mut self.sources);
-        for (_, work) in previous {
-            self.supervisor.unlisten_source(work.ingest);
+        let mut previous = std::mem::take(&mut self.source_specs);
+        let mut duplicates = BTreeMap::new();
+        let mut order = BTreeMap::new();
+        let mut changed_local = false;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let entry_id = if entry.entry_id.is_empty() {
+                signature(&entry.config)
+            } else {
+                entry.entry_id.clone()
+            };
+            let count = duplicates
+                .entry((entry.plugin_id.clone(), entry_id.clone()))
+                .or_insert(0);
+            let key = (entry.plugin_id.clone(), entry_id, *count);
+            *count += 1;
+            let origin = match previous.remove(&key) {
+                Some((origin, old)) => {
+                    if old.config != entry.config {
+                        if let Some(work) = self.sources.remove(&key) {
+                            self.supervisor.unlisten_source(work.ingest);
+                        }
+                        self.catalog.reconcile(&origin, &BTreeSet::new());
+                        changed_local |= entry.plugin_id == LOCAL_FS;
+                    }
+                    origin
+                }
+                None => {
+                    let origin = Origin {
+                        order: self.next_origin,
+                        plugin_id: entry.plugin_id.clone(),
+                        alias: self.plugins.get(&entry.plugin_id).map_or_else(
+                            || entry.plugin_id.clone(),
+                            |plugin| plugin.alias.to_string(),
+                        ),
+                    };
+                    self.next_origin += 1;
+                    changed_local |= entry.plugin_id == LOCAL_FS;
+                    origin
+                }
+            };
+            order.insert(origin.order, index);
+            self.source_specs.insert(key, (origin, entry.clone()));
         }
-        let removed: Vec<_> = self
-            .catalog
-            .origins()
-            .filter(|origin| origin.plugin_id != LOCAL_FS)
-            .cloned()
-            .collect();
-        for origin in removed {
+        for (key, (origin, _)) in previous {
+            if let Some(work) = self.sources.remove(&key) {
+                self.supervisor.unlisten_source(work.ingest);
+            }
             self.catalog.reconcile(&origin, &BTreeSet::new());
+            changed_local |= origin.plugin_id == LOCAL_FS;
         }
-        self.enrichment.clear();
-        self.fetches.clear();
-        self.fetch_attempted.clear();
-        self.scan = None;
-        self.scan_due = Instant::now();
-        self.scan_started = false;
+        self.catalog.set_origin_order(order);
+        if changed_local {
+            self.scan = None;
+            self.scan_due = Instant::now();
+            self.scan_started = false;
+        }
     }
 
     pub fn refresh_plugins(&mut self) {
@@ -344,30 +419,44 @@ impl Pipeline {
             self.scan_due = Instant::now();
             self.scan = None;
         }
-        for (id, plugin) in &updated {
-            if let Some(old) = self.plugins.get(id) {
-                if old.enabled && !plugin.enabled {
-                    if let Some(work) = self.sources.remove(id) {
-                        self.catalog.reconcile(&work.origin, &BTreeSet::new());
-                        self.supervisor.unlisten_source(work.ingest);
-                    }
-                    self.enrichment.retain(|(owner, _), _| owner != id);
-                    self.pending_retry_due
-                        .retain(|(owner, _, _), _| owner != id);
-                    for decl in &plugin.manifest.enrichers {
-                        self.catalog.withdraw(&enricher(plugin, decl));
-                    }
-                    if let Some(index) = self
-                        .submits
-                        .iter()
-                        .position(|submit| submit.alias == plugin.alias.as_str())
-                    {
-                        let submit = self.submits.remove(index).expect("queued submit");
-                        self.reject(&submit, "Plugin became unavailable".into(), false);
-                    }
-                    self.submits
-                        .retain(|submit| submit.alias != plugin.alias.as_str());
+        let disabled: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|(id, old)| {
+                old.enabled && updated.get(*id).is_none_or(|plugin| !plugin.enabled)
+            })
+            .map(|(id, old)| (id.clone(), old.clone()))
+            .collect();
+        for (id, plugin) in &disabled {
+            self.sources.retain(|_, work| {
+                if &work.origin.plugin_id != id {
+                    return true;
                 }
+                self.catalog.reconcile(&work.origin, &BTreeSet::new());
+                self.supervisor.unlisten_source(work.ingest);
+                false
+            });
+            let mut cancelled = Vec::new();
+            self.enrichment.retain(|(owner, _), work| {
+                if owner == id {
+                    cancelled.extend(work.submit.take());
+                    false
+                } else {
+                    true
+                }
+            });
+            self.pending_retry_due
+                .retain(|(owner, _, _), _| owner != id);
+            for decl in &plugin.manifest.enrichers {
+                self.catalog.withdraw(&enricher(plugin, decl));
+            }
+            let (rejected, retained): (VecDeque<_>, VecDeque<_>) =
+                std::mem::take(&mut self.submits)
+                    .into_iter()
+                    .partition(|submit| submit.alias == plugin.alias.as_str());
+            self.submits = retained;
+            for submit in rejected.into_iter().chain(cancelled) {
+                self.reject(&submit, "Plugin became unavailable".into(), false);
             }
         }
         self.plugins = updated;
@@ -381,10 +470,14 @@ impl Pipeline {
         {
             return;
         }
-        if let Some(work) = self.sources.remove(plugin_id) {
+        self.sources.retain(|_, work| {
+            if work.origin.plugin_id != plugin_id {
+                return true;
+            }
             self.catalog.invalidate_streams(&work.origin);
             self.supervisor.unlisten_source(work.ingest);
-        }
+            false
+        });
         self.fetches
             .retain(|_, fetch| fetch.origin.plugin_id != plugin_id);
         self.fetch_attempted.clear();
@@ -393,13 +486,25 @@ impl Pipeline {
             .retain(|(id, _, _), _| id != plugin_id);
     }
 
+    pub fn session_id(&self) -> u64 {
+        self.session
+    }
+
+    pub fn ingest_for_origin(&self, origin: &Origin) -> Option<u64> {
+        self.sources
+            .values()
+            .find(|work| &work.origin == origin)
+            .map(|work| work.ingest)
+    }
+
     pub fn source_batch(&mut self, plugin: &str, generation: u64, batch: SourceItemsBatchParams) {
-        let Some(work) = self.sources.get_mut(plugin) else {
+        let Some(work) = self.sources.values_mut().find(|work| {
+            work.origin.plugin_id == plugin
+                && work.ingest == batch.ingest_id
+                && work.generation == generation
+        }) else {
             return;
         };
-        if work.ingest != batch.ingest_id || work.generation != generation {
-            return;
-        }
         for item in batch.items {
             work.seen.insert(item.item_key.clone());
             self.catalog.upsert(&work.origin, item);
@@ -416,68 +521,58 @@ impl Pipeline {
     }
 
     fn start_sources(&mut self) {
-        let entries: BTreeMap<_, Vec<_>> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.plugin_id != LOCAL_FS)
-            .fold(BTreeMap::new(), |mut groups, (index, entry)| {
-                groups
-                    .entry(entry.plugin_id.clone())
-                    .or_default()
-                    .push((index, entry.clone()));
-                groups
-            });
-        for (id, ordered) in entries {
-            let Some(plugin) = self.plugins.get(&id).filter(|plugin| {
+        let mut running = BTreeMap::<String, usize>::new();
+        for work in self.sources.values().filter(|work| work.call.is_some()) {
+            *running.entry(work.origin.plugin_id.clone()).or_default() += 1;
+        }
+        for (key, (origin, entry)) in &mut self.source_specs {
+            let id = &entry.plugin_id;
+            if id == LOCAL_FS || running.get(id).copied().unwrap_or_default() >= SOURCE_CONCURRENCY
+            {
+                continue;
+            }
+            let Some(plugin) = self.plugins.get(id).filter(|plugin| {
                 plugin.status == spatial_api::PluginStatus::Running
                     && plugin.enabled
                     && !plugin.manifest.sources.is_empty()
             }) else {
                 continue;
             };
-            let entries: Vec<_> = ordered.iter().map(|(_, entry)| entry.clone()).collect();
-            let origin = Origin {
-                order: ordered[0].0,
-                plugin_id: id.clone(),
-                alias: plugin.alias.to_string(),
-            };
-            if let Some(work) = self.sources.get(&id) {
-                if work.generation == plugin.worker_gen
-                    && work.config_rev == plugin.config_rev
-                    && work.origin == origin
-                {
+            if let Some(work) = self.sources.get(key) {
+                if work.generation == plugin.worker_gen && work.config_rev == plugin.config_rev {
                     continue;
                 }
             }
-            if let Some(old) = self.sources.remove(&id) {
+            if let Some(old) = self.sources.remove(key) {
                 self.supervisor.unlisten_source(old.ingest);
                 self.catalog.invalidate_streams(&old.origin);
-                if old.origin != origin {
-                    self.catalog.reconcile(&old.origin, &BTreeSet::new());
-                }
+            }
+            if origin.alias != plugin.alias.as_str() {
+                self.catalog.reconcile(origin, &BTreeSet::new());
+                origin.alias = plugin.alias.to_string();
             }
             let ingest = self.supervisor.id();
             let result = self
                 .supervisor
-                .listen_source(&id, ingest, self.session)
+                .listen_source(id, ingest, self.session)
                 .and_then(|()| {
                     self.supervisor.call(
-                        &id,
+                        id,
                         SOURCE_INGEST,
                         &SourceIngestParams {
                             ingest_id: ingest,
-                            entries,
+                            entries: vec![entry.clone()],
                             credit_window: 4,
                         },
                         SOURCE_TIMEOUT,
                     )
                 });
             if let Ok(call) = result {
+                *running.entry(id.clone()).or_default() += 1;
                 self.sources.insert(
-                    id,
+                    key.clone(),
                     SourceWork {
-                        origin,
+                        origin: origin.clone(),
                         generation: plugin.worker_gen,
                         config_rev: plugin.config_rev,
                         ingest,
@@ -490,18 +585,23 @@ impl Pipeline {
                 self.supervisor.unlisten_source(ingest);
             }
         }
-        for work in self.sources.values_mut() {
+        self.sources.retain(|_, work| {
             if let Some(result) = work
                 .call
                 .as_mut()
                 .and_then(PendingCall::try_result::<Value>)
             {
+                if matches!(result, Err(Failure::Unavailable(_))) {
+                    self.supervisor.unlisten_source(work.ingest);
+                    return false;
+                }
                 if result.is_err() {
                     work.complete = true;
                 }
                 work.call = None;
             }
-        }
+            true
+        });
     }
 
     fn poll_scan(&mut self, now: Instant) {
@@ -550,26 +650,23 @@ impl Pipeline {
         self.scan_started = true;
         self.scan_seen.clear();
         let roots: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
+            .source_specs
+            .values()
             .filter(|(_, entry)| entry.plugin_id == LOCAL_FS)
-            .filter_map(|(index, entry)| {
+            .filter_map(|(origin, entry)| {
                 let path = core_builtin::local_path(&entry.config)?;
                 let root = Path::new(path).canonicalize().ok()?;
-                self.catalog.roots.contains(&root).then_some((index, root))
+                self.catalog
+                    .roots
+                    .contains(&root)
+                    .then_some((origin.clone(), root))
             })
             .collect();
         let extensions = self.extensions.clone();
         let (tx, rx) = mpsc::sync_channel(4);
         self.scan = Some(rx);
         thread::spawn(move || {
-            for (order, root) in roots {
-                let origin = Origin {
-                    order,
-                    plugin_id: LOCAL_FS.into(),
-                    alias: LOCAL_FS.into(),
-                };
+            for (origin, root) in roots {
                 let mut batch = Vec::new();
                 core_builtin::walk_local(&root, &extensions, |item| {
                     batch.push(item);
@@ -610,17 +707,24 @@ impl Pipeline {
                 if self.probed.get(&item.id) == Some(&item.primary_rev) {
                     return None;
                 }
-                let repr = item.primary_file().and_then(|(owner, repr, path)| {
+                let file = item.primary_file();
+                let repr = file.and_then(|(owner, repr, path)| {
                     self.approved_representation(Path::new(path), Some(owner))
                         .then(|| repr.clone())
                 });
-                Some((item.id, item.primary_rev, repr))
+                Some((item.id, item.primary_rev, file.is_some(), repr))
             });
-            let Some((id, primary_rev, repr)) = next else {
+            let Some((id, primary_rev, has_file, repr)) = next else {
                 return;
             };
             self.probed.insert(id, primary_rev);
-            let Some(repr) = repr else { continue };
+            let Some(repr) = repr else {
+                if has_file {
+                    self.unapproved_probes.insert(id);
+                }
+                continue;
+            };
+            self.unapproved_probes.remove(&id);
             if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
                 let cache = self.cache.join("posters");
                 let (tx, rx) = mpsc::channel();
@@ -697,11 +801,11 @@ impl Pipeline {
     }
 
     pub fn ready(&self) -> bool {
-        let configured = self
-            .entries
+        let mut configured = self
+            .source_specs
             .iter()
-            .filter(|entry| entry.plugin_id != LOCAL_FS)
-            .filter(|entry| {
+            .filter(|(_, (_, entry))| entry.plugin_id != LOCAL_FS)
+            .filter(|(_, (_, entry))| {
                 self.plugins
                     .get(&entry.plugin_id)
                     .is_some_and(|plugin| plugin.enabled)
@@ -709,11 +813,7 @@ impl Pipeline {
         let active = self.active_layout();
         self.scan_started
             && !self.ingest_active()
-            && configured.into_iter().all(|entry| {
-                self.sources
-                    .get(&entry.plugin_id)
-                    .is_some_and(|work| work.complete)
-            })
+            && configured.all(|(key, _)| self.sources.get(key).is_some_and(|work| work.complete))
             && (active == GRID
                 || (self.layouts.contains_key(&active) && self.pending_layout.is_none()))
     }
@@ -828,42 +928,57 @@ impl Pipeline {
     }
 
     fn poll_layout(&mut self) {
-        if let Some(mut pending) = self.pending_layout.take() {
-            match pending.call.try_result::<LayoutProjectResult>() {
-                Some(Ok(result)) => self.handle_layout_result(pending, result),
-                Some(Err(error)) => {
-                    self.fail_layout(
-                        pending.id,
-                        pending.signature,
-                        pending.submit,
-                        error.to_string(),
-                        false,
-                    );
-                }
-                None => {
-                    self.pending_layout = Some(pending);
-                }
-            }
-            if self.failed_layout.is_some() {
-                return;
-            }
-        }
-        if self.pending_layout.is_some() {
-            return;
-        }
         let id = self.active_layout();
-        let Some((plugin, decl)) = self.layout_plugin(&id) else {
+        let available = self
+            .layout_plugin(&id)
+            .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Running);
+        if self
+            .pending_layout
+            .as_ref()
+            .is_some_and(|work| work.id != id || !available)
+        {
+            if let Some(submit) = self.pending_layout.take().and_then(|work| work.submit) {
+                self.reject(
+                    &submit,
+                    "Layout changed before the submission completed".into(),
+                    false,
+                );
+            }
+            self.layout_attempt = None;
+        }
+        let mut cancelled = Vec::new();
+        self.submits.retain(|submit| {
+            let keep = submit
+                .layout
+                .as_ref()
+                .is_none_or(|layout| layout == &id && available);
+            if !keep {
+                cancelled.push(submit.clone());
+            }
+            keep
+        });
+        for submit in cancelled {
+            self.reject(
+                &submit,
+                "Layout changed before the submission completed".into(),
+                false,
+            );
+        }
+        let Some((plugin, decl)) = self.layout_plugin(&id).filter(|_| available) else {
             return;
         };
-        if plugin.status != spatial_api::PluginStatus::Running {
-            return;
-        }
         let bindings = self.bindings();
         let submit_index = self
             .submits
             .iter()
-            .position(|submit| submit.alias == plugin.alias.as_str());
-        let submit = submit_index.and_then(|index| self.submits.get(index));
+            .position(|submit| submit.layout.as_deref() == Some(id.as_str()));
+        let in_flight_submit = self
+            .pending_layout
+            .as_ref()
+            .and_then(|work| work.submit.as_ref());
+        let queued_submit = submit_index.and_then(|index| self.submits.get(index));
+        let submit = in_flight_submit.or(queued_submit);
+        let superseded_by_submit = in_flight_submit.is_none() && queued_submit.is_some();
         let view_controls = self.current_plugin_controls(plugin, submit);
         let place_score_channel = bindings.axis_channel(decl.score_axis);
         let request_inputs = (
@@ -878,10 +993,11 @@ impl Pipeline {
         let dirty_key = signature(&(
             self.catalog.revision,
             &request_inputs,
+            &bindings.filters,
             &self.values,
             &self.schemas,
         ));
-        if submit.is_none()
+        if !superseded_by_submit
             && self
                 .layout_input_rev
                 .as_ref()
@@ -889,6 +1005,7 @@ impl Pipeline {
                     observed == &dirty_key && self.layout_attempt.as_ref() == Some(revision)
                 })
         {
+            self.complete_layout();
             return;
         }
         let items = self.catalog.ordered_items();
@@ -910,10 +1027,16 @@ impl Pipeline {
             &view_controls,
             place_score_channel.as_deref(),
         );
-        let signature = signature(&(&request_inputs, &item_ids, facets_revision));
+        let signature = signature(&(
+            &request_inputs,
+            &bindings.filters,
+            &item_ids,
+            facets_revision,
+        ));
         let layout_input_rev = Some((dirty_key, signature.clone()));
-        if submit.is_none() && self.layout_attempt.as_ref() == Some(&signature) {
+        if !superseded_by_submit && self.layout_attempt.as_ref() == Some(&signature) {
             self.layout_input_rev = layout_input_rev;
+            self.complete_layout();
             return;
         }
         let (_, activated) = strip_plugin_controls(
@@ -931,8 +1054,14 @@ impl Pipeline {
             limit: self.page_limit(),
             place_score_channel,
         };
+        let plugin_id = plugin.id.to_string();
+        let submit = self
+            .pending_layout
+            .take()
+            .and_then(|pending| pending.submit)
+            .or_else(|| submit_index.and_then(|index| self.submits.remove(index)));
         let call = self.supervisor.call_with(
-            &plugin.id.to_string(),
+            &plugin_id,
             LAYOUT_PROJECT,
             &params,
             CallOptions {
@@ -944,7 +1073,6 @@ impl Pipeline {
         self.layout_input_rev = layout_input_rev;
         self.layout_attempt = Some(signature.clone());
         self.failed_layout = None;
-        let submit = submit_index.and_then(|index| self.submits.remove(index));
         match call {
             Ok(call) => {
                 self.pending_layout = Some(LayoutWork {
@@ -955,6 +1083,23 @@ impl Pipeline {
                 })
             }
             Err(error) => self.fail_layout(id, signature, submit, error.to_string(), false),
+        }
+    }
+
+    fn complete_layout(&mut self) {
+        let Some(mut pending) = self.pending_layout.take() else {
+            return;
+        };
+        match pending.call.try_result::<LayoutProjectResult>() {
+            Some(Ok(result)) => self.handle_layout_result(pending, result),
+            Some(Err(error)) => self.fail_layout(
+                pending.id,
+                pending.signature,
+                pending.submit,
+                error.to_string(),
+                false,
+            ),
+            None => self.pending_layout = Some(pending),
         }
     }
 
@@ -1030,11 +1175,16 @@ impl Pipeline {
     }
 
     fn reject(&mut self, submit: &Submit, reason: String, clear_drafts: bool) {
-        self.rejection = Some(Rejection {
+        let rejection = Rejection {
+            submit_seq: submit.seq,
             section: submit.section.clone(),
             message: reason,
             clear_drafts,
-        });
+        };
+        if submit.seq != 0 {
+            self.deferred_rejections.push_back(rejection.clone());
+        }
+        self.rejection = Some(rejection);
     }
 
     fn poll_fetches(&mut self) {
@@ -1164,17 +1314,15 @@ impl Pipeline {
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| self.catalog.items().map(|item| item.id).collect());
         let request_id = self.supervisor.id();
-        let accepts_submit = self
-            .layout_plugin(&self.active_layout())
-            .is_none_or(|(layout, _)| layout.id != plugin.id)
-            && !self
-                .enrichment
-                .iter()
-                .any(|((owner, _), work)| owner == &key.0 && work.submit.is_some());
+        let accepts_submit = !self
+            .enrichment
+            .iter()
+            .any(|((owner, _), work)| owner == &key.0 && work.submit.is_some());
         let submit_index = accepts_submit
             .then(|| {
                 self.submits.iter().position(|submit| {
-                    submit.alias == plugin.alias.as_str()
+                    submit.layout.is_none()
+                        && submit.alias == plugin.alias.as_str()
                         && (self
                             .sections
                             .get(&(key.0.clone(), format!("enrich:{}", decl.id)))
@@ -1402,18 +1550,24 @@ impl Pipeline {
         let (plugin_id, enricher) = key;
         match result {
             Ok(result) => {
-                let Some(plugin) = self.plugins.get(plugin_id) else {
-                    return;
-                };
-                if plugin.worker_gen != work.generation || !plugin.enabled {
-                    return;
-                }
-                let Some(decl) = plugin
-                    .manifest
-                    .enrichers
-                    .iter()
-                    .find(|decl| decl.id == enricher.id)
-                else {
+                let current = self
+                    .plugins
+                    .get(plugin_id)
+                    .and_then(|plugin| {
+                        (plugin.worker_gen == work.generation && plugin.enabled).then_some(plugin)
+                    })
+                    .and_then(|plugin| {
+                        plugin
+                            .manifest
+                            .enrichers
+                            .iter()
+                            .find(|decl| decl.id == enricher.id)
+                            .map(|decl| (plugin, decl))
+                    });
+                let Some((plugin, decl)) = current else {
+                    if let Some(submit) = work.submit {
+                        self.reject(&submit, "Plugin became unavailable".into(), false);
+                    }
                     return;
                 };
                 let controls = self.enrich_controls(plugin, work.submit.as_ref());
@@ -1517,6 +1671,37 @@ impl Pipeline {
                 }
             }
         }
+    }
+
+    pub fn is_new_submit(&self, seq: u64) -> bool {
+        seq > self.last_submit
+    }
+
+    fn unresolved_submits(&self) -> impl Iterator<Item = u64> + '_ {
+        self.submits
+            .iter()
+            .chain(
+                self.pending_layout
+                    .iter()
+                    .filter_map(|work| work.submit.as_ref()),
+            )
+            .chain(
+                self.enrichment
+                    .values()
+                    .filter_map(|work| work.submit.as_ref()),
+            )
+            .map(|submit| submit.seq)
+            .filter(|&seq| seq != 0)
+    }
+
+    pub fn pending_submit_count(&self) -> usize {
+        self.unresolved_submits().count() + self.deferred_rejections.len()
+    }
+
+    pub fn published_submit(&self) -> u64 {
+        self.unresolved_submits()
+            .map(|seq| seq - 1)
+            .fold(self.applied_submit, u64::min)
     }
 
     pub fn scene(&self) -> Result<Scene> {
@@ -1689,7 +1874,7 @@ impl Pipeline {
                 layout_id: active,
                 view_values,
             },
-            submit_seq: self.applied_submit,
+            submit_seq: self.published_submit(),
             roots: self
                 .catalog
                 .roots
@@ -1943,6 +2128,134 @@ fn valid_value(widget: &ControlWidget, value: &ControlValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_layout_submit_is_rejected_when_its_layout_is_replaced() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().into(),
+            ProjectionRequest::new(10),
+            Identities::default(),
+        );
+        pipeline.submits.push_back(Submit {
+            seq: 3,
+            section: "demo::controls".into(),
+            alias: "demo".into(),
+            layout: Some("demo::rows".into()),
+            activated: "demo::apply".into(),
+            changes: ControlValues::new(),
+        });
+        pipeline.applied_submit = 4;
+        assert_eq!(pipeline.published_submit(), 2);
+        pipeline.poll_layout();
+        assert_eq!(pipeline.published_submit(), 4);
+        assert_eq!(pipeline.deferred_rejections.front().unwrap().submit_seq, 3);
+    }
+
+    #[test]
+    fn source_edits_keep_the_other_entry_on_the_same_worker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let entry = |id: &str, url: &str| SourceEntry {
+            entry_id: id.into(),
+            ..UrlCatalog::new(url).to_source_entry()
+        };
+        let a = entry("a", "https://example.test/a");
+        let b = entry("b", "https://example.test/b");
+        let c = entry("b", "https://example.test/changed");
+        let request = ProjectionRequest::new(8).with_sources(vec![a.clone(), b]);
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().into(),
+            request,
+            Identities::default(),
+        );
+        let mut ids = BTreeMap::new();
+        for (key, (origin, entry)) in &pipeline.source_specs {
+            let id = pipeline.catalog.upsert(
+                origin,
+                SourceItem {
+                    item_key: ItemKey::parse(format!("url:{}", entry.entry_id)).unwrap(),
+                    primary_kind: "video".into(),
+                    status: Default::default(),
+                    local_file: None,
+                    face_label: None,
+                    representations: vec![],
+                    facets: BTreeMap::new(),
+                    caps: Vec::new(),
+                },
+            );
+            let ingest = 100 + id;
+            ids.insert(entry.entry_id.clone(), (id, ingest));
+            pipeline.sources.insert(
+                key.clone(),
+                SourceWork {
+                    origin: origin.clone(),
+                    generation: 1,
+                    config_rev: 1,
+                    ingest,
+                    seen: BTreeSet::new(),
+                    complete: false,
+                    call: None,
+                },
+            );
+        }
+        let (a_id, a_ingest) = ids["a"];
+        let media_rev = pipeline.catalog.item(a_id).unwrap().media_rev;
+        pipeline
+            .update_request(ProjectionRequest::new(8).with_sources(vec![c, a]))
+            .unwrap();
+        assert_eq!(pipeline.sources.len(), 1);
+        assert_eq!(pipeline.sources.values().next().unwrap().ingest, a_ingest);
+        assert_eq!(pipeline.catalog.item(a_id).unwrap().media_rev, media_rev);
+        assert!(pipeline.catalog.item(ids["b"].0).is_none());
+    }
+
+    #[test]
+    fn adding_an_approved_root_reprobes_a_plugin_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let external = scratch.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        let image = external.join("picture.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        let supervisor = Supervisor::start(&scratch.path().join("state"), None, &[]).unwrap();
+        let request = ProjectionRequest::new(8)
+            .with_url_catalogs(vec![UrlCatalog::new("https://example.test")]);
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            request,
+            Identities::default(),
+        );
+        let (origin, entry) = pipeline.source_specs.values().next().unwrap();
+        assert_eq!(entry.plugin_id, UrlCatalog::SOURCE_PLUGIN_ID);
+        assert_eq!(imagesize::size(&image).unwrap().width, 2);
+        let source = core_builtin::source_item(&image, &BTreeSet::new()).unwrap();
+        let id = pipeline.catalog.upsert(origin, source);
+        pipeline.poll_probe();
+        assert_eq!(
+            pipeline.catalog.item(id).unwrap().facets().get("std.width"),
+            None
+        );
+        pipeline
+            .update_request(
+                pipeline
+                    .request
+                    .clone()
+                    .with_roots(vec![external.to_string_lossy().into_owned()]),
+            )
+            .unwrap();
+        pipeline.poll_probe();
+        assert_eq!(
+            pipeline.catalog.item(id).unwrap().facets().get("std.width"),
+            Some(&FacetValue::Int(2))
+        );
+    }
 
     #[test]
     fn a_source_facet_change_keeps_an_in_flight_primary_probe() {

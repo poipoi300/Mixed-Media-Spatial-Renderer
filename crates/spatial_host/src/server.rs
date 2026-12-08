@@ -22,7 +22,8 @@ use spatial_api::{
     CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
     CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
@@ -34,7 +35,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core_builtin::{self, LOCAL_FS};
 use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
-use crate::session::{self, MediaTarget, SessionExpired, Sessions};
+use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
 use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -52,6 +53,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_PANEL_V2,
     CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_SUBMIT_SEQ,
+    CAPABILITY_SESSION_SETTLEMENT,
     CAPABILITY_PLUGINS_V1,
     CAPABILITY_DYNAMIC_SOURCES_V1,
     CAPABILITY_ITEM_ACTIONS_V1,
@@ -131,21 +133,24 @@ impl Host {
             return respond(request, code, error(reason));
         }
         if method == Method::Post && path == "/catalog/stream" {
-            let stream = read_body::<ProjectionRequest>(&mut request)
-                .and_then(|body| self.sessions.stream(body));
+            let mut settlement = false;
+            let stream = read_projection(&mut request).and_then(|body| {
+                settlement = body.has_capability(CAPABILITY_SESSION_SETTLEMENT);
+                self.sessions.stream(body)
+            });
             return match stream {
                 Ok(stream) => respond_stream(request, stream),
-                Err(failure) if failure.is::<SessionExpired>() => {
-                    let expired = failure
-                        .downcast_ref::<SessionExpired>()
-                        .expect("typed session expiration");
-                    let bytes = session::line(&expired_body(expired));
-                    request.respond(
-                        Response::from_data(bytes)
-                            .with_header(content_type("application/x-ndjson")),
-                    )
+                Err(failure) => {
+                    let (status, body) = session_error(&failure);
+                    if status == 410 && !settlement {
+                        request.respond(
+                            Response::from_data(crate::session::line(&body))
+                                .with_header(content_type("application/x-ndjson")),
+                        )
+                    } else {
+                        respond(request, status, body)
+                    }
                 }
-                Err(failure) => respond(request, 400, error(&failure.to_string())),
             };
         }
         if method == Method::Post && path == "/plugins/install" {
@@ -154,11 +159,8 @@ impl Host {
         match self.route(&mut request, &method, &path) {
             Ok((status, value)) => respond(request, status, value),
             Err(failure) => {
-                if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
-                    respond(request, 410, expired_body(expired))
-                } else {
-                    respond(request, 400, error(&failure.to_string()))
-                }
+                let (status, body) = session_error(&failure);
+                respond(request, status, body)
             }
         }
     }
@@ -173,7 +175,9 @@ impl Host {
                     .map(|value| (*value).to_owned())
                     .collect(),
             }),
-            (Method::Post, ["projection"]) => self.sessions.projection(read_body(request)?)?,
+            (Method::Post, ["projection"]) => {
+                self.sessions.projection(read_projection(request)?)?
+            }
             (Method::Post, ["viewport"]) => {
                 self.sessions
                     .viewport(read_body::<ViewportRequest>(request)?)?;
@@ -265,9 +269,19 @@ impl Host {
             (Method::Post, ["sources", "validate"]) => {
                 json!(self.source_validate(read_body(request)?)?)
             }
-            (Method::Get, ["actions", "catalog"]) => json!(self.actions(None)?),
+            (Method::Get, ["actions", "catalog"]) => json!(self.actions(None, None)?),
             (Method::Get, ["items", key, "actions"]) => {
-                json!(self.actions(Some(&decode_segment(key)?))?)
+                let session = request
+                    .url()
+                    .split_once('?')
+                    .and_then(|(_, query)| {
+                        query
+                            .split('&')
+                            .find_map(|part| part.strip_prefix("session_id="))
+                    })
+                    .map(decode_segment)
+                    .transpose()?;
+                json!(self.actions(Some(&decode_segment(key)?), session.as_deref())?)
             }
             (Method::Post, ["items", "action"]) => json!(self.action_execute(read_body(request)?)?),
             (Method::Post, ["items", "action", job, "cancel"]) => {
@@ -313,7 +327,11 @@ impl Host {
     fn media_stream(&self, request: MediaStreamRequest) -> Result<MediaStream> {
         let target = self
             .sessions
-            .media(request.point_key, request.path)
+            .media(
+                request.point_key,
+                request.path,
+                request.session_id.as_deref(),
+            )?
             .context("Unknown media item")?;
         match target {
             MediaTarget::Stream {
@@ -345,7 +363,11 @@ impl Host {
     fn media_download(&self, request: MediaDownloadRequest) -> Result<MediaDownload> {
         let target = self
             .sessions
-            .media(request.point_key, request.path)
+            .media(
+                request.point_key,
+                request.path,
+                request.session_id.as_deref(),
+            )?
             .context("Unknown media item")?;
         match target {
             MediaTarget::Stream {
@@ -440,13 +462,13 @@ impl Host {
             .wait(RPC_DEADLINE)
     }
 
-    fn actions(&self, key: Option<&str>) -> Result<ActionCatalogResponse> {
+    fn actions(&self, key: Option<&str>, session: Option<&str>) -> Result<ActionCatalogResponse> {
         let item = key
-            .map(|key| self.sessions.item(key).context("Unknown item"))
+            .map(|key| self.sessions.item(key, session)?.context("Unknown item"))
             .transpose()?;
         let applicable = |action: &ActionDescriptor| {
             item.as_ref()
-                .is_none_or(|item| action.when.evaluate(&item.caps, &item.cap_table))
+                .is_none_or(|item| item_action_applies(item, action))
         };
         let deadline = InstantDeadline::new();
         let mut actions = Vec::new();
@@ -478,17 +500,25 @@ impl Host {
             listed.retain(applicable);
             if let Some(item) = &item {
                 if listed.iter().any(|action| action.dynamic_state) {
-                    let local_key = item
+                    let (local_key, ingest_id) = item
                         .origins
                         .get(&id)
                         .cloned()
-                        .or_else(|| key.and_then(|raw| ItemKey::parse(raw).ok()))
+                        .or_else(|| {
+                            key.and_then(|raw| ItemKey::parse(raw).ok())
+                                .map(|key| (key, None))
+                        })
                         .context("Invalid item key")?;
                     let state = self.supervisor.call(
                         &id,
                         ACTION_STATE,
                         &ActionStateParams {
                             item_key: local_key,
+                            ingest_id: if id == spatial_api::UrlCatalog::SOURCE_PLUGIN_ID {
+                                ingest_id
+                            } else {
+                                None
+                            },
                         },
                         RPC_DEADLINE,
                     );
@@ -530,7 +560,8 @@ impl Host {
             .find(|plugin| plugin.enabled && alias == plugin.alias.as_str())
             .context("Unknown action plugin")?;
         let id = plugin.id.to_string();
-        let actions = self.actions(request.point_keys.first().map(String::as_str))?;
+        let session = request.session_id.as_deref();
+        let actions = self.actions(request.point_keys.first().map(String::as_str), session)?;
         let action = actions
             .actions
             .iter()
@@ -541,21 +572,29 @@ impl Host {
         {
             bail!("Invalid target for action");
         }
-        let item_keys = request
+        let targets = request
             .point_keys
             .iter()
             .map(|key| {
-                let item = self.sessions.item(key).context("Unknown action target")?;
-                if !action.when.evaluate(&item.caps, &item.cap_table) {
+                let item = self
+                    .sessions
+                    .item(key, session)?
+                    .context("Unknown action target")?;
+                if !item_action_applies(&item, action) {
                     bail!("Action is unavailable for {key}")
                 }
-                Ok(item
+                let target = item
                     .origins
                     .get(&id)
                     .cloned()
-                    .unwrap_or(ItemKey::parse(key.clone())?))
+                    .unwrap_or((ItemKey::parse(key.clone())?, None));
+                Ok(target)
             })
             .collect::<Result<Vec<_>>>()?;
+        let (item_keys, mut ingest_ids): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
+        if id != spatial_api::UrlCatalog::SOURCE_PLUGIN_ID {
+            ingest_ids.clear();
+        }
         if action.disabled
             && !action
                 .job_state
@@ -574,6 +613,7 @@ impl Host {
                     action_id: action_id.into(),
                     job_id: requested_job_id.clone(),
                     item_keys,
+                    ingest_ids,
                     current_entries: request.current_entries,
                     download_directory: request.download_directory,
                     value: request.value,
@@ -610,10 +650,13 @@ impl Host {
                 .is_some_and(|kind| declared.contains(&json!(kind).to_string()))
         });
         if let (Some(state), Some(job_id)) = (&result.state, &job_id) {
-            self.sessions.action(json!({
-                "kind": "action_state", "job_id": job_id, "action_id": request.action_id,
-                "point_key": request.point_keys.first(), "state": state,
-            }));
+            self.sessions.action(
+                json!({
+                    "kind": "action_state", "job_id": job_id, "action_id": request.action_id,
+                    "point_key": request.point_keys.first(), "state": state,
+                }),
+                session,
+            );
         }
         let expose_job_id = result
             .state
@@ -738,6 +781,14 @@ fn decode_segment(segment: &str) -> Result<String> {
     Ok(decoded.into_owned())
 }
 
+fn read_projection(request: &mut Request) -> Result<ProjectionRequest> {
+    let mut body: Value = read_body(request)?;
+    if body.get("sources").is_some() {
+        body["url_catalogs"] = json!([]);
+    }
+    Ok(serde_json::from_value(body)?)
+}
+
 fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
     if request.body_length().is_some_and(|size| size > MAX_BODY) {
         bail!("Request body is too large")
@@ -837,8 +888,26 @@ fn error(message: &str) -> Value {
     json!({"error": message})
 }
 
-fn expired_body(expired: &SessionExpired) -> Value {
-    json!({"kind": "session_expired", "error": "session_expired", "session_id": expired.0, "reason": "Session expired"})
+fn item_action_applies(item: &ItemTarget, action: &ActionDescriptor) -> bool {
+    action.when.evaluate(&item.caps, &item.cap_table)
+        && (action.plugin_id != spatial_api::UrlCatalog::SOURCE_PLUGIN_ID
+            || item
+                .origins
+                .get(&action.plugin_id)
+                .is_some_and(|(_, ingest_id)| ingest_id.is_some()))
+}
+
+fn session_error(failure: &anyhow::Error) -> (u16, Value) {
+    if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
+        (
+            410,
+            json!({"kind": "session_expired", "error": "session_expired", "session_id": expired.0, "reason": "Session expired"}),
+        )
+    } else if let Some(busy) = failure.downcast_ref::<SessionBusy>() {
+        (503, json!({"error": "session_busy", "session_id": busy.0}))
+    } else {
+        (400, error(&failure.to_string()))
+    }
 }
 
 fn content_type(mime: &str) -> Header {
@@ -877,4 +946,50 @@ fn respond(request: Request, status: u16, value: Value) -> std::io::Result<()> {
         Some(length),
         None,
     ))
+}
+
+#[cfg(test)]
+mod session_error_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn builtin_url_action_requires_a_live_ingest_in_the_resolved_session() {
+        let plugin = spatial_api::UrlCatalog::SOURCE_PLUGIN_ID;
+        let action: ActionDescriptor = serde_json::from_value(json!({
+            "id": "save", "plugin_id": plugin, "label": "Save"
+        }))
+        .unwrap();
+        let mut item = ItemTarget {
+            origins: Default::default(),
+            caps: Vec::new(),
+            cap_table: Vec::new(),
+        };
+        let key = ItemKey::parse("url:sample").unwrap();
+        assert!(!item_action_applies(&item, &action));
+        item.origins.insert(plugin.into(), (key.clone(), None));
+        assert!(!item_action_applies(&item, &action));
+        item.origins.insert(plugin.into(), (key, Some(7)));
+        assert!(item_action_applies(&item, &action));
+    }
+
+    #[test]
+    fn live_session_timeout_is_retryable_but_disconnected_session_expires() {
+        let (worker, reply) = mpsc::channel::<Result<()>>();
+        let timed_out =
+            crate::session::wait_for_command(reply, "live", Duration::ZERO).unwrap_err();
+        assert_eq!(
+            session_error(&timed_out),
+            (503, json!({"error": "session_busy", "session_id": "live"}))
+        );
+        drop(worker);
+
+        let (worker, reply) = mpsc::channel::<Result<()>>();
+        drop(worker);
+        let disconnected =
+            crate::session::wait_for_command(reply, "closed", Duration::ZERO).unwrap_err();
+        let (status, body) = session_error(&disconnected);
+        assert_eq!(status, 410);
+        assert_eq!(body["error"], "session_expired");
+    }
 }

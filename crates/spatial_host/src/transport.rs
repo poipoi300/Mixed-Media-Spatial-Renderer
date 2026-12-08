@@ -27,6 +27,19 @@ const ENV_ALLOWLIST: &[&str] = &[
     "COMSPEC",
 ];
 
+const EMBEDDINGS_ENV_ALLOWLIST: &[&str] =
+    &["XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "MEDIA_INDEX_SOCKET"];
+
+fn worker_environment(plugin_id: &str) -> impl Iterator<Item = &'static str> {
+    let is_embeddings = plugin_id == "builtin:embeddings";
+    ENV_ALLOWLIST.iter().copied().chain(
+        EMBEDDINGS_ENV_ALLOWLIST
+            .iter()
+            .copied()
+            .filter(move |_| is_embeddings),
+    )
+}
+
 pub enum Event {
     Connected(SyncSender<Packet>),
     Frame(Frame),
@@ -143,7 +156,7 @@ fn command(plugin: &Plugin) -> Result<Command> {
         PluginRuntimeKind::Unknown => bail!("Unsupported plugin runtime"),
     };
     command.env_clear();
-    for name in ENV_ALLOWLIST {
+    for name in worker_environment(&plugin.id.to_string()) {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -462,5 +475,21 @@ pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_index_environment_is_only_forwarded_to_bundled_embeddings() {
+        assert_eq!(
+            worker_environment("vendor:example").collect::<Vec<_>>(),
+            ENV_ALLOWLIST
+        );
+        for name in EMBEDDINGS_ENV_ALLOWLIST {
+            assert!(worker_environment("builtin:embeddings").any(|key| key == *name));
+        }
     }
 }

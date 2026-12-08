@@ -18,6 +18,7 @@ use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 use crate::catalog_load::{pick_folder_dialog, FolderPickOutcome};
 use crate::image_loading::settings_key;
 use crate::media_probe::{MediaProbes, ProbedMedia};
+use crate::session_stream::SessionStreamTask;
 use crate::ExplorerScene;
 
 /// Where downloads go under the user's Downloads folder; the plugin that
@@ -37,7 +38,11 @@ pub(crate) fn download_directory(destination: &DownloadDestination) -> Option<Pa
 }
 
 /// What the catalog says about each path's media.
-pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<Arc<str>, ProbedMedia> {
+pub(crate) fn probed_media(
+    points: &[ProjectionPoint],
+    session: Option<&str>,
+) -> HashMap<Arc<str>, ProbedMedia> {
+    let session_id = session.map(Arc::from);
     points
         .iter()
         .filter_map(|point| {
@@ -48,6 +53,7 @@ pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<Arc<str>, Prob
                     ProbedMedia {
                         path: PathBuf::from(&point.path),
                         point_key: point.point_key.clone(),
+                        session_id: if streamed { session_id.clone() } else { None },
                         primary_rev: point.playback_revision(),
                         streamed,
                     },
@@ -61,6 +67,7 @@ pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<Arc<str>, Prob
 /// which paths stream, and the revision each probe is valid for.
 pub(crate) fn sync_media_probes(
     scene: Res<ExplorerScene>,
+    session: Option<Res<SessionStreamTask>>,
     mut synced: Local<Option<u64>>,
     mut probes: ResMut<MediaProbes>,
 ) {
@@ -68,7 +75,11 @@ pub(crate) fn sync_media_probes(
         return;
     }
     *synced = Some(scene.folder_generation);
-    probes.set_media(scene.client.clone(), probed_media(&scene.projection.points));
+    let session = session.as_deref().and_then(SessionStreamTask::session_id);
+    probes.set_media(
+        scene.client.clone(),
+        probed_media(&scene.projection.points, session),
+    );
 }
 
 fn apply_download_folder_outcome(settings: &mut DownloadSettings, outcome: FolderPickOutcome) {
@@ -156,13 +167,16 @@ mod tests {
             face_path: None,
             face_label: None,
         };
-        let media = probed_media(&[
-            point("/m/a.mp4", "k1", 3, true),
-            point("/m/b.mp4", "k2", 0, false),
-            point("", "k3", 0, false),
-            point("", "k4", 0, true),
-            point("", "k5", 0, true),
-        ]);
+        let media = probed_media(
+            &[
+                point("/m/a.mp4", "k1", 3, true),
+                point("/m/b.mp4", "k2", 0, false),
+                point("", "k3", 0, false),
+                point("", "k4", 0, true),
+                point("", "k5", 0, true),
+            ],
+            Some("fixture"),
+        );
         assert_eq!(media.len(), 4);
         assert!(!media.contains_key("point:k3"));
         assert!(media["point:k4"].path.as_os_str().is_empty());
@@ -171,6 +185,7 @@ mod tests {
         assert_eq!(a.point_key.as_deref(), Some("k1"));
         assert_eq!(a.primary_rev, 3);
         assert!(a.streamed);
+        assert_eq!(a.session_id.as_deref(), Some("fixture"));
         assert!(!media["point:k2"].streamed);
     }
 

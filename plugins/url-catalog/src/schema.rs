@@ -613,7 +613,7 @@ fn normalize_and_parse(
         .map(ControlValue::as_text)
         .unwrap_or_else(|| "720".to_owned());
     let height_trimmed = height_raw.trim().to_ascii_lowercase();
-    let (height_norm, max_video_height) = if height_trimmed == "best" || height_trimmed.is_empty() {
+    let (height_norm, max_video_height) = if matches!(height_trimmed.as_str(), "best" | "" | "0") {
         ("best".to_owned(), None)
     } else if let Ok(height) = height_trimmed.parse::<u32>() {
         if !matches!(height, 360 | 480 | 720 | 1080 | 1440 | 2160) {
@@ -756,6 +756,7 @@ fn normalize_and_parse(
         max_video_height,
         scroll_for_more,
         as_folder,
+        ..UrlCatalog::default()
     };
 
     Ok((
@@ -776,4 +777,40 @@ pub fn require_http_url(raw: &str) -> Result<String> {
         bail!("Only http:// and https:// URLs are allowed");
     }
     Ok(raw.trim().to_owned())
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn migrated_quality_and_current_url_source_fields_validate_and_round_trip() {
+        for (raw_height, expected) in [("null", "best"), ("1080", "1080")] {
+            let catalog: UrlCatalog = serde_json::from_str(&format!(
+                r#"{{"url":"https://example.test/*","max_video_height":{raw_height}}}"#
+            ))
+            .unwrap();
+            let config = catalog.to_source_entry().config;
+            assert_eq!(config["max_video_height"].as_text(), expected);
+            assert!(validate_source_config(&config).valid);
+        }
+
+        let catalog = UrlCatalog {
+            first_page: 7,
+            page_limit: 5,
+            page_end: Some(16),
+            page_step: Some(2),
+            max_items: Some(100),
+            cookies_from_browser: Some("none".into()),
+            search_depth: 1,
+            save_videos_to_disk: true,
+            scroll_for_more: true,
+            as_folder: true,
+            max_video_height: None,
+            ..UrlCatalog::new("https://example.test/*")
+        };
+        let mut entry = catalog.to_source_entry();
+        entry.config = validate_source_config(&entry.config).normalized.unwrap();
+        assert_eq!(UrlCatalog::from_source_entry(&entry), Some(catalog));
+    }
 }

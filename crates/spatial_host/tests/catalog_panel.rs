@@ -561,6 +561,7 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
         ControlValues::from([("alpha::query".into(), ControlValue::Text("original".into()))]);
     let frame = LayoutProjectResult::default();
     let rejection = Rejection {
+        submit_seq: 0,
         section: "alpha::second".into(),
         message: "Invalid value".into(),
         clear_drafts: true,

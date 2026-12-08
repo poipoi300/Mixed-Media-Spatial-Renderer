@@ -86,6 +86,7 @@ fn read_grant(grant: &ReadGrant, limit: Option<usize>) -> Result<Vec<u8>> {
 pub enum Event {
     Activity {
         plugin_id: String,
+        generation: u64,
         notice: PluginActivityNotice,
     },
     Source {
@@ -229,7 +230,8 @@ enum Command {
         mpsc::Sender<Result<PublishOutcome>>,
     ),
     Call(String, Call),
-    Notify(String, RpcNotification),
+    ViewerPresence(u64, bool),
+    YieldAck(u64, String, u64, u64),
     Cancel(String, u64),
     ListenSource(String, u64, u64),
     UnlistenSource(u64),
@@ -290,9 +292,23 @@ struct SourceListener {
     plugin_id: String,
     session: u64,
     last_seq: Option<u64>,
+    generation: Option<u64>,
     credits: u32,
     pending_credits: u32,
     queued: VecDeque<Event>,
+}
+
+struct YieldWait {
+    request: u64,
+    remaining: BTreeSet<u64>,
+}
+
+impl YieldWait {
+    fn acknowledge(&mut self, viewer: u64, request: u64) {
+        if request == self.request {
+            self.remaining.remove(&viewer);
+        }
+    }
 }
 
 struct Actor {
@@ -300,7 +316,11 @@ struct Actor {
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, SyncSender<Event>>,
     sources: BTreeMap<u64, SourceListener>,
+    source_releases: BTreeSet<(String, u64, u64)>,
     activities: BTreeMap<String, PluginActivityNotice>,
+    pending_activities: BTreeMap<(u64, String), PluginActivityNotice>,
+    viewers: BTreeSet<u64>,
+    yield_waits: BTreeMap<String, YieldWait>,
     tx: SyncSender<Command>,
     next_id: u64,
 }
@@ -437,11 +457,12 @@ impl Supervisor {
         let _ = self.send(Command::Credit(id.into(), ingest));
     }
 
-    pub fn notify(&self, id: &str, method: &'static str, params: &impl Serialize) -> Result<()> {
-        self.send(Command::Notify(
-            id.into(),
-            RpcNotification::new(method, serde_json::to_value(params)?),
-        ))
+    pub fn viewer_presence(&self, session: u64, connected: bool) {
+        let _ = self.send(Command::ViewerPresence(session, connected));
+    }
+
+    pub fn yield_ack(&self, session: u64, id: &str, generation: u64, request: u64) {
+        let _ = self.send(Command::YieldAck(session, id.into(), generation, request));
     }
 
     pub fn call(
@@ -532,7 +553,11 @@ impl Actor {
             registry,
             listeners: BTreeMap::new(),
             sources: BTreeMap::new(),
+            source_releases: BTreeSet::new(),
             activities: BTreeMap::new(),
+            pending_activities: BTreeMap::new(),
+            viewers: BTreeSet::new(),
+            yield_waits: BTreeMap::new(),
             tx,
             next_id: u64::MAX,
         }
@@ -554,6 +579,122 @@ impl Actor {
         }
     }
 
+    fn release_source(&mut self, ingest: u64) {
+        if let Some(source) = self.sources.remove(&ingest) {
+            if let Some(generation) = source
+                .generation
+                .filter(|_| source.plugin_id == spatial_api::UrlCatalog::SOURCE_PLUGIN_ID)
+            {
+                self.source_releases
+                    .insert((source.plugin_id, generation, ingest));
+                self.flush_source_releases();
+            }
+        }
+    }
+
+    fn flush_source_releases(&mut self) {
+        for (id, generation, ingest) in std::mem::take(&mut self.source_releases) {
+            let still_running = self
+                .registry
+                .plugins
+                .get(&id)
+                .is_some_and(|plugin| plugin.worker_gen == generation)
+                && self.active(&id).is_some();
+            if still_running
+                && self
+                    .packet(
+                        &id,
+                        RpcMessage::Notification(RpcNotification::new(
+                            "source.release",
+                            json!({"ingest_id": ingest}),
+                        )),
+                        0,
+                        Vec::new(),
+                    )
+                    .is_err()
+            {
+                self.source_releases.insert((id, generation, ingest));
+            }
+        }
+    }
+
+    fn remove_viewer(&mut self, session: u64) {
+        self.viewers.remove(&session);
+        for wait in self.yield_waits.values_mut() {
+            wait.remaining.remove(&session);
+        }
+    }
+
+    fn record_activity(&mut self, id: &str, notice: PluginActivityNotice) {
+        if let Some(request) = notice
+            .yield_request
+            .filter(|_| notice.busy_local_gpu && notice.local_gpu_shared)
+        {
+            self.yield_waits.insert(
+                id.into(),
+                YieldWait {
+                    request,
+                    remaining: self.viewers.clone(),
+                },
+            );
+        } else {
+            self.yield_waits.remove(id);
+        }
+        if notice == PluginActivityNotice::default() {
+            self.activities.remove(id);
+        } else {
+            self.activities.insert(id.into(), notice.clone());
+        }
+        for &session in self.listeners.keys() {
+            self.pending_activities
+                .insert((session, id.into()), notice.clone());
+        }
+        self.flush_activities();
+    }
+
+    fn flush_activities(&mut self) {
+        self.pending_activities.retain(|(session, id), notice| {
+            self.listeners.get(session).is_some_and(|target| {
+                matches!(
+                    target.try_send(Event::Activity {
+                        plugin_id: id.clone(),
+                        generation: self
+                            .registry
+                            .plugins
+                            .get(id)
+                            .map_or(0, |plugin| plugin.worker_gen),
+                        notice: notice.clone()
+                    }),
+                    Err(mpsc::TrySendError::Full(_))
+                )
+            })
+        });
+        let ready: Vec<_> = self
+            .yield_waits
+            .iter()
+            .filter_map(|(id, wait)| {
+                wait.remaining
+                    .is_empty()
+                    .then_some((id.clone(), wait.request))
+            })
+            .collect();
+        for (id, request) in ready {
+            if self.send_yield_ack(&id, request) {
+                self.yield_waits.remove(&id);
+            }
+        }
+    }
+
+    fn send_yield_ack(&mut self, id: &str, seq: u64) -> bool {
+        self.packet(
+            id,
+            RpcMessage::Notification(RpcNotification::new("host.yield_ack", json!({"seq": seq}))),
+            0,
+            Vec::new(),
+        )
+        .is_ok()
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Stop => unreachable!(),
@@ -561,17 +702,26 @@ impl Actor {
                 let _ = reply.send(self.registry.plugins.values().cloned().collect());
             }
             Command::Subscribe(id, target) => {
-                for (plugin_id, notice) in &self.activities {
-                    let _ = target.try_send(Event::Activity {
-                        plugin_id: plugin_id.clone(),
-                        notice: notice.clone(),
-                    });
-                }
                 self.listeners.insert(id, target);
+                for (plugin_id, notice) in &self.activities {
+                    self.pending_activities
+                        .insert((id, plugin_id.clone()), notice.clone());
+                }
+                self.flush_activities();
             }
             Command::Unsubscribe(id) => {
                 self.listeners.remove(&id);
-                self.sources.retain(|_, source| source.session != id);
+                self.remove_viewer(id);
+                self.pending_activities
+                    .retain(|(session, _), _| *session != id);
+                let ingests: Vec<_> = self
+                    .sources
+                    .iter()
+                    .filter_map(|(&ingest, source)| (source.session == id).then_some(ingest))
+                    .collect();
+                for ingest in ingests {
+                    self.release_source(ingest);
+                }
             }
             Command::Admin(op, reply) => {
                 let _ = reply.send(self.admin(op));
@@ -580,8 +730,33 @@ impl Actor {
                 let _ = reply.send(self.publish_change(change, commit));
             }
             Command::Call(id, call) => self.queue(&id, call),
-            Command::Notify(id, note) => {
-                let _ = self.packet(&id, RpcMessage::Notification(note), 0, Vec::new());
+            Command::ViewerPresence(session, connected) => {
+                if connected {
+                    self.viewers.insert(session);
+                } else {
+                    self.remove_viewer(session);
+                }
+                self.flush_activities();
+            }
+            Command::YieldAck(session, id, generation, request) => {
+                if self
+                    .registry
+                    .plugins
+                    .get(&id)
+                    .is_none_or(|plugin| plugin.worker_gen != generation)
+                {
+                    return;
+                }
+                if let Some(wait) = self.yield_waits.get_mut(&id) {
+                    wait.acknowledge(session, request);
+                    self.flush_activities();
+                } else if self
+                    .activities
+                    .get(&id)
+                    .is_some_and(|notice| notice.yield_request.is_none())
+                {
+                    let _ = self.send_yield_ack(&id, request);
+                }
             }
             Command::Cancel(id, request) => self.cancel(&id, request, Instant::now()),
             Command::ListenSource(plugin_id, ingest, session) => {
@@ -591,15 +766,14 @@ impl Actor {
                         plugin_id,
                         session,
                         last_seq: None,
+                        generation: None,
                         credits: 0,
                         pending_credits: 0,
                         queued: VecDeque::new(),
                     },
                 );
             }
-            Command::UnlistenSource(ingest) => {
-                self.sources.remove(&ingest);
-            }
+            Command::UnlistenSource(ingest) => self.release_source(ingest),
             Command::ViewControls(layout, controls) => {
                 self.registry.view_controls.insert(layout, controls);
             }
@@ -803,6 +977,8 @@ impl Actor {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.flush_activities();
+        self.flush_source_releases();
         self.flush_sources();
         let pending: Vec<_> = self
             .sources
@@ -1000,11 +1176,7 @@ impl Actor {
             plugin_id: id.into(),
             generation,
         });
-        self.activities.remove(id);
-        self.broadcast(Event::Activity {
-            plugin_id: id.into(),
-            notice: PluginActivityNotice::default(),
-        });
+        self.record_activity(id, PluginActivityNotice::default());
     }
 
     fn queue(&mut self, id: &str, call: Call) {
@@ -1090,6 +1262,13 @@ impl Actor {
         let ingest = (call.method == SOURCE_INGEST)
             .then(|| serde_json::from_value::<SourceIngestParams>(call.params.clone()).ok())
             .flatten();
+        if ingest
+            .as_ref()
+            .is_some_and(|params| !self.sources.contains_key(&params.ingest_id))
+        {
+            report(call.reply, Err(Failure::Cancelled));
+            return None;
+        }
         let packet = Packet {
             message: RpcMessage::Request(RpcRequest::new(call.id, &call.method, call.params)),
             msg_id: call.id,
@@ -1126,6 +1305,7 @@ impl Actor {
         if let Some(params) = ingest {
             if let Some(listener) = self.sources.get_mut(&params.ingest_id) {
                 listener.credits = params.credit_window;
+                listener.generation = Some(self.registry.plugins[id].worker_gen);
             }
         }
         if let Some(active) = self.active(id) {
@@ -1370,11 +1550,7 @@ impl Actor {
             }
             PLUGIN_ACTIVITY => {
                 if let Ok(notice) = serde_json::from_value::<PluginActivityNotice>(note.params) {
-                    self.activities.insert(id.to_owned(), notice.clone());
-                    self.broadcast(Event::Activity {
-                        plugin_id: id.into(),
-                        notice,
-                    });
+                    self.record_activity(id, notice);
                 }
             }
             "plugin.log" => {
@@ -1544,6 +1720,31 @@ mod tests {
             panic!("expected a request")
         };
         request
+    }
+
+    #[test]
+    fn a_yield_wait_correlates_each_viewer_and_ignores_a_previous_request() {
+        let mut wait = YieldWait {
+            request: 11,
+            remaining: BTreeSet::from([1, 2]),
+        };
+        wait.acknowledge(1, 10);
+        assert_eq!(wait.remaining, BTreeSet::from([1, 2]));
+        wait.acknowledge(1, 11);
+        // A stream reattach for the same viewer does not acknowledge a second viewer.
+        wait.acknowledge(1, 11);
+        assert_eq!(wait.remaining, BTreeSet::from([2]));
+        wait.acknowledge(2, 11);
+        assert!(wait.remaining.is_empty());
+
+        let mut next = YieldWait {
+            request: 12,
+            remaining: BTreeSet::from([1, 2]),
+        };
+        next.acknowledge(2, 11);
+        next.acknowledge(2, 12);
+        next.acknowledge(1, 12);
+        assert!(next.remaining.is_empty());
     }
 
     #[test]

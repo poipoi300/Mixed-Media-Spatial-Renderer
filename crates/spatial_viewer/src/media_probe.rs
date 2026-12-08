@@ -196,6 +196,7 @@ pub struct ProbedMedia {
     pub path: PathBuf,
     /// The item the path belongs to, which the server names streams by.
     pub point_key: Option<String>,
+    pub session_id: Option<Arc<str>>,
     /// The media revision the probe is valid for.
     pub primary_rev: u64,
     /// The video is not on disk: it plays from where the server says.
@@ -235,9 +236,7 @@ impl MediaProbes {
         spawn_background(move || {
             let result = match media.as_ref().filter(|media| media.streamed) {
                 Some(media) => match server {
-                    Some((client, relay)) => {
-                        probe_stream(&client, &relay, &path, media.point_key.as_deref())
-                    }
+                    Some((client, relay)) => probe_stream(&client, &relay, &path, media),
                     None => Err(anyhow::anyhow!("stream relay unavailable")),
                 },
                 None => probe_media(&MediaLocation::File(path.clone())),
@@ -290,10 +289,14 @@ fn probe_stream(
     client: &SpatialApiClient,
     relay: &StreamRelay,
     path: &Path,
-    point_key: Option<&str>,
+    media: &ProbedMedia,
 ) -> Result<MediaInfo> {
     let stream = client
-        .media_stream_for(&path.to_string_lossy(), point_key)
+        .session_media_stream(
+            &path.to_string_lossy(),
+            media.point_key.as_deref(),
+            media.session_id.as_deref(),
+        )
         .map_err(|error| {
             anyhow::anyhow!("the server could not say where it streams from: {error}")
         })?;
@@ -496,6 +499,7 @@ mod revision_tests {
             ProbedMedia {
                 path: PathBuf::from("/m/a.mp4"),
                 point_key: Some("k1".to_owned()),
+                session_id: None,
                 primary_rev: rev,
                 streamed,
             },
@@ -546,7 +550,7 @@ mod revision_tests {
         point.primary_rev = 1;
 
         let catalog_media =
-            |point: &spatial_api::ProjectionPoint| probed_media(std::slice::from_ref(point));
+            |point: &spatial_api::ProjectionPoint| probed_media(std::slice::from_ref(point), None);
         let mut probes = MediaProbes::default();
         probes.set_media(client.clone(), catalog_media(&point));
         probes.probes.insert(Arc::from("point:k1"), ready());

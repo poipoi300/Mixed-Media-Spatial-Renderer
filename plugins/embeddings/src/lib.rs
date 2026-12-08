@@ -36,16 +36,27 @@ struct Config {
 }
 
 #[cfg(unix)]
+fn default_socket_path(mut env: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let mut path = |key| {
+        env(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    path("MEDIA_INDEX_SOCKET")
+        .or_else(|| path("XDG_RUNTIME_DIR").map(|dir| dir.join("media-index.sock")))
+        .or_else(|| {
+            path("XDG_CACHE_HOME")
+                .or_else(|| path("HOME").map(|home| home.join(".cache")))
+                .map(|dir| dir.join("media-index/media-index.sock"))
+        })
+}
+
+#[cfg(unix)]
 impl Config {
     fn read(values: &ControlValues) -> Result<Self> {
         let socket_path = panel::read(values, "socket_path");
         let socket_path = if socket_path.is_empty() {
-            std::env::var_os("MEDIA_INDEX_SOCKET")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("XDG_RUNTIME_DIR")
-                        .map(|dir| PathBuf::from(dir).join("media-index.sock"))
-                })
+            default_socket_path(|key| std::env::var_os(key))
         } else {
             Some(PathBuf::from(socket_path))
         };
@@ -107,12 +118,12 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(config: Config) -> Self {
+    fn new(config: Config, #[cfg(unix)] gpu: Arc<client::GpuGate>) -> Self {
         #[cfg(not(unix))]
         let _ = config;
         Self {
             #[cfg(unix)]
-            daemon: Arc::new(client::Daemon::new(config.clone())),
+            daemon: Arc::new(client::Daemon::new(config.clone(), gpu)),
             #[cfg(unix)]
             config,
             store: Mutex::default(),
@@ -150,9 +161,13 @@ impl PluginLifecycle for Embeddings {
     }
 
     fn configure(&self, _ctx: &PluginContext, params: PluginConfigureParams) -> Result<()> {
-        let runtime = Arc::new(Runtime::new(Config::read(&params.settings)?));
         let mut current = self.0.lock().unwrap();
         if params.config_rev >= current.0 {
+            let runtime = Arc::new(Runtime::new(
+                Config::read(&params.settings)?,
+                #[cfg(unix)]
+                Arc::clone(&current.1.daemon.gpu),
+            ));
             #[cfg(unix)]
             runtime.daemon.start_in_background()?;
             *current = (params.config_rev, runtime);
@@ -170,9 +185,43 @@ impl PluginLifecycle for Embeddings {
 }
 
 pub fn server() -> PluginServer {
-    let runtime = Runtime::new(Config::read(&ControlValues::new()).expect("default config"));
+    let runtime = Runtime::new(
+        Config::read(&ControlValues::new()).expect("default config"),
+        #[cfg(unix)]
+        Arc::default(),
+    );
     let plugin = Embeddings(Arc::new(Mutex::new((0, Arc::new(runtime)))));
     PluginServer::new(plugin.clone())
         .with_enricher(plugin.clone())
         .with_layout(plugin)
+}
+
+#[cfg(all(test, unix))]
+mod socket_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_socket_discovery_follows_environment_priority() {
+        let vars = [
+            ("MEDIA_INDEX_SOCKET", "/custom.sock"),
+            ("XDG_RUNTIME_DIR", "/runtime"),
+            ("XDG_CACHE_HOME", "/cache"),
+            ("HOME", "/home/user"),
+        ];
+        let expected = [
+            "/custom.sock",
+            "/runtime/media-index.sock",
+            "/cache/media-index/media-index.sock",
+            "/home/user/.cache/media-index/media-index.sock",
+        ];
+        for (start, expected) in expected.into_iter().enumerate() {
+            let socket = default_socket_path(|key| {
+                vars[start..]
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).into())
+            });
+            assert_eq!(socket.unwrap(), PathBuf::from(expected));
+        }
+    }
 }

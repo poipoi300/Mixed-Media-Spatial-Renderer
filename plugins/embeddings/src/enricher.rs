@@ -49,16 +49,16 @@ pub(crate) use unix::BulkState;
 mod unix {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::os::unix::fs::MetadataExt;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
     use anyhow::{bail, Context};
+    use sha2::{Digest, Sha256};
     use spatial_plugin_protocol::{
-        ContentStamp, EnrichBatchItem, EnrichItemOutput, PluginActivityNotice,
-        RepresentationAccess, RepresentationRole,
+        ContentStamp, EnrichBatchItem, EnrichItemOutput, RepresentationAccess, RepresentationRole,
     };
 
     use super::*;
@@ -94,7 +94,7 @@ mod unix {
         } else {
             runtime
                 .daemon
-                .text(&query_scope, &texts)
+                .text(ctx, &query_scope, &texts)
                 .map(|mut vectors| vectors.pop())
         };
         query_scope.check()?;
@@ -403,8 +403,6 @@ mod unix {
                 }
             }
 
-            let active_jobs = persistent.values().map(Vec::len).sum::<usize>() + ephemeral.len();
-            let mut activity = Activity::new(ctx, scope, runtime);
             for (root, items) in persistent {
                 scope.check()?;
                 if bulk
@@ -412,11 +410,11 @@ mod unix {
                     .get(root)
                     .is_none_or(|snapshot| snapshot.needs_update(&items))
                 {
-                    activity.begin(active_jobs)?;
                     let snapshot = index_root(
                         wire,
                         scope,
                         runtime,
+                        ctx,
                         root,
                         &items,
                         &mut bulk.index_batch_size,
@@ -436,8 +434,7 @@ mod unix {
                 }
             }
             if !ephemeral.is_empty() {
-                activity.begin(active_jobs)?;
-                embed_paths(wire, scope, runtime, &mut bulk, &ephemeral, results)?;
+                embed_paths(wire, scope, runtime, ctx, &mut bulk, &ephemeral, results)?;
             }
             Ok(())
         })
@@ -463,6 +460,7 @@ mod unix {
         wire: &mut Wire<'_, '_>,
         scope: &Scope<'_>,
         runtime: &Runtime,
+        ctx: &PluginContext,
         root: &Path,
         items: &[&Input],
         size: &mut SliceSize,
@@ -470,11 +468,21 @@ mod unix {
         let root = root.to_str().context("Indexed root is not UTF-8")?;
         let started = SystemTime::now();
         let mut failures = BTreeMap::new();
-        let mut previous_remaining = usize::MAX;
+        let mut previous_remaining = if runtime.config.device != "cpu" && wire.is_v2() {
+            wire.pending_files(root)?.unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
         let complete = loop {
             scope.check()?;
             let start = Instant::now();
-            let step = wire.index_folders(root, size.count, &runtime.config.device)?;
+            let step = runtime.daemon.inference(
+                wire,
+                ctx,
+                size.count.min(previous_remaining),
+                previous_remaining > 0,
+                |wire, device| wire.index_folders(root, size.count, device),
+            )?;
             size.observe(start.elapsed(), runtime.config.batch_time);
             failures.extend(step.errors);
             if matches!(step.state.as_str(), "paused" | "waiting" | "running") {
@@ -508,10 +516,43 @@ mod unix {
         })
     }
 
+    fn needs_path_embedding(path: &str, known: Option<&str>, scope: &Scope<'_>) -> Result<bool> {
+        if !Path::new(path).is_file() {
+            return Ok(false);
+        }
+        let Some(known) = known else {
+            return Ok(true);
+        };
+        let Ok(mut file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return Ok(false);
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Ok(false);
+        }
+        let mut sha256 = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            scope.check()?;
+            let count = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(false),
+            };
+            sha256.update(&buffer[..count]);
+        }
+        Ok(hex::encode(sha256.finalize()) != known)
+    }
+
     fn embed_paths(
         wire: &mut Wire<'_, '_>,
         scope: &Scope<'_>,
         runtime: &Runtime,
+        ctx: &PluginContext,
         bulk: &mut BulkState,
         inputs: &[&Input],
         results: &mut [Outcome],
@@ -526,13 +567,27 @@ mod unix {
             let start = Instant::now();
             let batch: Vec<_> = batches.by_ref().take(bulk.path_batch_size.count).collect();
             let paths: Vec<_> = batch.iter().map(|(path, _)| (*path).to_owned()).collect();
-            let known = batch
+            let known: BTreeMap<_, _> = batch
                 .iter()
                 .filter_map(|(path, _)| {
                     Some((*path, bulk.ephemeral.get(*path)?.vector.sha256.as_deref()?))
                 })
                 .collect();
-            let mut reply = wire.embed_paths(&paths, &known, &runtime.config.device)?;
+            let mut may_infer = false;
+            if runtime.config.device != "cpu" {
+                for path in &paths {
+                    if needs_path_embedding(path, known.get(path.as_str()).copied(), scope)? {
+                        may_infer = true;
+                        break;
+                    }
+                }
+            }
+            let mut reply =
+                runtime
+                    .daemon
+                    .inference(wire, ctx, paths.len(), may_infer, |wire, device| {
+                        wire.embed_paths(&paths, &known, device)
+                    })?;
             for (path, items) in batch {
                 let outcome = match reply.remove(path) {
                     Some(Row::Ready(vector)) => {
@@ -576,61 +631,6 @@ mod unix {
         fn observe(&mut self, elapsed: Duration, target: Duration) {
             let ratio = (target.as_secs_f64() / elapsed.as_secs_f64()).clamp(0.25, 2.0);
             self.count = ((self.count as f64 * ratio).round() as usize).clamp(1, 32);
-        }
-    }
-
-    struct Activity<'a, 'b> {
-        ctx: &'a PluginContext,
-        scope: &'a Scope<'b>,
-        runtime: &'a Runtime,
-        guard: Option<ActivityGuard<'a>>,
-    }
-
-    impl<'a, 'b> Activity<'a, 'b> {
-        fn new(ctx: &'a PluginContext, scope: &'a Scope<'b>, runtime: &'a Runtime) -> Self {
-            Self {
-                ctx,
-                scope,
-                runtime,
-                guard: None,
-            }
-        }
-
-        fn begin(&mut self, jobs: usize) -> Result<()> {
-            if self.runtime.config.device == "cpu" || self.guard.is_some() {
-                return Ok(());
-            }
-            self.scope.check()?;
-            let ack = self.ctx.last_yield_ack();
-            self.ctx.send_activity(PluginActivityNotice {
-                busy_local_gpu: true,
-                local_gpu_shared: true,
-                active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
-                message: Some("Embedding media".to_owned()),
-                ..PluginActivityNotice::default()
-            })?;
-            self.guard = Some(ActivityGuard(self.ctx));
-            let deadline = Instant::now() + self.runtime.config.yield_timeout;
-            while self.ctx.last_yield_ack() <= ack {
-                self.scope.check()?;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            self.scope.check()
-        }
-    }
-
-    struct ActivityGuard<'a>(&'a PluginContext);
-
-    impl Drop for ActivityGuard<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.send_activity(PluginActivityNotice {
-                local_gpu_shared: true,
-                ..PluginActivityNotice::default()
-            });
         }
     }
 }

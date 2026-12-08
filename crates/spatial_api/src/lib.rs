@@ -40,6 +40,7 @@ pub use plugins::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSubmitReply {
     Accepted,
+    Busy,
     /// A panel-level or section-level error; `clear_drafts` asks the viewer
     /// to drop the rejected values instead of keeping them for correction.
     Rejected {
@@ -80,6 +81,8 @@ pub const CAPABILITY_AXIS_POLE_LABELS: &str = "axis_pole_labels";
 /// deltas report the highest one their state reflects in
 /// `applied_submit_seq`.
 pub const CAPABILITY_SUBMIT_SEQ: &str = "submit_seq";
+/// Session clients acknowledge deferred outcomes, and handle HTTP 410 from the stream.
+pub const CAPABILITY_SESSION_SETTLEMENT: &str = "session_settlement_v1";
 pub const CAPABILITY_PLUGINS_V1: &str = "plugins_v1";
 pub const CAPABILITY_DYNAMIC_SOURCES_V1: &str = "dynamic_sources_v1";
 pub const CAPABILITY_ITEM_ACTIONS_V1: &str = "item_actions_v1";
@@ -216,6 +219,8 @@ pub struct WebMedia {
 /// Names a point's media by `point_key` (preferred) or `path`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaStreamRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,6 +271,8 @@ impl MediaInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaDownloadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +454,14 @@ pub struct UrlCatalog {
     /// Shows the whole catalog as one folder, as a page browsed away from
     /// does once a link on it was opened as the next catalog.
     pub as_folder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cookies_from_browser: Option<String>,
 }
 
 impl UrlCatalog {
@@ -481,6 +496,10 @@ impl Default for UrlCatalog {
             max_video_height: Self::DEFAULT_MAX_VIDEO_HEIGHT,
             scroll_for_more: false,
             as_folder: false,
+            page_end: None,
+            page_step: None,
+            max_items: None,
+            cookies_from_browser: None,
         }
     }
 }
@@ -500,6 +519,15 @@ pub struct TrajectoryPath {
 }
 
 /// An NDJSON record from `POST /catalog/stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SubmitRejection {
+    pub serial: u64,
+    pub submit_seq: u64,
+    pub message: String,
+    #[serde(default)]
+    pub clear_drafts: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CatalogStreamEvent {
@@ -526,6 +554,8 @@ pub enum CatalogStreamEvent {
         /// reflects. Zero (omitted) when none.
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         applied_submit_seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        submit_rejections: Vec<SubmitRejection>,
         /// With `view_key`: inputs for the viewer's saved-arrangement key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view_key: Option<ViewKeyInput>,
@@ -556,6 +586,8 @@ pub enum CatalogStreamEvent {
         /// last reported value in place.
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         applied_submit_seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        submit_rejections: Vec<SubmitRejection>,
     },
     Activity {
         session_id: String,
@@ -625,6 +657,8 @@ pub struct ViewportRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nearest_point_key: Option<String>,
     pub yield_ack_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rejection_ack: u64,
     pub yielded: bool,
     pub effective_budget_bytes: u64,
 }
@@ -684,7 +718,16 @@ impl SpatialApiClient {
                     .json(request),
             )
             .send()
-            .and_then(|response| response.error_for_status())
+            .map_err(|error| format!("Catalog stream failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::GONE {
+            let event = response
+                .json()
+                .map_err(|error| format!("Invalid session expiration: {error}"))?;
+            receive(event);
+            return Ok(());
+        }
+        let response = response
+            .error_for_status()
             .map_err(|error| format!("Catalog stream failed: {error}"))?;
         for line in BufReader::new(response).lines() {
             let line = line.map_err(|error| format!("Catalog stream interrupted: {error}"))?;
@@ -743,10 +786,11 @@ impl SpatialApiClient {
             widgets: Vec<ControlWidget>,
         }
 
-        let body = self
-            .post("/projection", request, READ_TIMEOUT)?
-            .bytes()
-            .map_err(|error| error.to_string())?;
+        let response = match self.post("/projection", request, READ_TIMEOUT) {
+            Err(error) if error == "session_busy" => return Ok(SessionSubmitReply::Busy),
+            result => result?,
+        };
+        let body = response.bytes().map_err(|error| error.to_string())?;
         if body.iter().all(u8::is_ascii_whitespace) {
             return Ok(SessionSubmitReply::Accepted);
         }
@@ -784,7 +828,17 @@ impl SpatialApiClient {
         path: &str,
         point_key: Option<&str>,
     ) -> Result<MediaStream, String> {
+        self.session_media_stream(path, point_key, None)
+    }
+
+    pub fn session_media_stream(
+        &self,
+        path: &str,
+        point_key: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<MediaStream, String> {
         let request = MediaStreamRequest {
+            session_id: session_id.map(str::to_owned),
             path: path.to_owned(),
             point_key: point_key.map(str::to_owned),
         };
@@ -808,6 +862,7 @@ impl SpatialApiClient {
         directory: Option<&str>,
     ) -> Result<MediaDownload, String> {
         let request = MediaDownloadRequest {
+            session_id: None,
             path: path.to_owned(),
             point_key: point_key.map(str::to_owned),
             directory: directory.map(str::to_owned),
@@ -967,8 +1022,19 @@ impl SpatialApiClient {
     }
 
     pub fn item_actions(&self, point_key: &str) -> Result<ActionCatalogResponse, String> {
+        self.item_actions_for(point_key, None)
+    }
+
+    pub fn item_actions_for(
+        &self,
+        point_key: &str,
+        session_id: Option<&str>,
+    ) -> Result<ActionCatalogResponse, String> {
+        let suffix = session_id.map_or_else(String::new, |id| {
+            format!("?session_id={}", encode_path_segment(id))
+        });
         let encoded = encode_path_segment(point_key);
-        self.get_authed_answer(&format!("/items/{encoded}/actions"), READ_TIMEOUT)
+        self.get_authed_answer(&format!("/items/{encoded}/actions{suffix}"), READ_TIMEOUT)
     }
 
     pub fn execute_action(

@@ -55,6 +55,7 @@ fn snapshot(epoch: u64, revision: u64, points: &[(usize, [f32; 3])]) -> CatalogS
         coord_revision: revision,
         trajectories: Vec::new(),
         applied_submit_seq: 0,
+        submit_rejections: Vec::new(),
         view_key: None,
     }
 }
@@ -71,6 +72,7 @@ fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
         score_label: None,
         trajectories: None,
         applied_submit_seq: 0,
+        submit_rejections: Vec::new(),
     }
 }
 
@@ -659,6 +661,7 @@ fn sized_snapshot(size: f64, applied_submit_seq: u64) -> CatalogStreamEvent {
         coord_revision,
         trajectories,
         applied_submit_seq,
+        submit_rejections: Vec::new(),
         view_key: None,
     }
 }
@@ -716,7 +719,9 @@ fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
         assert!(request.url_catalogs.is_empty());
         write_stream(&mut stream, &[snapshot(1, 1, &[(1, [0.0; 3])])], true);
 
+        let mut busy_seq = None;
         for (status, response) in [
+            ("503 Service Unavailable", r#"{"error":"session_busy"}"#),
             (
                 "200 OK",
                 r#"{"panel":{"summary":"HTTP panel","revision":900},"projection":{"points":[],"score_label":"HTTP scores"}}"#,
@@ -740,6 +745,11 @@ fn control_posts_complete_during_an_open_stream_with_only_error_feedback() {
                 request.control_values.get("size"),
                 Some(&spatial_api::ControlValue::Number(4.0))
             );
+            if status.starts_with("503") {
+                busy_seq = Some(request.submit_seq);
+            } else if let Some(seq) = busy_seq.take() {
+                assert_eq!(request.submit_seq, seq);
+            }
             reply(&mut socket, status, response);
         }
         // Keep the stream open until the viewer has handled the responses.
@@ -891,6 +901,7 @@ fn viewport_round_trips_cube_coordinates_and_preserves_coalesced_requests() {
             coord_revision: 3,
         },
         ack: 5,
+        rejection_ack: 0,
         yielded: true,
         budget: 0,
         active: true,
@@ -1247,6 +1258,7 @@ fn viewed(session: &str, layout: &str, event: CatalogStreamEvent) -> CatalogStre
         coord_revision,
         trajectories,
         applied_submit_seq,
+        submit_rejections: Vec::new(),
         view_key: Some(ViewKeyInput {
             sources: vec![SourceEntry {
                 plugin_id: "core.local_fs".to_owned(),

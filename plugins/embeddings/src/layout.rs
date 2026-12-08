@@ -34,18 +34,19 @@ struct Fitted {
 impl LayoutHandler for Embeddings {
     fn project(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         cancel: &CancelToken,
         params: LayoutProjectParams,
         _attachments: AttachmentMap,
     ) -> Result<LayoutProjectResult> {
         anyhow::ensure!(params.layout_id == "embeddings", "Unknown layout");
-        project(&self.runtime(), cancel, params)
+        project(&self.runtime(), ctx, cancel, params)
     }
 }
 
 fn project(
     runtime: &Runtime,
+    ctx: &PluginContext,
     cancel: &CancelToken,
     params: LayoutProjectParams,
 ) -> Result<LayoutProjectResult> {
@@ -81,7 +82,7 @@ fn project(
     let mut embeddings = BTreeMap::new();
     let mut text_error = None;
     if !texts.is_empty() {
-        match text_embeddings(runtime, cancel, &query_token, &texts) {
+        match text_embeddings(runtime, ctx, cancel, &query_token, &texts) {
             Ok(vectors) => embeddings.extend(texts.into_iter().zip(vectors)),
             Err(error) => {
                 cancel.check()?;
@@ -234,6 +235,7 @@ fn project(
 
 fn text_embeddings(
     runtime: &Runtime,
+    ctx: &PluginContext,
     cancel: &CancelToken,
     query: &CancelToken,
     texts: &[String],
@@ -241,6 +243,7 @@ fn text_embeddings(
     #[cfg(unix)]
     {
         runtime.daemon.text(
+            ctx,
             &crate::client::Scope {
                 cancel,
                 superseded: Some(query),
@@ -250,7 +253,7 @@ fn text_embeddings(
     }
     #[cfg(not(unix))]
     {
-        let _ = (runtime, cancel, query, texts);
+        let _ = (runtime, ctx, cancel, query, texts);
         anyhow::bail!(crate::enricher::UNIX_ONLY);
     }
 }

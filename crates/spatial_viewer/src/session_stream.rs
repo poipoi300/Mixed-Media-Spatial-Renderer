@@ -18,8 +18,8 @@ use spatial_api::{
     ViewKeyInput, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
-    CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC, CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
 };
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
@@ -46,7 +46,7 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 15] = [
+const CAPABILITIES: [&str; 16] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
@@ -58,6 +58,7 @@ const CAPABILITIES: [&str; 15] = [
     CAPABILITY_THEME_SPEC,
     CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_SUBMIT_SEQ,
+    CAPABILITY_SESSION_SETTLEMENT,
     CAPABILITY_VIEW_KEY,
     CAPABILITY_DYNAMIC_SOURCES_V1,
     CAPABILITY_ITEM_ACTIONS_V1,
@@ -155,6 +156,7 @@ pub(crate) struct SessionStreamTask {
     connection_status: Option<String>,
     activity_message: Option<String>,
     pending_submit: Option<PendingSubmit>,
+    rejection_ack: u64,
     submission: Option<ControlRequest>,
     /// Newest [`PendingSubmit::seq`] dropped without an answer, settled on
     /// the next control poll.
@@ -200,6 +202,23 @@ fn is_session_expired_error(message: &str) -> bool {
     .any(|phrase| message.contains(phrase))
 }
 
+fn submit_when_ready(
+    client: &SpatialApiClient,
+    request: &ProjectionRequest,
+    cancel: &CancelToken,
+) -> Result<SessionSubmitReply, String> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err("Session control request was cancelled".into());
+        }
+        let result = client.session_projection_reply(request);
+        if result != Ok(SessionSubmitReply::Busy) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 impl SessionStreamTask {
     pub(crate) fn from_health(
         health: HealthResponse,
@@ -231,6 +250,7 @@ impl SessionStreamTask {
                 connection_status: None,
                 activity_message: None,
                 pending_submit: None,
+                rejection_ack: 0,
                 submission: None,
                 abandoned_submit: None,
                 last_activity_seq: 0,
@@ -255,6 +275,10 @@ impl SessionStreamTask {
     /// Whether the host serves source schemas and validation.
     pub(crate) fn supports_dynamic_sources(&self) -> bool {
         self.capabilities.contains(CAPABILITY_DYNAMIC_SOURCES_V1)
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.frame.as_ref().map(|frame| frame.id.as_str())
     }
 
     /// Whether the host serves item actions.
@@ -411,6 +435,7 @@ impl SessionStreamTask {
 
     fn reset_session(&mut self) {
         self.frame = None;
+        self.rejection_ack = 0;
         self.stable_positions.clear();
         self.last_activity_seq = 0;
         self.yield_ack_seq = 0;
@@ -529,13 +554,13 @@ impl SessionStreamTask {
                     match result {
                         // The stream settles it from `applied_submit_seq`.
                         Ok(SessionSubmitReply::Accepted) if submission.sequenced => {
-                            self.keep_submitted_values(&submission.values);
                             controls.mark_submit_accepted(submission.seq);
                         }
                         Ok(SessionSubmitReply::Accepted) => {
                             self.keep_submitted_values(&submission.values);
                             controls.acknowledge_submit(submission.seq);
                         }
+                        Ok(SessionSubmitReply::Busy) => unreachable!("busy submit was retried"),
                         Ok(SessionSubmitReply::Rejected {
                             error,
                             clear_drafts,
@@ -572,6 +597,10 @@ impl SessionStreamTask {
             .with_session(&frame.id, frame.epoch)
             .with_controls(submit.values, submit.activated)
             .with_submit_seq(if sequenced { seq } else { 0 });
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        let cancel = stream.cancel.clone();
         let client = scene.client.clone();
         let proxy = self.proxy.clone();
         let (send, reply) = bounded(1);
@@ -583,7 +612,7 @@ impl SessionStreamTask {
             values: request.control_values.clone(),
         });
         std::thread::spawn(move || {
-            let result = client.session_projection_reply(&request);
+            let result = submit_when_ready(&client, &request, &cancel);
             let _ = send.send(result);
             wake(&proxy);
         });
@@ -614,13 +643,17 @@ impl SessionStreamTask {
         let request = source
             .clone()
             .with_session(&frame.id, frame.epoch)
-            .with_controls(source.control_values.clone(), None);
+            .with_controls(ControlValues::new(), None);
+        let Some(stream) = &self.stream else {
+            return;
+        };
+        let cancel = stream.cancel.clone();
         let client = scene.client.clone();
         let proxy = self.proxy.clone();
         let (send, reply) = bounded(1);
         self.refresh = Some(reply);
         std::thread::spawn(move || {
-            let _ = send.send(client.session_projection_reply(&request));
+            let _ = send.send(submit_when_ready(&client, &request, &cancel));
             wake(&proxy);
         });
     }
@@ -661,6 +694,7 @@ impl SessionStreamTask {
                     coord_revision,
                     trajectories,
                     applied_submit_seq,
+                    submit_rejections,
                     view_key,
                     ..
                 } => {
@@ -691,6 +725,7 @@ impl SessionStreamTask {
                     changes.panel = Some(panel);
                     changes.view_key = view_key;
                     changes.note_applied_submit(applied_submit_seq);
+                    changes.rejections.extend(submit_rejections);
                     if self.capabilities.contains(CAPABILITY_TRAJECTORIES) {
                         changes.trajectories = Some(trajectories);
                     }
@@ -706,6 +741,7 @@ impl SessionStreamTask {
                     score_label,
                     trajectories,
                     applied_submit_seq,
+                    submit_rejections,
                 } if self.capabilities.contains(CAPABILITY_DELTA_STREAM)
                     && self.frame.as_ref().is_some_and(|frame| {
                         frame.matches(&session_id, stream_epoch)
@@ -756,6 +792,7 @@ impl SessionStreamTask {
                         changes.panel = panel;
                     }
                     changes.note_applied_submit(applied_submit_seq);
+                    changes.rejections.extend(submit_rejections);
                     if self.capabilities.contains(CAPABILITY_TRAJECTORIES) && trajectories.is_some()
                     {
                         changes.trajectories = trajectories;
@@ -831,6 +868,7 @@ struct SessionChanges {
     clear_scene: bool,
     /// Highest `applied_submit_seq` reported in this batch of events.
     applied_submit_seq: Option<u64>,
+    rejections: Vec<spatial_api::SubmitRejection>,
 }
 
 impl SessionChanges {
@@ -1073,8 +1111,19 @@ pub(crate) fn poll_session_stream(
     if let Some(panel) = changes.panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
     }
+    for rejection in changes.rejections {
+        if rejection.serial > session.rejection_ack {
+            controls.reject_deferred_submit(
+                rejection.submit_seq,
+                rejection.message,
+                rejection.clear_drafts,
+            );
+            session.rejection_ack = rejection.serial;
+        }
+    }
     // After the panel: the state it carries is what settles these submits.
     if let Some(seq) = changes.applied_submit_seq {
+        session.keep_submitted_values(&controls.panel().values());
         controls.settle_applied_submits(seq);
     }
     if changes.snapshot {
@@ -1132,6 +1181,7 @@ struct ViewportCadence {
 struct ReportedState {
     frame: SessionFrame,
     ack: u64,
+    rejection_ack: u64,
     yielded: bool,
     budget: usize,
     active: bool,
@@ -1216,6 +1266,7 @@ fn viewport_request(
         request_around_camera,
         nearest_point_key,
         yield_ack_seq: report.ack,
+        rejection_ack: report.rejection_ack,
         yielded: report.yielded,
         effective_budget_bytes: report.budget as u64,
     }
@@ -1302,6 +1353,7 @@ pub(crate) fn report_session_viewport(
     let transitioned = session.cadence.last_state.as_ref().is_none_or(|last| {
         &last.frame != frame
             || last.ack != session.yield_ack_seq
+            || last.rejection_ack != session.rejection_ack
             || last.yielded != session.yielded
             || last.budget != budget
             || last.active != active
@@ -1312,6 +1364,7 @@ pub(crate) fn report_session_viewport(
     let report = ReportedState {
         frame: frame.clone(),
         ack: session.yield_ack_seq,
+        rejection_ack: session.rejection_ack,
         yielded: session.yielded,
         budget,
         active,
@@ -1331,6 +1384,7 @@ pub(crate) fn report_session_viewport(
 #[derive(Default)]
 struct ViewportSlot {
     request: Option<ViewportRequest>,
+    generation: u64,
     stopped: bool,
 }
 
@@ -1355,7 +1409,7 @@ impl ViewportSender {
         std::thread::spawn(move || {
             let (slot, ready) = &*worker;
             loop {
-                let request = {
+                let (request, generation) = {
                     let mut slot = ready
                         .wait_while(slot.lock().unwrap(), |slot| {
                             slot.request.is_none() && !slot.stopped
@@ -1364,10 +1418,21 @@ impl ViewportSender {
                     if slot.stopped {
                         break;
                     }
-                    slot.request.take()
+                    (
+                        slot.request.take().expect("ready viewport report"),
+                        slot.generation,
+                    )
                 };
-                if let Some(request) = request {
-                    if let Err(error) = client.viewport(&request) {
+                if let Err(error) = client.viewport(&request) {
+                    if error == "session_busy"
+                        || (request.rejection_ack != 0 && !is_session_expired_error(&error))
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let mut slot = slot.lock().unwrap();
+                        if slot.generation == generation && slot.request.is_none() {
+                            slot.request = Some(request);
+                        }
+                    } else {
                         debug!("Viewport report failed: {error}");
                     }
                 }
@@ -1383,7 +1448,10 @@ impl ViewportSender {
     }
 
     fn clear(&self) {
-        self.0 .0.lock().unwrap().request = None;
+        let (slot, _) = &*self.0;
+        let mut slot = slot.lock().unwrap();
+        slot.request = None;
+        slot.generation += 1;
     }
 }
 

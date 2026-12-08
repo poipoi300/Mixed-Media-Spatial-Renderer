@@ -94,13 +94,20 @@ pub struct Item {
     discovery_ordinal: usize,
     pub facet_rev: u64,
     facet_revisions: BTreeMap<String, u64>,
-    sources: BTreeMap<(Origin, ItemKey), SourceItem>,
+    sources: Vec<(Contribution, SourceItem)>,
     enrichment: BTreeMap<Enricher, Enrichment>,
     probe_facets: BTreeMap<String, FacetValue>,
     probe_reprs: Vec<Representation>,
 }
 
 type Contribution = (Origin, ItemKey);
+
+fn origin_rank(order: &BTreeMap<usize, usize>, (origin, _): &Contribution) -> (usize, usize) {
+    (
+        order.get(&origin.order).copied().unwrap_or(origin.order),
+        origin.order,
+    )
+}
 
 #[derive(Debug, Default)]
 pub struct Catalog {
@@ -115,6 +122,7 @@ pub struct Catalog {
     // Indices into the live items in BTreeMap key order.
     ordered: RefCell<(u64, Vec<usize>)>,
     next_discovery_ordinal: usize,
+    origin_order: BTreeMap<usize, usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,12 +163,41 @@ impl Catalog {
             let mut indices: Vec<_> = (0..items.len()).collect();
             indices.sort_unstable_by_key(|&index| {
                 let item = items[index];
-                let ((origin, _), _) = item.sources.first_key_value().expect("live item");
-                (origin.order, item.discovery_ordinal)
+                let (key, _) = item.sources.first().expect("live item");
+                let order = origin_rank(&self.origin_order, key);
+                (order, item.discovery_ordinal)
             });
             *ordered = (self.revision, indices);
         }
         ordered.1.iter().map(|&index| items[index]).collect()
+    }
+
+    pub fn set_origin_order(&mut self, order: BTreeMap<usize, usize>) {
+        if self.origin_order != order {
+            self.origin_order = order;
+            for item in self
+                .items
+                .values_mut()
+                .filter(|item| item.sources.len() > 1)
+            {
+                let compare =
+                    |(left, _): &(Contribution, SourceItem),
+                     (right, _): &(Contribution, SourceItem)| {
+                        origin_rank(&self.origin_order, left)
+                            .cmp(&origin_rank(&self.origin_order, right))
+                            .then(left.1.cmp(&right.1))
+                    };
+                if !item
+                    .sources
+                    .is_sorted_by(|left, right| compare(left, right).is_le())
+                {
+                    let old_facets = item.facets();
+                    item.sources.sort_by(compare);
+                    item.invalidate_inputs(old_facets);
+                }
+            }
+            self.revision += 1;
+        }
     }
 
     pub fn item(&self, id: u64) -> Option<&Item> {
@@ -226,8 +263,8 @@ impl Catalog {
                 if prefix == "url"
                     && self.items.get(&local_key).is_none_or(|item| {
                         item.sources
-                            .keys()
-                            .all(|(owner, _)| owner.plugin_id == origin.plugin_id)
+                            .iter()
+                            .all(|((owner, _), _)| owner.plugin_id == origin.plugin_id)
                     })
                 {
                     return local_key.clone();
@@ -272,15 +309,27 @@ impl Catalog {
                 discovery_ordinal: self.next_discovery_ordinal,
                 facet_rev: 0,
                 facet_revisions: BTreeMap::new(),
-                sources: BTreeMap::new(),
+                sources: Vec::new(),
                 enrichment: BTreeMap::new(),
                 probe_facets: BTreeMap::new(),
                 probe_reprs: Vec::new(),
             }
         });
-        if item.sources.get(&contribution) != Some(&source) {
+        let existing = item
+            .sources
+            .iter()
+            .position(|(key, _)| *key == contribution);
+        if existing.is_none_or(|index| item.sources[index].1 != source) {
             let old_facets = item.facets();
-            item.sources.insert(contribution, source);
+            if let Some(index) = existing {
+                item.sources[index].1 = source;
+            } else {
+                let rank = origin_rank(&self.origin_order, &contribution);
+                let index = item.sources.partition_point(|(key, _)| {
+                    (origin_rank(&self.origin_order, key), &key.1) < (rank, &contribution.1)
+                });
+                item.sources.insert(index, (contribution, source));
+            }
             item.invalidate_inputs(old_facets);
             self.revision += 1;
         }
@@ -291,7 +340,8 @@ impl Catalog {
         if let Some(global) = self.contributions.remove(&(origin.clone(), key.clone())) {
             let item = self.items.get_mut(&global).expect("indexed item");
             let old_facets = item.facets();
-            item.sources.remove(&(origin.clone(), key.clone()));
+            item.sources
+                .retain(|((owner, local), _)| owner != origin || key != local);
             item.invalidate_inputs(old_facets);
             self.revision += 1;
         }
@@ -354,7 +404,8 @@ impl Catalog {
         let old_facets = item.facets();
         let source = item
             .sources
-            .get_mut(&contribution)
+            .iter_mut()
+            .find_map(|(key, source)| (*key == contribution).then_some(source))
             .expect("indexed contribution");
         if !source.representations.contains(&repr) {
             source.representations.insert(0, repr);
@@ -493,7 +544,7 @@ impl Catalog {
             .and_then(file_path)
             .filter(|face| *face != path)
             .map(str::to_owned);
-        let source = item.sources.values().next().expect("live item");
+        let source = &item.sources.first().expect("live item").1;
         let facets = item.facets();
         let streamed = item.stream().is_some() && path.is_empty();
         let url = facets.get("std.source_url");
@@ -520,7 +571,8 @@ impl Catalog {
             });
         let caps = item
             .sources
-            .values()
+            .iter()
+            .map(|(_, source)| source)
             .flat_map(|source| &source.caps)
             .filter_map(|cap| self.cap_index.get(cap).copied())
             .collect::<BTreeSet<_>>();
@@ -575,12 +627,13 @@ fn file_path(repr: &Representation) -> Option<&str> {
 
 impl Item {
     pub fn origins(&self) -> impl Iterator<Item = (&Origin, &ItemKey)> {
-        self.sources.keys().map(|(origin, key)| (origin, key))
+        self.sources.iter().map(|((origin, key), _)| (origin, key))
     }
 
     pub fn capabilities(&self) -> BTreeSet<&String> {
         self.sources
-            .values()
+            .iter()
+            .map(|(_, source)| source)
             .flat_map(|source| &source.caps)
             .collect()
     }
@@ -637,7 +690,7 @@ impl Item {
             )
         });
         let face = face.or_else(|| {
-            let kind = self.sources.values().next()?.primary_kind.as_str();
+            let kind = self.sources.first()?.1.primary_kind.as_str();
             matches!(kind, "image" | "video")
                 .then(|| self.primary_identity.clone())
                 .flatten()
@@ -690,7 +743,8 @@ impl Item {
     pub fn select(&self, selectors: &[AcceptSelector], excluded: &Enricher) -> SelectorMatch {
         let source_count = self
             .sources
-            .values()
+            .iter()
+            .map(|(_, source)| source)
             .map(|source| source.representations.len())
             .sum::<usize>()
             + self.probe_reprs.len();
@@ -756,7 +810,8 @@ impl Item {
 
     fn source_local_path(&self) -> Option<&str> {
         self.sources
-            .values()
+            .iter()
+            .map(|(_, source)| source)
             .find_map(|source| source.local_file.as_deref())
     }
 
@@ -1012,7 +1067,7 @@ pub struct ScoreBindings {
     pub place: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub enum ScoreFilter {
     Threshold(f32),
     Top(usize),

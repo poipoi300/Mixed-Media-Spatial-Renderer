@@ -59,6 +59,8 @@ pub trait SourceHandler: Send + Sync + 'static {
         unsupported("source.ingest")
     }
 
+    fn release_ingest(&self, _ingest_id: u64) {}
+
     fn resolve_stream(
         &self,
         _ctx: &PluginContext,

@@ -484,6 +484,16 @@ impl DownloadTracker {
         );
     }
 
+    pub(crate) fn forget_scope(&self, prefix: &str) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .by_item
+            .retain(|key, _| !key.as_str().starts_with(prefix));
+    }
+
     pub fn cancel(&self, job_id: &str) -> bool {
         let mut guard = self
             .state

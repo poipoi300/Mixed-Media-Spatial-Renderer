@@ -328,6 +328,8 @@ pub struct PluginHealthResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginActivityNotice {
     pub busy_local_gpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_request: Option<u64>,
     #[serde(default)]
     pub local_gpu_shared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,6 +568,8 @@ pub struct ActionListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionStateParams {
     pub item_key: ItemKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -574,6 +578,8 @@ pub struct ActionExecuteParams {
     pub job_id: String,
     #[serde(default)]
     pub item_keys: Vec<ItemKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingest_ids: Vec<Option<u64>>,
     #[serde(default)]
     pub current_entries: Vec<SourceEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

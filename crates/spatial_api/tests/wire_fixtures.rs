@@ -82,6 +82,7 @@ fn finite_snapshot_has_legacy_defaults() {
         panel,
         applied_submit_seq,
         view_key,
+        ..
     } = round_trip(wire_fixture!("snapshot_legacy"))
     else {
         panic!("expected a snapshot");
@@ -151,6 +152,7 @@ fn session_snapshot_and_delta_preserve_point_identity_when_media_becomes_ready()
         coord_revision: delta_revision,
         applied_submit_seq: delta_applied,
         total,
+        ..
     } = round_trip(wire_fixture!("delta_update"))
     else {
         panic!("expected a delta");

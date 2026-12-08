@@ -247,11 +247,30 @@ impl PluginServer {
                     }
                 }
             }
+            "source.release" => {
+                if let (Some(source), Some(id)) =
+                    (&self.source, notice.params["ingest_id"].as_u64())
+                {
+                    {
+                        let state = connection.state.lock().unwrap();
+                        if let Some(cancel) = state
+                            .ingest_requests
+                            .get(&id)
+                            .and_then(|id| state.active.get(id))
+                        {
+                            cancel.cancel();
+                            connection.changed.notify_all();
+                        }
+                    }
+                    source.release_ingest(id);
+                }
+            }
             "host.yield_ack" => {
                 if let Ok(ack) = params::<YieldAck>(notice.params) {
-                    connection.yield_ack.store(ack.seq, Ordering::Release);
-                    let lifecycle = Arc::clone(&self.lifecycle);
-                    thread::spawn(move || lifecycle.on_yield_ack(ack.seq));
+                    if connection.yield_ack.fetch_max(ack.seq, Ordering::AcqRel) < ack.seq {
+                        let lifecycle = Arc::clone(&self.lifecycle);
+                        thread::spawn(move || lifecycle.on_yield_ack(ack.seq));
+                    }
                 }
             }
             _ => {}
@@ -308,6 +327,7 @@ impl PluginServer {
                     );
                 }
                 state.credits.insert(id, window);
+                state.ingest_requests.insert(id, request.id.clone());
             }
             state.active.insert(request.id.clone(), cancel.clone());
         }
@@ -336,6 +356,7 @@ impl PluginServer {
                 let mut state = handler_connection.state.lock().unwrap();
                 if let Some(id) = ingest_id {
                     state.credits.remove(&id);
+                    state.ingest_requests.remove(&id);
                     handler_connection.changed.notify_all();
                 }
                 let closed = state.closed;
@@ -354,6 +375,7 @@ impl PluginServer {
             state.active.remove(&start_id);
             if let Some(id) = ingest_id {
                 state.credits.remove(&id);
+                state.ingest_requests.remove(&id);
             }
             return reply(connection, start_id, Err(error.into()));
         }

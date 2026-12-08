@@ -902,7 +902,8 @@ impl ImageLoadingState {
     }
 
     pub(crate) fn set_session_gpu_policy(&mut self, budget: usize, yielding: bool) {
-        let paused_before = self.uploads_paused();
+        let entering_yield = yielding && !self.gpu_yield;
+        let was_draining = self.budget_draining;
         self.budget_draining = self
             .effective_budget_override
             .is_some_and(|previous| budget < previous)
@@ -910,7 +911,7 @@ impl ImageLoadingState {
         self.effective_budget_override = Some(budget);
         self.texture_budget_bytes = budget;
         self.gpu_yield = yielding;
-        if self.uploads_paused() && !paused_before {
+        if entering_yield || (self.budget_draining && !was_draining && !yielding) {
             for load in self.in_flight.values_mut() {
                 load.cancel.cancel();
                 load.reserved_victims.clear();

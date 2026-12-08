@@ -21,6 +21,7 @@ pub const PLACE: &str = "__score_place";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection {
+    pub submit_seq: u64,
     pub section: String,
     pub message: String,
     pub clear_drafts: bool,

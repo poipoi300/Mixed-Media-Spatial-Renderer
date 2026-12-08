@@ -948,7 +948,8 @@ fi
             json!({
                 "action_id": ACTION_COPY_SOURCE_URL,
                 "job_id": "job-copy",
-                "item_keys": [video.item_key]
+                "item_keys": [video.item_key],
+                "ingest_ids": [100]
             }),
         );
         let copy_res: ActionExecuteResult = serde_json::from_value(session.ok(11)).unwrap();
@@ -1117,7 +1118,7 @@ fi
         let after_rpc_dl: ActionListResult = serde_json::from_value(session.ok(19)).unwrap();
         assert_eq!(after_rpc_dl.actions[0].label, LABEL_SHOW_IN_FILE_BROWSER);
 
-        // Starting a new ingest invalidates handles from the previous ingest.
+        // Two completed ingests can serve live sessions at the same time.
         let second_entry = SourceEntry {
             plugin_id: PLUGIN_ID.to_owned(),
             entry_id: "entry-2".to_owned(),
@@ -1132,8 +1133,32 @@ fi
             MEDIA_RESOLVE_STREAM,
             json!({ "item_key": video.item_key, "handle": stream_handle }),
         );
+        let resolved_again: MediaStream = serde_json::from_value(session.ok(21)).unwrap();
+        assert_eq!(Path::new(&resolved_again.video.url), direct_path);
+
+        session.notify("source.release", json!({"ingest_id": 101}));
+        session.request(
+            22,
+            ACTION_EXECUTE,
+            json!({
+                "action_id": ACTION_COPY_SOURCE_URL, "job_id": "job-copy-still-live",
+                "item_keys": [video.item_key], "ingest_ids": [100]
+            }),
+        );
+        let copy: ActionExecuteResult = serde_json::from_value(session.ok(22)).unwrap();
+        assert!(copy.effects.contains(&TypedEffect::CopyText {
+            text: format!("{addr}/watch/clip-1")
+        }));
+        session.notify("source.release", json!({"ingest_id": 100}));
+        session.request(
+            23,
+            MEDIA_RESOLVE_STREAM,
+            json!({
+                "item_key": video.item_key, "handle": stream_handle
+            }),
+        );
         assert_eq!(
-            session.response(21).error.unwrap().code,
+            session.response(23).error.unwrap().code,
             RpcError::INVALID_PARAMS
         );
 

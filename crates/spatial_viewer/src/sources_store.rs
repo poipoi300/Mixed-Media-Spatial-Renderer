@@ -7,15 +7,12 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use spatial_api::{ControlValue, ControlValues, SourceEntry, UrlCatalog};
+use spatial_api::{ControlValue, SourceEntry, UrlCatalog};
 
 use crate::catalog_session::user_state_directory;
 use crate::media_settings::read_state_file;
 
 pub(crate) use spatial_viewer_ui::{local_folder_entry as local_root_entry, local_folder_path};
-/// The plugin behind a web page's media, as older versions saved them.
-pub(crate) const URL_CATALOG_PLUGIN_ID: &str = "builtin:url-catalog";
-
 const LAST_SOURCES_FILE_NAME: &str = "last_sources.json";
 const LEGACY_ROOTS_FILE_NAME: &str = "last_catalog_roots.txt";
 const LEGACY_URL_CATALOGS_FILE_NAME: &str = "last_url_catalogs.json";
@@ -149,79 +146,12 @@ pub(crate) fn local_roots(sources: &[SourceEntry]) -> Vec<String> {
         .collect()
 }
 
-/// The entry an older version's URL catalog becomes. A video height cap of
-/// "best available" is the number zero.
 pub(crate) fn url_catalog_entry(catalog: &UrlCatalog) -> SourceEntry {
-    let mut config = ControlValues::new();
-    config.insert("url".to_owned(), ControlValue::Text(catalog.url.clone()));
-    config.insert(
-        "search_depth".to_owned(),
-        ControlValue::Number(f64::from(catalog.search_depth)),
-    );
-    config.insert(
-        "first_page".to_owned(),
-        ControlValue::Number(f64::from(catalog.first_page)),
-    );
-    config.insert(
-        "page_limit".to_owned(),
-        ControlValue::Number(f64::from(catalog.page_limit)),
-    );
-    config.insert(
-        "save_videos_to_disk".to_owned(),
-        ControlValue::Bool(catalog.save_videos_to_disk),
-    );
-    config.insert(
-        "max_video_height".to_owned(),
-        ControlValue::Number(f64::from(catalog.max_video_height.unwrap_or(0))),
-    );
-    config.insert(
-        "scroll_for_more".to_owned(),
-        ControlValue::Bool(catalog.scroll_for_more),
-    );
-    config.insert(
-        "as_folder".to_owned(),
-        ControlValue::Bool(catalog.as_folder),
-    );
-    SourceEntry {
-        plugin_id: URL_CATALOG_PLUGIN_ID.to_owned(),
-        entry_id: String::new(),
-        config,
-    }
+    catalog.to_source_entry()
 }
 
-/// The URL catalog a URL catalog entry describes, for naming the view an
-/// older version would have named.
 pub(crate) fn url_catalog_of(entry: &SourceEntry) -> Option<UrlCatalog> {
-    if entry.plugin_id != URL_CATALOG_PLUGIN_ID {
-        return None;
-    }
-    let text = |key: &str| match entry.config.get(key) {
-        Some(ControlValue::Text(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let number = |key: &str| match entry.config.get(key) {
-        Some(ControlValue::Number(number)) if *number >= 0.0 => Some(*number as u32),
-        _ => None,
-    };
-    let flag = |key: &str| match entry.config.get(key) {
-        Some(ControlValue::Bool(flag)) => Some(*flag),
-        _ => None,
-    };
-    let defaults = UrlCatalog::default();
-    Some(UrlCatalog {
-        url: text("url")?,
-        search_depth: number("search_depth").unwrap_or(defaults.search_depth),
-        first_page: number("first_page").unwrap_or(defaults.first_page),
-        page_limit: number("page_limit").unwrap_or(defaults.page_limit),
-        save_videos_to_disk: flag("save_videos_to_disk").unwrap_or(defaults.save_videos_to_disk),
-        max_video_height: match number("max_video_height") {
-            Some(0) => None,
-            Some(height) => Some(height),
-            None => defaults.max_video_height,
-        },
-        scroll_for_more: flag("scroll_for_more").unwrap_or(defaults.scroll_for_more),
-        as_folder: flag("as_folder").unwrap_or(defaults.as_folder),
-    })
+    UrlCatalog::from_source_entry(entry)
 }
 
 /// The URL catalogs among `sources`, in order.
@@ -343,6 +273,7 @@ pub(crate) fn save_last_sources(sources: &[SourceEntry]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spatial_api::ControlValues;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -465,6 +396,7 @@ mod tests {
             max_video_height: Some(1080),
             scroll_for_more: true,
             as_folder: true,
+            ..UrlCatalog::default()
         };
         assert_eq!(url_catalog_of(&url_catalog_entry(&catalog)), Some(catalog));
         let best = UrlCatalog {

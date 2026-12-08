@@ -343,6 +343,7 @@ enum CatalogState {
 /// The host's actions, the jobs they started, and the rules effects run by.
 #[derive(Resource)]
 pub(crate) struct ItemActions {
+    session_id: Option<String>,
     catalog: Vec<ActionDescriptor>,
     state: CatalogState,
     /// Per-item answers for actions with live state, by point key.
@@ -366,6 +367,7 @@ pub(crate) struct ItemActions {
 impl Default for ItemActions {
     fn default() -> Self {
         Self {
+            session_id: None,
             catalog: Vec::new(),
             state: CatalogState::NotAsked,
             live: HashMap::new(),
@@ -615,12 +617,13 @@ impl ItemActions {
         }
         let client = client.clone();
         let key = point_key.to_owned();
+        let session_id = self.session_id.clone();
         let (send, reply) = bounded(1);
         self.clock += 1;
         self.live_fetches
             .push((point_key.to_owned(), self.clock, reply));
         std::thread::spawn(move || {
-            let _ = send.send(client.item_actions(&key));
+            let _ = send.send(client.item_actions_for(&key, session_id.as_deref()));
             if let Some(wake) = wake {
                 let _ = wake.send_event(WinitUserEvent::WakeUp);
             }
@@ -641,6 +644,7 @@ impl ItemActions {
     ) {
         let request = ActionExecuteRequest {
             action_id: action.id.clone(),
+            session_id: self.session_id.clone(),
             point_keys: point_keys.clone(),
             current_entries: sources,
             download_directory,
@@ -802,6 +806,14 @@ pub(crate) fn drive_item_actions(
             actions.forget_host();
         }
         return;
+    }
+    let session_id = session
+        .as_deref()
+        .and_then(SessionStreamTask::session_id)
+        .map(str::to_owned);
+    if actions.session_id != session_id {
+        actions.forget_host();
+        actions.session_id = session_id;
     }
     let wake = proxy.as_ref().map(|proxy| (***proxy).clone());
 

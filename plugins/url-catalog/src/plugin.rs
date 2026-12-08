@@ -54,6 +54,7 @@ struct HandleRecord {
 
 #[derive(Clone)]
 struct ItemRecord {
+    ingest_id: u64,
     item_key: ItemKey,
     source_url: String,
     links_to: Option<String>,
@@ -64,9 +65,48 @@ struct ItemRecord {
 
 #[derive(Default)]
 struct IngestRegistry {
-    active_ingest_id: Option<u64>,
+    scopes: BTreeMap<u64, IngestScope>,
+}
+
+#[derive(Default)]
+struct IngestScope {
     handles: HashMap<String, HandleRecord>,
     items: HashMap<ItemKey, ItemRecord>,
+}
+
+impl IngestRegistry {
+    fn lookup_handle(&self, handle: &str) -> Option<&HandleRecord> {
+        let (ingest, _) = handle.strip_prefix('i')?.split_once("-h")?;
+        self.scopes.get(&ingest.parse().ok()?)?.handles.get(handle)
+    }
+
+    fn lookup_item(&self, item_key: &ItemKey, ingest_id: Option<u64>) -> Option<&ItemRecord> {
+        if let Some(ingest_id) = ingest_id {
+            self.scopes.get(&ingest_id)?.items.get(item_key)
+        } else {
+            self.scopes
+                .values()
+                .rev()
+                .find_map(|scope| scope.items.get(item_key))
+        }
+    }
+
+    fn record(&mut self, ingest_id: u64, handle: Option<(String, HandleRecord)>, item: ItemRecord) {
+        if let Some(scope) = self.scopes.get_mut(&ingest_id) {
+            if let Some((handle, record)) = handle {
+                scope.handles.insert(handle, record);
+            }
+            scope.items.insert(item.item_key.clone(), item);
+        }
+    }
+}
+
+fn download_scope(ingest_id: u64) -> String {
+    format!("ingest-{ingest_id}:")
+}
+
+fn download_key(ingest_id: u64, key: &ItemKey) -> ItemKey {
+    ItemKey::parse(format!("{}{key}", download_scope(ingest_id))).expect("scoped download key")
 }
 
 struct CachedInit {
@@ -126,21 +166,12 @@ impl UrlCatalogPlugin {
 
     /// Returns the tracked download state for an item, verifying on-disk presence.
     pub fn download_state(&self, item_key: &ItemKey) -> Option<ActionJobState> {
-        let existing_saved = {
-            let registry = self
-                .inner
-                .registry
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            registry.items.get(item_key).and_then(|record| {
-                record.item.stream.as_ref().and_then(|stream| {
-                    self.inner
-                        .backend
-                        .saved_copy(&record.catalog_dir, &stream.url)
-                })
-            })
-        };
-        self.inner.downloads.state_for(item_key, existing_saved)
+        let record = self.lookup_item(item_key, None).ok()?;
+        let existing_saved = self.saved_copy(&record);
+        self.with_download_scope(record.ingest_id, |tracker| {
+            tracker.state_for(&download_key(record.ingest_id, item_key), existing_saved)
+        })
+        .flatten()
     }
 
     /// Runs one-time startup cache initialization (and orphan cleanup when no
@@ -194,16 +225,11 @@ impl UrlCatalogPlugin {
             .registry
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(record) = registry.handles.get(handle) else {
+        let Some(record) = registry.lookup_handle(handle) else {
             return Err(invalid_params(format!(
                 "unknown or stale stream handle `{handle}`"
             )));
         };
-        if registry.active_ingest_id != Some(record.ingest_id) {
-            return Err(invalid_params(format!(
-                "stale stream handle `{handle}` from a previous ingest"
-            )));
-        }
         if &record.item_key != item_key {
             return Err(invalid_params(format!(
                 "stream handle `{handle}` does not match item `{item_key}`"
@@ -212,17 +238,39 @@ impl UrlCatalogPlugin {
         Ok(record.clone())
     }
 
-    fn lookup_item(&self, item_key: &ItemKey) -> Result<ItemRecord> {
+    fn lookup_item(&self, item_key: &ItemKey, ingest_id: Option<u64>) -> Result<ItemRecord> {
         let registry = self
             .inner
             .registry
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry
-            .items
-            .get(item_key)
+            .lookup_item(item_key, ingest_id)
             .cloned()
             .ok_or_else(|| invalid_params(format!("unknown item `{item_key}`")))
+    }
+
+    fn with_download_scope<T>(
+        &self,
+        ingest_id: u64,
+        use_tracker: impl FnOnce(&DownloadTracker) -> T,
+    ) -> Option<T> {
+        let registry = self
+            .inner
+            .registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .scopes
+            .contains_key(&ingest_id)
+            .then(|| use_tracker(&self.inner.downloads))
+    }
+
+    fn saved_copy(&self, record: &ItemRecord) -> Option<PathBuf> {
+        let stream = record.item.stream.as_ref()?;
+        self.inner
+            .backend
+            .saved_copy(&record.catalog_dir, &stream.url)
     }
 
     fn next_handle(&self, ingest_id: u64) -> String {
@@ -253,7 +301,7 @@ impl UrlCatalogPlugin {
         let is_downloaded = has_saved_copy || (item.stream.is_none() && item.path.is_file()) || {
             self.inner
                 .downloads
-                .state_for(&item_key, None)
+                .state_for(&download_key(ingest_id, &item_key), None)
                 .is_some_and(|state| state.status == spatial_api::ActionJobStatus::Completed)
         };
 
@@ -463,6 +511,7 @@ impl UrlCatalogPlugin {
             caps,
         };
         let item_record = ItemRecord {
+            ingest_id,
             item_key,
             source_url,
             links_to: item.links_to.clone(),
@@ -535,26 +584,22 @@ impl SourceHandler for UrlCatalogPlugin {
         cancel: &CancelToken,
         params: SourceIngestParams,
     ) -> Result<()> {
-        cancel.check()?;
-        let cache = self.ensure_cache(ctx)?;
-        let settings = self.settings();
-        let alias = ctx.alias().to_owned();
         let ingest_id = params.ingest_id;
-
-        // Scope handles to the current ingest so any handles from prior ingests become stale.
         {
             let mut registry = self
                 .inner
                 .registry
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            registry.active_ingest_id = Some(ingest_id);
-            registry.handles.clear();
+            cancel.check()?;
+            registry.scopes.entry(ingest_id).or_default();
         }
+        let cache = self.ensure_cache(ctx)?;
+        let settings = self.settings();
+        let alias = ctx.alias().to_owned();
 
         let mut seq = 0u64;
         let mut pending_batch: Vec<SourceItem> = Vec::with_capacity(INGEST_BATCH_SIZE);
-        let mut all_emitted_keys: HashSet<ItemKey> = HashSet::new();
 
         for entry in &params.entries {
             cancel.check()?;
@@ -606,19 +651,13 @@ impl SourceHandler for UrlCatalogPlugin {
                         if !entry_seen_keys.insert(source_item.item_key.clone()) {
                             return;
                         }
-                        all_emitted_keys.insert(source_item.item_key.clone());
                         {
                             let mut registry = self
                                 .inner
                                 .registry
                                 .write()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if let Some((handle, record)) = handle_entry {
-                                registry.handles.insert(handle, record);
-                            }
-                            registry
-                                .items
-                                .insert(item_record.item_key.clone(), item_record);
+                            registry.record(ingest_id, handle_entry, item_record);
                         }
                         pending_batch.push(source_item);
                         entry_emitted += 1;
@@ -680,19 +719,13 @@ impl SourceHandler for UrlCatalogPlugin {
                         if !entry_seen_keys.insert(source_item.item_key.clone()) {
                             continue;
                         }
-                        all_emitted_keys.insert(source_item.item_key.clone());
                         {
                             let mut registry = self
                                 .inner
                                 .registry
                                 .write()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if let Some((handle, record)) = handle_entry {
-                                registry.handles.insert(handle, record);
-                            }
-                            registry
-                                .items
-                                .insert(item_record.item_key.clone(), item_record);
+                            registry.record(ingest_id, handle_entry, item_record);
                         }
                         pending_batch.push(source_item);
                         entry_emitted += 1;
@@ -732,20 +765,6 @@ impl SourceHandler for UrlCatalogPlugin {
 
         cancel.check()?;
 
-        // Prune items from superseded ingests while preserving current ingest items.
-        {
-            let mut registry = self
-                .inner
-                .registry
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if registry.active_ingest_id == Some(ingest_id) {
-                registry
-                    .items
-                    .retain(|key, _| all_emitted_keys.contains(key));
-            }
-        }
-
         ctx.send_source_items(SourceItemsBatchParams {
             ingest_id,
             seq,
@@ -755,6 +774,19 @@ impl SourceHandler for UrlCatalogPlugin {
             complete: true,
         })?;
         Ok(())
+    }
+
+    fn release_ingest(&self, ingest_id: u64) {
+        let mut registry = self
+            .inner
+            .registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.scopes.remove(&ingest_id).is_some() {
+            self.inner
+                .downloads
+                .forget_scope(&download_scope(ingest_id));
+        }
     }
 
     fn resolve_stream(
@@ -815,9 +847,12 @@ impl SourceHandler for UrlCatalogPlugin {
         cancel.check()?;
 
         let canonical = saved.canonicalize().unwrap_or(saved);
-        self.inner
-            .downloads
-            .record_completed(params.item_key, canonical.clone());
+        self.with_download_scope(record.ingest_id, |tracker| {
+            tracker.record_completed(
+                download_key(record.ingest_id, &params.item_key),
+                canonical.clone(),
+            );
+        });
         Ok(MediaDownload {
             saved_path: canonical.to_string_lossy().into_owned(),
         })
@@ -856,17 +891,24 @@ impl ActionHandler for UrlCatalogPlugin {
     }
 
     fn state(&self, ctx: &PluginContext, params: ActionStateParams) -> Result<ActionListResult> {
-        let existing_saved = self.lookup_item(&params.item_key).ok().and_then(|record| {
-            record.item.stream.as_ref().and_then(|stream| {
-                self.inner
-                    .backend
-                    .saved_copy(&record.catalog_dir, &stream.url)
+        let descriptor = self
+            .lookup_item(&params.item_key, params.ingest_id)
+            .ok()
+            .and_then(|record| {
+                let existing_saved = self.saved_copy(&record);
+                self.with_download_scope(record.ingest_id, |tracker| {
+                    tracker.descriptor_for(
+                        ctx.plugin_id(),
+                        &download_key(record.ingest_id, &params.item_key),
+                        existing_saved,
+                    )
+                })
             })
-        });
-        let descriptor =
-            self.inner
-                .downloads
-                .descriptor_for(ctx.plugin_id(), &params.item_key, existing_saved);
+            .unwrap_or_else(|| {
+                self.inner
+                    .downloads
+                    .descriptor_for(ctx.plugin_id(), &params.item_key, None)
+            });
         Ok(ActionListResult {
             actions: vec![descriptor],
         })
@@ -884,7 +926,7 @@ impl ActionHandler for UrlCatalogPlugin {
             .first()
             .ok_or_else(|| invalid_params("action requires a target item_key"))?
             .clone();
-        let record = self.lookup_item(&item_key)?;
+        let record = self.lookup_item(&item_key, params.ingest_ids.first().copied().flatten())?;
 
         match params.action_id.as_str() {
             ACTION_COPY_SOURCE_URL => {
@@ -941,16 +983,14 @@ impl ActionHandler for UrlCatalogPlugin {
                 })
             }
             ACTION_DOWNLOAD => {
-                let existing_saved = record.item.stream.as_ref().and_then(|stream| {
-                    self.inner
-                        .backend
-                        .saved_copy(&record.catalog_dir, &stream.url)
-                });
-                match self.inner.downloads.begin(
-                    item_key.clone(),
-                    params.job_id.clone(),
-                    existing_saved,
-                ) {
+                let existing_saved = self.saved_copy(&record);
+                let job_key = download_key(record.ingest_id, &item_key);
+                let download = self
+                    .with_download_scope(record.ingest_id, |tracker| {
+                        tracker.begin(job_key.clone(), params.job_id.clone(), existing_saved)
+                    })
+                    .ok_or_else(|| invalid_params("catalog ingest was released"))?;
+                match download {
                     BeginDownload::AlreadyCompleted { path, state } => Ok(ActionExecuteResult {
                         effects: vec![TypedEffect::RevealPath { path }],
                         state: Some(state),
@@ -978,7 +1018,6 @@ impl ActionHandler for UrlCatalogPlugin {
                         let backend = Arc::clone(&self.inner.backend);
                         let tracker = Arc::clone(&self.inner.downloads);
                         let job_id = params.job_id.clone();
-                        let job_key = item_key;
                         let item = record.item;
                         let catalog_dir = record.catalog_dir;
                         let fetch_options = record.fetch_options;

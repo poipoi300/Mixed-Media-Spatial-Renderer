@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use spatial_sdk::CancelToken;
+use spatial_plugin_protocol::PluginActivityNotice;
+use spatial_sdk::{CancelToken, PluginContext};
 
 use crate::store::{lock_cancellable, Space, Vector};
 use crate::Config;
@@ -22,6 +23,9 @@ const MAX_HEADER: usize = 256 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const TEXT_CACHE_CAPACITY: usize = 32;
+const GPU_IDLE_GRACE: Duration = Duration::from_millis(750);
+const MIB: u64 = 1024 * 1024;
+const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
 
 #[derive(Clone)]
 pub(crate) struct Scope<'a> {
@@ -39,8 +43,132 @@ impl Scope<'_> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct GpuGate(Mutex<GpuBurst>);
+
+#[derive(Default)]
+struct GpuBurst {
+    request: Option<u64>,
+    running: usize,
+    idle_at: Option<Instant>,
+    release_scheduled: bool,
+}
+
+struct GpuWork {
+    gate: Arc<GpuGate>,
+    ctx: PluginContext,
+}
+
+impl GpuGate {
+    fn begin(
+        self: &Arc<Self>,
+        scope: &Scope<'_>,
+        ctx: &PluginContext,
+        jobs: usize,
+        timeout: Duration,
+    ) -> Result<GpuWork> {
+        scope.check()?;
+        let request = {
+            let mut burst = self.0.lock().unwrap();
+            let request = match burst.request {
+                Some(request) => request,
+                None => {
+                    let request = ctx.request_gpu_yield(PluginActivityNotice {
+                        busy_local_gpu: true,
+                        local_gpu_shared: true,
+                        active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
+                        message: Some("Embedding media".into()),
+                        ..PluginActivityNotice::default()
+                    })?;
+                    burst.request = Some(request);
+                    request
+                }
+            };
+            burst.running += 1;
+            burst.idle_at = None;
+            request
+        };
+        let work = GpuWork {
+            gate: Arc::clone(self),
+            ctx: ctx.clone(),
+        };
+        let deadline = Instant::now() + timeout;
+        while ctx.last_yield_ack() < request {
+            scope.check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        scope.check()?;
+        Ok(work)
+    }
+}
+
+impl Drop for GpuWork {
+    fn drop(&mut self) {
+        let mut burst = self.gate.0.lock().unwrap();
+        burst.running -= 1;
+        if burst.running != 0 {
+            return;
+        }
+        burst.idle_at = Some(Instant::now() + GPU_IDLE_GRACE);
+        if burst.release_scheduled {
+            return;
+        }
+        burst.release_scheduled = true;
+        let gate = Arc::clone(&self.gate);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || loop {
+            let delay = {
+                let mut burst = gate.0.lock().unwrap();
+                let Some(idle_at) = burst.idle_at else {
+                    burst.release_scheduled = false;
+                    return;
+                };
+                let remaining = idle_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = ctx.send_activity(PluginActivityNotice::default());
+                    *burst = GpuBurst::default();
+                    return;
+                }
+                remaining
+            };
+            thread::sleep(delay);
+        });
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct GpuStatus {
+    supports_gpu: bool,
+    gpu_resident: bool,
+    driver_vram_free_bytes: Option<u64>,
+    peak_vram_mib: u64,
+    active_leases: Vec<Value>,
+}
+
+impl GpuStatus {
+    fn admits_auto(&self) -> bool {
+        let model_mib = if self.gpu_resident {
+            0
+        } else {
+            self.peak_vram_mib
+        };
+        self.supports_gpu
+            && self.active_leases.is_empty()
+            && self.driver_vram_free_bytes.is_some_and(|free| {
+                free >= model_mib
+                    .saturating_add(DAEMON_GPU_HEADROOM_MIB)
+                    .saturating_mul(MIB)
+            })
+    }
+}
+
 pub(crate) struct Daemon {
     config: Config,
+    pub gpu: Arc<GpuGate>,
     bulk: Mutex<Option<Connection>>,
     query: Mutex<QueryConnection>,
     startup: Mutex<Startup>,
@@ -70,9 +198,10 @@ impl std::fmt::Display for Unavailable {
 impl std::error::Error for Unavailable {}
 
 impl Daemon {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, gpu: Arc<GpuGate>) -> Self {
         Self {
             config,
+            gpu,
             bulk: Mutex::default(),
             query: Mutex::default(),
             startup: Mutex::default(),
@@ -105,7 +234,12 @@ impl Daemon {
         result
     }
 
-    pub fn text(&self, scope: &Scope<'_>, texts: &[String]) -> Result<Vec<Arc<Vector>>> {
+    pub fn text(
+        &self,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        texts: &[String],
+    ) -> Result<Vec<Arc<Vector>>> {
         let mut query = lock_cancellable(&self.query, || scope.check())?;
         let mut connection = self.connection(&mut query.connection, scope)?;
         if connection.fresh {
@@ -121,9 +255,13 @@ impl Daemon {
         let result = if missing.is_empty() {
             Ok(Vec::new())
         } else {
-            connection
-                .wire(scope)
-                .embed_text(&missing, &self.config.device)
+            self.inference(
+                &mut connection.wire(scope),
+                ctx,
+                missing.len(),
+                true,
+                |wire, device| wire.embed_text(&missing, device),
+            )
         };
         if result.is_ok()
             || result
@@ -144,6 +282,51 @@ impl Daemon {
         }
         query.cache.extend(fresh);
         Ok(output)
+    }
+
+    pub fn inference<T>(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        jobs: usize,
+        may_infer: bool,
+        call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
+    ) -> Result<T> {
+        if !may_infer || self.config.device == "cpu" {
+            return call(wire, "cpu");
+        }
+        let status = wire.gpu_status()?;
+        if self.config.device == "auto" && !status.as_ref().is_some_and(GpuStatus::admits_auto) {
+            return call(wire, "cpu");
+        }
+        if let Some(status) = status {
+            ensure!(
+                status.supports_gpu,
+                "media-index backend does not support GPU inference"
+            );
+            ensure!(
+                status.active_leases.is_empty(),
+                "media-index GPU is reserved by another client"
+            );
+        }
+        let gpu = self
+            .gpu
+            .begin(wire.scope, ctx, jobs, self.config.yield_timeout)?;
+        let result = call(wire, "gpu");
+        if self.config.device == "auto"
+            && result.as_ref().is_err_and(|error| {
+                error.downcast_ref::<RemoteError>().is_some_and(|error| {
+                    matches!(
+                        error.code.as_str(),
+                        "gpu_yield_blocked" | "insufficient_vram" | "gpu_unavailable"
+                    )
+                })
+            })
+        {
+            drop(gpu);
+            return call(wire, "cpu");
+        }
+        result
     }
 
     fn connection(&self, slot: &mut Option<Connection>, scope: &Scope<'_>) -> Result<Connection> {
@@ -307,6 +490,12 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VectorSource {
+    Index,
+    Paths,
+}
+
 pub(crate) struct Wire<'a, 'b> {
     connection: &'a mut Connection,
     scope: &'a Scope<'b>,
@@ -396,6 +585,55 @@ impl Wire<'_, '_> {
         Ok(header.decode::<Status>()?.indexing.roots)
     }
 
+    fn gpu_status(&mut self) -> Result<Option<GpuStatus>> {
+        #[derive(Deserialize)]
+        struct Status {
+            gpu: Option<GpuStatus>,
+        }
+        let header = self.request(json!({"cmd": "status"}))?;
+        match header.status() {
+            Ok(_) => Ok(header.decode::<Status>()?.gpu),
+            Err(error)
+                if error
+                    .downcast_ref::<RemoteError>()
+                    .is_some_and(|error| error.code == "unknown_command") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn pending_files(&mut self, root: &str) -> Result<Option<usize>> {
+        let status = self.request(json!({"cmd": "status"}))?;
+        let value: Value = status.decode()?;
+        if value["indexing"]["state"] == "paused" {
+            return Ok(Some(0));
+        }
+        if !value["backend"]["default_layout_space_id"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(":mean"))
+        {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct Estimate {
+            pending_files: usize,
+        }
+        let header = self.request(json!({"cmd": "estimate", "roots": [root]}))?;
+        match header.status() {
+            Ok(_) => Ok(Some(header.decode::<Estimate>()?.pending_files)),
+            Err(error)
+                if error
+                    .downcast_ref::<RemoteError>()
+                    .is_some_and(|error| error.code == "unknown_command") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn index_folders(
         &mut self,
         root: &str,
@@ -416,7 +654,7 @@ impl Wire<'_, '_> {
             request["binary"] = json!(true);
         }
         let header = self.request(request)?;
-        self.read_rows(header)
+        self.read_rows(header, VectorSource::Index)
     }
 
     pub fn embed_paths(
@@ -432,7 +670,7 @@ impl Wire<'_, '_> {
             json!({"cmd": "embed_images", "paths": paths, "persist": false, "pool": "mean", "device": device})
         };
         let header = self.request(request)?;
-        self.read_rows(header)
+        self.read_rows(header, VectorSource::Paths)
     }
 
     fn embed_text(&mut self, texts: &[String], device: &str) -> Result<Vec<Arc<Vector>>> {
@@ -445,24 +683,7 @@ impl Wire<'_, '_> {
             response.vectors.len() == texts.len(),
             "media-index returned the wrong number of text vectors"
         );
-        let space = if let Some(spaces) = &self.connection.spaces {
-            let advertised = spaces
-                .get("text")
-                .context("media-index did not advertise a text embedding space")?;
-            ensure!(
-                response.dim == advertised.dimension,
-                "media-index text dimension disagrees with hello"
-            );
-            Space {
-                id: advertised.space_id.clone(),
-                dim: response.dim,
-            }
-        } else {
-            Space {
-                id: response.layout_space_id,
-                dim: response.dim,
-            }
-        };
+        let space = response.space(self.connection.spaces.as_ref())?;
         response
             .vectors
             .into_iter()
@@ -470,7 +691,7 @@ impl Wire<'_, '_> {
             .collect()
     }
 
-    fn read_rows(&mut self, header: Header) -> Result<Rows> {
+    fn read_rows(&mut self, header: Header, source: VectorSource) -> Result<Rows> {
         match header.status()? {
             1 if !self.is_v2() => {
                 let response: JsonRows = header.decode()?;
@@ -488,12 +709,12 @@ impl Wire<'_, '_> {
                     .map(|(path, error)| (path, Row::Failed(error)));
                 Ok(rows.chain(errors).collect())
             }
-            2 if self.is_v2() => self.read_binary(header.decode()?),
+            2 if self.is_v2() => self.read_binary(header.decode()?, source),
             version => bail!("Unexpected media-index vector response version {version}"),
         }
     }
 
-    fn read_binary(&mut self, header: BinaryHeader) -> Result<Rows> {
+    fn read_binary(&mut self, header: BinaryHeader, source: VectorSource) -> Result<Rows> {
         let mut streams = HashMap::new();
         let mut offset = 0usize;
         for (index, stream) in header.binary_streams.iter().enumerate() {
@@ -543,9 +764,9 @@ impl Wire<'_, '_> {
                     .context("Missing media-index vector offset")?;
                 ensure!(
                     vector < stream.count
-                        && item.dim == stream.dim
-                        && item.modality == stream.modality
-                        && item.space_id == stream.space_id,
+                        && item.dim == Some(stream.dim)
+                        && item.modality.as_deref() == Some(stream.modality.as_str())
+                        && item.space_id.as_deref() == Some(stream.space_id.as_str()),
                     "media-index vector does not match its stream"
                 );
                 ensure!(
@@ -559,8 +780,8 @@ impl Wire<'_, '_> {
                 let row = match item.status.as_str() {
                     "unchanged" => Row::Unchanged {
                         space: Space {
-                            id: item.space_id,
-                            dim: item.dim,
+                            id: item.space_id.context("Missing unchanged embedding space")?,
+                            dim: item.dim.context("Missing unchanged embedding dimension")?,
                         },
                         sha256: item.sha256,
                     },
@@ -579,15 +800,22 @@ impl Wire<'_, '_> {
                 entries.len() == stream.count,
                 "media-index stream contains unreferenced vectors"
             );
-            let advertised = self
-                .connection
-                .spaces
-                .as_ref()
-                .and_then(|spaces| spaces.get(&stream.modality))
-                .context("media-index stream has an unadvertised modality")?;
+            let matches_space = match (source, &header.layout_space_id) {
+                (VectorSource::Index, Some(layout)) => {
+                    layout == &stream.space_id && header.dim == Some(stream.dim)
+                }
+                _ => self
+                    .connection
+                    .spaces
+                    .as_ref()
+                    .and_then(|spaces| spaces.get(&stream.modality))
+                    .is_some_and(|space| {
+                        space.space_id == stream.space_id && space.dimension == stream.dim
+                    }),
+            };
             ensure!(
-                advertised.space_id == stream.space_id && advertised.dimension == stream.dim,
-                "media-index stream disagrees with its advertised embedding space"
+                matches_space,
+                "media-index stream disagrees with its embedding space"
             );
             let space = Space {
                 id: stream.space_id,
@@ -683,10 +911,34 @@ pub(crate) struct IndexStep {
 
 #[derive(Deserialize)]
 struct TextResponse {
-    #[serde(default)]
-    layout_space_id: String,
+    layout_space_id: Option<String>,
+    space_id: Option<String>,
     dim: usize,
     vectors: Vec<Vec<f32>>,
+}
+
+impl TextResponse {
+    fn space(&self, spaces: Option<&BTreeMap<String, AdvertisedSpace>>) -> Result<Space> {
+        let id = self
+            .space_id
+            .as_ref()
+            .or(self.layout_space_id.as_ref())
+            .filter(|id| !id.is_empty())
+            .context("Missing media-index text embedding space")?;
+        if let Some(spaces) = spaces {
+            let advertised = spaces
+                .get("text")
+                .context("media-index did not advertise a text embedding space")?;
+            ensure!(
+                self.dim == advertised.dimension && id == &advertised.space_id,
+                "media-index text embedding space disagrees with hello"
+            );
+        }
+        Ok(Space {
+            id: id.clone(),
+            dim: self.dim,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -700,6 +952,8 @@ struct JsonRows {
 
 #[derive(Deserialize)]
 struct BinaryHeader {
+    layout_space_id: Option<String>,
+    dim: Option<usize>,
     items: Vec<BinaryItem>,
     binary_streams: Vec<BinaryStream>,
     total_binary_bytes: usize,
@@ -710,12 +964,9 @@ struct BinaryItem {
     path: String,
     #[serde(default = "ok_status")]
     status: String,
-    #[serde(default)]
-    modality: String,
-    #[serde(default)]
-    space_id: String,
-    #[serde(default)]
-    dim: usize,
+    modality: Option<String>,
+    space_id: Option<String>,
+    dim: Option<usize>,
     sha256: Option<String>,
     stream_id: Option<String>,
     vector_offset: Option<usize>,
@@ -780,6 +1031,98 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_rows_keep_valid_vectors_alongside_explicit_nulls() {
+        let (mut sender, socket) = UnixStream::pair().unwrap();
+        sender.write_all(&1.0f32.to_le_bytes()).unwrap();
+        let mut connection = Connection {
+            socket: BufReader::new(socket),
+            spaces: Some(BTreeMap::from([(
+                "audio".to_owned(),
+                AdvertisedSpace {
+                    space_id: "custom-audio".into(),
+                    dimension: 1,
+                    dtype: "float32".into(),
+                    shared_with: vec![],
+                },
+            )])),
+            fresh: false,
+        };
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut wire = connection.wire(&scope);
+        let header: BinaryHeader = serde_json::from_str(r#"{
+            "items": [
+                {"path":"/missing","status":"missing","modality":null,"space_id":null,"dim":null,
+                 "stream_id":null,"vector_offset":null,"sha256":null,"error":"File missing"},
+                {"path":"/unsupported","status":"unsupported","modality":null,"space_id":null,"dim":null,
+                 "stream_id":null,"vector_offset":null,"sha256":null,"error":null},
+                {"path":"/sound.wav","status":"ok","modality":"audio","space_id":"custom-audio","dim":1,
+                 "stream_id":"s0","vector_offset":0,"sha256":null,"error":null}
+            ],
+            "binary_streams":[{"stream_id":"s0","modality":"audio","space_id":"custom-audio","dim":1,
+                "dtype":"float32","endianness":"little","count":1,"byte_offset":0,"byte_length":4}],
+            "total_binary_bytes":4
+        }"#).unwrap();
+        let rows = wire.read_binary(header, VectorSource::Paths).unwrap();
+        assert!(
+            matches!(&rows["/missing"], Row::NotApplicable(message) if message == "File missing")
+        );
+        assert!(matches!(&rows["/unsupported"], Row::NotApplicable(_)));
+        assert!(
+            matches!(&rows["/sound.wav"], Row::Ready(vector) if vector.space.id == "custom-audio")
+        );
+
+        sender.write_all(&1.0f32.to_le_bytes()).unwrap();
+        sender.write_all(&1.0f32.to_le_bytes()).unwrap();
+        let indexed = json!({
+            "layout_space_id": "legacy", "dim": 1,
+            "items": [
+                {"path":"/code.rs","modality":"code","space_id":"legacy","dim":1,"stream_id":"code","vector_offset":0},
+                {"path":"/sound.wav","modality":"audio","space_id":"legacy","dim":1,"stream_id":"audio","vector_offset":0}
+            ],
+            "binary_streams": ([("code", 0), ("audio", 4)].map(|(modality, offset)| json!({
+                "stream_id": modality, "modality":modality,"space_id":"legacy","dim":1,
+                "dtype":"float32","endianness":"little","count":1,"byte_offset":offset,"byte_length":4
+            }))),
+            "total_binary_bytes": 8
+        });
+        let rows = wire
+            .read_binary(
+                serde_json::from_value(indexed).unwrap(),
+                VectorSource::Index,
+            )
+            .unwrap();
+        assert!(matches!(&rows["/code.rs"], Row::Ready(vector) if vector.space.id == "legacy"));
+        assert!(matches!(&rows["/sound.wav"], Row::Ready(vector) if vector.space.id == "legacy"));
+    }
+
+    #[test]
+    fn text_space_matches_authoritative_id_as_well_as_dimension() {
+        let spaces = BTreeMap::from([(
+            "text".into(),
+            AdvertisedSpace {
+                space_id: "custom-text".into(),
+                dimension: 2,
+                dtype: "float32".into(),
+                shared_with: vec![],
+            },
+        )]);
+        let legacy: TextResponse = serde_json::from_value(json!({
+            "layout_space_id": "legacy", "dim": 2, "vectors": [[1.0, 0.0]]
+        }))
+        .unwrap();
+        assert_eq!(legacy.space(None).unwrap().id, "legacy");
+        assert!(legacy.space(Some(&spaces)).is_err());
+        let advertised: TextResponse = serde_json::from_value(json!({
+            "space_id": "custom-text", "layout_space_id": "legacy", "dim": 2, "vectors": [[1.0, 0.0]]
+        })).unwrap();
+        assert_eq!(advertised.space(Some(&spaces)).unwrap().id, "custom-text");
+    }
 
     #[test]
     fn float32_wire_bits_are_preserved() {

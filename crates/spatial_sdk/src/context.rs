@@ -83,6 +83,7 @@ pub(crate) struct ConnectionState {
     pub closed: bool,
     pub active: HashMap<RpcId, CancelToken>,
     pub credits: HashMap<u64, u32>,
+    pub ingest_requests: HashMap<u64, RpcId>,
     callbacks: HashMap<RpcId, mpsc::Sender<CallbackReply>>,
 }
 
@@ -224,6 +225,14 @@ impl PluginContext {
 
     pub fn send_activity(&self, notice: PluginActivityNotice) -> Result<()> {
         self.notify(methods::PLUGIN_ACTIVITY, notice)
+    }
+
+    /// Publishes a shared GPU request and returns its connection-wide acknowledgement ID.
+    pub fn request_gpu_yield(&self, mut notice: PluginActivityNotice) -> Result<u64> {
+        let request = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
+        notice.yield_request = Some(request);
+        self.send_activity(notice)?;
+        Ok(request)
     }
 
     pub fn log(&self, level: &str, message: &str) -> Result<()> {

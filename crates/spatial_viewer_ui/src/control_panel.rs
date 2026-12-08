@@ -524,6 +524,20 @@ impl ControlPanelState {
         self.last_error = Some(error.into());
     }
 
+    /// Settles one deferred plugin rejection, including a submit the host had queued.
+    pub fn reject_deferred_submit(&mut self, seq: u64, error: String, clear_drafts: bool) {
+        let (rejected, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight_drafts)
+            .into_iter()
+            .partition(|entry| entry.seq == seq);
+        self.in_flight_drafts = pending;
+        if clear_drafts {
+            self.prune_settled_drafts();
+        } else {
+            self.restore_submitted_values(seq, rejected);
+        }
+        self.last_error = Some(error);
+    }
+
     /// Submit `seq` never reached an answer: its values come back as drafts
     /// and `error` is shown.
     pub fn fail_submit(&mut self, seq: u64, error: impl Into<String>) {
@@ -576,6 +590,10 @@ impl ControlPanelState {
             .into_iter()
             .partition(|entry| entry.seq <= seq && !entry.accepted);
         self.in_flight_drafts = pending;
+        self.restore_submitted_values(seq, settled);
+    }
+
+    fn restore_submitted_values(&mut self, seq: u64, settled: Vec<InFlightDraft>) {
         let mut restored = ControlValues::new();
         for entry in settled {
             restored.insert(entry.control_id, entry.submitted);
@@ -3297,6 +3315,31 @@ mod tests {
         state.settle_applied_submits(accepted);
         assert_eq!(state.value("pole_neg"), Some(&text("moody")));
         assert!(!state.is_edited("pole_neg"));
+    }
+
+    #[test]
+    fn deferred_rejection_restores_only_the_named_accepted_submit() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.set_value("pole_neg", text("moody"));
+        state.submit(Some("apply_axes".into()));
+        let first = state.take_pending_submit().unwrap().seq;
+        state.mark_submit_accepted(first);
+
+        state.set_value("query", text("bad"));
+        state.submit(Some("apply_search".into()));
+        let rejected = state.take_pending_submit().unwrap().seq;
+        state.mark_submit_accepted(rejected);
+        state.reject_deferred_submit(rejected, "Rejected search".into(), false);
+
+        assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+        assert!(!state.has_dirty_scope(Some("apply_axes")));
+        assert!(state.has_dirty_scope(Some("apply_search")));
+        assert_eq!(state.last_error.as_deref(), Some("Rejected search"));
+        assert!(state
+            .in_flight_drafts
+            .iter()
+            .all(|entry| entry.seq == first));
     }
 
     #[test]

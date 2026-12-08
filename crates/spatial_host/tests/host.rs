@@ -328,6 +328,15 @@ fn reconnect_starts_with_full_baseline_then_delivers_item_delta() {
         })
         .unwrap();
     assert!(updated);
+    let stale = request.clone().with_session(&initial.0, initial.1);
+    let response = harness
+        .client
+        .post(format!("{}/projection", harness.url))
+        .header("X-Spatial-Token", TOKEN)
+        .json(&stale)
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 410);
     let unknown = request.with_session("unknown", 1);
     let response = harness
         .client
@@ -338,6 +347,18 @@ fn reconnect_starts_with_full_baseline_then_delivers_item_delta() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 410);
     assert_eq!(response.json::<Value>().unwrap()["kind"], "session_expired");
+    let modern = unknown.clone().with_client_capabilities(vec![
+        CAPABILITY_PANEL_V2.into(),
+        spatial_api::CAPABILITY_SESSION_SETTLEMENT.into(),
+    ]);
+    let response = harness
+        .client
+        .post(format!("{}/catalog/stream", harness.url))
+        .header("X-Spatial-Token", TOKEN)
+        .json(&modern)
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 410);
     let mut expired = false;
     harness.api.stream_catalog(&unknown, |event| {
         expired = matches!(event, CatalogStreamEvent::SessionExpired { ref session_id, .. } if session_id == "unknown");
@@ -448,7 +469,7 @@ fn full_frame(api: &SpatialApiClient, request: &ProjectionRequest, count: usize)
 #[cfg(unix)]
 mod live_plugin {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
@@ -518,13 +539,22 @@ mod live_plugin {
             return;
         }
         let params: LayoutProjectParams = serde_json::from_value(request.params.clone()).unwrap();
+        let mut x = 41.0;
+        if params.offset == 2 && data.join("block-offset-layout").exists() {
+            fs::write(data.join("layout-blocked"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !data.join("release-layout").exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            x = 99.0;
+        }
         let positions: Vec<_> = params
             .item_ids
             .iter()
             .enumerate()
             .skip(params.offset)
             .take(params.limit)
-            .map(|(index, id)| json!({"item_id": id,"position": [41.0, index as f32, 0.0]}))
+            .map(|(index, id)| json!({"item_id": id,"position": [x, index as f32, 0.0]}))
             .collect();
         if !positions.is_empty() && data.join("hold-layout").exists() {
             return;
@@ -766,7 +796,7 @@ mod live_plugin {
                         std::process::exit(17);
                     }
                     let results: Vec<_> = params.items.iter().map(|item| json!({
-                        "item_id":item.item_id, "request_id":params.request_id, "gen":item.gen, "scores":{"rank":0.8}
+                        "item_id":item.item_id, "request_id":params.request_id, "gen":item.gen, "scores":{"rank":if item.item_key.as_str().ends_with("/a.png") { 0.2 } else { 0.8 }}
                     })).collect();
                     reply(&mut socket, &request, json!({"results":results}));
                 }
@@ -848,6 +878,7 @@ effects = ["set_action_state"]
             assert_eq!(action.job_state.unwrap().status, status);
         }
         let request = ActionExecuteRequest {
+            session_id: None,
             action_id: "demo::save".into(),
             point_keys: vec![point_key.into()],
             current_entries: Vec::new(),
@@ -1243,6 +1274,220 @@ role = "primary"
     }
 
     #[test]
+    fn score_filter_refills_a_capped_layout_and_supersedes_an_in_flight_reply() {
+        use spatial_api::ControlValue;
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        let folder = scratch.path().join("media");
+        fs::create_dir(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            fs::write(folder.join(name), b"fixture").unwrap();
+        }
+        manifest(
+            &plugins,
+            "paged",
+            r#"[[layouts]]
+id = "rows"
+label = "Rows"
+"#,
+        );
+        manifest(
+            &plugins,
+            "ranker",
+            r#"[[enrichers]]
+id = "rank"
+[[enrichers.accepts]]
+mime = ["image/*"]
+role = "primary"
+"#,
+        );
+        executable(&plugins, "paged");
+        executable(&plugins, "ranker");
+        let harness = Harness::new(&state, Some(&plugins));
+        let paged = spatial_plugin_protocol::CanonicalPluginId::builtin("paged").unwrap();
+        let data = state.join("plugins").join(paged.short_hash());
+        let channel = "score:ranker:rank";
+        let controls = ControlValues::from([
+            (LAYOUT.into(), ControlValue::Text("paged::rows".into())),
+            (HIGHLIGHT.into(), ControlValue::Text(channel.into())),
+        ]);
+        let mut request = projection()
+            .with_roots(vec![folder.to_string_lossy().into_owned()])
+            .with_controls(controls.clone(), None);
+        request.limit = 2;
+
+        let mut points = BTreeMap::new();
+        let mut frame = None;
+        let mut filtered = false;
+        let mut refilled = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                let updated = match event {
+                    CatalogStreamEvent::Snapshot {
+                        session_id: Some(id),
+                        stream_epoch,
+                        projection,
+                        ..
+                    } => {
+                        frame = Some((id, stream_epoch));
+                        points.clear();
+                        projection.points
+                    }
+                    CatalogStreamEvent::Delta {
+                        upserts, removals, ..
+                    } => {
+                        for key in removals {
+                            points.remove(&key);
+                        }
+                        upserts
+                    }
+                    _ => Vec::new(),
+                };
+                for point in updated {
+                    assert_ne!(
+                        point.position[0], 99.0,
+                        "superseded layout reached the stream"
+                    );
+                    points.insert(point.point_key.clone().unwrap(), point);
+                }
+                let sorted_names = points
+                    .values()
+                    .filter(|point| point.position[0] == 41.0 && point.score.is_some())
+                    .map(|point| {
+                        Path::new(&point.path)
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                    })
+                    .collect::<BTreeSet<_>>();
+                if !filtered && sorted_names == BTreeSet::from(["a.png", "b.png"]) {
+                    let (id, epoch) = frame.as_ref().unwrap();
+                    let submit = |request: &ProjectionRequest| {
+                        assert_eq!(
+                            harness.api.session_projection_reply(request).unwrap(),
+                            spatial_api::SessionSubmitReply::Accepted
+                        );
+                    };
+                    fs::write(data.join("block-offset-layout"), "").unwrap();
+                    let mut older = request.clone().with_session(id, *epoch).with_submit_seq(1);
+                    older.offset = 2;
+                    submit(&older);
+                    let blocked = data.join("layout-blocked");
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !blocked.exists() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(blocked.exists());
+                    let mut newer = controls.clone();
+                    newer.insert(filter_id(channel), ControlValue::Text("threshold".into()));
+                    newer.insert(
+                        spatial_host::composer::filter_value_id(channel),
+                        ControlValue::Number(0.5),
+                    );
+                    submit(
+                        &request
+                            .clone()
+                            .with_session(id, *epoch)
+                            .with_submit_seq(2)
+                            .with_controls(newer, None),
+                    );
+                    fs::write(data.join("release-layout"), "").unwrap();
+                    filtered = true;
+                } else if filtered && sorted_names == BTreeSet::from(["b.png", "c.png"]) {
+                    refilled = true;
+                }
+                !refilled && Instant::now() < deadline
+            })
+            .unwrap();
+        assert!(filtered && refilled);
+    }
+
+    #[test]
+    fn yield_sequences_increase_across_reattach_and_a_second_viewer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        manifest(
+            &plugins,
+            "alpha",
+            "[[layouts]]\nid = \"editor\"\nlabel = \"Editor\"",
+        );
+        executable(&plugins, "alpha");
+        let harness = Harness::new(&state, Some(&plugins));
+        let plugin = spatial_plugin_protocol::CanonicalPluginId::builtin("alpha").unwrap();
+        let ack_path = state.join("plugins").join(plugin.short_hash()).join("ack");
+        let capture = |request: &ProjectionRequest| {
+            let mut frame = None;
+            let mut activity = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            harness
+                .api
+                .stream_catalog(request, |event| {
+                    match event {
+                        CatalogStreamEvent::Snapshot { coord_revision, .. } => {
+                            frame = Some(coord_revision)
+                        }
+                        CatalogStreamEvent::Activity {
+                            session_id,
+                            stream_epoch,
+                            seq,
+                            busy_local_gpu: true,
+                            ..
+                        } => {
+                            harness
+                                .api
+                                .viewport(&spatial_api::ViewportRequest {
+                                    session_id: session_id.clone(),
+                                    stream_epoch,
+                                    coord_revision: frame.unwrap(),
+                                    position_cube: [0.0; 3],
+                                    forward: [0.0, 0.0, 1.0],
+                                    speed: 0.0,
+                                    active: true,
+                                    request_around_camera: false,
+                                    nearest_point_key: None,
+                                    yield_ack_seq: seq,
+                                    rejection_ack: 0,
+                                    yielded: true,
+                                    effective_budget_bytes: 0,
+                                })
+                                .unwrap();
+                            activity = Some((session_id, stream_epoch, seq));
+                        }
+                        _ => {}
+                    }
+                    activity.is_none() && Instant::now() < deadline
+                })
+                .unwrap();
+            let (id, epoch, seq) = activity.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fs::read_to_string(&ack_path)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                != Some(seq)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not receive acknowledgement {seq}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            (id, epoch, seq)
+        };
+        let request = projection();
+        let first = capture(&request);
+        let reattached = capture(&request.clone().with_session(&first.0, first.1));
+        let second = capture(&request);
+        assert_eq!(first.0, reattached.0);
+        assert_ne!(first.0, second.0);
+        assert!(first.2 < reattached.2 && reattached.2 < second.2);
+    }
+
+    #[test]
     fn independent_plugin_scopes_and_aggregate_yield_ack() {
         let scratch = tempfile::tempdir().unwrap();
         let state = scratch.path().join("state");
@@ -1286,16 +1531,18 @@ id = "editor"
                         coord_revision,
                         panel,
                         applied_submit_seq,
+                        submit_rejections,
                         ..
                     } => {
                         frame = Some((id, stream_epoch, coord_revision));
-                        Some((panel, applied_submit_seq))
+                        Some((panel, applied_submit_seq, submit_rejections))
                     }
                     CatalogStreamEvent::Delta {
                         panel,
                         applied_submit_seq,
+                        submit_rejections,
                         ..
-                    } => panel.map(|panel| (panel, applied_submit_seq)),
+                    } => panel.map(|panel| (panel, applied_submit_seq, submit_rejections)),
                     CatalogStreamEvent::Activity {
                         session_id,
                         stream_epoch,
@@ -1318,6 +1565,7 @@ id = "editor"
                                 request_around_camera: false,
                                 nearest_point_key: None,
                                 yield_ack_seq: seq,
+                                rejection_ack: 0,
                                 yielded: true,
                                 effective_budget_bytes: 0,
                             })
@@ -1327,7 +1575,7 @@ id = "editor"
                     }
                     _ => None,
                 };
-                if let Some((panel, applied)) = panel {
+                if let Some((panel, applied, rejections)) = panel {
                     let (id, epoch, _) = frame.as_ref().expect("session established");
                     let submit = |seq, activated: &str, values| {
                         let body = request
@@ -1366,6 +1614,15 @@ id = "editor"
                         }
                         1 if panel.rejection() == Some("Rejected left") => {
                             assert!(panel.clear_drafts);
+                            assert_eq!(
+                                rejections,
+                                [spatial_api::SubmitRejection {
+                                    serial: 1,
+                                    submit_seq: 1,
+                                    message: "Rejected left".into(),
+                                    clear_drafts: true,
+                                }]
+                            );
                             assert_eq!(value("alpha::middle").as_deref(), Some(""));
                             submit(
                                 2,
