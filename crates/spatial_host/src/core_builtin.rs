@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -22,6 +22,8 @@ pub const PROBE: &str = "core.probe";
 pub const GRID: &str = "core.grid";
 pub const SPACING: &str = "__grid_spacing";
 pub const COLUMNS: &str = "__grid_columns";
+const LOCAL_MAX_DEPTH: usize = 24;
+const LOCAL_MAX_ITEMS: usize = 200_000;
 
 pub fn file_stamp(path: &Path) -> std::io::Result<ContentStamp> {
     stamp_from_metadata(&fs::metadata(path)?)
@@ -71,13 +73,25 @@ pub fn local_path(values: &ControlValues) -> Option<&str> {
     }
 }
 
+pub fn canonical_local_root(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    let metadata = fs::metadata(&canonical)?;
+    if !(metadata.is_dir() || metadata.is_file()) || canonical.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a file or directory with a UTF-8 path",
+        ));
+    }
+    Ok(canonical)
+}
+
 pub fn validate_local(values: &ControlValues) -> SourceValidateResult {
-    let path = local_path(values)
-        .and_then(|path| Path::new(path).canonicalize().ok())
-        .filter(|path| path.is_dir());
+    let path = local_path(values).and_then(|path| canonical_local_root(Path::new(path)).ok());
     SourceValidateResult {
         valid: path.is_some(),
-        error: path.is_none().then(|| "Choose an existing folder".into()),
+        error: path
+            .is_none()
+            .then(|| "Choose an existing file or folder".into()),
         normalized: path.map(|path| {
             BTreeMap::from([(
                 "path".into(),
@@ -97,7 +111,13 @@ pub fn source_item(path: &Path, extra_extensions: &BTreeSet<String>) -> Option<S
     }
     let stamp = file_stamp(path).ok()?;
     let mime = mime.unwrap_or("application/octet-stream");
-    let kind = mime.split('/').next().unwrap_or("file");
+    let kind = match extension.as_str() {
+        "pdf" => "pdf",
+        "doc" | "docx" | "odt" | "rtf" => "document",
+        "xls" | "xlsx" | "ods" => "spreadsheet",
+        "ppt" | "pptx" | "odp" => "presentation",
+        _ => mime.split('/').next().unwrap_or("file"),
+    };
     let file = path.to_str()?.to_owned();
     Some(SourceItem {
         item_key: ItemKey::file(path),
@@ -133,37 +153,112 @@ pub fn walk_local(
     extensions: &BTreeSet<String>,
     excluded: &BTreeSet<PathBuf>,
     cancelled: impl Fn() -> bool,
+    visit: impl FnMut(SourceItem) -> bool,
+) -> Vec<String> {
+    walk_local_limited(
+        root,
+        extensions,
+        excluded,
+        LOCAL_MAX_DEPTH,
+        LOCAL_MAX_ITEMS,
+        cancelled,
+        visit,
+    )
+}
+
+fn walk_local_limited(
+    root: &Path,
+    extensions: &BTreeSet<String>,
+    excluded: &BTreeSet<PathBuf>,
+    max_depth: usize,
+    max_items: usize,
+    cancelled: impl Fn() -> bool,
     mut visit: impl FnMut(SourceItem) -> bool,
-) {
+) -> Vec<String> {
+    let mut unreadable = None;
+    let mut depth_limited = false;
+    let mut item_limited = false;
+    let mut seen = BTreeSet::new();
+    let root_is_file = root.is_file();
     for entry in WalkDir::new(root)
-        .max_depth(128)
+        .follow_root_links(false)
+        .max_depth(max_depth + 1)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| !excluded.contains(entry.path()))
         .take_while(|_| !cancelled())
-        .filter_map(Result::ok)
     {
-        if !entry.file_type().is_file() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                unreadable.get_or_insert_with(|| format!("Could not read local source: {error}"));
+                continue;
+            }
+        };
+        if entry.depth() > max_depth {
+            depth_limited = true;
             continue;
         }
-        if let Some(mut item) = source_item(entry.path(), extensions) {
-            item.facets.insert(
-                "std.folder_root".into(),
-                FacetValue::Text(root.to_string_lossy().into_owned()),
-            );
-            item.facets.insert(
-                "std.source".into(),
-                FacetValue::Text(relative_parent_label(root, entry.path())),
-            );
-            item.facets.insert(
-                "std.hierarchy".into(),
-                FacetValue::List(hierarchy_for_path(root, entry.path())),
-            );
-            if !visit(item) {
-                break;
+        if !(entry.file_type().is_file() || entry.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(file) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !file.is_file()
+            || (root_is_file && file != root)
+            || (!root_is_file && (file == root || !file.starts_with(root)))
+            || excluded.iter().any(|path| file.starts_with(path))
+            || seen.contains(&file)
+        {
+            continue;
+        }
+        let Some(mut item) = source_item(&file, extensions) else {
+            if root_is_file {
+                unreadable.get_or_insert_with(|| {
+                    format!(
+                        "Local source file is unsupported or unreadable: {}",
+                        root.display()
+                    )
+                });
             }
+            continue;
+        };
+        if seen.len() == max_items {
+            item_limited = true;
+            break;
+        }
+        item.facets.insert(
+            "std.folder_root".into(),
+            FacetValue::Text(root.to_string_lossy().into_owned()),
+        );
+        item.facets.insert(
+            "std.source".into(),
+            FacetValue::Text(relative_parent_label(root, &file)),
+        );
+        item.facets.insert(
+            "std.hierarchy".into(),
+            FacetValue::List(hierarchy_for_path(root, &file)),
+        );
+        seen.insert(file);
+        if !visit(item) {
+            break;
         }
     }
+    let mut notices: Vec<_> = unreadable.into_iter().collect();
+    if depth_limited {
+        notices.push(format!(
+            "Local scan truncated at depth {max_depth}: {}",
+            root.display()
+        ));
+    }
+    if item_limited {
+        notices.push(format!(
+            "Local scan truncated after {max_items} items: {}",
+            root.display()
+        ));
+    }
+    notices
 }
 
 fn relative_parent_label(root: &Path, file: &Path) -> String {
@@ -538,8 +633,8 @@ pub fn canonical_roots(paths: impl IntoIterator<Item = String>) -> Vec<PathBuf> 
     let mut seen = BTreeSet::new();
     paths
         .into_iter()
-        .filter_map(|path| Path::new(&path).canonicalize().ok())
-        .filter(|path| path.is_dir() && seen.insert(path.clone()))
+        .filter_map(|path| canonical_local_root(Path::new(&path)).ok())
+        .filter(|path| seen.insert(path.clone()))
         .collect()
 }
 
@@ -626,6 +721,106 @@ mod tests {
             },
         );
         assert_eq!(files, ["one.png"]);
+    }
+
+    #[test]
+    fn a_single_file_root_uses_media_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("one.png");
+        let json = directory.path().join("data.json");
+        fs::write(&image, b"picture").unwrap();
+        fs::write(&json, b"{}").unwrap();
+        let config = |path: &Path| {
+            BTreeMap::from([(
+                "path".into(),
+                ControlValue::Text(path.to_string_lossy().into_owned()),
+            )])
+        };
+        assert!(validate_local(&config(&image)).valid);
+        let image = canonical_local_root(&image).unwrap();
+        let mut items = Vec::new();
+        assert!(walk_local(
+            &image,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            || false,
+            |item| {
+                items.push(item);
+                true
+            }
+        )
+        .is_empty());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].local_file.as_deref(), image.to_str());
+        let json = canonical_local_root(&json).unwrap();
+        let notices = walk_local(
+            &json,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            || false,
+            |_| panic!("data files are not media"),
+        );
+        assert!(notices[0].contains("unsupported"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_links_resolve_inside_the_root_without_following_directory_links() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("media");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let photo = nested.join("one.png");
+        let outside = directory.path().join("outside.png");
+        fs::write(&photo, b"picture").unwrap();
+        fs::write(&outside, b"picture").unwrap();
+        symlink(&photo, root.join("inside.png")).unwrap();
+        symlink(&outside, root.join("escape.png")).unwrap();
+        symlink(&root, root.join("loop")).unwrap();
+        let mut paths = Vec::new();
+        walk_local_limited(
+            &root,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            1,
+            LOCAL_MAX_ITEMS,
+            || false,
+            |item| {
+                paths.push(item.local_file.unwrap());
+                true
+            },
+        );
+        assert_eq!(paths, [photo.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn a_bounded_walk_reports_depth_and_item_truncation() {
+        assert_eq!((LOCAL_MAX_DEPTH, LOCAL_MAX_ITEMS), (24, 200_000));
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join("a-nested")).unwrap();
+        for name in ["a-nested/deep.png", "one.png", "two.png"] {
+            fs::write(root.join(name), b"picture").unwrap();
+        }
+        let mut count = 0;
+        let notices = walk_local_limited(
+            &root,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            1,
+            1,
+            || false,
+            |_| {
+                count += 1;
+                true
+            },
+        );
+        assert_eq!(count, 1);
+        assert!(notices.iter().any(|notice| notice.contains("depth 1")));
+        assert!(notices
+            .iter()
+            .any(|notice| notice.contains("after 1 items")));
     }
 
     #[test]

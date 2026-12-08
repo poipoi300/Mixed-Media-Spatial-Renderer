@@ -125,6 +125,7 @@ impl Drop for Scan {
 
 enum ScanEvent {
     Items(Origin, Vec<SourceItem>),
+    Notice(Origin, Option<String>),
     Complete,
 }
 
@@ -341,15 +342,34 @@ impl Pipeline {
         } else {
             self.request.sources.clone()
         };
-        let local_entries = self
-            .entries
-            .iter()
-            .filter(|entry| entry.plugin_id == LOCAL_FS)
-            .filter_map(|entry| core_builtin::local_path(&entry.config));
+        for configured in &self.request.roots {
+            let canonical = core_builtin::canonical_local_root(Path::new(configured)).ok();
+            if self.entries.iter().any(|entry| {
+                entry.plugin_id == LOCAL_FS
+                    && core_builtin::local_path(&entry.config).is_some_and(|path| {
+                        path == configured
+                            || canonical.as_ref().is_some_and(|canonical| {
+                                Path::new(path).canonicalize().as_ref().ok() == Some(canonical)
+                            })
+                    })
+            }) {
+                continue;
+            }
+            let path = canonical
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or(configured);
+            self.entries.push(SourceEntry {
+                plugin_id: LOCAL_FS.into(),
+                entry_id: path.to_owned(),
+                config: BTreeMap::from([("path".into(), ControlValue::Text(path.to_owned()))]),
+            });
+        }
         let roots = core_builtin::canonical_roots(
-            local_entries
-                .map(str::to_owned)
-                .chain(self.request.roots.clone()),
+            self.entries
+                .iter()
+                .filter(|entry| entry.plugin_id == LOCAL_FS)
+                .filter_map(|entry| core_builtin::local_path(&entry.config).map(str::to_owned)),
         );
         if roots != self.catalog.roots {
             self.catalog.roots = roots;
@@ -366,24 +386,6 @@ impl Pipeline {
                         }
                     })
             });
-        }
-        for root in &self.catalog.roots {
-            if !self.entries.iter().any(|entry| {
-                entry.plugin_id == LOCAL_FS
-                    && core_builtin::local_path(&entry.config)
-                        .and_then(|p| Path::new(p).canonicalize().ok())
-                        .as_ref()
-                        == Some(root)
-            }) {
-                self.entries.push(SourceEntry {
-                    plugin_id: LOCAL_FS.into(),
-                    entry_id: root.to_string_lossy().into_owned(),
-                    config: BTreeMap::from([(
-                        "path".into(),
-                        ControlValue::Text(root.to_string_lossy().into_owned()),
-                    )]),
-                });
-            }
         }
         let mut previous = std::mem::take(&mut self.source_specs);
         let mut duplicates = BTreeMap::new();
@@ -811,6 +813,13 @@ impl Pipeline {
                         format!("Scanned {count} files"),
                     );
                 }
+                ScanEvent::Notice(origin, message) => {
+                    if let Some(message) = message {
+                        source_notice(&mut self.source_notices, &origin, "warning", message);
+                    } else {
+                        self.source_notices.remove(&(origin.order, "warning"));
+                    }
+                }
                 ScanEvent::Complete => {
                     let mut seen = std::mem::take(&mut self.scan_seen);
                     for origin in self
@@ -840,26 +849,36 @@ impl Pipeline {
             if entry.plugin_id != LOCAL_FS {
                 continue;
             }
-            let root = core_builtin::local_path(&entry.config)
-                .and_then(|path| Path::new(path).canonicalize().ok())
-                .filter(|root| self.catalog.roots.contains(root));
-            if let Some(root) = root {
-                if initial_scan {
-                    source_progress(
-                        &mut self.source_notices,
-                        origin,
-                        0,
-                        format!("Scanning {}", root.display()),
-                    );
+            let root = core_builtin::local_path(&entry.config);
+            let validated = root
+                .ok_or_else(|| "Local source requires a path".to_owned())
+                .and_then(|path| {
+                    core_builtin::canonical_local_root(Path::new(path))
+                        .map_err(|error| format!("Local source {path} is unavailable: {error}"))
+                })
+                .and_then(|path| {
+                    if self.catalog.roots.contains(&path) {
+                        Ok(path)
+                    } else {
+                        Err(format!(
+                            "Local source {} changed after validation; reload the catalog",
+                            path.display()
+                        ))
+                    }
+                });
+            match validated {
+                Ok(root) => {
+                    if initial_scan {
+                        source_progress(
+                            &mut self.source_notices,
+                            origin,
+                            0,
+                            format!("Scanning {}", root.display()),
+                        );
+                    }
+                    roots.push((origin.clone(), root));
                 }
-                roots.push((origin.clone(), root));
-            } else {
-                source_notice(
-                    &mut self.source_notices,
-                    origin,
-                    "warning",
-                    "Local source folder is unavailable".into(),
-                );
+                Err(message) => source_notice(&mut self.source_notices, origin, "warning", message),
             }
         }
         let extensions = self.extensions.clone();
@@ -876,7 +895,7 @@ impl Pipeline {
                     return;
                 }
                 let mut batch = Vec::new();
-                core_builtin::walk_local(
+                let notices = core_builtin::walk_local(
                     &root,
                     &extensions,
                     &excluded,
@@ -889,7 +908,11 @@ impl Pipeline {
                                 .is_ok()
                     },
                 );
-                if !batch.is_empty() && tx.send(ScanEvent::Items(origin, batch)).is_err() {
+                if !batch.is_empty() && tx.send(ScanEvent::Items(origin.clone(), batch)).is_err() {
+                    return;
+                }
+                let message = (!notices.is_empty()).then(|| notices.join(". "));
+                if tx.send(ScanEvent::Notice(origin, message)).is_err() {
                     return;
                 }
             }
@@ -1532,9 +1555,11 @@ impl Pipeline {
             return;
         }
         let sections = std::mem::take(&mut result.sections);
-        if let Some((plugin, _)) = self.layout_plugin(id) {
-            self.sections
-                .insert((plugin.id.to_string(), id.to_owned()), sections.clone());
+        if !sections.is_empty() {
+            if let Some((plugin, _)) = self.layout_plugin(id) {
+                self.sections
+                    .insert((plugin.id.to_string(), id.to_owned()), sections.clone());
+            }
         }
         if result.stats.is_empty() && sections.is_empty() {
             self.layouts.remove(id);
@@ -2657,7 +2682,26 @@ mod tests {
     #[test]
     fn layout_rpc_diagnostics_preserve_the_last_good_projection() {
         let scratch = tempfile::tempdir().unwrap();
-        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let bundled = scratch.path().join("plugins");
+        let plugin = bundled.join("fixture");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("spatial-plugin.toml"),
+            r#"
+schema_version = 1
+id = "fixture"
+version = "1.0.0"
+host_api = "^1"
+runtime = "rust"
+entry = "fixture"
+
+[[layouts]]
+id = "example"
+label = "Example"
+"#,
+        )
+        .unwrap();
+        let supervisor = Supervisor::start(scratch.path(), Some(&bundled), &[]).unwrap();
         let mut pipeline = Pipeline::new(
             supervisor,
             1,
@@ -2665,7 +2709,8 @@ mod tests {
             ProjectionRequest::new(10),
             Identities::default(),
         );
-        let id = "embeddings::embeddings";
+        let id = "fixture::example";
+        assert!(pipeline.layout_plugin(id).is_some());
         let frame = LayoutProjectResult {
             frame_id: "last good".into(),
             axis_labels: [Some("good axis".into()), None, None],
@@ -2696,6 +2741,17 @@ mod tests {
         let mut retained = pipeline.layouts[id].result.clone();
         assert_eq!(retained.stats.pop().unwrap().value, "Inference failed");
         assert_eq!(retained, frame);
+
+        let plugin_and_layout = ("builtin:fixture".to_owned(), id.to_owned());
+        pipeline.sections.insert(
+            plugin_and_layout.clone(),
+            vec![json!({"id": "kept-controls"})],
+        );
+        pipeline.record_layout_diagnostics(id, "empty", &mut failed.clone());
+        assert_eq!(
+            pipeline.sections[&plugin_and_layout],
+            [json!({"id": "kept-controls"})]
+        );
 
         failed.sections.push(json!({"id": "new-controls"}));
         pipeline.record_layout_diagnostics(id, "new", &mut failed);

@@ -628,7 +628,25 @@ fn a_subdirectory_plugin_installs_with_its_transitive_dependency_and_streams_pro
         .contains("executes their code with your user privileges"));
     assert!(plan.preflight_errors.is_empty());
 
-    let events = harness.install_plan(&plan);
+    let response = harness
+        .client
+        .post(format!("{}/plugins/install", harness.url))
+        .header(spatial_api::AUTH_TOKEN_HEADER, TOKEN)
+        .json(&PluginInstallRequest {
+            plan_id: plan.plan_id.clone(),
+        })
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let events: Vec<PluginInstallEvent> = response
+        .text()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert!(matches!(
         events.first(),
         Some(PluginInstallEvent::Progress { .. })

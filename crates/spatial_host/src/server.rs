@@ -23,7 +23,7 @@ use spatial_api::{
     CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS,
     CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
-    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+    CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
@@ -38,13 +38,14 @@ use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
 use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
 use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
-const MAX_BODY: usize = 2 * 1024 * 1024;
+const MAX_BODY: usize = 16 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(20);
+const STREAM_RESOLVE_DEADLINE: Duration = Duration::from_secs(120);
 const LEGACY_AXES_DEADLINE: Duration = Duration::from_secs(60);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITIES: &[&str] = &[
-    CAPABILITY_SESSION_VIEWPORT,
+    // Camera-driven viewport paging is tracked in issue #22.
     CAPABILITY_SESSION_LOAD_CONTROL,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
@@ -61,6 +62,72 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_MEDIA_REV,
     CAPABILITY_VIEW_KEY,
 ];
+
+#[derive(Deserialize)]
+struct MediaRequest<T> {
+    #[serde(flatten)]
+    media: T,
+    source_url: Option<String>,
+}
+
+#[derive(Debug)]
+enum MediaHttpError {
+    Missing,
+    Upstream(anyhow::Error),
+    Timeout(anyhow::Error),
+    Internal(anyhow::Error),
+}
+
+impl MediaHttpError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Missing => 404,
+            Self::Upstream(_) => 502,
+            Self::Timeout(_) => 504,
+            Self::Internal(_) => 500,
+        }
+    }
+
+    fn lookup(error: anyhow::Error) -> Self {
+        if error.is::<SessionExpired>() {
+            Self::Missing
+        } else if error.is::<SessionBusy>() {
+            Self::Timeout(error)
+        } else {
+            Self::Internal(error)
+        }
+    }
+
+    fn plugin(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<Failure>() {
+            Some(Failure::TimedOut | Failure::Cancelled) => Self::Timeout(error),
+            Some(_) => Self::Upstream(error),
+            None => Self::Internal(error),
+        }
+    }
+
+    fn file(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            Self::Missing
+        } else {
+            Self::Internal(error)
+        }
+    }
+}
+
+impl std::fmt::Display for MediaHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("Unknown media item"),
+            Self::Upstream(error) | Self::Timeout(error) | Self::Internal(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for MediaHttpError {}
 
 pub struct Host {
     token: String,
@@ -146,7 +213,14 @@ impl Host {
                     if status == 410 && !settlement {
                         request.respond(
                             Response::from_data(crate::session::line(&body))
-                                .with_header(content_type("application/x-ndjson")),
+                                .with_header(content_type("application/x-ndjson"))
+                                .with_header(
+                                    Header::from_bytes("Cache-Control", "no-store").unwrap(),
+                                )
+                                .with_header(
+                                    Header::from_bytes("X-Content-Type-Options", "nosniff")
+                                        .unwrap(),
+                                ),
                         )
                     } else {
                         respond(request, status, body)
@@ -334,21 +408,46 @@ impl Host {
         )
     }
 
-    fn media_stream(&self, request: MediaStreamRequest) -> Result<MediaStream> {
+    fn media_target(
+        &self,
+        point_key: Option<String>,
+        path: String,
+        source_url: Option<String>,
+        session_id: Option<&str>,
+    ) -> Result<MediaTarget, MediaHttpError> {
+        let path = if path.is_empty() {
+            source_url.unwrap_or_default()
+        } else {
+            path
+        };
         let target = self
             .sessions
-            .media(
-                request.point_key,
-                request.path,
-                request.session_id.as_deref(),
-            )?
-            .context("Unknown media item")?;
+            .media(point_key, path, session_id)
+            .map_err(MediaHttpError::lookup)?
+            .ok_or(MediaHttpError::Missing)?;
+        if let MediaTarget::File(path) = &target {
+            let metadata =
+                std::fs::metadata(path).map_err(|error| MediaHttpError::file(error.into()))?;
+            if !metadata.is_file() {
+                return Err(MediaHttpError::Missing);
+            }
+        }
+        Ok(target)
+    }
+
+    fn media_stream(&self, request: MediaRequest<MediaStreamRequest>) -> Result<MediaStream> {
+        let target = self.media_target(
+            request.media.point_key,
+            request.media.path,
+            request.source_url,
+            request.media.session_id.as_deref(),
+        )?;
         match target {
             MediaTarget::Stream {
                 plugin_id,
                 local_key,
                 handle,
-            } => self
+            } => Ok(self
                 .supervisor
                 .call(
                     &plugin_id,
@@ -357,9 +456,10 @@ impl Host {
                         item_key: local_key,
                         handle,
                     },
-                    RPC_DEADLINE,
-                )?
-                .wait(RPC_DEADLINE),
+                    STREAM_RESOLVE_DEADLINE,
+                )
+                .and_then(|call| call.wait(STREAM_RESOLVE_DEADLINE))
+                .map_err(MediaHttpError::plugin)?),
             MediaTarget::File(path) => Ok(MediaStream {
                 video: MediaInput {
                     url: path,
@@ -370,21 +470,26 @@ impl Host {
         }
     }
 
-    fn media_download(&self, request: MediaDownloadRequest) -> Result<MediaDownload> {
-        let target = self
-            .sessions
-            .media(
-                request.point_key,
-                request.path,
-                request.session_id.as_deref(),
-            )?
-            .context("Unknown media item")?;
+    fn media_download(&self, request: MediaRequest<MediaDownloadRequest>) -> Result<MediaDownload> {
+        let directory = request.media.directory;
+        if directory
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty() || path.contains('\0'))
+        {
+            bail!("Invalid download directory")
+        }
+        let target = self.media_target(
+            request.media.point_key,
+            request.media.path,
+            request.source_url,
+            request.media.session_id.as_deref(),
+        )?;
         match target {
             MediaTarget::Stream {
                 plugin_id,
                 local_key,
                 handle,
-            } => self
+            } => Ok(self
                 .supervisor
                 .call(
                     &plugin_id,
@@ -392,14 +497,16 @@ impl Host {
                     &MediaDownloadParams {
                         item_key: local_key,
                         handle,
-                        directory: request.directory,
+                        directory,
                     },
                     DOWNLOAD_DEADLINE,
-                )?
-                .wait(DOWNLOAD_DEADLINE),
+                )
+                .and_then(|call| call.wait(DOWNLOAD_DEADLINE))
+                .map_err(MediaHttpError::plugin)?),
             MediaTarget::File(path) => {
-                let saved_path = if let Some(directory) = request.directory {
-                    save_copy(Path::new(&path), Path::new(&directory))?
+                let saved_path = if let Some(directory) = directory {
+                    save_copy(Path::new(&path), Path::new(&directory))
+                        .map_err(MediaHttpError::file)?
                 } else {
                     path
                 };
@@ -949,7 +1056,9 @@ fn item_action_applies(item: &ItemTarget, action: &ActionDescriptor) -> bool {
 }
 
 fn session_error(failure: &anyhow::Error) -> (u16, Value) {
-    if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
+    if let Some(media) = failure.downcast_ref::<MediaHttpError>() {
+        (media.status(), error(&media.to_string()))
+    } else if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
         (
             410,
             json!({"kind": "session_expired", "error": "session_expired", "session_id": expired.0, "reason": "Session expired"}),
@@ -972,7 +1081,7 @@ fn respond_stream(request: Request, mut stream: impl Read) -> std::io::Result<()
     // tiny_http's standard response buffers small chunks until it reaches 8 KiB.
     // Write and flush each chunk so a single snapshot or heartbeat arrives promptly.
     let mut writer = request.into_writer();
-    writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     writer.flush()?;
     let mut buffer = [0; 16 * 1024];
     loop {
@@ -1003,6 +1112,33 @@ fn respond(request: Request, status: u16, value: Value) -> std::io::Result<()> {
 mod session_error_tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn plugin_media_failures_have_typed_http_statuses() {
+        for (failure, expected) in [
+            (Failure::Rejected("Cannot resolve".into()), 502),
+            (
+                Failure::Crashed {
+                    attributed: true,
+                    reason: "Worker crashed".into(),
+                },
+                502,
+            ),
+            (Failure::TimedOut, 504),
+            (Failure::Cancelled, 504),
+        ] {
+            assert_eq!(
+                session_error(&MediaHttpError::plugin(failure.into()).into()).0,
+                expected
+            );
+        }
+        assert_eq!(
+            session_error(&MediaHttpError::plugin(anyhow::anyhow!("internal")).into()).0,
+            500
+        );
+        assert_eq!(STREAM_RESOLVE_DEADLINE, Duration::from_secs(120));
+        assert_eq!(MAX_BODY, 16 * 1024 * 1024);
+    }
 
     #[test]
     fn builtin_url_action_requires_a_live_ingest_in_the_resolved_session() {

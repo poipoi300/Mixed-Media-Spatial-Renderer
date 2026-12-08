@@ -66,6 +66,7 @@ use std::time::Duration;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A download saves a whole video before it answers, which can take a
 /// while for a long one.
+const STREAM_RESOLVE_TIMEOUT: Duration = Duration::from_secs(130);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITY_SESSION_VIEWPORT: &str = "session_viewport";
@@ -907,7 +908,7 @@ impl SpatialApiClient {
             path: path.to_owned(),
             point_key: point_key.map(str::to_owned),
         };
-        self.post_for_answer("/media/stream", &request, READ_TIMEOUT)
+        self.post_for_answer("/media/stream", &request, STREAM_RESOLVE_TIMEOUT)
     }
 
     /// Saves the web media at `path` into `directory`, or into the server's

@@ -1522,11 +1522,11 @@ impl Actor {
                 let result = if call.cancelled {
                     Err(Failure::Cancelled)
                 } else if let Some(error) = response.error {
-                    if error.code == RpcError::METHOD_NOT_FOUND {
-                        Err(Failure::MethodNotFound(error.message))
-                    } else {
-                        Err(Failure::Rejected(error.message))
-                    }
+                    Err(match error.code {
+                        RpcError::CANCELLED => Failure::Cancelled,
+                        RpcError::METHOD_NOT_FOUND => Failure::MethodNotFound(error.message),
+                        _ => Failure::Rejected(error.message),
+                    })
                 } else {
                     Ok(response.result.unwrap_or(Value::Null))
                 };

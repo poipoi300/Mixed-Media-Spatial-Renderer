@@ -1,16 +1,16 @@
 # The viewer API
 
-The viewer holds no knowledge of what its data means: it renders whatever an
-HTTP server describes. This is that contract. `crates/shape_api` is a complete,
-small reference implementation, and `crates/spatial_api` holds the shared
-wire types.
+The viewer renders the layout, media and controls that an HTTP server
+describes. `crates/spatial_host` provides the plugin host and
+`crates/spatial_api` holds the shared wire types.
 
-Three endpoints define the base viewer API. The reference server in
-`crates/shape_api` arranges a folder of media into 3D shapes:
+From the repository root, build the host and bundled plugins. Run the host
+and viewer in separate terminals using the same private token file.
 
-```powershell
-cargo run --release -p shape_api -- --port 8766
-cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
+```sh
+cargo build --release -p spatial_host -p spatial-plugin-shapes -p spatial-plugin-dimensions -p spatial-plugin-url-catalog -p spatial-plugin-embeddings
+cargo run --release -p spatial_host -- --port 8766 --plugins-dir plugins --write-token-file ./spatial.token
+cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766 --api-token-file ./spatial.token
 ```
 
 | Endpoint | Purpose |
@@ -19,19 +19,21 @@ cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766
 | `POST /catalog/stream` | NDJSON snapshots; a server may send exactly one |
 | `POST /projection` | one snapshot, for a control change |
 
-Both POSTs take the same body: the folder roots the start menu picked, the URL
-catalogs it lists, every control value, and the id of the control the user
-activated (which is what distinguishes a button press from a value change).
-Servers without `session_viewport` keep no per-client state, so a reconnect
-cannot desynchronize. A failed projection request returns a non-2xx status
-with an `{"error": "..."}` body, so the viewer can preserve the current scene.
-A server can report a control it could not honor in `panel.error` while
-returning a valid fallback snapshot.
+Both POSTs take the same body. It contains the sources, every control value,
+and the id of the control the user activated. A host with `dynamic_sources_v1`
+takes ordered `sources` entries with `plugin_id`, `entry_id` and `config`.
+Finite servers can use `roots` and `url_catalogs` and return a single snapshot.
+A failed projection request returns a non-2xx status with an `{"error": "..."}`
+body. The viewer can preserve the current scene. A server can also report a
+control it could not honor in `panel.error` while returning a fallback snapshot.
 
-**URL catalogs.** `url_catalogs` lists web pages to show beside the roots. A
-server without URL support ignores the field; one with it downloads their
-media during `/catalog/stream` (a `/projection` never fetches, since a fetch
-outlasts a request). Every field but `url` may be left out:
+JSON request bodies are capped at 16 MiB. Successful NDJSON responses from
+`/catalog/stream` and `/plugins/install` send `Cache-Control: no-store` and
+`X-Content-Type-Options: nosniff`.
+
+**URL catalogs.** The bundled URL Catalog plugin ingests web pages through
+`sources`. The legacy `url_catalogs` array describes the same kind of source.
+Every field but `url` may be left out:
 
 ```json
 {"url": "https://example.com/gallery/page/*", "search_depth": 1,
@@ -53,9 +55,7 @@ outlasts a request). Every field but `url` may be left out:
   pages browsed away from.
 - `scroll_for_more`: the pages load more content as they scroll.
 
-`crates/url_catalog` implements all of it, as a library and as a command-line
-tool for servers in other languages, and `crates/shape_api` uses it. A fetch
-easily outlasts the viewer's 30-second read timeout, so a server streams
+A web crawl can outlast a single request, so the host streams
 heartbeats (`{"kind": "heartbeat"}`) while it has nothing new to send. It may
 also send `{"kind": "progress", "message": "..."}` to say what it is doing
 before anything can show; the viewer puts the message in the catalog screen's
@@ -65,26 +65,31 @@ status line.
 `"web": {"source_url": "...", "streamed": false, "links_to": null}`. The
 viewer offers such a point a download and its source address, and, when
 `links_to` names the page a link's preview opens, to open that page as the
-next catalog. A streamed video (`"streamed":
-true`) has only its thumbnail at `path`; `media_type`, `width`, `height` and
-`duration_seconds` describe the video. Two more endpoints act on web media,
-each naming the point by `path` and refusing (404) any path the server did
-not fetch:
+next catalog. A streamed video's `path` can be empty, with its optional
+thumbnail in `face_path`. The media type, dimensions and duration describe
+the video.
 
-| Endpoint | Body | Answer |
+| Endpoint | Example body | Answer |
 | --- | --- | --- |
-| `POST /media/stream` | `{"path": "..."}` | `{"video": {"url": "...", "http_headers": [["Referer", "..."]]}, "audio": null}` |
-| `POST /media/download` | `{"path": "...", "directory": "..."}` | `{"saved_path": "..."}` |
+| `POST /media/stream` | `{"point_key": "...", "session_id": "..."}` | `{"video": {"url": "...", "http_headers": [["Referer", "..."]]}, "audio": null}` |
+| `POST /media/download` | `{"point_key": "...", "session_id": "...", "directory": "..."}` | `{"saved_path": "..."}` |
 
-`/media/stream` answers where the video plays from right now (stream
-addresses expire, so the viewer asks when it first plays one), with the
-headers its host expects; `audio` is set when the site serves sound apart
-from the picture. A video saved earlier answers with its local path and no
-headers. `/media/download` saves a copy under `directory`, in a folder per
-site, or in the server's catalog cache when `directory` is `null`, and
-answers once it is saved; a streamed video downloads whole. Errors answer
-with a non-2xx status and `{"error": "..."}` (or FastAPI's `{"detail":
-"..."}`).
+The routes accept `path` or `source_url` when no point key is available.
+`/media/stream` resolves current playback addresses and gives the plugin up
+to 120 seconds. It returns an optional separate audio input. A local file
+answers with its readable path and no headers. `/media/download` saves a
+copy in `directory` or uses the plugin's cache when the directory is omitted.
+For local files with no destination the response contains the existing path.
+
+Both routes return `{"error": "..."}` on failure.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Malformed request or invalid field |
+| `404` | Unknown or missing media target |
+| `500` | Unexpected host error |
+| `502` | Upstream or plugin media resolution failed |
+| `504` | Media resolution timed out or was cancelled |
 
 A snapshot answers with the points **and** the panel whose controls produced
 them, so the pill always describes what is on screen:
@@ -166,10 +171,16 @@ an extension when both sides advertise it.
 
 | Capability | Wire behavior |
 |---|---|
-| `session_viewport` | Keep a session across requests and accept `POST /viewport` |
 | `rootless` | Open a session with empty `roots` and `url_catalogs` |
 | `point_keys` | Identify points with session-stable keys |
-| `delta_stream` | Send incremental `delta` events |
+| `delta_stream` | Open a session and send incremental `delta` events |
+| `session_load_control` | Cancel a load and explicitly re-ingest sources |
+| `session_settlement_v1` | Report and acknowledge deferred control rejections |
+| `dynamic_sources_v1` | Accept ordered plugin source entries and expose their schemas |
+| `item_actions_v1` | Publish plugin actions and their item capability predicates |
+| `media_rev` | Version display faces and primary media independently |
+| `view_key` | Identify the active layout and its saved-view controls |
+| `plugins_v1` | List, configure and manage plugins |
 | `activity_events` | Report server work in `activity` events |
 | `gpu_yield_ack` | Acknowledge GPU yield through `POST /viewport` |
 | `trajectories` | Send paths in server cube space |
@@ -177,6 +188,10 @@ an extension when both sides advertise it.
 | `theme_spec` | Send theme overrides in `panel.theme`; the client owns its themes and applies only what it recognizes |
 | `axis_pole_labels` | Send per-end axis labels in `projection.axis_pole_labels` |
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
+
+The bundled host reserves `session_viewport` for camera-driven paging
+([issue #22](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer/issues/22)).
+Its `POST /viewport` accepts yield and rejection acknowledgements today.
 
 A theme override in `panel.theme` can select a viewer preset with `preset`.
 Built-in choices are `basalt_tungsten` and `classic`. The viewer can also apply
@@ -218,6 +233,20 @@ A rejection can also sit on a section (`sections[].error`), and
 `clear_drafts: true` tells the client to drop the rejected values instead of
 keeping them for correction.
 
+With `session_load_control`, `POST /catalog/cancel` takes
+`{"session_id": "..."}` and stops that session's load. Open a stream with
+`force_reload: true` to re-ingest the selected sources. Include the prior
+session ID to replace that session as part of the reload. Source progress
+and warnings arrive on the catalog stream.
+
+With `session_settlement_v1`, an expired session returns `410` with
+`error: "session_expired"`. Open a new session with the same sources and
+controls. A live session too busy to reply returns `503` with
+`error: "session_busy"`. Retry the request against the same session.
+Deferred rejections appear in `submit_rejections` on snapshots and deltas
+until the viewer sends their highest processed serial as `rejection_ack`
+to `POST /viewport`.
+
 With `submit_seq`, each session `POST /projection` carries a `submit_seq`
 that increases for the life of the session. It is never reused, even across
 epochs. Each later submission also carries the values of earlier ones still
@@ -239,11 +268,11 @@ from earlier epochs. Viewport reports use the same three fields so the server
 can discard stale reports. An omitted epoch or coordinate revision on a
 snapshot decodes as zero.
 
-Session snapshots use `complete: false` to keep the stream open. During idle
-periods the server sends `heartbeat` events before the read timeout. A
-`session_expired` event carries the expired `session_id` and a `reason`.
-It ends the stream, and the client can open a new session without the expired
-ID. After a connection loss, the client can try to resume with its last
+Session snapshots and deltas report initial load completion through
+`complete`. The session stays open for updates after the load completes.
+During idle periods the server sends `heartbeat` events. Legacy clients can
+receive a terminal `session_expired` event with the expired ID and a reason.
+After a connection loss, the client can try to resume with its last
 accepted session ID and epoch. A finite stream still ends with a snapshot
 carrying `complete: true` or an `error` event. Ignore unknown event kinds
 and continue reading the stream.
@@ -254,6 +283,12 @@ With `point_keys`, `image_id` and `point_key` have a one-to-one mapping for
 the life of the session, including across reconnects. Paths may change or be
 shared by multiple points. A placeholder keeps its ID and key when it becomes
 ready. Every `delta` upsert requires a `point_key`.
+
+For media points, `path` holds the primary local file when available.
+`face_path` can name a separate still used on the billboard. `media_rev`
+tracks the display face, while `primary_rev` tracks the media used for
+playback and file actions. A streamed video can carry a `face_label` for a
+kind tile before it has a display face.
 
 A point's `status` defaults to `ready`. Other statuses are `unexplored`,
 `queued`, `generating`, and `failed`. Treat unfamiliar status strings as
@@ -294,11 +329,10 @@ GPU work is still active, the server sends an `activity` event immediately after
 the initial resync `snapshot`; otherwise the viewer clears server-driven yield
 and restores its normal session ceiling.
 
-`POST /viewport` sends a JSON report and expects `204 No Content` (or any 2xx
-response, with optional body ignored) when accepted or silently discarded as
-stale, or `409 Conflict` with `{"error": "..."}` when the server rejects a stale
-revision or expired session. Include the current `session_id`, `stream_epoch`,
-and `coord_revision`, plus the following fields.
+`POST /viewport` accepts a JSON report and returns a 2xx response. Include
+the latest `session_id`, `stream_epoch` and `coord_revision`. An expired
+session returns `410`. The bundled host fences both acknowledgements by
+session epoch. A layout change during delivery keeps them valid.
 
 | Field | Meaning |
 |---|---|
@@ -308,6 +342,7 @@ and `coord_revision`, plus the following fields.
 | `active` | Whether the viewer is active |
 | `request_around_camera` | Explicit request for work around the camera |
 | `nearest_point_key` | Optional key of the nearest point |
+| `rejection_ack` | Highest deferred rejection serial processed, or zero |
 | `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
 | `yielded` | Whether the viewer is currently yielding GPU resources |
 | `effective_budget_bytes` | Current effective viewer texture budget in bytes |
@@ -321,12 +356,12 @@ The viewer reports its actual ceiling and acknowledges the request after
 poster decodes have drained and the resident cache fits. A disconnected
 stream keeps the last enforced ceiling while it reconnects.
 
-The viewer reports camera motion at most four times per second. It requests
-work around the camera once per stationary period after 400 ms, or
-immediately when the **Request work around the camera** action is pressed
-(`G` by default). Session bindings also include manual GPU yield (`Y`),
-waypoint playback (`T`), next and previous waypoint (`.` and `,`), and
-waypoint recording (`B`) when the panel offers a `record_waypoint` control.
+The viewer sends camera updates and shows **Request work around the camera**
+only with a server advertising `session_viewport`. With the bundled host it
+posts to `/viewport` when an acknowledgement is due. Session bindings also
+include manual GPU yield (`Y`), waypoint playback (`T`), next and previous
+waypoint (`.` and `,`), and waypoint recording (`B`) when the panel offers a
+`record_waypoint` control.
 
 The [v1 wire fixtures](fixtures/v1/wire/) include both finite and session
 payloads.

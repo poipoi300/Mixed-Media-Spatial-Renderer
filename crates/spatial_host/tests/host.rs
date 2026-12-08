@@ -106,6 +106,132 @@ fn disable_config(state: &Path, ids: &[&str]) {
 }
 
 #[test]
+fn health_and_ndjson_report_current_session_contract() {
+    let scratch = tempfile::tempdir().unwrap();
+    let plugins = scratch.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    let harness = Harness::new(scratch.path(), Some(&plugins));
+    let health = harness.api.health().unwrap();
+    assert!(!health
+        .capabilities
+        .iter()
+        .any(|name| name == spatial_api::CAPABILITY_SESSION_VIEWPORT));
+    for expected in [
+        spatial_api::CAPABILITY_DELTA_STREAM,
+        spatial_api::CAPABILITY_GPU_YIELD_ACK,
+        spatial_api::CAPABILITY_SESSION_SETTLEMENT,
+    ] {
+        assert!(
+            health.capabilities.iter().any(|name| name == expected),
+            "missing {expected}"
+        );
+    }
+    let response = harness
+        .client
+        .post(format!("{}/catalog/stream", harness.url))
+        .header(spatial_api::AUTH_TOKEN_HEADER, TOKEN)
+        .json(&projection())
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+}
+
+#[test]
+fn single_file_and_invalid_legacy_roots_are_accounted_for_on_the_stream() {
+    let scratch = tempfile::tempdir().unwrap();
+    let plugins = scratch.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    let image = scratch.path().join("one.png");
+    let missing = scratch.path().join("missing");
+    fs::write(&image, b"picture").unwrap();
+    let harness = Harness::new(scratch.path(), Some(&plugins));
+    let request = projection().with_roots(vec![
+        image.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+    ]);
+    let mut warning = false;
+    let mut available = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    harness
+        .api
+        .stream_catalog(&request, |event| {
+            match event {
+                CatalogStreamEvent::Warning { message, .. } => {
+                    warning |= message.contains("missing") && message.contains("unavailable");
+                }
+                CatalogStreamEvent::Snapshot { projection, .. } => {
+                    available |= projection
+                        .points
+                        .iter()
+                        .any(|point| point.path == image.to_string_lossy());
+                }
+                _ => {}
+            }
+            !(warning && available) && Instant::now() < deadline
+        })
+        .unwrap();
+    assert!(
+        warning && available,
+        "missing-root notice: {warning}, single-file root: {available}"
+    );
+}
+
+#[test]
+fn media_routes_distinguish_missing_targets_from_malformed_requests() {
+    let scratch = tempfile::tempdir().unwrap();
+    let plugins = scratch.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    let harness = Harness::new(scratch.path(), Some(&plugins));
+    for route in ["stream", "download"] {
+        let post = |body: Value| {
+            harness
+                .client
+                .post(format!("{}/media/{route}", harness.url))
+                .header(spatial_api::AUTH_TOKEN_HEADER, TOKEN)
+                .json(&body)
+                .send()
+                .unwrap()
+        };
+        assert_eq!(
+            post(json!({"source_url": "https://example.invalid/missing.mp4"})).status(),
+            404
+        );
+        assert_eq!(post(json!({"point_key": 12})).status(), 400);
+    }
+}
+
+#[test]
+fn json_requests_accept_bodies_above_the_old_limit_and_reject_oversized_bodies() {
+    let scratch = tempfile::tempdir().unwrap();
+    let plugins = scratch.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    let harness = Harness::new(scratch.path(), Some(&plugins));
+    let post = |size| {
+        harness
+            .client
+            .post(format!("{}/media/stream", harness.url))
+            .header(spatial_api::AUTH_TOKEN_HEADER, TOKEN)
+            .json(&json!({"padding": "x".repeat(size)}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        post(3 * 1024 * 1024).status(),
+        404,
+        "valid request reached media lookup"
+    );
+    let oversized = post(16 * 1024 * 1024);
+    assert_eq!(oversized.status(), 400);
+    assert!(oversized
+        .text()
+        .unwrap()
+        .contains("Request body is too large"));
+}
+
+#[test]
 fn folder_opens_in_grid_with_bundled_plugins_disabled() {
     let scratch = tempfile::tempdir().unwrap();
     let state = scratch.path().join("state");
@@ -822,6 +948,22 @@ mod live_plugin {
                     );
                     reply(&mut socket, &request, Value::Null);
                 }
+                MEDIA_RESOLVE_STREAM | MEDIA_DOWNLOAD if data.join("media-error").is_file() => {
+                    let code = if fs::read_to_string(data.join("media-error")).unwrap() == "cancel"
+                    {
+                        RpcError::CANCELLED
+                    } else {
+                        RpcError::INTERNAL_ERROR
+                    };
+                    write_json_rpc(
+                        &mut socket,
+                        &RpcMessage::Response(RpcResponse::err(
+                            request.id,
+                            RpcError::new(code, "Fixture media resolution failed"),
+                        )),
+                    )
+                    .unwrap();
+                }
                 MEDIA_RESOLVE_STREAM => reply(
                     &mut socket,
                     &request,
@@ -1432,6 +1574,61 @@ label = "Demo"
             )]),
         }]);
         (harness, request)
+    }
+
+    #[test]
+    fn media_routes_map_plugin_failure_and_cancellation_to_gateway_statuses() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (harness, request) = source_fixture(scratch.path(), "media");
+        let mut target = None;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                match event {
+                    CatalogStreamEvent::Snapshot {
+                        session_id,
+                        projection,
+                        ..
+                    } => {
+                        if let Some(key) = projection
+                            .points
+                            .first()
+                            .and_then(|point| point.point_key.clone())
+                        {
+                            target = session_id.map(|session| (session, key));
+                        }
+                    }
+                    CatalogStreamEvent::Delta {
+                        session_id,
+                        upserts,
+                        ..
+                    } => {
+                        if let Some(key) = upserts.first().and_then(|point| point.point_key.clone())
+                        {
+                            target = Some((session_id, key));
+                        }
+                    }
+                    _ => {}
+                }
+                target.is_none() && Instant::now() < deadline
+            })
+            .unwrap();
+        let (session, key) = target.expect("a streamable catalog item");
+        let fault = ingest_data(scratch.path()).join("media-error");
+        for (mode, status) in [("upstream", 502), ("cancel", 504)] {
+            fs::write(&fault, mode).unwrap();
+            for route in ["stream", "download"] {
+                let response = harness
+                    .client
+                    .post(format!("{}/media/{route}", harness.url))
+                    .header(spatial_api::AUTH_TOKEN_HEADER, TOKEN)
+                    .json(&json!({"session_id": session, "point_key": key}))
+                    .send()
+                    .unwrap();
+                assert_eq!(response.status(), status, "{mode} on {route}");
+            }
+        }
     }
 
     fn ingest_data(path: &Path) -> std::path::PathBuf {
@@ -2536,6 +2733,7 @@ id = "editor"
                 CAPABILITY_PANEL_V2.into(),
                 CAPABILITY_ACTIVITY_EVENTS.into(),
                 CAPABILITY_GPU_YIELD_ACK.into(),
+                spatial_api::CAPABILITY_SESSION_SETTLEMENT.into(),
             ])
             .with_controls(
                 ControlValues::from([(
@@ -2584,7 +2782,7 @@ id = "editor"
                             .viewport(&spatial_api::ViewportRequest {
                                 session_id,
                                 stream_epoch,
-                                coord_revision: *coord_revision,
+                                coord_revision: coord_revision.saturating_sub(1),
                                 position_cube: [0.0; 3],
                                 forward: [0.0, 0.0, 1.0],
                                 speed: 0.0,
@@ -2603,7 +2801,7 @@ id = "editor"
                     _ => None,
                 };
                 if let Some((panel, applied, rejections)) = panel {
-                    let (id, epoch, _) = frame.as_ref().expect("session established");
+                    let (id, epoch, coord_revision) = frame.as_ref().expect("session established");
                     let submit = |seq, activated: &str, values| {
                         let body = request
                             .clone()
@@ -2651,6 +2849,24 @@ id = "editor"
                                 }]
                             );
                             assert_eq!(value("alpha::middle").as_deref(), Some(""));
+                            harness
+                                .api
+                                .viewport(&spatial_api::ViewportRequest {
+                                    session_id: id.clone(),
+                                    stream_epoch: *epoch,
+                                    coord_revision: *coord_revision,
+                                    position_cube: [0.0; 3],
+                                    forward: [0.0, 0.0, 1.0],
+                                    speed: 0.0,
+                                    active: true,
+                                    request_around_camera: false,
+                                    nearest_point_key: None,
+                                    yield_ack_seq: 0,
+                                    rejection_ack: rejections[0].serial,
+                                    yielded: false,
+                                    effective_budget_bytes: 0,
+                                })
+                                .unwrap();
                             submit(
                                 2,
                                 "beta::__apply::card-right",
@@ -2671,6 +2887,7 @@ id = "editor"
                             && value("beta::right").as_deref() == Some("accepted") =>
                         {
                             assert!(panel.rejection().is_none());
+                            assert!(rejections.is_empty());
                             assert_eq!(value("alpha::left").as_deref(), Some(""));
                             phase += 1;
                         }

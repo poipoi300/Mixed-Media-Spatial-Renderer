@@ -51,11 +51,16 @@ cargo run --release -p spatial_host -- --port 8766 --plugins-dir plugins --write
 cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766 --api-token-file /tmp/spatial.token
 ```
 
-On first launch the scene is empty. Press `Escape`, open **Settings >
-Catalog options**, and add one or more local folders or dynamic plugin sources.
-Open **Plugins** in the pause menu to inspect, enable, disable, configure, view
-logs for, install, update, uninstall, or roll back plugins. Even with every
-bundled plugin disabled, local folders open in the built-in `core.grid` layout.
+Press `Escape` and open **Settings** → **Catalog options**. Choose
+**Add folder** for local media, or pick a plugin source type and choose
+**Add source**. Choose **Load selected sources** to open the catalog.
+**Stop loading** cancels an active load. **Use current catalog** returns to
+the open catalog.
+
+Open **Plugins** in the pause menu to manage the bundled and installed
+plugins. Local folders can also open in the built-in grid layout. Use
+`Shift+Enter` to add a line break in a multiline plugin field and `Enter`
+to commit the edit.
 
 ### Embedding layouts
 
@@ -68,16 +73,17 @@ filter, or place semantic search results across compatible layouts.
 
 ### URL catalogs
 
-On the right of **Catalog options**, click the URL box and type or paste
-(`Ctrl+V`) a page address, then press `Enter` or **Add URL catalog**. Each
-catalog keeps its own options:
+Enable **URL Catalog** in **Plugins**. In **Catalog options**, select
+**Web URL**, enter a page address in **URL**, and press `Enter` or
+**Add source**. Choose **Load selected sources** to start the crawl. Each
+source keeps its own options.
 
 - **Search depth** follows links to other pages of the same site, that many
   levels deep. 0 reads only the page itself.
 - A `*` in the URL stands for a page number, as in
-  `https://example.com/gallery/page/*`. The server tries **First page number**,
-  then each next number, and stops at the first page that fails or shows
-  nothing new, or after **Up to N pages**.
+  `https://example.com/gallery/page/*`. The server tries **First page**,
+  advances by **Page step**, and stops at **Last page** or when a page fails
+  or adds no new media. **Max items** caps the number of results.
 - **Save videos to disk** downloads each video whole while fetching. Off,
   videos stream: the fetch keeps only each one's thumbnail, length and size,
   and a video plays straight from the web once you start it. Images always

@@ -610,9 +610,9 @@ impl Worker {
                     Err(SessionExpired(self.stream.id.clone()).into())
                 } else {
                     self.stream.acknowledge_rejections(viewport.rejection_ack);
-                    if viewport.coord_revision == self.stream.coord_revision {
-                        self.acknowledge(viewport.yield_ack_seq);
-                    }
+                    // These acknowledgements concern the session epoch, so
+                    // a layout change can race their delivery safely.
+                    self.acknowledge(viewport.yield_ack_seq);
                     Ok(())
                 };
                 let _ = reply.send(result);
@@ -865,9 +865,16 @@ impl Worker {
         let catalog = &self.pipeline.catalog;
         let item = match key {
             Some(key) => catalog.by_key(&ItemKey::parse(key).ok()?)?,
-            None => catalog.items().find(|item| item.representations().iter().any(|(_, _, repr)| {
-                matches!(&repr.access, RepresentationAccess::FilePath { path: candidate } if candidate == path)
-            }) || item.key.as_str() == path)?,
+            None => {
+                let is_url = path.starts_with("https://") || path.starts_with("http://");
+                catalog.items().find(|item| {
+                    item.key.as_str() == path
+                        || item.representations().iter().any(|(_, _, repr)| {
+                            matches!(&repr.access, RepresentationAccess::FilePath { path: candidate } if candidate == path)
+                        })
+                        || (is_url && item.facets().get("std.source_url").is_some_and(|url| url.as_display_string() == path))
+                })?
+            }
         };
         if let Some(path) = item.primary_path() {
             return Some(MediaTarget::File(path.to_owned()));

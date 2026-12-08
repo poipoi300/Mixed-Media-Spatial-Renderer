@@ -140,7 +140,7 @@ pub fn approved_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok()?;
     roots
         .iter()
-        .any(|root| canonical != *root && canonical.starts_with(root))
+        .any(|root| canonical.starts_with(root) && (canonical != *root || canonical.is_file()))
         .then_some(canonical)
 }
 

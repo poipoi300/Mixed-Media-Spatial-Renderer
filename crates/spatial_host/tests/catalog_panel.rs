@@ -214,6 +214,30 @@ fn streams_use_a_real_face_or_a_title_and_keep_web_provenance() {
 }
 
 #[test]
+fn local_non_picture_media_keeps_its_kind_path_and_kind_tile_label() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = origin(0, LOCAL_FS);
+    let extensions = BTreeSet::from(["mp3".into(), "pdf".into(), "docx".into(), "txt".into()]);
+    let mut catalog = Catalog::default();
+    for (file, kind) in [
+        ("track.mp3", "audio"),
+        ("article.pdf", "pdf"),
+        ("letter.docx", "document"),
+        ("notes.txt", "text"),
+    ] {
+        let path = root.path().join(file);
+        fs::write(&path, b"media").unwrap();
+        let item = core_builtin::source_item(&path, &extensions).unwrap();
+        let id = catalog.upsert(&owner, item);
+        let point = catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+        assert_eq!(point.media_type, kind);
+        assert_eq!(point.path, path.to_str().unwrap());
+        assert_eq!(point.face_label.as_deref(), Some(file));
+        assert!(point.display_face_path().is_none());
+    }
+}
+
+#[test]
 fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
     let root = tempfile::tempdir().unwrap();
     let owner = origin(0, LOCAL_FS);
