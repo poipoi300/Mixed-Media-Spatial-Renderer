@@ -236,10 +236,12 @@ impl NativeSearch {
         !self.roots.is_empty() || !self.hits.is_empty()
     }
 
-    fn add(&mut self, hits: Vec<SearchHit>, weight: f32) {
+    fn add(&mut self, hits: Vec<SearchHit>, semantic_weight: f32, preserve_lexical: bool) {
         for mut hit in hits {
             if hit.score.is_finite() && (0.0..=1.0).contains(&hit.score) {
-                hit.score *= weight;
+                if !preserve_lexical || !hit.is_lexical_match() {
+                    hit.score *= semantic_weight;
+                }
                 if self
                     .hits
                     .get(&hit.path)
@@ -268,6 +270,17 @@ pub(crate) struct SearchHit {
 }
 
 impl SearchHit {
+    fn is_lexical_match(&self) -> bool {
+        // Explicit path search returns 1.0 for exact filename matches and wraps
+        // partial lexical/filename hits in `<mark>...</mark>`, leaving semantic-only
+        // hits (including plain preview snippets) unhighlighted.
+        self.score >= 0.999
+            || self
+                .snippet
+                .as_deref()
+                .is_some_and(|snippet| snippet.contains("<mark>"))
+    }
+
     pub fn detail(&self) -> String {
         let mut parts = vec![self.kind.clone()];
         if let Some(page) = self.page {
@@ -310,6 +323,17 @@ impl std::fmt::Display for Unavailable {
 }
 
 impl std::error::Error for Unavailable {}
+
+#[derive(Debug)]
+pub(crate) struct GpuBlocked(String);
+
+impl std::fmt::Display for GpuBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GpuBlocked {}
 
 impl Daemon {
     pub fn new(config: Config, gpu: Arc<GpuGate>) -> Self {
@@ -481,7 +505,7 @@ impl Daemon {
             });
             if let Some(hits) = wire.search_response(response, false)? {
                 result.roots.extend(roots.into_iter().map(str::to_owned));
-                result.add(hits, 1.0);
+                result.add(hits, 1.0, false);
             }
         }
         if !wire.is_v2() || !wire.connection.path_search {
@@ -510,8 +534,9 @@ impl Daemon {
             let Some(hits) = wire.search_response(response, true)? else {
                 break;
             };
-            // Root hybrid search already weights semantic scores by 0.85.
-            result.add(hits, HYBRID_SEMANTIC_WEIGHT);
+            // Root hybrid search weights only semantic-only hits by 0.85 while leaving
+            // exact (1.0) and `<mark>`-highlighted lexical hits unweighted.
+            result.add(hits, HYBRID_SEMANTIC_WEIGHT, true);
         }
         Ok(())
     }
@@ -530,7 +555,9 @@ impl Daemon {
         let auto = self.config.device == "auto";
         let status = wire.gpu_status()?;
         if let Some(blocker) = status.as_ref().and_then(GpuStatus::gpu_blocker) {
-            ensure!(auto, "{blocker}");
+            if !auto {
+                return Err(GpuBlocked(blocker.to_owned()).into());
+            }
             return call(wire, "cpu");
         }
         let gpu = self
@@ -1630,5 +1657,72 @@ mod tests {
         assert_eq!((pgid, sid), (pid, pid));
         assert_ne!(pgid, current_pgid);
         assert_ne!(sid, current_sid);
+    }
+
+    #[test]
+    fn explicit_path_search_preserves_lexical_scores_and_weights_semantic_only() {
+        let mut native = NativeSearch::default();
+        native.add(
+            vec![SearchHit {
+                path: "/root/top.png".into(),
+                score: 0.85,
+                kind: "image".into(),
+                space_id: Some("visual".into()),
+                sha256: None,
+                page: None,
+                bounds: None,
+                time_range: None,
+                snippet: None,
+            }],
+            1.0,
+            false,
+        );
+        native.add(
+            vec![
+                SearchHit {
+                    path: "/standalone/exact.png".into(),
+                    score: 1.0,
+                    kind: "image".into(),
+                    space_id: Some("visual".into()),
+                    sha256: None,
+                    page: None,
+                    bounds: None,
+                    time_range: None,
+                    snippet: Some("<mark>exact.png</mark>".into()),
+                },
+                SearchHit {
+                    path: "/standalone/lexical.pdf".into(),
+                    score: 0.78,
+                    kind: "pdf".into(),
+                    space_id: Some("visual".into()),
+                    sha256: None,
+                    page: Some(2),
+                    bounds: None,
+                    time_range: None,
+                    snippet: Some("the <mark>east</mark> wing".into()),
+                },
+                SearchHit {
+                    path: "/standalone/semantic_preview.pdf".into(),
+                    score: 0.90,
+                    kind: "pdf".into(),
+                    space_id: Some("visual".into()),
+                    sha256: None,
+                    page: Some(1),
+                    bounds: None,
+                    time_range: None,
+                    snippet: Some("plain unhighlighted preview".into()),
+                },
+            ],
+            HYBRID_SEMANTIC_WEIGHT,
+            true,
+        );
+        assert_eq!(native.hits["/standalone/exact.png"].score, 1.0);
+        assert_eq!(native.hits["/root/top.png"].score, 0.85);
+        assert_eq!(native.hits["/standalone/lexical.pdf"].score, 0.78);
+        assert!(
+            (native.hits["/standalone/semantic_preview.pdf"].score - 0.90 * HYBRID_SEMANTIC_WEIGHT)
+                .abs()
+                < 1e-6
+        );
     }
 }

@@ -136,7 +136,7 @@ mod unix {
             );
             scope.check()?;
             if let Err(error) = result {
-                let outcome = rpc_outcome(error);
+                let outcome = rpc_outcome(&error);
                 for result in &mut results {
                     if result.state == EnricherItemState::Pending {
                         result.clone_from(&outcome);
@@ -215,8 +215,15 @@ mod unix {
         }
     }
 
-    fn rpc_outcome(error: anyhow::Error) -> Outcome {
-        if error.is::<Unavailable>() {
+    fn rpc_outcome(error: &anyhow::Error) -> Outcome {
+        if error.is::<Unavailable>()
+            || error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+        {
             Outcome::background_pending()
         } else if error.is::<std::io::Error>()
             || error
@@ -515,8 +522,8 @@ mod unix {
                 }
                 if let Some(error) = error {
                     snapshot.record_error(&error);
-                    if !error.is::<RemoteError>() {
-                        // A transport error can leave an unread reply.
+                    if !error.is::<RemoteError>() && !error.is::<crate::client::GpuBlocked>() {
+                        // A transport or framing error can leave unread bytes on the wire.
                         index_error = Some(error);
                     }
                 }
@@ -534,7 +541,7 @@ mod unix {
                     }
                     let mut outcome = match snapshot.rows.get(&item.path) {
                         Some(row) => Outcome::from_row(row),
-                        None if snapshot.retry.is_some() => Outcome::pending(),
+                        None if snapshot.retry.is_some() => Outcome::background_pending(),
                         None => match &snapshot.phase {
                             IndexPhase::Complete => {
                                 Outcome::not_applicable("File has no indexed embedding")
@@ -559,7 +566,20 @@ mod unix {
                 return Err(error);
             }
             if !ephemeral.is_empty() {
-                embed_paths(wire, scope, runtime, ctx, &mut bulk, &ephemeral, results)?;
+                if let Err(error) =
+                    embed_paths(wire, scope, runtime, ctx, &mut bulk, &ephemeral, results)
+                {
+                    let outcome = rpc_outcome(&error);
+                    for item in &ephemeral {
+                        if results[item.index].state == EnricherItemState::Pending {
+                            results[item.index].clone_from(&outcome);
+                        }
+                    }
+                    if !error.is::<RemoteError>() && !error.is::<crate::client::GpuBlocked>() {
+                        root_failure_reported = true;
+                        return Err(error);
+                    }
+                }
             }
             Ok(())
         });

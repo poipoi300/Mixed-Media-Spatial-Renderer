@@ -1956,3 +1956,57 @@ fn malformed_binary_offsets_fail_without_consuming_the_next_connection() {
     assert_ne!(requests[0].connection, requests[1].connection);
     session.finish();
 }
+
+#[test]
+fn gpu_lease_blocker_keeps_retrying_root_items_pending_alongside_ephemeral_failure() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let root_img = file(&root, "in_root.png", b"r");
+    let standalone_img = file(folder.path(), "standalone.png", b"s");
+    let daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "roots" => ndjson(json!({"roots": []})),
+        "status" => {
+            let (mut status, bytes) = gpu_status(true);
+            status["gpu"]["active_leases"] = json!([{"lease_id": "external"}]);
+            (status, bytes)
+        }
+        "estimate" => ndjson(json!({"pending_files": 1})),
+        "vectors" => indexed(vec![]),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root, "device": "gpu"}));
+    let reply = session.enrich(
+        3,
+        &[
+            item(1, &root_img, true, RepresentationRole::Primary, "image/png"),
+            item(
+                2,
+                &standalone_img,
+                false,
+                RepresentationRole::Primary,
+                "image/png",
+            ),
+        ],
+        json!({}),
+    );
+    let root_out = reply.results.iter().find(|r| r.item_id == 1).unwrap();
+    assert_eq!(root_out.state, Some(EnricherItemState::Pending));
+    assert!(root_out.background_pending);
+    let standalone_out = reply.results.iter().find(|r| r.item_id == 2).unwrap();
+    assert!(
+        matches!(standalone_out.state, Some(EnricherItemState::Failed { .. })),
+        "unexpected standalone outcome: {standalone_out:?}"
+    );
+    assert!(serde_json::to_string(&reply.sections)
+        .unwrap()
+        .contains("retrying"));
+    // Healthy socket stays open across non-transport GPU lease errors.
+    let status_calls = daemon.calls("status");
+    assert!(status_calls.len() >= 2);
+    assert_eq!(status_calls[0].connection, status_calls[1].connection);
+    session.finish();
+}
