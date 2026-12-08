@@ -51,8 +51,9 @@ const WELL_PADDING: f32 = 10.0;
 /// Uniform width share given to select header widgets inside a group header
 /// so every axis dropdown trigger has identical length.
 const HEADER_SELECT_WIDTH_PERCENT: f32 = 64.0;
-/// Minimum width of the right-aligned detail column in option dropdowns.
-const DROPDOWN_DETAIL_MIN_WIDTH: f32 = 68.0;
+/// Maximum width share of the right-aligned detail column in option dropdowns,
+/// keeping option names visible even beside long prose descriptions.
+const DROPDOWN_DETAIL_MAX_WIDTH_PERCENT: f32 = 45.0;
 /// Narrowest the floating dropdown gets.
 pub(super) const DROPDOWN_MIN_WIDTH: f32 = 268.0;
 /// Gap between the opening control and the dropdown below it.
@@ -567,6 +568,7 @@ fn spawn_control_option_button(dropdown: &mut ChildSpawnerCommands, row_index: u
             row.spawn((
                 Node {
                     flex_grow: 1.0,
+                    flex_basis: Val::Px(0.0),
                     min_width: Val::Px(0.0),
                     height: Val::Percent(100.0),
                     align_items: AlignItems::Center,
@@ -590,15 +592,22 @@ fn spawn_control_option_button(dropdown: &mut ChildSpawnerCommands, row_index: u
             row.spawn((
                 Node {
                     display: Display::None,
-                    min_width: Val::Px(DROPDOWN_DETAIL_MIN_WIDTH),
-                    flex_shrink: 0.0,
-                    justify_content: JustifyContent::FlexEnd,
+                    min_width: Val::Px(0.0),
+                    max_width: Val::Percent(DROPDOWN_DETAIL_MAX_WIDTH_PERCENT),
+                    height: Val::Percent(100.0),
+                    flex_shrink: 1.0,
+                    justify_content: JustifyContent::FlexStart,
                     align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
                     ..default()
                 },
                 ViewerUiPanel::ControlDropdownOptionDetail(row_index),
             ))
             .with_child((
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
                 text("", PanelInk::new(TextRole::Mono, PanelTone::Secondary)),
                 TextLayout::new_with_no_wrap(),
                 ViewerUiText::ControlDropdownOptionDetail(row_index),

@@ -348,7 +348,7 @@ fn animate_expand_arrows(
     time: Option<Res<Time>>,
     theme: Option<Res<HudTheme>>,
     parents: Query<&ChildOf>,
-    interactions: Query<&Interaction>,
+    interactions: Query<&Interaction, With<Button>>,
     mut arrows: Query<(Entity, &mut ExpandArrow, &mut UiTransform, &mut ImageNode)>,
 ) {
     let dt = time.as_deref().map_or(0.0, Time::delta_secs);
@@ -378,11 +378,10 @@ fn animate_expand_arrows(
         if transform.rotation != next_rotation {
             transform.rotation = next_rotation;
         }
-        let hovered = parents.iter_ancestors(entity).take(2).any(|ancestor| {
-            interactions
-                .get(ancestor)
-                .is_ok_and(|interaction| *interaction != Interaction::None)
-        });
+        let hovered = parents
+            .iter_ancestors(entity)
+            .find_map(|ancestor| interactions.get(ancestor).ok())
+            .is_some_and(|interaction| *interaction != Interaction::None);
         let tint_t = if hovered {
             (eased + 0.5).min(1.0)
         } else {
@@ -917,6 +916,52 @@ mod tests {
         assert!(arrow.expanded);
         assert_eq!(arrow.progress, 1.0);
         assert!((transform.rotation.as_radians() - FRAC_PI_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn expand_arrow_ignores_non_button_ancestor_hover() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(PostUpdate, animate_expand_arrows);
+        let pill = app
+            .world_mut()
+            .spawn((Node::default(), Interaction::Hovered))
+            .id();
+        let button = app
+            .world_mut()
+            .spawn((Button, Node::default(), Interaction::None, ChildOf(pill)))
+            .id();
+        app.world_mut()
+            .commands()
+            .entity(button)
+            .with_children(|parent| spawn_expand_arrow(parent, ExpandArrowTarget::ControlPanel));
+        app.update();
+
+        let idle_color = app
+            .world_mut()
+            .query_filtered::<&ImageNode, With<ExpandArrow>>()
+            .single(app.world())
+            .unwrap()
+            .color;
+        *app.world_mut().get_mut::<Interaction>(pill).unwrap() = Interaction::None;
+        app.update();
+        let unhovered_color = app
+            .world_mut()
+            .query_filtered::<&ImageNode, With<ExpandArrow>>()
+            .single(app.world())
+            .unwrap()
+            .color;
+        assert_eq!(idle_color, unhovered_color);
+
+        *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::Hovered;
+        app.update();
+        let hovered_color = app
+            .world_mut()
+            .query_filtered::<&ImageNode, With<ExpandArrow>>()
+            .single(app.world())
+            .unwrap()
+            .color;
+        assert_ne!(hovered_color, unhovered_color);
     }
 
     #[test]

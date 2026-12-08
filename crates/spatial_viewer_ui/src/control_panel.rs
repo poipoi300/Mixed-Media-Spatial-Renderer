@@ -2062,12 +2062,12 @@ pub fn update_control_panels(
                 );
             }
             ViewerUiPanel::ControlDropdownOptionDetail(row_index) => {
-                set_if_differs(
-                    &mut node.display,
-                    display_if(
-                        show_dropdown_details && state.dropdown_option(*row_index).is_some(),
-                    ),
-                );
+                let has_detail = show_dropdown_details
+                    && state
+                        .dropdown_option(*row_index)
+                        .and_then(|option| option.detail.as_deref())
+                        .is_some_and(|detail| !detail.is_empty());
+                set_if_differs(&mut node.display, display_if(has_detail));
             }
             _ => {}
         }
@@ -4187,5 +4187,193 @@ mod tests {
                 rects[0].1.min.x
             );
         }
+    }
+
+    #[test]
+    fn dropdown_long_option_details_do_not_squeeze_option_names() {
+        let shape_options = vec![
+            ControlOption {
+                value: "sphere".to_owned(),
+                label: "Sphere".to_owned(),
+                detail: Some("Fibonacci lattice, shell or solid".to_owned()),
+            },
+            ControlOption {
+                value: "cube".to_owned(),
+                label: "Cube".to_owned(),
+                detail: Some("cubic lattice, faces or solid".to_owned()),
+            },
+            ControlOption {
+                value: "ring".to_owned(),
+                label: "Ring".to_owned(),
+                detail: Some("single flat circle".to_owned()),
+            },
+            ControlOption {
+                value: "spiral".to_owned(),
+                label: "Spiral".to_owned(),
+                detail: Some("rising helix".to_owned()),
+            },
+            ControlOption {
+                value: "folders".to_owned(),
+                label: "Folders".to_owned(),
+                detail: Some("nested by source, page and linked page".to_owned()),
+            },
+        ];
+        let panel = ControlPanel {
+            revision: 1,
+            title: "Shapes".to_owned(),
+            summary: String::new(),
+            layout_hint: PanelLayoutHint::Compact,
+            stats: vec![],
+            error: None,
+            clear_drafts: false,
+            theme: None,
+            widgets: vec![ControlWidget::Select {
+                id: "shape".to_owned(),
+                label: "Shape".to_owned(),
+                value: "sphere".to_owned(),
+                options: shape_options.clone(),
+                submits: true,
+                detail: None,
+                placeholder: None,
+                searchable: false,
+                compact: true,
+                disabled: false,
+                submit_action: None,
+                persist: Default::default(),
+            }],
+        };
+        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), panel);
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_dropdown("shape");
+        for _ in 0..6 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let mut viewports = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
+        for (vp, node) in world
+            .query::<(&DropdownOptionMarqueeViewport, &ComputedNode)>()
+            .iter(world)
+        {
+            viewports[vp.0] = node.size().x;
+        }
+        let mut labels = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
+        for (txt, node) in world
+            .query::<(&DropdownOptionMarqueeText, &ComputedNode)>()
+            .iter(world)
+        {
+            labels[txt.0] = node.size().x;
+        }
+        for (index, option) in shape_options.iter().enumerate() {
+            assert!(
+                labels[index] > 0.0,
+                "{} text measured empty: {}",
+                option.label,
+                labels[index]
+            );
+            assert!(
+                viewports[index] >= labels[index],
+                "{} viewport ({}) narrower than label ({})",
+                option.label,
+                viewports[index],
+                labels[index]
+            );
+        }
+    }
+
+    #[test]
+    fn dropdown_long_option_name_keeps_short_detail_unclipped() {
+        let panel = ControlPanel {
+            revision: 1,
+            title: "Dimensions".to_owned(),
+            summary: String::new(),
+            layout_hint: PanelLayoutHint::Compact,
+            stats: vec![],
+            error: None,
+            clear_drafts: false,
+            theme: None,
+            widgets: vec![ControlWidget::Select {
+                id: "x".to_owned(),
+                label: "X Axis".to_owned(),
+                value: "0".to_owned(),
+                options: vec![
+                    ControlOption {
+                        value: "0".to_owned(),
+                        label: "extremely_long_dimension_name_that_must_marquee_cleanly".to_owned(),
+                        detail: Some("14 coords".to_owned()),
+                    },
+                    ControlOption {
+                        value: "1".to_owned(),
+                        label: "Seed".to_owned(),
+                        detail: Some("8 coords".to_owned()),
+                    },
+                    ControlOption {
+                        value: "none".to_owned(),
+                        label: "None".to_owned(),
+                        detail: None,
+                    },
+                ],
+                submits: true,
+                detail: None,
+                placeholder: None,
+                searchable: true,
+                compact: true,
+                disabled: false,
+                submit_action: None,
+                persist: Default::default(),
+            }],
+        };
+        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), panel);
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_dropdown("x");
+        for _ in 0..6 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let mut viewport_0 = 0.0f32;
+        for (vp, node) in world
+            .query::<(&DropdownOptionMarqueeViewport, &ComputedNode)>()
+            .iter(world)
+        {
+            if vp.0 == 0 {
+                viewport_0 = node.size().x;
+            }
+        }
+        assert!(
+            viewport_0 > 100.0,
+            "overflowing option viewport too narrow for marquee: {viewport_0}"
+        );
+        let mut detail_box = [None::<Rect>; 3];
+        for (entity, panel_kind) in world.query::<(Entity, &ViewerUiPanel)>().iter(world) {
+            if let ViewerUiPanel::ControlDropdownOptionDetail(i) = *panel_kind {
+                if let Some(slot) = detail_box.get_mut(i) {
+                    *slot = Some(outer_rect(world, entity));
+                }
+            }
+        }
+        let mut detail_text = [0.0f32; 3];
+        for (text_kind, node) in world.query::<(&ViewerUiText, &ComputedNode)>().iter(world) {
+            if let ViewerUiText::ControlDropdownOptionDetail(i) = *text_kind {
+                if let Some(slot) = detail_text.get_mut(i) {
+                    *slot = node.size().x;
+                }
+            }
+        }
+        for i in [0, 1] {
+            let rect = detail_box[i].expect("detail container");
+            assert!(
+                rect.width() + 0.5 >= detail_text[i] && detail_text[i] > 0.0,
+                "row {i} short detail clipped: box={} text={}",
+                rect.width(),
+                detail_text[i]
+            );
+        }
+        let right_0 = detail_box[0].unwrap().max.x;
+        let right_1 = detail_box[1].unwrap().max.x;
+        assert!(
+            (right_0 - right_1).abs() < 0.5,
+            "detail right edges misaligned: {right_0} vs {right_1}"
+        );
     }
 }
