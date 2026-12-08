@@ -1746,7 +1746,14 @@ fi
             match session.next() {
                 RpcMessage::Notification(note) if note.method == "plugin.log" => continue,
                 RpcMessage::Notification(note) if note.method == SOURCE_ITEMS => {
-                    break serde_json::from_value::<SourceItemsBatchParams>(note.params).unwrap();
+                    let batch: SourceItemsBatchParams =
+                        serde_json::from_value(note.params).unwrap();
+                    if !batch.items.is_empty() {
+                        break batch;
+                    }
+                    assert!(!batch.complete);
+                    assert!(batch.progress_message.is_some() || !batch.warnings.is_empty());
+                    session.notify("source.credit", json!({ "ingest_id": 51, "credits": 1 }));
                 }
                 other => panic!("expected source.items batch, got {other:?}"),
             }

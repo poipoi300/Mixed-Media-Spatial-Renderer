@@ -24,21 +24,23 @@ impl EnricherHandler for Embeddings {
     ) -> Result<EnrichBatchResult> {
         anyhow::ensure!(params.enricher_id == "embeddings", "Unknown enricher");
         #[cfg(unix)]
-        let results = unix::enrich(&self.runtime(), ctx, cancel, params)?;
+        {
+            unix::enrich(&self.runtime(), ctx, cancel, params)
+        }
         #[cfg(not(unix))]
-        let results = {
+        {
             let _ = ctx;
             cancel.check()?;
-            params
+            let results = params
                 .items
                 .iter()
                 .map(|item| item_result(item).with_state(unix_only()))
-                .collect()
-        };
-        Ok(EnrichBatchResult {
-            results,
-            ..EnrichBatchResult::default()
-        })
+                .collect();
+            Ok(EnrichBatchResult {
+                results,
+                ..EnrichBatchResult::default()
+            })
+        }
     }
 }
 
@@ -55,15 +57,17 @@ mod unix {
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime};
 
-    use anyhow::{bail, Context};
+    use anyhow::Context;
     use sha2::{Digest, Sha256};
     use spatial_plugin_protocol::{
-        ContentStamp, EnrichBatchItem, EnrichItemOutput, RepresentationAccess, RepresentationRole,
+        ContentStamp, EnrichBatchItem, RepresentationAccess, RepresentationRole,
     };
 
     use super::*;
     use crate::client::{RemoteError, RootPending, Row, Rows, Scope, Unavailable, Wire};
-    use crate::store::{distinct_space, lock_cancellable, similarity, StoredItem, Vector};
+    use crate::store::{
+        distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
+    };
     use crate::{panel, Runtime};
 
     pub(super) fn enrich(
@@ -71,18 +75,19 @@ mod unix {
         ctx: &PluginContext,
         cancel: &CancelToken,
         params: EnrichBatchParams,
-    ) -> Result<Vec<EnrichItemOutput>> {
+    ) -> Result<EnrichBatchResult> {
         let scope = Scope {
             cancel,
             superseded: None,
         };
         let query = panel::query(&params.control_values);
         let texts: Vec<_> = (!query.is_empty()).then_some(query).into_iter().collect();
-        let query_token = runtime
-            .enrich_query
-            .lock()
-            .unwrap()
-            .begin(params.request_id, &texts);
+        let query_token =
+            runtime
+                .enrich_query
+                .lock()
+                .unwrap()
+                .begin(params.session, params.request_id, &texts);
         let query_scope = Scope {
             cancel,
             superseded: Some(&query_token),
@@ -114,8 +119,17 @@ mod unix {
             })
             .collect();
 
+        let mut sections = Vec::new();
         if !inputs.is_empty() {
-            let result = collect(runtime, ctx, &scope, &params, &inputs, &mut results);
+            let result = collect(
+                runtime,
+                ctx,
+                &scope,
+                &params,
+                &inputs,
+                &mut results,
+                &mut sections,
+            );
             scope.check()?;
             if let Err(error) = result {
                 let outcome = rpc_outcome(error);
@@ -140,6 +154,7 @@ mod unix {
                 }
                 stored.state.clone_from(&outcome.state);
                 stored.vector.clone_from(&outcome.vector);
+                stored.search_path = outcome.search_path;
                 let output = item_result(item).with_state(outcome.state);
                 let Some(vector) = outcome.vector else {
                     return Some(output);
@@ -157,7 +172,11 @@ mod unix {
                 })
             })
             .collect();
-        Ok(outputs)
+        Ok(EnrichBatchResult {
+            results: outputs,
+            sections,
+            ..EnrichBatchResult::default()
+        })
     }
 
     fn register(runtime: &Runtime, params: &EnrichBatchParams) {
@@ -169,6 +188,7 @@ mod unix {
                     if stored.request_id <= params.request_id {
                         if stored.item_rev != item.item_rev || stored.repr != item.repr {
                             stored.vector = None;
+                            stored.search_path = None;
                             stored.state = EnricherItemState::Pending;
                         }
                         stored.item_rev = item.item_rev;
@@ -184,6 +204,7 @@ mod unix {
                     gen: item.gen.clone(),
                     state: EnricherItemState::Pending,
                     vector: None,
+                    search_path: None,
                 });
         }
     }
@@ -260,14 +281,34 @@ mod unix {
         indexed: BTreeMap<PathBuf, IndexSnapshot>,
         ephemeral: BTreeMap<String, Cached>,
         path_batch_size: SliceSize,
-        index_batch_size: SliceSize,
     }
 
     struct IndexSnapshot {
         rows: Rows,
         started: SystemTime,
         observed: BTreeMap<String, ContentStamp>,
-        complete: bool,
+        failures: BTreeMap<String, String>,
+        phase: IndexPhase,
+        size: SliceSize,
+        remaining: Option<usize>,
+        last_attempt: Option<Instant>,
+    }
+
+    #[derive(Default)]
+    enum IndexPhase {
+        #[default]
+        Indexing,
+        Paused,
+        Running,
+        Complete,
+        Stalled,
+        Failed(String),
+    }
+
+    impl IndexPhase {
+        fn settled(&self) -> bool {
+            matches!(self, Self::Complete | Self::Stalled | Self::Failed(_))
+        }
     }
 
     struct Cached {
@@ -279,6 +320,7 @@ mod unix {
     struct Outcome {
         state: EnricherItemState,
         vector: Option<Arc<Vector>>,
+        search_path: Option<SearchPath>,
     }
 
     impl Outcome {
@@ -286,6 +328,7 @@ mod unix {
             Self {
                 state: EnricherItemState::Pending,
                 vector: None,
+                search_path: None,
             }
         }
 
@@ -293,6 +336,7 @@ mod unix {
             Self {
                 state: EnricherItemState::Done,
                 vector: Some(vector),
+                search_path: None,
             }
         }
 
@@ -302,6 +346,7 @@ mod unix {
                     reason: reason.into(),
                 },
                 vector: None,
+                search_path: None,
             }
         }
 
@@ -311,6 +356,7 @@ mod unix {
                     reason: reason.into(),
                 },
                 vector: None,
+                search_path: None,
             }
         }
 
@@ -333,9 +379,11 @@ mod unix {
         params: &EnrichBatchParams,
         inputs: &[Input],
         results: &mut [Outcome],
+        sections: &mut Vec<serde_json::Value>,
     ) -> Result<()> {
         let mut bulk = lock_cancellable(&runtime.bulk, || scope.check())?;
-        runtime.daemon.with_bulk(scope, |wire| {
+        let mut root_failure_reported = false;
+        let result = runtime.daemon.with_bulk(scope, |wire| {
             let roots = if inputs.iter().any(|input| input.local_primary) {
                 let configured = runtime
                     .config
@@ -403,119 +451,241 @@ mod unix {
                 }
             }
 
-            for (root, items) in persistent {
-                scope.check()?;
-                if bulk
+            // Give one root a slice per batch, rotating among the roots with work.
+            let next_root = persistent
+                .iter()
+                .filter(|(root, items)| {
+                    bulk.indexed.get(**root).is_none_or(|snapshot| {
+                        !snapshot.phase.settled() || snapshot.files_changed(items)
+                    })
+                })
+                .min_by_key(|(root, _)| {
+                    bulk.indexed
+                        .get(**root)
+                        .and_then(|snapshot| snapshot.last_attempt)
+                })
+                .map(|(root, _)| *root);
+            let mut index_error = None;
+            if let Some(root) = next_root {
+                let snapshot = bulk
                     .indexed
-                    .get(root)
-                    .is_none_or(|snapshot| snapshot.needs_update(&items))
-                {
-                    let snapshot = index_root(
-                        wire,
-                        scope,
-                        runtime,
-                        ctx,
-                        root,
-                        &items,
-                        &mut bulk.index_batch_size,
-                    )?;
-                    bulk.indexed.insert(root.clone(), snapshot);
+                    .entry(root.clone())
+                    .or_insert_with(IndexSnapshot::new);
+                let items = &persistent[root];
+                if snapshot.files_changed(items) {
+                    snapshot.invalidate(items);
                 }
-                let snapshot = bulk.indexed.get_mut(root).unwrap();
+                snapshot.last_attempt = Some(Instant::now());
+                let error = snapshot.step(wire, runtime, ctx, root).err();
+                scope.check()?;
                 for item in items {
                     if let Some(stamp) = &item.stamp {
                         snapshot.observed.insert(item.path.clone(), stamp.clone());
                     }
-                    results[item.index] = match snapshot.rows.get(&item.path) {
-                        Some(row) => Outcome::from_row(row),
-                        None if !snapshot.complete => Outcome::pending(),
-                        None => Outcome::not_applicable("File has no indexed embedding"),
-                    };
                 }
+                if let Some(error) = error {
+                    snapshot.phase = IndexPhase::Failed(format!("{error:#}"));
+                    // A wire timeout or transport error can leave an unread reply.
+                    index_error = Some(error);
+                }
+            }
+            for (root, items) in persistent {
+                let Some(snapshot) = bulk.indexed.get_mut(root) else {
+                    continue;
+                };
+                for item in items {
+                    if snapshot.changed(item) {
+                        continue;
+                    }
+                    if let Some(stamp) = &item.stamp {
+                        snapshot.observed.insert(item.path.clone(), stamp.clone());
+                    }
+                    let mut outcome = match snapshot.rows.get(&item.path) {
+                        Some(row) => Outcome::from_row(row),
+                        None => match &snapshot.phase {
+                            IndexPhase::Complete => {
+                                Outcome::not_applicable("File has no indexed embedding")
+                            }
+                            IndexPhase::Failed(reason) => Outcome::failed(reason.clone()),
+                            IndexPhase::Stalled => Outcome::failed("media-index indexing stalled"),
+                            _ => Outcome::pending(),
+                        },
+                    };
+                    if outcome.vector.is_some() {
+                        outcome.search_path = Some(SearchPath {
+                            path: item.path.clone(),
+                            root: root.to_str().map(str::to_owned),
+                        });
+                    }
+                    results[item.index] = outcome;
+                }
+            }
+            if let Some(error) = index_error {
+                root_failure_reported = true;
+                return Err(error);
             }
             if !ephemeral.is_empty() {
                 embed_paths(wire, scope, runtime, ctx, &mut bulk, &ephemeral, results)?;
             }
             Ok(())
-        })
+        });
+        let diagnostics = bulk
+            .indexed
+            .iter()
+            .filter(|(root, _)| {
+                inputs
+                    .iter()
+                    .any(|item| Path::new(&item.path).starts_with(root))
+            })
+            .map(|(root, index)| (root.to_string_lossy(), index.status()))
+            .collect::<Vec<_>>();
+        sections.extend(panel::indexing_section(&diagnostics));
+        if !root_failure_reported {
+            result?;
+        }
+        for input in inputs {
+            let outcome = &mut results[input.index];
+            if outcome.vector.is_some() && outcome.search_path.is_none() {
+                outcome.search_path = Some(SearchPath {
+                    path: input.path.clone(),
+                    root: None,
+                });
+            }
+        }
+        Ok(())
     }
 
     impl IndexSnapshot {
-        fn needs_update(&self, inputs: &[&Input]) -> bool {
-            !self.complete
-                || inputs.iter().any(|input| {
-                    if let Some(previous) = self.observed.get(&input.path) {
-                        Some(previous) != input.stamp.as_ref()
-                    } else {
-                        let changed = fs::metadata(&input.path)
-                            .and_then(|meta| meta.modified())
-                            .is_ok_and(|time| time > self.started);
-                        changed || !self.rows.contains_key(&input.path)
-                    }
-                })
+        fn new() -> Self {
+            Self {
+                rows: BTreeMap::new(),
+                started: SystemTime::now(),
+                observed: BTreeMap::new(),
+                failures: BTreeMap::new(),
+                phase: IndexPhase::Indexing,
+                size: SliceSize::default(),
+                remaining: None,
+                last_attempt: None,
+            }
         }
-    }
 
-    fn index_root(
-        wire: &mut Wire<'_, '_>,
-        scope: &Scope<'_>,
-        runtime: &Runtime,
-        ctx: &PluginContext,
-        root: &Path,
-        items: &[&Input],
-        size: &mut SliceSize,
-    ) -> Result<IndexSnapshot> {
-        let root = root.to_str().context("Indexed root is not UTF-8")?;
-        let started = SystemTime::now();
-        let mut failures = BTreeMap::new();
-        let estimate = runtime.config.device != "cpu" && wire.is_v2();
-        let mut pending = wire.pending_files(root, estimate)?;
-        let complete = loop {
-            let previous_remaining = match pending {
-                RootPending::Paused => break false,
-                RootPending::Remaining(count) => count,
-                RootPending::Unknown => usize::MAX,
-            };
-            scope.check()?;
-            let start = Instant::now();
-            let step = runtime.daemon.inference(
-                wire,
-                ctx,
-                size.count.min(previous_remaining),
-                previous_remaining > 0,
-                |wire, device| wire.index_folders(root, size.count, device),
-            )?;
-            size.observe(start.elapsed(), runtime.config.batch_time);
-            failures.extend(step.errors);
-            if matches!(step.state.as_str(), "paused" | "waiting" | "running") {
-                break false;
+        fn changed(&self, input: &Input) -> bool {
+            if let Some(previous) = self.observed.get(&input.path) {
+                return Some(previous) != input.stamp.as_ref();
             }
-            if step.state == "failed" {
-                bail!("media-index could not index {root}");
-            }
-            if step.remaining == 0 {
-                break true;
-            }
-            if step.indexed == 0 && step.remaining >= previous_remaining {
-                break false;
-            }
-            pending = RootPending::Remaining(step.remaining);
-        };
-        scope.check()?;
-        let mut rows = wire.vectors(root)?;
-        for (path, reason) in failures {
-            rows.entry(path).or_insert(Row::Failed(reason));
+            fs::metadata(&input.path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|time| time > self.started)
+                || (matches!(self.phase, IndexPhase::Complete)
+                    && !self.rows.contains_key(&input.path))
         }
-        let observed = items
-            .iter()
-            .filter_map(|item| Some((item.path.clone(), item.stamp.clone()?)))
-            .collect();
-        Ok(IndexSnapshot {
-            rows,
-            started,
-            observed,
-            complete,
-        })
+
+        fn files_changed(&self, inputs: &[&Input]) -> bool {
+            inputs.iter().any(|input| self.changed(input))
+        }
+
+        fn invalidate(&mut self, inputs: &[&Input]) {
+            for input in inputs
+                .iter()
+                .filter(|input| self.changed(input))
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.rows.remove(&input.path);
+                self.failures.remove(&input.path);
+                self.observed.remove(&input.path);
+            }
+            self.started = SystemTime::now();
+            self.remaining = None;
+            if self.phase.settled() {
+                self.phase = IndexPhase::Indexing;
+            }
+        }
+
+        fn step(
+            &mut self,
+            wire: &mut Wire<'_, '_>,
+            runtime: &Runtime,
+            ctx: &PluginContext,
+            root: &Path,
+        ) -> Result<()> {
+            let root = root.to_str().context("Indexed root is not UTF-8")?;
+            let start = Instant::now();
+            let estimate = runtime.config.device != "cpu" && wire.is_v2();
+            let follow_job = matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
+            wire.limit_time(Duration::from_secs(25));
+            self.phase = match wire.pending_files(root, estimate, follow_job)? {
+                RootPending::Paused => IndexPhase::Paused,
+                RootPending::Running => IndexPhase::Running,
+                RootPending::Failed(reason) => IndexPhase::Failed(reason),
+                pending => {
+                    let remaining = match pending {
+                        RootPending::Remaining(count) => Some(count),
+                        _ => self.remaining,
+                    };
+                    let steps = self.size.count.min(remaining.unwrap_or(usize::MAX).max(1));
+                    let step = runtime.daemon.inference(
+                        wire,
+                        ctx,
+                        steps,
+                        remaining != Some(0),
+                        |wire, device| wire.index_folders(root, steps, device),
+                    )?;
+                    self.failures.extend(step.errors);
+                    let stalled = step.indexed == 0
+                        && self.remaining.is_some_and(|old| step.remaining >= old);
+                    if !matches!(step.state.as_str(), "paused" | "running" | "waiting") {
+                        self.remaining = Some(step.remaining);
+                    }
+                    match step.state.as_str() {
+                        "paused" => IndexPhase::Paused,
+                        "running" | "waiting" => IndexPhase::Running,
+                        "failed" => {
+                            IndexPhase::Failed(format!("media-index could not index {root}"))
+                        }
+                        _ if step.remaining == 0 => IndexPhase::Complete,
+                        _ if stalled => IndexPhase::Stalled,
+                        _ => IndexPhase::Indexing,
+                    }
+                }
+            };
+            let mut rows = wire.vectors(root)?;
+            self.failures.retain(|path, _| !rows.contains_key(path));
+            for (path, reason) in &self.failures {
+                rows.entry(path.clone())
+                    .or_insert_with(|| Row::Failed(reason.clone()));
+            }
+            self.rows = rows;
+            if matches!(self.phase, IndexPhase::Indexing) {
+                self.size
+                    .observe(start.elapsed(), runtime.config.batch_time, 64);
+            }
+            Ok(())
+        }
+
+        fn status(&self) -> String {
+            let ready = self
+                .rows
+                .values()
+                .filter(|row| matches!(row, Row::Ready(_)))
+                .count();
+            let total = self.rows.len().saturating_add(self.remaining.unwrap_or(0));
+            let progress = if self.remaining.is_some() {
+                format!("{ready} / {total}")
+            } else {
+                ready.to_string()
+            };
+            match &self.phase {
+                IndexPhase::Indexing | IndexPhase::Running => format!("Indexing {progress}"),
+                IndexPhase::Paused => format!("Indexing paused · {progress}"),
+                IndexPhase::Complete if self.failures.is_empty() => format!("Indexed {progress}"),
+                IndexPhase::Complete => {
+                    format!("Indexed {progress} · {} failed", self.failures.len())
+                }
+                IndexPhase::Stalled => format!("Indexing stalled · {progress}"),
+                IndexPhase::Failed(reason) => format!("Indexing failed · {reason}"),
+            }
+        }
     }
 
     fn needs_path_embedding(path: &str, known: Option<&str>, scope: &Scope<'_>) -> Result<bool> {
@@ -614,7 +784,7 @@ mod unix {
                 }
             }
             bulk.path_batch_size
-                .observe(start.elapsed(), runtime.config.batch_time);
+                .observe(start.elapsed(), runtime.config.batch_time, 32);
         }
         Ok(())
     }
@@ -630,9 +800,9 @@ mod unix {
     }
 
     impl SliceSize {
-        fn observe(&mut self, elapsed: Duration, target: Duration) {
+        fn observe(&mut self, elapsed: Duration, target: Duration, max: usize) {
             let ratio = (target.as_secs_f64() / elapsed.as_secs_f64()).clamp(0.25, 2.0);
-            self.count = ((self.count as f64 * ratio).round() as usize).clamp(1, 32);
+            self.count = ((self.count as f64 * ratio).round() as usize).clamp(1, max);
         }
     }
 }

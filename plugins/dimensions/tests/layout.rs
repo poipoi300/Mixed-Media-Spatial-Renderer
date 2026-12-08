@@ -39,6 +39,9 @@ fn mixed() -> (LayoutProjectParams, AttachmentMap) {
     attachments.insert(4, encode_f32_le(&[1.0, 1.0, -10.0, f32::NAN, -0.5, -10.0]));
     attachments.insert(5, encode_f32_le(&[0.2, 0.2, 0.9, 0.6, f32::NAN, 0.9]));
     let params = LayoutProjectParams {
+        catalog_id: String::new(),
+        session: 0,
+        catalog_complete: true,
         layout_id: "dimensions".into(),
         item_ids: (10..16).collect(),
         facet_columns: vec![

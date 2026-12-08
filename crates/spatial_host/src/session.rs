@@ -55,6 +55,7 @@ enum Command {
     Media(Option<String>, String, Sender<Option<MediaTarget>>),
     Item(String, Sender<Option<ItemTarget>>),
     Action(Value),
+    Cancel(Sender<Result<()>>),
     Stop,
 }
 
@@ -149,7 +150,12 @@ impl Sessions {
     pub fn stream(&self, request: ProjectionRequest) -> Result<Stream> {
         require_panel(&request)?;
         let (tx, stream) = Stream::channel();
-        if let Some(id) = &request.session_id {
+        if request.force_reload {
+            if let Some(id) = &request.session_id {
+                self.cancel(id)?;
+            }
+            self.start(request, Startup::Stream(tx))?;
+        } else if let Some(id) = &request.session_id {
             let expiration = || SessionExpired(id.clone());
             let handle = self.handle(id)?;
             let (reply, response) = mpsc::channel();
@@ -162,6 +168,22 @@ impl Sessions {
             self.start(request, Startup::Stream(tx))?;
         }
         Ok(stream)
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<()> {
+        let handle = self.handle(id)?;
+        let (reply, response) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::Cancel(reply))
+            .map_err(|_| SessionExpired(id.into()))?;
+        wait_for_command(response, id, COMMAND_TIMEOUT)?;
+        self.manager
+            .sessions
+            .lock()
+            .map_err(|_| anyhow!("Session registry unavailable"))?
+            .remove(id);
+        Ok(())
     }
 
     fn start(&self, request: ProjectionRequest, startup: Startup) -> Result<()> {
@@ -365,6 +387,8 @@ struct Worker {
     activity_events: bool,
     gpu_yield_ack: bool,
     publication: Publication,
+    initial_complete: bool,
+    source_notices: BTreeMap<(usize, &'static str), Value>,
     submit_replies: BTreeMap<u64, Result<Option<Value>, String>>,
     settlement: bool,
     covers: VecDeque<(u64, BTreeMap<String, YieldCover>)>,
@@ -433,6 +457,8 @@ impl WorkerStart {
             activity_events,
             gpu_yield_ack,
             publication: Publication::new(now),
+            initial_complete: false,
+            source_notices: BTreeMap::new(),
             submit_replies: BTreeMap::new(),
             settlement,
             covers: VecDeque::new(),
@@ -484,6 +510,11 @@ impl WorkerStart {
             }
             match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
                 Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(Command::Cancel(reply)) => {
+                    drop(worker);
+                    let _ = reply.send(Ok(()));
+                    return Ok(());
+                }
                 Ok(command) => worker.command(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -509,7 +540,7 @@ impl Worker {
     fn command(&mut self, command: Command) {
         self.last_contact = Instant::now();
         match command {
-            Command::Stop => unreachable!(),
+            Command::Stop | Command::Cancel(_) => unreachable!(),
             Command::Attach(request, target, reply) => {
                 if !target.connected() {
                     return;
@@ -519,6 +550,7 @@ impl Worker {
                 self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
                 self.gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
                 self.attach(target);
+                self.source_notices.clear();
                 self.covers.clear();
                 self.activity_dirty = !self.activities.is_empty();
                 let result = self.publish(true);
@@ -635,6 +667,11 @@ impl Worker {
 
     fn publish(&mut self, force_baseline: bool) -> Result<()> {
         let now = Instant::now();
+        if !force_baseline {
+            self.publish_source_notices();
+        }
+        let settled = self.pipeline.initial_load_settled();
+        let completion_changed = !self.initial_complete && settled;
         let deferred = std::mem::take(&mut self.pipeline.deferred_rejections);
         let rejected = !deferred.is_empty();
         for rejection in deferred {
@@ -663,12 +700,15 @@ impl Worker {
             || self.publication.rejection != self.pipeline.rejection;
         if !handoff_pending
             && (force_baseline
+                || completion_changed
                 || submit_finished
                 || self
                     .publication
                     .due(now, count, self.pipeline.ingest_active()))
         {
-            let scene = self.pipeline.scene()?;
+            let mut scene = self.pipeline.scene()?;
+            self.initial_complete |= settled;
+            scene.complete = self.initial_complete;
             self.publication.record(now, count);
             self.publication.rejection = self.pipeline.rejection.clone();
             if let Some(value) = self.stream.publish(scene) {
@@ -681,11 +721,31 @@ impl Worker {
                 }
             }
         }
+        if force_baseline {
+            self.publish_source_notices();
+        }
         if self.activity_dirty {
             self.activity_dirty = false;
             self.publish_activity();
         }
         Ok(())
+    }
+
+    fn publish_source_notices(&mut self) {
+        let mut latest = BTreeMap::new();
+        let notices: Vec<_> = self
+            .pipeline
+            .source_notices
+            .iter()
+            .filter_map(|(&key, value)| {
+                latest.insert(key, value.clone());
+                (self.source_notices.get(&key) != Some(value)).then(|| value.clone())
+            })
+            .collect();
+        self.source_notices = latest;
+        for notice in notices {
+            self.send(notice);
+        }
     }
 
     fn publish_activity(&mut self) {
@@ -905,7 +965,7 @@ impl StreamState {
             "kind": "snapshot", "session_id": self.id, "stream_epoch": self.epoch,
             "coord_revision": self.coord_revision, "applied_submit_seq": scene.submit_seq,
             "view_key": scene.view_key, "roots": scene.roots, "panel": scene.panel.wire(),
-            "projection": scene.page, "complete": false,
+            "projection": scene.page, "complete": scene.complete,
         });
         if !self.rejections.is_empty() {
             value["submit_rejections"] = json!(self.rejections);
@@ -937,6 +997,7 @@ impl StreamState {
         let panel_changed = old.panel != new.panel;
         let score_changed = old.page.score_label != new.page.score_label;
         let seq_changed = old.submit_seq != new.submit_seq;
+        let completion_changed = old.complete != new.complete;
         let inferred_total = old.page.total.max(old.page.points.len()) - old.page.points.len()
             + new.page.points.len();
         let total_changed = old.page.total != new.page.total || inferred_total != new.page.total;
@@ -945,6 +1006,7 @@ impl StreamState {
             && !panel_changed
             && !score_changed
             && !seq_changed
+            && !completion_changed
             && !total_changed
             && !self.rejections_dirty
         {
@@ -957,6 +1019,9 @@ impl StreamState {
         });
         if self.rejections_dirty {
             event["submit_rejections"] = json!(self.rejections);
+        }
+        if completion_changed {
+            event["complete"] = json!(new.complete);
         }
         if total_changed {
             event["total"] = json!(new.page.total);
@@ -1017,6 +1082,7 @@ impl StreamTarget {
                     && match kind {
                         Some("activity") => true,
                         Some("action_state") => old["job_id"] == value["job_id"],
+                        Some("progress") => old["source"] == value["source"],
                         _ => false,
                     }
             }) {

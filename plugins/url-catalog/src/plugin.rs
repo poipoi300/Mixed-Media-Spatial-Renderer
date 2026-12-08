@@ -629,66 +629,85 @@ impl SourceHandler for UrlCatalogPlugin {
                 parsed.page_step,
                 &fetch_options,
                 &entry_cancel,
-                &mut |event| match event {
-                    FetchEvent::Item(item) => {
-                        if send_error.is_some() || cancel.is_cancelled() {
-                            entry_cancel.store(true, Ordering::Release);
-                            return;
-                        }
-                        if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
-                            reached_item_limit.store(true, Ordering::Release);
-                            entry_cancel.store(true, Ordering::Release);
-                            return;
-                        }
-                        let (source_item, handle_entry, item_record) = self.build_source_item(
-                            ingest_id,
-                            &alias,
-                            &cat_hash,
-                            &catalog_dir,
-                            &fetch_options,
-                            &item,
-                        );
-                        if !entry_seen_keys.insert(source_item.item_key.clone()) {
-                            return;
-                        }
-                        {
-                            let mut registry = self
-                                .inner
-                                .registry
-                                .write()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            registry.record(ingest_id, handle_entry, item_record);
-                        }
-                        pending_batch.push(source_item);
-                        entry_emitted += 1;
+                &mut |event| {
+                    if send_error.is_some() || cancel.is_cancelled() {
+                        entry_cancel.store(true, Ordering::Release);
+                        return;
+                    }
+                    match event {
+                        FetchEvent::Item(item) => {
+                            if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
+                                reached_item_limit.store(true, Ordering::Release);
+                                entry_cancel.store(true, Ordering::Release);
+                                return;
+                            }
+                            let (source_item, handle_entry, item_record) = self.build_source_item(
+                                ingest_id,
+                                &alias,
+                                &cat_hash,
+                                &catalog_dir,
+                                &fetch_options,
+                                &item,
+                            );
+                            if !entry_seen_keys.insert(source_item.item_key.clone()) {
+                                return;
+                            }
+                            {
+                                let mut registry = self
+                                    .inner
+                                    .registry
+                                    .write()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                registry.record(ingest_id, handle_entry, item_record);
+                            }
+                            pending_batch.push(source_item);
+                            entry_emitted += 1;
 
-                        if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
-                            reached_item_limit.store(true, Ordering::Release);
-                            entry_cancel.store(true, Ordering::Release);
-                        }
+                            if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
+                                reached_item_limit.store(true, Ordering::Release);
+                                entry_cancel.store(true, Ordering::Release);
+                            }
 
-                        if pending_batch.len() >= INGEST_BATCH_SIZE {
-                            let items = std::mem::take(&mut pending_batch);
-                            if let Err(error) = ctx.send_source_items(SourceItemsBatchParams {
+                            if pending_batch.len() >= INGEST_BATCH_SIZE {
+                                let items = std::mem::take(&mut pending_batch);
+                                if let Err(error) = ctx.send_source_items(SourceItemsBatchParams {
+                                    ingest_id,
+                                    seq,
+                                    items,
+                                    removals: Vec::new(),
+                                    progress_message: None,
+                                    warnings: Vec::new(),
+                                    complete: false,
+                                }) {
+                                    send_error = Some(error);
+                                    entry_cancel.store(true, Ordering::Release);
+                                } else {
+                                    seq += 1;
+                                }
+                            }
+                        }
+                        notice => {
+                            let (progress_message, warnings) = match notice {
+                                FetchEvent::Progress(message) => (Some(message), Vec::new()),
+                                FetchEvent::Warning(message) => (None, vec![message]),
+                                FetchEvent::Item(_) => unreachable!(),
+                            };
+                            let batch = SourceItemsBatchParams {
                                 ingest_id,
                                 seq,
-                                items,
+                                items: Vec::new(),
                                 removals: Vec::new(),
-                                progress_message: None,
+                                progress_message,
+                                warnings,
                                 complete: false,
-                            }) {
+                            };
+                            if let Err(error) = ctx.send_source_items(batch) {
                                 send_error = Some(error);
                                 entry_cancel.store(true, Ordering::Release);
                             } else {
                                 seq += 1;
                             }
                         }
-                    }
-                    FetchEvent::Progress(message) => {
-                        let _ = ctx.log("info", &message);
-                    }
-                    FetchEvent::Warning(message) => {
-                        let _ = ctx.log("warn", &message);
                     }
                 },
             );
@@ -738,6 +757,7 @@ impl SourceHandler for UrlCatalogPlugin {
                                 items,
                                 removals: Vec::new(),
                                 progress_message: None,
+                                warnings: Vec::new(),
                                 complete: false,
                             })?;
                             seq += 1;
@@ -771,6 +791,7 @@ impl SourceHandler for UrlCatalogPlugin {
             items: pending_batch,
             removals: Vec::new(),
             progress_message: None,
+            warnings: Vec::new(),
             complete: true,
         })?;
         Ok(())

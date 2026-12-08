@@ -12,11 +12,11 @@ pub use content::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
     ActionStateParams, ContentStamp, EnrichBatchItem, EnrichBatchParams, EnrichBatchResult,
     EnrichItemOutput, EnricherItemState, FacetColumn, FacetColumnHeader, FacetSchema, FacetValue,
-    FacetValueKind, LayoutPointOutput, LayoutProjectParams, LayoutProjectResult,
-    MediaDownloadParams, MediaFetchParams, MediaFetchResult, MediaResolveStreamParams,
-    PluginActivityNotice, PluginConfigureParams, PluginHealthResult, PluginHelloParams,
-    PluginHelloResult, Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy,
-    SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
+    FacetValueKind, LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore,
+    LayoutScores, MediaDownloadParams, MediaFetchParams, MediaFetchResult,
+    MediaResolveStreamParams, PluginActivityNotice, PluginConfigureParams, PluginHealthResult,
+    PluginHelloParams, PluginHelloResult, Representation, RepresentationAccess, RepresentationRole,
+    ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
     SourceValidateResult, PROTOCOL_VERSION,
 };
 pub use framing::{

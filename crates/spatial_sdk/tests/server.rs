@@ -334,6 +334,7 @@ mod unix {
                     items: Vec::new(),
                     removals: Vec::new(),
                     progress_message: None,
+                    warnings: Vec::new(),
                     complete: seq == 1,
                 })?;
             }

@@ -596,6 +596,7 @@ impl Catalog {
             coordinate_labels: layout.coordinate_labels.clone(),
             web,
             score: highlight.and_then(|channel| item.score(channel)),
+            score_detail: None,
             status: source.status,
             mutable_position: layout.mutable_position,
             media_rev: item.media_rev,

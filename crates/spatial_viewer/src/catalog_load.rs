@@ -493,7 +493,7 @@ pub(crate) fn handle_start_menu_requests(
 
     if start_menu.take_stop_load_request() && start_menu.loading {
         if let Some(session) = session.as_deref_mut() {
-            session.stop();
+            session.stop_loading(&scene.client);
         }
         catalog_load_task.stop();
         catalog_load_task.sources_to_remember = None;
@@ -548,10 +548,11 @@ pub(crate) fn handle_start_menu_requests(
     // so reloading a catalog keeps the view the user set up; unapplied
     // edits stay drafts.
     let submitted_values = controls.submitted_values();
-    let request = scene
+    let mut request = scene
         .projection_request()
         .with_sources(start_menu.sources.clone())
         .with_controls(submitted_values.clone(), None);
+    request.force_reload = !automatic;
     if let Some(session) = session.as_deref_mut() {
         session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
         start_menu.loading = true;
@@ -610,8 +611,9 @@ pub(crate) fn handle_start_menu_requests(
                 },
                 &input.with_arrangement(&arrangement.lock().expect("manual arrangement lock")),
             ),
-            CatalogStreamEvent::Error { message } => sender.send(Err(message)).is_ok(),
-            CatalogStreamEvent::Progress { message } => {
+            CatalogStreamEvent::Error { message, .. } => sender.send(Err(message)).is_ok(),
+            CatalogStreamEvent::Progress { message, .. }
+            | CatalogStreamEvent::Warning { message, .. } => {
                 stream.report_progress(message);
                 true
             }
@@ -1748,6 +1750,7 @@ pub(crate) mod tests {
                 caps: Vec::new(),
                 face_path: None,
                 face_label: None,
+                score_detail: None,
             })
             .collect();
         projection.total = points.len();

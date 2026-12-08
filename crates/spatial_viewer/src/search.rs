@@ -217,6 +217,7 @@ mod tests {
             caps: Vec::new(),
             face_path: None,
             face_label: None,
+            score_detail: None,
         };
         let projection = ProjectionPage {
             points: vec![

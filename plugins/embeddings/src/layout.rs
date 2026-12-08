@@ -1,11 +1,12 @@
-use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use spatial_pca::{LayoutSpaceId, PcaFrame};
 use spatial_plugin_protocol::{
-    LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, ScoreAxisPolicy,
+    LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore, LayoutScores,
+    ScoreAxisPolicy,
 };
 use spatial_sdk::api::{PanelLayoutHint, ProjectionPoint, StatLine};
 use spatial_sdk::{AttachmentMap, CancelToken, LayoutHandler, PluginContext, Result};
@@ -16,17 +17,26 @@ use crate::{Embeddings, Runtime};
 
 const CUBE_EXTENT: f64 = 12.0;
 const DEFAULT_LIMIT: usize = 1024;
+const PCA_BOOTSTRAP: usize = 64;
+const CACHED_BASES: usize = 8;
 
 type Cohort = Vec<(u64, Arc<Vector>)>;
 
 #[derive(Default)]
 pub(crate) struct LayoutState {
-    epoch: u64,
-    primary_space: Option<Space>,
-    fits: BTreeMap<Space, Arc<Fitted>>,
+    next_basis: u64,
+    fits: VecDeque<Baseline>,
+}
+
+struct Baseline {
+    catalog: String,
+    space: Space,
+    primary: bool,
+    fit: Arc<Fitted>,
 }
 
 struct Fitted {
+    id: u64,
     frame: PcaFrame,
     cohort: Vec<Arc<Vector>>,
 }
@@ -53,11 +63,20 @@ fn project(
     let request = runtime.layout_request.fetch_add(1, Ordering::Relaxed) + 1;
     let mut unmapped = BTreeMap::new();
     let mut groups = BTreeMap::<Space, Cohort>::new();
+    #[cfg(unix)]
+    let mut search_paths = BTreeMap::new();
     {
         let store = runtime.store.lock().unwrap();
         for id in &params.item_ids {
             let item = store.items.get(id);
-            if let Some(vector) = item.and_then(|item| item.vector.as_ref()) {
+            if let Some((item, vector)) = item.and_then(|item| Some((item, item.vector.as_ref()?)))
+            {
+                #[cfg(unix)]
+                if let Some(path) = &item.search_path {
+                    search_paths.insert(*id, (path.clone(), item.request_id));
+                }
+                #[cfg(not(unix))]
+                let _ = item;
                 groups
                     .entry(vector.space.clone())
                     .or_default()
@@ -77,8 +96,16 @@ fn project(
 
     let provisional = Controls::read(&params.control_values, None);
     let place = provisional.search_mode == SearchMode::Place && !provisional.query.is_empty();
-    let texts = provisional.text_prompts(&params.control_values, place);
-    let query_token = runtime.layout_query.lock().unwrap().begin(request, &texts);
+    let axis_texts = provisional.text_axis_prompts(&params.control_values, place);
+    let mut texts = axis_texts.clone();
+    if !provisional.query.is_empty() && !texts.contains(&provisional.query) {
+        texts.push(provisional.query.clone());
+    }
+    let query_token = runtime
+        .layout_query
+        .lock()
+        .unwrap()
+        .begin(params.session, request, &texts);
     let mut embeddings = BTreeMap::new();
     let mut text_error = None;
     if !texts.is_empty() {
@@ -92,18 +119,25 @@ fn project(
         }
     }
     let refit = matches!(params.activated.as_deref(), Some("refit" | "refit_pca"));
-    let text_space = embeddings.values().next().map(|vector| &vector.space);
-    let (selected_space, fit, epoch) = {
+    let preferred_space = (provisional.search_mode != SearchMode::Highlight)
+        .then(|| embeddings.get(&provisional.query))
+        .flatten()
+        .or_else(|| axis_texts.iter().find_map(|text| embeddings.get(text)))
+        .map(|vector| &vector.space);
+    let (selected_space, fit) = {
         let mut layout = lock_cancellable(&runtime.layout, || {
             cancel.check()?;
             query_token.check()
         })?;
-        layout.select(&groups, text_space, refit, cancel, &query_token)?
+        layout.select(&params, &groups, preferred_space, refit, || {
+            cancel.check()?;
+            query_token.check()
+        })?
     };
     let frame = fit.as_ref().map(|fit| &fit.frame);
     let controls = Controls::read(&params.control_values, frame);
     let mut result = LayoutProjectResult {
-        frame_id: frame_id(epoch, &controls, &params.control_values),
+        frame_id: frame_id(&params, fit.as_deref(), &controls),
         score_axis: ScoreAxisPolicy::ZOverride,
         layout_hint: PanelLayoutHint::Wide,
         error: controls.error.clone(),
@@ -127,39 +161,136 @@ fn project(
             );
         }
     }
-    let lookup = |text: &str| embeddings.get(text).map(Arc::as_ref);
-    let query =
-        lookup(&controls.query).filter(|query| Some(&query.space) == selected_space.as_ref());
-    let axes = ProjectionAxes::new(&controls, frame, &lookup, place && query.is_some());
-
-    let mut matches = Vec::new();
-    if let Some(query) = query {
-        matches = rank_matches(&cohort, query, controls.threshold, || {
-            cancel.check()?;
-            query_token.check()
-        })?;
-        matches.truncate(controls.top_k);
-    }
-
-    let selected = if query.is_some() && controls.search_mode == SearchMode::Filter {
-        let matched: BTreeSet<_> = matches.iter().map(|&(index, _)| index).collect();
-        for (index, (id, vector)) in cohort.iter().enumerate() {
-            if !matched.contains(&index) {
-                let below = query
-                    .and_then(|query| vector.cosine(query))
-                    .is_some_and(|cosine| similarity(cosine) < controls.threshold);
-                unmapped.insert(
-                    *id,
-                    if below {
-                        "Below similarity threshold"
-                    } else {
-                        "Outside top matches"
+    let lookup = |text: &str| {
+        embeddings
+            .get(text)
+            .map(Arc::as_ref)
+            .filter(|vector| Some(&vector.space) == selected_space.as_ref())
+    };
+    let query = lookup(&controls.query);
+    let mut native_scores = BTreeMap::new();
+    let mut native_available = false;
+    #[cfg(unix)]
+    if !controls.query.is_empty() && !cohort.is_empty() {
+        let paths: Vec<_> = cohort
+            .iter()
+            .filter_map(|(id, _)| search_paths.get(id).map(|(path, _)| path.clone()))
+            .collect();
+        let revision = cohort
+            .iter()
+            .filter_map(|(id, _)| search_paths.get(id))
+            .map(|(_, rev)| *rev)
+            .max()
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            let scope = crate::client::Scope {
+                cancel,
+                superseded: Some(&query_token),
+            };
+            match runtime
+                .daemon
+                .search(ctx, &scope, &controls.query, &paths, revision)
+            {
+                Ok(native) => {
+                    for (id, vector) in &cohort {
+                        let Some((path, _)) = search_paths.get(id) else {
+                            continue;
+                        };
+                        let hit = native.hits.get(&path.path).filter(|hit| {
+                            hit.space_id
+                                .as_ref()
+                                .is_none_or(|space| space == &vector.space.id)
+                                && hit.sha256.as_ref().is_none_or(|sha| {
+                                    vector.sha256.as_ref().is_none_or(|digest| digest == sha)
+                                })
+                        });
+                        if let Some(hit) = hit {
+                            native_scores.insert(
+                                *id,
+                                Some(LayoutScore {
+                                    score: hit.score,
+                                    detail: Some(hit.detail()),
+                                }),
+                            );
+                        } else if path
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| native.roots.contains(root))
+                        {
+                            native_scores.insert(*id, None);
+                        }
                     }
-                    .into(),
-                );
+                    native_available = !native_scores.is_empty();
+                }
+                Err(error) => {
+                    scope.check()?;
+                    result.stats.push(StatLine {
+                        label: "Native search".into(),
+                        value: error.to_string(),
+                    });
+                }
             }
         }
-        matches.iter().map(|&(index, _)| index).collect()
+    }
+    #[cfg(not(unix))]
+    let _ = (&mut native_scores, &mut native_available);
+
+    let search_available = query.is_some() || native_available;
+    let matches = rank_matches(
+        &cohort,
+        controls.threshold,
+        controls.top_k,
+        |id, vector| {
+            native_scores.get(&id).cloned().unwrap_or_else(|| {
+                query.and_then(|query| {
+                    vector.cosine(query).map(|cosine| LayoutScore {
+                        score: similarity(cosine),
+                        detail: None,
+                    })
+                })
+            })
+        },
+        || {
+            cancel.check()?;
+            query_token.check()
+        },
+    )?;
+    let placed_search = place && search_available;
+    let filter = controls.search_mode == SearchMode::Filter && search_available;
+    let scores: BTreeMap<_, _> = matches
+        .iter()
+        .map(|(index, score)| (cohort[*index].0, score.clone()))
+        .collect();
+    if filter {
+        result.excluded_ids.extend(
+            params
+                .item_ids
+                .iter()
+                .copied()
+                .filter(|id| !scores.contains_key(id)),
+        );
+        unmapped.retain(|id, _| !result.excluded_ids.contains(id));
+    }
+    let axes = ProjectionAxes::new(&controls, frame, &lookup, placed_search);
+    let can_project = frame.is_some() || controls.mode == Mode::Text || placed_search;
+    let selected = if !can_project {
+        unmapped.extend(
+            cohort
+                .iter()
+                .filter(|(id, _)| !result.excluded_ids.contains(id))
+                .map(|(id, _)| (*id, "Waiting for the PCA basis".to_owned())),
+        );
+        Vec::new()
+    } else if filter || placed_search {
+        if placed_search {
+            unmapped.extend(
+                cohort
+                    .iter()
+                    .filter(|(id, _)| !scores.contains_key(id))
+                    .map(|(id, _)| (*id, "Outside search matches".to_owned())),
+            );
+        }
+        matches.iter().map(|(index, _)| *index).collect()
     } else {
         (0..cohort.len()).collect::<Vec<_>>()
     };
@@ -173,10 +304,10 @@ fn project(
     } else {
         [0.0; 3]
     };
-    let displayed_query = query.filter(|_| place);
+    let displayed_query = query.filter(|_| placed_search);
     let mut labels = axes.labels.clone();
     let mut poles = axes.poles.clone();
-    if displayed_query.is_some() {
+    if placed_search {
         labels[2] = Some(format!("Similarity to «{}»", controls.query));
         poles[2] = None;
     }
@@ -207,15 +338,15 @@ fn project(
         query_token.check()?;
         let (id, vector) = &cohort[index];
         let mut position = axes.position(vector, extent)?;
-        if let Some(cosine) = displayed_query.and_then(|query| vector.cosine(query)) {
-            position[2] = CUBE_EXTENT * controls.scale * f64::from(cosine);
+        if placed_search {
+            position[2] = CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
         }
         points.push(LayoutPointOutput {
             item_id: *id,
             position: position.map(|coord| coord as f32),
             group: None,
             coordinate_labels: coordinate_labels(position, &labels),
-            mutable_position: true,
+            mutable_position: placed_search || frame.is_none(),
         });
     }
 
@@ -225,7 +356,18 @@ fn project(
         label: "shown".into(),
         value: format!("{shown} / {total}"),
     });
-    result.sections = controls.sections(frame, matches.len());
+    let best_hit = matches
+        .iter()
+        .find_map(|(_, score)| score.detail.as_deref());
+    result.sections = controls.sections(frame, matches.len(), best_hit);
+    if !controls.query.is_empty() {
+        result.scores = Some(LayoutScores {
+            label: format!("Similarity to «{}»", controls.query),
+            values: scores,
+            places: placed_search,
+            filters: filter,
+        });
+    }
     result.points = points;
     result.axis_labels = labels;
     result.axis_pole_labels = poles.iter().any(Option::is_some).then_some(poles);
@@ -258,55 +400,104 @@ fn text_embeddings(
     }
 }
 
-type SelectedFrame = (Option<Space>, Option<Arc<Fitted>>, u64);
+type SelectedFrame = (Option<Space>, Option<Arc<Fitted>>);
 
 impl LayoutState {
     fn select(
         &mut self,
+        params: &LayoutProjectParams,
         groups: &BTreeMap<Space, Cohort>,
-        text_space: Option<&Space>,
+        preferred_space: Option<&Space>,
         refit: bool,
-        cancel: &CancelToken,
-        query: &CancelToken,
+        check: impl Fn() -> Result<()>,
     ) -> Result<SelectedFrame> {
-        let largest = || {
-            groups
-                .iter()
-                .max_by(|(space, cohort), (other, other_cohort)| {
-                    cohort
-                        .len()
-                        .cmp(&other_cohort.len())
-                        .then_with(|| other.cmp(space))
-                })
-                .map(|(space, _)| space.clone())
-        };
-        let default = if self.primary_space.is_none() || (refit && text_space.is_none()) {
-            largest().or_else(|| self.primary_space.clone())
+        let catalog = &params.catalog_id;
+        let largest = groups
+            .iter()
+            .max_by(|(space, cohort), (other, other_cohort)| {
+                cohort
+                    .len()
+                    .cmp(&other_cohort.len())
+                    .then_with(|| other.cmp(space))
+            })
+            .map(|(space, _)| space);
+        let cached_primary = self.fits.iter().find(|basis| {
+            basis.catalog == *catalog
+                && basis.primary
+                && (!params.catalog_complete
+                    || groups.is_empty()
+                    || groups.contains_key(&basis.space))
+        });
+        let primary = if refit && preferred_space.is_none() {
+            largest.or_else(|| cached_primary.map(|basis| &basis.space))
         } else {
-            self.primary_space.clone()
+            cached_primary.map(|basis| &basis.space).or(largest)
         };
-        let selected = text_space.cloned().or_else(|| default.clone());
-        let Some(space) = &selected else {
-            return Ok((None, None, self.epoch));
+        let Some(space) = preferred_space.or(primary).cloned() else {
+            return Ok((None, None));
         };
-        if let Some(cohort) = groups.get(space) {
-            if refit || (!self.fits.contains_key(space) && cohort.len() >= 2) {
-                let fitted = Fitted::fit(space, cohort)?;
-                cancel.check()?;
-                query.check()?;
-                self.fits.insert(space.clone(), Arc::new(fitted));
-                if refit {
-                    self.epoch += 1;
+        let is_primary = Some(&space) == primary;
+        let index = self
+            .fits
+            .iter()
+            .position(|basis| basis.catalog == *catalog && basis.space == space);
+        let cohort = groups.get(&space);
+        let can_fit = cohort.is_some_and(|items| {
+            items.len() >= 2
+                && (params.catalog_complete
+                    || items.len() >= PCA_BOOTSTRAP
+                    || (refit && index.is_some()))
+        });
+        if can_fit && (index.is_none() || refit) {
+            check()?;
+            self.next_basis += 1;
+            let fit = Arc::new(Fitted::fit(self.next_basis, &space, cohort.unwrap())?);
+            check()?;
+            if let Some(index) = index {
+                self.fits.remove(index);
+            } else if self.fits.len() == CACHED_BASES {
+                self.fits.pop_front();
+            }
+            if is_primary {
+                for basis in self
+                    .fits
+                    .iter_mut()
+                    .filter(|basis| basis.catalog == *catalog)
+                {
+                    basis.primary = false;
                 }
             }
+            self.fits.push_back(Baseline {
+                catalog: catalog.clone(),
+                space: space.clone(),
+                primary: is_primary,
+                fit: Arc::clone(&fit),
+            });
+            return Ok((Some(space), Some(fit)));
         }
-        self.primary_space = default;
-        Ok((selected.clone(), self.fits.get(space).cloned(), self.epoch))
+
+        let fit = index.map(|index| {
+            let mut basis = self.fits.remove(index).expect("cached PCA basis");
+            if is_primary {
+                for other in self
+                    .fits
+                    .iter_mut()
+                    .filter(|other| other.catalog == *catalog)
+                {
+                    other.primary = false;
+                }
+                basis.primary = true;
+            }
+            let fit = Arc::clone(&basis.fit);
+            self.fits.push_back(basis);
+            fit
+        });
+        Ok((Some(space), fit))
     }
 }
 
 impl Fitted {
-    fn fit(space: &Space, items: &Cohort) -> Result<Self> {
+    fn fit(id: u64, space: &Space, items: &Cohort) -> Result<Self> {
         let vectors: Vec<_> = items
             .iter()
             .map(|(_, vector)| vector.values.as_slice())
@@ -319,15 +510,34 @@ impl Fitted {
             &vectors,
         )?;
         let cohort = items.iter().map(|(_, vector)| Arc::clone(vector)).collect();
-        Ok(Self { frame, cohort })
+        Ok(Self { id, frame, cohort })
     }
 }
 
-fn frame_id(epoch: u64, controls: &Controls, values: &spatial_sdk::api::ControlValues) -> String {
+fn frame_id(params: &LayoutProjectParams, fit: Option<&Fitted>, controls: &Controls) -> String {
     let mut hash = DefaultHasher::new();
+    params.catalog_id.hash(&mut hash);
     controls.mode.hash(&mut hash);
-    controls.projection_values(values).hash(&mut hash);
-    format!("embeddings-{epoch}-{:016x}", hash.finish())
+    if let Some(fit) = fit {
+        fit.frame.layout_space_id.model_id.hash(&mut hash);
+        fit.frame.scale.to_bits().hash(&mut hash);
+        for value in fit
+            .frame
+            .mean
+            .iter()
+            .chain(fit.frame.components.iter().flatten())
+        {
+            value.to_bits().hash(&mut hash);
+        }
+    }
+    controls
+        .projection_values(&params.control_values)
+        .hash(&mut hash);
+    format!(
+        "embeddings-{}-{:016x}",
+        fit.map_or(0, |fit| fit.id),
+        hash.finish()
+    )
 }
 
 struct ProjectionAxes<'a> {
@@ -459,27 +669,26 @@ impl<'a> ProjectionAxes<'a> {
 
 fn rank_matches(
     cohort: &Cohort,
-    query: &Vector,
     threshold: f32,
+    top_k: usize,
+    score: impl Fn(u64, &Vector) -> Option<LayoutScore>,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<(usize, f32)>> {
+) -> Result<Vec<(usize, LayoutScore)>> {
     let mut matches = Vec::new();
-    for (index, (_, vector)) in cohort.iter().enumerate() {
+    for (index, (id, vector)) in cohort.iter().enumerate() {
         if index % 64 == 0 {
             check()?;
         }
-        if let Some(score) = vector
-            .cosine(query)
-            .map(similarity)
-            .filter(|score| *score >= threshold)
-        {
+        if let Some(score) = score(*id, vector).filter(|score| score.score >= threshold) {
             matches.push((index, score));
         }
     }
     matches.sort_unstable_by(|(ia, a), (ib, b)| {
-        b.total_cmp(a)
+        b.score
+            .total_cmp(&a.score)
             .then_with(|| cohort[*ia].0.cmp(&cohort[*ib].0))
     });
+    matches.truncate(top_k);
     check()?;
     Ok(matches)
 }
@@ -514,6 +723,7 @@ fn marker(position: [f64; 3], labels: &[Option<String>; 3]) -> ProjectionPoint {
         caps: Vec::new(),
         face_path: None,
         face_label: None,
+        score_detail: None,
     }
 }
 
@@ -522,6 +732,112 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    fn catalog(id: &str, complete: bool) -> LayoutProjectParams {
+        serde_json::from_value(serde_json::json!({
+            "layout_id": "embeddings", "catalog_id": id, "catalog_complete": complete,
+            "item_ids": [], "offset": 0, "limit": 100
+        }))
+        .unwrap()
+    }
+
+    fn group(name: &str, count: usize) -> (Space, Cohort) {
+        let space = Space {
+            id: name.into(),
+            dim: 2,
+        };
+        let items = (0..count)
+            .map(|i| {
+                let angle = i as f32 * 0.1;
+                let vector =
+                    Vector::normalized(space.clone(), vec![angle.cos(), angle.sin()], None)
+                        .unwrap();
+                (i as u64, Arc::new(vector))
+            })
+            .collect();
+        (space, items)
+    }
+
+    #[test]
+    fn pca_bootstraps_at_64_or_when_a_small_catalog_settles() {
+        let mut state = LayoutState::default();
+        let mut params = catalog("paths", false);
+        let mut groups = BTreeMap::from([group("visual", 63)]);
+        assert!(state
+            .select(&params, &groups, None, false, || Ok(()))
+            .unwrap()
+            .1
+            .is_none());
+
+        groups.extend([group("visual", 64)]);
+        let frozen = state
+            .select(&params, &groups, None, false, || Ok(()))
+            .unwrap()
+            .1
+            .unwrap();
+        groups.extend([group("visual", 80)]);
+        let grown = state
+            .select(&params, &groups, None, false, || Ok(()))
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(Arc::ptr_eq(&grown, &frozen));
+        assert_eq!(frozen.cohort.len(), 64);
+
+        params = catalog("small", true);
+        groups = BTreeMap::from([group("visual", 1)]);
+        assert!(state
+            .select(&params, &groups, None, false, || Ok(()))
+            .unwrap()
+            .1
+            .is_none());
+        groups.extend([group("visual", 3)]);
+        let small = state
+            .select(&params, &groups, None, false, || Ok(()))
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(small.cohort.len(), 3);
+    }
+
+    #[test]
+    fn catalogs_choose_their_own_space_and_evict_the_least_recent_basis() {
+        let mut state = LayoutState::default();
+        let visual = BTreeMap::from([group("visual", 3)]);
+        let audio = BTreeMap::from([group("audio", 4)]);
+        let separate = |state: &mut LayoutState, id: &str, groups: &BTreeMap<Space, Cohort>| {
+            state
+                .select(&catalog(id, true), groups, None, false, || Ok(()))
+                .unwrap()
+        };
+        let (image_space, image_fit) = separate(&mut state, "images", &visual);
+        let (audio_space, audio_fit) = separate(&mut state, "audio", &audio);
+        assert_eq!(image_space.unwrap().id, "visual");
+        assert_eq!(audio_space.unwrap().id, "audio");
+        let image_fit = image_fit.unwrap();
+        let audio_fit = audio_fit.unwrap();
+        let params = catalog("audio", true);
+        let controls = Controls::read(&params.control_values, None);
+        assert_ne!(
+            frame_id(&params, Some(&image_fit), &controls),
+            frame_id(&params, Some(&audio_fit), &controls)
+        );
+        for i in 2..CACHED_BASES {
+            separate(&mut state, &i.to_string(), &visual);
+        }
+        assert!(Arc::ptr_eq(
+            &separate(&mut state, "images", &visual).1.unwrap(),
+            &image_fit
+        ));
+        separate(&mut state, "ninth", &visual);
+        assert_eq!(state.fits.len(), CACHED_BASES);
+        assert!(state.fits.iter().all(|basis| basis.catalog != "audio"));
+        let new_fit = separate(&mut state, "audio", &audio).1.unwrap();
+        assert_ne!(
+            frame_id(&params, Some(&new_fit), &controls),
+            frame_id(&params, Some(&audio_fit), &controls)
+        );
+    }
 
     #[test]
     fn ranks_10k_text_matches_at_1152_dimensions() {
@@ -549,12 +865,26 @@ mod tests {
             })
             .collect();
         let start = Instant::now();
-        let matches = rank_matches(&cohort, &query, 0.0, || Ok(())).unwrap();
+        let matches = rank_matches(
+            &cohort,
+            0.0,
+            COUNT,
+            |_, vector| {
+                vector.cosine(&query).map(|cosine| LayoutScore {
+                    score: similarity(cosine),
+                    detail: None,
+                })
+            },
+            || Ok(()),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
         assert_eq!(matches.len(), COUNT);
         assert_eq!(matches[0].0, 123);
-        assert!((matches[0].1 - 1.0).abs() < 1e-6);
-        assert!(matches.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+        assert!((matches[0].1.score - 1.0).abs() < 1e-6);
+        assert!(matches
+            .windows(2)
+            .all(|pair| pair[0].1.score >= pair[1].1.score));
         println!(
             "10,000 × 1,152 cosine scores and ranking: {:.3} ms",
             elapsed.as_secs_f64() * 1000.0

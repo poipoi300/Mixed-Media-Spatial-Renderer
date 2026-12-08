@@ -220,10 +220,15 @@ fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
     let mut catalog = Catalog::default();
     catalog.roots.push(root.path().canonicalize().unwrap());
     let scan = |catalog: &mut Catalog| {
-        core_builtin::walk_local(root.path(), &BTreeSet::new(), |item| {
-            catalog.upsert(&owner, item);
-            true
-        });
+        core_builtin::walk_local(
+            root.path(),
+            &BTreeSet::new(),
+            || false,
+            |item| {
+                catalog.upsert(&owner, item);
+                true
+            },
+        );
     };
     for name in ["z.png", "a.png", "t.png"] {
         fs::write(root.path().join(name), b"image").unwrap();

@@ -69,6 +69,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITY_SESSION_VIEWPORT: &str = "session_viewport";
+pub const CAPABILITY_SESSION_LOAD_CONTROL: &str = "session_load_control";
 pub const CAPABILITY_ROOTLESS: &str = "rootless";
 pub const CAPABILITY_POINT_KEYS: &str = "point_keys";
 pub const CAPABILITY_DELTA_STREAM: &str = "delta_stream";
@@ -159,6 +160,9 @@ pub struct ProjectionPoint {
     pub web: Option<WebMedia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
+    /// The matching source within the item, when supplied by a search layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_detail: Option<String>,
     #[serde(default, skip_serializing_if = "PointStatus::is_ready")]
     pub status: PointStatus,
     /// The server can update this point's position within a coordinate revision.
@@ -354,6 +358,9 @@ pub struct ProjectionRequest {
     pub client_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Re-ingest the requested sources, replacing the named session if supplied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_reload: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stream_epoch: u64,
     /// With `submit_seq`: this submission's number, increasing per client for
@@ -572,6 +579,9 @@ pub enum CatalogStreamEvent {
         removals: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<usize>,
+        /// Initial load has settled. Omitted for ordinary live updates.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        complete: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         panel: Option<ControlPanel>,
         /// Leave unchanged when omitted, clear on null, and replace on a string.
@@ -613,11 +623,23 @@ pub enum CatalogStreamEvent {
     },
     Error {
         message: String,
+        /// Present when an individual source failed permanently. Other sources can continue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
-    /// What the server is doing before it has anything to show, such as
-    /// fetching a URL catalog's pages. Informational only.
-    Progress {
+    Warning {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// Initial source work can report progress alongside partial scenes.
+    Progress {
+        #[serde(alias = "progress_message")]
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<usize>,
     },
     /// Live update for a long-running billboard or world action job.
     ActionState {
@@ -760,8 +782,11 @@ impl SpatialApiClient {
                 .map_err(|error| format!("Invalid catalog stream event: {error}"))?;
             let terminal = matches!(
                 &event,
-                CatalogStreamEvent::Snapshot { complete: true, .. }
-                    | CatalogStreamEvent::Error { .. }
+                CatalogStreamEvent::Snapshot {
+                    complete: true,
+                    session_id: None,
+                    ..
+                } | CatalogStreamEvent::Error { source: None, .. }
                     | CatalogStreamEvent::SessionExpired { .. }
             );
             if !receive(event) || terminal {
@@ -830,6 +855,16 @@ impl SpatialApiClient {
             },
             None => SessionSubmitReply::Accepted,
         })
+    }
+
+    /// Cancels work and closes an active catalog session.
+    pub fn cancel_catalog(&self, session_id: &str) -> Result<(), String> {
+        self.post(
+            "/catalog/cancel",
+            &serde_json::json!({"session_id": session_id}),
+            Duration::from_secs(6),
+        )?;
+        Ok(())
     }
 
     /// Reports the viewer's camera and GPU yield state to a session server.

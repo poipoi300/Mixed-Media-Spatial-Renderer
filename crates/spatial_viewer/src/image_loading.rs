@@ -15,7 +15,7 @@ use bevy::{math::primitives::Rectangle, prelude::*};
 use spatial_geometry::normalized_or;
 use spatial_viewer_ui::{
     BillboardCacheChurn, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, NavigationSettings, PauseMenuState,
+    BillboardStats, NavigationSettings, PauseMenuState, PauseScreen, StartMenuState,
 };
 
 use spatial_api::PointStatus;
@@ -1088,12 +1088,19 @@ pub(crate) fn update_decode_budget(
     );
 }
 
+fn billboard_work_paused(menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
+    menu.paused
+        && !(menu.screen == PauseScreen::CatalogOptions
+            && catalog.is_some_and(|catalog| catalog.loading))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn schedule_image_loads(
     mut commands: Commands,
     mut state: ResMut<ImageLoadingState>,
     controls: Res<BillboardControls>,
     pause_menu: Res<PauseMenuState>,
+    catalog: Option<Res<StartMenuState>>,
     navigation: Res<NavigationSettings>,
     view_bounds: Res<ViewBounds>,
     texture_encoding: Res<BillboardTextureEncoding>,
@@ -1104,14 +1111,15 @@ pub fn schedule_image_loads(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cloud: ResMut<PointCloud>,
 ) {
-    if pause_menu.paused && state.effective_budget_override.is_none() {
+    let paused = billboard_work_paused(&pause_menu, catalog.as_deref());
+    if paused && state.effective_budget_override.is_none() {
         return;
     }
     state.texture_format = texture_encoding.format;
     state.texture_budget_bytes = state
         .effective_budget_override
         .unwrap_or_else(|| controls.texture_budget_bytes());
-    if pause_menu.paused
+    if paused
         && !state.uploads_paused()
         && !(state.effective_budget_override.is_some() && state.cache_over_limit())
     {
@@ -1134,7 +1142,7 @@ pub fn schedule_image_loads(
         valuation,
     );
 
-    if pause_menu.paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
+    if paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
         return;
     }
 
@@ -1280,6 +1288,7 @@ pub fn receive_image_loads(
     mut commands: Commands,
     mut state: ResMut<ImageLoadingState>,
     pause_menu: Res<PauseMenuState>,
+    catalog: Option<Res<StartMenuState>>,
     billboard_mesh: Res<BillboardMesh>,
     billboard_world_size: Res<BillboardWorldSize>,
     navigation: Res<NavigationSettings>,
@@ -1298,7 +1307,7 @@ pub fn receive_image_loads(
         }
         return;
     }
-    if pause_menu.paused {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         return;
     }
 
@@ -1649,12 +1658,13 @@ pub fn face_billboards_to_camera(
     settings: Res<BillboardFacingSettings>,
     navigation: Res<NavigationSettings>,
     pause_menu: Res<PauseMenuState>,
+    catalog: Option<Res<StartMenuState>>,
     mut stats: ResMut<BillboardStats>,
     camera_query: Query<&Transform, (With<FlyCamera>, Without<MediaBillboard>)>,
     mut billboard_query: Query<(&mut Transform, Ref<MediaBillboard>)>,
     mut last_snapshot: Local<Option<BillboardFacingSnapshot>>,
 ) {
-    if pause_menu.paused {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         stats.orientation_updated = 0;
         stats.orientation_checked = 0;
         stats.orientation_skipped = billboard_query.iter().len();
@@ -3774,7 +3784,19 @@ mod tests {
     ) -> ImageLoadingState {
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
+        let mut app = scheduler_app(state, budget_mib, decode_slots, pause_menu);
+        app.update();
+        app.world_mut()
+            .remove_resource::<ImageLoadingState>()
+            .expect("the loading state outlives the pass")
+    }
 
+    fn scheduler_app(
+        state: ImageLoadingState,
+        budget_mib: u32,
+        decode_slots: usize,
+        pause_menu: PauseMenuState,
+    ) -> App {
         let mut app = App::new();
         app.insert_resource(state)
             .insert_resource(BillboardControls::new(budget_mib, 1024))
@@ -3790,10 +3812,50 @@ mod tests {
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<PointCloud>()
             .add_systems(Update, schedule_image_loads);
+        app
+    }
+
+    #[test]
+    fn catalog_loading_schedules_progressive_billboards_behind_the_menu() {
+        let state = ImageLoadingState::new(
+            vec![sized_point(1, Vec3::Z, 256)],
+            256 * 1024 * 1024,
+            1,
+            1024,
+        );
+        let menu = PauseMenuState {
+            paused: true,
+            screen: PauseScreen::CatalogOptions,
+            ..default()
+        };
+        let mut app = scheduler_app(state, 256, 1, menu);
+        app.init_resource::<StartMenuState>();
         app.update();
-        app.world_mut()
-            .remove_resource::<ImageLoadingState>()
-            .expect("the loading state outlives the pass")
+        assert_eq!(
+            app.world()
+                .resource::<ImageLoadingState>()
+                .in_flight_count(),
+            0
+        );
+
+        app.world_mut().resource_mut::<StartMenuState>().loading = true;
+        app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::Settings;
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<ImageLoadingState>()
+                .in_flight_count(),
+            0
+        );
+
+        app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::CatalogOptions;
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<ImageLoadingState>()
+                .in_flight_count(),
+            1
+        );
     }
 
     fn resident_record(point: BillboardPoint) -> LoadedBillboardRecord {
@@ -3898,6 +3960,7 @@ mod tests {
                 caps: Vec::new(),
                 face_path: None,
                 face_label: None,
+                score_detail: None,
             })
             .expect("tile")
             .kind,

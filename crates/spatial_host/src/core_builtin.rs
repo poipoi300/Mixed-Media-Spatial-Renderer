@@ -124,12 +124,14 @@ pub fn source_item(path: &Path, extra_extensions: &BTreeSet<String>) -> Option<S
 pub fn walk_local(
     root: &Path,
     extensions: &BTreeSet<String>,
+    cancelled: impl Fn() -> bool,
     mut visit: impl FnMut(SourceItem) -> bool,
 ) {
     for entry in WalkDir::new(root)
         .max_depth(128)
         .sort_by_file_name()
         .into_iter()
+        .take_while(|_| !cancelled())
         .filter_map(Result::ok)
     {
         if !entry.file_type().is_file() {
@@ -217,6 +219,14 @@ pub fn probe_file(
     repr: &Representation,
     cache: &Path,
 ) -> (BTreeMap<String, FacetValue>, Vec<Representation>) {
+    probe_file_cancellable(repr, cache, || false)
+}
+
+pub(crate) fn probe_file_cancellable(
+    repr: &Representation,
+    cache: &Path,
+    cancelled: impl Fn() -> bool,
+) -> (BTreeMap<String, FacetValue>, Vec<Representation>) {
     let RepresentationAccess::FilePath { path } = &repr.access else {
         return Default::default();
     };
@@ -237,11 +247,11 @@ pub fn probe_file(
             facets.insert("std.height".into(), FacetValue::Int(size.height as i64));
         }
     } else if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
-        if let Some(metadata) = av_metadata(path) {
+        if let Some(metadata) = av_metadata(path, &cancelled) {
             facets.extend(metadata);
         }
-        if repr.mime.starts_with("video/") {
-            if let Some(poster) = video_poster(path, cache) {
+        if repr.mime.starts_with("video/") && !cancelled() {
+            if let Some(poster) = video_poster(path, cache, &cancelled) {
                 representations.push(poster);
             }
         }
@@ -249,7 +259,7 @@ pub fn probe_file(
     (facets, representations)
 }
 
-fn av_metadata(path: &Path) -> Option<BTreeMap<String, FacetValue>> {
+fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<String, FacetValue>> {
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -273,7 +283,9 @@ fn av_metadata(path: &Path) -> Option<BTreeMap<String, FacetValue>> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) if !cancelled() && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -301,7 +313,11 @@ fn av_metadata(path: &Path) -> Option<BTreeMap<String, FacetValue>> {
     Some(facets)
 }
 
-fn video_poster(path: &Path, cache: &Path) -> Option<Representation> {
+fn video_poster(
+    path: &Path,
+    cache: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Representation> {
     let stamp = file_stamp(path).ok()?;
     let fingerprint = serde_json::to_vec(&(path, &stamp)).ok()?;
     let key = hex::encode(Sha256::digest(fingerprint));
@@ -339,7 +355,9 @@ fn video_poster(path: &Path, cache: &Path) -> Option<Representation> {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) if !cancelled() && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20))
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();

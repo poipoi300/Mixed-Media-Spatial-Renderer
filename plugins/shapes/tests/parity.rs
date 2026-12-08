@@ -37,6 +37,9 @@ struct LegacyPoint {
 
 fn params(count: usize) -> LayoutProjectParams {
     LayoutProjectParams {
+        catalog_id: String::new(),
+        session: 0,
+        catalog_complete: true,
         layout_id: "shapes".into(),
         item_ids: (0..count as u64).collect(),
         facet_columns: vec![],

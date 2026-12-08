@@ -112,8 +112,8 @@ struct Runtime {
     #[cfg(unix)]
     bulk: Mutex<enricher::BulkState>,
     #[cfg(unix)]
-    enrich_query: Mutex<store::LatestQuery>,
-    layout_query: Mutex<store::LatestQuery>,
+    enrich_query: Mutex<store::QuerySessions>,
+    layout_query: Mutex<store::QuerySessions>,
     layout_request: std::sync::atomic::AtomicU64,
 }
 

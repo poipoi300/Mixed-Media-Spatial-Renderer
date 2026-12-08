@@ -411,6 +411,9 @@ fn billboard_menu_model(
             model.title.clone_from(label);
         }
     }
+    if let Some(detail) = point.and_then(|point| point.score_detail.as_deref()) {
+        model.title = format!("{} · {detail}", model.title);
+    }
     model.sections.extend(actions.sections_for(
         ActionTargetScope::SingleBillboard,
         point,

@@ -155,6 +155,7 @@ fn every_viewer_route_requires_authentication_and_guards_requests() {
     let harness = Harness::new(state.path(), None);
     let routes = [
         (Method::POST, "/catalog/stream"),
+        (Method::POST, "/catalog/cancel"),
         (Method::POST, "/projection"),
         (Method::POST, "/viewport"),
         (Method::POST, "/media/stream"),
@@ -550,6 +551,28 @@ mod live_plugin {
             }
             x = 99.0;
         }
+        if data.join("filter-layout").exists() {
+            let mut visible = params.item_ids.iter().skip(2);
+            let points: Vec<_> = visible
+                .clone()
+                .skip(params.offset)
+                .take(params.limit)
+                .map(|id| json!({"item_id":id,"position":[x, 0.0, 0.0]}))
+                .collect();
+            let values: std::collections::BTreeMap<_, _> = visible
+                .by_ref()
+                .map(|id| (id, json!({"score":0.88,"detail":"pdf · page 2"})))
+                .collect();
+            reply(
+                socket,
+                request,
+                json!({
+                    "frame_id":"search", "points":points, "excluded_ids":params.item_ids.iter().take(2).collect::<Vec<_>>(),
+                    "scores":{"label":"Similar matches","values":values},
+                }),
+            );
+            return;
+        }
         let positions: Vec<_> = params
             .item_ids
             .iter()
@@ -639,6 +662,12 @@ mod live_plugin {
                 if let RpcMessage::Notification(note) = message {
                     if note.method == "host.yield_ack" {
                         fs::write(data.join("ack"), note.params["seq"].to_string()).unwrap();
+                    } else if note.method == CANCEL_REQUEST {
+                        fs::write(
+                            data.join("cancelled-ingest"),
+                            note.params["request_id"].to_string(),
+                        )
+                        .unwrap();
                     }
                 }
                 continue;
@@ -677,11 +706,48 @@ mod live_plugin {
                 SOURCE_INGEST => {
                     let params: SourceIngestParams =
                         serde_json::from_value(request.params.clone()).unwrap();
+                    let mode = params.entries[0]
+                        .config
+                        .get("test_mode")
+                        .map(spatial_api::ControlValue::as_text);
+                    if let Some(mode) = mode.as_deref() {
+                        fs::write(data.join("last-ingest"), params.ingest_id.to_string()).unwrap();
+                        fs::write(
+                            data.join("last-ingest-call"),
+                            request.id.as_u64().unwrap().to_string(),
+                        )
+                        .unwrap();
+                        notification(
+                            &mut socket,
+                            SOURCE_ITEMS,
+                            json!({
+                                "ingest_id":params.ingest_id, "seq":1, "progress_message":"Fetching fixtures",
+                                "warnings":["Fixture warning"], "items":[]
+                            }),
+                        );
+                        if mode == "hold" {
+                            continue;
+                        }
+                        if mode == "fail" {
+                            write_json_rpc(
+                                &mut socket,
+                                &RpcMessage::Response(RpcResponse::err(
+                                    request.id,
+                                    RpcError::new(
+                                        RpcError::INTERNAL_ERROR,
+                                        "Fixture ingest failed",
+                                    ),
+                                )),
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                    }
                     notification(
                         &mut socket,
                         SOURCE_ITEMS,
                         json!({
-                            "ingest_id":params.ingest_id, "seq":1, "complete":true, "items":[
+                            "ingest_id":params.ingest_id, "seq":2, "complete":true, "items":[
                                 {"item_key":"demo:item", "primary_kind":"video", "face_label":"Item",
                                  "representations":[{"role":"primary","mime":"video/mp4",
                                     "access":{"kind":"plugin_stream","handle":std::process::id().to_string()}}]}
@@ -927,6 +993,226 @@ effects = ["set_action_state"]
             err.to_string().contains("unavailable"),
             "unexpected error: {err}"
         );
+    }
+
+    fn source_fixture(path: &Path, mode: &str) -> (Harness, ProjectionRequest) {
+        let plugins = path.join("plugins");
+        manifest(
+            &plugins,
+            "demo",
+            r#"[[sources]]
+id = "demo"
+label = "Demo"
+"#,
+        );
+        executable(&plugins, "demo");
+        let harness = Harness::new(&path.join("state"), Some(&plugins));
+        let request = projection().with_sources(vec![spatial_api::SourceEntry {
+            plugin_id: "builtin:demo".into(),
+            entry_id: "one".into(),
+            config: ControlValues::from([(
+                "test_mode".into(),
+                spatial_api::ControlValue::Text(mode.into()),
+            )]),
+        }]);
+        (harness, request)
+    }
+
+    fn ingest_data(path: &Path) -> std::path::PathBuf {
+        fs::read_dir(path.join("state/plugins"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    #[test]
+    fn session_stream_reports_progress_warnings_and_failed_ingest() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (harness, request) = source_fixture(scratch.path(), "fail");
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                match event {
+                    CatalogStreamEvent::Snapshot {
+                        complete: false, ..
+                    } if seen.is_empty() => seen.push("baseline"),
+                    CatalogStreamEvent::Progress {
+                        message,
+                        count: Some(0),
+                        ..
+                    } if message == "Fetching fixtures" => seen.push("progress"),
+                    CatalogStreamEvent::Warning { message, .. } if message == "Fixture warning" => {
+                        seen.push("warning")
+                    }
+                    CatalogStreamEvent::Error {
+                        message,
+                        source: Some(_),
+                        ..
+                    } if message.contains("Fixture ingest failed") => seen.push("error"),
+                    CatalogStreamEvent::Delta {
+                        complete: Some(true),
+                        ..
+                    }
+                    | CatalogStreamEvent::Snapshot { complete: true, .. } => {
+                        seen.push("settled");
+                        return false;
+                    }
+                    _ => {}
+                }
+                Instant::now() < deadline
+            })
+            .unwrap();
+        assert_eq!(seen.first(), Some(&"baseline"));
+        assert!(seen.contains(&"progress"), "{seen:?}");
+        assert!(seen.contains(&"warning"), "{seen:?}");
+        assert!(seen.contains(&"error"), "{seen:?}");
+        assert_eq!(seen.last(), Some(&"settled"));
+    }
+
+    #[test]
+    fn cancel_endpoint_reaches_the_active_ingest_request() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (harness, request) = source_fixture(scratch.path(), "hold");
+        let mut session = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                match event {
+                    CatalogStreamEvent::Snapshot {
+                        session_id,
+                        complete: false,
+                        ..
+                    } => session = session_id,
+                    CatalogStreamEvent::Progress { message, .. }
+                        if message == "Fetching fixtures" =>
+                    {
+                        harness
+                            .api
+                            .cancel_catalog(session.as_deref().unwrap())
+                            .unwrap();
+                        return false;
+                    }
+                    _ => {}
+                }
+                Instant::now() < deadline
+            })
+            .unwrap();
+        let data = ingest_data(scratch.path());
+        let expected = fs::read_to_string(data.join("last-ingest-call")).unwrap();
+        while !data.join("cancelled-ingest").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "source RPC never received cancellation"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(data.join("cancelled-ingest")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            harness.api.cancel_catalog(session.as_deref().unwrap()),
+            Err("session_expired".into())
+        );
+    }
+
+    #[test]
+    fn identical_sources_reingest_when_force_reload_is_set() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (harness, mut request) = source_fixture(scratch.path(), "ok");
+        let load = |request: &ProjectionRequest| {
+            let mut session = None;
+            let mut complete = false;
+            let mut found = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            harness
+                .api
+                .stream_catalog(request, |event| {
+                    match event {
+                        CatalogStreamEvent::Snapshot {
+                            session_id,
+                            complete: done,
+                            projection,
+                            ..
+                        } => {
+                            if session.is_none() {
+                                assert!(!done, "initial baseline must be incomplete");
+                            }
+                            complete = done;
+                            session = session_id;
+                            found |= projection.total == 1;
+                        }
+                        CatalogStreamEvent::Delta {
+                            complete: done,
+                            upserts,
+                            ..
+                        } => {
+                            complete |= done == Some(true);
+                            found |= !upserts.is_empty();
+                        }
+                        _ => {}
+                    }
+                    !complete && Instant::now() < deadline
+                })
+                .unwrap();
+            assert!(complete);
+            assert!(found);
+            (
+                session.unwrap(),
+                fs::read_to_string(ingest_data(scratch.path()).join("last-ingest")).unwrap(),
+            )
+        };
+        let first = load(&request);
+        request.session_id = Some(first.0.clone());
+        request.force_reload = true;
+        let second = load(&request);
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+    }
+
+    #[test]
+    fn layout_search_scores_compose_and_filter_backfills_the_page() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        let media = scratch.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..5 {
+            fs::write(media.join(format!("{i}.png")), b"fixture").unwrap();
+        }
+        manifest(
+            &plugins,
+            "demo",
+            r#"[[layouts]]
+id = "rows"
+label = "Rows"
+"#,
+        );
+        executable(&plugins, "demo");
+        let harness = Harness::new(&state, Some(&plugins));
+        fs::write(ingest_data(scratch.path()).join("filter-layout"), "").unwrap();
+        let mut request = projection()
+            .with_roots(vec![media.to_str().unwrap().into()])
+            .with_controls(
+                ControlValues::from([(
+                    LAYOUT.into(),
+                    spatial_api::ControlValue::Text("demo::rows".into()),
+                )]),
+                None,
+            );
+        request.limit = 2;
+        let page = harness.api.projection(&request).unwrap().projection;
+        assert_eq!(page.score_label.as_deref(), Some("Similar matches"));
+        assert_eq!(page.total, 3);
+        assert_eq!(page.points.len(), 2);
+        assert!(page.points.iter().all(|point| point.score == Some(0.88)
+            && point.score_detail.as_deref() == Some("pdf · page 2")
+            && point.group.is_none()));
     }
 
     #[test]

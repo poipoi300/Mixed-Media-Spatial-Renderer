@@ -101,6 +101,7 @@ pub struct SourceOutput {
     pub items: Vec<SourceItem>,
     pub removals: Vec<spatial_sdk::protocol::ItemKey>,
     pub progress_message: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl SourceEmission {
@@ -117,6 +118,7 @@ impl SourceEmission {
             items: output.items,
             removals: output.removals,
             progress_message: output.progress_message,
+            warnings: output.warnings,
             complete,
         };
         let has_file = batch.items.iter().any(|item| {

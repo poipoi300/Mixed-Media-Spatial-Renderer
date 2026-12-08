@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlPersist, ControlValue, ControlValues, ControlWidget, ProjectionPage, ProjectionRequest,
@@ -53,7 +54,8 @@ pub struct Pipeline {
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
     next_origin: usize,
-    scan: Option<Receiver<ScanEvent>>,
+    scan: Option<Scan>,
+    cancelled: Arc<AtomicBool>,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_due: Instant,
     scan_started: bool,
@@ -62,7 +64,9 @@ pub struct Pipeline {
     probed: BTreeMap<u64, u64>,
     unapproved_probes: BTreeSet<u64>,
     sources: BTreeMap<SourceKey, SourceWork>,
+    pub source_notices: BTreeMap<(usize, &'static str), Value>,
     layouts: BTreeMap<String, LayoutProjectResult>,
+    enrichment_layout_rev: BTreeMap<String, u64>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
     failed_layout: Option<(String, String)>,
@@ -90,7 +94,20 @@ struct SourceWork {
     ingest: u64,
     seen: BTreeSet<ItemKey>,
     complete: bool,
+    failed: bool,
+    replied: Option<Instant>,
     call: Option<PendingCall>,
+}
+
+struct Scan {
+    rx: Receiver<ScanEvent>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 enum ScanEvent {
@@ -119,6 +136,7 @@ struct Submit {
 struct LayoutWork {
     id: String,
     signature: String,
+    request_key: String,
     call: PendingCall,
     submit: Option<Submit>,
 }
@@ -147,6 +165,7 @@ pub struct Scene {
     pub view_key: ViewKeyInput,
     pub submit_seq: u64,
     pub roots: Vec<String>,
+    pub complete: bool,
 }
 
 impl Pipeline {
@@ -172,6 +191,7 @@ impl Pipeline {
             source_specs: BTreeMap::new(),
             next_origin: 0,
             scan: None,
+            cancelled: Arc::default(),
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
@@ -180,7 +200,9 @@ impl Pipeline {
             probed: BTreeMap::new(),
             unapproved_probes: BTreeSet::new(),
             sources: BTreeMap::new(),
+            source_notices: BTreeMap::new(),
             layouts: BTreeMap::new(),
+            enrichment_layout_rev: BTreeMap::new(),
             pending_layout: None,
             layout_attempt: None,
             failed_layout: None,
@@ -362,6 +384,8 @@ impl Pipeline {
                             self.supervisor.unlisten_source(work.ingest);
                         }
                         self.catalog.reconcile(&origin, &BTreeSet::new());
+                        self.source_notices
+                            .retain(|(order, _), _| *order != origin.order);
                         changed_local |= entry.plugin_id == LOCAL_FS;
                     }
                     origin
@@ -388,6 +412,8 @@ impl Pipeline {
                 self.supervisor.unlisten_source(work.ingest);
             }
             self.catalog.reconcile(&origin, &BTreeSet::new());
+            self.source_notices
+                .retain(|(order, _), _| *order != origin.order);
             changed_local |= origin.plugin_id == LOCAL_FS;
         }
         self.catalog.set_origin_order(order);
@@ -513,14 +539,38 @@ impl Pipeline {
             work.seen.remove(&key);
             self.catalog.remove(&work.origin, &key);
         }
-        if batch.complete {
+        if let Some(message) = batch.progress_message {
+            source_progress(
+                &mut self.source_notices,
+                &work.origin,
+                work.seen.len(),
+                message,
+            );
+        } else if !work.complete && !work.seen.is_empty() {
+            let count = work.seen.len();
+            source_progress(
+                &mut self.source_notices,
+                &work.origin,
+                count,
+                format!("Discovered {count} items"),
+            );
+        }
+        if !batch.warnings.is_empty() {
+            source_notice(
+                &mut self.source_notices,
+                &work.origin,
+                "warning",
+                batch.warnings.join("\n"),
+            );
+        }
+        if batch.complete && !work.failed {
             self.catalog.reconcile(&work.origin, &work.seen);
             work.complete = true;
         }
         self.supervisor.credit(plugin, batch.ingest_id);
     }
 
-    fn start_sources(&mut self) {
+    fn start_sources(&mut self, now: Instant) {
         let mut running = BTreeMap::<String, usize>::new();
         for work in self.sources.values().filter(|work| work.call.is_some()) {
             *running.entry(work.origin.plugin_id.clone()).or_default() += 1;
@@ -531,11 +581,27 @@ impl Pipeline {
             {
                 continue;
             }
-            let Some(plugin) = self.plugins.get(id).filter(|plugin| {
-                plugin.status == spatial_api::PluginStatus::Running
-                    && plugin.enabled
+            if !self.plugins.get(id).is_some_and(|plugin| {
+                plugin.enabled
                     && !plugin.manifest.sources.is_empty()
-            }) else {
+                    && !matches!(
+                        plugin.status,
+                        spatial_api::PluginStatus::Error | spatial_api::PluginStatus::Unknown
+                    )
+            }) {
+                source_notice(
+                    &mut self.source_notices,
+                    origin,
+                    "error",
+                    format!("Source plugin {id} is unavailable"),
+                );
+                continue;
+            }
+            let Some(plugin) = self
+                .plugins
+                .get(id)
+                .filter(|plugin| plugin.status == spatial_api::PluginStatus::Running)
+            else {
                 continue;
             };
             if let Some(work) = self.sources.get(key) {
@@ -567,41 +633,81 @@ impl Pipeline {
                         SOURCE_TIMEOUT,
                     )
                 });
-            if let Ok(call) = result {
-                *running.entry(id.clone()).or_default() += 1;
-                self.sources.insert(
-                    key.clone(),
-                    SourceWork {
-                        origin: origin.clone(),
-                        generation: plugin.worker_gen,
-                        config_rev: plugin.config_rev,
-                        ingest,
-                        seen: BTreeSet::new(),
-                        complete: false,
-                        call: Some(call),
-                    },
-                );
-            } else {
-                self.supervisor.unlisten_source(ingest);
-            }
+            self.source_notices
+                .retain(|(order, _), _| *order != origin.order);
+            let (call, failed) = match result {
+                Ok(call) => {
+                    *running.entry(id.clone()).or_default() += 1;
+                    source_progress(
+                        &mut self.source_notices,
+                        origin,
+                        0,
+                        format!("Loading {}", origin.alias),
+                    );
+                    (Some(call), false)
+                }
+                Err(error) => {
+                    self.supervisor.unlisten_source(ingest);
+                    source_notice(
+                        &mut self.source_notices,
+                        origin,
+                        "error",
+                        format!("{}: {error}", origin.alias),
+                    );
+                    (None, true)
+                }
+            };
+            self.sources.insert(
+                key.clone(),
+                SourceWork {
+                    origin: origin.clone(),
+                    generation: plugin.worker_gen,
+                    config_rev: plugin.config_rev,
+                    ingest,
+                    seen: BTreeSet::new(),
+                    complete: false,
+                    failed,
+                    replied: None,
+                    call,
+                },
+            );
         }
-        self.sources.retain(|_, work| {
+        for work in self.sources.values_mut() {
             if let Some(result) = work
                 .call
                 .as_mut()
                 .and_then(PendingCall::try_result::<Value>)
             {
-                if matches!(result, Err(Failure::Unavailable(_))) {
-                    self.supervisor.unlisten_source(work.ingest);
-                    return false;
-                }
-                if result.is_err() {
-                    work.complete = true;
-                }
                 work.call = None;
+                match result {
+                    Ok(_) => work.replied = Some(now),
+                    Err(error) => {
+                        source_notice(
+                            &mut self.source_notices,
+                            &work.origin,
+                            "error",
+                            format!("{}: {error}", work.origin.alias),
+                        );
+                        work.failed = true;
+                    }
+                }
             }
-            true
-        });
+            if !work.complete
+                && !work.failed
+                && work
+                    .replied
+                    .is_some_and(|time| now - time >= Duration::from_secs(2))
+            {
+                // The RPC reply can overtake batches waiting in the host's bounded event queue.
+                source_notice(
+                    &mut self.source_notices,
+                    &work.origin,
+                    "error",
+                    format!("{} ended without a final source batch", work.origin.alias),
+                );
+                work.failed = true;
+            }
+        }
     }
 
     fn poll_scan(&mut self, now: Instant) {
@@ -609,7 +715,7 @@ impl Pipeline {
             self.start_scan();
         }
         for _ in 0..64 {
-            let event = match self.scan.as_ref().map(Receiver::try_recv) {
+            let event = match self.scan.as_ref().map(|scan| scan.rx.try_recv()) {
                 Some(Ok(event)) => event,
                 Some(Err(TryRecvError::Disconnected)) => {
                     self.scan = None;
@@ -625,6 +731,13 @@ impl Pipeline {
                         seen.insert(source.item_key.clone());
                         self.catalog.upsert(&origin, source);
                     }
+                    let count = seen.len();
+                    source_progress(
+                        &mut self.source_notices,
+                        &origin,
+                        count,
+                        format!("Scanned {count} files"),
+                    );
                 }
                 ScanEvent::Complete => {
                     let mut seen = std::mem::take(&mut self.scan_seen);
@@ -649,32 +762,59 @@ impl Pipeline {
     fn start_scan(&mut self) {
         self.scan_started = true;
         self.scan_seen.clear();
-        let roots: Vec<_> = self
-            .source_specs
-            .values()
-            .filter(|(_, entry)| entry.plugin_id == LOCAL_FS)
-            .filter_map(|(origin, entry)| {
-                let path = core_builtin::local_path(&entry.config)?;
-                let root = Path::new(path).canonicalize().ok()?;
-                self.catalog
-                    .roots
-                    .contains(&root)
-                    .then_some((origin.clone(), root))
-            })
-            .collect();
+        let mut roots = Vec::new();
+        let initial_scan = self.probed.is_empty();
+        for (origin, entry) in self.source_specs.values() {
+            if entry.plugin_id != LOCAL_FS {
+                continue;
+            }
+            let root = core_builtin::local_path(&entry.config)
+                .and_then(|path| Path::new(path).canonicalize().ok())
+                .filter(|root| self.catalog.roots.contains(root));
+            if let Some(root) = root {
+                if initial_scan {
+                    source_progress(
+                        &mut self.source_notices,
+                        origin,
+                        0,
+                        format!("Scanning {}", root.display()),
+                    );
+                }
+                roots.push((origin.clone(), root));
+            } else {
+                source_notice(
+                    &mut self.source_notices,
+                    origin,
+                    "warning",
+                    "Local source folder is unavailable".into(),
+                );
+            }
+        }
         let extensions = self.extensions.clone();
         let (tx, rx) = mpsc::sync_channel(4);
-        self.scan = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.scan = Some(Scan {
+            rx,
+            cancelled: cancelled.clone(),
+        });
         thread::spawn(move || {
             for (origin, root) in roots {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut batch = Vec::new();
-                core_builtin::walk_local(&root, &extensions, |item| {
-                    batch.push(item);
-                    batch.len() < 64
-                        || tx
-                            .send(ScanEvent::Items(origin.clone(), std::mem::take(&mut batch)))
-                            .is_ok()
-                });
+                core_builtin::walk_local(
+                    &root,
+                    &extensions,
+                    || cancelled.load(Ordering::Acquire),
+                    |item| {
+                        batch.push(item);
+                        batch.len() < 64
+                            || tx
+                                .send(ScanEvent::Items(origin.clone(), std::mem::take(&mut batch)))
+                                .is_ok()
+                    },
+                );
                 if !batch.is_empty() && tx.send(ScanEvent::Items(origin, batch)).is_err() {
                     return;
                 }
@@ -729,9 +869,12 @@ impl Pipeline {
             self.unapproved_probes.remove(&id);
             if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
                 let cache = self.cache.join("posters");
+                let cancelled = self.cancelled.clone();
                 let (tx, rx) = mpsc::channel();
                 thread::spawn(move || {
-                    let _ = tx.send(core_builtin::probe_file(&repr, &cache));
+                    let _ = tx.send(core_builtin::probe_file_cancellable(&repr, &cache, || {
+                        cancelled.load(Ordering::Acquire)
+                    }));
                 });
                 self.probe = Some(Probe {
                     id,
@@ -757,14 +900,14 @@ impl Pipeline {
     pub fn tick(&mut self, now: Instant) {
         self.refresh_plugins();
         self.poll_scan(now);
-        self.start_sources();
+        self.start_sources(now);
         self.poll_probe();
         self.poll_fetches();
         self.poll_enrichers();
         self.poll_layout();
     }
 
-    pub fn ingest_active(&self) -> bool {
+    fn discovery_active(&self) -> bool {
         !self.scan_started
             || self.scan.is_some()
             || self.probe.is_some()
@@ -772,9 +915,26 @@ impl Pipeline {
                 .catalog
                 .items()
                 .any(|item| self.probed.get(&item.id) != Some(&item.primary_rev))
-            || self.sources.values().any(|work| !work.complete)
-            || !self.enrichment.is_empty()
-            || !self.fetches.is_empty()
+            || self.source_specs.iter().any(|(key, (_, entry))| {
+                entry.plugin_id != LOCAL_FS
+                    && self.plugins.get(&entry.plugin_id).is_some_and(|plugin| {
+                        plugin.enabled
+                            && !plugin.manifest.sources.is_empty()
+                            && !matches!(
+                                plugin.status,
+                                spatial_api::PluginStatus::Error
+                                    | spatial_api::PluginStatus::Unknown
+                            )
+                    })
+                    && self
+                        .sources
+                        .get(key)
+                        .is_none_or(|work| !work.failed && (!work.complete || work.call.is_some()))
+            })
+    }
+
+    pub fn ingest_active(&self) -> bool {
+        self.discovery_active() || !self.enrichment.is_empty() || !self.fetches.is_empty()
     }
 
     pub fn layout_handoff_pending(&self, previous_layout: &str) -> bool {
@@ -802,22 +962,23 @@ impl Pipeline {
             })
     }
 
-    pub fn ready(&self) -> bool {
-        let mut configured = self
-            .source_specs
-            .iter()
-            .filter(|(_, (_, entry))| entry.plugin_id != LOCAL_FS)
-            .filter(|(_, (_, entry))| {
-                self.plugins
-                    .get(&entry.plugin_id)
-                    .is_some_and(|plugin| plugin.enabled)
-            });
+    pub fn initial_load_settled(&self) -> bool {
         let active = self.active_layout();
-        self.scan_started
-            && !self.ingest_active()
-            && configured.all(|(key, _)| self.sources.get(key).is_some_and(|work| work.complete))
+        !self.discovery_active()
+            && self.pending_layout.is_none()
             && (active == GRID
-                || (self.layouts.contains_key(&active) && self.pending_layout.is_none()))
+                || self.layouts.contains_key(&active)
+                || self
+                    .failed_layout
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &active)
+                || self
+                    .layout_plugin(&active)
+                    .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Error))
+    }
+
+    pub fn ready(&self) -> bool {
+        self.initial_load_settled() && !self.ingest_active()
     }
 
     fn active_layout(&self) -> String {
@@ -920,13 +1081,12 @@ impl Pipeline {
             widgets,
             ..Default::default()
         };
-        Some(
-            panel
-                .walk()
-                .into_iter()
-                .filter_map(|(widget, _)| Some((widget.id().to_owned(), widget.value()?)))
-                .collect(),
-        )
+        let defaults: ControlValues = panel
+            .walk()
+            .into_iter()
+            .filter_map(|(widget, _)| Some((widget.id().to_owned(), widget.value()?)))
+            .collect();
+        (!defaults.is_empty()).then_some(defaults)
     }
 
     fn poll_layout(&mut self) {
@@ -983,7 +1143,16 @@ impl Pipeline {
         let superseded_by_submit = in_flight_submit.is_none() && queued_submit.is_some();
         let view_controls = self.current_plugin_controls(plugin, submit);
         let place_score_channel = bindings.axis_channel(decl.score_axis);
-        let request_inputs = (
+        let owner = plugin.id.to_string();
+        let catalog_complete = !self.discovery_active()
+            && !self.enrichment.keys().any(|(plugin, _)| plugin == &owner)
+            && !self
+                .pending_retry_due
+                .keys()
+                .any(|(plugin, _, _)| plugin == &owner);
+        let catalog_id = signature(&self.entries);
+        let request_key = signature(&(
+            &catalog_id,
             &id,
             &view_controls,
             &place_score_channel,
@@ -991,6 +1160,26 @@ impl Pipeline {
             self.page_limit(),
             plugin.worker_gen,
             plugin.config_rev,
+            &bindings.filters,
+        ));
+        if !superseded_by_submit
+            && self
+                .pending_layout
+                .as_ref()
+                .is_some_and(|work| work.request_key == request_key)
+        {
+            self.complete_layout();
+            if self.pending_layout.is_none() {
+                // Check for newer layout inputs before the worker can report completion.
+                self.poll_layout();
+            }
+            return;
+        }
+        let request_inputs = (
+            &request_key,
+            &catalog_id,
+            catalog_complete,
+            self.enrichment_layout_rev.get(&owner),
         );
         let dirty_key = signature(&(
             self.catalog.revision,
@@ -1049,6 +1238,9 @@ impl Pipeline {
         let params = LayoutProjectParams {
             layout_id: decl.id.clone(),
             item_ids,
+            catalog_id,
+            session: self.session,
+            catalog_complete,
             facet_columns,
             control_values: view_controls,
             activated,
@@ -1080,6 +1272,7 @@ impl Pipeline {
                 self.pending_layout = Some(LayoutWork {
                     id,
                     signature,
+                    request_key,
                     call,
                     submit,
                 })
@@ -1465,6 +1658,7 @@ impl Pipeline {
         let params = EnrichBatchParams {
             enricher_id: decl.id.clone(),
             request_id,
+            session: self.session,
             items: batch,
             control_values: controls,
         };
@@ -1602,6 +1796,10 @@ impl Pipeline {
                         .map(|name| format!("score:{}:{name}", enricher.alias))
                         .collect();
                     if self.catalog.settle(enricher, output) {
+                        *self
+                            .enrichment_layout_rev
+                            .entry(plugin_id.clone())
+                            .or_default() += 1;
                         remaining.remove(&id);
                         self.pending_retry_due
                             .remove(&(plugin_id.clone(), enricher.clone(), id));
@@ -1736,15 +1934,59 @@ impl Pipeline {
         let mut points = Vec::new();
         let placed: BTreeSet<_> = frame.points.iter().map(|point| point.item_id).collect();
         let mut represented = BTreeSet::new();
+        let layout_scores = frame.scores.as_ref();
+        let layout_excludes = |id: &u64| {
+            frame.excluded_ids.contains(id)
+                || layout_scores
+                    .is_some_and(|scores| scores.filters && !scores.values.contains_key(id))
+        };
+        let visible_eligible = eligible.iter().filter(|id| !layout_excludes(id)).count();
+        let visible_total = items
+            .iter()
+            .filter(|item| !layout_excludes(&item.id))
+            .count();
+        let synthetic: Vec<_> = {
+            let mut keys = BTreeSet::new();
+            frame
+                .synthetic_points
+                .iter()
+                .filter(|point| {
+                    point
+                        .point_key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("__") && keys.insert(key))
+                        && point.position.iter().all(|value| value.is_finite())
+                })
+                .take(limit)
+                .cloned()
+                .collect()
+        };
+        let available = limit - synthetic.len();
+        let project_point = |item: &Item, layout: &spatial_plugin_protocol::LayoutPointOutput| {
+            let mut point = self
+                .catalog
+                .point(item, layout, bindings.highlight.as_deref());
+            if let Some(scores) = layout_scores {
+                let score = scores
+                    .values
+                    .get(&item.id)
+                    .filter(|score| score.score.is_finite());
+                point.score = score.map(|score| score.score);
+                point.score_detail = score.and_then(|score| score.detail.clone());
+            }
+            point
+        };
+        let layout_places = layout_scores.is_some_and(|scores| scores.places);
         let mut positions = frame.points.iter().filter(|position| {
             position.position.iter().all(|value| value.is_finite())
+                && !layout_excludes(&position.item_id)
                 && !reasons.contains_key(&position.item_id)
                 && self.catalog.item(position.item_id).is_some()
         });
         let visible: Vec<_> = if using_grid {
-            positions.by_ref().skip(offset).take(limit).collect()
+            positions.by_ref().skip(offset).take(available).collect()
         } else {
-            positions.take(limit).collect()
+            positions.take(available).collect()
         };
         for position in visible {
             if !represented.insert(position.item_id) {
@@ -1752,20 +1994,22 @@ impl Pipeline {
             }
             if let Some(item) = self.catalog.item(position.item_id) {
                 let mut position = position.clone();
-                bindings.place(item, &mut position, score_policy);
-                points.push(
-                    self.catalog
-                        .point(item, &position, bindings.highlight.as_deref()),
-                );
+                if !layout_places {
+                    bindings.place(item, &mut position, score_policy);
+                }
+                points.push(project_point(item, &position));
             }
         }
         for item in items {
+            if layout_excludes(&item.id) {
+                continue;
+            }
             let reason = reasons
                 .get(&item.id)
                 .cloned()
                 .or_else(|| frame.unmapped_reasons.get(&item.id).cloned())
                 .or_else(|| {
-                    (!placed.contains(&item.id) && offset == 0 && eligible.len() <= limit)
+                    (!placed.contains(&item.id) && offset == 0 && visible_eligible <= limit)
                         .then(|| "Waiting for layout".into())
                 });
             if let Some(reason) = reason {
@@ -1774,12 +2018,9 @@ impl Pipeline {
         }
         let dock_total: usize = dock.values().map(Vec::len).sum();
         if !hidden {
-            let skip_dock = offset.saturating_sub(
-                eligible
-                    .len()
-                    .saturating_sub(dock_total.saturating_sub(reasons.len())),
-            );
-            let remaining = limit.saturating_sub(points.len());
+            let skip_dock =
+                offset.saturating_sub(visible_total.saturating_sub(dock_total) + synthetic.len());
+            let remaining = available.saturating_sub(points.len());
             let dock_min = points
                 .iter()
                 .map(|point| point.position[1])
@@ -1802,25 +2043,11 @@ impl Pipeline {
                         position.position = [slot as f32, dock_min - index as f32 * 1.2, 0.0];
                         let group = position.group.as_mut().expect("dock group");
                         group.offset = [slot as f32, 0.0, 0.0];
-                        self.catalog
-                            .point(item, &position, bindings.highlight.as_deref())
+                        project_point(item, &position)
                     }),
             );
         }
-        let mut synthetic = BTreeSet::new();
-        points.extend(
-            frame
-                .synthetic_points
-                .iter()
-                .filter(|point| {
-                    point
-                        .point_key
-                        .as_deref()
-                        .is_some_and(|key| key.starts_with("__") && synthetic.insert(key))
-                        && point.position.iter().all(|value| value.is_finite())
-                })
-                .cloned(),
-        );
+        points.extend(synthetic);
         let panel = self.panel(&active, frame, score_policy)?;
         let view_values = panel
             .typed
@@ -1846,7 +2073,7 @@ impl Pipeline {
             .collect();
         let mut axis_labels = frame.axis_labels.clone();
         let mut axis_pole_labels = frame.axis_pole_labels.clone();
-        if score_policy == ScoreAxisPolicy::ZOverride {
+        if score_policy == ScoreAxisPolicy::ZOverride && !layout_places {
             if let Some(channel) = &bindings.place {
                 axis_labels[2] = Some(channel.clone());
                 if let Some(labels) = &mut axis_pole_labels {
@@ -1855,19 +2082,18 @@ impl Pipeline {
             }
         }
         Ok(Scene {
+            complete: self.initial_load_settled(),
             frame: format!("{active}:{}", frame.frame_id),
             page: ProjectionPage {
                 axis_labels,
                 axis_pole_labels,
-                score_label: bindings.highlight,
+                score_label: layout_scores
+                    .map(|scores| scores.label.clone())
+                    .or(bindings.highlight),
                 cap_table: self.catalog.caps().to_vec(),
                 offset,
                 limit,
-                total: self.catalog.items().count().saturating_sub(if hidden {
-                    dock_total
-                } else {
-                    0
-                }),
+                total: visible_total.saturating_sub(if hidden { dock_total } else { 0 }),
                 points,
             },
             panel,
@@ -1969,8 +2195,33 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.scan = None;
         self.supervisor.unsubscribe(self.session);
     }
+}
+
+fn source_progress(
+    notices: &mut BTreeMap<(usize, &'static str), Value>,
+    origin: &Origin,
+    count: usize,
+    message: String,
+) {
+    source_notice(notices, origin, "progress", message);
+    notices
+        .get_mut(&(origin.order, "progress"))
+        .expect("progress recorded")["count"] = json!(count);
+}
+
+fn source_notice(
+    notices: &mut BTreeMap<(usize, &'static str), Value>,
+    origin: &Origin,
+    kind: &'static str,
+    message: String,
+) {
+    notices.insert((origin.order, kind), json!({
+        "kind": kind, "source": format!("{}:{}", origin.alias, origin.order), "message": message,
+    }));
 }
 
 fn enricher(plugin: &Plugin, decl: &EnricherDecl) -> Enricher {
@@ -2202,6 +2453,8 @@ mod tests {
                     ingest,
                     seen: BTreeSet::new(),
                     complete: false,
+                    failed: false,
+                    replied: None,
                     call: None,
                 },
             );

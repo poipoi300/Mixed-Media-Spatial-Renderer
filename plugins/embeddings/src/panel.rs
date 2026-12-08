@@ -196,11 +196,8 @@ impl Controls {
         }
     }
 
-    pub fn text_prompts(&self, values: &ControlValues, place: bool) -> Vec<String> {
+    pub fn text_axis_prompts(&self, values: &ControlValues, place: bool) -> Vec<String> {
         let mut texts = BTreeSet::new();
-        if !self.query.is_empty() {
-            texts.insert(self.query.clone());
-        }
         for ((letter, _, _), axis) in
             AXES.into_iter()
                 .zip(&self.axes)
@@ -263,7 +260,12 @@ impl Controls {
         MODES[self.mode as usize].1
     }
 
-    pub fn sections(&self, frame: Option<&PcaFrame>, hits: usize) -> Vec<Value> {
+    pub fn sections(
+        &self,
+        frame: Option<&PcaFrame>,
+        hits: usize,
+        best_hit: Option<&str>,
+    ) -> Vec<Value> {
         let pcs = frame.map_or(&[][..], |frame| frame.explained_variance_ratio.as_slice());
         let mut widgets = vec![json!({
             "kind": "row", "id": "mode_row", "weights": [1.0, 0.0], "persist": "none",
@@ -389,7 +391,15 @@ impl Controls {
                 "id": "axes", "label": "Axes", "accent": "hardware",
                 "submit_action": apply_axes.then_some("apply_axes"), "children": widgets
             }),
-            self.search_section(hits),
+            {
+                let mut section = self.search_section(hits);
+                if let Some(detail) = best_hit {
+                    section["children"].as_array_mut().expect("search controls").push(json!({
+                        "kind": "info", "id": "search_match", "label": "Best unit match", "value": detail
+                    }));
+                }
+                section
+            },
         ]
     }
 
@@ -462,4 +472,16 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
         widgets,
         ..ControlPanel::default()
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn indexing_section(roots: &[(std::borrow::Cow<'_, str>, String)]) -> Option<Value> {
+    (!roots.is_empty()).then(|| {
+        json!({
+            "id": "indexing", "label": "Media index",
+            "children": roots.iter().enumerate().map(|(i, (root, status))| json!({
+                "kind": "info", "id": format!("index_root_{i}"), "label": root, "value": status
+            })).collect::<Vec<_>>()
+        })
+    })
 }

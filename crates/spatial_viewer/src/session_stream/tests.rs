@@ -68,6 +68,7 @@ fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
         upserts: Vec::new(),
         removals: Vec::new(),
         total: None,
+        complete: None,
         panel: None,
         score_label: None,
         trajectories: None,
@@ -108,6 +109,7 @@ fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate>
     let (send, updates) = bounded(32);
     let mut session = session();
     session.stream = Some(StreamConnection {
+        load_cancel: Arc::default(),
         cancel: CancelToken::new(),
         updates,
     });
@@ -118,6 +120,156 @@ fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate>
 
 fn send(send: &crossbeam_channel::Sender<StreamUpdate>, event: CatalogStreamEvent) {
     send.send(StreamUpdate::Event(Box::new(event))).unwrap();
+}
+
+#[test]
+fn forced_load_replaces_the_current_session_even_with_identical_sources() {
+    let mut session = session();
+    let client = SpatialApiClient::new("http://127.0.0.1:1");
+    let request = ProjectionRequest::new(10).with_sources(vec![source_entry("same", "/fixtures")]);
+    session.source_request = Some(request.clone());
+    session.frame = Some(SessionFrame {
+        id: "session-1".into(),
+        epoch: 2,
+        coord_revision: 3,
+    });
+    session.start(
+        client,
+        ProjectionRequest {
+            force_reload: true,
+            ..request
+        },
+        None,
+    );
+
+    assert!(session.frame.is_none());
+    assert!(session.reset_scene);
+    let sent = session.source_request.as_ref().unwrap();
+    assert!(sent.force_reload);
+    assert_eq!(sent.session_id.as_deref(), Some("session-1"));
+    assert_eq!(sent.stream_epoch, 2);
+    session.stop();
+}
+
+#[test]
+fn stop_before_the_first_baseline_cancels_the_new_host_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let (posted, requested) = bounded(1);
+    let (send_baseline, stopped) = bounded(1);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (route, _) = read_request(&mut stream);
+        assert!(route.starts_with("POST /catalog/stream"));
+        posted.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        write_stream(&mut stream, &[snapshot(1, 1, &[])], false);
+        assert!(listener.set_nonblocking(true).is_ok());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut cancel = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("cancel request did not arrive: {error}"),
+            }
+        };
+        let (route, body) = read_request(&mut cancel);
+        assert!(route.starts_with("POST /catalog/cancel"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["session_id"],
+            "session-1"
+        );
+        reply(&mut cancel, "200 OK", "{}");
+    });
+
+    let mut session = session();
+    session
+        .capabilities
+        .insert(CAPABILITY_SESSION_LOAD_CONTROL.into());
+    session.start(client.clone(), ProjectionRequest::new(10), None);
+    requested.recv_timeout(Duration::from_secs(2)).unwrap();
+    session.stop_loading(&client);
+    send_baseline.send(()).unwrap();
+    server.join().unwrap();
+    assert!(session.stopped);
+}
+
+#[test]
+fn initial_baseline_keeps_stop_available_while_progressive_points_arrive() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .capabilities
+        .insert(CAPABILITY_SESSION_LOAD_CONTROL.into());
+    app.world_mut().resource_mut::<StartMenuState>().loading = true;
+
+    send(&stream, snapshot(1, 1, &[]));
+    app.update();
+    assert!(app.world().resource::<StartMenuState>().loading);
+
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    send(
+        &stream,
+        CatalogStreamEvent::Progress {
+            message: "Fetching page 2".into(),
+            source: Some("fixture".into()),
+            count: Some(1),
+        },
+    );
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .len(),
+        1
+    );
+    let menu = app.world().resource::<StartMenuState>();
+    assert!(menu.loading);
+    assert_eq!(menu.status, "Fetching page 2");
+
+    let mut settled = delta(1, 1);
+    if let CatalogStreamEvent::Delta { complete, .. } = &mut settled {
+        *complete = Some(true);
+    }
+    send(&stream, settled);
+    app.update();
+    assert!(!app.world().resource::<StartMenuState>().loading);
+}
+
+#[test]
+fn source_error_stays_visible_when_the_load_settles() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .capabilities
+        .insert(CAPABILITY_SESSION_LOAD_CONTROL.into());
+    app.world_mut().resource_mut::<StartMenuState>().loading = true;
+    send(&stream, snapshot(1, 1, &[]));
+    send(
+        &stream,
+        CatalogStreamEvent::Error {
+            message: "Fixture ingest failed".into(),
+            source: Some("fixture".into()),
+        },
+    );
+    let mut settled = delta(1, 1);
+    if let CatalogStreamEvent::Delta { complete, .. } = &mut settled {
+        *complete = Some(true);
+    }
+    send(&stream, settled);
+    app.update();
+    let menu = app.world().resource::<StartMenuState>();
+    assert!(!menu.loading);
+    assert_eq!(menu.status, "Fixture ingest failed");
 }
 
 #[test]
@@ -1129,11 +1281,17 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
 
     // Epoch 2 reconnects after the server finished work (no Activity follows):
     // server-driven yield clears back to the 512 MiB safe ceiling, and status resets.
-    send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
+    let mut complete_snapshot = snapshot(2, 1, &[(1, [0.0; 3])]);
+    if let CatalogStreamEvent::Snapshot { complete, .. } = &mut complete_snapshot {
+        *complete = true;
+    }
+    send(&stream, complete_snapshot);
     send(
         &stream,
         CatalogStreamEvent::Progress {
             message: "Post-connect progress".to_owned(),
+            source: None,
+            count: None,
         },
     );
     app.update();
@@ -1366,6 +1524,7 @@ fn a_host_restart_reopens_the_same_arrangement_under_a_new_session() {
     // The reconnect is a stream of its own; feed its answer directly.
     let (reopened, updates) = bounded(32);
     app.world_mut().resource_mut::<SessionStreamTask>().stream = Some(StreamConnection {
+        load_cancel: Arc::default(),
         cancel: CancelToken::new(),
         updates,
     });

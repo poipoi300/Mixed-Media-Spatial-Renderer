@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -95,6 +95,8 @@ pub(crate) struct StoredItem {
     pub item_rev: u64,
     #[cfg(unix)]
     pub repr: spatial_plugin_protocol::Representation,
+    #[cfg(unix)]
+    pub search_path: Option<SearchPath>,
     pub state: EnricherItemState,
     pub vector: Option<std::sync::Arc<Vector>>,
 }
@@ -111,8 +113,34 @@ impl StoredItem {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SearchPath {
+    pub path: String,
+    pub root: Option<String>,
+}
+
 #[derive(Default)]
-pub(crate) struct LatestQuery {
+pub(crate) struct QuerySessions(VecDeque<(u64, LatestQuery)>);
+
+impl QuerySessions {
+    pub fn begin(&mut self, session: u64, request: u64, key: &[String]) -> CancelToken {
+        let cached = self.0.iter().position(|(id, _)| *id == session);
+        let mut latest = cached
+            .and_then(|index| self.0.remove(index))
+            .map(|(_, latest)| latest)
+            .unwrap_or_default();
+        let token = latest.begin(request, key);
+        if self.0.len() >= 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((session, latest));
+        token
+    }
+}
+
+#[derive(Default)]
+struct LatestQuery {
     request: u64,
     key: Vec<String>,
     cancel: CancelToken,

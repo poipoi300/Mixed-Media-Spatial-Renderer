@@ -18,8 +18,9 @@ use spatial_api::{
     ViewKeyInput, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
-    CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC, CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
+    CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
 };
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
@@ -46,8 +47,9 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 16] = [
+const CAPABILITIES: [&str; 17] = [
     CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_SESSION_LOAD_CONTROL,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
     CAPABILITY_DELTA_STREAM,
@@ -111,6 +113,13 @@ enum StreamUpdate {
 struct StreamConnection {
     cancel: CancelToken,
     updates: Receiver<StreamUpdate>,
+    load_cancel: Arc<Mutex<LoadCancellation>>,
+}
+
+#[derive(Default)]
+struct LoadCancellation {
+    stopped: bool,
+    session: Option<String>,
 }
 
 impl Drop for StreamConnection {
@@ -154,6 +163,9 @@ pub(crate) struct SessionStreamTask {
     stopped: bool,
     reset_scene: bool,
     connection_status: Option<String>,
+    load_complete: bool,
+    load_progress: Option<String>,
+    load_error: Option<String>,
     activity_message: Option<String>,
     pending_submit: Option<PendingSubmit>,
     rejection_ack: u64,
@@ -202,6 +214,12 @@ fn is_session_expired_error(message: &str) -> bool {
     .any(|phrase| message.contains(phrase))
 }
 
+fn cancel_catalog(client: &SpatialApiClient, id: &str) {
+    if let Err(error) = client.cancel_catalog(id) {
+        debug!("Could not cancel catalog: {error}");
+    }
+}
+
 fn submit_when_ready(
     client: &SpatialApiClient,
     request: &ProjectionRequest,
@@ -248,6 +266,9 @@ impl SessionStreamTask {
                 stopped: false,
                 reset_scene: false,
                 connection_status: None,
+                load_complete: false,
+                load_progress: None,
+                load_error: None,
                 activity_message: None,
                 pending_submit: None,
                 rejection_ack: 0,
@@ -309,11 +330,24 @@ impl SessionStreamTask {
     pub(crate) fn start(
         &mut self,
         client: SpatialApiClient,
-        request: ProjectionRequest,
+        mut request: ProjectionRequest,
         proxy: Option<EventLoopProxy<WinitUserEvent>>,
     ) {
+        if request.force_reload
+            && self.capabilities.contains(CAPABILITY_SESSION_LOAD_CONTROL)
+            && self.frame.is_none()
+        {
+            self.cancel_load_request(&client);
+        }
         self.stop();
-        if self.source_request.as_ref().is_some_and(|previous| {
+        if request.force_reload && self.capabilities.contains(CAPABILITY_SESSION_LOAD_CONTROL) {
+            if let Some(frame) = &self.frame {
+                request.session_id = Some(frame.id.clone());
+                request.stream_epoch = frame.epoch;
+            }
+            self.reset_session();
+            self.reset_scene = true;
+        } else if self.source_request.as_ref().is_some_and(|previous| {
             previous.sources != request.sources
                 || previous.roots != request.roots
                 || previous.url_catalogs != request.url_catalogs
@@ -322,6 +356,9 @@ impl SessionStreamTask {
             self.reset_scene = true;
         }
         self.stopped = false;
+        self.load_complete = false;
+        self.load_progress = None;
+        self.load_error = None;
         self.source_request = Some(request.with_client_capabilities(advertise_capabilities()));
         self.proxy = proxy;
         if self.viewport.is_none() {
@@ -343,6 +380,39 @@ impl SessionStreamTask {
         self.connection_status = Some("Session disconnected".to_owned());
     }
 
+    pub(crate) fn stop_loading(&mut self, client: &SpatialApiClient) {
+        if self.capabilities.contains(CAPABILITY_SESSION_LOAD_CONTROL) {
+            self.cancel_load_request(client);
+            self.reset_session();
+        }
+        self.stop();
+        self.load_complete = true;
+        self.load_progress = None;
+        self.load_error = None;
+        self.connection_status = Some("Loading stopped; what arrived so far stays.".into());
+    }
+
+    fn cancel_load_request(&self, client: &SpatialApiClient) {
+        let session = if let Some(stream) = &self.stream {
+            let mut stop = stream.load_cancel.lock().unwrap();
+            stop.stopped = true;
+            stop.session.take()
+        } else {
+            self.session_id().map(str::to_owned)
+        };
+        if let Some(id) = session {
+            let client = client.clone();
+            std::thread::spawn(move || cancel_catalog(&client, &id));
+        }
+    }
+
+    fn load_status(&self) -> Option<&str> {
+        self.load_error
+            .as_deref()
+            .or(self.connection_status.as_deref())
+            .or(self.load_progress.as_deref())
+    }
+
     fn connect(&mut self, client: &SpatialApiClient, delay: Duration) {
         let Some(mut request) = self.source_request.clone() else {
             return;
@@ -354,6 +424,13 @@ impl SessionStreamTask {
         let proxy = self.proxy.clone();
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
+        let load_cancel = Arc::new(Mutex::new(LoadCancellation {
+            stopped: false,
+            session: (!request.force_reload)
+                .then(|| request.session_id.clone())
+                .flatten(),
+        }));
+        let worker_load_cancel = load_cancel.clone();
         let (sender, updates) = bounded(32);
         std::thread::spawn(move || {
             std::thread::sleep(delay);
@@ -361,6 +438,23 @@ impl SessionStreamTask {
                 return;
             }
             let result = client.stream_catalog(&request, |event| {
+                if let CatalogStreamEvent::Snapshot {
+                    session_id: Some(id),
+                    ..
+                } = &event
+                {
+                    let stopped = {
+                        let mut stop = worker_load_cancel.lock().unwrap();
+                        if !stop.stopped {
+                            stop.session = Some(id.clone());
+                        }
+                        stop.stopped
+                    };
+                    if stopped {
+                        cancel_catalog(&client, id);
+                        return false;
+                    }
+                }
                 if worker_cancel.is_cancelled() {
                     return false;
                 }
@@ -376,7 +470,11 @@ impl SessionStreamTask {
                 wake(&proxy);
             }
         });
-        self.stream = Some(StreamConnection { cancel, updates });
+        self.stream = Some(StreamConnection {
+            cancel,
+            updates,
+            load_cancel,
+        });
     }
 
     /// Opens a fresh session after the host dropped this one: the sources and
@@ -387,6 +485,12 @@ impl SessionStreamTask {
         self.stream = None;
         self.connected = false;
         self.retry = 0;
+        self.load_progress = None;
+        self.load_error = None;
+        if let Some(request) = self.source_request.as_mut() {
+            request.session_id = None;
+            request.force_reload = false;
+        }
         self.connection_status = Some(if reason.is_empty() {
             "Session expired. Opening a new session...".to_owned()
         } else {
@@ -689,6 +793,7 @@ impl SessionStreamTask {
                 CatalogStreamEvent::Snapshot {
                     mut projection,
                     panel,
+                    complete,
                     session_id: Some(id),
                     stream_epoch: epoch,
                     coord_revision,
@@ -707,6 +812,15 @@ impl SessionStreamTask {
                         continue;
                     }
                     self.retry = 0;
+                    if let Some(request) = self.source_request.as_mut() {
+                        request.session_id = None;
+                        request.force_reload = false;
+                    }
+                    self.load_complete =
+                        complete || !self.capabilities.contains(CAPABILITY_SESSION_LOAD_CONTROL);
+                    if self.load_complete {
+                        self.load_progress = None;
+                    }
                     changes.new_session |= new_session;
                     changes.snapshot = true;
                     let identities: HashSet<_> = projection
@@ -737,6 +851,7 @@ impl SessionStreamTask {
                     upserts,
                     removals,
                     total,
+                    complete,
                     panel,
                     score_label,
                     trajectories,
@@ -748,6 +863,12 @@ impl SessionStreamTask {
                             && frame.coord_revision == coord_revision
                     }) =>
                 {
+                    if let Some(complete) = complete {
+                        self.load_complete = complete;
+                        if complete {
+                            self.load_progress = None;
+                        }
+                    }
                     // A reset clears the old scene, so a delta only has points
                     // to edit once this batch has accepted a fresh baseline.
                     let has_baseline = !changes.clear_scene || changes.projection.is_some();
@@ -821,7 +942,10 @@ impl SessionStreamTask {
                     if self
                         .frame
                         .as_ref()
-                        .is_some_and(|frame| frame.id == session_id) =>
+                        .is_some_and(|frame| frame.id == session_id)
+                        || self.source_request.as_ref().is_some_and(|request| {
+                            request.session_id.as_deref() == Some(&session_id)
+                        }) =>
                 {
                     self.reopen_expired_session(&scene.client, &reason);
                     changes = SessionChanges {
@@ -841,13 +965,22 @@ impl SessionStreamTask {
                     action_id,
                     state,
                 }),
-                CatalogStreamEvent::Progress { message } => {
-                    if !self.connected {
-                        self.connection_status = Some(message);
+                CatalogStreamEvent::Progress { message, .. } => {
+                    if !self.load_complete {
+                        self.load_progress = Some(message);
                     }
                 }
-                CatalogStreamEvent::Error { message } => {
-                    self.connection_status = Some(message);
+                CatalogStreamEvent::Warning { message, .. } => {
+                    self.notice = Some(message);
+                }
+                CatalogStreamEvent::Error { message, source } => {
+                    self.notice = Some(message.clone());
+                    self.load_error = Some(message);
+                    if source.is_none() {
+                        self.stop();
+                        self.load_complete = true;
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -1126,27 +1259,31 @@ pub(crate) fn poll_session_stream(
         session.keep_submitted_values(&controls.panel().values());
         controls.settle_applied_submits(seq);
     }
-    if changes.snapshot {
+    if menu.start_menu.loading && session.load_complete {
+        menu.start_menu.loading = false;
         if let Some(sources) = state.catalog.take_sources_to_remember() {
-            if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
+            if session.load_error.is_none()
+                && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none()
+            {
                 if let Err(error) = save_last_sources(&sources) {
                     eprintln!("Failed to remember sources: {error}");
                 }
             }
         }
-        if menu.start_menu.loading {
-            menu.start_menu.loading = false;
-            menu.start_menu.set_status("Session connected.");
+        if session.load_error.is_none() {
             menu.pause_menu.resume();
-        } else if session.connection_status.is_none()
-            && menu.start_menu.status != "Session connected."
-        {
-            menu.start_menu.set_status("Session connected.");
         }
     }
-    if let Some(status) = &session.connection_status {
-        if &menu.start_menu.status != status {
-            menu.start_menu.set_status(status.clone());
+    let status = session.load_status().or_else(|| {
+        if session.load_complete && session.connected {
+            Some("Session connected.")
+        } else {
+            changes.snapshot.then_some("Loading catalog...")
+        }
+    });
+    if let Some(status) = status {
+        if menu.start_menu.status != status {
+            menu.start_menu.set_status(status);
         }
     }
 }
@@ -1324,7 +1461,7 @@ pub(crate) fn report_session_viewport(
             *settings = next;
         }
     }
-    let status = session.connection_status.as_deref().or_else(|| {
+    let status = session.load_status().or_else(|| {
         if yielding {
             Some(if session.manual_yield {
                 "GPU yield (manual)"

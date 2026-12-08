@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use spatial_plugin_protocol::PluginActivityNotice;
 use spatial_sdk::{CancelToken, PluginContext};
 
-use crate::store::{lock_cancellable, Space, Vector};
+use crate::store::{lock_cancellable, SearchPath, Space, Vector};
 use crate::Config;
 
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
@@ -23,6 +23,7 @@ const MAX_HEADER: usize = 256 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const TEXT_CACHE_CAPACITY: usize = 32;
+const NATIVE_HIT_LIMIT: usize = 1000;
 const GPU_IDLE_GRACE: Duration = Duration::from_millis(750);
 const MIB: u64 = 1024 * 1024;
 const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
@@ -177,6 +178,8 @@ impl GpuStatus {
 
 pub(crate) enum RootPending {
     Paused,
+    Running,
+    Failed(String),
     Remaining(usize),
     Unknown,
 }
@@ -193,6 +196,78 @@ pub(crate) struct Daemon {
 struct QueryConnection {
     connection: Option<Connection>,
     cache: HashMap<String, Arc<Vector>>,
+    native: Option<NativeSearchCache>,
+}
+
+struct NativeSearchCache {
+    text: String,
+    paths: Vec<SearchPath>,
+    revision: u64,
+    result: Arc<NativeSearch>,
+}
+
+#[derive(Default)]
+pub(crate) struct NativeSearch {
+    pub hits: BTreeMap<String, SearchHit>,
+    pub roots: std::collections::BTreeSet<String>,
+}
+
+impl NativeSearch {
+    fn add(&mut self, hits: Vec<SearchHit>) {
+        for hit in hits {
+            if hit.score.is_finite()
+                && (0.0..=1.0).contains(&hit.score)
+                && self
+                    .hits
+                    .get(&hit.path)
+                    .is_none_or(|previous| hit.score > previous.score)
+            {
+                self.hits.insert(hit.path.clone(), hit);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchHit {
+    path: String,
+    pub score: f32,
+    #[serde(alias = "modality")]
+    kind: String,
+    pub space_id: Option<String>,
+    pub sha256: Option<String>,
+    page: Option<usize>,
+    #[serde(rename = "box")]
+    bounds: Option<[f32; 4]>,
+    time_range: Option<[f32; 2]>,
+    snippet: Option<String>,
+}
+
+impl SearchHit {
+    pub fn detail(&self) -> String {
+        let mut parts = vec![self.kind.clone()];
+        if let Some(page) = self.page {
+            parts.push(format!("page {page}"));
+        }
+        if let Some([start, end]) = self.time_range {
+            parts.push(format!("{start:.1}–{end:.1} s"));
+        }
+        if let Some([x0, y0, x1, y1]) = self.bounds {
+            parts.push(format!("region ({x0:.2}, {y0:.2})–({x1:.2}, {y1:.2})"));
+        }
+        if let Some(snippet) = &self.snippet {
+            parts.push(
+                snippet
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect(),
+            );
+        }
+        parts.join(" · ")
+    }
 }
 
 #[derive(Default)]
@@ -256,9 +331,20 @@ impl Daemon {
         texts: &[String],
     ) -> Result<Vec<Arc<Vector>>> {
         let mut query = lock_cancellable(&self.query, || scope.check())?;
-        let mut connection = self.connection(&mut query.connection, scope)?;
+        let mut connection = match self.connection(&mut query.connection, scope) {
+            Ok(connection) => connection,
+            Err(error) => {
+                scope.check()?;
+                return texts
+                    .iter()
+                    .map(|text| query.cache.get(text).cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(error);
+            }
+        };
         if connection.fresh {
             query.cache.clear();
+            query.native = None;
             connection.fresh = false;
         }
         let mut missing: Vec<String> = Vec::new();
@@ -270,13 +356,11 @@ impl Daemon {
         let result = if missing.is_empty() {
             Ok(Vec::new())
         } else {
-            self.inference(
-                &mut connection.wire(scope),
-                ctx,
-                missing.len(),
-                true,
-                |wire, device| wire.embed_text(&missing, device),
-            )
+            let mut wire = connection.wire(scope);
+            wire.limit_time(Duration::from_secs(10));
+            self.inference(&mut wire, ctx, missing.len(), true, |wire, device| {
+                wire.embed_text(&missing, device)
+            })
         };
         if result.is_ok()
             || result
@@ -297,6 +381,93 @@ impl Daemon {
         }
         query.cache.extend(fresh);
         Ok(output)
+    }
+
+    pub fn search(
+        &self,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        text: &str,
+        paths: &[SearchPath],
+        revision: u64,
+    ) -> Result<Arc<NativeSearch>> {
+        let mut query = lock_cancellable(&self.query, || scope.check())?;
+        let mut connection = self.connection(&mut query.connection, scope)?;
+        if connection.fresh {
+            query.native = None;
+        }
+        if let Some(cache) = &query.native {
+            if cache.text == text && cache.paths == paths && cache.revision == revision {
+                let result = Arc::clone(&cache.result);
+                query.connection = Some(connection);
+                return Ok(result);
+            }
+        }
+        let mut wire = connection.wire(scope);
+        wire.limit_time(Duration::from_secs(10));
+        let result = self.search_with_wire(&mut wire, ctx, text, paths);
+        if result.is_ok() {
+            query.connection = Some(connection);
+        }
+        let result = Arc::new(result?);
+        query.native = Some(NativeSearchCache {
+            text: text.to_owned(),
+            paths: paths.to_vec(),
+            revision,
+            result: Arc::clone(&result),
+        });
+        Ok(result)
+    }
+
+    fn search_with_wire(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        text: &str,
+        paths: &[SearchPath],
+    ) -> Result<NativeSearch> {
+        let mut result = NativeSearch::default();
+        let roots: std::collections::BTreeSet<_> = paths
+            .iter()
+            .filter_map(|path| path.root.as_deref())
+            .collect();
+        if !roots.is_empty() && wire.connection.root_search {
+            let roots: Vec<_> = roots.into_iter().collect();
+            let response = self.inference(wire, ctx, 1, true, |wire, device| {
+                wire.search_roots(text, &roots, device)
+            });
+            if let Some(hits) = wire.search_response(response, false)? {
+                // Root hits are unit-ranked. A saturated reply can omit eligible files.
+                if hits.len() < NATIVE_HIT_LIMIT {
+                    result.roots.extend(roots.into_iter().map(str::to_owned));
+                }
+                result.add(hits);
+            }
+        }
+        let explicit: std::collections::BTreeSet<_> = paths
+            .iter()
+            .filter(|path| {
+                !result.hits.contains_key(&path.path)
+                    && path
+                        .root
+                        .as_ref()
+                        .is_none_or(|root| !result.roots.contains(root))
+            })
+            .map(|path| path.path.as_str())
+            .collect();
+        let explicit: Vec<_> = explicit.into_iter().collect();
+        for chunk in explicit.chunks(64) {
+            if !wire.is_v2() || !wire.connection.path_search {
+                break;
+            }
+            let response = self.inference(wire, ctx, chunk.len(), true, |wire, device| {
+                wire.search_paths(text, chunk, device)
+            });
+            if let Some(hits) = wire.search_response(response, true)? {
+                result.add(hits);
+            }
+        }
+        Ok(result)
     }
 
     pub fn inference<T>(
@@ -448,6 +619,8 @@ struct Connection {
     socket: BufReader<UnixStream>,
     spaces: Option<BTreeMap<String, AdvertisedSpace>>,
     fresh: bool,
+    root_search: bool,
+    path_search: bool,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +640,8 @@ impl Connection {
             socket: BufReader::new(socket),
             spaces: None,
             fresh: true,
+            root_search: true,
+            path_search: true,
         };
         let mut wire = connection.wire(scope);
         let header = wire.request(json!({"cmd": "hello", "client": "spatial-renderer", "protocol_version": 2, "pool": "mean"}))?;
@@ -625,10 +800,33 @@ impl Wire<'_, '_> {
         }
     }
 
-    pub fn pending_files(&mut self, root: &str, estimate: bool) -> Result<RootPending> {
+    pub fn pending_files(
+        &mut self,
+        root: &str,
+        estimate: bool,
+        follow_job: bool,
+    ) -> Result<RootPending> {
         let status = self.request(json!({"cmd": "status"}))?;
+        status.status()?;
         let value: Value = status.decode()?;
-        if value["indexing"]["state"] == "paused" {
+        let indexing = &value["indexing"];
+        if let Some(job) = indexing["requests"].as_array().and_then(|requests| {
+            requests
+                .iter()
+                .rev()
+                .find(|job| job["roots"] == json!([root]))
+        }) {
+            match job["state"].as_str() {
+                Some("paused") => return Ok(RootPending::Paused),
+                Some("waiting" | "running") => return Ok(RootPending::Running),
+                Some("failed") if follow_job => {
+                    let reason = job["error"].as_str().unwrap_or("Daemon indexing failed");
+                    return Ok(RootPending::Failed(reason.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        if indexing["state"] == "paused" {
             return Ok(RootPending::Paused);
         }
         if !estimate
@@ -658,18 +856,74 @@ impl Wire<'_, '_> {
         }
     }
 
-    pub fn index_folders(
-        &mut self,
-        root: &str,
-        batch_size: usize,
-        device: &str,
-    ) -> Result<IndexStep> {
+    pub fn index_folders(&mut self, root: &str, steps: usize, device: &str) -> Result<IndexStep> {
         let header = self.request(json!({
-            "cmd": "index_folders", "roots": [root], "steps": 1, "batch_size": batch_size,
+            "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
             "pool": "mean", "device": device
         }))?;
         header.status()?;
         header.decode()
+    }
+
+    fn search_roots(
+        &mut self,
+        query: &str,
+        roots: &[&str],
+        device: &str,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_hits(json!({
+            "cmd": "search", "mode": "hybrid", "query": query, "roots": roots,
+            "limit": NATIVE_HIT_LIMIT, "pool": "mean", "device": device
+        }))
+    }
+
+    fn search_paths(
+        &mut self,
+        query: &str,
+        paths: &[&str],
+        device: &str,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_hits(json!({
+            "cmd": "search_paths", "query": query, "paths": paths, "top_k": NATIVE_HIT_LIMIT,
+            "persist": false, "pool": "mean", "device": device
+        }))
+    }
+
+    fn search_hits(&mut self, request: Value) -> Result<Vec<SearchHit>> {
+        #[derive(Deserialize)]
+        struct Response {
+            hits: Vec<SearchHit>,
+        }
+        let header = self.request(request)?;
+        header.status()?;
+        Ok(header.decode::<Response>()?.hits)
+    }
+
+    fn search_response(
+        &mut self,
+        response: Result<Vec<SearchHit>>,
+        path_search: bool,
+    ) -> Result<Option<Vec<SearchHit>>> {
+        match response {
+            Ok(hits) => Ok(Some(hits)),
+            Err(error)
+                if error
+                    .downcast_ref::<RemoteError>()
+                    .is_some_and(|error| error.code == "unknown_command") =>
+            {
+                if path_search {
+                    self.connection.path_search = false;
+                } else {
+                    self.connection.root_search = false;
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn limit_time(&mut self, timeout: Duration) {
+        self.deadline = self.deadline.min(Instant::now() + timeout);
     }
 
     pub fn vectors(&mut self, root: &str) -> Result<Rows> {
@@ -1072,6 +1326,8 @@ mod tests {
                 },
             )])),
             fresh: false,
+            root_search: true,
+            path_search: true,
         };
         let cancel = CancelToken::default();
         let scope = Scope {

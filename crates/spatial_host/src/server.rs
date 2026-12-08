@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionExecuteRequest, ActionExecuteResponse,
@@ -22,8 +22,8 @@ use spatial_api::{
     CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
     CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
-    CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
@@ -45,6 +45,7 @@ const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_SESSION_LOAD_CONTROL,
     CAPABILITY_ROOTLESS,
     CAPABILITY_POINT_KEYS,
     CAPABILITY_DELTA_STREAM,
@@ -177,6 +178,15 @@ impl Host {
             }),
             (Method::Post, ["projection"]) => {
                 self.sessions.projection(read_projection(request)?)?
+            }
+            (Method::Post, ["catalog", "cancel"]) => {
+                #[derive(Deserialize)]
+                struct CancelCatalog {
+                    session_id: String,
+                }
+                let cancel = read_body::<CancelCatalog>(request)?;
+                self.sessions.cancel(&cancel.session_id)?;
+                json!({})
             }
             (Method::Post, ["viewport"]) => {
                 self.sessions

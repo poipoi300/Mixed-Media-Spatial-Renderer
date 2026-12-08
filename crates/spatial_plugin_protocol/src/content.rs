@@ -1,7 +1,7 @@
 //! Content representations, stamps, facet columns, enricher states, and
 //! typed JSON-RPC payloads exchanged between `spatial_host` and plugins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use spatial_api::{
@@ -381,6 +381,8 @@ pub struct SourceItemsBatchParams {
     pub removals: Vec<ItemKey>,
     #[serde(default)]
     pub progress_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub complete: bool,
 }
@@ -454,6 +456,8 @@ pub struct EnrichBatchItem {
 pub struct EnrichBatchParams {
     pub enricher_id: String,
     pub request_id: u64,
+    #[serde(default, skip_serializing_if = "session_is_unset")]
+    pub session: u64,
     pub items: Vec<EnrichBatchItem>,
     #[serde(default)]
     pub control_values: ControlValues,
@@ -487,6 +491,10 @@ pub struct EnrichBatchResult {
     pub facet_schemas: Vec<FacetSchema>,
 }
 
+fn session_is_unset(session: &u64) -> bool {
+    *session == 0
+}
+
 // ---------------------------------------------------------------------------
 // Layout RPC payloads
 // ---------------------------------------------------------------------------
@@ -495,6 +503,14 @@ pub struct EnrichBatchResult {
 pub struct LayoutProjectParams {
     pub layout_id: String,
     pub item_ids: Vec<u64>,
+    /// Stable identity of the source selection, independent of the current page.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub catalog_id: String,
+    #[serde(default, skip_serializing_if = "session_is_unset")]
+    pub session: u64,
+    /// Whether the host's initial collection and enrichment have settled.
+    #[serde(default)]
+    pub catalog_complete: bool,
     #[serde(default)]
     pub facet_columns: Vec<FacetColumn>,
     #[serde(default)]
@@ -520,6 +536,26 @@ pub struct LayoutPointOutput {
     pub mutable_position: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutScore {
+    pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutScores {
+    pub label: String,
+    #[serde(default)]
+    pub values: BTreeMap<u64, LayoutScore>,
+    /// The layout has positioned points by these scores.
+    #[serde(default)]
+    pub places: bool,
+    /// The score map defines which items may appear on the page.
+    #[serde(default)]
+    pub filters: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LayoutProjectResult {
     /// Coordinate-frame identity; the host bumps `coord_revision` only when
@@ -537,6 +573,12 @@ pub struct LayoutProjectResult {
     /// Items omitted by the layout mapped to human-readable dock reason.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unmapped_reasons: BTreeMap<u64, String>,
+    /// Items excluded from the page and its unmapped dock.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded_ids: BTreeSet<u64>,
+    /// When present, supplies the scene's score channel, including unscored items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scores: Option<LayoutScores>,
     #[serde(default)]
     pub score_axis: ScoreAxisPolicy,
     #[serde(default)]
