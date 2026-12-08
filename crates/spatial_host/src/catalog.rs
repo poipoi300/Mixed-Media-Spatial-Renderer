@@ -1001,13 +1001,14 @@ pub fn columns(
     items: &[&Item],
     schemas: &BTreeMap<String, FacetSchema>,
 ) -> (Vec<FacetColumn>, Attachments) {
-    layout_columns(items, schemas, None)
+    layout_columns(items, schemas, None, false)
 }
 
 pub(crate) fn layout_columns(
     items: &[&Item],
     schemas: &BTreeMap<String, FacetSchema>,
     inputs: Option<&[String]>,
+    precise_timestamps: bool,
 ) -> (Vec<FacetColumn>, Attachments) {
     let needs_media_kind =
         inputs.is_some_and(|inputs| inputs.iter().any(|key| key == "std.media_type"));
@@ -1040,7 +1041,9 @@ pub(crate) fn layout_columns(
         let schema = schemas.get(key);
         let display_name = schema.map_or_else(|| key.clone(), |schema| schema.display_name.clone());
         let values: Vec<_> = rows.iter().map(|row| row.get(key)).collect();
-        let numeric = schema.is_some_and(|schema| schema.kind == FacetValueKind::Numeric)
+        let timestamp = key == "std.created_at";
+        let numeric = timestamp
+            || schema.is_some_and(|schema| schema.kind == FacetValueKind::Numeric)
             || (schema.is_none()
                 && values
                     .iter()
@@ -1048,8 +1051,26 @@ pub(crate) fn layout_columns(
                     .all(|value| matches!(value, FacetValue::Float(_) | FacetValue::Int(_))));
         let attachment_id = attachments.len() as u32;
         let len = values.len();
-        // Timestamp strings round-trip f64 through the existing categorical wire format.
-        if numeric && key != "std.created_at" {
+        if timestamp && precise_timestamps {
+            let data = values
+                .into_iter()
+                .flat_map(|value| {
+                    match value {
+                        Some(FacetValue::Int(value)) => *value as f64,
+                        Some(FacetValue::Float(value)) if value.is_finite() => *value,
+                        _ => f64::NAN,
+                    }
+                    .to_le_bytes()
+                })
+                .collect();
+            attachments.push((attachment_id, data));
+            result.push(FacetColumn::NumericF64 {
+                key: key.clone(),
+                display_name,
+                attachment_id,
+                len,
+            });
+        } else if numeric {
             let data = values
                 .into_iter()
                 .flat_map(|value| {

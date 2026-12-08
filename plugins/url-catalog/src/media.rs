@@ -301,7 +301,10 @@ pub fn fetch_bounded_copy(
     let sidecar_path = fetched_dir.join(format!("{key}.v2.meta.json"));
 
     if let Some(cached) = try_reuse_cached(&sidecar_path, fetched_dir, max_bytes) {
-        let _ = File::open(&sidecar_path).and_then(|file| file.set_modified(SystemTime::now()));
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&sidecar_path)
+            .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(cached);
     }
 
@@ -1198,7 +1201,9 @@ mod budget_tests {
                 .unwrap(),
             )
             .unwrap();
-            File::open(&sidecar)
+            OpenOptions::new()
+                .write(true)
+                .open(&sidecar)
                 .unwrap()
                 .set_modified(timestamp)
                 .unwrap();

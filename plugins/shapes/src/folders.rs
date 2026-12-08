@@ -19,7 +19,7 @@ pub(crate) fn facet<'a>(
     let column = columns.iter().find(|column| match column {
         FacetColumn::CategoricalInline { key: name, .. }
         | FacetColumn::Categorical { key: name, .. } => name == key,
-        FacetColumn::NumericF32 { .. } => false,
+        FacetColumn::NumericF32 { .. } | FacetColumn::NumericF64 { .. } => false,
     });
     let Some(column) = column else {
         return Ok(vec![None; count]);

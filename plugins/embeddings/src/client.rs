@@ -28,6 +28,7 @@ const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_CACHE_CAPACITY: usize = 32;
 const NATIVE_HIT_LIMIT: usize = 1000;
 const NATIVE_CACHE_CAPACITY: usize = 4;
+const TEXT_SCORE_CACHE_CAPACITY: usize = 4;
 const NATIVE_ERROR_TTL: Duration = Duration::from_secs(3);
 const EXPLICIT_PATH_LIMIT: usize = 128;
 pub(crate) const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
@@ -204,6 +205,25 @@ struct QueryConnection {
     connection: Option<Connection>,
     cache: HashMap<String, Arc<Vector>>,
     native: VecDeque<NativeSearchCache>,
+    text_scores: VecDeque<(TextScoreKey, Arc<TextScores>)>,
+}
+
+impl QueryConnection {
+    fn refresh(&mut self, connection: &mut Connection) {
+        if std::mem::take(&mut connection.fresh) {
+            self.cache.clear();
+            self.native.retain(|cache| cache.expires.is_some());
+            self.text_scores.clear();
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct TextScoreKey {
+    prompts: Vec<String>,
+    roots: BTreeSet<String>,
+    explicit_paths: BTreeSet<String>,
+    revision: u64,
 }
 
 struct NativeSearchCache {
@@ -386,11 +406,7 @@ impl Daemon {
                     .ok_or(error);
             }
         };
-        if connection.fresh {
-            query.cache.clear();
-            query.native.retain(|cache| cache.expires.is_some());
-            connection.fresh = false;
-        }
+        query.refresh(&mut connection);
         let mut missing: Vec<String> = Vec::new();
         for text in texts {
             if !query.cache.contains_key(text) && !missing.contains(text) {
@@ -428,61 +444,70 @@ impl Daemon {
         scope: &Scope<'_>,
         texts: &[String],
         paths: &[&SearchPath],
-    ) -> Result<Option<TextScores>> {
+        revision: u64,
+    ) -> Result<Option<Arc<TextScores>>> {
+        let key = TextScoreKey {
+            prompts: texts.to_vec(),
+            roots: paths.iter().filter_map(|path| path.root.clone()).collect(),
+            explicit_paths: paths
+                .iter()
+                .filter(|path| path.root.is_none())
+                .map(|path| path.path.clone())
+                .collect(),
+            revision,
+        };
         let mut query = lock_cancellable(&self.query, || scope.check())?;
         let mut connection = self.connection(&mut query.connection, scope)?;
-        if connection.fresh {
-            query.cache.clear();
-            query.native.clear();
-            connection.fresh = false;
+        query.refresh(&mut connection);
+        if let Some(scores) = query
+            .text_scores
+            .iter()
+            .find_map(|(cached_key, scores)| (cached_key == &key).then(|| Arc::clone(scores)))
+        {
+            query.connection = Some(connection);
+            scope.check()?;
+            return Ok(Some(scores));
         }
-        let result = self.score_texts_with_wire(&mut connection.wire(scope), ctx, texts, paths);
+        let result = self.score_texts_with_wire(&mut connection.wire(scope), ctx, &key);
         if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
             query.connection = Some(connection);
         }
-        result
+        let Some(scores) = result? else {
+            return Ok(None);
+        };
+        scope.check()?;
+        let scores = Arc::new(scores);
+        if query.text_scores.len() == TEXT_SCORE_CACHE_CAPACITY {
+            query.text_scores.pop_front();
+        }
+        query.text_scores.push_back((key, Arc::clone(&scores)));
+        Ok(Some(scores))
     }
 
     fn score_texts_with_wire(
         &self,
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
-        texts: &[String],
-        paths: &[&SearchPath],
+        key: &TextScoreKey,
     ) -> Result<Option<TextScores>> {
-        let roots: BTreeSet<_> = paths
-            .iter()
-            .filter_map(|path| path.root.as_deref())
-            .collect();
-        let explicit: BTreeSet<_> = paths
-            .iter()
-            .filter(|path| path.root.is_none())
-            .map(|path| path.path.as_str())
-            .collect();
         let mut responses = None;
-        let calls = (!roots.is_empty())
-            .then(|| {
-                (
-                    "score_texts",
-                    "roots",
-                    roots.into_iter().collect::<Vec<_>>(),
-                )
-            })
+        let calls = (!key.roots.is_empty())
+            .then(|| ("score_texts", "roots", key.roots.iter().collect::<Vec<_>>()))
             .into_iter()
             .chain(
-                explicit
-                    .into_iter()
+                key.explicit_paths
+                    .iter()
                     .collect::<Vec<_>>()
                     .chunks(64)
                     .map(|chunk| ("score_texts_paths", "paths", chunk.to_vec())),
             )
             .collect::<Vec<_>>();
-        for (command, key, values) in calls {
-            let result = self.inference(wire, ctx, texts.len(), true, |wire, device| {
+        for (command, field, values) in calls {
+            let result = self.inference(wire, ctx, key.prompts.len(), true, |wire, device| {
                 wire.with_timeout(TEXT_TIMEOUT, |wire| {
                     let mut request =
-                        json!({"cmd": command, "texts": texts, "pool": "mean", "device": device});
-                    request[key] = json!(values);
+                        json!({"cmd": command, "texts": key.prompts, "pool": "mean", "device": device});
+                    request[field] = json!(values);
                     let reply = wire.request(request)?;
                     reply.status()?;
                     reply.decode::<TextScores>()
@@ -547,6 +572,7 @@ impl Daemon {
         let mut native = NativeSearch::default();
         let attempt = match self.connection(&mut query.connection, scope) {
             Ok(mut connection) => {
+                query.refresh(&mut connection);
                 let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
                     self.search_with_wire(wire, ctx, text, paths, &mut native)
                 });
@@ -1059,7 +1085,8 @@ impl Wire<'_, '_> {
             pending_files: usize,
         }
         let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
-            wire.request(json!({"cmd": "estimate", "roots": [root], "excludes": []}))
+            // Omitting excludes preserves the root's registered or inherited exclusions.
+            wire.request(json!({"cmd": "estimate", "roots": [root]}))
         })?;
         match header.status() {
             Ok(_) => Ok(RootPending::Remaining(
@@ -1078,8 +1105,9 @@ impl Wire<'_, '_> {
 
     pub fn index_folders(&mut self, root: &str, steps: usize, device: &str) -> Result<IndexStep> {
         let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            // Omitting excludes preserves the root's registered or inherited exclusions.
             wire.request(json!({
-                "cmd": "index_folders", "roots": [root], "excludes": [], "steps": steps, "batch_size": 1,
+                "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
                 "pool": "mean", "device": device
             }))
         })?;

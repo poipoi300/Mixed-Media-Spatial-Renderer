@@ -506,6 +506,14 @@ impl LayoutHandler for Plugin {
                         }
                         key
                     }
+                    FacetColumn::NumericF64 { key, .. } => {
+                        for (index, value) in
+                            attachments.numeric_f64(column)?.into_iter().enumerate()
+                        {
+                            values.raw_set(index + 1, value)?;
+                        }
+                        key
+                    }
                     FacetColumn::Categorical { key, .. }
                     | FacetColumn::CategoricalInline { key, .. } => {
                         for (index, value) in

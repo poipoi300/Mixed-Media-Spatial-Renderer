@@ -566,7 +566,7 @@ fn url_pages_sort_naturally_with_unset_first_and_report_density() {
     };
     assert_eq!(stats("X Page"), Some("2 / 100.0%"));
     assert_eq!(stats("shown"), Some("3 / 6"));
-    assert_eq!(stats("per cell"), Some("3.0000"));
+    assert_eq!(stats("per cell"), Some("2.0000"));
     let panel = panel(&result);
     let ControlWidget::Select { options, .. } = panel.find("x_axis").unwrap() else {
         panic!("expected axis options")
@@ -577,7 +577,7 @@ fn url_pages_sort_naturally_with_unset_first_and_report_density() {
 }
 
 #[test]
-fn duplicate_facets_are_rejected_and_legacy_axis_aliases_resolve() {
+fn axis_activations_reject_duplicate_facets_with_a_usable_panel() {
     let (mut params, _) = mixed();
     params.facet_columns = vec![inline("url.page", "Page", &["page 2"], &[0; 6])];
     params.control_values = [
@@ -585,17 +585,60 @@ fn duplicate_facets_are_rejected_and_legacy_axis_aliases_resolve() {
         ("y_axis".into(), text("url.page")),
     ]
     .into();
+    for activation in ["y_axis", "y"] {
+        params.activated = Some(activation.into());
+        let result = run(&params, &AttachmentMap::default());
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Each axis needs its own dimension.")
+        );
+        assert_eq!(axis_values(&result), ["url.page", "none", "none"]);
+        assert!(result.stats.iter().any(|stat| {
+            stat.label == "Dimensions axes" && Some(stat.value.as_str()) == result.error.as_deref()
+        }));
+    }
+}
+
+#[test]
+fn saved_and_cli_axes_clear_later_duplicates() {
+    let (mut params, _) = mixed();
+    params.facet_columns = vec![inline("url.page", "Page", &["page 2"], &[0; 6])];
+    for later_axis in ["y", "y_axis"] {
+        params.control_values = [
+            ("x".into(), ControlValue::Number(1.0)),
+            (later_axis.into(), text("url.page")),
+            ("z_axis".into(), text("url.page")),
+        ]
+        .into();
+        for active in [None, Some("packing".into())] {
+            params.activated = active;
+            let result = run(&params, &AttachmentMap::default());
+            assert_eq!(result.error, None);
+            assert_eq!(result.points.len(), params.item_ids.len());
+            assert_eq!(axis_values(&result), ["url.page", "none", "none"]);
+            for axis in ["Y", "Z"] {
+                assert!(result.stats.iter().any(|stat| {
+                    stat.label == "Dimensions axes"
+                        && stat
+                            .value
+                            .contains(&format!("Cleared {axis} because X already uses Page."))
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn non_numeric_duration_is_missing_when_deriving_media_length() {
+    let (mut params, _) = mixed();
+    params.facet_columns = vec![inline("std.duration_s", "Duration", &["5.0"], &[0; 6])];
+    params.control_values = [("x_axis".into(), text("std.media_length_bucket"))].into();
     let result = run(&params, &AttachmentMap::default());
-    assert_eq!(
-        result.error.as_deref(),
-        Some("Each axis needs its own dimension.")
-    );
-    params.control_values.remove("y_axis");
-    params.control_values.insert("x".into(), text("url.page"));
-    assert_eq!(
-        axis_values(&run(&params, &AttachmentMap::default()))[0],
-        "url.page"
-    );
+    assert_eq!(result.points.len(), params.item_ids.len());
+    assert!(result
+        .points
+        .iter()
+        .all(|point| point.coordinate_labels[0].as_deref() == Some("no length")));
 }
 
 #[cfg(unix)]
@@ -613,14 +656,24 @@ fn fractional_timestamps_use_local_calendar_days() {
         return;
     }
     let (mut params, _) = mixed();
-    params.facet_columns = vec![inline(
-        "std.created_at",
-        "Created at",
-        &["1735707599.875", "1735707600.125"],
-        &[0, 1, 0, 1, 0, 1],
-    )];
+    params.facet_columns = vec![FacetColumn::NumericF64 {
+        key: "std.created_at".into(),
+        display_name: "Created at".into(),
+        attachment_id: 0,
+        len: 6,
+    }];
+    let mut attachments = AttachmentMap::default();
+    attachments.insert(
+        0,
+        [1_735_707_599.875_f64, 1_735_707_600.125]
+            .into_iter()
+            .cycle()
+            .take(6)
+            .flat_map(f64::to_le_bytes)
+            .collect(),
+    );
     params.control_values = [("x_axis".into(), text("std.created_at"))].into();
-    let result = run(&params, &AttachmentMap::default());
+    let result = run(&params, &attachments);
     assert_eq!(
         result.points[0].coordinate_labels[0].as_deref(),
         Some("2024-12-31")

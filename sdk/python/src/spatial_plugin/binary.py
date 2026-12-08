@@ -38,6 +38,19 @@ def decode_f32_column(
     return list(struct.unpack(f"<{count}f", data))
 
 
+def decode_f64_column(
+    data: bytes | bytearray | memoryview,
+    expected_len: int | None = None,
+) -> list[float]:
+    """Unpacks little-endian IEEE 754 ``f64`` bytes into a list of floats."""
+    count, remainder = divmod(len(data), 8)
+    if remainder:
+        raise ValueError(f"f64 column byte length {len(data)} is not a multiple of 8")
+    if expected_len is not None and count != expected_len:
+        raise ValueError(f"f64 column length mismatch: got {count}, expected {expected_len}")
+    return list(struct.unpack(f"<{count}d", data))
+
+
 def encode_u32_column(values: Iterable[int]) -> bytes:
     """Packs an iterable of unsigned 32-bit integers into little-endian ``u32`` bytes."""
     ints = [int(value) for value in values]
@@ -100,6 +113,9 @@ class MessageAttachments:
 
     def decode_f32(self, attachment_id: int, expected_len: int | None = None) -> list[float]:
         return decode_f32_column(self[attachment_id], expected_len=expected_len)
+
+    def decode_f64(self, attachment_id: int, expected_len: int | None = None) -> list[float]:
+        return decode_f64_column(self[attachment_id], expected_len=expected_len)
 
     def decode_u32(self, attachment_id: int, expected_len: int | None = None) -> list[int]:
         return decode_u32_column(self[attachment_id], expected_len=expected_len)

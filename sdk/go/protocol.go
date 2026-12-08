@@ -193,7 +193,7 @@ type FacetColumn struct {
 // MarshalJSON encodes exact tagged fields for each FacetColumn encoding.
 func (c FacetColumn) MarshalJSON() ([]byte, error) {
 	switch c.Encoding {
-	case "numeric_f32":
+	case "numeric_f32", "numeric_f64":
 		return json.Marshal(struct {
 			Encoding     string `json:"encoding"`
 			Key          string `json:"key"`
@@ -243,6 +243,14 @@ func (c FacetColumn) DecodeNumeric(att *MessageAttachments) ([]float32, error) {
 		return nil, fmt.Errorf("column %q has encoding %q, expected numeric_f32", c.Key, c.Encoding)
 	}
 	return att.DecodeF32(c.AttachmentID, c.Len)
+}
+
+// DecodeNumericF64 decodes a numeric_f64 column using the message's binary attachments.
+func (c FacetColumn) DecodeNumericF64(att *MessageAttachments) ([]float64, error) {
+	if c.Encoding != "numeric_f64" {
+		return nil, fmt.Errorf("column %q has encoding %q, expected numeric_f64", c.Key, c.Encoding)
+	}
+	return att.DecodeF64(c.AttachmentID, c.Len)
 }
 
 // DecodeCategorical decodes a categorical or categorical_inline column into string pointers
@@ -553,6 +561,15 @@ func (p *LayoutProjectParams) NumericColumn(key string) ([]float32, error) {
 		return nil, fmt.Errorf("missing facet column %q", key)
 	}
 	return col.DecodeNumeric(p.Attachments)
+}
+
+// NumericColumnF64 decodes a numeric_f64 FacetColumn by key.
+func (p *LayoutProjectParams) NumericColumnF64(key string) ([]float64, error) {
+	col, ok := p.Column(key)
+	if !ok {
+		return nil, fmt.Errorf("missing facet column %q", key)
+	}
+	return col.DecodeNumericF64(p.Attachments)
 }
 
 // CategoricalColumn decodes a categorical FacetColumn by key.

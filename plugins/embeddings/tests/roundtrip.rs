@@ -1756,7 +1756,7 @@ fn cpu_resolved_and_empty_gpu_batches_emit_no_activity() {
         .iter()
         .all(|item| item.state == Some(EnricherItemState::Done)));
     assert_eq!(daemon.calls("estimate").len(), 1);
-    assert_eq!(daemon.calls("estimate")[0].body["excludes"], json!([]));
+    assert!(daemon.calls("estimate")[0].body.get("excludes").is_none());
     assert_eq!(daemon.calls("index_folders")[0].body["device"], "cpu");
     assert_eq!(daemon.calls("embed_paths")[0].body["device"], "cpu");
     session.finish();
@@ -2036,7 +2036,7 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
             "hello" => hello_v2(),
             "status" => ndjson(json!({"indexing":{"state":"idle"}})),
             "index_folders" => {
-                assert_eq!(request["excludes"], json!([]));
+                assert!(request.get("excludes").is_none());
                 ndjson(json!({"state":"idle","remaining":0}))
             }
             "vectors" => indexed(vec![(
@@ -2085,6 +2085,14 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
         [Some("native".into()), Some("not native".into())]
     );
     assert!(daemon.calls("embed_text").is_empty());
+    let cached = session.project(
+        8,
+        &[1],
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
+        false,
+    );
+    assert_eq!(cached.points[0].position, native.points[0].position);
+    assert_eq!(daemon.calls("score_texts").len(), 1);
     let fallback = session.project(
         5,
         &[1],
@@ -2115,6 +2123,81 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
             .any(|stat| stat.label == "Text embeddings" && stat.value.contains(detail)));
         assert!(failed.points.is_empty() && failed.axis_labels.iter().all(Option::is_none));
     }
+    session.finish();
+}
+
+#[test]
+fn native_single_poles_fall_back_for_individual_missing_scores() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("partial-scoring.sock");
+    let images = [
+        file(folder.path(), "scored.png", b"a"),
+        file(folder.path(), "errored.png", b"b"),
+        file(folder.path(), "omitted.png", b"c"),
+    ];
+    let daemon = Mock::start(&socket, {
+        let paths = images
+            .each_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .map(|path| {
+                        (
+                            path.clone(),
+                            "image",
+                            "visual",
+                            None,
+                            Some([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    })
+                    .collect(),
+            ),
+            "score_texts" => ndjson(json!({
+                "layout_space_id": "visual", "dim": DIM, "scoring_mode": "cosine",
+                "scores": {paths[0].clone(): [0.25], paths[1].clone(): [0.5]},
+                "errors": {paths[1].clone(): "File unavailable"}
+            })),
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let items = std::array::from_fn::<_, 3, _>(|i| {
+        item(
+            i as u64 + 1,
+            &images[i],
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )
+    });
+    session.enrich(3, &items, json!({}));
+    let result = session.project(
+        4,
+        &[1, 2, 3],
+        json!({"mode":"text_axes","text_axis_x_pos":"east"}),
+        false,
+    );
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result
+            .points
+            .iter()
+            .map(|point| point.position[0])
+            .collect::<Vec<_>>(),
+        [3.0, 12.0, 12.0]
+    );
+    assert!(result
+        .stats
+        .iter()
+        .any(|stat| { stat.label == "Cosine fallback" && stat.value == "2 / 3 items" }));
+    assert_eq!(daemon.calls("embed_text").len(), 1);
     session.finish();
 }
 

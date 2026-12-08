@@ -61,6 +61,30 @@ impl AttachmentMap {
             .collect())
     }
 
+    pub fn numeric_f64(&self, column: &FacetColumn) -> Result<Vec<Option<f64>>> {
+        let FacetColumn::NumericF64 {
+            attachment_id, len, ..
+        } = column
+        else {
+            anyhow::bail!("expected a numeric_f64 facet column");
+        };
+        let bytes = self
+            .get(*attachment_id)
+            .context("missing numeric attachment")?;
+        ensure!(
+            len.checked_mul(8) == Some(bytes.len()),
+            "attachment length differs from column length"
+        );
+        let (words, _) = bytes.as_chunks::<8>();
+        Ok(words
+            .iter()
+            .map(|&word| {
+                let value = f64::from_le_bytes(word);
+                (!value.is_nan()).then_some(value)
+            })
+            .collect())
+    }
+
     pub fn categorical<'a>(&self, column: &'a FacetColumn) -> Result<Vec<Option<&'a str>>> {
         let decoded;
         let (dict, codes, null_code) = match column {

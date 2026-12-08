@@ -103,6 +103,27 @@ func (m *MessageAttachments) DecodeF32(attachmentID uint32, expectedLen int) ([]
 	return DecodeF32LE(raw, expectedLen)
 }
 
+// DecodeF64 decodes attachmentID as a little-endian f64 column.
+// Pass expectedLen < 0 to accept any length divisible by 8.
+func (m *MessageAttachments) DecodeF64(attachmentID uint32, expectedLen int) ([]float64, error) {
+	raw, ok := m.Get(attachmentID)
+	if !ok {
+		return nil, fmt.Errorf("missing binary attachment %d", attachmentID)
+	}
+	if len(raw)%8 != 0 {
+		return nil, fmt.Errorf("f64 column byte length %d is not a multiple of 8", len(raw))
+	}
+	count := len(raw) / 8
+	if expectedLen >= 0 && count != expectedLen {
+		return nil, fmt.Errorf("f64 column length mismatch: got %d, expected %d", count, expectedLen)
+	}
+	out := make([]float64, count)
+	for i := range out {
+		out[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw[i*8 : (i+1)*8]))
+	}
+	return out, nil
+}
+
 // DecodeU32 decodes attachmentID as a little-endian u32 column.
 func (m *MessageAttachments) DecodeU32(attachmentID uint32, expectedLen int) ([]uint32, error) {
 	raw, ok := m.Get(attachmentID)

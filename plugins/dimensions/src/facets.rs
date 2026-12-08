@@ -12,7 +12,7 @@ const CREATED_AT: &str = "std.created_at";
 const MEDIA_LENGTH: &str = "std.media_length_bucket";
 const DURATION: &str = "std.duration_s";
 
-const LENGTH_BUCKETS: [(f32, &str); 12] = [
+const LENGTH_BUCKETS: [(f64, &str); 12] = [
     (5.0, "under 5 s"),
     (15.0, "5-15 s"),
     (30.0, "15-30 s"),
@@ -24,7 +24,7 @@ const LENGTH_BUCKETS: [(f32, &str); 12] = [
     (2400.0, "20-40 min"),
     (3600.0, "40 min-1 h"),
     (7200.0, "1-2 h"),
-    (f32::INFINITY, "2 h or more"),
+    (f64::INFINITY, "2 h or more"),
 ];
 
 pub(crate) struct Facets<'a> {
@@ -55,6 +55,9 @@ impl<'a> Facets<'a> {
             .map(|column| {
                 let (key, display_name) = match column {
                     FacetColumn::NumericF32 {
+                        key, display_name, ..
+                    }
+                    | FacetColumn::NumericF64 {
                         key, display_name, ..
                     }
                     | FacetColumn::Categorical {
@@ -191,10 +194,12 @@ impl<'a> Facets<'a> {
 
     pub fn uses_numeric_buckets(&self, key: &str) -> bool {
         key != CREATED_AT
-            && self
-                .columns
-                .get(key)
-                .is_some_and(|(_, column)| matches!(column, FacetColumn::NumericF32 { .. }))
+            && self.columns.get(key).is_some_and(|(_, column)| {
+                matches!(
+                    column,
+                    FacetColumn::NumericF32 { .. } | FacetColumn::NumericF64 { .. }
+                )
+            })
     }
 
     pub fn display_name(&self, key: &str) -> String {
@@ -273,6 +278,20 @@ impl<'a> Facets<'a> {
                     .map(|value| value.and_then(|seconds| local_day(f64::from(seconds))))
                     .collect()
             }
+            Some((_, column @ FacetColumn::NumericF64 { .. })) => {
+                let values = self.numeric_f64(column)?;
+                ensure!(
+                    values.len() == self.count,
+                    "facet {key} must have one value per item"
+                );
+                if self.uses_numeric_buckets(key) {
+                    return Ok(numeric_buckets(&values, bucket_count));
+                }
+                values
+                    .into_iter()
+                    .map(|value| value.and_then(local_day))
+                    .collect()
+            }
             Some((_, column)) => self
                 .attachments
                 .categorical(column)?
@@ -288,15 +307,23 @@ impl<'a> Facets<'a> {
                     })
                 })
                 .collect(),
-            None if key == MEDIA_LENGTH => self
-                .columns
-                .get(DURATION)
-                .map(|(_, column)| self.numeric(column))
-                .transpose()?
-                .unwrap_or_else(|| vec![None; self.count])
-                .into_iter()
-                .map(|value| value.and_then(length_bucket).map(str::to_owned))
-                .collect(),
+            None if key == MEDIA_LENGTH => {
+                let duration = match self.columns.get(DURATION) {
+                    Some((_, column @ FacetColumn::NumericF32 { .. })) => self
+                        .numeric(column)?
+                        .into_iter()
+                        .map(|value| value.map(f64::from))
+                        .collect(),
+                    Some((_, column @ FacetColumn::NumericF64 { .. })) => {
+                        self.numeric_f64(column)?
+                    }
+                    _ => vec![None; self.count],
+                };
+                duration
+                    .into_iter()
+                    .map(|value| value.and_then(length_bucket).map(str::to_owned))
+                    .collect()
+            }
             None => vec![None; self.count],
         };
         ensure!(
@@ -321,6 +348,15 @@ impl<'a> Facets<'a> {
             .map(|value| value.filter(|value| value.is_finite()))
             .collect())
     }
+
+    fn numeric_f64(&self, column: &FacetColumn) -> Result<Vec<Option<f64>>> {
+        Ok(self
+            .attachments
+            .numeric_f64(column)?
+            .into_iter()
+            .map(|value| value.filter(|value| value.is_finite()))
+            .collect())
+    }
 }
 
 pub(crate) fn missing_label(key: &str) -> &'static str {
@@ -331,7 +367,7 @@ pub(crate) fn missing_label(key: &str) -> &'static str {
     }
 }
 
-fn length_bucket(duration: f32) -> Option<&'static str> {
+fn length_bucket(duration: f64) -> Option<&'static str> {
     if duration <= 0.0 {
         return None;
     }
@@ -407,13 +443,19 @@ fn rank_values(values: Vec<Option<String>>, media_length: bool) -> Axis {
     Axis { ranks, labels }
 }
 
-fn numeric_buckets(values: &[Option<f32>], count: usize) -> Axis {
+fn numeric_buckets<T>(values: &[Option<T>], count: usize) -> Axis
+where
+    T: Copy + PartialOrd + Into<f64> + std::fmt::Display,
+{
     let mut finite = values.iter().flatten().copied();
     let Some(first) = finite.next() else {
         return rank_values(vec![None; values.len()], false);
     };
     let (min, max) = finite.fold((first, first), |(min, max), value| {
-        (min.min(value), max.max(value))
+        (
+            if value < min { value } else { min },
+            if value > max { value } else { max },
+        )
     });
     if min == max {
         return rank_values(
@@ -425,8 +467,8 @@ fn numeric_buckets(values: &[Option<f32>], count: usize) -> Axis {
         );
     }
 
-    let min = f64::from(min);
-    let max = f64::from(max);
+    let min = min.into();
+    let max = max.into();
     let width = (max - min) / count as f64;
     let bounds: Vec<_> = (0..=count)
         .map(|index| {
@@ -441,7 +483,7 @@ fn numeric_buckets(values: &[Option<f32>], count: usize) -> Axis {
         .iter()
         .map(|value| {
             value.map(|value| {
-                let index = bounds.partition_point(|bound| *bound <= f64::from(value));
+                let index = bounds.partition_point(|bound| *bound <= value.into());
                 index.saturating_sub(1).min(count - 1)
             })
         })

@@ -340,7 +340,8 @@ fn animation_duration(path: &Path, mime: &str, cancelled: &impl Fn() -> bool) ->
                     return None;
                 }
                 count += 1;
-                milliseconds += u64::from(frame.delay) * 10;
+                let delay = if frame.delay < 2 { 10 } else { frame.delay };
+                milliseconds += u64::from(delay) * 10;
             }
             (count > 1).then_some(milliseconds)?
         }
@@ -560,6 +561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, delays, expected) in [
             ("animated.gif", &[10, 31][..], Some(FacetValue::Float(0.41))),
+            ("short.gif", &[0, 1, 2][..], Some(FacetValue::Float(0.22))),
             ("still.gif", &[20][..], None),
         ] {
             let path = dir.path().join(name);

@@ -625,7 +625,7 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
 }
 
 #[test]
-fn timestamp_columns_preserve_subsecond_epoch_precision() {
+fn generic_layouts_receive_numeric_timestamp_columns() {
     let origin = origin(0, LOCAL_FS);
     let mut catalog = Catalog::default();
     let times = [1_735_707_599.875, 1_735_707_600.125];
@@ -635,17 +635,25 @@ fn timestamp_columns_preserve_subsecond_epoch_precision() {
             .insert("std.created_at".into(), FacetValue::Float(time));
         catalog.upsert(&origin, item);
     }
-    let (columns, _) = columns(&catalog.ordered_items(), &BTreeMap::new());
-    let values = columns.iter().find_map(|column| match column {
-        FacetColumn::CategoricalInline {
-            key, dict, codes, ..
-        } if key == "std.created_at" => Some(
-            codes
-                .iter()
-                .map(|&index| dict[index as usize].parse::<f64>().unwrap())
-                .collect::<Vec<_>>(),
-        ),
-        _ => None,
-    });
-    assert_eq!(values.unwrap(), times);
+    let (columns, attachments) = columns(&catalog.ordered_items(), &BTreeMap::new());
+    let (id, len) = columns
+        .iter()
+        .find_map(|column| match column {
+            FacetColumn::NumericF32 {
+                key,
+                attachment_id,
+                len,
+                ..
+            } if key == "std.created_at" => Some((*attachment_id, *len)),
+            _ => None,
+        })
+        .expect("expected a numeric_f32 timestamp column");
+    assert_eq!(len, times.len());
+    assert_eq!(
+        attachments[id as usize].1,
+        times
+            .into_iter()
+            .flat_map(|time| (time as f32).to_le_bytes())
+            .collect::<Vec<_>>()
+    );
 }

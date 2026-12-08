@@ -231,6 +231,13 @@ pub enum FacetColumn {
         attachment_id: u32,
         len: usize,
     },
+    /// Little-endian `f64` array in binary attachment `attachment_id`; NaN denotes null.
+    NumericF64 {
+        key: String,
+        display_name: String,
+        attachment_id: u32,
+        len: usize,
+    },
     /// Dictionary-encoded categorical column: `u32` little-endian codes in `codes_attachment_id`,
     /// where `null_code` represents a missing value.
     Categorical {

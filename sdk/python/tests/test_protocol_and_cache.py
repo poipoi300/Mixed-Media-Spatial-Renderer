@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,23 @@ def test_binary_column_encoding_and_facet_column_decoding() -> None:
     )
     assert math.isnan(num_col.decode_numeric(attachments)[1])
     assert cat_col.decode_categorical(attachments) == ["CamA", None, "CamB"]
+
+
+def test_numeric_f64_facet_column_preserves_epoch_precision() -> None:
+    wire = {
+        "encoding": "numeric_f64",
+        "key": "std.created_at",
+        "display_name": "Created at",
+        "attachment_id": 0,
+        "len": 3,
+    }
+    times = [1_735_707_599.875, 1_735_707_600.125]
+    attachments = MessageAttachments({0: _StoredAttachment(struct.pack("<3d", *times, math.nan))})
+    column = FacetColumn.from_dict(wire)
+    assert column.to_dict() == wire
+    values = column.decode_numeric(attachments)
+    assert values[:2] == times
+    assert math.isnan(values[2])
 
 
 def test_cache_cleanup_and_fingerprint(tmp_path: Path) -> None:

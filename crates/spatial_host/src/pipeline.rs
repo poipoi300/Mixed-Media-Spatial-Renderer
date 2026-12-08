@@ -72,7 +72,7 @@ pub struct Pipeline {
     unapproved_probes: BTreeSet<u64>,
     sources: BTreeMap<SourceKey, SourceWork>,
     pub source_notices: BTreeMap<(usize, &'static str), Value>,
-    layouts: BTreeMap<String, LayoutProjectResult>,
+    layouts: BTreeMap<String, CachedLayout>,
     enrichment_layout_rev: BTreeMap<String, u64>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
@@ -148,10 +148,16 @@ struct Submit {
 
 struct LayoutWork {
     id: String,
+    catalog_id: String,
     signature: String,
     request_key: String,
     call: PendingCall,
     submit: Option<Submit>,
+}
+
+struct CachedLayout {
+    catalog_id: String,
+    result: LayoutProjectResult,
 }
 
 struct EnrichWork {
@@ -252,15 +258,12 @@ impl Pipeline {
         self.last_submit = self.last_submit.max(request.submit_seq);
         let layout = self.active_layout();
         let default_frame = LayoutProjectResult::default();
-        let frame = self.layouts.get(&layout).unwrap_or(&default_frame);
-        let policy = self
-            .layouts
-            .get(&layout)
-            .map(|cached| cached.score_axis)
-            .unwrap_or_else(|| {
-                self.layout_plugin(&layout)
-                    .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
-            });
+        let cached = self.layouts.get(&layout).map(|cached| &cached.result);
+        let frame = cached.unwrap_or(&default_frame);
+        let policy = cached.map(|cached| cached.score_axis).unwrap_or_else(|| {
+            self.layout_plugin(&layout)
+                .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
+        });
         let panel = self.panel(&layout, frame, policy)?;
         let unchanged_sources = request.roots == self.request.roots
             && request.sources == self.request.sources
@@ -1399,11 +1402,14 @@ impl Pipeline {
             Some(LayoutFacetInputs::Fixed(keys)) => Some(keys.as_slice()),
             _ => None,
         };
-        let (facet_columns, attachments) = layout_columns(&eligible, &self.schemas, fixed);
+        let dimensions =
+            matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions");
+        // Dimensions groups epoch timestamps into local days and needs the exact value.
+        // Other layouts keep the numeric_f32 encoding for compatibility with existing workers.
+        let (facet_columns, attachments) =
+            layout_columns(&eligible, &self.schemas, fixed, dimensions);
         // Dimensions reports coordinate counts for every selectable facet.
-        let facet_inputs = decl.facet_inputs.as_ref().filter(
-            |_| !matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions"),
-        );
+        let facet_inputs = decl.facet_inputs.as_ref().filter(|_| !dimensions);
         let facets_revision = layout_facets_revision(
             &facet_columns,
             &attachments,
@@ -1465,6 +1471,7 @@ impl Pipeline {
             Ok(call) => {
                 self.pending_layout = Some(LayoutWork {
                     id,
+                    catalog_id: params.catalog_id,
                     signature,
                     request_key,
                     call,
@@ -1506,11 +1513,18 @@ impl Pipeline {
         }
     }
 
-    fn record_layout_diagnostics(&mut self, id: &str, result: &mut LayoutProjectResult) {
-        if result.stats.is_empty() {
-            return;
-        }
-        if let Some(previous) = self.layouts.get_mut(id) {
+    fn record_layout_diagnostics(
+        &mut self,
+        id: &str,
+        catalog_id: &str,
+        result: &mut LayoutProjectResult,
+    ) {
+        if let Some(previous) = self
+            .layouts
+            .get_mut(id)
+            .filter(|cached| cached.catalog_id == catalog_id)
+            .map(|cached| &mut cached.result)
+        {
             previous
                 .stats
                 .retain(|stat| !result.stats.iter().any(|new| new.label == stat.label));
@@ -1522,21 +1536,28 @@ impl Pipeline {
             self.sections
                 .insert((plugin.id.to_string(), id.to_owned()), sections.clone());
         }
+        if result.stats.is_empty() && sections.is_empty() {
+            self.layouts.remove(id);
+            return;
+        }
         self.layouts.insert(
             id.into(),
-            LayoutProjectResult {
-                stats: std::mem::take(&mut result.stats),
-                sections,
-                layout_hint: result.layout_hint,
-                score_axis: result.score_axis,
-                ..Default::default()
+            CachedLayout {
+                catalog_id: catalog_id.into(),
+                result: LayoutProjectResult {
+                    stats: std::mem::take(&mut result.stats),
+                    sections,
+                    layout_hint: result.layout_hint,
+                    score_axis: result.score_axis,
+                    ..Default::default()
+                },
             },
         );
     }
 
     fn handle_layout_result(&mut self, pending: LayoutWork, mut result: LayoutProjectResult) {
         if let Some(reason) = result.error.take() {
-            self.record_layout_diagnostics(&pending.id, &mut result);
+            self.record_layout_diagnostics(&pending.id, &pending.catalog_id, &mut result);
             self.fail_layout(
                 pending.id,
                 pending.signature,
@@ -1584,7 +1605,13 @@ impl Pipeline {
         }
         self.layout_attempt = Some(pending.signature);
         self.failed_layout = None;
-        self.layouts.insert(pending.id, result);
+        self.layouts.insert(
+            pending.id,
+            CachedLayout {
+                catalog_id: pending.catalog_id,
+                result,
+            },
+        );
     }
 
     fn accept(&mut self, submit: &Submit) {
@@ -2147,7 +2174,10 @@ impl Pipeline {
         let offset = self.request.offset;
         let limit = self.page_limit();
         let grid = core_builtin::grid(&eligible, &self.values, 0);
-        let frame = self.layouts.get(&active).unwrap_or(&grid);
+        let frame = self
+            .layouts
+            .get(&active)
+            .map_or(&grid, |cached| &cached.result);
         let using_grid = active == GRID;
         let score_policy = if using_grid {
             ScoreAxisPolicy::ZOverride
@@ -2375,7 +2405,7 @@ impl Pipeline {
             }
             for (layout, last) in &self.layouts {
                 if layout != active && layout.starts_with(&format!("{}::", plugin.alias)) {
-                    stats.extend(last.stats.iter().cloned());
+                    stats.extend(last.result.stats.iter().cloned());
                 }
             }
             let mut input = PluginSectionInput {
@@ -2559,6 +2589,12 @@ fn layout_facets_revision(
                 display_name,
                 attachment_id,
                 ..
+            }
+            | FacetColumn::NumericF64 {
+                key,
+                display_name,
+                attachment_id,
+                ..
             } => (key, display_name, Some(*attachment_id), true),
             FacetColumn::Categorical {
                 key,
@@ -2642,7 +2678,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        pipeline.layouts.insert(id.into(), frame.clone());
+        pipeline.layouts.insert(
+            id.into(),
+            CachedLayout {
+                catalog_id: "original".into(),
+                result: frame.clone(),
+            },
+        );
         let mut failed = LayoutProjectResult {
             stats: vec![spatial_api::StatLine {
                 label: "Text embeddings".into(),
@@ -2650,10 +2692,75 @@ mod tests {
             }],
             ..Default::default()
         };
-        pipeline.record_layout_diagnostics(id, &mut failed);
-        let mut retained = pipeline.layouts[id].clone();
+        pipeline.record_layout_diagnostics(id, "original", &mut failed.clone());
+        let mut retained = pipeline.layouts[id].result.clone();
         assert_eq!(retained.stats.pop().unwrap().value, "Inference failed");
         assert_eq!(retained, frame);
+
+        failed.sections.push(json!({"id": "new-controls"}));
+        pipeline.record_layout_diagnostics(id, "new", &mut failed);
+        let cached = &pipeline.layouts[id];
+        assert_eq!(cached.catalog_id, "new");
+        assert!(cached.result.frame_id.is_empty());
+        assert!(cached.result.points.is_empty());
+        assert_eq!(cached.result.stats[0].value, "Inference failed");
+        assert_eq!(cached.result.sections, [json!({"id": "new-controls"})]);
+    }
+
+    #[test]
+    fn dimensions_timestamp_attachments_preserve_fractional_epoch_values() {
+        let mut catalog = Catalog::default();
+        let origin = Origin {
+            order: 0,
+            plugin_id: "test".into(),
+            alias: "test".into(),
+        };
+        let key = "std.created_at";
+        let times = [1_735_707_599.875_f64, 1_735_707_600.125];
+        for (index, time) in times.into_iter().enumerate() {
+            catalog.upsert(
+                &origin,
+                SourceItem {
+                    item_key: ItemKey::parse(format!("url:{index}")).unwrap(),
+                    primary_kind: "image".into(),
+                    status: Default::default(),
+                    local_file: None,
+                    face_label: None,
+                    representations: Vec::new(),
+                    facets: BTreeMap::from([(key.into(), FacetValue::Float(time))]),
+                    caps: Vec::new(),
+                },
+            );
+        }
+        let schemas = BTreeMap::from([(
+            key.into(),
+            FacetSchema {
+                key: key.into(),
+                display_name: "Created at".into(),
+                kind: spatial_plugin_protocol::FacetValueKind::Numeric,
+            },
+        )]);
+        let keys = [key.into()];
+        let (columns, attachments) =
+            layout_columns(&catalog.ordered_items(), &schemas, Some(&keys), true);
+        let [FacetColumn::NumericF64 {
+            key: actual,
+            attachment_id,
+            len,
+            ..
+        }] = columns.as_slice()
+        else {
+            panic!("expected one numeric_f64 timestamp column");
+        };
+        assert_eq!(actual, key);
+        assert_eq!(*len, times.len());
+        assert_eq!(
+            attachments,
+            vec![(
+                *attachment_id,
+                times.into_iter().flat_map(f64::to_le_bytes).collect()
+            )]
+        );
     }
 
     #[test]

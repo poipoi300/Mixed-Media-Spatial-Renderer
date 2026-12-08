@@ -2,11 +2,43 @@ package spatialplugin
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net"
 	"testing"
 	"time"
 )
+
+func TestNumericF64FacetColumnPreservesEpochPrecision(t *testing.T) {
+	wire := []byte(`{"encoding":"numeric_f64","key":"std.created_at","display_name":"Created at","attachment_id":0,"len":3}`)
+	var column FacetColumn
+	if err := json.Unmarshal(wire, &column); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(column)
+	if err != nil || string(encoded) != string(wire) {
+		t.Fatalf("numeric facet did not round trip: %s (%v)", encoded, err)
+	}
+	want := []float64{1735707599.875, 1735707600.125, math.NaN()}
+	var data []byte
+	for _, value := range want {
+		data = binary.LittleEndian.AppendUint64(data, math.Float64bits(value))
+	}
+	attachments := NewAttachmentMap()
+	attachments.Put(1, 0, data, nil)
+	params := LayoutProjectParams{
+		FacetColumns: []FacetColumn{column},
+		Attachments:  attachments.PopMessage(1),
+	}
+	values, err := params.NumericColumnF64(column.Key)
+	if err != nil || len(values) != len(want) {
+		t.Fatalf("unexpected numeric facet: %v (%v)", values, err)
+	}
+	if values[0] != want[0] || values[1] != want[1] || !math.IsNaN(values[2]) {
+		t.Fatalf("unexpected numeric facet values: %v", values)
+	}
+}
 
 func readRPC(t *testing.T, conn net.Conn) *RPCMessage {
 	t.Helper()

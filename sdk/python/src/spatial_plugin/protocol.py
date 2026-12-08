@@ -282,9 +282,9 @@ class FacetColumn:
     length: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        if self.encoding == "numeric_f32":
+        if self.encoding in ("numeric_f32", "numeric_f64"):
             return {
-                "encoding": "numeric_f32",
+                "encoding": self.encoding,
                 "key": self.key,
                 "display_name": self.display_name,
                 "attachment_id": self.attachment_id,
@@ -314,7 +314,7 @@ class FacetColumn:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> FacetColumn:
         encoding = str(raw["encoding"])
-        if encoding == "numeric_f32":
+        if encoding in ("numeric_f32", "numeric_f64"):
             return cls(
                 encoding=encoding,
                 key=str(raw["key"]),
@@ -346,9 +346,12 @@ class FacetColumn:
         raise ValueError(f"unknown FacetColumn encoding: {encoding!r}")
 
     def decode_numeric(self, attachments: MessageAttachments) -> list[float]:
-        if self.encoding != "numeric_f32" or self.attachment_id is None:
-            raise ValueError(f"column {self.key!r} is not numeric_f32")
-        return attachments.decode_f32(self.attachment_id, expected_len=self.length)
+        if self.attachment_id is not None:
+            if self.encoding == "numeric_f32":
+                return attachments.decode_f32(self.attachment_id, expected_len=self.length)
+            if self.encoding == "numeric_f64":
+                return attachments.decode_f64(self.attachment_id, expected_len=self.length)
+        raise ValueError(f"column {self.key!r} is not numeric")
 
     def decode_categorical(self, attachments: MessageAttachments) -> list[str | None]:
         if self.encoding == "categorical_inline":

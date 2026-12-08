@@ -132,9 +132,9 @@ fn project(
     };
     #[cfg(not(unix))]
     let native_poles: Option<NativePoles> = None;
-    if native_poles.is_some() {
+    if let Some(poles) = &native_poles {
         texts = dual_poles.clone();
-        if place {
+        if place || poles.missing_rows > 0 {
             texts.extend(single_poles.iter().cloned());
         }
         if !provisional.query.is_empty() {
@@ -203,7 +203,11 @@ fn project(
     if !groups.is_empty()
         && single_poles
             .iter()
-            .filter(|_| native_poles.is_none())
+            .filter(|_| {
+                native_poles
+                    .as_ref()
+                    .is_none_or(|poles| poles.missing_rows > 0)
+            })
             .chain(&dual_poles)
             .any(|text| lookup(text).is_none())
     {
@@ -339,8 +343,14 @@ fn project(
         placed_search,
         native_poles.as_ref().map(|_| single_poles.as_slice()),
     );
-    if native_poles.is_some() {
+    if let Some(poles) = &native_poles {
         result.frame_id.push_str("-native");
+        if poles.missing_rows > 0 {
+            result.stats.push(StatLine {
+                label: "Cosine fallback".into(),
+                value: format!("{} / {} items", poles.missing_rows, cohort.len()),
+            });
+        }
     }
     if let Some(frame) = frame {
         if let Some(stat) = pca_diagnostic(frame, &cohort)? {
@@ -416,7 +426,9 @@ fn project(
         cancel.check()?;
         query_token.check()?;
         let (id, vector) = &cohort[index];
-        let native_row = native_poles.as_ref().map(|poles| poles.rows[id].as_slice());
+        let native_row = native_poles
+            .as_ref()
+            .and_then(|poles| poles.rows.get(id).map(Vec::as_slice));
         let mut position = axes.position(vector, extent, native_row)?;
         if placed_search {
             position[2] = CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
@@ -458,6 +470,7 @@ fn project(
 struct NativePoles {
     space: Space,
     rows: BTreeMap<u64, Vec<f32>>,
+    missing_rows: usize,
 }
 
 #[cfg(unix)]
@@ -477,14 +490,22 @@ impl NativePoles {
             return Ok(None);
         }
         let inputs: Vec<_> = paths.values().map(|(path, _)| path).collect();
-        let Some(response) = runtime.daemon.score_texts(ctx, scope, prompts, &inputs)? else {
+        let revision = paths
+            .values()
+            .map(|(_, request)| *request)
+            .max()
+            .unwrap_or(0);
+        let Some(response) = runtime
+            .daemon
+            .score_texts(ctx, scope, prompts, &inputs, revision)?
+        else {
             return Ok(None);
         };
         if place && response.scoring_mode != "cosine" {
             return Ok(None);
         }
         let space = Space {
-            id: response.layout_space_id,
+            id: response.layout_space_id.clone(),
             dim: response.dim,
         };
         let cohort = groups
@@ -493,14 +514,15 @@ impl NativePoles {
         let mut rows = BTreeMap::new();
         for (id, _) in cohort {
             scope.check()?;
-            let (path, _) = paths.get(id).context("Missing file path for text scores")?;
-            if let Some(error) = response.errors.get(&path.path) {
-                anyhow::bail!("media-index failed to score {}: {error}", path.path);
+            let Some((path, _)) = paths.get(id) else {
+                continue;
+            };
+            if response.errors.contains_key(&path.path) {
+                continue;
             }
-            let row = response
-                .scores
-                .get(&path.path)
-                .with_context(|| format!("Missing media-index text scores for {}", path.path))?;
+            let Some(row) = response.scores.get(&path.path) else {
+                continue;
+            };
             ensure!(
                 row.len() == prompts.len() && row.iter().all(|score| (0.0..=1.0).contains(score)),
                 "Invalid media-index text scores for {}",
@@ -508,7 +530,11 @@ impl NativePoles {
             );
             rows.insert(*id, row.clone());
         }
-        Ok(Some(Self { space, rows }))
+        Ok(Some(Self {
+            space,
+            missing_rows: cohort.len() - rows.len(),
+            rows,
+        }))
     }
 }
 

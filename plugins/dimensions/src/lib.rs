@@ -17,7 +17,7 @@ use spatial_sdk::{
 };
 
 use crate::facets::{missing_label, Facets, NONE};
-use crate::panel::{Controls, Packing, AXIS_LABELS};
+use crate::panel::{Controls, Packing, AXIS_ALIASES, AXIS_IDS, AXIS_LABELS};
 
 pub struct Dimensions;
 
@@ -54,29 +54,56 @@ pub fn project_layout(
     );
     cancel.check()?;
     let facets = Facets::new(&params.facet_columns, attachments, params.item_ids.len());
-    let (controls, error) = Controls::read(&params.control_values, &facets);
-    let error = if controls
-        .axes
-        .iter()
-        .enumerate()
-        .any(|(index, key)| key != NONE && controls.axes[..index].contains(key))
-    {
-        Some("Each axis needs its own dimension.".into())
-    } else {
-        params.activated.as_deref().and_then(|activated| {
-            error.or_else(|| {
-                (!Controls::accepts_activation(activated))
-                    .then(|| format!("Unknown Dimensions control '{activated}'."))
-            })
-        })
+    let (mut controls, error) = Controls::read(&params.control_values, &facets);
+    let activated = params.activated.as_deref();
+    let axis_activated =
+        activated.is_some_and(|id| AXIS_IDS.contains(&id) || AXIS_ALIASES.contains(&id));
+    let mut cleared = Vec::new();
+    for (index, label) in AXIS_LABELS.into_iter().enumerate() {
+        let key = &controls.axes[index];
+        if key != NONE {
+            if let Some(first) = controls.axes[..index].iter().position(|axis| axis == key) {
+                cleared.push(format!(
+                    "Cleared {label} because {} already uses {}.",
+                    AXIS_LABELS[first],
+                    facets.display_name(key)
+                ));
+                controls.axes[index] = NONE.into();
+            }
+        }
+    }
+    let place_score = params.place_score_channel.as_deref();
+    let section = |options| {
+        serde_json::to_value(
+            controls.section(options, place_score.map(|key| facets.display_name(key))),
+        )
     };
-    if error.is_some() {
+    if axis_activated && !cleared.is_empty() {
+        let error = "Each axis needs its own dimension.".to_owned();
+        let (options, _) = facets.options(&controls.axes, place_score, controls.bucket_count);
         return Ok(LayoutProjectResult {
-            error,
+            error: Some(error.clone()),
+            stats: vec![StatLine {
+                label: "Dimensions axes".into(),
+                value: error,
+            }],
+            score_axis: ScoreAxisPolicy::Axis,
+            layout_hint: PanelLayoutHint::Compact,
+            sections: vec![section(options)?],
             ..Default::default()
         });
     }
-    let place_score = params.place_score_channel.as_deref();
+    if let Some(error) = activated.and_then(|id| {
+        error.or_else(|| {
+            (!Controls::accepts_activation(id))
+                .then(|| format!("Unknown Dimensions control '{id}'."))
+        })
+    }) {
+        return Ok(LayoutProjectResult {
+            error: Some(error),
+            ..Default::default()
+        });
+    }
     let mut keys = controls.axes.each_ref().map(String::as_str);
     if let Some(channel) = place_score {
         keys[2] = channel;
@@ -176,8 +203,9 @@ pub fn project_layout(
     let (options, total_coordinates) =
         facets.options(&controls.axes, place_score, controls.bucket_count);
     let counts = axes.each_ref().map(|axis| axis.coordinate_count());
-    let cell_count = counts
-        .map(|count| count.max(1) as f64)
+    let cell_count = axes
+        .each_ref()
+        .map(|axis| axis.labels.len().max(1) as f64)
         .into_iter()
         .product::<f64>();
     let total = params.item_ids.len();
@@ -217,6 +245,12 @@ pub fn project_layout(
             value: format!("{:.4}", total as f64 / cell_count),
         },
     ]);
+    if !cleared.is_empty() {
+        stats.push(StatLine {
+            label: "Dimensions axes".into(),
+            value: cleared.join(" "),
+        });
+    }
     Ok(LayoutProjectResult {
         frame_id: format!("dimensions:{}", hex::encode(hash.finalize())),
         axis_labels,
@@ -226,9 +260,7 @@ pub fn project_layout(
         summary: format!("{} groups · {} items", cells.len(), items.len()),
         stats,
         layout_hint: PanelLayoutHint::Compact,
-        sections: vec![serde_json::to_value(
-            controls.section(options, place_score.map(|key| facets.display_name(key))),
-        )?],
+        sections: vec![section(options)?],
         clear_drafts: params.activated.is_some(),
         ..Default::default()
     })
