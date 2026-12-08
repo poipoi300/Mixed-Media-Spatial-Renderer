@@ -77,6 +77,9 @@ pub const CAPABILITY_POINT_KEYS: &str = "point_keys";
 pub const CAPABILITY_DELTA_STREAM: &str = "delta_stream";
 pub const CAPABILITY_ACTIVITY_EVENTS: &str = "activity_events";
 pub const CAPABILITY_GPU_YIELD_ACK: &str = "gpu_yield_ack";
+/// Host reports background task queue progress in `Activity.tasks` and accepts
+/// `POST /tasks/control`.
+pub const CAPABILITY_TASK_QUEUE: &str = "task_queue";
 pub const CAPABILITY_TRAJECTORIES: &str = "trajectories";
 pub const CAPABILITY_PANEL_V2: &str = "panel_layout_v2";
 pub const CAPABILITY_THEME_SPEC: &str = "theme_spec";
@@ -619,6 +622,8 @@ pub enum CatalogStreamEvent {
         active_jobs: u32,
         #[serde(default)]
         message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tasks: Option<TaskSummary>,
     },
     SessionExpired {
         session_id: String,
@@ -670,6 +675,75 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+/// Aggregate state of host background tasks (scans, probes, enrichers, layouts).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskSummary {
+    /// Monotonic revision incremented only when visible queue state changes.
+    pub rev: u64,
+    pub running: u32,
+    pub queued: u32,
+    pub paused: u32,
+    pub done: u64,
+    pub total: u64,
+    pub tasks: Vec<TaskEntry>,
+}
+
+/// One row in [`TaskSummary::tasks`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskEntry {
+    pub id: String,
+    pub label: String,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub done: u64,
+    pub total: u64,
+    pub lane: String,
+    pub can_pause: bool,
+    pub can_cancel: bool,
+}
+
+/// Lifecycle state of a scheduled host task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    Paused,
+    Waiting,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Queued,
+}
+
+/// Control operation accepted by `POST /tasks/control`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskControlAction {
+    Pause,
+    Resume,
+    Cancel,
+    RunNow,
+}
+
+/// Request payload for `POST /tasks/control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskControlRequest {
+    pub session_id: String,
+    pub task_id: String,
+    pub action: TaskControlAction,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A camera and GPU yield report in the session's current coordinate frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewportRequest {
@@ -688,6 +762,10 @@ pub struct ViewportRequest {
     pub rejection_ack: u64,
     pub yielded: bool,
     pub effective_budget_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub decode_backlog: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lend_gpu: bool,
 }
 
 /// A POST failure that preserves whether a viewport report can be retried.
@@ -881,6 +959,15 @@ impl SpatialApiClient {
     pub fn viewport_with_error(&self, request: &ViewportRequest) -> Result<(), PostError> {
         let response = self.post_with_error("/viewport", request, READ_TIMEOUT)?;
         // Drain any optional 2xx response body so keep-alive connections stay reusable.
+        let _ = response.bytes();
+        Ok(())
+    }
+
+    /// Sends a pause, resume, cancel, or run-now control command for a host background task.
+    pub fn control_task(&self, request: &TaskControlRequest) -> Result<(), String> {
+        let response = self
+            .post_with_error("/tasks/control", request, READ_TIMEOUT)
+            .map_err(|error| error.message)?;
         let _ = response.bytes();
         Ok(())
     }

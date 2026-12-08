@@ -1449,6 +1449,8 @@ fn viewport_request(
         rejection_ack: report.rejection_ack,
         yielded: report.yielded,
         effective_budget_bytes: report.budget as u64,
+        decode_backlog: 0,
+        lend_gpu: false,
     }
 }
 

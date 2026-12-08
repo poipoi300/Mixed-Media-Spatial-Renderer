@@ -30,9 +30,9 @@ pub use identity::{
     WIDGET_NAMESPACE_SEP,
 };
 pub use manifest::{
-    AcceptSelector, ActionDecl, DependencySpec, EnricherDecl, LayoutDecl, LayoutFacetInputs,
-    LockedPlugin, ManifestError, PluginManifest, PluginPermissions, PluginUserConfig,
-    PluginsConfig, PluginsLockfile, ReleaseAssetDecl, SourceDecl,
+    AcceptSelector, ActionDecl, DependencySpec, EnricherDecl, EnricherResource, LayoutDecl,
+    LayoutFacetInputs, LockedPlugin, ManifestError, PluginManifest, PluginPermissions,
+    PluginUserConfig, PluginsConfig, PluginsLockfile, ReleaseAssetDecl, SourceDecl,
 };
 pub use panel_ast::{
     compose_plugin_sections, namespace_section_json, strip_plugin_controls, ComposedPanelResult,

@@ -56,6 +56,15 @@ pub struct SourceDecl {
     pub uses_browser_cookies: bool,
 }
 
+/// Primary compute resource class consumed by a plugin enricher.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnricherResource {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnricherDecl {
     pub id: String,
@@ -72,6 +81,9 @@ pub struct EnricherDecl {
     /// cache fingerprinting and cleanup of superseded cache versions.
     #[serde(default)]
     pub cache_version: Option<String>,
+    /// Primary resource lane used by the host scheduler (`cpu` by default).
+    #[serde(default)]
+    pub resources: EnricherResource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -346,6 +346,9 @@ pub struct PluginActivityNotice {
     pub active_jobs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Optional `(done, total)` progress override for the host task queue HUD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<(u64, u64)>,
 }
 
 // ---------------------------------------------------------------------------

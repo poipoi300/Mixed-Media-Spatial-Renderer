@@ -87,6 +87,7 @@ fn activity(epoch: u64, seq: u64, busy: bool, target: Option<u32>) -> CatalogStr
         evict_to_mib: target,
         active_jobs: u32::from(busy),
         message: None,
+        tasks: None,
     }
 }
 
@@ -1702,6 +1703,8 @@ fn viewport_retries_busy_and_transport_errors_but_drops_client_errors() {
         rejection_ack: 1,
         yielded: false,
         effective_budget_bytes: 0,
+        decode_backlog: 0,
+        lend_gpu: false,
     };
     sender.send(request.clone());
     assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 1);

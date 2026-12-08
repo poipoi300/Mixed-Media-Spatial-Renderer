@@ -219,6 +219,7 @@ fn activity_reports_yield_state_and_session_expired_names_the_session() {
         evict_to_mib,
         active_jobs,
         message,
+        tasks,
     } = round_trip(wire_fixture!("activity_gpu_yield"))
     else {
         panic!("expected activity");
@@ -229,6 +230,7 @@ fn activity_reports_yield_state_and_session_expired_names_the_session() {
     assert_eq!(evict_to_mib, Some(256));
     assert_eq!(active_jobs, 2);
     assert_eq!(message.as_deref(), Some("Rendering previews"));
+    assert_eq!(tasks, None);
 
     let CatalogStreamEvent::SessionExpired {
         session_id: expired_id,

@@ -2679,6 +2679,8 @@ role = "primary"
                                     rejection_ack: 0,
                                     yielded: true,
                                     effective_budget_bytes: 0,
+                                    decode_backlog: 0,
+                                    lend_gpu: false,
                                 })
                                 .unwrap();
                             activity = Some((session_id, stream_epoch, seq));
@@ -2793,6 +2795,8 @@ id = "editor"
                                 rejection_ack: 0,
                                 yielded: true,
                                 effective_budget_bytes: 0,
+                                decode_backlog: 0,
+                                lend_gpu: false,
                             })
                             .unwrap();
                         acknowledged = true;
@@ -2865,6 +2869,8 @@ id = "editor"
                                     rejection_ack: rejections[0].serial,
                                     yielded: false,
                                     effective_budget_bytes: 0,
+                                    decode_backlog: 0,
+                                    lend_gpu: false,
                                 })
                                 .unwrap();
                             submit(

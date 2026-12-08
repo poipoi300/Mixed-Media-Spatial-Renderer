@@ -1004,6 +1004,7 @@ mod tests {
             })
             .insert_resource(SessionHudState {
                 status: Some("Session active. Updating catalog.".to_owned()),
+                ..default()
             })
             .add_systems(
                 Startup,

@@ -8,6 +8,25 @@ use crate::ViewerUiPanel;
 #[derive(Resource, Default)]
 pub struct SessionHudState {
     pub status: Option<String>,
+    pub tasks: Option<spatial_api::TaskSummary>,
+    pub lend_gpu_to_plugins: bool,
+    pub popover_open: bool,
+    pub pending_task_controls: Vec<(String, spatial_api::TaskControlAction)>,
+}
+
+impl SessionHudState {
+    pub fn drain_task_controls(&mut self) -> Vec<(String, spatial_api::TaskControlAction)> {
+        std::mem::take(&mut self.pending_task_controls)
+    }
+
+    pub fn has_visible_tasks(&self) -> bool {
+        self.tasks.as_ref().is_some_and(|summary| {
+            summary.running > 0
+                || summary.queued > 0
+                || summary.paused > 0
+                || !summary.tasks.is_empty()
+        })
+    }
 }
 
 #[derive(Component)]
