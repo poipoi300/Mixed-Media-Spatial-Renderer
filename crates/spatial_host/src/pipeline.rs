@@ -60,6 +60,7 @@ pub struct Pipeline {
     layouts: BTreeMap<String, LayoutProjectResult>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
+    failed_layout: Option<(String, String)>,
     layout_input_rev: Option<(String, String)>,
     submits: VecDeque<Submit>,
     last_submit: u64,
@@ -94,7 +95,7 @@ type ProbeOutput = (BTreeMap<String, FacetValue>, Vec<Representation>);
 
 struct Probe {
     id: u64,
-    rev: u64,
+    primary_rev: u64,
     rx: Receiver<ProbeOutput>,
 }
 
@@ -170,6 +171,7 @@ impl Pipeline {
             layouts: BTreeMap::new(),
             pending_layout: None,
             layout_attempt: None,
+            failed_layout: None,
             layout_input_rev: None,
             submits: VecDeque::new(),
             last_submit: 0,
@@ -389,7 +391,6 @@ impl Pipeline {
         self.announced.retain(|(id, _, _, _)| id != plugin_id);
         self.pending_retry_due
             .retain(|(id, _, _), _| id != plugin_id);
-        self.layout_attempt = None;
     }
 
     pub fn source_batch(&mut self, plugin: &str, generation: u64, batch: SourceItemsBatchParams) {
@@ -592,12 +593,9 @@ impl Pipeline {
                     if self
                         .catalog
                         .item(probe.id)
-                        .is_some_and(|item| item.item_rev == probe.rev)
+                        .is_some_and(|item| item.primary_rev == probe.primary_rev)
                     {
                         self.catalog.probe(probe.id, facets, reprs);
-                        if let Some(item) = self.catalog.item(probe.id) {
-                            self.probed.insert(probe.id, item.item_rev);
-                        }
                     }
                     self.probe = None;
                 }
@@ -609,24 +607,19 @@ impl Pipeline {
         }
         for _ in 0..64 {
             let next = self.catalog.items().find_map(|item| {
-                if self.probed.get(&item.id) == Some(&item.item_rev) {
+                if self.probed.get(&item.id) == Some(&item.primary_rev) {
                     return None;
                 }
-                let repr = item
-                    .representations()
-                    .into_iter()
-                    .find_map(|(owner, _, repr)| {
-                        let RepresentationAccess::FilePath { path } = &repr.access else {
-                            return None;
-                        };
-                        (repr.role == spatial_plugin_protocol::RepresentationRole::Primary
-                            && self.approved_representation(Path::new(path), owner))
+                let repr = item.primary_file().and_then(|(owner, repr, path)| {
+                    self.approved_representation(Path::new(path), Some(owner))
                         .then(|| repr.clone())
-                    });
-                Some((item.id, item.item_rev, repr))
+                });
+                Some((item.id, item.primary_rev, repr))
             });
-            let Some((id, rev, repr)) = next else { return };
-            self.probed.insert(id, rev);
+            let Some((id, primary_rev, repr)) = next else {
+                return;
+            };
+            self.probed.insert(id, primary_rev);
             let Some(repr) = repr else { continue };
             if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
                 let cache = self.cache.join("posters");
@@ -634,14 +627,15 @@ impl Pipeline {
                 thread::spawn(move || {
                     let _ = tx.send(core_builtin::probe_file(&repr, &cache));
                 });
-                self.probe = Some(Probe { id, rev, rx });
+                self.probe = Some(Probe {
+                    id,
+                    primary_rev,
+                    rx,
+                });
                 return;
             }
             let (facets, reprs) = core_builtin::probe_file(&repr, &self.cache);
             self.catalog.probe(id, facets, reprs);
-            if let Some(item) = self.catalog.item(id) {
-                self.probed.insert(id, item.item_rev);
-            }
         }
     }
 
@@ -671,7 +665,7 @@ impl Pipeline {
             || self
                 .catalog
                 .items()
-                .any(|item| self.probed.get(&item.id) != Some(&item.item_rev))
+                .any(|item| self.probed.get(&item.id) != Some(&item.primary_rev))
             || self.sources.values().any(|work| !work.complete)
             || !self.enrichment.is_empty()
             || !self.fetches.is_empty()
@@ -679,13 +673,27 @@ impl Pipeline {
 
     pub fn layout_handoff_pending(&self, previous_layout: &str) -> bool {
         let active = self.active_layout();
-        active != GRID
-            && active != previous_layout
-            && (!self.layouts.contains_key(&active)
-                || self
-                    .pending_layout
-                    .as_ref()
-                    .is_some_and(|work| work.id == active))
+        if active == previous_layout {
+            return false;
+        }
+        if self
+            .pending_layout
+            .as_ref()
+            .is_some_and(|work| work.id == active)
+        {
+            return true;
+        }
+        !self.layouts.contains_key(&active)
+            && self
+                .layout_plugin(&active)
+                .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Running)
+            && !self.failed_layout.as_ref().is_some_and(|(id, signature)| {
+                id == &active
+                    && self
+                        .layout_input_rev
+                        .as_ref()
+                        .is_some_and(|(_, current)| current == signature)
+            })
     }
 
     pub fn ready(&self) -> bool {
@@ -823,19 +831,21 @@ impl Pipeline {
         if let Some(mut pending) = self.pending_layout.take() {
             match pending.call.try_result::<LayoutProjectResult>() {
                 Some(Ok(result)) => self.handle_layout_result(pending, result),
-                Some(Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason))) => {
-                    if let Some(submit) = pending.submit {
-                        self.reject(&submit, reason, false);
-                    }
-                }
                 Some(Err(error)) => {
-                    if let Some(submit) = pending.submit {
-                        self.reject(&submit, error.to_string(), false);
-                    }
+                    self.fail_layout(
+                        pending.id,
+                        pending.signature,
+                        pending.submit,
+                        error.to_string(),
+                        false,
+                    );
                 }
                 None => {
                     self.pending_layout = Some(pending);
                 }
+            }
+            if self.failed_layout.is_some() {
+                return;
             }
         }
         if self.pending_layout.is_some() {
@@ -932,28 +942,49 @@ impl Pipeline {
             },
         );
         self.layout_input_rev = layout_input_rev;
-        if let Ok(call) = call {
-            let submit = submit_index.and_then(|index| self.submits.remove(index));
-            self.layout_attempt = Some(signature.clone());
-            self.pending_layout = Some(LayoutWork {
-                id,
-                signature,
-                call,
-                submit,
-            });
+        self.layout_attempt = Some(signature.clone());
+        self.failed_layout = None;
+        let submit = submit_index.and_then(|index| self.submits.remove(index));
+        match call {
+            Ok(call) => {
+                self.pending_layout = Some(LayoutWork {
+                    id,
+                    signature,
+                    call,
+                    submit,
+                })
+            }
+            Err(error) => self.fail_layout(id, signature, submit, error.to_string(), false),
         }
     }
 
-    fn handle_layout_result(&mut self, pending: LayoutWork, result: LayoutProjectResult) {
-        if let Some(submit) = &pending.submit {
-            if let Some(reason) = &result.error {
-                self.reject(submit, reason.clone(), result.clear_drafts);
-                return;
-            }
-            self.accept(submit);
+    fn fail_layout(
+        &mut self,
+        id: String,
+        signature: String,
+        submit: Option<Submit>,
+        reason: String,
+        clear_drafts: bool,
+    ) {
+        self.failed_layout = Some((id, signature));
+        if let Some(submit) = submit {
+            self.reject(&submit, reason, clear_drafts);
         }
-        if result.error.is_some() {
+    }
+
+    fn handle_layout_result(&mut self, pending: LayoutWork, mut result: LayoutProjectResult) {
+        if let Some(reason) = result.error.take() {
+            self.fail_layout(
+                pending.id,
+                pending.signature,
+                pending.submit,
+                reason,
+                result.clear_drafts,
+            );
             return;
+        }
+        if let Some(submit) = &pending.submit {
+            self.accept(submit);
         }
         let id = self
             .layout_plugin(&pending.id)
@@ -989,6 +1020,7 @@ impl Pipeline {
             }
         }
         self.layout_attempt = Some(pending.signature);
+        self.failed_layout = None;
         self.layouts.insert(pending.id, result);
     }
 
@@ -1911,6 +1943,60 @@ fn valid_value(widget: &ControlWidget, value: &ControlValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_facet_change_keeps_an_in_flight_primary_probe() {
+        let scratch = tempfile::tempdir().unwrap();
+        let media = scratch.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let video = media.join("clip.mp4");
+        std::fs::write(&video, b"fixture").unwrap();
+        let supervisor = Supervisor::start(&scratch.path().join("state"), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            ProjectionRequest::new(100).with_roots(vec![media.to_string_lossy().into_owned()]),
+            Identities::default(),
+        );
+        let origin = Origin {
+            order: 0,
+            plugin_id: LOCAL_FS.into(),
+            alias: LOCAL_FS.into(),
+        };
+        let mut source = core_builtin::source_item(&video, &BTreeSet::new()).unwrap();
+        let id = pipeline.catalog.upsert(&origin, source.clone());
+        let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
+        let (tx, rx) = mpsc::channel();
+        pipeline.probe = Some(Probe {
+            id,
+            primary_rev,
+            rx,
+        });
+        pipeline.probed.insert(id, primary_rev);
+
+        source
+            .facets
+            .insert("std.year".into(), FacetValue::Int(2026));
+        pipeline.catalog.upsert(&origin, source);
+        tx.send((
+            BTreeMap::from([("std.duration_s".into(), FacetValue::Float(1.0))]),
+            Vec::new(),
+        ))
+        .unwrap();
+        pipeline.poll_probe();
+
+        assert!(pipeline.probe.is_none());
+        assert_eq!(
+            pipeline
+                .catalog
+                .item(id)
+                .unwrap()
+                .facets()
+                .get("std.duration_s"),
+            Some(&FacetValue::Float(1.0))
+        );
+    }
 
     #[test]
     fn axis_layouts_ignore_unused_probe_values_and_track_selected_facets() {

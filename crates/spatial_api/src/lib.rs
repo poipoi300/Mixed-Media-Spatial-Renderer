@@ -164,6 +164,9 @@ pub struct ProjectionPoint {
     /// so viewer caches re-key on `(point_key, media_rev)`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub media_rev: u64,
+    /// Revision of the primary local file used for playback and metadata.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub primary_rev: u64,
     /// Interned indices into `ProjectionPage::cap_table` for zero-latency
     /// client-side context-menu action matching.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +177,16 @@ pub struct ProjectionPoint {
 }
 
 impl ProjectionPoint {
+    /// Revision for primary-file consumers, including servers that only
+    /// report a display revision for local media.
+    pub fn playback_revision(&self) -> u64 {
+        if self.primary_rev == 0 && !self.path.is_empty() {
+            self.media_rev
+        } else {
+            self.primary_rev
+        }
+    }
+
     pub fn display_face_path(&self) -> Option<&str> {
         self.face_path
             .as_deref()

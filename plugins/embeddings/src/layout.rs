@@ -507,6 +507,7 @@ fn marker(position: [f64; 3], labels: &[Option<String>; 3]) -> ProjectionPoint {
         status: Default::default(),
         mutable_position: true,
         media_rev: 0,
+        primary_rev: 0,
         caps: Vec::new(),
         face_path: None,
         face_label: None,

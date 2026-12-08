@@ -111,7 +111,7 @@ pub(crate) struct VideoPlaybackClock {
     /// What the video's settings are kept under.
     settings_key: Arc<str>,
     /// The media revision the clock runs for.
-    media_rev: u64,
+    primary_rev: u64,
     time_seconds: f32,
     duration_seconds: f32,
     /// Whether `duration_seconds` is the file's, or a stand-in until its
@@ -138,7 +138,7 @@ impl VideoPlaybackClock {
     fn matches(&self, billboard: &MediaBillboard) -> bool {
         self.settings_key == billboard.settings_key
             && self.path == billboard.path
-            && self.media_rev == billboard.media_rev
+            && self.primary_rev == billboard.primary_rev
     }
 
     /// A paused clock at `start_seconds`. A video of unknown length plays as
@@ -147,7 +147,7 @@ impl VideoPlaybackClock {
     fn new(
         path: Arc<str>,
         settings_key: Arc<str>,
-        media_rev: u64,
+        primary_rev: u64,
         duration_seconds: Option<f32>,
         start_seconds: f32,
     ) -> Self {
@@ -155,7 +155,7 @@ impl VideoPlaybackClock {
         Self {
             path,
             settings_key,
-            media_rev,
+            primary_rev,
             time_seconds: duration_seconds
                 .map_or(start_seconds, |duration| start_seconds.min(duration)),
             duration_seconds: duration_seconds.unwrap_or(1.0),
@@ -367,13 +367,13 @@ impl VideoControlsState {
     }
 
     /// [`Self::start_clock`] for an item whose settings are kept under
-    /// `settings_key` and whose media is at revision `media_rev`.
+    /// `settings_key` and whose media is at revision `primary_rev`.
     fn start_keyed_clock(
         &mut self,
         image_id: usize,
         path: &Arc<str>,
         settings_key: &Arc<str>,
-        media_rev: u64,
+        primary_rev: u64,
         duration_seconds: Option<f32>,
         start_seconds: f32,
     ) -> &mut VideoPlaybackClock {
@@ -381,7 +381,7 @@ impl VideoControlsState {
             VideoPlaybackClock::new(
                 path.clone(),
                 settings_key.clone(),
-                media_rev,
+                primary_rev,
                 duration_seconds,
                 start_seconds,
             )
@@ -788,11 +788,11 @@ pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_tex
     start.video_playback.activate_revision(
         image_id,
         &*billboard.path,
-        billboard.media_rev,
+        billboard.primary_rev,
         max_texture_side.min(BILLBOARD_VIDEO_TEXTURE_SIDE),
     );
     if let Some(audio_playback) = start.audio_playback {
-        audio_playback.activate_revision(image_id, &*billboard.path, billboard.media_rev);
+        audio_playback.activate_revision(image_id, &*billboard.path, billboard.primary_rev);
     }
     let start_seconds = start
         .media_settings
@@ -802,7 +802,7 @@ pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_tex
         image_id,
         &billboard.path,
         &billboard.settings_key,
-        billboard.media_rev,
+        billboard.primary_rev,
         duration_seconds,
         start_seconds,
     );
@@ -1300,6 +1300,89 @@ mod tests {
         let mut state = VideoControlsState::default();
         state.start_clock(VIDEO, &path(), Some(10.0), 0.0).playing = true;
         state
+    }
+
+    #[test]
+    fn poster_arrival_keeps_playing_and_primary_replacement_clears_the_clock() {
+        use crate::image_loading::{BillboardPoint, BillboardSurfaceAssets};
+
+        let mut point = BillboardPoint {
+            image_id: VIDEO,
+            path: path(),
+            display_face_path: Some(path()),
+            point_key: Some("clip".into()),
+            status: spatial_api::PointStatus::Ready,
+            position: Vec3::ZERO,
+            scale: 1.0,
+            score: None,
+            is_query: false,
+            is_video: true,
+            duration_seconds: Some(10.0),
+            source_size: None,
+            coordinate_labels: [None, None, None],
+            media_rev: 1,
+            primary_rev: 1,
+            tile: None,
+        };
+        let mut billboard = MediaBillboard {
+            image_id: VIDEO,
+            point_key: point.point_key.clone(),
+            primary_rev: point.primary_rev,
+            settings_key: point.settings_key(),
+            path: point.path.clone(),
+            is_video: true,
+            duration_seconds: point.duration_seconds,
+            source_size: None,
+            texture_side: 128,
+            surface_assets: BillboardSurfaceAssets::default(),
+        };
+        let mut controls = VideoControlsState::default();
+        controls
+            .start_keyed_clock(
+                VIDEO,
+                &billboard.path,
+                &billboard.settings_key,
+                billboard.primary_rev,
+                Some(10.0),
+                2.0,
+            )
+            .playing = true;
+        let mut app = App::new();
+        app.insert_resource(controls)
+            .init_resource::<VideoPlaybackState>()
+            .insert_resource(AudioPlaybackState::without_output())
+            .insert_resource(MediaSettings::in_memory())
+            .insert_resource(PlaybackSettings {
+                remember_position: false,
+            })
+            .add_systems(Update, clear_stale_video_controls);
+
+        point.media_rev += 1;
+        point.display_face_path = Some("poster.jpg".into());
+        billboard.update_media(&point);
+        let entity = app.world_mut().spawn(billboard).id();
+        app.update();
+        let clock = app
+            .world()
+            .resource::<VideoControlsState>()
+            .clock(VIDEO)
+            .unwrap();
+        assert!(clock.playing);
+        assert_eq!(clock.time_seconds(), 2.0);
+
+        point.media_rev += 1;
+        point.primary_rev += 1;
+        point.display_face_path = Some(path());
+        app.world_mut()
+            .get_mut::<MediaBillboard>(entity)
+            .unwrap()
+            .update_media(&point);
+        app.update();
+        assert!(app
+            .world()
+            .resource::<VideoControlsState>()
+            .clock(VIDEO)
+            .is_none());
     }
 
     fn free_run(state: &mut VideoControlsState, settings: &MediaSettings, seconds: f32) {

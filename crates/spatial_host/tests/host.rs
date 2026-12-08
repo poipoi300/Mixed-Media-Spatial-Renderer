@@ -497,6 +497,26 @@ mod live_plugin {
     }
 
     fn layout(socket: &mut UnixStream, request: &RpcRequest, data: &Path) {
+        if let Ok(mode) = fs::read_to_string(data.join("fail-layout")) {
+            if mode == "result" {
+                reply(socket, request, json!({"error":"Layout rejected"}));
+            } else {
+                let code = if mode == "missing" {
+                    RpcError::METHOD_NOT_FOUND
+                } else {
+                    RpcError::INTERNAL_ERROR
+                };
+                write_json_rpc(
+                    socket,
+                    &RpcMessage::Response(RpcResponse::err(
+                        request.id.clone(),
+                        RpcError::new(code, "Layout rejected"),
+                    )),
+                )
+                .unwrap();
+            }
+            return;
+        }
         let params: LayoutProjectParams = serde_json::from_value(request.params.clone()).unwrap();
         let positions: Vec<_> = params
             .item_ids
@@ -863,6 +883,123 @@ effects = ["set_action_state"]
             err.to_string().contains("unavailable"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn failed_layout_switch_publishes_grid_and_later_ingest() {
+        for mode in ["rejected", "missing", "result", "unavailable"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let plugins = scratch.path().join("plugins");
+            let state = scratch.path().join("state");
+            let media = scratch.path().join("media");
+            fs::create_dir(&media).unwrap();
+            fs::write(media.join("first.png"), b"fixture").unwrap();
+            let layout = r#"[[layouts]]
+id = "rows"
+label = "Rows"
+"#;
+            let platforms = match std::env::consts::OS {
+                "windows" => "linux",
+                _ => "windows",
+            };
+            let roles = if mode == "unavailable" {
+                format!("platforms = [\"{platforms}\"]\n{layout}")
+            } else {
+                layout.to_owned()
+            };
+            manifest(&plugins, "demo", &roles);
+            executable(&plugins, "demo");
+            let harness = Harness::new(&state, Some(&plugins));
+            let data = fs::read_dir(state.join("plugins"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::write(data.join("fail-layout"), mode).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let list = harness.api.list_plugins().unwrap();
+                let plugin = list
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "builtin:demo")
+                    .unwrap();
+                assert!(plugin.enabled);
+                let status = if mode == "unavailable" {
+                    PluginStatus::Error
+                } else {
+                    PluginStatus::Running
+                };
+                if plugin.status == status {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{mode}: {:?}", plugin.status);
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            let request = projection().with_roots(vec![media.to_string_lossy().into_owned()]);
+            let mut session = None;
+            let mut switched = false;
+            let mut settled = false;
+            let mut ingested = false;
+            let deadline = Instant::now() + Duration::from_secs(7);
+            harness
+                .api
+                .stream_catalog(&request, |event| {
+                    let (points, applied) = match event {
+                        CatalogStreamEvent::Snapshot {
+                            session_id: Some(id),
+                            stream_epoch,
+                            projection,
+                            applied_submit_seq,
+                            view_key,
+                            ..
+                        } => {
+                            assert_eq!(view_key.unwrap().layout_id, "core.grid");
+                            session = Some((id, stream_epoch));
+                            (projection.points, applied_submit_seq)
+                        }
+                        CatalogStreamEvent::Delta {
+                            upserts,
+                            applied_submit_seq,
+                            ..
+                        } => (upserts, applied_submit_seq),
+                        _ => return Instant::now() < deadline,
+                    };
+                    if !switched && points.iter().any(|p| p.path.ends_with("first.png")) {
+                        let (id, epoch) = session.as_ref().unwrap();
+                        let submit = request
+                            .clone()
+                            .with_session(id, *epoch)
+                            .with_submit_seq(1)
+                            .with_controls(
+                                ControlValues::from([(
+                                    LAYOUT.into(),
+                                    spatial_api::ControlValue::Text("demo::rows".into()),
+                                )]),
+                                Some(LAYOUT.into()),
+                            );
+                        assert_eq!(
+                            harness.api.session_projection_reply(&submit).unwrap(),
+                            spatial_api::SessionSubmitReply::Accepted
+                        );
+                        switched = true;
+                    }
+                    if !settled && applied == 1 {
+                        fs::write(media.join("second.png"), b"fixture").unwrap();
+                        settled = true;
+                    }
+                    if points.iter().any(|p| p.path.ends_with("second.png")) {
+                        assert!(points.iter().all(|p| p.position[0] != 41.0));
+                        ingested = true;
+                    }
+                    !ingested && Instant::now() < deadline
+                })
+                .unwrap();
+            assert!(settled, "{mode}: layout switch never settled");
+            assert!(ingested, "{mode}: fallback never published the second item");
+        }
     }
 
     #[test]

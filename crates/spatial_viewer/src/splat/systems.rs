@@ -828,6 +828,7 @@ mod tests {
             source_size: Some(UVec2::new(64, 64)),
             coordinate_labels: [None, None, None],
             media_rev: 0,
+            primary_rev: 0,
             tile: None,
         }
     }

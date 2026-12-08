@@ -48,7 +48,7 @@ pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<Arc<str>, Prob
                     ProbedMedia {
                         path: PathBuf::from(&point.path),
                         point_key: point.point_key.clone(),
-                        media_rev: point.media_rev,
+                        primary_rev: point.playback_revision(),
                         streamed,
                     },
                 )
@@ -150,7 +150,8 @@ mod tests {
             score: None,
             status: spatial_api::PointStatus::Ready,
             mutable_position: false,
-            media_rev: rev,
+            media_rev: 0,
+            primary_rev: rev,
             caps: Vec::new(),
             face_path: None,
             face_label: None,
@@ -168,7 +169,7 @@ mod tests {
         assert_eq!(media["point:k5"].point_key.as_deref(), Some("k5"));
         let a = &media["point:k1"];
         assert_eq!(a.point_key.as_deref(), Some("k1"));
-        assert_eq!(a.media_rev, 3);
+        assert_eq!(a.primary_rev, 3);
         assert!(a.streamed);
         assert!(!media["point:k2"].streamed);
     }

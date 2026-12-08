@@ -1450,6 +1450,7 @@ pub(crate) fn lay_out_points(
                     .clone()
                     .map(|label| label.map(Arc::from)),
                 media_rev: point.media_rev,
+                primary_rev: point.playback_revision(),
                 tile: face,
             })
         })
@@ -2833,6 +2834,7 @@ mod tests {
             status: Default::default(),
             mutable_position: false,
             media_rev: 0,
+            primary_rev: 0,
             caps: Vec::new(),
             face_path: None,
             face_label: None,

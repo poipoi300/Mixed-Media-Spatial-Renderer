@@ -1744,6 +1744,7 @@ pub(crate) mod tests {
                 status: Default::default(),
                 mutable_position: false,
                 media_rev: 0,
+                primary_rev: 0,
                 caps: Vec::new(),
                 face_path: None,
                 face_label: None,

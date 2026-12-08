@@ -116,10 +116,9 @@ pub fn settings_key(point_key: Option<&str>, path: &str) -> Arc<str> {
 #[require(BillboardGrowth)]
 pub struct MediaBillboard {
     pub image_id: usize,
-    /// The item's key and media revision, which its cached textures, probes
-    /// and playback streams are valid for.
     pub point_key: Option<Arc<str>>,
-    pub media_rev: u64,
+    /// Revision of the primary file used by the playback streams.
+    pub primary_rev: u64,
     /// What the item's saved settings are kept under.
     pub settings_key: Arc<str>,
     pub path: Arc<str>,
@@ -157,7 +156,7 @@ impl MediaBillboard {
 
     pub(crate) fn update_media(&mut self, point: &BillboardPoint) {
         self.point_key = point.point_key.clone();
-        self.media_rev = point.media_rev;
+        self.primary_rev = point.primary_rev;
         self.settings_key = point.settings_key();
         self.path = point.path.clone();
         self.is_video = point.is_video;
@@ -233,6 +232,7 @@ pub struct BillboardPoint {
     /// Bumped by the host whenever this item's visual media changes, so the
     /// texture and what is derived from it reload.
     pub media_rev: u64,
+    pub primary_rev: u64,
     /// What an item with no picture of its own is drawn as.
     pub tile: Option<crate::kind_tile::TileFace>,
 }
@@ -733,6 +733,16 @@ impl ImageLoadingState {
         })
     }
 
+    fn schedulable_replacements<'a>(
+        &'a self,
+        valuation: Valuation<'a>,
+    ) -> impl Iterator<Item = &'a BillboardPoint> {
+        let reserved = self.reserved_victims();
+        self.resident_replacements().filter(move |point| {
+            !reserved.contains(&point.image_id) && valuation.of_point(point) > 0.0
+        })
+    }
+
     fn discard_decode(
         &mut self,
         result: ImageLoadResult,
@@ -811,8 +821,29 @@ impl ImageLoadingState {
 
     /// Decode slots the image scheduler could put to use right now, used as
     /// the demand signal for the decode budget.
-    pub fn pending_demand(&self) -> usize {
-        (self.pending.len() + self.resident_replacements().count()).min(self.max_in_flight)
+    pub(crate) fn pending_demand(
+        &self,
+        camera: Option<(&Transform, &FlyCamera)>,
+        navigation: &NavigationSettings,
+        bounds: &ViewBounds,
+    ) -> usize {
+        let valuation = self.scheduling_valuation(camera, navigation, bounds);
+        (self.pending.len() + self.schedulable_replacements(valuation).count())
+            .min(self.max_in_flight)
+    }
+
+    fn scheduling_valuation<'a>(
+        &self,
+        camera: Option<(&Transform, &FlyCamera)>,
+        navigation: &NavigationSettings,
+        bounds: &'a ViewBounds,
+    ) -> Valuation<'a> {
+        Valuation {
+            view: scheduling_view(camera, navigation),
+            bounds,
+            reference_distance: navigation.reference_distance,
+            any_scored: self.any_scored,
+        }
     }
 
     /// Seed for this frame's weighted draw. Advancing per frame keeps
@@ -1040,6 +1071,22 @@ struct LoadCandidate {
     candidate: PendingCandidate,
 }
 
+/// Sizes the shared decode budget before the scheduler draws from it.
+pub(crate) fn update_decode_budget(
+    time: Res<Time>,
+    state: Res<ImageLoadingState>,
+    navigation: Res<NavigationSettings>,
+    view_bounds: Res<ViewBounds>,
+    camera_query: Query<(&Transform, &FlyCamera)>,
+    mut budget: ResMut<DecodeBudget>,
+) {
+    budget.update(
+        state.pending_demand(camera_query.single().ok(), &navigation, &view_bounds),
+        state.in_flight_count(),
+        time.delta_secs(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn schedule_image_loads(
     mut commands: Commands,
@@ -1070,18 +1117,12 @@ pub fn schedule_image_loads(
         return;
     }
 
-    let view = scheduling_view(camera_query.single().ok(), &navigation);
-
-    let valuation = Valuation {
-        view,
-        bounds: &view_bounds,
-        reference_distance: navigation.reference_distance,
-        any_scored: state.any_scored,
-    };
+    let valuation =
+        state.scheduling_valuation(camera_query.single().ok(), &navigation, &view_bounds);
 
     // Free workers held by decodes the camera has put out of reach before
     // this frame's scheduling looks for capacity.
-    state.cancel_unreachable_loads(view, &view_bounds);
+    state.cancel_unreachable_loads(valuation.view, &view_bounds);
 
     evict_over_cache_limit(
         &mut commands,
@@ -1112,12 +1153,7 @@ pub fn schedule_image_loads(
     // A full cache does not stop first loads: one replacement at a time may
     // still displace a worse-placed resident, which is how camera movement
     // improves cache locality. The gate above is on workers, not on slots.
-    let reserved = state.reserved_victims();
-    let mut replacements: Vec<_> = state
-        .resident_replacements()
-        .filter(|point| !reserved.contains(&point.image_id) && valuation.of_point(point) > 0.0)
-        .cloned()
-        .collect();
+    let mut replacements: Vec<_> = state.schedulable_replacements(valuation).cloned().collect();
     replacements.sort_unstable_by(|a, b| {
         valuation
             .of_point(b)
@@ -1459,7 +1495,7 @@ pub fn receive_image_loads(
                 commands.entity(entity).insert(MediaBillboard {
                     image_id: point.image_id,
                     point_key: point.point_key.clone(),
-                    media_rev: point.media_rev,
+                    primary_rev: point.primary_rev,
                     settings_key: point.settings_key(),
                     path: point.path.clone(),
                     is_video: point.is_video,
@@ -2745,7 +2781,7 @@ pub(crate) fn make_test_resident(
             MediaBillboard {
                 image_id: point.image_id,
                 point_key: point.point_key.clone(),
-                media_rev: point.media_rev,
+                primary_rev: point.primary_rev,
                 settings_key: point.settings_key(),
                 path: point.path.clone(),
                 is_video: false,
@@ -2989,6 +3025,7 @@ mod tests {
             source_size: None,
             coordinate_labels: [None, None, None],
             media_rev: 0,
+            primary_rev: 0,
             tile: None,
         }
     }
@@ -3771,6 +3808,25 @@ mod tests {
     }
 
     #[test]
+    fn pending_demand_counts_only_replacements_inside_view_bounds() {
+        let near = test_point(1, Vec3::Z);
+        let far = test_point(2, Vec3::Z * 50.0);
+        let mut state = ImageLoadingState::new(Vec::new(), 1024, 2, 0);
+        for mut point in [near, far] {
+            let mut record = resident_record(point.clone());
+            point.media_rev += 1;
+            record.point = point;
+            state.loaded.insert(record.point.image_id, record);
+        }
+        let navigation = NavigationSettings::new(1.0, 1.0);
+        let mut bounds = ViewBounds::default();
+        bounds.radius = 10.0;
+        assert_eq!(state.pending_demand(None, &navigation, &bounds), 1);
+        bounds.radius = 100.0;
+        assert_eq!(state.pending_demand(None, &navigation, &bounds), 2);
+    }
+
+    #[test]
     fn a_new_media_revision_reloads_the_texture_kept_under_the_same_key_and_path() {
         let mut point = test_point(1, Vec3::ZERO);
         point.point_key = Some("k1".into());
@@ -3837,6 +3893,7 @@ mod tests {
                 status: PointStatus::Ready,
                 mutable_position: false,
                 media_rev: 0,
+                primary_rev: 0,
                 caps: Vec::new(),
                 face_path: None,
                 face_label: None,
@@ -4112,7 +4169,7 @@ mod tests {
                 .spawn(MediaBillboard {
                     image_id: point.image_id,
                     point_key: point.point_key.clone(),
-                    media_rev: point.media_rev,
+                    primary_rev: point.primary_rev,
                     settings_key: point.settings_key(),
                     path: point.path.clone(),
                     source_size: point.source_size,
@@ -4640,7 +4697,7 @@ mod tests {
         let billboard = |source_size| MediaBillboard {
             image_id: 0,
             point_key: None,
-            media_rev: 0,
+            primary_rev: 0,
             settings_key: "video.mp4".into(),
             path: "video.mp4".into(),
             is_video: true,

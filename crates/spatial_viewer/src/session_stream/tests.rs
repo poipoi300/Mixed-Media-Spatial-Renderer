@@ -16,6 +16,14 @@ use std::{
     time::Instant,
 };
 
+fn pending_demand(state: &ImageLoadingState) -> usize {
+    state.pending_demand(
+        None,
+        &spatial_viewer_ui::NavigationSettings::new(1.0, 1.0),
+        &Default::default(),
+    )
+}
+
 fn session() -> SessionStreamTask {
     SessionStreamTask::from_health(
         HealthResponse {
@@ -180,7 +188,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     let state = app.world().resource::<ImageLoadingState>();
     assert_eq!(state.loaded_entity(1), Some(keep));
     assert_eq!(state.loaded_entity(2), Some(remove));
-    assert_eq!(state.pending_demand(), 1);
+    assert_eq!(pending_demand(state), 1);
     assert_eq!(
         app.world()
             .resource::<ExplorerScene>()
@@ -420,7 +428,7 @@ fn a_changed_face_keeps_both_billboards_visible_until_upload() {
             .as_deref(),
         Some("replacement.png")
     );
-    assert_eq!(loading.pending_demand(), 1);
+    assert_eq!(pending_demand(loading), 1);
 }
 
 #[test]
@@ -454,7 +462,7 @@ fn changing_layout_and_axes_keeps_the_matching_texture() {
     let loading = app.world().resource::<ImageLoadingState>();
     assert_eq!(loading.loaded_entity(1), Some(entity));
     assert!(app.world().resource::<Assets<Image>>().contains(texture));
-    assert_eq!(loading.pending_demand(), 0);
+    assert_eq!(pending_demand(loading), 0);
 }
 
 #[test]

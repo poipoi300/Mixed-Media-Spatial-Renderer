@@ -197,7 +197,7 @@ pub struct ProbedMedia {
     /// The item the path belongs to, which the server names streams by.
     pub point_key: Option<String>,
     /// The media revision the probe is valid for.
-    pub media_rev: u64,
+    pub primary_rev: u64,
     /// The video is not on disk: it plays from where the server says.
     pub streamed: bool,
 }
@@ -496,7 +496,7 @@ mod revision_tests {
             ProbedMedia {
                 path: PathBuf::from("/m/a.mp4"),
                 point_key: Some("k1".to_owned()),
-                media_rev: rev,
+                primary_rev: rev,
                 streamed,
             },
         )])
@@ -532,20 +532,35 @@ mod revision_tests {
     }
 
     #[test]
-    fn a_probe_is_valid_for_one_media_revision() {
+    fn a_poster_keeps_the_probe_until_the_primary_changes() {
+        use crate::download_folder::probed_media;
+
         let client = SpatialApiClient::new("http://127.0.0.1:9");
+        let mut point: spatial_api::ProjectionPoint = serde_json::from_value(serde_json::json!({
+            "image_id": 1, "point_key": "k1", "path": "/m/a.mp4", "position": [0, 0, 0],
+            "media_type": "video", "coordinate_labels": [null, null, null], "media_rev": 1
+        }))
+        .unwrap();
+        assert_eq!(point.primary_rev, 0);
+        assert_eq!(point.playback_revision(), 1);
+        point.primary_rev = 1;
+
+        let catalog_media =
+            |point: &spatial_api::ProjectionPoint| probed_media(std::slice::from_ref(point));
         let mut probes = MediaProbes::default();
-        probes.set_media(client.clone(), media(0, false));
+        probes.set_media(client.clone(), catalog_media(&point));
         probes.probes.insert(Arc::from("point:k1"), ready());
 
-        probes.set_media(client.clone(), media(0, false));
-        assert!(probes.get("point:k1").is_some(), "same revision keeps it");
+        point.media_rev += 1;
+        point.face_path = Some("/m/poster.jpg".into());
+        probes.set_media(client.clone(), catalog_media(&point));
+        assert!(probes.get("point:k1").is_some());
 
-        probes.set_media(client, media(1, false));
-        assert!(
-            probes.get("point:k1").is_none(),
-            "a new revision is probed again"
-        );
+        point.media_rev += 1;
+        point.primary_rev += 1;
+        point.face_path = None;
+        probes.set_media(client, catalog_media(&point));
+        assert!(probes.get("point:k1").is_none());
     }
 }
 

@@ -70,9 +70,11 @@ fn a_video_poster_keeps_primary_path_kind_dimensions_and_duration() {
     fs::write(&poster, b"poster").unwrap();
     let mut catalog = Catalog::default();
     catalog.roots.push(root.path().canonicalize().unwrap());
-    let item = core_builtin::source_item(&video, &BTreeSet::new()).unwrap();
-    let id = catalog.upsert(&origin(0, LOCAL_FS), item);
+    let mut item = core_builtin::source_item(&video, &BTreeSet::new()).unwrap();
+    let owner = origin(0, LOCAL_FS);
+    let id = catalog.upsert(&owner, item.clone());
     let initial_rev = catalog.item(id).unwrap().media_rev;
+    let initial_primary = catalog.item(id).unwrap().primary_rev;
     let face = Representation {
         role: RepresentationRole::Poster,
         mime: "image/jpeg".into(),
@@ -88,13 +90,38 @@ fn a_video_poster_keeps_primary_path_kind_dimensions_and_duration() {
         ]),
         vec![face],
     );
-    let point = catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+    let project =
+        |catalog: &Catalog| catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+    let point = project(&catalog);
     assert_eq!(point.path, video.to_str().unwrap());
     assert_eq!(point.face_path.as_deref(), poster.to_str());
     assert_eq!(point.media_type, "video");
     assert_eq!((point.width, point.height), (Some(1920), Some(1080)));
     assert_eq!(point.duration_seconds, Some(9.5));
     assert_eq!(point.media_rev, initial_rev + 1);
+    assert_eq!(point.primary_rev, initial_primary);
+
+    item.facets.insert("std.year".into(), FacetValue::Int(2026));
+    catalog.upsert(&owner, item.clone());
+    assert_eq!(project(&catalog), point);
+    assert_eq!(catalog.upsert(&origin(1, "other"), item), id);
+    assert_eq!(project(&catalog), point);
+    assert!(catalog
+        .item(id)
+        .unwrap()
+        .representations()
+        .iter()
+        .any(|(_, _, repr)| repr.role == RepresentationRole::Poster));
+
+    fs::write(&video, b"replacement video").unwrap();
+    let replacement = core_builtin::source_item(&video, &BTreeSet::new()).unwrap();
+    catalog.upsert(&owner, replacement);
+    let replaced = project(&catalog);
+    assert_eq!(replaced.path, point.path);
+    assert_eq!(replaced.face_path, None);
+    assert_eq!(replaced.duration_seconds, None);
+    assert_eq!(replaced.media_rev, point.media_rev + 1);
+    assert_eq!(replaced.primary_rev, point.primary_rev + 1);
 }
 
 #[test]

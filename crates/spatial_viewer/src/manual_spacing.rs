@@ -2471,6 +2471,7 @@ mod tests {
                 source_size: None,
                 coordinate_labels: [None, None, None],
                 media_rev: 0,
+                primary_rev: 0,
                 tile: None,
             },
             BillboardPoint {
@@ -2488,6 +2489,7 @@ mod tests {
                 source_size: None,
                 coordinate_labels: [None, None, None],
                 media_rev: 0,
+                primary_rev: 0,
                 tile: None,
             },
         ];

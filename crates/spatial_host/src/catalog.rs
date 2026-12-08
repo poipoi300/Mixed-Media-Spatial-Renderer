@@ -1,5 +1,6 @@
 //! Stable item identities, per-origin contributions, and fenced enrichment.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -48,13 +49,48 @@ struct Enrichment {
     representations: Vec<Representation>,
 }
 
+#[derive(Debug, Clone)]
+struct FileIdentity {
+    raw_path: String,
+    raw_stamp: Option<ContentStamp>,
+    path: PathBuf,
+    stamp: Option<ContentStamp>,
+}
+
+impl FileIdentity {
+    fn resolve(path: &str, stamp: Option<&ContentStamp>, cached: Option<&Self>) -> Self {
+        if let Some(cached) = cached.filter(|cached| {
+            stamp.is_some() && cached.raw_path == path && cached.raw_stamp.as_ref() == stamp
+        }) {
+            return cached.clone();
+        }
+        let raw_path = Path::new(path);
+        Self {
+            raw_path: path.to_owned(),
+            raw_stamp: stamp.cloned(),
+            path: raw_path
+                .canonicalize()
+                .unwrap_or_else(|_| raw_path.to_owned()),
+            stamp: stamp
+                .cloned()
+                .or_else(|| crate::core_builtin::file_stamp(raw_path).ok()),
+        }
+    }
+
+    fn changed(previous: Option<&Self>, next: Option<&Self>) -> bool {
+        previous.map(|file| (&file.path, &file.stamp)) != next.map(|file| (&file.path, &file.stamp))
+    }
+}
+
 #[derive(Debug)]
 pub struct Item {
     pub id: u64,
     pub key: ItemKey,
     pub item_rev: u64,
     pub media_rev: u64,
-    face_identity: Option<(PathBuf, Option<ContentStamp>)>,
+    pub primary_rev: u64,
+    primary_identity: Option<FileIdentity>,
+    face_identity: Option<FileIdentity>,
     discovery_ordinal: usize,
     pub facet_rev: u64,
     facet_revisions: BTreeMap<String, u64>,
@@ -76,6 +112,8 @@ pub struct Catalog {
     cap_index: BTreeMap<String, u16>,
     identities: Identities,
     pub revision: u64,
+    // Indices into the live items in BTreeMap key order.
+    ordered: RefCell<(u64, Vec<usize>)>,
     next_discovery_ordinal: usize,
 }
 
@@ -111,20 +149,18 @@ impl Catalog {
     }
 
     pub fn ordered_items(&self) -> Vec<&Item> {
-        let mut items: Vec<_> = self.items().collect();
-        items.sort_unstable_by_key(|item| {
-            (
-                item.sources
-                    .first_key_value()
-                    .expect("live item")
-                    .0
-                     .0
-                    .order,
-                item.discovery_ordinal,
-                &item.key,
-            )
-        });
-        items
+        let items: Vec<_> = self.items().collect();
+        let mut ordered = self.ordered.borrow_mut();
+        if ordered.0 != self.revision {
+            let mut indices: Vec<_> = (0..items.len()).collect();
+            indices.sort_unstable_by_key(|&index| {
+                let item = items[index];
+                let ((origin, _), _) = item.sources.first_key_value().expect("live item");
+                (origin.order, item.discovery_ordinal)
+            });
+            *ordered = (self.revision, indices);
+        }
+        ordered.1.iter().map(|&index| items[index]).collect()
     }
 
     pub fn item(&self, id: u64) -> Option<&Item> {
@@ -230,6 +266,8 @@ impl Catalog {
                 key,
                 item_rev: 0,
                 media_rev: 0,
+                primary_rev: 0,
+                primary_identity: None,
                 face_identity: None,
                 discovery_ordinal: self.next_discovery_ordinal,
                 facet_rev: 0,
@@ -509,6 +547,7 @@ impl Catalog {
             status: source.status,
             mutable_position: layout.mutable_position,
             media_rev: item.media_rev,
+            primary_rev: item.primary_rev,
             caps: caps.into_iter().collect(),
             face_label: (face.is_none()
                 && (item.primary_path().is_none()
@@ -555,12 +594,24 @@ impl Item {
                 output.fence = None;
             }
         }
-        self.probe_facets.clear();
-        self.probe_reprs.clear();
         self.bump_output(old_facets);
     }
 
     fn bump_output(&mut self, old_facets: BTreeMap<String, FacetValue>) {
+        let primary = self
+            .primary_file()
+            .map(|(_, repr, path)| (path, repr.stamp.as_ref()))
+            .or_else(|| self.source_local_path().map(|path| (path, None)))
+            .map(|(path, stamp)| {
+                FileIdentity::resolve(path, stamp, self.primary_identity.as_ref())
+            });
+        if FileIdentity::changed(self.primary_identity.as_ref(), primary.as_ref()) {
+            self.primary_rev += 1;
+            self.probe_facets.clear();
+            self.probe_reprs.clear();
+        }
+        self.primary_identity = primary;
+
         let new_facets = self.facets();
         if new_facets != old_facets {
             self.facet_rev += 1;
@@ -570,25 +621,31 @@ impl Item {
                 }
             }
         }
-        let face = self.face();
-        let path = face.and_then(file_path).or_else(|| {
-            let primary_kind = self.sources.values().next()?.primary_kind.as_str();
-            matches!(primary_kind, "image" | "video")
-                .then(|| self.primary_path())
-                .flatten()
-        });
-        let identity = path.map(|path| {
-            let path = Path::new(path);
-            (
-                path.canonicalize().unwrap_or_else(|_| path.to_owned()),
-                face.and_then(|face| face.stamp.clone())
-                    .or_else(|| crate::core_builtin::file_stamp(path).ok()),
+        let face = self.face().and_then(|repr| {
+            let path = file_path(repr)?;
+            let stamp = repr.stamp.as_ref();
+            Some(
+                self.primary_identity
+                    .as_ref()
+                    .filter(|primary| {
+                        primary.raw_path == path && primary.raw_stamp.as_ref() == stamp
+                    })
+                    .map_or_else(
+                        || FileIdentity::resolve(path, stamp, self.face_identity.as_ref()),
+                        Clone::clone,
+                    ),
             )
         });
-        if self.face_identity != identity {
-            self.face_identity = identity;
+        let face = face.or_else(|| {
+            let kind = self.sources.values().next()?.primary_kind.as_str();
+            matches!(kind, "image" | "video")
+                .then(|| self.primary_identity.clone())
+                .flatten()
+        });
+        if FileIdentity::changed(self.face_identity.as_ref(), face.as_ref()) {
             self.media_rev += 1;
         }
+        self.face_identity = face;
     }
 
     fn ordered_enrichment(&self) -> Vec<(&Enricher, &Enrichment)> {
@@ -661,28 +718,46 @@ impl Item {
         }
     }
 
-    fn primary(&self) -> Option<&Representation> {
+    fn owned_primary(&self) -> Option<(&Origin, &Representation)> {
         let mut primary = self
             .sources
-            .values()
-            .flat_map(|source| &source.representations)
-            .filter(|repr| repr.role == RepresentationRole::Primary);
+            .iter()
+            .flat_map(|((origin, _), source)| {
+                source
+                    .representations
+                    .iter()
+                    .map(move |repr| (origin, repr))
+            })
+            .filter(|(_, repr)| repr.role == RepresentationRole::Primary);
         let first = primary.next()?;
-        if file_path(first).is_some() {
+        if file_path(first.1).is_some() {
             Some(first)
         } else {
             primary
-                .find(|repr| file_path(repr).is_some())
+                .find(|(_, repr)| file_path(repr).is_some())
                 .or(Some(first))
         }
     }
 
+    fn primary(&self) -> Option<&Representation> {
+        self.owned_primary().map(|(_, repr)| repr)
+    }
+
+    pub(crate) fn primary_file(&self) -> Option<(&Origin, &Representation, &str)> {
+        let (owner, repr) = self.owned_primary()?;
+        Some((owner, repr, file_path(repr)?))
+    }
+
     pub fn primary_path(&self) -> Option<&str> {
-        self.primary().and_then(file_path).or_else(|| {
-            self.sources
-                .values()
-                .find_map(|source| source.local_file.as_deref())
-        })
+        self.primary_file()
+            .map(|(_, _, path)| path)
+            .or_else(|| self.source_local_path())
+    }
+
+    fn source_local_path(&self) -> Option<&str> {
+        self.sources
+            .values()
+            .find_map(|source| source.local_file.as_deref())
     }
 
     fn face(&self) -> Option<&Representation> {

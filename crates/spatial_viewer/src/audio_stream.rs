@@ -100,7 +100,7 @@ pub struct AudioPlaybackState {
 struct AudioEntry {
     path: PathBuf,
     /// The media revision the sound was registered for.
-    media_rev: u64,
+    primary_rev: u64,
     /// Where the sound is read from, once the file's probe said: the file,
     /// or a streamed video's sound address. Until then, the file.
     location: Option<MediaLocation>,
@@ -207,18 +207,20 @@ impl AudioPlaybackState {
         }
     }
 
-    /// Registers a started video's sound; nothing decodes until it plays. A
-    /// video already registered keeps its stream.
-    /// Registers a started video's sound at media revision `media_rev`;
-    /// nothing decodes until it plays. A video already registered keeps its
-    /// stream, unless it was registered at another revision, in which case
-    /// it is dropped and registered again.
-    pub fn activate_revision(&mut self, image_id: usize, path: impl Into<PathBuf>, media_rev: u64) {
+    /// Registers a started video's sound. Decoding begins when it plays.
+    /// A registered video keeps its stream while its primary file matches.
+    pub fn activate_revision(
+        &mut self,
+        image_id: usize,
+        path: impl Into<PathBuf>,
+        primary_rev: u64,
+    ) {
         if self.output.is_none() {
             return;
         }
+        let path = path.into();
         match self.entries.get(&image_id) {
-            Some(entry) if entry.media_rev == media_rev => return,
+            Some(entry) if entry.path == path && entry.primary_rev == primary_rev => return,
             Some(_) => {
                 self.entries.remove(&image_id);
             }
@@ -227,8 +229,8 @@ impl AudioPlaybackState {
         self.entries.insert(
             image_id,
             AudioEntry {
-                path: path.into(),
-                media_rev,
+                path,
+                primary_rev,
                 location: None,
                 has_sound: true,
                 unplayable: None,
@@ -683,7 +685,7 @@ mod tests {
         let (sink, _output) = Sink::new_idle();
         AudioEntry {
             path: PathBuf::from("test.mp4"),
-            media_rev: 0,
+            primary_rev: 0,
             has_sound: true,
             unplayable: None,
             stream: streaming.then(|| ActiveAudioStream {

@@ -107,7 +107,7 @@ enum MenuTarget {
         /// The item's key and media revision: what a menu row acts on, and
         /// what tells the menu the item was replaced under it.
         point_key: Option<Arc<str>>,
-        media_rev: u64,
+        primary_rev: u64,
         /// What the item's saved settings are kept under.
         settings_key: Arc<str>,
         path: Arc<str>,
@@ -124,7 +124,7 @@ impl BillboardMenuTarget {
         Self(Some(MenuTarget::Billboard {
             image_id,
             point_key: None,
-            media_rev: 0,
+            primary_rev: 0,
             settings_key: path.into(),
             path: path.into(),
             is_video: true,
@@ -293,7 +293,7 @@ pub(crate) fn open_billboard_menu(
     target.0 = Some(MenuTarget::Billboard {
         image_id: billboard.image_id,
         point_key: billboard.point_key.clone(),
-        media_rev: billboard.media_rev,
+        primary_rev: billboard.primary_rev,
         settings_key: billboard.settings_key.clone(),
         path,
         is_video: billboard.is_video,
@@ -326,15 +326,22 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     }
-    let (image_id, path, settings_key, point_key, media_rev, is_video) = match current {
+    let (image_id, path, settings_key, point_key, primary_rev, is_video) = match current {
         MenuTarget::Billboard {
             image_id,
             path,
             settings_key,
             point_key,
-            media_rev,
+            primary_rev,
             is_video,
-        } => (image_id, path, settings_key, point_key, media_rev, is_video),
+        } => (
+            image_id,
+            path,
+            settings_key,
+            point_key,
+            primary_rev,
+            is_video,
+        ),
         MenuTarget::Folder(folder) => {
             if scene
                 .folders
@@ -353,7 +360,7 @@ pub(crate) fn refresh_billboard_menu(
         billboard.image_id == *image_id
             && billboard.path == *path
             && billboard.point_key == *point_key
-            && billboard.media_rev == *media_rev
+            && billboard.primary_rev == *primary_rev
     });
     if !loaded {
         menu.close();

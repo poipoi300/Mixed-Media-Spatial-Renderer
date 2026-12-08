@@ -49,7 +49,7 @@ struct ActiveVideoPlayback {
     path: PathBuf,
     /// The media revision the stream was opened for: a new one is another
     /// file's frames, whatever the path says.
-    media_rev: u64,
+    primary_rev: u64,
     max_texture_side: u32,
     /// `None` until the file's probe answers; nothing is decoded or shown
     /// before then, because every frame index depends on the rate.
@@ -177,19 +177,19 @@ impl VideoPlaybackState {
         self.activate_revision(image_id, path, 0, max_texture_side);
     }
 
-    /// [`Self::activate`] for media at revision `media_rev`: a video
+    /// [`Self::activate`] for media at revision `primary_rev`: a video
     /// registered at another revision starts over, as the host replaced what
     /// it plays.
     pub fn activate_revision(
         &mut self,
         image_id: usize,
         path: impl Into<PathBuf>,
-        media_rev: u64,
+        primary_rev: u64,
         max_texture_side: u32,
     ) {
         let path = path.into();
         let known = match self.active.get(&image_id) {
-            Some(existing) if existing.path == path && existing.media_rev == media_rev => {
+            Some(existing) if existing.path == path && existing.primary_rev == primary_rev => {
                 if existing.max_texture_side == max_texture_side {
                     return;
                 }
@@ -207,7 +207,7 @@ impl VideoPlaybackState {
             image_id,
             ActiveVideoPlayback {
                 path,
-                media_rev,
+                primary_rev,
                 max_texture_side,
                 timing,
                 location,

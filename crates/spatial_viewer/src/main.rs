@@ -148,8 +148,9 @@ use image_loading::{
     billboard_rotation, create_billboard_mesh, face_billboards_to_camera,
     publish_image_loading_stats, receive_image_loads, schedule_image_loads,
     spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
-    BillboardAxisLabels, BillboardLabelFont, BillboardPoint, BillboardWorldSize, ImageLoadingState,
-    MediaBillboard, PreparedPendingIndex, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+    update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
+    BillboardWorldSize, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
+    BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use manual_spacing::{
     forget_vanished_placeables, handle_selection_and_drag, select_everything_shown,
@@ -1389,7 +1390,7 @@ fn spawn_debug_probe_billboard(
         MediaBillboard {
             image_id: usize::MAX,
             point_key: None,
-            media_rev: 0,
+            primary_rev: 0,
             settings_key: "debug-probe".into(),
             path: "debug-probe".into(),
             is_video: false,
@@ -2711,20 +2712,6 @@ fn apply_point_cloud_slice(
     }
     cloud.apply_slice(camera, radius);
     *last_applied = Some((camera, radius, cloud.epoch()));
-}
-
-/// Sizes the shared decode budget to this frame's image-load demand —
-/// instantly upward, slowly downward — before the scheduler draws from it.
-fn update_decode_budget(
-    time: Res<Time>,
-    loading_state: Res<ImageLoadingState>,
-    mut budget: ResMut<DecodeBudget>,
-) {
-    budget.update(
-        loading_state.pending_demand(),
-        loading_state.in_flight_count(),
-        time.delta_secs(),
-    );
 }
 
 pub(crate) fn cursor_to_render_target_position(
