@@ -37,6 +37,9 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
   only. Images work without it.
 - For URL catalogs only: [yt-dlp](https://github.com/yt-dlp/yt-dlp) on
   `PATH`, and Chrome or Edge for pages that load more as they scroll.
+- Linux builds need `pkg-config`, libclang, and the PipeWire development
+  headers. [Live window capture](docs/live_windows.md#platform-support)
+  also needs a running PipeWire session and a compatible compositor.
 
 ## Quick start
 

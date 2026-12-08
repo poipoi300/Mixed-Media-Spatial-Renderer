@@ -472,7 +472,10 @@ fn pace_live_windows(
         let in_view = visibility
             .get(window.content)
             .is_ok_and(|visibility| visibility.get());
-        let pacing = if keyboard.focused == Some(entity) {
+        let focused = keyboard.focused == Some(entity);
+        #[cfg(target_os = "linux")]
+        let focused = focused || window.capture.is_focused();
+        let pacing = if focused {
             FramePacing::Native
         } else if in_view {
             FramePacing::frames_per_second(IN_VIEW_FRAMES_PER_SECOND)

@@ -6,14 +6,27 @@ the mouse and keyboard. They are built into the viewer rather than described
 by the server: listing, capturing and driving windows all happen on the
 machine the viewer runs on, and windows are not catalog files.
 
-Capture and input go through the `desktop_windows` crate, which has one API
-over each operating system's facilities (Windows today; macOS and Linux
-return "unsupported" until their backends exist).
+## Platform support
+
+| Platform | Listing | Capture | Input |
+|---|---|---|---|
+| Windows | Yes | Windows.Graphics.Capture | Pointer and keyboard passthrough |
+| Linux with niri | Yes | Per-window PipeWire stream | Focus through niri IPC |
+| Other Wayland compositors | With `ext-foreign-toplevel-list-v1` | Unavailable | Unavailable |
+| macOS and X11 | Unavailable | Unavailable | Unavailable |
+
+For capture, run niri with its ScreenCast D-Bus service and shared-memory
+PipeWire video support. The viewer opens a stream for the window selected in
+its own picker. Its niri backend can focus a desktop window by ID. The viewer's
+pointer and keyboard passthrough requires Windows.
+
+On compositors that provide only the foreign toplevel list, the picker can
+show titles. That protocol supplies neither process IDs nor window sizes.
 
 ## Interaction
 
-The content area belongs to the application; the viewer owns the bar under
-it and everything around it.
+The viewer handles the bar under a captured window on both capture backends.
+The pointer and keyboard behaviors below describe Windows passthrough.
 
 - **Pointer, no mode.** Over a window's content, the pointer is the
   application's: hover, clicks, drags and the wheel reach it as real input
@@ -91,12 +104,13 @@ never depend on the catalog's layout, and a catalog reload never moves them.
 | In view | 30 per second |
 | Out of view | none (paused) |
 
-Skipped frames are dropped before they are copied off the GPU, so paused and
-throttled windows cost close to nothing. A window that changed while paused
-is asked to repaint when it comes back into view, so it never shows a stale
-frame.
+On Windows, skipped frames are dropped before GPU readback. On niri, skipped
+buffers are returned to PipeWire before the viewer copies their pixels. The
+compositor still produces those buffers. If a window changes while paused,
+the backend requests a fresh frame when capture resumes. Both capture backends
+use the native rate for the focused window.
 
-## Passthrough
+## Passthrough on Windows
 
 Input is the user's own, not imitated. While the pointer is over a window's
 content, the viewer lets the pointer through (its window stops taking it),

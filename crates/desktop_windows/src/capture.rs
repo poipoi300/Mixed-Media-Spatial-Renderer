@@ -77,6 +77,12 @@ impl WindowCapture {
         self.mailbox.lock().latest.take()
     }
 
+    /// Whether niri reported this window focused at the last IPC update.
+    #[cfg(target_os = "linux")]
+    pub fn is_focused(&self) -> bool {
+        self.session.is_focused()
+    }
+
     /// Why the capture ended, once it has: the window closed, or the OS
     /// stopped delivering frames. `None` while it is still running.
     pub fn ended(&self) -> Option<CaptureEnd> {

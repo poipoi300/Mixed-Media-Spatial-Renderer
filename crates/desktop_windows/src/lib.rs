@@ -6,19 +6,20 @@
 //! |---|---|---|
 //! | Windows 10 1903+ | Windows.Graphics.Capture | passthrough: low-level hooks, the window lined up under the pointer |
 //! | macOS | not yet implemented | not yet implemented |
-//! | Linux (X11, Wayland) | not yet implemented | not yet implemented |
+//! | Linux (Wayland) | niri window capture via PipeWire, foreign toplevel listing on other compositors | niri window focus |
+//! | Linux (X11) | not yet implemented | not yet implemented |
 //!
 //! Unimplemented platforms compile and return [`Error::UnsupportedPlatform`]
 //! from every entry point, so callers can be written once.
 //!
-//! Input is the user's own: while the pointer is over a captured window the
+//! On Windows, input is the user's own: while the pointer is over a captured window the
 //! caller shows, [`Passthrough`] lets it through to the real window, kept
 //! lined up behind the caller's. The caller describes how it draws the frame
 //! ([`FrameProjection`]), so it may show it on any surface, at any scale.
 
 // The shared plumbing backends feed (frame mailbox, delivery failures) has no
 // producer until a platform has a backend.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
 mod capture;
 mod pacing;
@@ -46,7 +47,11 @@ impl WindowId {
     /// ids.
     #[doc(hidden)]
     pub fn for_tests(value: u32) -> Self {
-        Self(value as platform::RawWindowId)
+        #[cfg(target_os = "linux")]
+        let id = platform::RawWindowId::Synthetic(value);
+        #[cfg(not(target_os = "linux"))]
+        let id = value as platform::RawWindowId;
+        Self(id)
     }
 }
 
@@ -58,28 +63,39 @@ pub struct WindowInfo {
     /// File name of the executable that owns the window (`notepad.exe`),
     /// when the OS lets this process see it.
     pub executable_name: Option<String>,
+    /// The process that owns the window, or 0 if the compositor doesn't report it.
     pub process_id: u32,
-    /// Size of the window's frames, in physical pixels, as listed; the
-    /// window may be resized at any time.
+    /// Estimated frame size in physical pixels. Either dimension is 0 if
+    /// unknown. The dimensions of a delivered frame are authoritative.
     pub width: u32,
     pub height: u32,
 }
 
-/// Every visible top-level window that can be captured, in front-to-back
-/// order. Windows of the calling process are included; callers that show
-/// captures inside one of their own windows should filter on
-/// [`WindowInfo::process_id`] to avoid capturing themselves.
+/// Lists top-level windows in the order the backend can determine. Windows
+/// of the calling process are included. Filter on [`WindowInfo::process_id`]
+/// to avoid capturing your own windows when the backend reports their PID.
 pub fn list_windows() -> Result<Vec<WindowInfo>, Error> {
     platform::list_windows()
 }
 
+/// Queries the focused window in the current niri session.
+#[cfg(target_os = "linux")]
+pub fn focused_window() -> Result<Option<WindowId>, Error> {
+    platform::focused_window()
+}
+
+/// Asks the current niri session to focus a listed window.
+#[cfg(target_os = "linux")]
+pub fn focus_window(window: WindowId) -> Result<(), Error> {
+    platform::focus_window(window.0)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("window capture and input are not implemented on this platform yet")]
+    #[error("live windows are unavailable on this platform or compositor")]
     UnsupportedPlatform,
-    /// The platform supports capture, but not this request on this OS
-    /// version (e.g. hiding the capture border before Windows 11).
-    #[error("not supported on this OS version: {0}")]
+    /// The compositor or OS cannot satisfy the requested capability.
+    #[error("unsupported live-window feature: {0}")]
     UnsupportedFeature(&'static str),
     #[error("the window no longer exists")]
     WindowClosed,

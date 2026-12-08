@@ -1,19 +1,25 @@
-//! Stand-in for platforms without a backend yet: every entry point reports
-//! [`Error::UnsupportedPlatform`], so callers compile and degrade everywhere.
+//! Fallbacks for unsupported capture or input capabilities.
 
+#[cfg(target_os = "linux")]
+use super::RawWindowId;
+use crate::Error;
+#[cfg(not(target_os = "linux"))]
+use crate::{capture::FrameMailbox, CaptureOptions, WindowInfo};
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 
-use crate::capture::FrameMailbox;
-use crate::{CaptureOptions, Error, WindowInfo};
-
+#[cfg(not(target_os = "linux"))]
 pub(crate) type RawWindowId = u64;
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn list_windows() -> Result<Vec<WindowInfo>, Error> {
     Err(Error::UnsupportedPlatform)
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct CaptureSession;
 
+#[cfg(not(target_os = "linux"))]
 impl CaptureSession {
     pub(crate) fn start(
         _window: RawWindowId,
@@ -29,7 +35,15 @@ impl CaptureSession {
 pub(crate) struct PassthroughSession;
 
 impl PassthroughSession {
-    pub(crate) fn start(_host: raw_window_handle::RawWindowHandle) -> Result<Self, Error> {
+    pub(crate) fn start(host: raw_window_handle::RawWindowHandle) -> Result<Self, Error> {
+        // Niri exposes focus through IPC. Its RemoteDesktop portal advertises
+        // no devices, and virtual input does not provide the interception or
+        // release-key handling that a passthrough session promises.
+        #[cfg(target_os = "linux")]
+        if matches!(host, raw_window_handle::RawWindowHandle::Wayland(_)) {
+            return Err(Error::UnsupportedFeature("Wayland input passthrough"));
+        }
+        let _ = host;
         Err(Error::UnsupportedPlatform)
     }
 
