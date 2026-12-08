@@ -623,3 +623,29 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
     assert!(clean.typed.rejection().is_none());
     assert_eq!(panel.typed.revision, clean.typed.revision);
 }
+
+#[test]
+fn timestamp_columns_preserve_subsecond_epoch_precision() {
+    let origin = origin(0, LOCAL_FS);
+    let mut catalog = Catalog::default();
+    let times = [1_735_707_599.875, 1_735_707_600.125];
+    for (index, time) in times.into_iter().enumerate() {
+        let mut item = source(&format!("file:/precision/{index}"), None, Vec::new());
+        item.facets
+            .insert("std.created_at".into(), FacetValue::Float(time));
+        catalog.upsert(&origin, item);
+    }
+    let (columns, _) = columns(&catalog.ordered_items(), &BTreeMap::new());
+    let values = columns.iter().find_map(|column| match column {
+        FacetColumn::CategoricalInline {
+            key, dict, codes, ..
+        } if key == "std.created_at" => Some(
+            codes
+                .iter()
+                .map(|&index| dict[index as usize].parse::<f64>().unwrap())
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    });
+    assert_eq!(values.unwrap(), times);
+}

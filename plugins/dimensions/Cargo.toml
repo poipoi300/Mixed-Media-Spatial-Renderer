@@ -12,7 +12,7 @@ serde_json.workspace = true
 sha2 = "0.11"
 spatial_geometry = { path = "../../crates/spatial_geometry" }
 spatial_sdk = { path = "../../crates/spatial_sdk" }
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 
 [dev-dependencies]
 spatial_host = { path = "../../crates/spatial_host" }

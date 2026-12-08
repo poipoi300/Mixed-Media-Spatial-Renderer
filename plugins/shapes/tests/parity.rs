@@ -40,6 +40,7 @@ fn params(count: usize) -> LayoutProjectParams {
         catalog_id: String::new(),
         session: 0,
         catalog_complete: true,
+        source_warnings: Default::default(),
         layout_id: "shapes".into(),
         item_ids: (0..count as u64).collect(),
         facet_columns: vec![],
@@ -96,6 +97,18 @@ fn all_shapes_match_the_legacy_local_folder_projections() {
         null_code: u32::MAX,
     });
 
+    params.facet_columns.push(FacetColumn::CategoricalInline {
+        key: "std.media_type".into(),
+        display_name: "Media type".into(),
+        codes: fixture
+            .files
+            .iter()
+            .map(|path| u32::from(path.ends_with(".mp4")))
+            .collect(),
+        dict: vec!["image".into(), "video".into()],
+        null_code: u32::MAX,
+    });
+
     let shapes = Shapes::default();
     for legacy in fixture.cases {
         params.control_values = legacy.controls;
@@ -104,7 +117,14 @@ fn all_shapes_match_the_legacy_local_folder_projections() {
         let shape = params.control_values["shape"].as_text();
         assert_eq!(result.axis_labels, legacy.axis_labels, "{shape}");
         assert_eq!(result.summary, legacy.summary, "{shape}");
-        assert_eq!(result.stats, legacy.stats, "{shape}");
+        let mut stats = legacy.stats.clone();
+        if !stats.iter().any(|stat| stat.label == "URL warnings") {
+            stats.push(StatLine {
+                label: "URL warnings".into(),
+                value: "0".into(),
+            });
+        }
+        assert_eq!(result.stats, stats, "{shape}");
         let policy = if shape == "folders" {
             ScoreAxisPolicy::Unsupported
         } else {
@@ -345,4 +365,71 @@ fn projects_over_the_sdk_streams() {
     assert_eq!(projected, run(&Shapes::default(), &expected));
     client.shutdown(Shutdown::Write).unwrap();
     server.join().unwrap().unwrap();
+}
+
+#[test]
+fn debug_scores_are_stable_across_pages_and_clear_when_disabled() {
+    let shapes = Shapes::default();
+    let mut params = params(6);
+    params
+        .control_values
+        .insert("debug_scores".into(), ControlValue::Bool(true));
+    let first = run(&shapes, &params);
+    let scores = first.scores.as_ref().unwrap();
+    assert_eq!(scores.label, "Debug scores");
+    assert_eq!(scores.values[&1].score, 0.37);
+    assert_eq!(scores.values[&4].score, 0.47);
+    assert!(!scores.values.contains_key(&3));
+    params.offset = 2;
+    params.limit = 2;
+    assert_eq!(run(&shapes, &params).scores, first.scores);
+    params
+        .control_values
+        .insert("debug_scores".into(), ControlValue::Bool(false));
+    assert!(run(&shapes, &params).scores.is_none());
+}
+
+#[test]
+fn requested_sources_choose_shape_before_discovery_and_count_url_videos() {
+    let shapes = Shapes::default();
+    let mut empty = params(0);
+    empty
+        .source_warnings
+        .insert("builtin:url-catalog".into(), 0);
+    let before = run(&shapes, &empty);
+    assert_eq!(before.score_axis, ScoreAxisPolicy::Unsupported);
+    let mut page = params(1);
+    page.source_warnings.insert("builtin:url-catalog".into(), 2);
+    for (key, value) in [
+        ("std.media_type", "video"),
+        ("std.source_url", "https://example.com/video"),
+    ] {
+        page.facet_columns.push(FacetColumn::CategoricalInline {
+            key: key.into(),
+            display_name: key.into(),
+            dict: vec![value.into()],
+            codes: vec![0],
+            null_code: u32::MAX,
+        });
+    }
+    let after = run(&shapes, &page);
+    assert_eq!(before.frame_id, after.frame_id);
+    for (label, expected) in [("videos", "1"), ("URL warnings", "2")] {
+        assert_eq!(
+            after
+                .stats
+                .iter()
+                .find(|stat| stat.label == label)
+                .unwrap()
+                .value,
+            expected
+        );
+    }
+    page.control_values
+        .insert("shape".into(), ControlValue::Text("sphere".into()));
+    assert_eq!(run(&shapes, &page).score_axis, ScoreAxisPolicy::ZOverride);
+    assert_eq!(
+        run(&shapes, &params(0)).score_axis,
+        ScoreAxisPolicy::ZOverride
+    );
 }

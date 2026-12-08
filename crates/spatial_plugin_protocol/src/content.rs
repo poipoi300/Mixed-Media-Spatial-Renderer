@@ -515,6 +515,9 @@ pub struct LayoutProjectParams {
     /// Whether the host's initial collection and enrichment have settled.
     #[serde(default)]
     pub catalog_complete: bool,
+    /// Requested source plugin IDs and their warning counts, including sources still loading.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_warnings: BTreeMap<String, usize>,
     #[serde(default)]
     pub facet_columns: Vec<FacetColumn>,
     #[serde(default)]

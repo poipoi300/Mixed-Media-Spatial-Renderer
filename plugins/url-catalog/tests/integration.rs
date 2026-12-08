@@ -469,6 +469,45 @@ mod rpc_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
+    #[test]
+    fn configure_applies_the_cache_budget_before_ingest() {
+        for (cap, blob_bytes) in [(1, 650 * 1024), (0, 1100 * 1024 * 1024)] {
+            let data = tempfile::tempdir().unwrap();
+            let fetched = data.path().join("cache/v1/fetched");
+            fs::create_dir_all(&fetched).unwrap();
+            let mut blobs = Vec::new();
+            for (index, name) in ['a', 'b'].into_iter().enumerate() {
+                let blob = fetched.join(format!("{}.mp4", name.to_string().repeat(64)));
+                let modified =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(index as u64 + 1);
+                let file = fs::File::create(&blob).unwrap();
+                file.set_len(blob_bytes).unwrap();
+                file.set_modified(modified).unwrap();
+                let sidecar = fetched.join(format!("{name}.v2.meta.json"));
+                fs::write(&sidecar, serde_json::to_vec(&json!({
+                    "path": blob, "mime": "video/mp4", "stamp": spatial_plugin_url_catalog::file_stamp(&blob).unwrap(),
+                })).unwrap()).unwrap();
+                fs::File::open(sidecar)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                blobs.push(blob);
+            }
+            let mut session = Session::spawn(UrlCatalogPlugin::new(), data.path().to_owned());
+            session.request(
+                1,
+                PLUGIN_CONFIGURE,
+                json!({
+                    "config_rev": 1, "settings": {"max_cache_mib": cap}
+                }),
+            );
+            session.ok(1);
+            assert_eq!(blobs[0].is_file(), cap == 0);
+            assert!(blobs[1].is_file());
+            session.finish();
+        }
+    }
+
     struct Session {
         updates: std::collections::VecDeque<spatial_plugin_protocol::content::ActionUpdate>,
         stream: UnixStream,
@@ -1325,6 +1364,11 @@ fi
             )]),
         };
         let items = session.collect_ingest(1, 1, vec![entry], 4);
+        assert_eq!(
+            items[0].facets.get("std.duration_s"),
+            Some(&spatial_plugin_protocol::FacetValue::Float(12.0))
+        );
+        assert!(!items[0].facets.contains_key("std.duration_seconds"));
         let key = items[0].item_key.clone();
 
         // First attempt fails -> Failed("Try again").

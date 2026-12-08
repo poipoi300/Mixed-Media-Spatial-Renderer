@@ -42,6 +42,7 @@ fn mixed() -> (LayoutProjectParams, AttachmentMap) {
         catalog_id: String::new(),
         session: 0,
         catalog_complete: true,
+        source_warnings: Default::default(),
         layout_id: "dimensions".into(),
         item_ids: (10..16).collect(),
         facet_columns: vec![
@@ -117,13 +118,13 @@ fn mixed_columns_pack_cuboids_and_axes_swap_by_facet_key() {
         ["Autumn", "2025-09-05", "5-15 s"].map(|label| Some(label.into()))
     );
     let first_group = first.points[0].group.as_ref().unwrap();
-    assert_eq!(first_group.index, [1, 1, 0]);
+    assert_eq!(first_group.index, [2, 1, 2]);
     assert_eq!(first_group.offset, [-0.5, 0.0, 0.0]);
     let second_group = first.points[1].group.as_ref().unwrap();
     assert_eq!(first_group.key, second_group.key);
     assert_eq!(second_group.offset, [0.5, 0.0, 0.0]);
-    assert_eq!(first.points[0].position, [1.5, 1.0, 0.0]);
-    assert_eq!(first.points[1].position, [2.5, 1.0, 0.0]);
+    assert_eq!(first.points[0].position, [3.0, 1.0, 2.0]);
+    assert_eq!(first.points[1].position, [4.0, 1.0, 2.0]);
     assert_eq!(
         first
             .stats
@@ -205,7 +206,7 @@ fn missing_values_are_grouped_or_docked_by_control() {
     );
     assert_eq!(
         first.points[4].coordinate_labels[0].as_deref(),
-        Some("(missing)")
+        Some("(unset)")
     );
     assert!(first.unmapped_reasons.is_empty());
 
@@ -215,7 +216,7 @@ fn missing_values_are_grouped_or_docked_by_control() {
     let numeric = run(&params, &attachments);
     assert_eq!(
         numeric.points[3].coordinate_labels[1].as_deref(),
-        Some("(missing)")
+        Some("(unset)")
     );
     assert!(
         numeric.points[2].group.as_ref().unwrap().index[1]
@@ -276,7 +277,7 @@ fn score_placement_overrides_z_and_preserves_its_saved_facet_key() {
     );
     assert_eq!(
         score.points[4].coordinate_labels[2].as_deref(),
-        Some("(missing)")
+        Some("(unset)")
     );
     assert!(score.points.iter().all(|point| !point.mutable_position));
 
@@ -309,20 +310,35 @@ fn numeric_timestamps_and_durations_use_calendar_and_length_buckets() {
     );
     attachments.insert(11, encode_f32_le(&[4.99, 5.0, 15.0, 1200.0, f32::NAN, 0.0]));
     let projection = run(&params, &attachments);
-    let expected = [
-        ("1970-01-01", "under 5 s"),
-        ("1970-01-01", "5-15 s"),
-        ("1970-01-02", "15-30 s"),
-        ("1969-12-31", "20-40 min"),
-        ("1970-01-01", "no length"),
-        ("(missing)", "no length"),
+    let lengths = [
+        "under 5 s",
+        "5-15 s",
+        "15-30 s",
+        "20-40 min",
+        "no length",
+        "no length",
     ];
-    for (point, (day, length)) in projection.points.iter().zip(expected) {
-        assert_eq!(point.coordinate_labels[1].as_deref(), Some(day));
+    for (point, length) in projection.points.iter().zip(lengths) {
         assert_eq!(point.coordinate_labels[2].as_deref(), Some(length));
     }
-    assert_eq!(projection.points[0].group.as_ref().unwrap().index[2], 0);
-    assert_eq!(projection.points[1].group.as_ref().unwrap().index[2], 1);
+    assert_eq!(
+        projection.points[5].coordinate_labels[1].as_deref(),
+        Some("(unset)")
+    );
+    let ranks: Vec<_> = projection
+        .points
+        .iter()
+        .map(|point| point.group.as_ref().unwrap().index[2])
+        .collect();
+    assert_eq!(ranks, [1, 2, 3, 9, 0, 0]);
+    let widgets = panel(&projection);
+    let ControlWidget::Select { options, .. } = widgets.find("z_axis").unwrap() else {
+        panic!("expected axis options")
+    };
+    assert!(options
+        .iter()
+        .any(|option| option.value == "std.media_length_bucket"
+            && option.detail.as_deref() == Some("12 coords")));
 }
 
 #[test]
@@ -338,7 +354,7 @@ fn unavailable_facet_keys_survive_but_numeric_axis_indices_are_rejected() {
     );
     assert_eq!(
         unavailable.points[0].coordinate_labels[0].as_deref(),
-        Some("(missing)")
+        Some("(unset)")
     );
     params.activated = Some("apply".into());
     params
@@ -517,4 +533,108 @@ fn malformed_unselected_facets_do_not_prevent_automatic_axes() {
         axis_values(&run(&params, &AttachmentMap::default())),
         ["std.width", "none", "none"]
     );
+}
+
+#[test]
+fn url_pages_sort_naturally_with_unset_first_and_report_density() {
+    let (mut params, _) = mixed();
+    params.facet_columns = vec![inline(
+        "url.page",
+        "Page",
+        &["page 10", "page 2"],
+        &[0, 1, MISSING, 1, 0, 1],
+    )];
+    params.control_values = [("x_axis".into(), text("url.page"))].into();
+    params.limit = 3;
+    let result = run(&params, &AttachmentMap::default());
+    let ranks: Vec<_> = result
+        .points
+        .iter()
+        .map(|point| point.group.as_ref().unwrap().index[0])
+        .collect();
+    assert_eq!(ranks, [2, 1, 0]);
+    assert_eq!(
+        result.points[2].coordinate_labels[0].as_deref(),
+        Some("(unset)")
+    );
+    let stats = |name: &str| {
+        result
+            .stats
+            .iter()
+            .find(|stat| stat.label == name)
+            .map(|stat| stat.value.as_str())
+    };
+    assert_eq!(stats("X Page"), Some("2 / 100.0%"));
+    assert_eq!(stats("shown"), Some("3 / 6"));
+    assert_eq!(stats("per cell"), Some("3.0000"));
+    let panel = panel(&result);
+    let ControlWidget::Select { options, .. } = panel.find("x_axis").unwrap() else {
+        panic!("expected axis options")
+    };
+    assert!(options
+        .iter()
+        .any(|option| option.value == "url.page" && option.detail.as_deref() == Some("2 coords")));
+}
+
+#[test]
+fn duplicate_facets_are_rejected_and_legacy_axis_aliases_resolve() {
+    let (mut params, _) = mixed();
+    params.facet_columns = vec![inline("url.page", "Page", &["page 2"], &[0; 6])];
+    params.control_values = [
+        ("x".into(), ControlValue::Number(1.0)),
+        ("y_axis".into(), text("url.page")),
+    ]
+    .into();
+    let result = run(&params, &AttachmentMap::default());
+    assert_eq!(
+        result.error.as_deref(),
+        Some("Each axis needs its own dimension.")
+    );
+    params.control_values.remove("y_axis");
+    params.control_values.insert("x".into(), text("url.page"));
+    assert_eq!(
+        axis_values(&run(&params, &AttachmentMap::default()))[0],
+        "url.page"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fractional_timestamps_use_local_calendar_days() {
+    const CHILD: &str = "DIMENSIONS_LOCAL_DAY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fractional_timestamps_use_local_calendar_days"])
+            .env(CHILD, "1")
+            .env("TZ", "America/Toronto")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (mut params, _) = mixed();
+    params.facet_columns = vec![inline(
+        "std.created_at",
+        "Created at",
+        &["1735707599.875", "1735707600.125"],
+        &[0, 1, 0, 1, 0, 1],
+    )];
+    params.control_values = [("x_axis".into(), text("std.created_at"))].into();
+    let result = run(&params, &AttachmentMap::default());
+    assert_eq!(
+        result.points[0].coordinate_labels[0].as_deref(),
+        Some("2024-12-31")
+    );
+    assert_eq!(
+        result.points[1].coordinate_labels[0].as_deref(),
+        Some("2025-01-01")
+    );
+    let widgets = panel(&result);
+    let ControlWidget::Select { options, .. } = widgets.find("x_axis").unwrap() else {
+        panic!("expected axis options")
+    };
+    assert!(options
+        .iter()
+        .any(|option| option.value == "std.media_length_bucket"
+            && option.detail.as_deref() == Some("0 coords")));
 }

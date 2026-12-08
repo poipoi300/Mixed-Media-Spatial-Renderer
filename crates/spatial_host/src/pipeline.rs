@@ -105,6 +105,7 @@ struct SourceWork {
     config_rev: u64,
     ingest: u64,
     seen: BTreeSet<ItemKey>,
+    warnings: BTreeSet<String>,
     complete: bool,
     failed: bool,
     replied: Option<Instant>,
@@ -590,6 +591,7 @@ impl Pipeline {
             );
         }
         if !batch.warnings.is_empty() {
+            work.warnings.extend(batch.warnings.iter().cloned());
             source_notice(
                 &mut self.source_notices,
                 &work.origin,
@@ -730,6 +732,7 @@ impl Pipeline {
                     config_rev: plugin.config_rev,
                     ingest,
                     seen: BTreeSet::new(),
+                    warnings: BTreeSet::new(),
                     complete: false,
                     failed,
                     replied: None,
@@ -1222,12 +1225,17 @@ impl Pipeline {
         if let Some(mut defaults) = self.plugin_control_defaults(plugin) {
             if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions") {
                 // Displayed automatic axes must be recalculated as facets arrive.
-                for axis in DIMENSIONS_AXES {
+                for axis in DIMENSIONS_AXES.into_iter().chain(["x", "y", "z"]) {
                     defaults.remove(axis);
                     if let Some(value) = controls.remove(axis) {
                         defaults.insert(axis.to_owned(), value);
                     }
                 }
+            }
+            if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "shapes")
+                && !controls.contains_key("shape")
+            {
+                defaults.remove("shape");
             }
             for (key, value) in controls {
                 if let Some(current) = defaults.get_mut(&key) {
@@ -1350,10 +1358,16 @@ impl Pipeline {
             }
             return;
         }
+        let mut source_warnings = BTreeMap::new();
+        for (key, (origin, _)) in &self.source_specs {
+            let count = self.sources.get(key).map_or(0, |work| work.warnings.len());
+            *source_warnings.entry(origin.plugin_id.clone()).or_default() += count;
+        }
         let request_inputs = (
             &request_key,
             &catalog_id,
             catalog_complete,
+            &source_warnings,
             self.enrichment_layout_rev.get(&owner),
         );
         let dirty_key = signature(&(
@@ -1386,13 +1400,10 @@ impl Pipeline {
             _ => None,
         };
         let (facet_columns, attachments) = layout_columns(&eligible, &self.schemas, fixed);
-        // Unset Dimensions axes can pick any facet as their values arrive.
-        let facet_inputs = decl.facet_inputs.as_ref().filter(|_| {
-            !matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions")
-                || DIMENSIONS_AXES
-                    .iter()
-                    .all(|id| view_controls.contains_key(*id))
-        });
+        // Dimensions reports coordinate counts for every selectable facet.
+        let facet_inputs = decl.facet_inputs.as_ref().filter(
+            |_| !matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions"),
+        );
         let facets_revision = layout_facets_revision(
             &facet_columns,
             &attachments,
@@ -1423,6 +1434,7 @@ impl Pipeline {
             catalog_id,
             session: self.session,
             catalog_complete,
+            source_warnings,
             facet_columns,
             control_values: view_controls,
             activated,
@@ -1494,8 +1506,37 @@ impl Pipeline {
         }
     }
 
+    fn record_layout_diagnostics(&mut self, id: &str, result: &mut LayoutProjectResult) {
+        if result.stats.is_empty() {
+            return;
+        }
+        if let Some(previous) = self.layouts.get_mut(id) {
+            previous
+                .stats
+                .retain(|stat| !result.stats.iter().any(|new| new.label == stat.label));
+            previous.stats.append(&mut result.stats);
+            return;
+        }
+        let sections = std::mem::take(&mut result.sections);
+        if let Some((plugin, _)) = self.layout_plugin(id) {
+            self.sections
+                .insert((plugin.id.to_string(), id.to_owned()), sections.clone());
+        }
+        self.layouts.insert(
+            id.into(),
+            LayoutProjectResult {
+                stats: std::mem::take(&mut result.stats),
+                sections,
+                layout_hint: result.layout_hint,
+                score_axis: result.score_axis,
+                ..Default::default()
+            },
+        );
+    }
+
     fn handle_layout_result(&mut self, pending: LayoutWork, mut result: LayoutProjectResult) {
         if let Some(reason) = result.error.take() {
+            self.record_layout_diagnostics(&pending.id, &mut result);
             self.fail_layout(
                 pending.id,
                 pending.signature,
@@ -2578,6 +2619,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layout_rpc_diagnostics_preserve_the_last_good_projection() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().into(),
+            ProjectionRequest::new(10),
+            Identities::default(),
+        );
+        let id = "embeddings::embeddings";
+        let frame = LayoutProjectResult {
+            frame_id: "last good".into(),
+            axis_labels: [Some("good axis".into()), None, None],
+            points: vec![spatial_plugin_protocol::LayoutPointOutput {
+                item_id: 1,
+                position: [1.0, 2.0, 3.0],
+                group: None,
+                coordinate_labels: [None, None, None],
+                mutable_position: false,
+            }],
+            ..Default::default()
+        };
+        pipeline.layouts.insert(id.into(), frame.clone());
+        let mut failed = LayoutProjectResult {
+            stats: vec![spatial_api::StatLine {
+                label: "Text embeddings".into(),
+                value: "Inference failed".into(),
+            }],
+            ..Default::default()
+        };
+        pipeline.record_layout_diagnostics(id, &mut failed);
+        let mut retained = pipeline.layouts[id].clone();
+        assert_eq!(retained.stats.pop().unwrap().value, "Inference failed");
+        assert_eq!(retained, frame);
+    }
+
+    #[test]
     fn queued_layout_submit_is_rejected_when_its_layout_is_replaced() {
         let scratch = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
@@ -2647,6 +2726,7 @@ mod tests {
                     config_rev: 1,
                     ingest,
                     seen: BTreeSet::new(),
+                    warnings: BTreeSet::new(),
                     complete: false,
                     failed: false,
                     replied: None,

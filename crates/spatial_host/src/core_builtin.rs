@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -151,6 +152,10 @@ pub fn walk_local(
                 FacetValue::Text(root.to_string_lossy().into_owned()),
             );
             item.facets.insert(
+                "std.source".into(),
+                FacetValue::Text(relative_parent_label(root, entry.path())),
+            );
+            item.facets.insert(
                 "std.hierarchy".into(),
                 FacetValue::List(hierarchy_for_path(root, entry.path())),
             );
@@ -159,6 +164,26 @@ pub fn walk_local(
             }
         }
     }
+}
+
+fn relative_parent_label(root: &Path, file: &Path) -> String {
+    let parent = file.parent().unwrap_or(root);
+    if let Some(relative) = parent
+        .strip_prefix(root)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    parent
+        .file_name()
+        .unwrap_or(parent.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn hierarchy_for_path(root: &Path, file: &Path) -> Vec<String> {
@@ -241,20 +266,24 @@ pub(crate) fn probe_file_cancellable(
     let path = Path::new(path);
     let mut facets = BTreeMap::new();
     let mut representations = Vec::new();
-    if let Ok(created) =
-        fs::metadata(path).and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
-    {
-        if let Ok(duration) = created.duration_since(UNIX_EPOCH) {
-            facets.insert(
-                "std.created_at".into(),
-                FacetValue::Float(duration.as_secs_f64()),
-            );
+    if let Ok(metadata) = fs::metadata(path) {
+        if let Some(created) = acquisition_time(
+            metadata.created().ok(),
+            || inode_change_time(&metadata),
+            || metadata.modified().ok().map(epoch_seconds),
+        ) {
+            facets.insert("std.created_at".into(), FacetValue::Float(created));
         }
     }
     if repr.mime.starts_with("image/") {
         if let Ok(size) = imagesize::size(path) {
             facets.insert("std.width".into(), FacetValue::Int(size.width as i64));
             facets.insert("std.height".into(), FacetValue::Int(size.height as i64));
+        }
+        if !cancelled() {
+            if let Some(duration) = animation_duration(path, &repr.mime, &cancelled) {
+                facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+            }
         }
     } else if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
         if let Some(metadata) = av_metadata(path, &cancelled) {
@@ -267,6 +296,62 @@ pub(crate) fn probe_file_cancellable(
         }
     }
     (facets, representations)
+}
+
+fn epoch_seconds(timestamp: SystemTime) -> f64 {
+    match timestamp.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs_f64(),
+        Err(error) => -error.duration().as_secs_f64(),
+    }
+}
+
+fn acquisition_time(
+    created: Option<SystemTime>,
+    changed: impl FnOnce() -> Option<f64>,
+    modified: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    created
+        .map(epoch_seconds)
+        .or_else(changed)
+        .or_else(modified)
+}
+
+#[cfg(unix)]
+fn inode_change_time(metadata: &fs::Metadata) -> Option<f64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.ctime() as f64 + metadata.ctime_nsec() as f64 / 1e9)
+}
+
+#[cfg(not(unix))]
+fn inode_change_time(_metadata: &fs::Metadata) -> Option<f64> {
+    None
+}
+
+fn animation_duration(path: &Path, mime: &str, cancelled: &impl Fn() -> bool) -> Option<f64> {
+    let milliseconds = match mime {
+        "image/gif" => {
+            let mut options = gif::DecodeOptions::new();
+            options.skip_frame_decoding(true);
+            let mut decoder = options.read_info(fs::File::open(path).ok()?).ok()?;
+            let mut count = 0;
+            let mut milliseconds = 0_u64;
+            while let Some(frame) = decoder.read_next_frame().ok()? {
+                if cancelled() {
+                    return None;
+                }
+                count += 1;
+                milliseconds += u64::from(frame.delay) * 10;
+            }
+            (count > 1).then_some(milliseconds)?
+        }
+        "image/webp" => {
+            let decoder =
+                image_webp::WebPDecoder::new(BufReader::new(fs::File::open(path).ok()?)).ok()?;
+            (decoder.num_frames() > 1).then(|| decoder.loop_duration())?
+        }
+        _ => return None,
+    };
+    (milliseconds > 0).then_some(milliseconds as f64 / 1000.0)
 }
 
 fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<String, FacetValue>> {
@@ -459,6 +544,60 @@ pub fn canonical_roots(paths: impl IntoIterator<Item = String>) -> Vec<PathBuf> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn acquisition_prefers_birth_then_inode_change_then_modification() {
+        let birth = UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.125);
+        assert_eq!(
+            acquisition_time(Some(birth), || panic!(), || panic!()),
+            Some(1_700_000_000.125)
+        );
+        assert_eq!(acquisition_time(None, || Some(2.5), || panic!()), Some(2.5));
+        assert_eq!(acquisition_time(None, || None, || Some(3.5)), Some(3.5));
+    }
+
+    #[test]
+    fn animated_gif_probe_sums_frame_delays_without_changing_media_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, delays, expected) in [
+            ("animated.gif", &[10, 31][..], Some(FacetValue::Float(0.41))),
+            ("still.gif", &[20][..], None),
+        ] {
+            let path = dir.path().join(name);
+            let file = fs::File::create(&path).unwrap();
+            let mut encoder = gif::Encoder::new(file, 1, 1, &[0, 0, 0, 255, 255, 255]).unwrap();
+            for &delay in delays {
+                encoder
+                    .write_frame(&gif::Frame {
+                        width: 1,
+                        height: 1,
+                        delay,
+                        buffer: std::borrow::Cow::Borrowed(&[0]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            drop(encoder);
+            let item = source_item(&path, &BTreeSet::new()).unwrap();
+            let (facets, extra) = probe_file(&item.representations[0], dir.path());
+            assert_eq!(facets.get("std.duration_s"), expected.as_ref());
+            assert_eq!(item.primary_kind, "image");
+            assert!(extra.is_empty());
+        }
+    }
+
+    #[test]
+    fn source_uses_clean_relative_parent_and_root_name() {
+        let root = Path::new("library");
+        assert_eq!(
+            relative_parent_label(root, &root.join("a/b/example.png")),
+            "a/b"
+        );
+        assert_eq!(
+            relative_parent_label(root, &root.join("example.png")),
+            "library"
+        );
+    }
+
     use super::*;
 
     #[test]

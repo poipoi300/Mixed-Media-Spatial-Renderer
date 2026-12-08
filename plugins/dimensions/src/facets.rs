@@ -1,11 +1,11 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::ensure;
 use spatial_sdk::api::ControlOption;
 use spatial_sdk::protocol::FacetColumn;
 use spatial_sdk::{AttachmentMap, Result};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 pub(crate) const NONE: &str = "none";
 const CREATED_AT: &str = "std.created_at";
@@ -39,6 +39,10 @@ pub(crate) struct Axis {
 }
 
 impl Axis {
+    pub fn coordinate_count(&self) -> usize {
+        self.labels.iter().flatten().count()
+    }
+
     pub fn label(&self, rank: u32) -> Option<&str> {
         self.labels[rank as usize].as_deref()
     }
@@ -171,15 +175,18 @@ impl<'a> Facets<'a> {
     }
 
     pub fn has_key(&self, key: &str) -> bool {
-        key == NONE
-            || self.columns.contains_key(key)
-            || (key == MEDIA_LENGTH && self.has_duration())
+        matches!(key, NONE | MEDIA_LENGTH) || self.columns.contains_key(key)
     }
 
-    fn has_duration(&self) -> bool {
-        self.columns
-            .get(DURATION)
-            .is_some_and(|(_, column)| matches!(column, FacetColumn::NumericF32 { .. }))
+    pub fn key_at(&self, index: usize) -> Option<&str> {
+        self.option_keys().into_iter().nth(index)
+    }
+
+    fn option_keys(&self) -> BTreeSet<&str> {
+        let mut keys: BTreeSet<_> = self.columns.keys().copied().collect();
+        keys.insert(MEDIA_LENGTH);
+        keys.remove(NONE);
+        keys
     }
 
     pub fn uses_numeric_buckets(&self, key: &str) -> bool {
@@ -201,6 +208,7 @@ impl<'a> Facets<'a> {
             CREATED_AT => "Created at".into(),
             MEDIA_LENGTH => "Media length".into(),
             "std.hierarchy" => "Hierarchy".into(),
+            "std.source" => "Source".into(),
             _ => key
                 .strip_prefix("score:")
                 .and_then(|channel| channel.split_once(':'))
@@ -208,22 +216,39 @@ impl<'a> Facets<'a> {
         }
     }
 
-    pub fn options(&self, selected: &[String; 3], place_score: Option<&str>) -> Vec<ControlOption> {
-        let mut keys: BTreeSet<&str> = self.columns.keys().copied().collect();
+    pub fn options(
+        &self,
+        selected: &[String; 3],
+        place_score: Option<&str>,
+        bucket_count: usize,
+    ) -> (Vec<ControlOption>, usize) {
+        let mut keys = self.option_keys();
         keys.extend(selected.iter().map(String::as_str));
         keys.extend(place_score);
-        if self.has_duration() {
-            keys.insert(MEDIA_LENGTH);
-        }
         keys.remove(NONE);
-        std::iter::once(NONE)
+        let mut total = 0;
+        let options = std::iter::once(NONE)
             .chain(keys)
-            .map(|key| ControlOption {
-                value: key.into(),
-                label: self.display_name(key),
-                detail: (!self.has_key(key)).then(|| "Unavailable".into()),
+            .map(|key| {
+                let detail = (key != NONE).then(|| {
+                    let Ok(axis) = self.axis(key, bucket_count) else {
+                        return "Unavailable".into();
+                    };
+                    if !self.has_key(key) {
+                        return "Unavailable".into();
+                    }
+                    let count = axis.coordinate_count();
+                    total += count;
+                    format!("{count} coords")
+                });
+                ControlOption {
+                    value: key.into(),
+                    label: self.display_name(key),
+                    detail,
+                }
             })
-            .collect()
+            .collect();
+        (options, total)
     }
 
     pub fn axis(&self, key: &str, bucket_count: usize) -> Result<Axis> {
@@ -245,17 +270,30 @@ impl<'a> Facets<'a> {
                 }
                 values
                     .into_iter()
-                    .map(|value| value.and_then(utc_day))
+                    .map(|value| value.and_then(|seconds| local_day(f64::from(seconds))))
                     .collect()
             }
             Some((_, column)) => self
                 .attachments
                 .categorical(column)?
                 .into_iter()
-                .map(|value| value.map(str::to_owned))
+                .map(|value| {
+                    value.and_then(|value| {
+                        if key == CREATED_AT {
+                            if let Ok(seconds) = value.parse::<f64>() {
+                                return local_day(seconds);
+                            }
+                        }
+                        Some(value.to_owned())
+                    })
+                })
                 .collect(),
-            None if key == MEDIA_LENGTH && self.has_duration() => self
-                .numeric(self.columns[DURATION].1)?
+            None if key == MEDIA_LENGTH => self
+                .columns
+                .get(DURATION)
+                .map(|(_, column)| self.numeric(column))
+                .transpose()?
+                .unwrap_or_else(|| vec![None; self.count])
                 .into_iter()
                 .map(|value| value.and_then(length_bucket).map(str::to_owned))
                 .collect(),
@@ -289,7 +327,7 @@ pub(crate) fn missing_label(key: &str) -> &'static str {
     if key == MEDIA_LENGTH {
         "no length"
     } else {
-        "(missing)"
+        "(unset)"
     }
 }
 
@@ -302,50 +340,70 @@ fn length_bucket(duration: f32) -> Option<&'static str> {
         .find_map(|&(bound, label)| (duration < bound).then_some(label))
 }
 
-fn utc_day(seconds: f32) -> Option<String> {
-    OffsetDateTime::from_unix_timestamp(f64::from(seconds).floor() as i64)
-        .ok()
-        .map(|timestamp| timestamp.date().to_string())
+fn local_day(seconds: f64) -> Option<String> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let timestamp = OffsetDateTime::from_unix_timestamp(seconds.floor() as i64).ok()?;
+    let offset = UtcOffset::local_offset_at(timestamp).unwrap_or(UtcOffset::UTC);
+    Some(timestamp.checked_to_offset(offset)?.date().to_string())
+}
+
+fn natural_cmp(mut left: &str, mut right: &str) -> Ordering {
+    while !left.is_empty() && !right.is_empty() {
+        let left_digit = left.as_bytes()[0].is_ascii_digit();
+        let right_digit = right.as_bytes()[0].is_ascii_digit();
+        let run = |text: &str, digit| {
+            text.bytes()
+                .position(|byte| byte.is_ascii_digit() != digit)
+                .unwrap_or(text.len())
+        };
+        let (a, left_rest) = left.split_at(run(left, left_digit));
+        let (b, right_rest) = right.split_at(run(right, right_digit));
+        let order = if left_digit && right_digit {
+            let a = a.trim_start_matches('0');
+            let b = b.trim_start_matches('0');
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        } else {
+            a.cmp(b)
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+        (left, right) = (left_rest, right_rest);
+    }
+    left.cmp(right)
 }
 
 fn rank_values(values: Vec<Option<String>>, media_length: bool) -> Axis {
-    let mut labels: Vec<_> = values
-        .iter()
-        .flatten()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
+    let observed: BTreeSet<_> = values.iter().flatten().map(String::as_str).collect();
+    let mut labels: Vec<_> = if media_length && !observed.is_empty() {
+        LENGTH_BUCKETS.iter().map(|(_, label)| *label).collect()
+    } else {
+        Vec::new()
+    };
+    let mut other: Vec<_> = observed
         .into_iter()
+        .filter(|label| !labels.contains(label))
         .collect();
-    if media_length {
-        labels.sort_by_key(|label| {
-            LENGTH_BUCKETS
-                .iter()
-                .position(|(_, name)| label == name)
-                .unwrap_or(LENGTH_BUCKETS.len())
-        });
-    }
+    other.sort_by(|left, right| natural_cmp(left, right).then_with(|| left.cmp(right)));
+    labels.extend(other);
 
-    let missing_rank = labels.len() as u32;
+    let has_missing = media_length || values.iter().any(Option::is_none);
     let by_label: BTreeMap<_, _> = labels
         .iter()
         .enumerate()
-        .map(|(rank, &label)| (label, rank as u32))
+        .map(|(rank, &label)| (label, (rank + usize::from(has_missing)) as u32))
         .collect();
-    let ranks: Vec<_> = values
+    let ranks = values
         .iter()
-        .map(|value| {
-            value
-                .as_deref()
-                .map_or(missing_rank, |label| by_label[label])
-        })
+        .map(|value| value.as_deref().map_or(0, |label| by_label[label]))
         .collect();
-    let mut labels: Vec<_> = labels
+    let labels = has_missing
+        .then_some(None)
         .into_iter()
-        .map(|label| Some(label.to_owned()))
+        .chain(labels.into_iter().map(|label| Some(label.to_owned())))
         .collect();
-    if ranks.contains(&missing_rank) {
-        labels.push(None);
-    }
     Axis { ranks, labels }
 }
 
@@ -390,7 +448,12 @@ fn numeric_buckets(values: &[Option<f32>], count: usize) -> Axis {
         .collect();
     let occupied: BTreeSet<_> = indices.iter().flatten().copied().collect();
     let mut ranks = vec![0; count];
-    let mut labels = Vec::with_capacity(occupied.len() + 1);
+    let mut labels: Vec<_> = indices
+        .iter()
+        .any(Option::is_none)
+        .then_some(None)
+        .into_iter()
+        .collect();
     for index in occupied {
         ranks[index] = labels.len() as u32;
         let close = if index + 1 == count { ']' } else { ')' };
@@ -400,14 +463,10 @@ fn numeric_buckets(values: &[Option<f32>], count: usize) -> Axis {
             format_bound(bounds[index + 1], width)
         )));
     }
-    let missing = labels.len() as u32;
-    if indices.iter().any(Option::is_none) {
-        labels.push(None);
-    }
     Axis {
         ranks: indices
             .into_iter()
-            .map(|index| index.map_or(missing, |index| ranks[index]))
+            .map(|index| index.map_or(0, |index| ranks[index]))
             .collect(),
         labels,
     }

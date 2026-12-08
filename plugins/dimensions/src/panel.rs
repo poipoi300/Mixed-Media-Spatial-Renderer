@@ -6,6 +6,7 @@ use spatial_sdk::api::{
 use crate::facets::{Facets, NONE};
 
 pub(crate) const AXIS_IDS: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
+pub(crate) const AXIS_ALIASES: [&str; 3] = ["x", "y", "z"];
 pub(crate) const AXIS_LABELS: [&str; 3] = ["X", "Y", "Z"];
 const APPLY: &str = "apply";
 const MAX_BUCKETS: f64 = 32.0;
@@ -37,15 +38,31 @@ pub(crate) struct Controls {
 impl Controls {
     pub fn read(values: &ControlValues, facets: &Facets<'_>) -> (Self, Option<String>) {
         let mut error = None;
-        let mut axes = AXIS_IDS.map(|id| {
-            let key = values
+        let specified = std::array::from_fn::<_, 3, _>(|index| {
+            let id = AXIS_IDS[index];
+            values
                 .get(id)
-                .map_or_else(|| NONE.into(), |value| value.as_text());
-            let key = if key.is_empty() || key.eq_ignore_ascii_case(NONE) {
-                NONE.to_owned()
+                .map(|value| (value, false))
+                .or_else(|| values.get(AXIS_ALIASES[index]).map(|value| (value, true)))
+        });
+        let mut axes = std::array::from_fn(|index| {
+            let id = AXIS_IDS[index];
+            let (key, legacy) = specified[index].map_or((NONE.into(), false), |(value, legacy)| {
+                (value.as_text(), legacy)
+            });
+            let key = key.trim();
+            let key = if key.is_empty() || key.eq_ignore_ascii_case(NONE) || (legacy && key == "-1")
+            {
+                NONE
+            } else if legacy {
+                key.parse::<usize>()
+                    .ok()
+                    .and_then(|index| facets.key_at(index))
+                    .unwrap_or(key)
             } else {
-                facets.resolve_key(&key).to_owned()
+                key
             };
+            let key = facets.resolve_key(key).to_owned();
             if facets.has_key(&key) || is_facet_key(&key) {
                 key
             } else {
@@ -96,10 +113,9 @@ impl Controls {
                     false
                 }
             });
-        if AXIS_IDS.iter().any(|id| !values.contains_key(*id)) {
+        if specified.iter().any(Option::is_none) {
             for (index, default) in facets.default_axes(bucket_count).into_iter().enumerate() {
-                if !values.contains_key(AXIS_IDS[index]) && !axes.iter().any(|axis| axis == default)
-                {
+                if specified[index].is_none() && !axes.iter().any(|axis| axis == default) {
                     axes[index] = default.to_owned();
                 }
             }
@@ -118,21 +134,26 @@ impl Controls {
 
     pub fn accepts_activation(activated: &str) -> bool {
         AXIS_IDS.contains(&activated)
+            || AXIS_ALIASES.contains(&activated)
             || matches!(
                 activated,
                 APPLY | "packing" | "spacing" | "bucket_count" | "unmapped_missing"
             )
     }
 
-    pub fn section(&self, facets: &Facets<'_>, place_score: Option<&str>) -> ControlSection {
-        let options = facets.options(&self.axes, place_score);
+    pub fn section(
+        &self,
+        options: Vec<ControlOption>,
+        place_score: Option<String>,
+    ) -> ControlSection {
         let mut children: Vec<_> = (0..3)
             .map(|axis| ControlWidget::Select {
                 id: AXIS_IDS[axis].into(),
                 label: AXIS_LABELS[axis].into(),
                 detail: place_score
+                    .as_deref()
                     .filter(|_| axis == 2)
-                    .map(|key| format!("Score placement uses {}", facets.display_name(key))),
+                    .map(|key| format!("Score placement uses {key}")),
                 value: self.axes[axis].clone(),
                 options: options.clone(),
                 disabled: false,

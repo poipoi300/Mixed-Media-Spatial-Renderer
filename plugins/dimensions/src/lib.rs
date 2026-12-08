@@ -55,17 +55,26 @@ pub fn project_layout(
     cancel.check()?;
     let facets = Facets::new(&params.facet_columns, attachments, params.item_ids.len());
     let (controls, error) = Controls::read(&params.control_values, &facets);
-    if let Some(activated) = params.activated.as_deref() {
-        let error = error.or_else(|| {
-            (!Controls::accepts_activation(activated))
-                .then(|| format!("Unknown Dimensions control '{activated}'."))
+    let error = if controls
+        .axes
+        .iter()
+        .enumerate()
+        .any(|(index, key)| key != NONE && controls.axes[..index].contains(key))
+    {
+        Some("Each axis needs its own dimension.".into())
+    } else {
+        params.activated.as_deref().and_then(|activated| {
+            error.or_else(|| {
+                (!Controls::accepts_activation(activated))
+                    .then(|| format!("Unknown Dimensions control '{activated}'."))
+            })
+        })
+    };
+    if error.is_some() {
+        return Ok(LayoutProjectResult {
+            error,
+            ..Default::default()
         });
-        if error.is_some() {
-            return Ok(LayoutProjectResult {
-                error,
-                ..Default::default()
-            });
-        }
     }
     let place_score = params.place_score_channel.as_deref();
     let mut keys = controls.axes.each_ref().map(String::as_str);
@@ -164,12 +173,30 @@ pub fn project_layout(
         .collect::<Vec<_>>();
     cancel.check()?;
 
+    let (options, total_coordinates) =
+        facets.options(&controls.axes, place_score, controls.bucket_count);
+    let counts = axes.each_ref().map(|axis| axis.coordinate_count());
+    let cell_count = counts
+        .map(|count| count.max(1) as f64)
+        .into_iter()
+        .product::<f64>();
+    let total = params.item_ids.len();
     let mut stats: Vec<_> = AXIS_LABELS
         .into_iter()
-        .zip(&axis_labels)
-        .map(|(label, axis)| StatLine {
-            label: label.into(),
-            value: axis.clone().unwrap_or_else(|| "None".into()),
+        .enumerate()
+        .map(|(index, label)| {
+            let Some(axis) = &axis_labels[index] else {
+                return StatLine {
+                    label: label.into(),
+                    value: "--".into(),
+                };
+            };
+            let count = counts[index];
+            let share = 100.0 * count as f64 / total_coordinates.max(1) as f64;
+            StatLine {
+                label: format!("{label} {axis}"),
+                value: format!("{count} / {share:.1}%"),
+            }
         })
         .collect();
     stats.extend([
@@ -179,7 +206,15 @@ pub fn project_layout(
         },
         StatLine {
             label: "items".into(),
-            value: format!("{} / {}", items.len(), params.item_ids.len()),
+            value: format!("{} / {total}", items.len()),
+        },
+        StatLine {
+            label: "shown".into(),
+            value: format!("{} / {total}", points.len()),
+        },
+        StatLine {
+            label: "per cell".into(),
+            value: format!("{:.4}", total as f64 / cell_count),
         },
     ]);
     Ok(LayoutProjectResult {
@@ -192,7 +227,7 @@ pub fn project_layout(
         stats,
         layout_hint: PanelLayoutHint::Compact,
         sections: vec![serde_json::to_value(
-            controls.section(&facets, place_score),
+            controls.section(options, place_score.map(|key| facets.display_name(key))),
         )?],
         clear_drafts: params.activated.is_some(),
         ..Default::default()
@@ -213,19 +248,67 @@ struct Block {
 
 impl Block {
     fn holding(count: usize, packing: Packing) -> Self {
-        let columns = match packing {
-            Packing::Compact => (count as f64).cbrt().ceil(),
-            Packing::Flat => (count as f64).sqrt().ceil(),
-        } as usize;
-        let rows = match packing {
-            Packing::Compact => count.div_ceil(columns).min(columns),
-            Packing::Flat => count.div_ceil(columns),
-        };
+        match packing {
+            Packing::Compact => Self::compact(count),
+            Packing::Flat => {
+                let columns = (count as f64).sqrt().ceil() as usize;
+                Self::new(count, columns, count.div_ceil(columns))
+            }
+        }
+    }
+
+    fn new(count: usize, columns: usize, rows: usize) -> Self {
         Self {
             columns,
             rows,
-            extent: [columns.min(count), rows, count.div_ceil(columns * rows)],
+            extent: [
+                columns.min(count),
+                rows.min(count.div_ceil(columns)),
+                count.div_ceil(columns * rows),
+            ],
         }
+    }
+
+    fn compact(count: usize) -> Self {
+        let mut best = Self::new(count, count, 1);
+        let mut best_score = best.score(count);
+        for columns in axis_candidates(count, (count as f64).cbrt()) {
+            let remaining = count.div_ceil(columns);
+            for rows in axis_candidates(remaining, (remaining as f64).sqrt()) {
+                let layers = remaining.div_ceil(rows);
+                for (columns, rows) in [
+                    (columns, rows),
+                    (columns, layers),
+                    (rows, columns),
+                    (rows, layers),
+                    (layers, columns),
+                    (layers, rows),
+                ] {
+                    let candidate = Self::new(count, columns, rows);
+                    let score = candidate.score(count);
+                    if score < best_score {
+                        best = candidate;
+                        best_score = score;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn score(&self, count: usize) -> (f64, usize, usize, usize, usize, usize, usize) {
+        let [width, height, depth] = self.extent;
+        let largest = width.max(height).max(depth);
+        let smallest = width.min(height).min(depth);
+        (
+            largest as f64 / smallest as f64,
+            largest,
+            width * height * depth,
+            self.columns * self.rows * depth - count,
+            depth,
+            self.rows,
+            self.columns,
+        )
     }
 
     fn offset(&self, slot: usize) -> [f32; 3] {
@@ -236,5 +319,30 @@ impl Block {
             slot / cells_per_layer,
         ];
         std::array::from_fn(|axis| coordinate[axis] as f32 - (self.extent[axis] - 1) as f32 * 0.5)
+    }
+}
+
+fn axis_candidates(limit: usize, ideal: f64) -> impl Iterator<Item = usize> {
+    let scaled = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
+        .map(|factor| (ideal * factor).round_ties_even() as usize);
+    let rounded = ideal.round_ties_even() as usize;
+    [1, limit]
+        .into_iter()
+        .chain(scaled)
+        .chain((-4..=4).map(move |delta| rounded.saturating_add_signed(delta)))
+        .filter(move |&axis| (1..=limit).contains(&axis))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_packing_prefers_cube_aspect_ratio() {
+        assert_eq!(Block::holding(9, Packing::Compact).extent, [3, 2, 2]);
+        assert_eq!(Block::holding(9, Packing::Flat).extent, [3, 3, 1]);
+        assert_eq!(Block::holding(25, Packing::Compact).extent, [3, 3, 3]);
     }
 }

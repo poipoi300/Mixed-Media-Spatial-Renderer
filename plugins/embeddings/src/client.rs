@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -362,11 +362,7 @@ impl Daemon {
         let mut slot = lock_cancellable(&self.bulk, || scope.check())?;
         let mut connection = self.connection(&mut slot, scope)?;
         let result = call(&mut connection.wire(scope));
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|error| error.is::<RemoteError>())
-        {
+        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
             *slot = Some(connection);
         }
         result
@@ -409,11 +405,7 @@ impl Daemon {
                 wire.with_timeout(TEXT_TIMEOUT, |wire| wire.embed_text(&missing, device))
             })
         };
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|error| error.is::<RemoteError>())
-        {
+        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
             query.connection = Some(connection);
         }
         let new = result?;
@@ -428,6 +420,108 @@ impl Daemon {
         }
         query.cache.extend(fresh);
         Ok(output)
+    }
+
+    pub fn score_texts(
+        &self,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        texts: &[String],
+        paths: &[&SearchPath],
+    ) -> Result<Option<TextScores>> {
+        let mut query = lock_cancellable(&self.query, || scope.check())?;
+        let mut connection = self.connection(&mut query.connection, scope)?;
+        if connection.fresh {
+            query.cache.clear();
+            query.native.clear();
+            connection.fresh = false;
+        }
+        let result = self.score_texts_with_wire(&mut connection.wire(scope), ctx, texts, paths);
+        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+            query.connection = Some(connection);
+        }
+        result
+    }
+
+    fn score_texts_with_wire(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        texts: &[String],
+        paths: &[&SearchPath],
+    ) -> Result<Option<TextScores>> {
+        let roots: BTreeSet<_> = paths
+            .iter()
+            .filter_map(|path| path.root.as_deref())
+            .collect();
+        let explicit: BTreeSet<_> = paths
+            .iter()
+            .filter(|path| path.root.is_none())
+            .map(|path| path.path.as_str())
+            .collect();
+        let mut responses = None;
+        let calls = (!roots.is_empty())
+            .then(|| {
+                (
+                    "score_texts",
+                    "roots",
+                    roots.into_iter().collect::<Vec<_>>(),
+                )
+            })
+            .into_iter()
+            .chain(
+                explicit
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .chunks(64)
+                    .map(|chunk| ("score_texts_paths", "paths", chunk.to_vec())),
+            )
+            .collect::<Vec<_>>();
+        for (command, key, values) in calls {
+            let result = self.inference(wire, ctx, texts.len(), true, |wire, device| {
+                wire.with_timeout(TEXT_TIMEOUT, |wire| {
+                    let mut request =
+                        json!({"cmd": command, "texts": texts, "pool": "mean", "device": device});
+                    request[key] = json!(values);
+                    let reply = wire.request(request)?;
+                    reply.status()?;
+                    reply.decode::<TextScores>()
+                })
+            });
+            let response = match result {
+                Ok(response) => response,
+                Err(error)
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<RemoteError>()
+                            .is_some_and(|error| error.code == "unknown_command")
+                    }) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error),
+            };
+            match &mut responses {
+                Some(TextScores {
+                    layout_space_id,
+                    dim,
+                    scoring_mode,
+                    scores,
+                    errors,
+                }) => {
+                    ensure!(
+                        *layout_space_id == response.layout_space_id
+                            && *dim == response.dim
+                            && *scoring_mode == response.scoring_mode,
+                        "media-index text scoring replies disagree"
+                    );
+                    scores.extend(response.scores);
+                    errors.extend(response.errors);
+                }
+                slot @ None => *slot = Some(response),
+            }
+        }
+        Ok(responses)
     }
 
     pub fn search(
@@ -456,7 +550,7 @@ impl Daemon {
                 let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
                     self.search_with_wire(wire, ctx, text, paths, &mut native)
                 });
-                if result.is_ok() || result.as_ref().is_err_and(|err| err.is::<RemoteError>()) {
+                if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
                     query.connection = Some(connection);
                 }
                 result
@@ -595,14 +689,18 @@ impl Daemon {
     }
 
     fn connection(&self, slot: &mut Option<Connection>, scope: &Scope<'_>) -> Result<Connection> {
-        if let Some(connection) = slot.take() {
-            return Ok(connection);
-        }
         let Some(path) = &self.config.socket_path else {
             return Err(
                 Unavailable("Set a media-index socket path or XDG_RUNTIME_DIR".into()).into(),
             );
         };
+        let socket_id = socket_identity(path);
+        if let Some(connection) = slot
+            .take()
+            .filter(|connection| connection.identity.socket == socket_id)
+        {
+            return Ok(connection);
+        }
         let socket = match UnixStream::connect(path) {
             Ok(socket) => socket,
             Err(error) => {
@@ -628,7 +726,8 @@ impl Daemon {
                 return Err(Unavailable(startup.message.clone().unwrap()).into());
             }
         };
-        let connection = Connection::negotiate(socket, scope)?;
+        let mut connection = Connection::negotiate(socket, scope)?;
+        connection.identity.socket = socket_id;
         self.startup.lock().unwrap().message = None;
         Ok(connection)
     }
@@ -690,19 +789,33 @@ fn spawn_detached(command: &mut Command) -> io::Result<Child> {
 
 struct Connection {
     socket: BufReader<UnixStream>,
-    spaces: Option<BTreeMap<String, AdvertisedSpace>>,
+    identity: DaemonIdentity,
     fresh: bool,
     root_search: bool,
     path_search: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DaemonIdentity {
+    socket: Option<(u64, u64)>,
+    daemon_id: Option<String>,
+    model_id: Option<String>,
+    spaces: Option<BTreeMap<String, AdvertisedSpace>>,
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct AdvertisedSpace {
     space_id: String,
     dimension: usize,
     dtype: String,
     #[serde(default)]
-    shared_with: Vec<String>,
+    shared_with: BTreeSet<String>,
+    model_id: Option<String>,
 }
 
 impl Connection {
@@ -711,7 +824,7 @@ impl Connection {
         socket.set_write_timeout(Some(POLL))?;
         let mut connection = Self {
             socket: BufReader::new(socket),
-            spaces: None,
+            identity: DaemonIdentity::default(),
             fresh: true,
             root_search: true,
             path_search: true,
@@ -725,6 +838,8 @@ impl Connection {
                 #[derive(Deserialize)]
                 struct Hello {
                     embedding_spaces: BTreeMap<String, AdvertisedSpace>,
+                    daemon_id: Option<String>,
+                    model_id: Option<String>,
                 }
                 let hello: Hello = header.decode()?;
                 for (modality, space) in &hello.embedding_spaces {
@@ -740,7 +855,9 @@ impl Connection {
                             "media-index advertises incompatible shared space for {modality} and {shared}");
                     }
                 }
-                connection.spaces = Some(hello.embedding_spaces);
+                connection.identity.daemon_id = hello.daemon_id;
+                connection.identity.model_id = hello.model_id;
+                connection.identity.spaces = Some(hello.embedding_spaces);
             }
             Err(error)
                 if error
@@ -856,8 +973,12 @@ impl Wire<'_, '_> {
         Ok(())
     }
 
+    pub fn identity(&self) -> &DaemonIdentity {
+        &self.connection.identity
+    }
+
     pub fn is_v2(&self) -> bool {
-        self.connection.spaces.is_some()
+        self.connection.identity.spaces.is_some()
     }
 
     pub fn indexed_roots(&mut self) -> Result<Vec<String>> {
@@ -938,7 +1059,7 @@ impl Wire<'_, '_> {
             pending_files: usize,
         }
         let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
-            wire.request(json!({"cmd": "estimate", "roots": [root]}))
+            wire.request(json!({"cmd": "estimate", "roots": [root], "excludes": []}))
         })?;
         match header.status() {
             Ok(_) => Ok(RootPending::Remaining(
@@ -958,7 +1079,7 @@ impl Wire<'_, '_> {
     pub fn index_folders(&mut self, root: &str, steps: usize, device: &str) -> Result<IndexStep> {
         let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
             wire.request(json!({
-                "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
+                "cmd": "index_folders", "roots": [root], "excludes": [], "steps": steps, "batch_size": 1,
                 "pool": "mean", "device": device
             }))
         })?;
@@ -1054,8 +1175,12 @@ impl Wire<'_, '_> {
         device: &str,
     ) -> Result<Rows> {
         let request = if self.is_v2() {
-            json!({"cmd": "embed_paths", "paths": paths, "persist": false, "binary": true,
-                   "known_digests": known_digests, "pool": "mean", "device": device})
+            let mut request = json!({"cmd": "embed_paths", "paths": paths, "persist": false, "binary": true,
+                   "pool": "mean", "device": device});
+            if !known_digests.is_empty() {
+                request["known_digests"] = json!(known_digests);
+            }
+            request
         } else {
             json!({"cmd": "embed_images", "paths": paths, "persist": false, "pool": "mean", "device": device})
         };
@@ -1075,7 +1200,7 @@ impl Wire<'_, '_> {
             response.vectors.len() == texts.len(),
             "media-index returned the wrong number of text vectors"
         );
-        let space = response.space(self.connection.spaces.as_ref())?;
+        let space = response.space(self.connection.identity.spaces.as_ref())?;
         response
             .vectors
             .into_iter()
@@ -1198,6 +1323,7 @@ impl Wire<'_, '_> {
                 }
                 _ => self
                     .connection
+                    .identity
                     .spaces
                     .as_ref()
                     .and_then(|spaces| spaces.get(&stream.modality))
@@ -1293,8 +1419,38 @@ impl RemoteError {
                 | "shutting_down"
                 | "busy"
                 | "gpu_unavailable"
+                | "insufficient_vram"
+                | "gpu_yield_blocked"
         )
     }
+}
+
+pub(crate) fn can_reuse_connection(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<RemoteError>() || cause.is::<GpuBlocked>())
+}
+
+pub(crate) fn is_retryable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<Unavailable>()
+            || cause.is::<GpuBlocked>()
+            || cause
+                .downcast_ref::<RemoteError>()
+                .is_some_and(RemoteError::is_retryable)
+            || cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::WriteZero
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                )
+            })
+    })
 }
 
 impl std::fmt::Display for RemoteError {
@@ -1312,6 +1468,16 @@ pub(crate) struct IndexStep {
     pub indexed: usize,
     #[serde(default)]
     pub remaining: usize,
+    #[serde(default)]
+    pub errors: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TextScores {
+    pub layout_space_id: String,
+    pub dim: usize,
+    pub scoring_mode: String,
+    pub scores: BTreeMap<String, Vec<f32>>,
     #[serde(default)]
     pub errors: BTreeMap<String, String>,
 }
@@ -1456,7 +1622,10 @@ mod tests {
         }
         let mut connection = Connection {
             socket: BufReader::new(socket),
-            spaces: Some(BTreeMap::new()),
+            identity: DaemonIdentity {
+                spaces: Some(BTreeMap::new()),
+                ..Default::default()
+            },
             fresh: false,
             root_search: true,
             path_search: true,
@@ -1509,15 +1678,19 @@ mod tests {
         sender.write_all(&1.0f32.to_le_bytes()).unwrap();
         let mut connection = Connection {
             socket: BufReader::new(socket),
-            spaces: Some(BTreeMap::from([(
-                "audio".to_owned(),
-                AdvertisedSpace {
-                    space_id: "custom-audio".into(),
-                    dimension: 1,
-                    dtype: "float32".into(),
-                    shared_with: vec![],
-                },
-            )])),
+            identity: DaemonIdentity {
+                spaces: Some(BTreeMap::from([(
+                    "audio".to_owned(),
+                    AdvertisedSpace {
+                        space_id: "custom-audio".into(),
+                        dimension: 1,
+                        dtype: "float32".into(),
+                        shared_with: BTreeSet::new(),
+                        model_id: None,
+                    },
+                )])),
+                ..Default::default()
+            },
             fresh: false,
             root_search: true,
             path_search: true,
@@ -1582,7 +1755,8 @@ mod tests {
                 space_id: "custom-text".into(),
                 dimension: 2,
                 dtype: "float32".into(),
-                shared_with: vec![],
+                shared_with: BTreeSet::new(),
+                model_id: None,
             },
         )]);
         let legacy: TextResponse = serde_json::from_value(json!({

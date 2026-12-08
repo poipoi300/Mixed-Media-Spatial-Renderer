@@ -637,7 +637,22 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
     let mut place = text_controls;
     place["query"] = json!("east");
     place["search_mode"] = json!("place");
-    let placed = session.project(10, &[11, 12, 13, 15], place, false);
+    let placed = session.project(10, &[11, 12, 13, 15], place.clone(), false);
+    for (offset, limit, shown, markers) in [(0, 1, 0, 1), (1, 1, 1, 0), (0, 0, 0, 0)] {
+        session.send_request(
+            140 + offset + limit,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": [11, 12, 13, 15], "control_values": place,
+                "offset": offset, "limit": limit, "catalog_id": "fixture", "catalog_complete": true
+            }),
+        );
+        let page: LayoutProjectResult = session.result(140 + offset + limit);
+        assert_eq!(
+            (page.points.len(), page.synthetic_points.len()),
+            (shown, markers)
+        );
+    }
     assert_eq!(placed.frame_id, axes.frame_id);
     assert_eq!(placed.synthetic_points[0].media_type, "query");
     assert_eq!(
@@ -1741,6 +1756,7 @@ fn cpu_resolved_and_empty_gpu_batches_emit_no_activity() {
         .iter()
         .all(|item| item.state == Some(EnricherItemState::Done)));
     assert_eq!(daemon.calls("estimate").len(), 1);
+    assert_eq!(daemon.calls("estimate")[0].body["excludes"], json!([]));
     assert_eq!(daemon.calls("index_folders")[0].body["device"], "cpu");
     assert_eq!(daemon.calls("embed_paths")[0].body["device"], "cpu");
     session.finish();
@@ -1781,7 +1797,7 @@ fn search_uses_text_space_even_when_default_pca_is_in_another_space() {
         "embed_paths" => ephemeral(&request),
         "embed_text" => text(&request),
         "vectors" => indexed(vec![]),
-        "search" | "search_paths" => unsupported(),
+        "search" | "search_paths" | "score_texts_paths" => unsupported(),
         cmd => panic!("unexpected media-index command {cmd}"),
     });
     let mut session = Session::start();
@@ -1958,7 +1974,7 @@ fn malformed_binary_offsets_fail_without_consuming_the_next_connection() {
 }
 
 #[test]
-fn gpu_lease_blocker_keeps_retrying_root_items_pending_alongside_ephemeral_failure() {
+fn gpu_lease_blocker_keeps_root_and_ephemeral_items_pending() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");
     let root = folder.path().join("indexed");
@@ -1997,10 +2013,8 @@ fn gpu_lease_blocker_keeps_retrying_root_items_pending_alongside_ephemeral_failu
     assert_eq!(root_out.state, Some(EnricherItemState::Pending));
     assert!(root_out.background_pending);
     let standalone_out = reply.results.iter().find(|r| r.item_id == 2).unwrap();
-    assert!(
-        matches!(standalone_out.state, Some(EnricherItemState::Failed { .. })),
-        "unexpected standalone outcome: {standalone_out:?}"
-    );
+    assert_eq!(standalone_out.state, Some(EnricherItemState::Pending));
+    assert!(standalone_out.background_pending);
     assert!(serde_json::to_string(&reply.sections)
         .unwrap()
         .contains("retrying"));
@@ -2008,5 +2022,240 @@ fn gpu_lease_blocker_keeps_retrying_root_items_pending_alongside_ephemeral_failu
     let status_calls = daemon.calls("status");
     assert!(status_calls.len() >= 2);
     assert_eq!(status_calls[0].connection, status_calls[1].connection);
+    session.finish();
+}
+
+#[test]
+fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("scoring.sock");
+    let image = file(folder.path(), "test.png", b"a");
+    let daemon = Mock::start(&socket, {
+        let image = image.to_string_lossy().into_owned();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => {
+                assert_eq!(request["excludes"], json!([]));
+                ndjson(json!({"state":"idle","remaining":0}))
+            }
+            "vectors" => indexed(vec![(
+                image.clone(),
+                "image",
+                "visual",
+                None,
+                Some([1.0, 0.0, 0.0, 0.0]),
+            )]),
+            "score_texts" if request["texts"] == json!(["native"]) => {
+                assert_eq!(request["pool"], "mean");
+                assert_eq!(request["device"], "cpu");
+                ndjson(
+                    json!({"layout_space_id":"visual","dim":DIM,"scoring_mode":"cosine","scores":{image.clone():[0.25]}}),
+                )
+            }
+            "score_texts" if request["texts"] == json!(["east"]) => unsupported(),
+            "score_texts" => remote_error("internal", "text inference failed"),
+            "embed_text" if request["texts"] == json!(["east"]) => text(&request),
+            "embed_text" => remote_error("internal", "text embedding failed"),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    session.enrich(
+        3,
+        &[item(
+            1,
+            &image,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    let native = session.project(
+        4,
+        &[1],
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
+        false,
+    );
+    assert_eq!(native.points[0].position, [3.0, -3.0, 0.0]);
+    assert_eq!(
+        native.axis_labels[..2],
+        [Some("native".into()), Some("not native".into())]
+    );
+    assert!(daemon.calls("embed_text").is_empty());
+    let fallback = session.project(
+        5,
+        &[1],
+        json!({"mode":"text_axes","text_axis_x_pos":"east"}),
+        false,
+    );
+    assert_eq!(fallback.points[0].position[0], 1.0);
+    for (id, controls, detail) in [
+        (
+            6,
+            json!({"mode":"text_axes","text_axis_x_pos":"bad"}),
+            "text inference failed",
+        ),
+        (
+            7,
+            json!({"mode":"text_axes","text_axis_x_pos":"bad","text_axis_x_neg":"opposite"}),
+            "text embedding failed",
+        ),
+    ] {
+        let failed = session.project(id, &[1], controls, false);
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains(detail)));
+        assert!(failed
+            .stats
+            .iter()
+            .any(|stat| stat.label == "Text embeddings" && stat.value.contains(detail)));
+        assert!(failed.points.is_empty() && failed.axis_labels.iter().all(Option::is_none));
+    }
+    session.finish();
+}
+
+#[test]
+fn reused_socket_eof_and_remote_gpu_failures_remain_retryable() {
+    use std::sync::atomic::AtomicUsize;
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("retry.sock");
+    let image = file(folder.path(), "test.png", b"a");
+    let attempts = AtomicUsize::new(0);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => match attempts.fetch_add(1, Ordering::Relaxed) {
+                1 => (Value::Null, Vec::new()),
+                2 => remote_error("insufficient_vram", "busy GPU"),
+                3 => remote_error("gpu_yield_blocked", "busy GPU"),
+                _ => ephemeral(&request),
+            },
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let items = [item(
+        1,
+        &image,
+        false,
+        RepresentationRole::Poster,
+        "image/png",
+    )];
+    assert_eq!(
+        session.enrich(3, &items, json!({})).results[0].state,
+        Some(EnricherItemState::Done)
+    );
+    for id in 4..=6 {
+        let result = session.enrich(id, &items, json!({}));
+        assert_eq!(result.results[0].state, Some(EnricherItemState::Pending));
+        assert!(result.results[0].background_pending);
+    }
+    assert_eq!(
+        session.enrich(7, &items, json!({})).results[0].state,
+        Some(EnricherItemState::Done)
+    );
+    let paths = daemon.calls("embed_paths");
+    assert_eq!(paths[0].connection, paths[1].connection);
+    assert_ne!(paths[1].connection, paths[2].connection);
+    session.finish();
+}
+
+#[test]
+fn changed_daemon_invalidates_root_snapshots_and_known_digests() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("switch.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let image = file(&root, "indexed.png", b"a");
+    let poster = file(folder.path(), "ephemeral.png", b"a");
+    let start_daemon = |model, sign: f32| {
+        let image = image.to_string_lossy().into_owned();
+        Mock::start(&socket, move |request| {
+            match request["cmd"].as_str().unwrap() {
+                "hello" => {
+                    let (mut header, binary) = hello_v2();
+                    header["embedding_spaces"]["image"]["model_id"] = json!(model);
+                    (header, binary)
+                }
+                "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+                "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+                "vectors" => indexed(vec![(
+                    image.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([sign, 0.0, 0.0, 0.0]),
+                )]),
+                "embed_paths" => ephemeral(&request),
+                "embed_text" => text(&request),
+                cmd => panic!("unexpected media-index command {cmd}"),
+            }
+        })
+    };
+    let _old = start_daemon("old", 1.0);
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root}));
+    let items = [
+        item(1, &image, true, RepresentationRole::Primary, "image/png"),
+        item(2, &poster, false, RepresentationRole::Poster, "image/png"),
+    ];
+    let old = session.enrich(3, &items, json!({"query":"east"}));
+    assert_eq!(old.results[0].scores["similarity"], 1.0);
+    fs::rename(&socket, folder.path().join("retired.sock")).unwrap();
+    let new = start_daemon("new", -1.0);
+    let result = session.enrich(4, &items, json!({"query":"east"}));
+    assert_eq!(result.results[0].scores["similarity"], 0.0);
+    assert_eq!(new.calls("vectors").len(), 1);
+    assert!(new.calls("embed_paths")[0]
+        .body
+        .get("known_digests")
+        .is_none());
+    session.finish();
+}
+
+#[test]
+fn mismatched_unchanged_is_retried_once_without_a_known_digest() {
+    use std::sync::atomic::AtomicUsize;
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("digest.sock");
+    let image = file(folder.path(), "image.png", b"a");
+    let attempts = AtomicUsize::new(0);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" if attempts.fetch_add(1, Ordering::Relaxed) == 1 => binary(vec![(
+                request["paths"][0].as_str().unwrap().to_owned(),
+                "image",
+                "visual",
+                Some("0".repeat(64)),
+                None,
+            )]),
+            "embed_paths" => ephemeral(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let items = [item(
+        1,
+        &image,
+        false,
+        RepresentationRole::Poster,
+        "image/png",
+    )];
+    for id in 3..=4 {
+        let result = session.enrich(id, &items, json!({}));
+        assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
+    }
+    let requests = daemon.calls("embed_paths");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].body.get("known_digests").is_some());
+    assert!(requests[2].body.get("known_digests").is_none());
+    assert_eq!(requests[1].body["paths"], requests[2].body["paths"]);
     session.finish();
 }

@@ -1009,10 +1009,18 @@ pub(crate) fn layout_columns(
     schemas: &BTreeMap<String, FacetSchema>,
     inputs: Option<&[String]>,
 ) -> (Vec<FacetColumn>, Attachments) {
+    let needs_media_kind =
+        inputs.is_some_and(|inputs| inputs.iter().any(|key| key == "std.media_type"));
     let rows: Vec<_> = items
         .iter()
         .map(|item| {
             let mut row = item.facets();
+            if let Some((_, source)) = item.sources.first().filter(|_| needs_media_kind) {
+                row.insert(
+                    "std.media_type".into(),
+                    FacetValue::Text(source.primary_kind.clone()),
+                );
+            }
             row.extend(
                 item.scores()
                     .map(|(key, score)| (key, FacetValue::Float(score.into()))),
@@ -1040,7 +1048,8 @@ pub(crate) fn layout_columns(
                     .all(|value| matches!(value, FacetValue::Float(_) | FacetValue::Int(_))));
         let attachment_id = attachments.len() as u32;
         let len = values.len();
-        if numeric {
+        // Timestamp strings round-trip f64 through the existing categorical wire format.
+        if numeric && key != "std.created_at" {
             let data = values
                 .into_iter()
                 .flat_map(|value| {

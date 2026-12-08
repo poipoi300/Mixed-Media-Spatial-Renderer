@@ -91,7 +91,7 @@ impl PluginSettings {
         if let Some(mib) = values
             .get("max_cache_mib")
             .and_then(ControlValue::as_number)
-            .filter(|v| v.is_finite() && *v >= 1.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
         {
             settings.max_cache_mib = mib.round() as u64;
         }
@@ -232,9 +232,11 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
                         ControlWidget::Slider {
                             id: "max_cache_mib".to_owned(),
                             label: "Max cache size".to_owned(),
-                            detail: Some("Target cache budget in MiB".to_owned()),
+                            detail: Some(
+                                "Fetched cache budget at startup (0 is unlimited)".to_owned(),
+                            ),
                             value: parsed.max_cache_mib as f64,
-                            minimum: 64.0,
+                            minimum: 0.0,
                             maximum: 65536.0,
                             step: 64.0,
                             disabled: false,

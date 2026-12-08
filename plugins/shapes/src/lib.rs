@@ -5,14 +5,14 @@ mod geometry;
 mod panel;
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
 use spatial_sdk::api::{PanelLayoutHint, StatLine};
 use spatial_sdk::protocol::{
-    LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, ScoreAxisPolicy,
+    LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore, LayoutScores,
+    ScoreAxisPolicy,
 };
 use spatial_sdk::{
     AttachmentMap, CancelToken, LayoutHandler, PluginContext, PluginLifecycle, Result,
@@ -68,7 +68,15 @@ impl Shapes {
             .iter()
             .flatten()
             .count();
-        let (controls, error) = Controls::read(&params.control_values, from_urls != 0);
+        let is_url = |id: &str| matches!(id, "builtin:url-catalog" | "url-catalog");
+        let url_warnings = params
+            .source_warnings
+            .iter()
+            .filter(|(id, _)| is_url(id))
+            .map(|(_, count)| count)
+            .sum::<usize>();
+        let has_url_source = params.source_warnings.keys().any(|id| is_url(id));
+        let (controls, error) = Controls::read(&params.control_values, has_url_source);
         if let Some(activated) = params.activated.as_deref() {
             let error = error.or_else(|| {
                 (!matches!(
@@ -91,7 +99,10 @@ impl Shapes {
         } else {
             Vec::new()
         };
-        let videos = paths.iter().flatten().filter(|path| is_video(path)).count();
+        let videos = folders::facet(columns, attachments, "std.media_type", total)?
+            .into_iter()
+            .filter(|kind| kind.as_deref() == Some("video"))
+            .count();
         let (shuffled_count, shuffle_round) = self.shuffle(
             &params.item_ids,
             total != 0 && params.activated.as_deref() == Some(RANDOMIZE),
@@ -158,6 +169,7 @@ impl Shapes {
             ("radius", format!("{:.1}", controls.radius)),
             ("shuffles", shuffle_round.to_string()),
             ("from URLs", from_urls.to_string()),
+            ("URL warnings", url_warnings.to_string()),
         ]
         .map(|(label, value)| StatLine {
             label: label.into(),
@@ -169,6 +181,26 @@ impl Shapes {
             frame_id: format!("shapes:{}", hex::encode(hash.finalize())),
             axis_labels: controls.shape.axis_labels(),
             points,
+            scores: controls.debug_scores.then(|| LayoutScores {
+                label: "Debug scores".into(),
+                values: params
+                    .item_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| id % 3 != 0)
+                    .map(|id| {
+                        (
+                            id,
+                            LayoutScore {
+                                score: ((id % 101) * 37 % 101) as f32 / 100.0,
+                                detail: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                places: false,
+                filters: false,
+            }),
             score_axis: if hierarchical {
                 ScoreAxisPolicy::Unsupported
             } else {
@@ -206,15 +238,4 @@ impl Shapes {
         shuffles.push_back((catalog.to_vec(), round));
         (catalog.len(), round)
     }
-}
-
-fn is_video(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["mp4", "webm", "mov", "mkv", "m4v", "avi", "ogv"]
-                .iter()
-                .any(|video| extension.eq_ignore_ascii_case(video))
-        })
 }

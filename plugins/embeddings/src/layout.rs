@@ -16,7 +16,6 @@ use crate::store::{distinct_space, lock_cancellable, similarity, Space, Vector};
 use crate::{Embeddings, Runtime};
 
 const CUBE_EXTENT: f64 = 12.0;
-const DEFAULT_LIMIT: usize = 1024;
 const PCA_BOOTSTRAP: usize = 64;
 const CACHED_BASES: usize = 8;
 
@@ -96,9 +95,10 @@ fn project(
 
     let provisional = Controls::read(&params.control_values, None);
     let place = provisional.search_mode == SearchMode::Place && !provisional.query.is_empty();
-    let axis_texts = provisional.text_axis_prompts(&params.control_values, place);
-    let mut texts = axis_texts.clone();
-    if !provisional.query.is_empty() && !texts.contains(&provisional.query) {
+    let [single_poles, dual_poles] = provisional.text_axis_prompts(&params.control_values, place);
+    let mut texts = single_poles.clone();
+    texts.extend(dual_poles.iter().cloned());
+    if !provisional.query.is_empty() {
         texts.push(provisional.query.clone());
     }
     let query_token = runtime
@@ -106,11 +106,49 @@ fn project(
         .lock()
         .unwrap()
         .begin(params.session, request, &texts);
+    let checked_failure = |error: anyhow::Error| {
+        cancel.check()?;
+        query_token.check()?;
+        Ok(text_failure(&provisional, format!("{error:#}")))
+    };
+    #[cfg(unix)]
+    let native_poles = {
+        let scope = crate::client::Scope {
+            cancel,
+            superseded: Some(&query_token),
+        };
+        match NativePoles::load(
+            runtime,
+            ctx,
+            &scope,
+            &groups,
+            &search_paths,
+            &single_poles,
+            place,
+        ) {
+            Ok(scores) => scores,
+            Err(error) => return checked_failure(error),
+        }
+    };
+    #[cfg(not(unix))]
+    let native_poles: Option<NativePoles> = None;
+    if native_poles.is_some() {
+        texts = dual_poles.clone();
+        if place {
+            texts.extend(single_poles.iter().cloned());
+        }
+        if !provisional.query.is_empty() {
+            texts.push(provisional.query.clone());
+        }
+    }
     let mut embeddings = BTreeMap::new();
     let mut text_error = None;
     if !texts.is_empty() {
         match text_embeddings(runtime, ctx, cancel, &query_token, &texts) {
             Ok(vectors) => embeddings.extend(texts.into_iter().zip(vectors)),
+            Err(error) if !single_poles.is_empty() || !dual_poles.is_empty() || place => {
+                return checked_failure(error);
+            }
             Err(error) => {
                 cancel.check()?;
                 query_token.check()?;
@@ -119,11 +157,18 @@ fn project(
         }
     }
     let refit = matches!(params.activated.as_deref(), Some("refit" | "refit_pca"));
-    let preferred_space = (provisional.search_mode != SearchMode::Highlight)
-        .then(|| embeddings.get(&provisional.query))
-        .flatten()
-        .or_else(|| axis_texts.iter().find_map(|text| embeddings.get(text)))
-        .map(|vector| &vector.space);
+    let preferred_space = native_poles.as_ref().map(|poles| &poles.space).or_else(|| {
+        (provisional.search_mode != SearchMode::Highlight)
+            .then(|| embeddings.get(&provisional.query))
+            .flatten()
+            .or_else(|| {
+                single_poles
+                    .iter()
+                    .chain(&dual_poles)
+                    .find_map(|text| embeddings.get(text))
+            })
+            .map(|vector| &vector.space)
+    });
     let (selected_space, fit) = {
         let mut layout = lock_cancellable(&runtime.layout, || {
             cancel.check()?;
@@ -155,6 +200,17 @@ fn project(
             .map(Arc::as_ref)
             .filter(|vector| Some(&vector.space) == selected_space.as_ref())
     };
+    if !groups.is_empty()
+        && single_poles
+            .iter()
+            .filter(|_| native_poles.is_none())
+            .chain(&dual_poles)
+            .any(|text| lookup(text).is_none())
+    {
+        return checked_failure(anyhow::anyhow!(
+            "Text embeddings disagree with the selected embedding space"
+        ));
+    }
     let query = lookup(&controls.query);
     #[cfg(unix)]
     let native = if !controls.query.is_empty() && !search_paths.is_empty() {
@@ -276,7 +332,21 @@ fn project(
                 .map(|(id, _)| (id, distinct_space(&space))),
         );
     }
-    let axes = ProjectionAxes::new(&controls, frame, &lookup, placed_search);
+    let axes = ProjectionAxes::new(
+        &controls,
+        frame,
+        &lookup,
+        placed_search,
+        native_poles.as_ref().map(|_| single_poles.as_slice()),
+    );
+    if native_poles.is_some() {
+        result.frame_id.push_str("-native");
+    }
+    if let Some(frame) = frame {
+        if let Some(stat) = pca_diagnostic(frame, &cohort)? {
+            result.stats.push(stat);
+        }
+    }
     let can_project = frame.is_some() || controls.mode == Mode::Text || placed_search;
     let selected = if !can_project {
         let reason = if params.catalog_complete && cohort.len() == 1 {
@@ -325,13 +395,9 @@ fn project(
         poles[2] = None;
     }
 
-    let limit = if params.limit == 0 {
-        DEFAULT_LIMIT
-    } else {
-        params.limit
-    };
-    if let Some(query) = displayed_query.filter(|_| params.offset == 0) {
-        let mut position = axes.position(query, extent)?;
+    let limit = params.limit;
+    if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
+        let mut position = axes.position(query, extent, None)?;
         position[2] = CUBE_EXTENT * controls.scale;
         result.synthetic_points.push(marker(position, &labels));
     }
@@ -350,7 +416,8 @@ fn project(
         cancel.check()?;
         query_token.check()?;
         let (id, vector) = &cohort[index];
-        let mut position = axes.position(vector, extent)?;
+        let native_row = native_poles.as_ref().map(|poles| poles.rows[id].as_slice());
+        let mut position = axes.position(vector, extent, native_row)?;
         if placed_search {
             position[2] = CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
         }
@@ -386,6 +453,92 @@ fn project(
     result.axis_pole_labels = poles.iter().any(Option::is_some).then_some(poles);
     result.unmapped_reasons = unmapped;
     Ok(result)
+}
+
+struct NativePoles {
+    space: Space,
+    rows: BTreeMap<u64, Vec<f32>>,
+}
+
+#[cfg(unix)]
+impl NativePoles {
+    fn load(
+        runtime: &Runtime,
+        ctx: &PluginContext,
+        scope: &crate::client::Scope<'_>,
+        groups: &BTreeMap<Space, Cohort>,
+        paths: &BTreeMap<u64, (crate::store::SearchPath, u64)>,
+        prompts: &[String],
+        place: bool,
+    ) -> Result<Option<Self>> {
+        use anyhow::{ensure, Context};
+
+        if prompts.is_empty() || paths.is_empty() {
+            return Ok(None);
+        }
+        let inputs: Vec<_> = paths.values().map(|(path, _)| path).collect();
+        let Some(response) = runtime.daemon.score_texts(ctx, scope, prompts, &inputs)? else {
+            return Ok(None);
+        };
+        if place && response.scoring_mode != "cosine" {
+            return Ok(None);
+        }
+        let space = Space {
+            id: response.layout_space_id,
+            dim: response.dim,
+        };
+        let cohort = groups
+            .get(&space)
+            .context("media-index text scores disagree with the catalog embedding space")?;
+        let mut rows = BTreeMap::new();
+        for (id, _) in cohort {
+            scope.check()?;
+            let (path, _) = paths.get(id).context("Missing file path for text scores")?;
+            if let Some(error) = response.errors.get(&path.path) {
+                anyhow::bail!("media-index failed to score {}: {error}", path.path);
+            }
+            let row = response
+                .scores
+                .get(&path.path)
+                .with_context(|| format!("Missing media-index text scores for {}", path.path))?;
+            ensure!(
+                row.len() == prompts.len() && row.iter().all(|score| (0.0..=1.0).contains(score)),
+                "Invalid media-index text scores for {}",
+                path.path
+            );
+            rows.insert(*id, row.clone());
+        }
+        Ok(Some(Self { space, rows }))
+    }
+}
+
+fn text_failure(controls: &Controls, error: String) -> LayoutProjectResult {
+    LayoutProjectResult {
+        error: Some(error.clone()),
+        stats: vec![StatLine {
+            label: "Text embeddings".into(),
+            value: error,
+        }],
+        sections: controls.sections(None, 0, None),
+        layout_hint: PanelLayoutHint::Wide,
+        score_axis: ScoreAxisPolicy::ZOverride,
+        ..Default::default()
+    }
+}
+
+fn pca_diagnostic(frame: &PcaFrame, cohort: &Cohort) -> Result<Option<StatLine>> {
+    if cohort.is_empty() {
+        return Ok(None);
+    }
+    let vectors: Vec<_> = cohort
+        .iter()
+        .map(|(_, vector)| vector.values.as_slice())
+        .collect();
+    let residual = frame.residual_energy_f32(&vectors)?;
+    Ok(frame.refit_recommended(residual).then(|| StatLine {
+        label: "PCA".into(),
+        value: "refit recommended".into(),
+    }))
 }
 
 fn text_embeddings(
@@ -570,6 +723,7 @@ enum ProjectionAxis<'a> {
     Text {
         negative: Option<&'a Vector>,
         positive: Option<&'a Vector>,
+        native: Option<(usize, f32)>,
     },
     Unset,
 }
@@ -580,6 +734,7 @@ impl<'a> ProjectionAxes<'a> {
         frame: Option<&'a PcaFrame>,
         lookup: &impl Fn(&str) -> Option<&'a Vector>,
         place: bool,
+        single_poles: Option<&[String]>,
     ) -> Self {
         let mut labels = [None, None, None];
         let mut poles = [None, None, None];
@@ -603,9 +758,19 @@ impl<'a> ProjectionAxes<'a> {
                         (true, true) => unreachable!(),
                     });
                     poles[index] = Some([negative.clone(), positive.clone()]);
+                    let native = match (negative.is_empty(), positive.is_empty()) {
+                        (false, true) => Some((negative, -1.0)),
+                        (true, false) => Some((positive, 1.0)),
+                        _ => None,
+                    }
+                    .and_then(|(text, sign)| {
+                        let index = single_poles?.iter().position(|pole| pole == text)?;
+                        Some((index, sign))
+                    });
                     ProjectionAxis::Text {
                         negative: lookup(negative),
                         positive: lookup(positive),
+                        native,
                     }
                 }
                 _ => ProjectionAxis::Unset,
@@ -621,7 +786,7 @@ impl<'a> ProjectionAxes<'a> {
         }
     }
 
-    fn raw(&self, vector: &Vector) -> Result<[f64; 3]> {
+    fn raw(&self, vector: &Vector, native_row: Option<&[f32]>) -> Result<[f64; 3]> {
         let mut position = [0.0; 3];
         if let Some(frame) = self.frame.filter(|_| {
             self.source
@@ -646,11 +811,26 @@ impl<'a> ProjectionAxes<'a> {
         for (coordinate, source) in position.iter_mut().zip(self.source) {
             match source {
                 ProjectionAxis::Pc(_) => {}
-                ProjectionAxis::Text { negative, positive } => {
+                ProjectionAxis::Text {
+                    negative,
+                    positive,
+                    native,
+                } => {
                     let score = |text: Option<&Vector>| {
                         text.and_then(|text| vector.cosine(text)).unwrap_or(0.0)
                     };
-                    *coordinate = f64::from(score(positive) - score(negative));
+                    *coordinate = f64::from(match native {
+                        Some((index, sign)) => native_row.map_or_else(
+                            || {
+                                let pole = positive.or(negative);
+                                sign * pole
+                                    .and_then(|pole| vector.cosine(pole))
+                                    .map_or(0.0, similarity)
+                            },
+                            |row| sign * row[index],
+                        ),
+                        None => score(positive) - score(negative),
+                    });
                 }
                 ProjectionAxis::Unset => *coordinate = 0.0,
             }
@@ -658,9 +838,23 @@ impl<'a> ProjectionAxes<'a> {
         Ok(position)
     }
 
-    fn position(&self, vector: &Vector, extent: [f64; 3]) -> Result<[f64; 3]> {
-        let mut position = self.raw(vector)?;
-        for (coordinate, extent) in position.iter_mut().zip(extent) {
+    fn position(
+        &self,
+        vector: &Vector,
+        extent: [f64; 3],
+        native_row: Option<&[f32]>,
+    ) -> Result<[f64; 3]> {
+        let mut position = self.raw(vector, native_row)?;
+        for ((coordinate, mut extent), source) in position.iter_mut().zip(extent).zip(self.source) {
+            if matches!(
+                source,
+                ProjectionAxis::Text {
+                    native: Some(_),
+                    ..
+                }
+            ) {
+                extent = 1.0;
+            }
             if extent > 0.0 {
                 *coordinate = CUBE_EXTENT * (*coordinate / extent);
             }
@@ -673,7 +867,7 @@ impl<'a> ProjectionAxes<'a> {
         let mut extent = [0.0_f64; 3];
         for vector in cohort {
             cancel.check()?;
-            let raw = self.raw(vector)?;
+            let raw = self.raw(vector, None)?;
             for (extent, coordinate) in extent.iter_mut().zip(raw) {
                 *extent = extent.max(coordinate.abs());
             }
@@ -768,6 +962,26 @@ mod tests {
             })
             .collect();
         (space, items)
+    }
+
+    #[test]
+    fn pca_diagnostic_recommends_refit_for_growing_residual() {
+        let (space, cohort) = group("visual", 2);
+        let fit = Fitted::fit(1, &space, &cohort).unwrap();
+        assert!(pca_diagnostic(&fit.frame, &cohort).unwrap().is_none());
+        let shifted: Cohort = [[0.0, 1.0], [0.0, -1.0]]
+            .into_iter()
+            .enumerate()
+            .map(|(index, values)| {
+                (
+                    index as u64,
+                    Arc::new(Vector::normalized(space.clone(), values.to_vec(), None).unwrap()),
+                )
+            })
+            .collect();
+        let diagnostic = pca_diagnostic(&fit.frame, &shifted).unwrap().unwrap();
+        assert_eq!(diagnostic.label, "PCA");
+        assert_eq!(diagnostic.value, "refit recommended");
     }
 
     #[test]

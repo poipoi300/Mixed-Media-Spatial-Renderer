@@ -8,6 +8,8 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 getrandom = "0.4"
+gif = "0.14"
+image-webp = "0.2"
 hex = "0.4"
 imagesize = "0.15"
 percent-encoding = "2"

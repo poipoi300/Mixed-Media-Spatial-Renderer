@@ -31,13 +31,12 @@ impl Vector {
             .iter()
             .map(|&value| f64::from(value).powi(2))
             .sum::<f64>();
-        anyhow::ensure!(
-            squared.is_finite() && squared > 0.0,
-            "Embedding has zero or non-finite norm"
-        );
-        let norm = squared.sqrt();
-        for value in &mut values {
-            *value = (f64::from(*value) / norm) as f32;
+        anyhow::ensure!(squared.is_finite(), "Embedding has non-finite norm");
+        if squared > 0.0 {
+            let norm = squared.sqrt();
+            for value in &mut values {
+                *value = (f64::from(*value) / norm) as f32;
+            }
         }
         #[cfg(not(unix))]
         let _ = sha256;
@@ -174,5 +173,22 @@ pub(crate) fn lock_cancellable<'a, T>(
             Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_zero_norm_vectors_are_valid() {
+        let space = Space {
+            id: "visual".into(),
+            dim: 2,
+        };
+        let zero = Vector::normalized(space.clone(), vec![0.0, 0.0], None).unwrap();
+        assert_eq!(zero.values, [0.0, 0.0]);
+        assert_eq!(zero.cosine(&zero), Some(0.0));
+        assert!(Vector::normalized(space, vec![0.0, f32::NAN], None).is_err());
     }
 }

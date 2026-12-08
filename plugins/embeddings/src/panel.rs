@@ -196,30 +196,37 @@ impl Controls {
         }
     }
 
-    pub fn text_axis_prompts(&self, values: &ControlValues, place: bool) -> Vec<String> {
-        let mut texts = BTreeSet::new();
+    pub fn text_axis_prompts(&self, values: &ControlValues, place: bool) -> [Vec<String>; 2] {
+        let mut native = BTreeSet::new();
+        let mut cosine = BTreeSet::new();
         for ((letter, _, _), axis) in
             AXES.into_iter()
                 .zip(&self.axes)
                 .take(if place { 2 } else { 3 })
         {
-            if let Axis::Text { negative, positive } = axis {
-                let source = read_legacy(
-                    values,
-                    &format!("text_axis_{letter}_source"),
-                    &format!("{letter}_source"),
-                );
-                if !source.starts_with("pc:") {
-                    texts.extend(
-                        [negative, positive]
-                            .into_iter()
-                            .filter(|text| !text.is_empty())
-                            .cloned(),
-                    );
+            let Axis::Text { negative, positive } = axis else {
+                continue;
+            };
+            let source = read_legacy(
+                values,
+                &format!("text_axis_{letter}_source"),
+                &format!("{letter}_source"),
+            );
+            if source.starts_with("pc:") {
+                continue;
+            }
+            match (negative.is_empty(), positive.is_empty()) {
+                (false, false) => cosine.extend([negative.clone(), positive.clone()]),
+                (false, true) => {
+                    native.insert(negative.clone());
                 }
+                (true, false) => {
+                    native.insert(positive.clone());
+                }
+                (true, true) => {}
             }
         }
-        texts.into_iter().collect()
+        [native.into_iter().collect(), cosine.into_iter().collect()]
     }
 
     pub fn projection_values(&self, values: &ControlValues) -> Vec<String> {

@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
@@ -54,7 +54,7 @@ pub fn ensure_versioned_cache(data_dir: &Path, settings: &PluginSettings) -> Res
     let paths = refresh_versioned_cache(data_dir, settings)?;
     let lock_file = open_fetched_lock(&paths.version_dir)?;
     if lock_file.try_lock().is_ok() {
-        cleanup_fetched_cache(&paths.fetched_dir);
+        cleanup_fetched_cache(&paths.fetched_dir, settings.max_cache_mib);
     }
     Ok(paths)
 }
@@ -102,42 +102,31 @@ pub(crate) fn refresh_versioned_cache(
     })
 }
 
-/// Initializes cache directories for a worker instance and returns a held
-/// shared advisory lock on `<version_dir>/.fetched.lock`. When
-/// `prune_if_exclusive` is true (startup before serving RPCs), attempts a
-/// non-blocking exclusive lock first to prune orphaned/pre-v2 fetched blobs,
-/// then downgrades to the shared lock so concurrent workers cannot prune while
-/// this worker serves requests.
+/// Attempts startup cleanup under an exclusive lock, then holds a shared lock
+/// for the worker's lifetime so other workers cannot evict its live media.
 pub(crate) fn init_cache_for_worker(
     data_dir: &Path,
     settings: &PluginSettings,
-    prune_if_exclusive: bool,
 ) -> Result<(CachePaths, File)> {
     let paths = refresh_versioned_cache(data_dir, settings)?;
     let lock_file = open_fetched_lock(&paths.version_dir)?;
-    if prune_if_exclusive {
-        match lock_file.try_lock() {
-            Ok(()) => {
-                cleanup_fetched_cache(&paths.fetched_dir);
-                #[cfg(not(unix))]
-                let _ = lock_file.unlock();
-                lock_file
-                    .lock_shared()
-                    .context("downgrade fetched cache lock to shared")?;
-            }
-            Err(fs::TryLockError::WouldBlock) => {
-                lock_file
-                    .lock_shared()
-                    .context("acquire shared fetched cache lock")?;
-            }
-            Err(fs::TryLockError::Error(error)) => {
-                return Err(error).context("lock fetched cache for startup cleanup");
-            }
+    match lock_file.try_lock() {
+        Ok(()) => {
+            cleanup_fetched_cache(&paths.fetched_dir, settings.max_cache_mib);
+            #[cfg(not(unix))]
+            let _ = lock_file.unlock();
+            lock_file
+                .lock_shared()
+                .context("downgrade fetched cache lock to shared")?;
         }
-    } else {
-        lock_file
-            .lock_shared()
-            .context("acquire shared fetched cache lock")?;
+        Err(fs::TryLockError::WouldBlock) => {
+            lock_file
+                .lock_shared()
+                .context("acquire shared fetched cache lock")?;
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error).context("lock fetched cache for startup cleanup");
+        }
     }
     Ok((paths, lock_file))
 }
@@ -312,6 +301,7 @@ pub fn fetch_bounded_copy(
     let sidecar_path = fetched_dir.join(format!("{key}.v2.meta.json"));
 
     if let Some(cached) = try_reuse_cached(&sidecar_path, fetched_dir, max_bytes) {
+        let _ = File::open(&sidecar_path).and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(cached);
     }
 
@@ -447,7 +437,7 @@ fn read_sidecar_target(sidecar_path: &Path, canonical_dir: &Path) -> Option<Path
 /// behind by earlier sessions. Kept out of the live fetch path so concurrent
 /// callers holding distinct immutable blob paths are never unlinked underneath
 /// them.
-fn cleanup_fetched_cache(fetched_dir: &Path) {
+fn cleanup_fetched_cache(fetched_dir: &Path, max_cache_mib: u64) {
     let Ok(canonical_dir) = fetched_dir.canonicalize() else {
         return;
     };
@@ -461,7 +451,7 @@ fn cleanup_fetched_cache(fetched_dir: &Path) {
         };
         paths.push(entry.path());
     }
-    let mut referenced = HashSet::new();
+    let mut referenced = HashMap::<PathBuf, Vec<&Path>>::new();
     let mut sidecars_complete = true;
     for path in &paths {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -472,7 +462,7 @@ fn cleanup_fetched_cache(fetched_dir: &Path) {
         }
         match read_sidecar_target(path, &canonical_dir) {
             Some(target) => {
-                referenced.insert(target);
+                referenced.entry(target).or_default().push(path);
             }
             None => sidecars_complete = false,
         }
@@ -497,11 +487,57 @@ fn cleanup_fetched_cache(fetched_dir: &Path) {
             && path
                 .canonicalize()
                 .ok()
-                .is_some_and(|canonical| !referenced.contains(&canonical));
+                .is_some_and(|canonical| !referenced.contains_key(&canonical));
         if (is_legacy || is_orphaned_blob)
             && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
         {
             let _ = fs::remove_file(path);
+        }
+    }
+    if max_cache_mib == 0 || !sidecars_complete {
+        return;
+    }
+    let mut entries = Vec::new();
+    let mut total = 0_u64;
+    for (blob, sidecars) in referenced {
+        let Some((stem, _)) = blob
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('.'))
+        else {
+            continue;
+        };
+        if !is_lower_hex(stem, 64) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&blob) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mut size = metadata.len();
+        let mut last_used = metadata.modified().unwrap_or(UNIX_EPOCH);
+        for sidecar in &sidecars {
+            if let Ok(metadata) = fs::symlink_metadata(sidecar) {
+                size = size.saturating_add(metadata.len());
+                last_used = last_used.max(metadata.modified().unwrap_or(UNIX_EPOCH));
+            }
+        }
+        total = total.saturating_add(size);
+        entries.push((last_used, blob, sidecars, size));
+    }
+    entries.sort_unstable();
+    let limit = max_cache_mib.saturating_mul(1024 * 1024);
+    for (_, blob, sidecars, size) in entries {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(blob).is_ok() {
+            total = total.saturating_sub(size);
+            for sidecar in sidecars {
+                let _ = fs::remove_file(sidecar);
+            }
         }
     }
 }
@@ -1022,7 +1058,7 @@ mod tests {
         assert_ne!(blob_v1, blob_v2);
         // Live refetches keep prior blobs for in-flight readers; startup cleanup
         // preserves blobs still referenced by another sidecar and removes orphans.
-        cleanup_fetched_cache(&fetched);
+        cleanup_fetched_cache(&fetched, 0);
         assert!(blob_v1.is_file(), "blob still referenced by second sidecar");
 
         let second_two = fetch_bounded_copy(
@@ -1039,7 +1075,7 @@ mod tests {
         .unwrap();
         assert_eq!(second_two.path, second_one.path);
         assert!(blob_v1.is_file(), "live fetch does not unlink prior blob");
-        cleanup_fetched_cache(&fetched);
+        cleanup_fetched_cache(&fetched, 0);
         assert!(
             !blob_v1.exists(),
             "unreferenced previous blob pruned on startup cleanup"
@@ -1129,5 +1165,57 @@ mod tests {
             assert_eq!(path, initial_path);
             assert_eq!(stamp, final_stamp);
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn startup_budget_evicts_least_recently_used_unlocked_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = PluginSettings {
+            max_cache_mib: 0,
+            ..PluginSettings::default()
+        };
+        let paths = refresh_versioned_cache(dir.path(), &settings).unwrap();
+        let put = |name: char, timestamp| {
+            let blob = paths
+                .fetched_dir
+                .join(format!("{}.mp4", name.to_string().repeat(64)));
+            let file = File::create(&blob).unwrap();
+            file.set_len(650 * 1024).unwrap();
+            file.set_modified(timestamp).unwrap();
+            let sidecar = paths.fetched_dir.join(format!("{name}.v2.meta.json"));
+            fs::write(
+                &sidecar,
+                serde_json::to_vec(&FetchSidecar {
+                    path: blob.to_string_lossy().into_owned(),
+                    mime: "video/mp4".into(),
+                    stamp: file_stamp(&blob).unwrap(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            File::open(&sidecar)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+            (blob, sidecar)
+        };
+        let (old, old_sidecar) = put('a', UNIX_EPOCH + Duration::from_secs(1));
+        let (recent, recent_sidecar) = put('b', UNIX_EPOCH + Duration::from_secs(2));
+        ensure_versioned_cache(dir.path(), &settings).unwrap();
+        assert!(old.exists() && recent.exists());
+        let active = open_fetched_lock(&paths.version_dir).unwrap();
+        active.lock_shared().unwrap();
+        settings.max_cache_mib = 1;
+        ensure_versioned_cache(dir.path(), &settings).unwrap();
+        assert!(old.exists() && recent.exists());
+        drop(active);
+        ensure_versioned_cache(dir.path(), &settings).unwrap();
+        assert!(!old.exists() && !old_sidecar.exists());
+        assert!(recent.exists() && recent_sidecar.exists());
     }
 }

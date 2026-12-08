@@ -64,7 +64,10 @@ mod unix {
     };
 
     use super::*;
-    use crate::client::{RemoteError, RootPending, Row, Rows, Scope, Unavailable, Wire};
+    use crate::client::{
+        can_reuse_connection, is_retryable, DaemonIdentity, RemoteError, RootPending, Row, Rows,
+        Scope, Wire,
+    };
     use crate::store::{
         distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
     };
@@ -170,7 +173,7 @@ mod unix {
                         None => output.not_applicable(distinct_space(&vector.space)),
                     },
                     Ok(None) => output,
-                    Err(error) if error.is::<Unavailable>() => {
+                    Err(error) if is_retryable(error) => {
                         output.background_pending = true;
                         output.with_state(EnricherItemState::Pending)
                     }
@@ -216,21 +219,8 @@ mod unix {
     }
 
     fn rpc_outcome(error: &anyhow::Error) -> Outcome {
-        if error.is::<Unavailable>()
-            || error.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                matches!(
-                    io.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                )
-            })
-        {
+        if is_retryable(error) {
             Outcome::background_pending()
-        } else if error.is::<std::io::Error>()
-            || error
-                .downcast_ref::<RemoteError>()
-                .is_some_and(RemoteError::is_retryable)
-        {
-            Outcome::pending()
         } else {
             Outcome::failed(format!("{error:#}"))
         }
@@ -289,6 +279,7 @@ mod unix {
 
     #[derive(Default)]
     pub(crate) struct BulkState {
+        identity: Option<DaemonIdentity>,
         indexed_roots: Option<(Instant, Vec<PathBuf>)>,
         indexed: BTreeMap<PathBuf, IndexSnapshot>,
         ephemeral: BTreeMap<String, Cached>,
@@ -417,6 +408,12 @@ mod unix {
         let mut bulk = lock_cancellable(&runtime.bulk, || scope.check())?;
         let mut root_failure_reported = false;
         let result = runtime.daemon.with_bulk(scope, |wire| {
+            if bulk.identity.as_ref() != Some(wire.identity()) {
+                *bulk = BulkState {
+                    identity: Some(wire.identity().clone()),
+                    ..BulkState::default()
+                };
+            }
             let roots = if inputs.iter().any(|input| input.local_primary) {
                 let configured = runtime
                     .config
@@ -522,7 +519,7 @@ mod unix {
                 }
                 if let Some(error) = error {
                     snapshot.record_error(&error);
-                    if !error.is::<RemoteError>() && !error.is::<crate::client::GpuBlocked>() {
+                    if !can_reuse_connection(&error) {
                         // A transport or framing error can leave unread bytes on the wire.
                         index_error = Some(error);
                     }
@@ -575,7 +572,7 @@ mod unix {
                             results[item.index].clone_from(&outcome);
                         }
                     }
-                    if !error.is::<RemoteError>() && !error.is::<crate::client::GpuBlocked>() {
+                    if !can_reuse_connection(&error) {
                         root_failure_reported = true;
                         return Err(error);
                     }
@@ -740,10 +737,7 @@ mod unix {
         fn record_error(&mut self, error: &anyhow::Error) {
             if matches!(self.phase, IndexPhase::Failed(_)) {
                 self.retry = None;
-            } else if error
-                .downcast_ref::<RemoteError>()
-                .is_some_and(|remote| !remote.is_retryable())
-            {
+            } else if !is_retryable(error) {
                 self.phase = IndexPhase::Failed(format!("{error:#}"));
                 self.retry = None;
             } else {
@@ -859,16 +853,66 @@ mod unix {
                     .inference(wire, ctx, paths.len(), may_infer, |wire, device| {
                         wire.embed_paths(&paths, &known, device)
                     })?;
+            let retry_paths: Vec<_> = paths
+                .iter()
+                .filter(|path| {
+                    matches!(reply.get(*path), Some(Row::Unchanged { space, sha256 })
+                    if matching_digest(&bulk.ephemeral, path, space, sha256).is_none())
+                })
+                .cloned()
+                .collect();
+            for path in &retry_paths {
+                bulk.ephemeral.remove(path);
+            }
+            let retry_error = if retry_paths.is_empty() {
+                None
+            } else {
+                match runtime.daemon.inference(
+                    wire,
+                    ctx,
+                    retry_paths.len(),
+                    true,
+                    |wire, device| wire.embed_paths(&retry_paths, &BTreeMap::new(), device),
+                ) {
+                    Ok(mut retry) => {
+                        for path in &retry_paths {
+                            reply.remove(path);
+                            if let Some(row) = retry.remove(path) {
+                                reply.insert(path.clone(), row);
+                            }
+                        }
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            };
+            let retry_outcome = retry_error.as_ref().map(rpc_outcome);
             for (path, items) in batch {
                 let outcome = match reply.remove(path) {
+                    _ if retry_outcome.is_some()
+                        && retry_paths.iter().any(|retry| retry == path) =>
+                    {
+                        retry_outcome.as_ref().unwrap().clone()
+                    }
                     Some(Row::Ready(vector)) => {
-                        bulk.ephemeral.insert(path.to_owned(), Cached { stamp: items[0].stamp.clone(), vector: Arc::clone(&vector) });
+                        bulk.ephemeral.insert(
+                            path.to_owned(),
+                            Cached {
+                                stamp: items[0].stamp.clone(),
+                                vector: Arc::clone(&vector),
+                            },
+                        );
                         Outcome::done(vector)
                     }
-                    Some(Row::Unchanged { space, sha256 }) => bulk.ephemeral.get(path)
-                        .filter(|cached| cached.vector.space == space && cached.vector.sha256.is_some() && cached.vector.sha256 == sha256)
-                        .map_or_else(|| Outcome::failed("media-index returned unchanged without a matching cached embedding"),
-                                     |cached| Outcome::done(Arc::clone(&cached.vector))),
+                    Some(
+                        ref row @ Row::Unchanged {
+                            ref space,
+                            ref sha256,
+                        },
+                    ) => matching_digest(&bulk.ephemeral, path, space, sha256).map_or_else(
+                        || Outcome::from_row(row),
+                        |cached| Outcome::done(Arc::clone(&cached.vector)),
+                    ),
                     Some(row) => {
                         bulk.ephemeral.remove(path);
                         Outcome::from_row(&row)
@@ -882,10 +926,24 @@ mod unix {
                     results[item.index].clone_from(&outcome);
                 }
             }
+            if let Some(error) = retry_error {
+                return Err(error);
+            }
             bulk.path_batch_size
                 .observe(start.elapsed(), runtime.config.batch_time, 32);
         }
         Ok(())
+    }
+
+    fn matching_digest<'a>(
+        cache: &'a BTreeMap<String, Cached>,
+        path: &str,
+        space: &crate::store::Space,
+        sha256: &Option<String>,
+    ) -> Option<&'a Cached> {
+        cache.get(path).filter(|cached| {
+            &cached.vector.space == space && sha256.is_some() && &cached.vector.sha256 == sha256
+        })
     }
 
     struct SliceSize {

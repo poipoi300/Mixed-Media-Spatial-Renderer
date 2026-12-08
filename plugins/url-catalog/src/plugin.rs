@@ -178,17 +178,8 @@ impl UrlCatalogPlugin {
         .flatten()
     }
 
-    /// Runs one-time startup cache initialization (and orphan cleanup when no
-    /// other worker holds the shared cache lock) before serving RPC requests.
+    /// Initializes the cache with current settings before the worker uses it.
     pub fn prepare_cache_dir(&self, data_dir: &Path) -> Result<CachePaths> {
-        self.ensure_cache_for_dir(data_dir, true)
-    }
-
-    fn ensure_cache_for_dir(
-        &self,
-        data_dir: &Path,
-        prune_if_exclusive: bool,
-    ) -> Result<CachePaths> {
         let settings = self.settings();
         let fingerprint = settings.fingerprint();
         let mut init = self
@@ -205,7 +196,7 @@ impl UrlCatalogPlugin {
                 return Ok(cached.paths.clone());
             }
         }
-        let (paths, shared_lock) = init_cache_for_worker(data_dir, &settings, prune_if_exclusive)?;
+        let (paths, shared_lock) = init_cache_for_worker(data_dir, &settings)?;
         *init = Some(CachedInit {
             data_dir: data_dir.to_path_buf(),
             fingerprint,
@@ -220,7 +211,7 @@ impl UrlCatalogPlugin {
         if data_dir.as_os_str().is_empty() {
             return Err(invalid_params("plugin data_dir is not configured"));
         }
-        self.ensure_cache_for_dir(data_dir, false)
+        self.prepare_cache_dir(data_dir)
     }
 
     fn lookup_handle(&self, item_key: &ItemKey, handle: &str) -> Result<HandleRecord> {
@@ -405,7 +396,10 @@ impl UrlCatalogPlugin {
             ));
         }
 
-        let mut facets = BTreeMap::new();
+        let mut facets = BTreeMap::from([(
+            "std.source".into(),
+            FacetValue::Text(item.hierarchy.catalog.clone()),
+        )]);
         facets.insert(
             "std.hierarchy".to_owned(),
             FacetValue::List(vec![
@@ -434,7 +428,7 @@ impl UrlCatalogPlugin {
         }
         if let Some(duration) = known_duration {
             facets.insert(
-                "std.duration_seconds".to_owned(),
+                "std.duration_s".to_owned(),
                 FacetValue::Float(f64::from(duration)),
             );
         }
@@ -551,7 +545,7 @@ impl PluginLifecycle for UrlCatalogPlugin {
             *settings = parsed;
         }
         if !ctx.data_dir().as_os_str().is_empty() {
-            self.ensure_cache_for_dir(ctx.data_dir(), false)?;
+            self.prepare_cache_dir(ctx.data_dir())?;
         }
         Ok(())
     }
