@@ -439,6 +439,7 @@ impl Host {
                     description: source.description.clone(),
                     widgets: Vec::new(),
                     visible_when: BTreeMap::new(),
+                    numeric_presets: Default::default(),
                     uses_browser_cookies: source.uses_browser_cookies,
                 }));
             }
@@ -482,6 +483,7 @@ impl Host {
         };
         let deadline = InstantDeadline::new();
         let mut actions = Vec::new();
+        let mut catalog_downloads_directory = None;
         let mut calls = Vec::new();
         for plugin in self
             .supervisor
@@ -499,6 +501,9 @@ impl Host {
         for (plugin, call) in calls {
             let id = plugin.id.to_string();
             let listed = call.and_then(|call| call.wait::<ActionListResult>(deadline.remaining()));
+            if id == spatial_api::UrlCatalog::SOURCE_PLUGIN_ID {
+                catalog_downloads_directory = approved_downloads_directory(&plugin);
+            }
             let mut listed =
                 listed.map_or_else(|_| manifest_actions(&plugin), |result| result.actions);
             for action in &mut listed {
@@ -555,7 +560,10 @@ impl Host {
             }
             actions.extend(listed);
         }
-        Ok(ActionCatalogResponse { actions })
+        Ok(ActionCatalogResponse {
+            actions,
+            catalog_downloads_directory,
+        })
     }
 
     fn action_execute(&self, request: ActionExecuteRequest) -> Result<ActionExecuteResponse> {
@@ -614,6 +622,10 @@ impl Host {
             bail!("Action is unavailable");
         }
         let requested_job_id = crate::token()?;
+        let watch = (id == spatial_api::UrlCatalog::SOURCE_PLUGIN_ID
+            && action_id == spatial_plugin_url_catalog::ACTION_DOWNLOAD)
+            .then(|| self.supervisor.watch_action(&id, &requested_job_id))
+            .transpose()?;
         let mut result: ActionExecuteResult = self
             .supervisor
             .call(
@@ -666,6 +678,22 @@ impl Host {
                     "point_key": request.point_keys.first(), "state": state,
                 }),
                 session,
+            );
+        }
+        if let Some((watch, job)) = watch.zip(job_id.as_ref()).filter(|(_, job)| {
+            **job == qualify_job_id(&plugin, &requested_job_id)
+                && result
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.status == ActionJobStatus::Running)
+        }) {
+            self.sessions.follow_action(
+                watch,
+                request.session_id,
+                job.clone(),
+                request.action_id,
+                request.point_keys.into_iter().next(),
+                DOWNLOAD_DEADLINE,
             );
         }
         let expose_job_id = result
@@ -731,6 +759,19 @@ impl InstantDeadline {
     fn remaining(&self) -> Duration {
         self.0.saturating_duration_since(std::time::Instant::now())
     }
+}
+
+fn approved_downloads_directory(plugin: &Plugin) -> Option<String> {
+    let version = plugin.manifest.cache_version.as_deref()?;
+    let data_dir = plugin.data_dir.canonicalize().ok()?;
+    let expected = data_dir
+        .join("cache")
+        .join(format!("v{version}"))
+        .join("downloads");
+    let canonical = expected.canonicalize().ok()?;
+    (canonical == expected && canonical.is_dir() && canonical.starts_with(&data_dir))
+        .then(|| canonical.to_str().map(str::to_owned))
+        .flatten()
 }
 
 fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {

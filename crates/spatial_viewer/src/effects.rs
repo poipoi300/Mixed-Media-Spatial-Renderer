@@ -128,26 +128,38 @@ impl AllowedRoots {
         self.source_roots = roots;
     }
 
-    /// A cache or data folder the host reported. No wire message carries one
-    /// yet, so only tests add them.
-    #[cfg(test)]
-    pub(crate) fn add_host_directory(&mut self, directory: PathBuf) {
-        if !self.host_directories.contains(&directory) {
-            self.host_directories.push(directory);
-        }
+    /// Replace the download directory advertised by the connected host.
+    pub(crate) fn set_host_download_directory(&mut self, directory: Option<PathBuf>) {
+        self.host_directories = directory
+            .into_iter()
+            .filter(|path| {
+                path.is_absolute()
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|canonical| canonical == *path && canonical.is_dir())
+            })
+            .collect();
+        let directories: Vec<_> = self
+            .directories()
+            .filter_map(|root| root.canonicalize().ok())
+            .chain(self.host_directories.iter().cloned())
+            .collect();
+        self.job_results
+            .retain(|path| directories.iter().any(|root| path.starts_with(root)));
     }
 
     fn directories(&self) -> impl Iterator<Item = &PathBuf> {
-        self.download_directory
-            .iter()
-            .chain(&self.source_roots)
-            .chain(&self.host_directories)
+        self.download_directory.iter().chain(&self.source_roots)
     }
 
     /// Whether canonical `path` lies in a trusted folder or is a recorded
     /// job result.
     fn contains(&self, canonical: &Path) -> bool {
         self.job_results.contains(canonical)
+            || self
+                .host_directories
+                .iter()
+                .any(|root| canonical.starts_with(root))
             || self.directories().any(|root| {
                 std::fs::canonicalize(root).is_ok_and(|root| canonical.starts_with(root))
             })
@@ -180,8 +192,12 @@ impl AllowedRoots {
         let canonical =
             std::fs::canonicalize(raw).map_err(|_| "The result does not exist.".to_owned())?;
         if self
-            .directories()
-            .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canonical.starts_with(root)))
+            .host_directories
+            .iter()
+            .any(|root| canonical.starts_with(root))
+            || self.directories().any(|root| {
+                std::fs::canonicalize(root).is_ok_and(|root| canonical.starts_with(root))
+            })
         {
             Ok(canonical)
         } else {
@@ -624,6 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn reveal_allows_a_canonical_catalog_download_and_rejects_traversal() {
+        let temp = Scratch::new();
+        let downloads = temp.0.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let media = downloads.join("image.png");
+        std::fs::write(&media, b"image").unwrap();
+        std::fs::write(temp.0.join("secret"), b"secret").unwrap();
+
+        let mut roots = AllowedRoots::default();
+        roots.set_host_download_directory(Some(downloads.canonicalize().unwrap()));
+        assert_eq!(
+            roots.record_job_result(media.to_str().unwrap()).unwrap(),
+            media.canonicalize().unwrap()
+        );
+        assert!(roots
+            .resolve(downloads.join("../secret").to_str().unwrap())
+            .is_err());
+        roots.set_host_download_directory(None);
+        assert!(roots.resolve(media.to_str().unwrap()).is_err());
+    }
+
+    #[test]
     fn only_http_and_https_links_are_opened() {
         assert_eq!(
             validate_open_url(" https://example.com/a b ").as_deref(),
@@ -937,7 +975,7 @@ mod tests {
         assert!(engine.roots.resolve(&path.to_string_lossy()).is_err());
         engine
             .roots
-            .add_host_directory(scratch.0.join("host-cache"));
+            .set_host_download_directory(Some(scratch.0.join("host-cache")));
         assert_eq!(engine.roots.resolve(&path.to_string_lossy()), Ok(path));
     }
 

@@ -412,7 +412,7 @@ impl DownloadTracker {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = running_state(Some(0.0));
+        let state = running_state(None);
         guard.by_item.insert(
             item_key.clone(),
             DownloadRecord {
@@ -430,24 +430,48 @@ impl DownloadTracker {
         BeginDownload::Started { cancel, state }
     }
 
+    pub fn progress(
+        &self,
+        item_key: &ItemKey,
+        job_id: &str,
+        progress: f32,
+    ) -> Option<ActionJobState> {
+        if !(0.0..1.0).contains(&progress) {
+            return None;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let record = guard.by_item.get_mut(item_key)?;
+        if record.job_id.as_deref() != Some(job_id)
+            || record.state.status != ActionJobStatus::Running
+            || record
+                .state
+                .progress
+                .is_some_and(|previous| progress < previous + 0.01)
+        {
+            return None;
+        }
+        record.state.progress = Some(progress);
+        Some(record.state.clone())
+    }
+
     pub fn finish(
         &self,
         item_key: &ItemKey,
         job_id: &str,
         outcome: std::result::Result<PathBuf, String>,
         cancelled: bool,
-    ) {
+    ) -> Option<ActionJobState> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active_jobs.remove(job_id);
-        let matches_current = guard
-            .by_item
-            .get(item_key)
-            .is_some_and(|record| record.job_id.as_deref() == Some(job_id));
+        let matches_current = guard.by_item.get(item_key).is_some_and(|record| {
+            record.job_id.as_deref() == Some(job_id)
+                && record.state.status == ActionJobStatus::Running
+        });
         if !matches_current {
-            return;
+            return None;
         }
         let next_state = if cancelled {
             cancelled_state()
@@ -464,9 +488,10 @@ impl DownloadTracker {
             item_key.clone(),
             DownloadRecord {
                 job_id: Some(job_id.to_owned()),
-                state: next_state,
+                state: next_state.clone(),
             },
         );
+        Some(next_state)
     }
 
     pub fn record_completed(&self, item_key: ItemKey, saved_path: PathBuf) {

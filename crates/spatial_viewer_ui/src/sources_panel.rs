@@ -20,10 +20,10 @@ use spatial_api::{
     ControlPanel, ControlValue, ControlValues, SourceEntry, SourceSchema, SourceValidateResponse,
 };
 
-use crate::hud_style::{Chassis, TextRole};
+use crate::hud_style::{Chassis, HudIcon, HudKeyLabel, TextRole};
 use crate::menu_style::{
-    spawn_key_row, spawn_menu_text, spawn_small_key, well_row, KeyRow, MenuInk, MenuText,
-    SMALL_KEY_HEIGHT,
+    spawn_key_row, spawn_menu_text, spawn_small_key, spawn_small_key_content, well_row, KeyRow,
+    MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -39,7 +39,7 @@ pub const LOCAL_FS_PATH_KEY: &str = "path";
 /// Sources listed by name; more are counted below the list.
 pub const SOURCE_ROWS: usize = 8;
 /// Form fields the screen has room for.
-pub const SOURCE_FIELD_ROWS: usize = 8;
+pub const SOURCE_FIELD_ROWS: usize = 12;
 const ROW_CHARS: usize = 60;
 const VALUE_CHARS: usize = 36;
 
@@ -297,7 +297,15 @@ impl SourcesForm {
             return;
         };
         let current = self.effective(field);
-        if let Some(next) = stepped(field, &current, step) {
+        let presets = self
+            .selected_schema()
+            .and_then(|schema| schema.numeric_presets.get(&field.id));
+        let next = presets
+            .zip(current.as_number())
+            .and_then(|(presets, current)| preset_step(presets, current, step))
+            .map(ControlValue::Number)
+            .or_else(|| stepped(field, &current, step));
+        if let Some(next) = next {
             self.set_draft(field, next);
         }
     }
@@ -312,6 +320,18 @@ impl SourcesForm {
             return;
         };
         self.set_draft(field, ControlValue::Text(text));
+    }
+
+    fn submit_text_field(&mut self, index: usize, text: String) {
+        let submit = self.visible_fields().get(index).is_some_and(|field| {
+            self.selected_schema().is_some_and(|schema| schema.widgets.iter().any(|widget| {
+                matches!(widget, spatial_api::ControlWidget::Text { id, submit_on_enter: true, .. } if id == &field.id)
+            }))
+        });
+        self.set_text_field(index, text);
+        if submit {
+            self.begin_add();
+        }
     }
 
     /// The draft's non-empty text fields, as they stand while being typed.
@@ -478,6 +498,43 @@ pub fn describe_source(entry: &SourceEntry, schema: Option<&SourceSchema>) -> St
 // Screen
 // ---------------------------------------------------------------------------
 
+fn preset_step(presets: &[f64], current: f64, step: Step) -> Option<f64> {
+    match step {
+        Step::Lower => presets
+            .iter()
+            .rev()
+            .find(|&&value| value < current)
+            .or(presets.first()),
+        Step::Higher => presets
+            .iter()
+            .find(|&&value| value > current)
+            .or(presets.last()),
+    }
+    .copied()
+}
+
+fn chevron(step: Step) -> (ImageNode, Node) {
+    let icon = match step {
+        Step::Lower => HudIcon::ChevronLeft,
+        Step::Higher => HudIcon::ChevronRight,
+    };
+    (
+        ImageNode::new(icon.handle()),
+        Node {
+            width: Val::Px(16.0),
+            height: Val::Px(16.0),
+            ..default()
+        },
+    )
+}
+
+#[derive(Component)]
+#[doc(hidden)]
+pub struct SourceStepGlyph {
+    index: usize,
+    choice: bool,
+}
+
 /// The sources tray: the list, and the keys that add a folder or clear.
 pub(crate) fn spawn_source_list(parent: &mut ChildSpawnerCommands) {
     for row_index in 0..SOURCE_ROWS {
@@ -537,12 +594,13 @@ pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
                 ..default()
             })
             .with_children(|keys| {
-                spawn_small_key(
-                    keys,
-                    ViewerUiButton::SourceTypeStep(Step::Lower),
-                    "\u{2212}",
-                );
-                spawn_small_key(keys, ViewerUiButton::SourceTypeStep(Step::Higher), "+");
+                for step in [Step::Lower, Step::Higher] {
+                    spawn_small_key_content(
+                        keys,
+                        ViewerUiButton::SourceTypeStep(step),
+                        chevron(step),
+                    );
+                }
             });
         });
     spawn_menu_text(parent, ViewerUiText::SourceTypeDetail, MenuInk::MUTED);
@@ -606,16 +664,31 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
                         ViewerUiText::SourceFieldValue(field_index),
                     ));
-                spawn_small_key(
-                    controls,
-                    ViewerUiButton::SourceFieldStep(field_index, Step::Lower),
-                    "\u{2212}",
-                );
-                spawn_small_key(
-                    controls,
-                    ViewerUiButton::SourceFieldStep(field_index, Step::Higher),
-                    "+",
-                );
+                for (step, label) in [(Step::Lower, "−"), (Step::Higher, "+")] {
+                    spawn_small_key_content(
+                        controls,
+                        ViewerUiButton::SourceFieldStep(field_index, step),
+                        Children::spawn((
+                            Spawn((
+                                chevron(step),
+                                HudKeyLabel,
+                                SourceStepGlyph {
+                                    index: field_index,
+                                    choice: true,
+                                },
+                            )),
+                            Spawn((
+                                Text::new(label),
+                                Node::default(),
+                                HudKeyLabel,
+                                SourceStepGlyph {
+                                    index: field_index,
+                                    choice: false,
+                                },
+                            )),
+                        )),
+                    );
+                }
             });
         });
 }
@@ -668,6 +741,7 @@ pub fn apply_source_typing(
     text_entry: Res<TextEntry>,
     mut form: ResMut<SourcesForm>,
     mut start_menu: ResMut<StartMenuState>,
+    mut glyphs: Query<(&SourceStepGlyph, &mut Node)>,
 ) {
     if let (Some(index), Some(typed)) = (
         form.editing_field,
@@ -677,6 +751,16 @@ pub fn apply_source_typing(
             form.set_text_field(index, typed.to_owned());
         }
     }
+    let visible = form.visible_fields();
+    for (glyph, mut node) in &mut glyphs {
+        let choice = visible
+            .get(glyph.index)
+            .is_some_and(|field| matches!(field.kind, FieldKind::Choice(_)));
+        let display = display_if(choice == glyph.choice);
+        if node.display != display {
+            node.display = display;
+        }
+    }
     for entry in form.take_accepted() {
         if !start_menu.add_source(entry) {
             form.status = "That source is already listed.".to_owned();
@@ -684,11 +768,11 @@ pub fn apply_source_typing(
     }
 }
 
-/// An Enter in a field ends its edit.
+/// Enter commits the field and submits when the schema requests it.
 pub(crate) fn finish_source_edit(form: &mut SourcesForm, text_entry: &mut TextEntry) {
     if let Some(typed) = text_entry.take_submitted(TextEntryTarget::SourceField) {
         if let Some(index) = form.editing_field.take() {
-            form.set_text_field(index, typed);
+            form.submit_text_field(index, typed);
         }
     }
 }
@@ -836,6 +920,7 @@ mod tests {
                     },
                 ),
             ]),
+            numeric_presets: Default::default(),
             uses_browser_cookies: false,
         }
     }
@@ -848,6 +933,7 @@ mod tests {
             description: String::new(),
             widgets: vec![text_widget("path", "Folder", "")],
             visible_when: BTreeMap::new(),
+            numeric_presets: Default::default(),
             uses_browser_cookies: false,
         }
     }
@@ -866,6 +952,86 @@ mod tests {
             .into_iter()
             .map(|field| field.id)
             .collect()
+    }
+
+    #[test]
+    fn numbered_url_form_renders_all_fields_and_uses_embedded_type_arrows() {
+        let mut schema = url_schema();
+        schema.widgets.extend([
+            number_widget("page_step", "Page step", 1.0),
+            number_widget("max_items", "Max items", 10.0),
+            text_widget("quality", "Video quality", "720"),
+            text_widget("save", "Save videos to disk", ""),
+            text_widget("scroll", "Pages load more when scrolled", ""),
+            text_widget("cookies", "Browser cookies", ""),
+        ]);
+        let mut form = ready_form();
+        form.show_schemas(vec![schema]);
+        form.set_text_field(0, "example.com/*".into());
+        assert_eq!(form.visible_fields().len(), 10);
+
+        let mut app = App::new();
+        app.add_systems(Startup, |mut commands: Commands| {
+            commands
+                .spawn(Node::default())
+                .with_children(spawn_source_form);
+        });
+        app.update();
+        let world = app.world_mut();
+        let start = StartMenuState::default();
+        let mut rows = world.query::<&ViewerUiPanel>();
+        let visible = rows
+            .iter(world)
+            .filter(|&&panel| {
+                source_form_panel_display(panel, &start, &form) == Some(Display::Flex)
+            })
+            .count();
+        assert_eq!(visible, 10);
+
+        let mut buttons = world.query::<(&ViewerUiButton, &Children)>();
+        let icons: Vec<_> = buttons
+            .iter(world)
+            .filter_map(|(button, children)| {
+                let ViewerUiButton::SourceTypeStep(step) = button else {
+                    return None;
+                };
+                let image = world.get::<ImageNode>(children[0]).unwrap();
+                Some((*step, image.image.clone()))
+            })
+            .collect();
+        assert_eq!(icons.len(), 2);
+        assert!(icons.contains(&(Step::Lower, HudIcon::ChevronLeft.handle())));
+        assert!(icons.contains(&(Step::Higher, HudIcon::ChevronRight.handle())));
+    }
+
+    #[test]
+    fn enter_submits_the_current_visible_fields_and_numeric_steps_follow_presets() {
+        let mut schema = url_schema();
+        schema.widgets[0] = serde_json::from_value(serde_json::json!({
+            "kind": "text", "id": "url", "label": "URL", "value": "", "submit_on_enter": true,
+        }))
+        .unwrap();
+        schema
+            .numeric_presets
+            .insert("page_limit".into(), vec![1., 5., 10., 20., 50.]);
+        let mut form = ready_form();
+        form.show_schemas(vec![schema]);
+        form.set_text_field(0, "example.com/gallery/*".to_owned());
+        let index = visible_ids(&form)
+            .iter()
+            .position(|id| id == "page_limit")
+            .unwrap();
+        let before = form.values()["page_limit"].as_number().unwrap();
+        form.step_field(index, Step::Higher);
+        let expected = preset_step(&[1., 5., 10., 20., 50.], before, Step::Higher).unwrap();
+        assert_eq!(form.values()["page_limit"].as_number(), Some(expected));
+        form.submit_text_field(0, "example.com/gallery/*".to_owned());
+        let requests = form.take_requests();
+        let [SourcesRequest::Validate { config, .. }] = requests.as_slice() else {
+            panic!("Enter should submit validation");
+        };
+        assert_eq!(config["url"].as_text(), "example.com/gallery/*");
+        assert_eq!(config["page_limit"].as_number(), Some(expected));
     }
 
     #[test]

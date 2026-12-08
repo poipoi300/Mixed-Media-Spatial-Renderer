@@ -66,6 +66,56 @@ struct SavedArrangement {
 }
 
 impl SavedArrangement {
+    fn translate_group_keys(&mut self, axes: &[Option<String>; 3]) {
+        let axes = axes
+            .each_ref()
+            .map(|axis| axis.as_deref().unwrap_or("none"));
+        let translate = |key: &mut String| {
+            let parts: Vec<_> = key.split('\x1f').collect();
+            let Ok(parts) = <[_; 3]>::try_from(parts) else {
+                return;
+            };
+            let labels = std::array::from_fn::<_, 3, _>(|index| {
+                parts[index].strip_prefix('=').filter(|label| {
+                    axes[index] != "none"
+                        && !(axes[index] == "std.media_length_bucket"
+                            && matches!(*label, "no length" | "(no length)"))
+                })
+            });
+            *key = serde_json::to_string(&(axes, labels)).expect("group key encodes");
+        };
+        let folder_key = |key: &mut SavedFolderKey| {
+            if let SavedFolderKey::Group(key) = key {
+                translate(key);
+            }
+        };
+        let placement = |placement: &mut SavedPlacement| {
+            if let SavedPlacement::InFolder { folder, .. } = placement {
+                folder_key(folder);
+            }
+        };
+        for item in self
+            .images
+            .values_mut()
+            .chain(self.keyed_images.values_mut())
+        {
+            placement(item);
+        }
+        for (key, item) in &mut self.folders {
+            folder_key(key);
+            placement(item);
+        }
+        for key in &mut self.deleted_groups {
+            translate(key);
+        }
+        for (key, _) in &mut self.names {
+            folder_key(key);
+        }
+        for (key, _) in &mut self.tag_overrides {
+            folder_key(key);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.images.is_empty()
             && self.keyed_images.is_empty()
@@ -279,23 +329,64 @@ pub(crate) struct LegacyAxesProbe {
     pub indices: [Option<i64>; 3],
 }
 
+fn legacy_axis_index(value: &ControlValue) -> Option<i64> {
+    match value {
+        ControlValue::Number(index) if index.fract() == 0.0 && *index >= 0.0 => Some(*index as i64),
+        ControlValue::Text(index) => index.trim().parse().ok().filter(|index| *index >= 0),
+        _ => None,
+    }
+}
+
+fn dimensions_view_axes(view: &str) -> Option<[Option<String>; 3]> {
+    let (_, layout, values) =
+        serde_json::from_str::<(Vec<(String, ControlValues)>, String, ControlValues)>(view).ok()?;
+    (layout.rsplit("::").next() == Some("dimensions")).then(|| {
+        AXIS_CONTROL_IDS.map(|axis| {
+            let suffix = format!("::{axis}");
+            values
+                .iter()
+                .find(|(id, _)| *id == axis || id.ends_with(&suffix))
+                .map(|(_, value)| value.as_text())
+        })
+    })
+}
+
+fn legacy_url_sources(catalogs: &[UrlCatalog]) -> Vec<UrlCatalog> {
+    let mut catalogs = catalogs.to_vec();
+    for catalog in &mut catalogs {
+        catalog.page_step = catalog.page_step.filter(|step| *step != 1);
+        catalog.max_items = catalog.max_items.filter(|limit| *limit != 0);
+        catalog.cookies_from_browser = catalog
+            .cookies_from_browser
+            .take()
+            .filter(|browser| !browser.eq_ignore_ascii_case("default"));
+    }
+    catalogs.sort_by_cached_key(|catalog| serde_json::to_string(catalog).expect("catalog encodes"));
+    catalogs
+}
+
 /// `input` with its three axis controls set to `axes`, where there is one.
 fn with_axes(input: &ViewKeyInput, axes: &[Option<String>; 3]) -> ViewKeyInput {
     let mut input = input.clone();
     for (axis, wanted) in AXIS_CONTROL_IDS.iter().zip(axes) {
-        let Some(wanted) = wanted else {
-            continue;
-        };
         let suffix = format!("::{axis}");
         let id = input
             .view_values
             .keys()
             .find(|id| *id == axis || id.ends_with(&suffix))
-            .cloned()
-            .unwrap_or_else(|| (*axis).to_owned());
-        input
-            .view_values
-            .insert(id, ControlValue::Text(wanted.clone()));
+            .cloned();
+        if let Some(wanted) = wanted {
+            let id = id.unwrap_or_else(|| (*axis).to_owned());
+            input
+                .view_values
+                .insert(id, ControlValue::Text(wanted.clone()));
+        } else if let Some(id) =
+            id.filter(|_| input.layout_id.rsplit("::").next() == Some("dimensions"))
+        {
+            input
+                .view_values
+                .insert(id, ControlValue::Text("none".into()));
+        }
     }
     input
 }
@@ -694,7 +785,21 @@ impl ArrangementStore {
         let found = self.find_legacy_key(legacy, ids);
         let outcome = match found {
             Some((key, outcome)) => {
-                if let Some(saved) = self.views.get(&key).cloned() {
+                if let Some(mut saved) = self.views.get(&key).cloned() {
+                    let needs_axis_lookup = decode_legacy_key(&key).is_some_and(|decoded| {
+                        LEGACY_AXIS_IDS.iter().any(|axis| {
+                            decoded
+                                .values
+                                .get(*axis)
+                                .and_then(legacy_axis_index)
+                                .is_some()
+                        })
+                    });
+                    if let Some(axes) = dimensions_view_axes(view)
+                        .filter(|_| outcome == MigrationOutcome::Migrated || !needs_axis_lookup)
+                    {
+                        saved.translate_group_keys(&axes);
+                    }
                     self.views.insert(view.to_owned(), saved);
                 }
                 if let Some(camera) = self.cameras.get(&key).copied() {
@@ -770,8 +875,7 @@ impl ArrangementStore {
     fn same_source_keys(&self, legacy: &LegacyViewSources) -> Vec<&String> {
         let mut roots = legacy.roots.clone();
         roots.sort();
-        let mut url_catalogs = legacy.url_catalogs.clone();
-        url_catalogs.sort_by(|left, right| left.url.cmp(&right.url));
+        let url_catalogs = legacy_url_sources(&legacy.url_catalogs);
         self.views
             .keys()
             .chain(self.cameras.keys())
@@ -779,9 +883,8 @@ impl ArrangementStore {
                 decode_legacy_key(stored).is_some_and(|decoded| {
                     let mut stored_roots = decoded.roots;
                     stored_roots.sort();
-                    let mut stored_urls = decoded.url_catalogs;
-                    stored_urls.sort_by(|left, right| left.url.cmp(&right.url));
-                    stored_roots == roots && stored_urls == url_catalogs
+                    stored_roots == roots
+                        && legacy_url_sources(&decoded.url_catalogs) == url_catalogs
                 })
             })
             .collect()
@@ -810,12 +913,7 @@ impl ArrangementStore {
             .into_iter()
             .filter_map(|key| {
                 let values = decode_legacy_key(key)?.values;
-                let indices = LEGACY_AXIS_IDS.map(|id| match values.get(id) {
-                    Some(ControlValue::Number(index)) if index.fract() == 0.0 => {
-                        Some(*index as i64)
-                    }
-                    _ => None,
-                });
+                let indices = LEGACY_AXIS_IDS.map(|id| values.get(id).and_then(legacy_axis_index));
                 indices
                     .iter()
                     .any(Option::is_some)
@@ -864,7 +962,10 @@ impl ArrangementStore {
             return None;
         }
         match saved {
-            Some(saved) => {
+            Some(mut saved) => {
+                if input.layout_id.rsplit("::").next() == Some("dimensions") {
+                    saved.translate_group_keys(axes);
+                }
                 self.views.insert(target.clone(), saved);
             }
             None => {
@@ -1759,6 +1860,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_group_keys_migrate_in_all_folder_references() {
+        let key = "=The gallery\x1f#-1\x1f";
+        let old = SavedFolderKey::Group(key.into());
+        let placement = SavedPlacement::InFolder {
+            folder: old.clone(),
+            offset: [1., 2., 3.],
+        };
+        let saved = SavedArrangement {
+            images: BTreeMap::from([("image.png".into(), placement.clone())]),
+            keyed_images: BTreeMap::from([("item".into(), placement.clone())]),
+            folders: vec![(old.clone(), placement)],
+            deleted_groups: vec![key.into()],
+            names: vec![(old.clone(), "Renamed".into())],
+            tag_overrides: vec![(old, true)],
+            ..Default::default()
+        };
+        let mut store = store_with([("legacy".into(), saved.clone())], []);
+        let input = view_input("dimensions::dimensions");
+        let probe = LegacyAxesProbe {
+            legacy_key: "legacy".into(),
+            indices: [Some(2), Some(3), None],
+        };
+        let axes = [Some("web.catalog".into()), Some("web.page".into()), None];
+        let target = store
+            .migrate_legacy_axes(&input, &probe, &axes, false)
+            .unwrap();
+        let mapped = &store.views[&target];
+        let expected = serde_json::json!([
+            ["web.catalog", "web.page", "none"],
+            ["The gallery", null, null]
+        ])
+        .to_string();
+        let encoded = SavedFolderKey::Group(expected.clone());
+        assert_eq!(mapped.deleted_groups, [expected]);
+        assert_eq!(mapped.folders[0].0, encoded);
+        assert_eq!(mapped.names[0].0, encoded);
+        assert_eq!(mapped.tag_overrides[0].0, encoded);
+        for placement in [
+            &mapped.images["image.png"],
+            &mapped.keyed_images["item"],
+            &mapped.folders[0].1,
+        ] {
+            assert!(
+                matches!(placement, SavedPlacement::InFolder { folder, .. } if *folder == encoded)
+            );
+        }
+        assert_eq!(store.views["legacy"], saved);
+    }
+
+    #[test]
     fn a_late_axis_answer_replaces_a_partial_copy_only_while_it_reads_as_copied() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Meanwhile {
@@ -1771,7 +1922,7 @@ mod tests {
         let numbered = ArrangementStore::view_key(
             &legacy.roots,
             &[],
-            &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
+            &ControlValues::from([("x".to_owned(), ControlValue::Text("0".into()))]),
         );
         // A fuller older entry, which the view is first given as the best
         // guess for these sources.

@@ -571,6 +571,7 @@ pub fn style_key_labels(
     parents: Query<&ChildOf>,
     keys: Query<(Ref<HudKey>, Ref<HudInteraction>)>,
     mut labels: Query<(Entity, Ref<HudKeyLabel>, &mut TextFont, &mut TextColor)>,
+    mut icons: Query<(Entity, Ref<HudKeyLabel>, &mut ImageNode)>,
 ) {
     for (entity, label, mut font, mut color) in &mut labels {
         let Some((key, state)) = parents
@@ -586,6 +587,17 @@ pub fn style_key_labels(
         }
         font.set_if_neq(fonts.text_font(&theme, TextRole::Control));
         color.set_if_neq(TextColor(ui_color(key.ink(&theme, *state))));
+    }
+    for (entity, label, mut image) in &mut icons {
+        let Some((key, state)) = parents
+            .iter_ancestors(entity)
+            .find_map(|ancestor| keys.get(ancestor).ok())
+        else {
+            continue;
+        };
+        if theme.is_changed() || label.is_added() || key.is_changed() || state.is_changed() {
+            image.color = ui_color(key.ink(&theme, *state));
+        }
     }
 }
 

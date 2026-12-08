@@ -13,7 +13,7 @@ use serde_json::Value;
 use spatial_api::{MediaInput, MediaStream};
 
 use crate::cookies::BrowserCookies;
-use crate::StreamSource;
+use crate::{DownloadProgress, StreamSource};
 
 /// A playlist (a channel, a feed) contributes at most this many videos per
 /// page, so one link cannot pull in a whole site.
@@ -105,6 +105,44 @@ struct RunOutput {
     errors: Vec<String>,
 }
 
+const PROGRESS_PREFIX: &str = "spatial-download ";
+
+struct ProcessControl<'a> {
+    cancelled: &'a dyn Fn() -> bool,
+    progress: Option<DownloadProgress>,
+}
+
+fn read_progress(line: &str) -> Option<f32> {
+    let mut fields = line.strip_prefix(PROGRESS_PREFIX)?.split_ascii_whitespace();
+    let downloaded = fields.next()?.parse::<f64>().ok()?;
+    let total = fields
+        .filter_map(|field| field.parse::<f64>().ok())
+        .find(|total| total.is_finite() && *total > 0.0)?;
+    let fraction = downloaded / total;
+    (fraction > 0.0 && fraction < 1.0).then_some(fraction as f32)
+}
+
+fn read_output(
+    pipe: impl std::io::Read,
+    progress: Option<DownloadProgress>,
+    retain: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    BufReader::new(pipe)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|line| {
+            if line.starts_with(PROGRESS_PREFIX) {
+                if let Some((notify, fraction)) = progress.as_ref().zip(read_progress(line)) {
+                    notify(fraction);
+                }
+                false
+            } else {
+                retain(line)
+            }
+        })
+        .collect()
+}
+
 impl YtDlp<'_> {
     fn command(&self) -> Command {
         let mut command = Command::new(self.executable);
@@ -129,7 +167,7 @@ impl YtDlp<'_> {
         &self,
         mut command: Command,
         url: &str,
-        cancelled: &dyn Fn() -> bool,
+        control: ProcessControl<'_>,
     ) -> Result<Option<RunOutput>, String> {
         // `--` keeps an address a page made up from reading as an option.
         command
@@ -143,21 +181,13 @@ impl YtDlp<'_> {
             .map_err(|error| format!("Could not run yt-dlp: {error}"))?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let printed = thread::spawn(move || {
-            BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-                .collect::<Vec<_>>()
-        });
+        let progress = control.progress.clone();
+        let printed = thread::spawn(move || read_output(stdout, progress, |_| true));
         let errors = thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
-                .filter(|line| line.starts_with("ERROR:"))
-                .collect::<Vec<_>>()
+            read_output(stderr, control.progress, |line| line.starts_with("ERROR:"))
         });
         let status = loop {
-            if cancelled() {
+            if (control.cancelled)() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(None);
@@ -207,7 +237,7 @@ impl YtDlp<'_> {
         output_template: &str,
         max_video_height: Option<u32>,
         configure: impl FnOnce(&mut Command),
-        cancelled: &dyn Fn() -> bool,
+        control: ProcessControl<'_>,
     ) -> Result<Option<SavedFiles>, String> {
         let mut command = self.command();
         command
@@ -230,7 +260,13 @@ impl YtDlp<'_> {
             .arg("--format")
             .arg(format_selector(max_video_height, false));
         configure(&mut command);
-        let Some(output) = self.run(command, url, cancelled)? else {
+        if control.progress.is_some() {
+            command.args([
+                "--progress", "--progress-delta", "0.75", "--progress-template",
+                "download:spatial-download %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
+            ]);
+        }
+        let Some(output) = self.run(command, url, control)? else {
             return Ok(None);
         };
         let files = output
@@ -259,7 +295,10 @@ impl YtDlp<'_> {
             CACHE_OUTPUT_TEMPLATE,
             max_video_height,
             |command| Self::add_target(command, target),
-            cancelled,
+            ProcessControl {
+                cancelled,
+                progress: None,
+            },
         );
         match run {
             Ok(Some(SavedFiles { files, error })) => VideoOutcome {
@@ -284,6 +323,7 @@ impl YtDlp<'_> {
         source: &StreamSource,
         directory: &Path,
         cancelled: &dyn Fn() -> bool,
+        progress: Option<DownloadProgress>,
     ) -> Result<PathBuf, String> {
         let run = self.save_url(
             &source.url,
@@ -296,7 +336,10 @@ impl YtDlp<'_> {
                     command.arg("--referer").arg(referrer);
                 }
             },
-            cancelled,
+            ProcessControl {
+                cancelled,
+                progress,
+            },
         )?;
         match run {
             None => Err("The download was cancelled.".to_owned()),
@@ -333,7 +376,14 @@ impl YtDlp<'_> {
             .arg("--format")
             .arg(format_selector(max_video_height, true));
         Self::add_target(&mut command, target);
-        let output = match self.run(command, target.url.as_str(), cancelled) {
+        let output = match self.run(
+            command,
+            target.url.as_str(),
+            ProcessControl {
+                cancelled,
+                progress: None,
+            },
+        ) {
             Ok(Some(output)) => output,
             Ok(None) => return VideoOutcome::default(),
             Err(error) => {
@@ -424,7 +474,14 @@ impl YtDlp<'_> {
             command.arg("--referer").arg(referrer);
         }
         let output = self
-            .run(command, &source.url, &|| false)?
+            .run(
+                command,
+                &source.url,
+                ProcessControl {
+                    cancelled: &|| false,
+                    progress: None,
+                },
+            )?
             .expect("an uncancellable run finishes");
         let info = output
             .lines
@@ -525,5 +582,19 @@ mod tests {
         ));
         assert!(streaming.contains("/b[height<=1080][protocol!*=dash]/"));
         assert!(streaming.ends_with("/b"));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_uses_byte_total_or_estimate_and_waits_for_completion() {
+        assert_eq!(read_progress("spatial-download 32 64 100"), Some(0.5));
+        assert_eq!(read_progress("spatial-download 32 NA 128"), Some(0.25));
+        assert_eq!(read_progress("spatial-download 32 NA NA"), None);
+        assert_eq!(read_progress("spatial-download 64 64 100"), None);
+        assert_eq!(read_progress("/tmp/download.mp4"), None);
     }
 }

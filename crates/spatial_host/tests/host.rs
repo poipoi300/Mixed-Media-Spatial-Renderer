@@ -729,9 +729,45 @@ mod live_plugin {
                     reply(&mut socket, &request, Value::Null);
                 }
                 PLUGIN_HEALTH => reply(&mut socket, &request, json!({"ok":true})),
+                SOURCE_VALIDATE if alias == "plot" => {
+                    let config = &request.params["config"];
+                    let path = config["path"].as_str().unwrap_or_default();
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({
+                            "valid": Path::new(path).is_file(),
+                            "normalized": config,
+                        }),
+                    );
+                }
                 SOURCE_INGEST => {
                     let params: SourceIngestParams =
                         serde_json::from_value(request.params.clone()).unwrap();
+                    if alias == "plot" {
+                        let config = &params.entries[0].config;
+                        let items: Vec<_> = ["path", "outside"]
+                            .into_iter()
+                            .map(|key| {
+                                let path = config[key].as_text();
+                                json!({
+                                    "item_key": format!("plot:{key}"), "primary_kind": "image",
+                                    "face_label": key,
+                                    "representations": [{"role": "primary", "mime": "image/png",
+                                        "access": {"kind": "file_path", "path": path}}],
+                                })
+                            })
+                            .collect();
+                        notification(
+                            &mut socket,
+                            SOURCE_ITEMS,
+                            json!({
+                                "ingest_id": params.ingest_id, "seq": 0, "items": items, "complete": true,
+                            }),
+                        );
+                        reply(&mut socket, &request, Value::Null);
+                        continue;
+                    }
                     let mode = params.entries[0]
                         .config
                         .get("test_mode")
@@ -790,6 +826,16 @@ mod live_plugin {
                         request.params["handle"].as_str().unwrap()
                     )}}),
                 ),
+                ACTION_LIST if alias == "url-catalog" => {
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"actions": [{
+                            "id": "download", "plugin_id": "builtin:url-catalog", "label": "Download",
+                            "dynamic_state": true, "effects": ["set_action_state"]
+                        }]}),
+                    );
+                }
                 ACTION_LIST => {
                     let disabled = data.join("list-disabled").exists();
                     let label = if disabled {
@@ -806,6 +852,9 @@ mod live_plugin {
                             "effects": ["set_action_state"]
                         }]}),
                     );
+                }
+                ACTION_STATE if alias == "url-catalog" => {
+                    reply(&mut socket, &request, json!({"actions": []}));
                 }
                 ACTION_STATE => {
                     let state = fs::read_to_string(data.join("action-state")).unwrap();
@@ -833,6 +882,35 @@ mod live_plugin {
                             "disabled": disabled, "job_state": {"status": state}
                         }]}),
                     );
+                }
+                ACTION_EXECUTE if alias == "url-catalog" => {
+                    let job = &request.params["job_id"];
+                    notification(
+                        &mut socket,
+                        ACTION_UPDATE,
+                        json!({
+                            "job_id": job, "state": {"status": "running", "progress": 0.42}
+                        }),
+                    );
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"effects": [{
+                            "kind": "set_action_state", "job_id": job, "state": {"status": "running"}
+                        }]}),
+                    );
+                }
+                ACTION_CANCEL if alias == "url-catalog" => {
+                    let terminal = fs::read_to_string(data.join("terminal")).unwrap();
+                    notification(
+                        &mut socket,
+                        ACTION_UPDATE,
+                        json!({
+                            "job_id": request.params["job_id"],
+                            "state": {"status": terminal}
+                        }),
+                    );
+                    reply(&mut socket, &request, Value::Null);
                 }
                 ACTION_EXECUTE => {
                     let job_file = data.join("job");
@@ -878,6 +956,24 @@ mod live_plugin {
                     );
                 }
                 LAYOUT_PROJECT => layout(&mut socket, &request, &data),
+                ENRICH_BATCH if alias == "probe-reader" => {
+                    let params: EnrichBatchParams =
+                        serde_json::from_value(request.params.clone()).unwrap();
+                    let mut results = Vec::new();
+                    for item in params.items {
+                        let read = read_callback(&mut socket, item.item_id, 0);
+                        let observed =
+                            json!({ "read": read.get("bytes").is_some(), "facets": item.facets });
+                        fs::write(
+                            data.join(item.item_key.as_str().replace(':', "-")),
+                            observed.to_string(),
+                        )
+                        .unwrap();
+                        results.push(json!({"item_id": item.item_id, "gen": item.gen,
+                            "request_id": params.request_id, "attributes": {"checked": true}}));
+                    }
+                    reply(&mut socket, &request, json!({"results": results}));
+                }
                 ENRICH_BATCH if alias == "reader" => {
                     let params = &request.params;
                     let requested = params["request_id"].as_u64().unwrap();
@@ -907,6 +1003,200 @@ mod live_plugin {
                 }
                 _ => reply(&mut socket, &request, Value::Null),
             }
+        }
+    }
+
+    #[test]
+    fn standalone_validated_source_grants_probe_and_enrichment_reads() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let state = root.join("state");
+        let plugins = root.join("plugins");
+        let images = root.join("standalone");
+        fs::create_dir(&images).unwrap();
+        let media = images.join("sample.png");
+        let outside = root.join("outside.png");
+        // A PNG header is enough for dimensions, with no external image fixture.
+        let header = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 32, 0,
+            0, 0, 24, 8, 2, 0, 0, 0,
+        ];
+        fs::write(&media, header).unwrap();
+        fs::write(&outside, header).unwrap();
+        manifest(&plugins, "plot", "[[sources]]\nid = 'plot'\nlabel = 'Plot'");
+        manifest(
+            &plugins,
+            "probe-reader",
+            r#"
+[[enrichers]]
+id = "read"
+provides = ["checked"]
+[[enrichers.accepts]]
+role = "primary"
+mime = ["image/png"]
+"#,
+        );
+        executable(&plugins, "plot");
+        executable(&plugins, "probe-reader");
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = projection().with_sources(vec![spatial_api::SourceEntry {
+            plugin_id: "builtin:plot".into(),
+            entry_id: "standalone".into(),
+            config: [
+                (
+                    "path".into(),
+                    spatial_api::ControlValue::Text(media.to_string_lossy().into_owned()),
+                ),
+                (
+                    "outside".into(),
+                    spatial_api::ControlValue::Text(outside.to_string_lossy().into_owned()),
+                ),
+            ]
+            .into(),
+        }]);
+        let projection = harness.api.projection(&request).unwrap().projection;
+        let inside = projection
+            .points
+            .iter()
+            .find(|point| point.point_key.as_deref() == Some("plot:path"))
+            .unwrap();
+        assert_eq!((inside.width, inside.height), (Some(32), Some(24)));
+        let outside = projection
+            .points
+            .iter()
+            .find(|point| point.point_key.as_deref() == Some("plot:outside"))
+            .unwrap();
+        assert_eq!((outside.width, outside.height), (None, None));
+
+        let readings = fs::read_dir(state.join("plugins"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .find(|entry| entry.path().join("plot-path").is_file())
+            .unwrap()
+            .path();
+        let read = |file| {
+            serde_json::from_slice::<Value>(&fs::read(readings.join(file)).unwrap()).unwrap()
+        };
+        let inside = read("plot-path");
+        assert_eq!(inside["read"], true);
+        assert!(inside["facets"]["std.created_at"].is_number(), "{inside}");
+        assert_eq!(read("plot-outside")["read"], false);
+    }
+
+    #[test]
+    fn download_running_progress_and_terminal_states_reach_the_session_stream() {
+        for (terminal, expected) in [
+            ("completed", ActionJobStatus::Completed),
+            ("failed", ActionJobStatus::Failed),
+            ("cancelled", ActionJobStatus::Cancelled),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let state = scratch.path().join("state");
+            let plugins = scratch.path().join("plugins");
+            manifest(
+                &plugins,
+                "url-catalog",
+                r#"cache_version = "1"
+[[sources]]
+id = "url-catalog"
+label = "Web URL"
+[[actions]]
+id = "download"
+label = "Download"
+dynamic_state = true
+effects = ["set_action_state"]
+"#,
+            );
+            executable(&plugins, "url-catalog");
+            let harness = Harness::new(&state, Some(&plugins));
+            let request = projection()
+                .with_sources(vec![
+                    spatial_api::UrlCatalog::new("https://example.test").to_source_entry()
+                ]);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut session = None;
+            let mut job = None;
+            let mut updates = Vec::new();
+            harness
+                .api
+                .stream_catalog(&request, |event| {
+                    let points = match event {
+                        CatalogStreamEvent::Snapshot {
+                            session_id,
+                            projection,
+                            ..
+                        } => {
+                            session = session_id;
+                            projection.points
+                        }
+                        CatalogStreamEvent::Delta { upserts, .. } => upserts,
+                        CatalogStreamEvent::ActionState {
+                            job_id,
+                            action_id,
+                            point_key,
+                            state: update,
+                        } => {
+                            assert_eq!(Some(&job_id), job.as_ref());
+                            assert_eq!(action_id, "url-catalog::download");
+                            assert!(point_key.is_some());
+                            updates.push((update.status, update.progress));
+                            if update.status != ActionJobStatus::Running {
+                                return false;
+                            }
+                            if update.progress.is_some() {
+                                harness.api.cancel_action(&job_id).unwrap();
+                            }
+                            Vec::new()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if job.is_none() {
+                        if let Some(point_key) =
+                            points.into_iter().find_map(|point| point.point_key)
+                        {
+                            let data = fs::read_dir(state.join("plugins"))
+                                .unwrap()
+                                .next()
+                                .unwrap()
+                                .unwrap()
+                                .path();
+                            fs::write(data.join("terminal"), terminal).unwrap();
+                            let downloads = data.join("cache/v1/downloads");
+                            fs::create_dir_all(&downloads).unwrap();
+                            assert_eq!(
+                                harness
+                                    .api
+                                    .action_catalog()
+                                    .unwrap()
+                                    .catalog_downloads_directory
+                                    .as_deref(),
+                                downloads.canonicalize().unwrap().to_str(),
+                            );
+                            job = harness
+                                .api
+                                .execute_action(&ActionExecuteRequest {
+                                    session_id: session.clone(),
+                                    action_id: "url-catalog::download".into(),
+                                    point_keys: vec![point_key],
+                                    current_entries: Vec::new(),
+                                    download_directory: None,
+                                    value: None,
+                                })
+                                .unwrap()
+                                .job_id;
+                        }
+                    }
+                    Instant::now() < deadline
+                })
+                .unwrap();
+            assert_eq!(
+                updates,
+                [
+                    (ActionJobStatus::Running, None),
+                    (ActionJobStatus::Running, Some(0.42)),
+                    (expected, None),
+                ]
+            );
         }
     }
 
@@ -2335,6 +2625,7 @@ id = "editor"
                             mime: "text/plain".into(),
                             stamp: None,
                             roots: Arc::new(vec![root.canonicalize().unwrap()]),
+                            source_roots: None,
                         }],
                         ..Default::default()
                     },

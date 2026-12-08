@@ -470,6 +470,10 @@ pub fn source_schema(plugin_id: &str, alias: &str) -> SourceSchema {
             },
         ],
         visible_when,
+        numeric_presets: BTreeMap::from([
+            ("page_end".into(), vec![0., 1., 2., 3., 5., 10., 20., 50., 100., 200., 500., 1000.]),
+            ("max_items".into(), vec![0., 10., 20., 50., 100., 200., 500., 1000., 2000., 5000., 10000.]),
+        ]),
         uses_browser_cookies: true,
     }
 }
@@ -649,6 +653,22 @@ fn normalize_and_parse(
         Some(cookie_norm.clone())
     };
 
+    let normalized_url;
+    let raw_url = if raw_url.contains("://") {
+        raw_url
+    } else {
+        let authority = raw_url.split(['/', '?', '#']).next().unwrap_or_default();
+        let looks_like_host = !authority.is_empty()
+            && (authority.starts_with('[')
+                || authority.split_once(':').is_none_or(|(_, port)| {
+                    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+                }));
+        if !looks_like_host {
+            return Err("Enter an HTTP or HTTPS address".to_owned());
+        }
+        normalized_url = format!("https://{raw_url}");
+        &normalized_url
+    };
     let is_paged = raw_url.contains('*');
     let (first_page, page_end, page_step, page_limit) = if is_paged {
         let page_start = if config.contains_key("page_start") {
@@ -756,6 +776,7 @@ fn normalize_and_parse(
         max_video_height,
         scroll_for_more,
         as_folder,
+        max_items: (max_items_raw > 0).then_some(max_items_raw),
         ..UrlCatalog::default()
     };
 
@@ -782,6 +803,42 @@ pub fn require_http_url(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod legacy_tests {
     use super::*;
+
+    #[test]
+    fn bare_hosts_are_normalized_and_numbered_forms_expose_presets() {
+        for (input, expected) in [
+            ("example.com/page/*", "https://example.com/page/*"),
+            ("example.com:8080/page", "https://example.com:8080/page"),
+            ("http://example.com/page/*", "http://example.com/page/*"),
+            ("https://example.com/page/*", "https://example.com/page/*"),
+        ] {
+            let response = validate_source_config(&default_entry_config(input));
+            assert!(response.valid, "{response:?}");
+            let values = response.normalized.unwrap();
+            assert_eq!(values["url"].as_text(), expected);
+            if input.contains('*') {
+                let schema = source_schema("", "");
+                let displayed: Vec<_> = schema
+                    .widgets
+                    .iter()
+                    .filter(|widget| {
+                        schema
+                            .visible_when
+                            .get(widget.id())
+                            .is_none_or(|rule| rule.evaluate(&values))
+                    })
+                    .map(|widget| widget.id())
+                    .collect();
+                assert_eq!(displayed.len(), 10);
+                assert!(
+                    displayed.contains(&"scroll_for_more")
+                        && displayed.contains(&"cookies_from_browser")
+                );
+                assert!(schema.numeric_presets["page_end"].contains(&50.));
+                assert!(schema.numeric_presets["max_items"].contains(&500.));
+            }
+        }
+    }
 
     #[test]
     fn migrated_quality_and_current_url_source_fields_validate_and_round_trip() {

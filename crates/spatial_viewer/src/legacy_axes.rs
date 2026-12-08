@@ -16,7 +16,7 @@ use bevy::prelude::Vec3;
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use spatial_api::{
     ControlValue, LegacyAxesRequest, LegacyAxesResponse, LegacyAxisAmbiguity, SourceEntry,
-    SpatialApiClient, ViewKeyInput, AUTH_TOKEN_HEADER,
+    SpatialApiClient, UrlCatalog, ViewKeyInput, AUTH_TOKEN_HEADER,
 };
 
 use crate::arrangement_store::{ArrangementStore, LegacyAxesProbe};
@@ -74,6 +74,53 @@ pub(crate) fn lookup(
     indices: &[Option<i64>; 3],
     sources: &[SourceEntry],
 ) -> LookupReply {
+    let http = reqwest::blocking::Client::new();
+    let mut failure = None;
+    let plugins = client.list_plugins()?.plugins;
+    if plugins.is_empty() {
+        return Err("The host has not listed its plugins yet.".to_owned());
+    }
+    let url_alias = plugins
+        .iter()
+        .find(|plugin| {
+            plugin.enabled
+                && matches!(
+                    plugin.id.as_str(),
+                    UrlCatalog::SOURCE_PLUGIN_ID | "url-catalog"
+                )
+        })
+        .map(|plugin| plugin.alias.clone());
+    let mut request = legacy_request(indices, sources, url_alias);
+    if !request.has_url_sources {
+        request.url_alias = None;
+    }
+    let body = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+    for plugin in plugins {
+        if !plugin.enabled || plugin.id.starts_with("core.") {
+            continue;
+        }
+        match ask(&http, client, &plugin.id, &body) {
+            Ok(Some(mut answer)) => {
+                if request.has_url_sources {
+                    let alias = request.url_alias.as_deref().unwrap_or("url-catalog");
+                    for key in answer.axes.iter_mut().flatten() {
+                        *key = resolve_url_axis(key, alias);
+                    }
+                }
+                return Ok(Some(answer));
+            }
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+fn legacy_request(
+    indices: &[Option<i64>; 3],
+    sources: &[SourceEntry],
+    url_alias: Option<String>,
+) -> LegacyAxesRequest {
     let axes = AXIS_KEYS
         .iter()
         .zip(indices)
@@ -81,28 +128,24 @@ pub(crate) fn lookup(
             index.map(|index| ((*key).to_owned(), ControlValue::Number(index as f64)))
         })
         .collect();
-    let body = serde_json::to_vec(&LegacyAxesRequest {
+    LegacyAxesRequest {
         axes,
         source_entries: sources.to_vec(),
-    })
-    .map_err(|error| error.to_string())?;
-    let http = reqwest::blocking::Client::new();
-    let mut failure = None;
-    let plugins = client.list_plugins()?.plugins;
-    if plugins.is_empty() {
-        return Err("The host has not listed its plugins yet.".to_owned());
+        has_url_sources: sources.iter().any(|source| {
+            matches!(
+                source.plugin_id.as_str(),
+                UrlCatalog::SOURCE_PLUGIN_ID | "url-catalog"
+            )
+        }),
+        url_alias,
     }
-    for plugin in plugins {
-        if !plugin.enabled || plugin.id.starts_with("core.") {
-            continue;
-        }
-        match ask(&http, client, &plugin.id, &body) {
-            Ok(Some(answer)) => return Ok(Some(answer)),
-            Ok(None) => {}
-            Err(error) => failure = Some(error),
-        }
-    }
-    failure.map_or(Ok(None), Err)
+}
+
+fn resolve_url_axis(key: &str, alias: &str) -> String {
+    key.strip_prefix("std.url_")
+        .or_else(|| key.strip_prefix("url-catalog."))
+        .filter(|suffix| matches!(*suffix, "catalog" | "page" | "linked_page"))
+        .map_or_else(|| key.to_owned(), |suffix| format!("{alias}.{suffix}"))
 }
 
 /// What the viewer does with an answer.

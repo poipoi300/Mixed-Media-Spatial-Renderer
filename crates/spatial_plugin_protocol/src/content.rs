@@ -38,6 +38,7 @@ pub mod methods {
     pub const LAYOUT_PROJECT: &str = "layout.project";
 
     pub const ACTION_LIST: &str = "action.list";
+    pub const ACTION_UPDATE: &str = "action.update";
     pub const ACTION_STATE: &str = "action.state";
     pub const ACTION_EXECUTE: &str = "action.execute";
     pub const ACTION_CANCEL: &str = "action.cancel";
@@ -608,6 +609,12 @@ pub struct LayoutProjectResult {
 pub struct ActionListResult {
     #[serde(default)]
     pub actions: Vec<ActionDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionUpdate {
+    pub job_id: String,
+    pub state: ActionJobState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

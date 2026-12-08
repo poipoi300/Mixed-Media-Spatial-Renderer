@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,15 +17,17 @@ use spatial_api::{
 use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
 use spatial_plugin_protocol::{
-    EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl, EnricherItemState,
-    FacetColumn, FacetSchema, FacetValue, ItemKey, LayoutFacetInputs, LayoutProjectParams,
-    LayoutProjectResult, MediaFetchParams, MediaFetchResult, Representation, RepresentationAccess,
-    ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
+    CanonicalPluginId, EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl,
+    EnricherItemState, FacetColumn, FacetSchema, FacetValue, ItemKey, LayoutFacetInputs,
+    LayoutProjectParams, LayoutProjectResult, MediaFetchParams, MediaFetchResult, Representation,
+    RepresentationAccess, ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
+    SourceValidateParams, SourceValidateResult,
 };
 
 use crate::catalog::{
-    approved_path, dock_point, generation, layout_columns, qualify, Attachments, Catalog, Enricher,
-    Fence, Identities, Item, Origin, ScoreBindings, ScoreFilter,
+    approved_path, dock_point, generation, layout_columns, local_source_paths, qualify,
+    validated_source_roots, Attachments, Catalog, Enricher, Fence, Identities, Item, Origin,
+    ScoreBindings, ScoreFilter,
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
@@ -54,6 +56,8 @@ pub struct Pipeline {
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
     next_origin: usize,
+    source_validation: BTreeMap<SourceKey, SourceValidation>,
+    source_read_roots: Arc<RwLock<Vec<PathBuf>>>,
     scan: Option<Scan>,
     cancelled: Arc<AtomicBool>,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
@@ -86,6 +90,11 @@ pub struct Pipeline {
 }
 
 type SourceKey = (String, String, usize);
+
+enum SourceValidation {
+    Pending(PendingCall),
+    Settled(BTreeSet<PathBuf>),
+}
 
 struct SourceWork {
     origin: Origin,
@@ -195,6 +204,8 @@ impl Pipeline {
             entries: Vec::new(),
             source_specs: BTreeMap::new(),
             next_origin: 0,
+            source_validation: BTreeMap::new(),
+            source_read_roots: Arc::default(),
             scan: None,
             cancelled: Arc::default(),
             scan_seen: BTreeMap::new(),
@@ -385,6 +396,7 @@ impl Pipeline {
             let origin = match previous.remove(&key) {
                 Some((origin, old)) => {
                     if old.config != entry.config {
+                        self.source_validation.remove(&key);
                         if let Some(work) = self.sources.remove(&key) {
                             self.supervisor.unlisten_source(work.ingest);
                         }
@@ -413,6 +425,7 @@ impl Pipeline {
             self.source_specs.insert(key, (origin, entry.clone()));
         }
         for (key, (origin, _)) in previous {
+            self.source_validation.remove(&key);
             if let Some(work) = self.sources.remove(&key) {
                 self.supervisor.unlisten_source(work.ingest);
             }
@@ -422,6 +435,7 @@ impl Pipeline {
             changed_local |= origin.plugin_id == LOCAL_FS;
         }
         self.catalog.set_origin_order(order);
+        self.refresh_source_read_roots();
         if changed_local {
             self.scan = None;
             self.scan_due = Instant::now();
@@ -489,7 +503,18 @@ impl Pipeline {
                 self.reject(&submit, "Plugin became unavailable".into(), false);
             }
         }
+        self.source_validation.retain(|(id, _, _), _| {
+            self.plugins
+                .get(id)
+                .zip(updated.get(id))
+                .is_some_and(|(old, new)| {
+                    new.enabled
+                        && new.config_rev == old.config_rev
+                        && new.worker_gen == old.worker_gen
+                })
+        });
         self.plugins = updated;
+        self.refresh_source_read_roots();
     }
 
     pub fn restart(&mut self, plugin_id: &str, generation: u64) {
@@ -508,6 +533,9 @@ impl Pipeline {
             self.supervisor.unlisten_source(work.ingest);
             false
         });
+        self.source_validation
+            .retain(|(id, _, _), _| id != plugin_id);
+        self.refresh_source_read_roots();
         self.fetches
             .retain(|_, fetch| fetch.origin.plugin_id != plugin_id);
         self.fetch_attempted.clear();
@@ -620,6 +648,37 @@ impl Pipeline {
                 self.catalog.reconcile(origin, &BTreeSet::new());
                 origin.alias = plugin.alias.to_string();
             }
+            if local_source_paths(&entry.config).next().is_some() {
+                let validation = self
+                    .source_validation
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        match self.supervisor.call(
+                            id,
+                            SOURCE_VALIDATE,
+                            &SourceValidateParams {
+                                config: entry.config.clone(),
+                            },
+                            JOB_TIMEOUT,
+                        ) {
+                            Ok(call) => SourceValidation::Pending(call),
+                            Err(_) => SourceValidation::Settled(BTreeSet::new()),
+                        }
+                    });
+                if let SourceValidation::Pending(call) = validation {
+                    let Some(result) = call.try_result::<SourceValidateResult>() else {
+                        continue;
+                    };
+                    let roots = result.ok().filter(|result| result.valid).map_or_else(
+                        BTreeSet::new,
+                        |result| {
+                            let normalized = result.normalized.as_ref().unwrap_or(&entry.config);
+                            validated_source_roots(&entry.config, normalized)
+                        },
+                    );
+                    *validation = SourceValidation::Settled(roots);
+                }
+            }
             let ingest = self.supervisor.id();
             let result = self
                 .supervisor
@@ -675,6 +734,7 @@ impl Pipeline {
                 },
             );
         }
+        self.refresh_source_read_roots();
         for work in self.sources.values_mut() {
             if let Some(result) = work
                 .call
@@ -794,6 +854,9 @@ impl Pipeline {
             }
         }
         let extensions = self.extensions.clone();
+        let mut excluded = self.scan_exclusions();
+        let owned = self.source_read_roots.read().expect("source roots").clone();
+        excluded.extend(owned.iter().cloned());
         let (tx, rx) = mpsc::sync_channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.scan = Some(Scan {
@@ -809,6 +872,11 @@ impl Pipeline {
                 core_builtin::walk_local(
                     &root,
                     &extensions,
+                    &excluded
+                        .iter()
+                        .filter(|path| **path != root || !owned.contains(*path))
+                        .cloned()
+                        .collect(),
                     || cancelled.load(Ordering::Acquire),
                     |item| {
                         batch.push(item);
@@ -824,6 +892,72 @@ impl Pipeline {
             }
             let _ = tx.send(ScanEvent::Complete);
         });
+    }
+
+    fn scan_exclusions(&self) -> BTreeSet<PathBuf> {
+        std::iter::once(self.cache.clone())
+            .chain(
+                self.plugins
+                    .values()
+                    .map(|plugin| plugin.data_dir.join("cache")),
+            )
+            .chain(
+                self.plugins
+                    .get(UrlCatalog::SOURCE_PLUGIN_ID)
+                    .and_then(|plugin| plugin.settings.get("cache_dir"))
+                    .map(ControlValue::as_text)
+                    .filter(|dir| !dir.trim().is_empty())
+                    .map(|dir| {
+                        PathBuf::from(dir.trim())
+                            .join(spatial_plugin_url_catalog::CACHE_VERSION_DIR)
+                            .join("catalogs")
+                    }),
+            )
+            .chain(core_builtin::legacy_url_cache())
+            .filter_map(|path| path.canonicalize().ok())
+            .collect()
+    }
+
+    fn refresh_source_read_roots(&mut self) {
+        let roots: Vec<_> = self
+            .source_validation
+            .values()
+            .filter_map(|validation| match validation {
+                SourceValidation::Pending(_) => None,
+                SourceValidation::Settled(roots) => Some(roots),
+            })
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let previous = {
+            let mut current = self.source_read_roots.write().expect("source roots");
+            if *current == roots {
+                return;
+            }
+            std::mem::replace(&mut *current, roots.clone())
+        };
+        self.scan = None;
+        self.scan_due = Instant::now();
+        self.scan_started = false;
+        let changed: Vec<_> = self
+            .catalog
+            .items()
+            .filter_map(|item| {
+                let (_, _, path) = item.primary_file()?;
+                let path = Path::new(path);
+                (approved_path(path, &previous).is_some() != approved_path(path, &roots).is_some())
+                    .then_some(item.id)
+            })
+            .collect();
+        for id in changed {
+            self.probed.remove(&id);
+            if self.probe.as_ref().is_some_and(|probe| probe.id == id) {
+                self.probe = None;
+            }
+            self.catalog.probe(id, BTreeMap::new(), Vec::new());
+        }
     }
 
     fn poll_probe(&mut self) {
@@ -896,8 +1030,12 @@ impl Pipeline {
         roots.push(self.cache.clone());
         if let Some(plugin) = owner.and_then(|origin| self.plugins.get(&origin.plugin_id)) {
             roots.push(plugin.data_dir.clone());
+            if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "url-catalog") {
+                roots.extend(core_builtin::legacy_url_cache());
+            }
         }
         approved_path(path, &roots).is_some()
+            || approved_path(path, &self.source_read_roots.read().expect("source roots")).is_some()
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -1228,10 +1366,17 @@ impl Pipeline {
             _ => None,
         };
         let (facet_columns, attachments) = layout_columns(&eligible, &self.schemas, fixed);
+        // Unset Dimensions axes can pick any facet as their values arrive.
+        let facet_inputs = decl.facet_inputs.as_ref().filter(|_| {
+            !matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions")
+                || ["x_axis", "y_axis", "z_axis"]
+                    .iter()
+                    .all(|id| view_controls.contains_key(*id))
+        });
         let facets_revision = layout_facets_revision(
             &facet_columns,
             &attachments,
-            decl.facet_inputs.as_ref(),
+            facet_inputs,
             &view_controls,
             place_score_channel.as_deref(),
         );
@@ -1645,6 +1790,7 @@ impl Pipeline {
                     mime: input.repr.mime.clone(),
                     stamp: fence.stamp.clone(),
                     roots: Arc::new(roots),
+                    source_roots: Some(self.source_read_roots.clone()),
                 });
             }
             if self.catalog.begin(id, &enricher, fence.clone()) {
@@ -2216,6 +2362,10 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.source_read_roots
+            .write()
+            .expect("source roots")
+            .clear();
         self.scan = None;
         self.supervisor.unsubscribe(self.session);
     }
@@ -2362,10 +2512,16 @@ fn layout_facets_revision(
             } => (key, display_name, None, false),
         };
         hash.update(serde_json::to_vec(&(key, name, numeric)).expect("serializable column header"));
-        if selected
-            .as_ref()
-            .is_none_or(|axes| axes.contains(key.as_str()))
-        {
+        if selected.as_ref().is_none_or(|axes| {
+            axes.contains(key.as_str())
+                || axes.iter().any(|axis| {
+                    axis.strip_prefix("std.url_")
+                        .or_else(|| axis.strip_prefix("url-catalog."))
+                        .is_some_and(|suffix| {
+                            key.rsplit_once('.').is_some_and(|(_, name)| name == suffix)
+                        })
+                })
+        }) {
             hash.update(serde_json::to_vec(column).expect("serializable column"));
             if let Some(id) = attachment_id {
                 hash.update(Sha256::digest(&attachments[id as usize].1));
@@ -2531,6 +2687,46 @@ mod tests {
             pipeline.catalog.item(id).unwrap().facets().get("std.width"),
             Some(&FacetValue::Int(2))
         );
+    }
+
+    #[test]
+    fn removing_a_validated_source_revokes_already_shared_read_roots() {
+        let scratch = tempfile::tempdir().unwrap();
+        let media = scratch.path().join("separate");
+        std::fs::create_dir(&media).unwrap();
+        let manifest = media.join("manifest.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+        let sibling = media.join("cell.png");
+        std::fs::write(&sibling, b"cell").unwrap();
+        let entry = SourceEntry {
+            plugin_id: "builtin:plot".into(),
+            entry_id: "plot".into(),
+            config: [(
+                "path".into(),
+                ControlValue::Text(manifest.to_string_lossy().into_owned()),
+            )]
+            .into(),
+        };
+        let supervisor = Supervisor::start(&scratch.path().join("state"), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            ProjectionRequest::new(8).with_sources(vec![entry.clone()]),
+            Identities::default(),
+        );
+        let key = pipeline.source_specs.keys().next().unwrap().clone();
+        pipeline.source_validation.insert(
+            key,
+            SourceValidation::Settled(validated_source_roots(&entry.config, &entry.config)),
+        );
+        pipeline.refresh_source_read_roots();
+        let shared = pipeline.source_read_roots.clone();
+        assert!(approved_path(&sibling, &shared.read().unwrap()).is_some());
+        assert!(pipeline.approved_representation(&sibling, None));
+        pipeline.update_request(ProjectionRequest::new(8)).unwrap();
+        assert!(shared.read().unwrap().is_empty());
+        assert!(!pipeline.approved_representation(&sibling, None));
     }
 
     #[test]

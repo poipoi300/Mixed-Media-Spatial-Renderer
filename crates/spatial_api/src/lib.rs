@@ -473,6 +473,8 @@ pub struct UrlCatalog {
 }
 
 impl UrlCatalog {
+    /// Previous URL catalogs were stored under this cache-home subdirectory.
+    pub const LEGACY_CACHE_SUBDIRECTORY: &str = "shape_api/url_catalogs";
     pub const DEFAULT_SEARCH_DEPTH: u32 = 0;
     pub const DEFAULT_FIRST_PAGE: u32 = 1;
     pub const DEFAULT_PAGE_LIMIT: u32 = 20;

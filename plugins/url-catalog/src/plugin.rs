@@ -2,17 +2,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ActionJobState, MediaDownload, MediaStream, OpenSourcesMode, PointStatus, SourceSchema,
-    TypedEffect,
+    TypedEffect, UrlCatalog,
 };
+use spatial_plugin_protocol::content::ActionUpdate;
 use spatial_plugin_protocol::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
     ActionStateParams, ContentStamp, FacetValue, ItemKey, MediaDownloadParams, MediaFetchParams,
@@ -23,24 +24,27 @@ use spatial_plugin_protocol::{
 use spatial_sdk::{
     ActionHandler, CancelToken, PluginContext, PluginLifecycle, RpcFailure, SourceHandler,
 };
-use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedItem, MediaKind};
+use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind};
 
 use crate::actions::{
-    action_descriptors, compute_linked_page_entries, BeginDownload, DownloadTracker,
-    ACTION_COPY_SOURCE_URL, ACTION_DOWNLOAD, ACTION_OPEN_LINKED_PAGE, ACTION_OPEN_SOURCE_URL,
-    CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE, CAP_HAS_SOURCE_URL, CAP_ORIGIN, CAP_STREAMABLE,
+    action_descriptors, cancelled_state, compute_linked_page_entries, BeginDownload,
+    DownloadTracker, ACTION_COPY_SOURCE_URL, ACTION_DOWNLOAD, ACTION_OPEN_LINKED_PAGE,
+    ACTION_OPEN_SOURCE_URL, CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE, CAP_HAS_SOURCE_URL, CAP_ORIGIN,
+    CAP_STREAMABLE,
 };
 use crate::media::{
-    default_mime_for_kind, fetch_bounded_copy, file_stamp, init_cache_for_worker, mime_for_path,
-    refresh_versioned_cache, CachePaths, MediaBackend, UrlCatalogBackend, CACHE_VERSION,
+    default_mime_for_kind, fetch_bounded_copy, file_stamp, init_cache_for_worker, legacy_cache_dir,
+    mime_for_path, refresh_versioned_cache, CachePaths, MediaBackend, UrlCatalogBackend,
+    CACHE_VERSION,
 };
 use crate::schema::{
-    parse_catalog_entry, require_http_url, source_schema, validate_source_config, PluginSettings,
-    PLUGIN_ID,
+    parse_catalog_entry, require_http_url, source_schema, validate_source_config,
+    ParsedCatalogEntry, PluginSettings, PLUGIN_ID,
 };
 
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 const INGEST_BATCH_SIZE: usize = 16;
+const INGEST_FLUSH_INTERVAL: Duration = Duration::from_millis(1800);
 const CANCEL_BRIDGE_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
@@ -598,174 +602,89 @@ impl SourceHandler for UrlCatalogPlugin {
         let settings = self.settings();
         let alias = ctx.alias().to_owned();
 
-        let mut seq = 0u64;
-        let mut pending_batch: Vec<SourceItem> = Vec::with_capacity(INGEST_BATCH_SIZE);
+        let sink = |batch| ctx.send_source_items(batch);
+        let mut batch = CrawlBatch::new(ingest_id, &sink);
 
         for entry in &params.entries {
             cancel.check()?;
             let parsed =
                 parse_catalog_entry(&entry.config, settings.default_cookie_browser.as_deref())
                     .map_err(|error| invalid_params(error.to_string()))?;
-
+            let (cat_hash, variant) = catalog_variant(&parsed, &settings);
             let fetch_options = FetchOptions {
-                cache_dir: cache.catalogs_dir.clone(),
+                cache_dir: if variant {
+                    cache.catalogs_dir.join("variants").join(&cat_hash)
+                } else {
+                    cache.catalogs_dir.clone()
+                },
+                fallback_cache_dirs: vec![cache.catalogs_dir.clone(), legacy_cache_dir()],
                 yt_dlp: settings.yt_dlp_path.clone(),
                 cookies_from_browser: parsed.cookies_from_browser.clone(),
             };
             let catalog_dir =
                 url_catalog::catalog_directory(&fetch_options.cache_dir, &parsed.catalog);
-            let cat_hash = catalog_hash(&parsed.catalog.url);
-
+            let mut seen = HashSet::new();
+            let emit = |item: &FetchedItem,
+                        directory: &Path,
+                        seen: &mut HashSet<ItemKey>,
+                        batch: &mut CrawlBatch| {
+                if parsed.max_items.is_some_and(|limit| seen.len() >= limit) {
+                    return Ok(());
+                }
+                let (source, handle, record) = self.build_source_item(
+                    ingest_id,
+                    &alias,
+                    &cat_hash,
+                    directory,
+                    &fetch_options,
+                    item,
+                );
+                if seen.insert(source.item_key.clone()) {
+                    self.inner
+                        .registry
+                        .write()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .record(ingest_id, handle, record);
+                    batch.push(source)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
             let entry_cancel = Arc::new(AtomicBool::new(false));
-            let reached_item_limit = Arc::new(AtomicBool::new(false));
             let _bridge = CancelBridge::spawn(cancel.clone(), Arc::clone(&entry_cancel));
-
-            let mut entry_emitted = 0usize;
-            let mut entry_seen_keys: HashSet<ItemKey> = HashSet::new();
-            let mut send_error: Option<anyhow::Error> = None;
-
-            let fetch_result = self.inner.backend.fetch_catalog(
-                &parsed.catalog,
-                parsed.page_step,
-                &fetch_options,
+            let fetch_result = drive_crawl(
                 &entry_cancel,
-                &mut |event| {
-                    if send_error.is_some() || cancel.is_cancelled() {
-                        entry_cancel.store(true, Ordering::Release);
-                        return;
-                    }
+                |on_event| {
+                    self.inner.backend.fetch_catalog(
+                        &parsed.catalog,
+                        parsed.page_step,
+                        &fetch_options,
+                        &entry_cancel,
+                        on_event,
+                    )
+                },
+                |event| {
+                    cancel.check()?;
                     match event {
-                        FetchEvent::Item(item) => {
-                            if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
-                                reached_item_limit.store(true, Ordering::Release);
-                                entry_cancel.store(true, Ordering::Release);
-                                return;
-                            }
-                            let (source_item, handle_entry, item_record) = self.build_source_item(
-                                ingest_id,
-                                &alias,
-                                &cat_hash,
-                                &catalog_dir,
-                                &fetch_options,
-                                &item,
-                            );
-                            if !entry_seen_keys.insert(source_item.item_key.clone()) {
-                                return;
-                            }
-                            {
-                                let mut registry = self
-                                    .inner
-                                    .registry
-                                    .write()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                registry.record(ingest_id, handle_entry, item_record);
-                            }
-                            pending_batch.push(source_item);
-                            entry_emitted += 1;
-
-                            if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
-                                reached_item_limit.store(true, Ordering::Release);
-                                entry_cancel.store(true, Ordering::Release);
-                            }
-
-                            if pending_batch.len() >= INGEST_BATCH_SIZE {
-                                let items = std::mem::take(&mut pending_batch);
-                                if let Err(error) = ctx.send_source_items(SourceItemsBatchParams {
-                                    ingest_id,
-                                    seq,
-                                    items,
-                                    removals: Vec::new(),
-                                    progress_message: None,
-                                    warnings: Vec::new(),
-                                    complete: false,
-                                }) {
-                                    send_error = Some(error);
-                                    entry_cancel.store(true, Ordering::Release);
-                                } else {
-                                    seq += 1;
-                                }
-                            }
+                        Some(FetchEvent::Item(item)) => {
+                            emit(&item, &catalog_dir, &mut seen, &mut batch)
                         }
-                        notice => {
-                            let (progress_message, warnings) = match notice {
-                                FetchEvent::Progress(message) => (Some(message), Vec::new()),
-                                FetchEvent::Warning(message) => (None, vec![message]),
-                                FetchEvent::Item(_) => unreachable!(),
-                            };
-                            let batch = SourceItemsBatchParams {
-                                ingest_id,
-                                seq,
-                                items: Vec::new(),
-                                removals: Vec::new(),
-                                progress_message,
-                                warnings,
-                                complete: false,
-                            };
-                            if let Err(error) = ctx.send_source_items(batch) {
-                                send_error = Some(error);
-                                entry_cancel.store(true, Ordering::Release);
-                            } else {
-                                seq += 1;
-                            }
+                        Some(FetchEvent::Progress(message)) => {
+                            batch.send(Some(message), Vec::new(), false)
                         }
+                        Some(FetchEvent::Warning(message)) => {
+                            batch.send(None, vec![message], false)
+                        }
+                        None => batch.flush_due(),
                     }
                 },
-            );
-
-            drop(_bridge);
-            if let Some(error) = send_error {
-                return Err(error);
-            }
+            )?;
             cancel.check()?;
-
             match fetch_result {
                 Ok(fetched) => {
-                    // Emit any manifest-backed items (e.g. `as_folder` cached catalogs or
-                    // offline fallback) that were not streamed via `FetchEvent::Item`.
                     for item in &fetched.items {
                         cancel.check()?;
-                        if parsed.max_items.is_some_and(|limit| entry_emitted >= limit) {
-                            break;
-                        }
-                        let (source_item, handle_entry, item_record) = self.build_source_item(
-                            ingest_id,
-                            &alias,
-                            &cat_hash,
-                            &fetched.directory,
-                            &fetch_options,
-                            item,
-                        );
-                        if !entry_seen_keys.insert(source_item.item_key.clone()) {
-                            continue;
-                        }
-                        {
-                            let mut registry = self
-                                .inner
-                                .registry
-                                .write()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            registry.record(ingest_id, handle_entry, item_record);
-                        }
-                        pending_batch.push(source_item);
-                        entry_emitted += 1;
-
-                        if pending_batch.len() >= INGEST_BATCH_SIZE {
-                            let items = std::mem::take(&mut pending_batch);
-                            ctx.send_source_items(SourceItemsBatchParams {
-                                ingest_id,
-                                seq,
-                                items,
-                                removals: Vec::new(),
-                                progress_message: None,
-                                warnings: Vec::new(),
-                                complete: false,
-                            })?;
-                            seq += 1;
-                        }
+                        emit(item, &fetched.directory, &mut seen, &mut batch)?;
                     }
-                }
-                Err(FetchError::Cancelled) if reached_item_limit.load(Ordering::Acquire) => {
-                    // Stopped cleanly at the configured `max_items` cap.
                 }
                 Err(FetchError::Cancelled) => {
                     return Err(RpcFailure {
@@ -774,26 +693,14 @@ impl SourceHandler for UrlCatalogPlugin {
                     }
                     .into());
                 }
-                Err(FetchError::InvalidUrl(message)) => {
-                    return Err(invalid_params(message));
-                }
+                Err(FetchError::InvalidUrl(message)) => return Err(invalid_params(message)),
                 Err(FetchError::Io(error)) => {
                     return Err(error).context("failed to read or write URL catalog cache");
                 }
             }
         }
-
         cancel.check()?;
-
-        ctx.send_source_items(SourceItemsBatchParams {
-            ingest_id,
-            seq,
-            items: pending_batch,
-            removals: Vec::new(),
-            progress_message: None,
-            warnings: Vec::new(),
-            complete: true,
-        })?;
+        batch.send(None, Vec::new(), true)?;
         Ok(())
     }
 
@@ -1004,6 +911,15 @@ impl ActionHandler for UrlCatalogPlugin {
                 })
             }
             ACTION_DOWNLOAD => {
+                let target_dir = match params
+                    .download_directory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|dir| !dir.is_empty())
+                {
+                    Some(dir) => PathBuf::from(dir),
+                    None => self.ensure_cache(ctx)?.downloads_dir,
+                };
                 let existing_saved = self.saved_copy(&record);
                 let job_key = download_key(record.ingest_id, &item_key);
                 let download = self
@@ -1027,15 +943,6 @@ impl ActionHandler for UrlCatalogPlugin {
                         cancel: job_cancel,
                         state,
                     } => {
-                        let target_dir = match params
-                            .download_directory
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|dir| !dir.is_empty())
-                        {
-                            Some(dir) => PathBuf::from(dir),
-                            None => self.ensure_cache(ctx)?.downloads_dir,
-                        };
                         let backend = Arc::clone(&self.inner.backend);
                         let tracker = Arc::clone(&self.inner.downloads);
                         let job_id = params.job_id.clone();
@@ -1043,20 +950,54 @@ impl ActionHandler for UrlCatalogPlugin {
                         let catalog_dir = record.catalog_dir;
                         let fetch_options = record.fetch_options;
 
-                        thread::Builder::new()
+                        let reporter = ctx.clone();
+                        let worker_tracker = tracker.clone();
+                        let worker_key = job_key.clone();
+                        let worker_job_id = job_id.clone();
+                        let progress: url_catalog::DownloadProgress = {
+                            let (ctx, tracker, key, job_id) = (
+                                ctx.clone(),
+                                tracker.clone(),
+                                job_key.clone(),
+                                job_id.clone(),
+                            );
+                            Arc::new(move |progress| {
+                                if let Some(state) = tracker.progress(&key, &job_id, progress) {
+                                    let _ = ctx.send_action_update(ActionUpdate {
+                                        job_id: job_id.clone(),
+                                        state,
+                                    });
+                                }
+                            })
+                        };
+                        let spawn = thread::Builder::new()
                             .name("url-catalog-download".into())
                             .spawn(move || {
-                                let outcome = backend.save_media(
+                                let outcome = backend.save_media_with_progress(
                                     &item,
                                     &catalog_dir,
                                     Some(&target_dir),
                                     &fetch_options,
                                     &job_cancel,
+                                    progress,
                                 );
                                 let cancelled = job_cancel.load(Ordering::Acquire);
-                                tracker.finish(&job_key, &job_id, outcome, cancelled);
-                            })
-                            .context("spawn download worker")?;
+                                if let Some(state) = worker_tracker.finish(
+                                    &worker_key,
+                                    &worker_job_id,
+                                    outcome,
+                                    cancelled,
+                                ) {
+                                    let _ = reporter.send_action_update(ActionUpdate {
+                                        job_id: worker_job_id,
+                                        state,
+                                    });
+                                }
+                            });
+                        if let Err(error) = spawn {
+                            tracker.finish(&job_key, &job_id, Err(error.to_string()), false);
+                            return Err(error).context("spawn download worker");
+                        }
 
                         Ok(ActionExecuteResult {
                             effects: vec![
@@ -1078,8 +1019,124 @@ impl ActionHandler for UrlCatalogPlugin {
         }
     }
 
-    fn cancel(&self, _ctx: &PluginContext, params: ActionCancelParams) -> Result<()> {
-        let _ = self.inner.downloads.cancel(&params.job_id);
+    fn cancel(&self, ctx: &PluginContext, params: ActionCancelParams) -> Result<()> {
+        if self.inner.downloads.cancel(&params.job_id) {
+            ctx.send_action_update(ActionUpdate {
+                job_id: params.job_id,
+                state: cancelled_state(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn catalog_variant(parsed: &ParsedCatalogEntry, settings: &PluginSettings) -> (String, bool) {
+    let mut catalog = parsed.catalog.clone();
+    // Opening a linked page changes presentation of its parent, not its identity.
+    catalog.as_folder = false;
+    let default = UrlCatalog::new(&catalog.url);
+    let variant = catalog != default
+        || parsed.page_step != 1
+        || parsed.cookies_from_browser != settings.default_cookie_browser;
+    let hash = if variant {
+        let identity =
+            serde_json::to_string(&(&catalog, parsed.page_step, &parsed.cookies_from_browser))
+                .expect("catalog identity encodes");
+        catalog_hash(&identity)
+    } else {
+        catalog_hash(&catalog.url)
+    };
+    (hash, variant)
+}
+
+/// The crawl can be blocked on network I/O while a partial batch is ready.
+fn drive_crawl(
+    cancel: &AtomicBool,
+    fetch: impl FnOnce(&mut dyn FnMut(FetchEvent)) -> Result<FetchedCatalog, FetchError> + Send,
+    mut receive: impl FnMut(Option<FetchEvent>) -> Result<()>,
+) -> Result<Result<FetchedCatalog, FetchError>> {
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(INGEST_BATCH_SIZE);
+        let task = scope.spawn(move || {
+            fetch(&mut |event| {
+                if tx.send(event).is_err() {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+        });
+        loop {
+            let event = match rx.recv_timeout(INGEST_FLUSH_INTERVAL) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Err(error) = receive(event) {
+                cancel.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        task.join()
+            .map_err(|_| anyhow::anyhow!("URL crawl worker panicked"))
+    })
+}
+
+struct CrawlBatch<'a> {
+    sink: &'a dyn Fn(SourceItemsBatchParams) -> Result<()>,
+    ingest_id: u64,
+    seq: u64,
+    items: Vec<SourceItem>,
+    since: Option<Instant>,
+}
+
+impl<'a> CrawlBatch<'a> {
+    fn new(ingest_id: u64, sink: &'a dyn Fn(SourceItemsBatchParams) -> Result<()>) -> Self {
+        Self {
+            sink,
+            ingest_id,
+            seq: 0,
+            items: Vec::with_capacity(INGEST_BATCH_SIZE),
+            since: None,
+        }
+    }
+
+    fn push(&mut self, item: SourceItem) -> Result<()> {
+        self.since.get_or_insert_with(Instant::now);
+        self.items.push(item);
+        if self.items.len() >= INGEST_BATCH_SIZE {
+            self.send(None, Vec::new(), false)?;
+        } else {
+            self.flush_due()?;
+        }
+        Ok(())
+    }
+
+    fn flush_due(&mut self) -> Result<()> {
+        if self
+            .since
+            .is_some_and(|since| since.elapsed() >= INGEST_FLUSH_INTERVAL)
+        {
+            self.send(None, Vec::new(), false)?;
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        progress_message: Option<String>,
+        warnings: Vec<String>,
+        complete: bool,
+    ) -> Result<()> {
+        (self.sink)(SourceItemsBatchParams {
+            ingest_id: self.ingest_id,
+            seq: self.seq,
+            items: std::mem::take(&mut self.items),
+            removals: Vec::new(),
+            progress_message,
+            warnings,
+            complete,
+        })?;
+        self.seq += 1;
+        self.since = None;
         Ok(())
     }
 }
@@ -1211,5 +1268,95 @@ impl Drop for CancelBridge {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use spatial_api::ControlValue;
+
+    #[test]
+    fn one_item_flushes_while_the_fetcher_is_waiting() {
+        let cancel = AtomicBool::new(false);
+        let (release, wait) = mpsc::channel();
+        let sink = |batch: SourceItemsBatchParams| {
+            assert!(!batch.complete);
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.seq, 0);
+            release.send(()).unwrap();
+            Ok(())
+        };
+        let mut batch = CrawlBatch::new(42, &sink);
+        drive_crawl(
+            &cancel,
+            move |event| {
+                // The fake fetcher stays open until the partial batch is sent.
+                event(FetchEvent::Item(Box::new(FetchedItem {
+                    path: PathBuf::new(),
+                    media_kind: MediaKind::Image,
+                    media_url: "https://example.test/fixture.png".into(),
+                    page_url: "https://example.test".into(),
+                    links_to: None,
+                    stream: None,
+                    hierarchy: url_catalog::UrlHierarchy {
+                        catalog: "Gallery".into(),
+                        page: "1".into(),
+                        linked_page: "Gallery".into(),
+                    },
+                    page_number: None,
+                })));
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| FetchError::Cancelled)?;
+                Ok(FetchedCatalog {
+                    catalog: UrlCatalog::default(),
+                    directory: PathBuf::new(),
+                    items: Vec::new(),
+                })
+            },
+            |event| match event {
+                Some(FetchEvent::Item(_)) => batch.push(
+                    serde_json::from_value(serde_json::json!({
+                        "item_key": "fixture:image", "primary_kind": "image",
+                    }))
+                    .unwrap(),
+                ),
+                None => batch.flush_due(),
+                _ => panic!("unexpected crawl event"),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch.items.is_empty());
+        assert_eq!(batch.seq, 1);
+    }
+
+    #[test]
+    fn crawl_variants_have_distinct_item_namespaces() {
+        let settings = PluginSettings::default();
+        let key = |entries: &[(&str, ControlValue)]| {
+            let mut config = crate::schema::default_entry_config("https://example.test/page/*");
+            config.extend(
+                entries
+                    .iter()
+                    .map(|(key, val)| ((*key).to_owned(), val.clone())),
+            );
+            let parsed =
+                parse_catalog_entry(&config, settings.default_cookie_browser.as_deref()).unwrap();
+            catalog_variant(&parsed, &settings).0
+        };
+        let variants = [
+            key(&[]),
+            key(&[("page_end", ControlValue::Number(3.0))]),
+            key(&[("page_step", ControlValue::Number(2.0))]),
+            key(&[("max_items", ControlValue::Number(10.0))]),
+            key(&[("max_video_height", ControlValue::Text("1080".into()))]),
+            key(&[("scroll_for_more", ControlValue::Bool(true))]),
+        ];
+        assert_eq!(
+            variants.iter().collect::<HashSet<_>>().len(),
+            variants.len()
+        );
+        assert_eq!(variants[0], key(&[("as_folder", ControlValue::Bool(true))]));
     }
 }

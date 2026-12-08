@@ -391,6 +391,7 @@ impl ItemActions {
 
     /// Forgets what a host said, as a new connection does.
     fn forget_host(&mut self) {
+        self.engine.roots.set_host_download_directory(None);
         self.catalog.clear();
         self.state = CatalogState::NotAsked;
         self.live.clear();
@@ -404,6 +405,7 @@ impl ItemActions {
     /// again as menus open, after a plugin change may have altered both. The
     /// old catalog goes at once, so no menu offers what may be gone.
     pub(crate) fn invalidate(&mut self) {
+        self.engine.roots.set_host_download_directory(None);
         self.catalog.clear();
         self.state = CatalogState::NotAsked;
         self.live.clear();
@@ -452,6 +454,9 @@ impl ItemActions {
         };
         match reply.try_recv() {
             Ok(Ok(catalog)) => {
+                self.engine.roots.set_host_download_directory(
+                    catalog.catalog_downloads_directory.map(PathBuf::from),
+                );
                 self.catalog = catalog.actions;
                 self.state = CatalogState::Ready;
             }
@@ -469,7 +474,7 @@ impl ItemActions {
         self.jobs
             .values()
             .filter(|job| job.action_id == action_id && job.point_key.as_deref() == point_key)
-            .max_by(|left, right| left.job_id.cmp(&right.job_id))
+            .max_by_key(|job| self.job_stamps.get(&job.job_id))
             .cloned()
     }
 
@@ -480,6 +485,20 @@ impl ItemActions {
         action_id: &str,
         state: ActionJobState,
     ) {
+        if state.status == ActionJobStatus::Running
+            && self.jobs.get(job_id).is_some_and(|record| {
+                matches!(
+                    record.state.status,
+                    ActionJobStatus::Completed
+                        | ActionJobStatus::Failed
+                        | ActionJobStatus::Cancelled
+                ) || record.state.progress.is_some_and(|progress| {
+                    state.progress.is_none_or(|incoming| incoming < progress)
+                })
+            })
+        {
+            return;
+        }
         self.clock += 1;
         self.job_stamps.insert(job_id.to_owned(), self.clock);
         let record = self
@@ -819,6 +838,18 @@ pub(crate) fn drive_item_actions(
 
     actions.poll_catalog(&scene.client, Instant::now(), wake.clone());
 
+    // The folders effects may act on.
+    actions
+        .engine
+        .roots
+        .set_download_directory(download_directory(&download_settings.destination));
+    actions.engine.roots.set_source_roots(
+        local_roots(&start_menu.sources)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    );
+
     // Per-item answers.
     let mut arrived = Vec::new();
     actions
@@ -833,7 +864,12 @@ pub(crate) fn drive_item_actions(
         });
     for (key, asked_at, result) in arrived {
         match result {
-            Ok(answer) => actions.apply_live(&key, asked_at, answer.actions),
+            Ok(answer) => {
+                actions.engine.roots.set_host_download_directory(
+                    answer.catalog_downloads_directory.map(PathBuf::from),
+                );
+                actions.apply_live(&key, asked_at, answer.actions);
+            }
             Err(error) => eprintln!("Failed to fetch the actions of {key}: {error}"),
         }
     }
@@ -866,18 +902,6 @@ pub(crate) fn drive_item_actions(
         }
     }
 
-    // The folders effects may act on.
-    actions
-        .engine
-        .roots
-        .set_download_directory(download_directory(&download_settings.destination));
-    actions.engine.roots.set_source_roots(
-        local_roots(&start_menu.sources)
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(),
-    );
-
     // Actions that answered.
     let mut finished = Vec::new();
     actions
@@ -904,7 +928,11 @@ pub(crate) fn drive_item_actions(
     for (action, point_keys, result) in finished {
         match result {
             Ok(response) => {
-                if let Some(job_id) = &response.job_id {
+                if let Some(job_id) = response
+                    .job_id
+                    .as_ref()
+                    .filter(|job_id| !actions.jobs.contains_key(*job_id))
+                {
                     actions.upsert_job(
                         job_id,
                         point_keys.first().map(String::as_str),
@@ -1238,6 +1266,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn late_execute_response_keeps_newer_streamed_download_state() {
+        let mut actions = ItemActions::default();
+        running_download(&mut actions);
+        let mut start = job_state(ActionJobStatus::Running);
+        start.progress = None;
+        actions.upsert_job("job-1", Some("k1"), "download", start.clone());
+        assert_eq!(
+            actions
+                .job_for(Some("k1"), "download")
+                .unwrap()
+                .state
+                .progress,
+            Some(0.5)
+        );
+
+        let completed = job_state(ActionJobStatus::Completed);
+        actions.upsert_job("job-1", Some("k1"), "download", completed.clone());
+        actions.upsert_job("job-1", Some("k1"), "download", start);
+        assert_eq!(
+            actions.job_for(Some("k1"), "download").unwrap().state,
+            completed
+        );
+    }
+
     fn authoritative_download(label: &str, job_state: Option<ActionJobState>) -> ActionDescriptor {
         ActionDescriptor {
             label: label.to_owned(),
@@ -1568,6 +1621,7 @@ mod tests {
         let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let fresh = serde_json::to_string(&ActionCatalogResponse {
             actions: vec![action("fresh", CapPredicate::Always)],
+            ..Default::default()
         })
         .unwrap();
         let server = std::thread::spawn(move || {

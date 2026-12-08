@@ -58,6 +58,7 @@ pub fn local_schema() -> SourceSchema {
         }]))
         .expect("local source schema"),
         visible_when: BTreeMap::new(),
+        numeric_presets: Default::default(),
         uses_browser_cookies: false,
     }
 }
@@ -88,7 +89,9 @@ pub fn validate_local(values: &ControlValues) -> SourceValidateResult {
 pub fn source_item(path: &Path, extra_extensions: &BTreeSet<String>) -> Option<SourceItem> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     let mime = mime_for_extension(&extension);
-    if !mime.is_some_and(builtin_extensions) && !extra_extensions.contains(&extension) {
+    if extension == "json"
+        || (!mime.is_some_and(builtin_extensions) && !extra_extensions.contains(&extension))
+    {
         return None;
     }
     let stamp = file_stamp(path).ok()?;
@@ -113,10 +116,13 @@ pub fn source_item(path: &Path, extra_extensions: &BTreeSet<String>) -> Option<S
             height: None,
             duration_seconds: None,
         }],
-        facets: BTreeMap::from([(
-            "std.path".into(),
-            FacetValue::Text(path.to_string_lossy().into_owned()),
-        )]),
+        facets: BTreeMap::from([
+            (
+                "std.path".into(),
+                FacetValue::Text(path.to_string_lossy().into_owned()),
+            ),
+            ("std.media_type".into(), FacetValue::Text(kind.into())),
+        ]),
         caps: vec!["origin:core.local_fs".into(), "file:local".into()],
     })
 }
@@ -124,6 +130,7 @@ pub fn source_item(path: &Path, extra_extensions: &BTreeSet<String>) -> Option<S
 pub fn walk_local(
     root: &Path,
     extensions: &BTreeSet<String>,
+    excluded: &BTreeSet<PathBuf>,
     cancelled: impl Fn() -> bool,
     mut visit: impl FnMut(SourceItem) -> bool,
 ) {
@@ -131,6 +138,7 @@ pub fn walk_local(
         .max_depth(128)
         .sort_by_file_name()
         .into_iter()
+        .filter_entry(|entry| !excluded.contains(entry.path()))
         .take_while(|_| !cancelled())
         .filter_map(Result::ok)
     {
@@ -233,7 +241,9 @@ pub(crate) fn probe_file_cancellable(
     let path = Path::new(path);
     let mut facets = BTreeMap::new();
     let mut representations = Vec::new();
-    if let Ok(created) = fs::metadata(path).and_then(|metadata| metadata.created()) {
+    if let Ok(created) =
+        fs::metadata(path).and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
+    {
         if let Ok(duration) = created.duration_since(UNIX_EPOCH) {
             facets.insert(
                 "std.created_at".into(),
@@ -432,6 +442,12 @@ pub fn grid_section(values: &ControlValues) -> serde_json::Value {
     })
 }
 
+pub fn legacy_url_cache() -> Option<PathBuf> {
+    spatial_plugin_url_catalog::media::legacy_cache_dir()
+        .canonicalize()
+        .ok()
+}
+
 pub fn canonical_roots(paths: impl IntoIterator<Item = String>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     paths
@@ -444,6 +460,32 @@ pub fn canonical_roots(paths: impl IntoIterator<Item = String>) -> Vec<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_walk_skips_data_files_and_owned_subtrees() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let plot = root.join("separate-source");
+        let cache = root.join("managed-cache");
+        for folder in [&plot, &cache] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("hidden.png"), b"image").unwrap();
+        }
+        fs::write(root.join("one.png"), b"image").unwrap();
+        fs::write(root.join("data.json"), b"{}").unwrap();
+        let mut files = Vec::new();
+        walk_local(
+            &root,
+            &BTreeSet::from(["json".to_owned()]),
+            &BTreeSet::from([plot, cache]),
+            || false,
+            |item| {
+                files.push(item.face_label.unwrap());
+                true
+            },
+        );
+        assert_eq!(files, ["one.png"]);
+    }
 
     #[test]
     fn hierarchy_matches_three_level_folder_layout() {

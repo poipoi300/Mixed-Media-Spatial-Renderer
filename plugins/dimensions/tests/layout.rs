@@ -370,7 +370,9 @@ fn membership_growth_preserves_the_coordinate_frame() {
 #[test]
 fn packing_and_spacing_change_the_block_frame() {
     let (mut params, attachments) = mixed();
-    params.control_values.clear();
+    for axis in params.control_values.values_mut() {
+        *axis = text("none");
+    }
     let compact = run(&params, &attachments);
     let points = &compact.points;
     assert!(points.iter().any(|point| point.position[2] != 0.0));
@@ -407,4 +409,93 @@ fn malformed_binary_attachment_is_an_rpc_error() {
         .to_string()
         .contains("attachment length"));
     assert!(serde_json::from_value::<LayoutProjectParams>(json!({"item_ids": []})).is_err());
+}
+
+fn axis_values(result: &LayoutProjectResult) -> [String; 3] {
+    let panel = panel(result);
+    ["x_axis", "y_axis", "z_axis"].map(|axis| panel.find(axis).unwrap().value().unwrap().as_text())
+}
+
+#[test]
+fn url_hierarchy_defaults_use_the_emitting_alias_and_keep_cleared_axes() {
+    let (mut params, _) = mixed();
+    params.control_values.clear();
+    params.facet_columns = vec![
+        inline("gallery.catalog", "Catalog", &["example.test"], &[0; 6]),
+        inline("gallery.page", "Page", &["1", "2"], &[0, 0, 1, 1, 1, 1]),
+        inline("gallery.linked_page", "Linked page", &["Page A"], &[0; 6]),
+    ];
+    assert_eq!(
+        axis_values(&run(&params, &AttachmentMap::default())),
+        ["gallery.catalog", "gallery.page", "gallery.linked_page"]
+    );
+    params.control_values.extend([
+        ("x_axis".into(), text("none")),
+        ("y_axis".into(), text("std.url_linked_page")),
+        ("z_axis".into(), text("gallery.catalog")),
+    ]);
+    assert_eq!(
+        axis_values(&run(&params, &AttachmentMap::default())),
+        ["none", "gallery.linked_page", "gallery.catalog"]
+    );
+}
+
+#[test]
+fn a_single_plot_supplies_axes_in_annotation_order() {
+    let (mut params, _) = mixed();
+    params.control_values.clear();
+    params.facet_columns = vec![
+        inline(
+            "workflow.xyz_y",
+            "Sampler",
+            &["Euler", "Heun"],
+            &[0, 0, 0, 1, 1, 1],
+        ),
+        inline("workflow.xyz_plot", "Plot", &["Run"], &[0; 6]),
+        inline(
+            "workflow.xyz_x",
+            "Steps",
+            &["10", "20"],
+            &[0, 1, 1, 0, 0, 1],
+        ),
+    ];
+    assert_eq!(
+        axis_values(&run(&params, &AttachmentMap::default())),
+        ["workflow.xyz_x", "workflow.xyz_y", "none"]
+    );
+}
+
+#[test]
+fn varying_metadata_rank_by_prevalence_then_fall_back_to_standard_dimensions() {
+    let (mut params, mut attachments) = mixed();
+    params.control_values.clear();
+    params.facet_columns = vec![
+        inline(
+            "workflow.sampler",
+            "Sampler",
+            &["Euler", "Heun"],
+            &[0, MISSING, 1, MISSING, 0, 0],
+        ),
+        inline(
+            "workflow.checkpoint",
+            "Checkpoint",
+            &["A", "B"],
+            &[0, 0, 1, 0, 1, 1],
+        ),
+        inline("workflow.constant", "Constant", &["Yes"], &[0; 6]),
+        numeric("std.width", 6, 6),
+        numeric("std.height", 7, 6),
+        inline("std.media_type", "Media type", &["image"], &[0; 6]),
+    ];
+    attachments.insert(6, encode_f32_le(&[100., 200., 300., 400., 200., 100.]));
+    attachments.insert(7, encode_f32_le(&[100., 100., 200., 200., 300., 400.]));
+    assert_eq!(
+        axis_values(&run(&params, &attachments)),
+        ["workflow.checkpoint", "workflow.sampler", "std.height"]
+    );
+    params.facet_columns.drain(..3);
+    assert_eq!(
+        axis_values(&run(&params, &attachments)),
+        ["std.height", "std.width", "none"]
+    );
 }

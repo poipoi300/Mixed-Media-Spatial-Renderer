@@ -223,6 +223,10 @@ impl PluginContext {
         &self.cancel
     }
 
+    pub fn send_action_update(&self, update: crate::protocol::content::ActionUpdate) -> Result<()> {
+        self.notify(methods::ACTION_UPDATE, update)
+    }
+
     pub fn send_activity(&self, notice: PluginActivityNotice) -> Result<()> {
         self.notify(methods::PLUGIN_ACTIVITY, notice)
     }

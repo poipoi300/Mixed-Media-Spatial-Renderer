@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,10 +14,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use spatial_api::{
-    ControlValues, PluginLogsResponse, PluginPreviewRequest, PluginPreviewResponse, PluginStatus,
-    PluginsListResponse,
+    ActionJobState, ActionJobStatus, ControlValues, PluginLogsResponse, PluginPreviewRequest,
+    PluginPreviewResponse, PluginStatus, PluginsListResponse,
 };
-use spatial_plugin_protocol::content::methods::*;
+use spatial_plugin_protocol::content::{methods::*, ActionUpdate};
 use spatial_plugin_protocol::{
     CancelParams, ContentStamp, FrameKind, MemoryReservation, PluginActivityNotice,
     PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult, PluginsConfig,
@@ -49,6 +49,7 @@ pub struct ReadGrant {
     pub mime: String,
     pub stamp: Option<ContentStamp>,
     pub roots: Arc<Vec<PathBuf>>,
+    pub source_roots: Option<Arc<RwLock<Vec<PathBuf>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,8 +60,16 @@ struct ReadItemParams {
 }
 
 fn read_grant(grant: &ReadGrant, limit: Option<usize>) -> Result<Vec<u8>> {
-    let path = approved_path(&grant.path, &grant.roots).context("access denied")?;
-    let mut file = transport::open_approved(&path)?;
+    let mut file = {
+        let roots = grant
+            .source_roots
+            .as_ref()
+            .and_then(|roots| roots.read().ok());
+        let path = approved_path(&grant.path, &grant.roots)
+            .or_else(|| approved_path(&grant.path, roots.as_deref()?))
+            .context("access denied")?;
+        transport::open_approved(&path)?
+    };
     let metadata = file.metadata()?;
     let limit = limit.unwrap_or(MAX_FILE_BYTES).min(MAX_FILE_BYTES);
     if !metadata.is_file() || metadata.len() > limit as u64 {
@@ -235,10 +244,46 @@ enum Command {
     Cancel(String, u64),
     ListenSource(String, u64, u64),
     UnlistenSource(u64),
+    ListenAction(String, ActionListener),
+    UnlistenAction(String),
     ViewControls(String, Vec<String>),
     Credit(String, u64),
     Io(String, u64, TransportEvent),
     ReadReady(String, u64, u64, RpcId, String, Result<Vec<u8>>),
+}
+
+pub(crate) struct ActionWatch {
+    supervisor: Supervisor,
+    job_id: String,
+    wake: Receiver<()>,
+    latest: Arc<Mutex<Option<ActionJobState>>>,
+}
+
+struct ActionListener {
+    plugin_id: String,
+    wake: SyncSender<()>,
+    latest: Arc<Mutex<Option<ActionJobState>>>,
+}
+
+impl ActionWatch {
+    pub(crate) fn recv(&self, deadline: Instant) -> Option<ActionJobState> {
+        loop {
+            self.wake
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()?;
+            if let Some(state) = self.latest.lock().expect("action update").take() {
+                return Some(state);
+            }
+        }
+    }
+}
+
+impl Drop for ActionWatch {
+    fn drop(&mut self) {
+        let _ = self
+            .supervisor
+            .send(Command::UnlistenAction(self.job_id.clone()));
+    }
 }
 
 struct Call {
@@ -316,6 +361,7 @@ struct Actor {
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, SyncSender<Event>>,
     sources: BTreeMap<u64, SourceListener>,
+    action_listeners: BTreeMap<String, ActionListener>,
     source_releases: BTreeSet<(String, u64, u64)>,
     activities: BTreeMap<String, PluginActivityNotice>,
     pending_activities: BTreeMap<(u64, String), PluginActivityNotice>,
@@ -441,6 +487,25 @@ impl Supervisor {
         let _ = self.send(Command::Unsubscribe(session));
     }
 
+    pub(crate) fn watch_action(&self, plugin: &str, job_id: &str) -> Result<ActionWatch> {
+        let (tx, wake) = mpsc::sync_channel(1);
+        let latest = Arc::new(Mutex::new(None));
+        self.send(Command::ListenAction(
+            job_id.into(),
+            ActionListener {
+                plugin_id: plugin.into(),
+                wake: tx,
+                latest: latest.clone(),
+            },
+        ))?;
+        Ok(ActionWatch {
+            supervisor: self.clone(),
+            job_id: job_id.into(),
+            wake,
+            latest,
+        })
+    }
+
     pub fn listen_source(&self, id: &str, ingest: u64, session: u64) -> Result<()> {
         self.send(Command::ListenSource(id.into(), ingest, session))
     }
@@ -553,6 +618,7 @@ impl Actor {
             registry,
             listeners: BTreeMap::new(),
             sources: BTreeMap::new(),
+            action_listeners: BTreeMap::new(),
             source_releases: BTreeSet::new(),
             activities: BTreeMap::new(),
             pending_activities: BTreeMap::new(),
@@ -730,6 +796,12 @@ impl Actor {
                 let _ = reply.send(self.publish_change(change, commit));
             }
             Command::Call(id, call) => self.queue(&id, call),
+            Command::ListenAction(job, listener) => {
+                self.action_listeners.insert(job, listener);
+            }
+            Command::UnlistenAction(job) => {
+                self.action_listeners.remove(&job);
+            }
             Command::ViewerPresence(session, connected) => {
                 if connected {
                     self.viewers.insert(session);
@@ -1100,6 +1172,8 @@ impl Actor {
     }
 
     fn reset(&mut self, id: &str, reason: &str, crashed: bool) {
+        self.action_listeners
+            .retain(|_, listener| listener.plugin_id != id);
         self.log(id, reason.to_owned());
         self.sources.retain(|_, source| source.plugin_id != id);
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
@@ -1547,6 +1621,27 @@ impl Actor {
                     reservation,
                 });
                 self.flush_sources();
+            }
+            ACTION_UPDATE => {
+                let Ok(update) = serde_json::from_value::<ActionUpdate>(note.params) else {
+                    return;
+                };
+                let Some(listener) = self
+                    .action_listeners
+                    .get(&update.job_id)
+                    .filter(|listener| listener.plugin_id == id)
+                else {
+                    return;
+                };
+                if update.state.status == ActionJobStatus::Unknown {
+                    return;
+                }
+                let terminal = update.state.status != ActionJobStatus::Running;
+                *listener.latest.lock().expect("action update") = Some(update.state);
+                let _ = listener.wake.try_send(());
+                if terminal {
+                    self.action_listeners.remove(&update.job_id);
+                }
             }
             PLUGIN_ACTIVITY => {
                 if let Ok(notice) = serde_json::from_value::<PluginActivityNotice>(note.params) {

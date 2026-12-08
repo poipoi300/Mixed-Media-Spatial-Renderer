@@ -15,9 +15,13 @@ use spatial_api::{MediaStream, UrlCatalog};
 use spatial_plugin_protocol::{ContentStamp, MediaFetchResult, RepresentationRole};
 use spatial_sdk::{cleanup_old_cache_versions, CancelToken};
 use tempfile::NamedTempFile;
-use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind};
+use url_catalog::{
+    DownloadProgress, FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind,
+};
 
 use crate::schema::PluginSettings;
+
+pub use url_catalog::legacy_cache_dir;
 
 pub const CACHE_VERSION: &str = "1";
 pub const CACHE_VERSION_DIR: &str = "v1";
@@ -200,6 +204,18 @@ pub trait MediaBackend: Send + Sync + 'static {
         cancel: &AtomicBool,
     ) -> Result<PathBuf, String>;
 
+    fn save_media_with_progress(
+        &self,
+        item: &FetchedItem,
+        catalog_dir: &Path,
+        destination: Option<&Path>,
+        options: &FetchOptions,
+        cancel: &AtomicBool,
+        _progress: DownloadProgress,
+    ) -> Result<PathBuf, String> {
+        self.save_media(item, catalog_dir, destination, options, cancel)
+    }
+
     fn saved_copy(&self, catalog_dir: &Path, source_url: &str) -> Option<PathBuf>;
 }
 
@@ -237,6 +253,25 @@ impl MediaBackend for UrlCatalogBackend {
         cancel: &AtomicBool,
     ) -> Result<PathBuf, String> {
         url_catalog::save_media(item, catalog_dir, destination, options, cancel)
+    }
+
+    fn save_media_with_progress(
+        &self,
+        item: &FetchedItem,
+        catalog_dir: &Path,
+        destination: Option<&Path>,
+        options: &FetchOptions,
+        cancel: &AtomicBool,
+        progress: DownloadProgress,
+    ) -> Result<PathBuf, String> {
+        url_catalog::save_media_with_progress(
+            item,
+            catalog_dir,
+            destination,
+            options,
+            cancel,
+            Some(progress),
+        )
     }
 
     fn saved_copy(&self, catalog_dir: &Path, source_url: &str) -> Option<PathBuf> {

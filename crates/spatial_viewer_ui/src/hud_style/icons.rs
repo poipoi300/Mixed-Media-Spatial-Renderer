@@ -24,6 +24,7 @@ pub enum HudIcon {
     Redo,
     Menu,
     Performance,
+    ChevronLeft,
     ChevronRight,
     ChevronDown,
 }
@@ -35,10 +36,11 @@ const UNDO_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb
 const REDO_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90105");
 const MENU_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90106");
 const PERFORMANCE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90107");
+const CHEVRON_LEFT_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90110");
 const CHEVRON_RIGHT_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90108");
 const CHEVRON_DOWN_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90109");
 
-const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 9] = [
+const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 10] = [
     (
         HudIcon::Billboards,
         BILLBOARDS_HANDLE,
@@ -75,6 +77,11 @@ const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 9] = [
         include_str!("../../../../assets/icons/performance.svg"),
     ),
     (
+        HudIcon::ChevronLeft,
+        CHEVRON_LEFT_HANDLE,
+        include_str!("../../../../assets/icons/chevron-left.svg"),
+    ),
+    (
         HudIcon::ChevronRight,
         CHEVRON_RIGHT_HANDLE,
         include_str!("../../../../assets/icons/chevron-right.svg"),
@@ -97,6 +104,7 @@ impl HudIcon {
             Self::Redo => REDO_HANDLE,
             Self::Menu => MENU_HANDLE,
             Self::Performance => PERFORMANCE_HANDLE,
+            Self::ChevronLeft => CHEVRON_LEFT_HANDLE,
             Self::ChevronRight => CHEVRON_RIGHT_HANDLE,
             Self::ChevronDown => CHEVRON_DOWN_HANDLE,
         }

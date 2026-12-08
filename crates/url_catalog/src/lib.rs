@@ -28,6 +28,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,13 @@ use yt_dlp::{Extractors, VideoOutcome, VideoTarget, YtDlp};
 /// A depth search stops after this many pages per catalog, so a link-dense
 /// site cannot turn one catalog into a crawl of the whole site.
 pub const MAX_PAGES_PER_CATALOG: usize = 500;
+
+/// The pre-plugin location for URL catalog manifests and media.
+pub fn legacy_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(UrlCatalog::LEGACY_CACHE_SUBDIRECTORY)
+}
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const MANIFEST_VERSION: u32 = 3;
 /// Ends the narrowest level of a page's link previews, which sit beside the
@@ -204,6 +212,8 @@ impl From<std::io::Error> for FetchError {
 pub struct FetchOptions {
     /// Holds one folder per catalog.
     pub cache_dir: PathBuf,
+    /// Older cache roots to consult when a catalog has no usable local manifest.
+    pub fallback_cache_dirs: Vec<PathBuf>,
     /// The yt-dlp executable; a bare name is looked up on `PATH`.
     pub yt_dlp: PathBuf,
     /// The browser whose cookies requests carry, read through yt-dlp; `None`
@@ -215,6 +225,7 @@ impl FetchOptions {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             cache_dir: cache_dir.into(),
+            fallback_cache_dirs: Vec::new(),
             yt_dlp: PathBuf::from("yt-dlp"),
             cookies_from_browser: Some(DEFAULT_COOKIE_BROWSER.to_owned()),
         }
@@ -362,6 +373,12 @@ impl Fetch<'_> {
         (self.on_event)(FetchEvent::Warning(message));
     }
 
+    fn at_item_limit(&self) -> bool {
+        self.catalog
+            .max_items
+            .is_some_and(|limit| self.items.len() >= limit as usize)
+    }
+
     fn search_depth(&self) -> u32 {
         self.catalog.search_depth.min(UrlCatalog::MAX_SEARCH_DEPTH)
     }
@@ -383,6 +400,9 @@ impl Fetch<'_> {
         for start in &starts {
             self.check_cancelled()?;
             let outcome = self.search_from(start)?;
+            if self.at_item_limit() {
+                break;
+            }
             // Past the last page, sites answer with an error, an empty page,
             // or the last real page again.
             if outcome.start_failed || outcome.start_page_items == 0 {
@@ -404,6 +424,9 @@ impl Fetch<'_> {
         let mut queue = VecDeque::from([(start.url.clone(), 0u32)]);
         while let Some((page_url, depth)) = queue.pop_front() {
             self.check_cancelled()?;
+            if self.at_item_limit() {
+                break;
+            }
             if self.visited_pages.len() >= MAX_PAGES_PER_CATALOG {
                 if !self.page_limit_reported {
                     self.page_limit_reported = true;
@@ -733,6 +756,9 @@ impl Fetch<'_> {
         hierarchy: &UrlHierarchy,
         page_number: Option<u32>,
     ) {
+        if self.at_item_limit() {
+            return;
+        }
         // One file found from several pages belongs to the first. Streamed
         // items without a thumbnail have no local path and deduplicate by
         // stream URL instead.
@@ -834,6 +860,9 @@ struct Manifest {
 }
 
 fn read_manifest(directory: &Path) -> Vec<FetchedItem> {
+    let Ok(root) = directory.canonicalize() else {
+        return Vec::new();
+    };
     let Ok(contents) = fs::read_to_string(directory.join(MANIFEST_FILE_NAME)) else {
         return Vec::new();
     };
@@ -844,9 +873,45 @@ fn read_manifest(directory: &Path) -> Vec<FetchedItem> {
         .unwrap_or_default()
         .into_iter()
         .filter(|item| {
-            item.path.is_file() || (item.path.as_os_str().is_empty() && item.stream.is_some())
+            (item.path.as_os_str().is_empty() && item.stream.is_some())
+                || item
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| path.starts_with(&root) && path.is_file())
         })
         .collect()
+}
+
+fn cached_catalog(
+    catalog: &UrlCatalog,
+    directory: &Path,
+    options: &FetchOptions,
+    page_step: u32,
+) -> Option<(PathBuf, Vec<FetchedItem>)> {
+    std::iter::once(directory.to_path_buf())
+        .chain(
+            options
+                .fallback_cache_dirs
+                .iter()
+                .map(|root| catalog_directory(root, catalog)),
+        )
+        .find_map(|dir| {
+            let mut items = read_manifest(&dir);
+            if catalog.is_paged() {
+                let step = page_step.max(1);
+                items.retain(|item| {
+                    item.page_number.is_some_and(|number| {
+                        number
+                            .checked_sub(catalog.first_page)
+                            .is_some_and(|offset| {
+                                offset % step == 0 && offset / step < catalog.page_limit
+                            })
+                    })
+                });
+            }
+            items.truncate(catalog.max_items.map_or(usize::MAX, |limit| limit as usize));
+            (!items.is_empty()).then(|| (dir, shown_as(items, catalog)))
+        })
 }
 
 /// `items` from a catalog's manifest as `catalog` shows them: the manifest
@@ -866,10 +931,11 @@ fn write_manifest(directory: &Path, items: &[FetchedItem]) -> std::io::Result<()
         items: items.to_vec(),
     };
     let contents = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
-    let path = directory.join(MANIFEST_FILE_NAME);
-    let staging = path.with_extension("json.saving");
-    fs::write(&staging, contents)?;
-    fs::rename(&staging, &path)
+    use std::io::Write as _;
+    let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+    staging.write_all(contents.as_bytes())?;
+    staging.persist(directory.join(MANIFEST_FILE_NAME))?;
+    Ok(())
 }
 
 /// Fetches `catalog`'s media into its folder under the cache directory.
@@ -899,8 +965,7 @@ pub fn fetch_catalog_stepped(
     // A page browsed away from shows what it had when last fetched, without
     // being read again.
     if catalog.as_folder {
-        let saved = read_manifest(&directory);
-        if !saved.is_empty() {
+        if let Some((directory, saved)) = cached_catalog(catalog, &directory, options, page_step) {
             on_event(FetchEvent::Progress(format!(
                 "Showing the {} items of {} fetched before.",
                 saved.len(),
@@ -909,7 +974,7 @@ pub fn fetch_catalog_stepped(
             return Ok(FetchedCatalog {
                 catalog: catalog.clone(),
                 directory,
-                items: shown_as(saved, catalog),
+                items: saved,
             });
         }
     }
@@ -964,19 +1029,20 @@ pub fn fetch_catalog_stepped(
     };
     fetch.run()?;
 
-    let items = if fetch.reached_any_page {
+    fetch.check_cancelled()?;
+    let (directory, items) = if fetch.reached_any_page {
         write_manifest(&directory, &fetch.items)?;
-        fetch.items
+        (directory, fetch.items)
+    } else if let Some((directory, saved)) = cached_catalog(catalog, &directory, options, page_step)
+    {
+        (fetch.on_event)(FetchEvent::Warning(format!(
+            "No page of {} could be read; showing the {} items fetched last time.",
+            fetch.catalog_label,
+            saved.len()
+        )));
+        (directory, saved)
     } else {
-        let saved = shown_as(read_manifest(&directory), catalog);
-        if !saved.is_empty() {
-            (fetch.on_event)(FetchEvent::Warning(format!(
-                "No page of {} could be read; showing the {} items fetched last time.",
-                fetch.catalog_label,
-                saved.len()
-            )));
-        }
-        saved
+        (directory, Vec::new())
     };
     Ok(FetchedCatalog {
         catalog: catalog.clone(),
@@ -1042,6 +1108,20 @@ pub fn save_media(
     options: &FetchOptions,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    save_media_with_progress(item, catalog_directory, destination, options, cancel, None)
+}
+
+/// Receives fractional progress when the downloader knows the download size.
+pub type DownloadProgress = Arc<dyn Fn(f32) + Send + Sync>;
+
+pub fn save_media_with_progress(
+    item: &FetchedItem,
+    catalog_directory: &Path,
+    destination: Option<&Path>,
+    options: &FetchOptions,
+    cancel: &AtomicBool,
+    progress: Option<DownloadProgress>,
+) -> Result<PathBuf, String> {
     let folder = match (destination, &item.stream) {
         (Some(destination), _) => destination.join(site_folder_name(&item.page_url)),
         (None, Some(_)) => catalog_directory.join("videos"),
@@ -1063,7 +1143,12 @@ pub fn save_media(
         executable: &options.yt_dlp,
         cookies: cookies.as_ref(),
     }
-    .save_source(source, &folder, &|| cancel.load(Ordering::Relaxed))?;
+    .save_source(
+        source,
+        &folder,
+        &|| cancel.load(Ordering::Relaxed),
+        progress,
+    )?;
     saved::remember_saved(catalog_directory, &source.url, &saved)
         .map_err(|error| format!("Saved {} but could not record it: {error}", saved.display()))?;
     Ok(saved)
@@ -1281,11 +1366,62 @@ mod tests {
     }
 
     #[test]
+    fn a_capped_crawl_publishes_the_manifest_without_cancelling() {
+        let address = serve_gallery(3);
+        let cache = tempfile::tempdir().unwrap();
+        let mut options = FetchOptions::new(cache.path());
+        options.yt_dlp = cache.path().join("missing-yt-dlp");
+        options.cookies_from_browser = None;
+        let mut catalog = UrlCatalog::new(format!("{address}/gallery/*"));
+        catalog.max_items = Some(1);
+        let cancel = AtomicBool::new(false);
+        let fetched = fetch_catalog(&catalog, &options, &cancel, &mut |_| {}).unwrap();
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert_eq!(fetched.items.len(), 1);
+        assert_eq!(read_manifest(&fetched.directory), fetched.items);
+    }
+
+    #[test]
+    fn a_folder_reads_its_legacy_cache_manifest_without_fetching() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = cache.path().join(UrlCatalog::LEGACY_CACHE_SUBDIRECTORY);
+        let mut catalog = UrlCatalog::new("http://127.0.0.1:9/gallery/*");
+        catalog.as_folder = true;
+        let dir = catalog_directory(&old, &catalog);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("item.jpg");
+        fs::write(&path, b"cached image").unwrap();
+        let item = FetchedItem {
+            path,
+            media_kind: MediaKind::Image,
+            media_url: "http://127.0.0.1:9/item.jpg".into(),
+            page_url: "http://127.0.0.1:9/gallery/1".into(),
+            links_to: None,
+            stream: None,
+            hierarchy: UrlHierarchy {
+                catalog: "Gallery".into(),
+                page: "1".into(),
+                linked_page: "Gallery".into(),
+            },
+            page_number: Some(1),
+        };
+        write_manifest(&dir, std::slice::from_ref(&item)).unwrap();
+        let mut options = FetchOptions::new(cache.path().join("current"));
+        options.fallback_cache_dirs.push(old);
+        let result =
+            fetch_catalog(&catalog, &options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(result.directory, dir);
+        assert_eq!(result.items, shown_as(vec![item], &catalog));
+        assert!(!options.cache_dir.exists());
+    }
+
+    #[test]
     fn numbered_pages_are_each_their_own_page_even_when_linked_from_the_last() {
         let address = serve_gallery(3);
         let cache = tempfile::tempdir().unwrap();
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
             // No video can be found on these pages; a missing yt-dlp only
             // warns.
             yt_dlp: cache.path().join("no-yt-dlp"),
@@ -1323,6 +1459,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
             cookies_from_browser: None,
         };
@@ -1377,6 +1514,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
             cookies_from_browser: None,
         };
@@ -1464,6 +1602,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
             cookies_from_browser: None,
         };
@@ -1500,6 +1639,7 @@ mod tests {
 
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
             yt_dlp: fake_yt_dlp,
             cookies_from_browser: None,
         };

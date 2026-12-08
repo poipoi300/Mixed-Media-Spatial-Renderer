@@ -223,6 +223,7 @@ fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
         core_builtin::walk_local(
             root.path(),
             &BTreeSet::new(),
+            &BTreeSet::new(),
             || false,
             |item| {
                 catalog.upsert(&owner, item);

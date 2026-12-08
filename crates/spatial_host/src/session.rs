@@ -345,6 +345,43 @@ impl Sessions {
         self.lookup(session, |reply| Command::Item(key.into(), reply))
     }
 
+    pub(crate) fn follow_action(
+        &self,
+        watch: crate::supervisor::ActionWatch,
+        session: Option<String>,
+        job: String,
+        action_id: String,
+        point_key: Option<String>,
+        deadline: Duration,
+    ) {
+        let sessions = self.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + deadline;
+            loop {
+                let state = watch
+                    .recv(deadline)
+                    .unwrap_or_else(|| spatial_api::ActionJobState {
+                        status: spatial_api::ActionJobStatus::Failed,
+                        label: Some("Try again".into()),
+                        detail: Some("The download worker stopped responding.".into()),
+                        result_path: None,
+                        progress: None,
+                    });
+                let terminal = state.status != spatial_api::ActionJobStatus::Running;
+                sessions.action(
+                    json!({
+                        "kind": "action_state", "job_id": job, "action_id": action_id,
+                        "point_key": point_key, "state": state,
+                    }),
+                    session.as_deref(),
+                );
+                if terminal {
+                    break;
+                }
+            }
+        });
+    }
+
     pub fn action(&self, event: Value, session: Option<&str>) {
         if let Some(id) = session {
             if let Ok(handle) = self.handle(id) {

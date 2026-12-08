@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use spatial_api::{ControlValues, ProjectionPoint, WebMedia};
+use spatial_api::{ControlValue, ControlValues, ProjectionPoint, WebMedia};
 use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
 use spatial_plugin_protocol::{
     AcceptSelector, ContentStamp, EnrichBatchItem, EnrichItemOutput, EnricherItemState,
@@ -142,6 +142,49 @@ pub fn approved_path(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
         .iter()
         .any(|root| canonical != *root && canonical.starts_with(root))
         .then_some(canonical)
+}
+
+pub(crate) fn local_source_paths(config: &ControlValues) -> impl Iterator<Item = &Path> {
+    let path = |key| match config.get(key) {
+        Some(ControlValue::Text(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    path("path")
+        .into_iter()
+        .chain(path("roots").into_iter().flat_map(str::lines))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains("://"))
+        .map(Path::new)
+}
+
+pub(crate) fn validated_source_roots(
+    configured: &ControlValues,
+    normalized: &ControlValues,
+) -> BTreeSet<PathBuf> {
+    let canonical = |config| {
+        local_source_paths(config)
+            .filter_map(|path| {
+                if let Ok(relative) = path.strip_prefix("~") {
+                    dirs::home_dir()?.join(relative).canonicalize().ok()
+                } else {
+                    path.canonicalize().ok()
+                }
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let configured = canonical(configured);
+    canonical(normalized)
+        .intersection(&configured)
+        .filter_map(|path| {
+            if path.is_dir() {
+                Some(path.clone())
+            } else if path.is_file() {
+                path.parent().map(Path::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl Catalog {

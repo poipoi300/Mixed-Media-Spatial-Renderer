@@ -229,6 +229,9 @@ pub struct SourceSchema {
     /// Optional local visibility predicates keyed by widget id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub visible_when: BTreeMap<String, VisibleWhen>,
+    /// Optional ascending values for a source form's numeric step buttons.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub numeric_presets: BTreeMap<String, Vec<f64>>,
     #[serde(default)]
     pub uses_browser_cookies: bool,
 }
@@ -381,6 +384,9 @@ fn default_cap_predicate() -> CapPredicate {
 pub struct ActionCatalogResponse {
     #[serde(default)]
     pub actions: Vec<ActionDescriptor>,
+    /// Canonical local directory approved by the host for saved catalog downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_downloads_directory: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -699,6 +705,10 @@ pub struct LegacyAxesRequest {
     pub axes: ControlValues,
     #[serde(default)]
     pub source_entries: Vec<SourceEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_url_sources: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_alias: Option<String>,
 }
 
 /// One axis position (`0` = X, `1` = Y, `2` = Z) whose legacy index could not be

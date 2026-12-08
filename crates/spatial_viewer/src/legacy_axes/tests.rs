@@ -288,6 +288,10 @@ fn the_lookup_skips_core_disabled_and_unsupporting_plugins_and_sends_the_token()
                             summary("example.off", false),
                             summary("example.plain", true),
                             summary("example.layout", true),
+                            spatial_api::PluginSummary {
+                                alias: "web-pages".into(),
+                                ..summary("builtin:url-catalog", true)
+                            },
                         ],
                         rollback_available: false,
                     };
@@ -308,7 +312,8 @@ fn the_lookup_skips_core_disabled_and_unsupporting_plugins_and_sends_the_token()
         }
         requests
     });
-    let found = lookup(&client, &[Some(0), Some(1), None], &[local_source()]).unwrap();
+    let url = spatial_api::UrlCatalog::new("https://example.test/gallery").to_source_entry();
+    let found = lookup(&client, &[Some(0), Some(1), None], &[local_source(), url]).unwrap();
     let requests = server.join().unwrap();
     assert!(
         requests[0].0.starts_with("GET /plugins "),
@@ -332,6 +337,8 @@ fn the_lookup_skips_core_disabled_and_unsupporting_plugins_and_sends_the_token()
     let body: serde_json::Value = serde_json::from_slice(&requests[2].1).unwrap();
     assert_eq!(body["axes"], serde_json::json!({"x": 0.0, "y": 1.0}));
     assert_eq!(body["source_entries"][0]["plugin_id"], "core.local_fs");
+    assert_eq!(body["has_url_sources"], true);
+    assert_eq!(body["url_alias"], "web-pages");
     let found = found.expect("the second plugin answered");
     assert_eq!(found.ambiguous[0].candidates.len(), 2);
     assert_eq!(found.axes[0].as_deref(), Some("std.hierarchy"));
@@ -526,4 +533,24 @@ fn a_view_being_asked_about_is_not_asked_about_twice() {
         AxesSettled::Migrated { .. }
     ));
     server.join().unwrap();
+}
+
+#[test]
+fn legacy_web_facets_use_the_active_source_alias() {
+    assert_eq!(
+        resolve_url_axis("std.url_catalog", "web-pages"),
+        "web-pages.catalog"
+    );
+    assert_eq!(
+        resolve_url_axis("url-catalog.page", "web-pages"),
+        "web-pages.page"
+    );
+    assert_eq!(
+        resolve_url_axis("web-pages.linked_page", "web-pages"),
+        "web-pages.linked_page"
+    );
+    assert_eq!(
+        resolve_url_axis("std.hierarchy", "web-pages"),
+        "std.hierarchy"
+    );
 }

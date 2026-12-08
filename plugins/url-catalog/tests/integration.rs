@@ -470,6 +470,7 @@ mod rpc_tests {
     use std::os::unix::net::UnixStream;
 
     struct Session {
+        updates: std::collections::VecDeque<spatial_plugin_protocol::content::ActionUpdate>,
         stream: UnixStream,
         server: thread::JoinHandle<spatial_sdk::Result<()>>,
     }
@@ -490,6 +491,7 @@ mod rpc_tests {
                 .with_action(plugin);
             let handle = thread::spawn(move || server.run_over_streams(reader, peer));
             Self {
+                updates: Default::default(),
                 stream,
                 server: handle,
             }
@@ -525,11 +527,29 @@ mod rpc_tests {
                         return response;
                     }
                     RpcMessage::Notification(note) if note.method == "plugin.log" => continue,
+                    RpcMessage::Notification(note) if note.method == ACTION_UPDATE => {
+                        self.updates
+                            .push_back(serde_json::from_value(note.params).unwrap());
+                    }
                     other => {
                         panic!("unexpected message while waiting for response {id}: {other:?}")
                     }
                 }
             }
+        }
+
+        fn next_action_update(&mut self, job_id: &str) -> spatial_api::ActionJobState {
+            let update = self.updates.pop_front().unwrap_or_else(|| loop {
+                match self.next() {
+                    RpcMessage::Notification(note) if note.method == ACTION_UPDATE => {
+                        break serde_json::from_value(note.params).unwrap();
+                    }
+                    RpcMessage::Notification(note) if note.method == "plugin.log" => {}
+                    other => panic!("expected an action update, got {other:?}"),
+                }
+            });
+            assert_eq!(update.job_id, job_id);
+            update.state
         }
 
         fn ok(&mut self, id: u64) -> Value {
@@ -1321,17 +1341,9 @@ fi
         );
         session.ok(2);
 
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(state) = plugin.download_state(&key) {
-                if state.status == ActionJobStatus::Failed {
-                    assert_eq!(state.label.as_deref(), Some(LABEL_TRY_AGAIN));
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "expected Failed state");
-            thread::sleep(Duration::from_millis(10));
-        }
+        let failed = session.next_action_update("job-fail-1");
+        assert_eq!(failed.status, ActionJobStatus::Failed);
+        assert_eq!(failed.label.as_deref(), Some(LABEL_TRY_AGAIN));
 
         session.request(3, ACTION_STATE, json!({ "item_key": key }));
         let state_res: ActionListResult = serde_json::from_value(session.ok(3)).unwrap();
@@ -1356,21 +1368,10 @@ fi
         );
         session.ok(4);
 
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(state) = plugin.download_state(&key) {
-                if state.status == ActionJobStatus::Completed {
-                    assert_eq!(state.label.as_deref(), Some(LABEL_SHOW_IN_FILE_BROWSER));
-                    assert!(Path::new(state.result_path.as_deref().unwrap()).is_file());
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected Completed state on retry"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        let completed = session.next_action_update("job-retry-2");
+        assert_eq!(completed.status, ActionJobStatus::Completed);
+        assert_eq!(completed.label.as_deref(), Some(LABEL_SHOW_IN_FILE_BROWSER));
+        assert!(Path::new(completed.result_path.as_deref().unwrap()).is_file());
 
         session.finish();
     }
@@ -1428,6 +1429,10 @@ fi
         // Cancel the job cleanly.
         session.request(4, ACTION_CANCEL, json!({ "job_id": "job-cancel-1" }));
         session.ok(4);
+        assert_eq!(
+            session.next_action_update("job-cancel-1").status,
+            ActionJobStatus::Cancelled
+        );
 
         session.request(5, ACTION_STATE, json!({ "item_key": key }));
         let cancelled: ActionListResult = serde_json::from_value(session.ok(5)).unwrap();

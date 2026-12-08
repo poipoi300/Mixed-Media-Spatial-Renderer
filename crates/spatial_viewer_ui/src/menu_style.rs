@@ -609,7 +609,15 @@ pub(crate) fn well_row(marker: impl Bundle) -> impl Bundle {
 pub(crate) fn spawn_small_key(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
-    label: &str,
+    label: impl Into<String>,
+) {
+    spawn_small_key_content(parent, action, Text::new(label));
+}
+
+pub(crate) fn spawn_small_key_content(
+    parent: &mut ChildSpawnerCommands,
+    action: ViewerUiButton,
+    label: impl Bundle,
 ) {
     spawn_key(
         parent,
@@ -622,7 +630,7 @@ pub(crate) fn spawn_small_key(
             ..key_node()
         },
         action,
-        Text::new(label),
+        label,
     );
 }
 

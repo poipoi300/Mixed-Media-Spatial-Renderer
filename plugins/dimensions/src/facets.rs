@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::ensure;
@@ -67,6 +68,104 @@ impl<'a> Facets<'a> {
             attachments,
             count,
         }
+    }
+
+    pub fn default_axes(&self, bucket_count: usize) -> Result<[&str; 3]> {
+        let has_values = |key| self.has_values(key, bucket_count);
+        for &key in self.columns.keys() {
+            let Some(prefix) = key.strip_suffix(".catalog") else {
+                continue;
+            };
+            if has_values(key)? {
+                let page = format!("{prefix}.page");
+                let linked = format!("{prefix}.linked_page");
+                let lookup = |key: &str| self.columns.get_key_value(key).map(|(&key, _)| key);
+                if let (Some(page), Some(linked)) = (lookup(&page), lookup(&linked)) {
+                    return Ok([key, page, linked]);
+                }
+            }
+        }
+
+        let mut plots = Vec::new();
+        for &key in self.columns.keys() {
+            if let Some(prefix) = key.strip_suffix(".xyz_plot") {
+                let provenance = format!("{prefix}.result_path");
+                let identities = if self.has_key(&provenance) {
+                    provenance.as_str()
+                } else {
+                    key
+                };
+                let axis = self.axis(identities, bucket_count)?;
+                plots.extend(axis.labels.iter().flatten().map(|_| prefix));
+            }
+        }
+        if let [prefix] = plots.as_slice() {
+            let keys = ["xyz_x", "xyz_y", "xyz_z"].map(|axis| format!("{prefix}.{axis}"));
+            return Ok(keys.each_ref().map(|key| {
+                self.columns
+                    .get_key_value(key.as_str())
+                    .map_or(NONE, |(&key, _)| key)
+            }));
+        }
+
+        let mut candidates = Vec::new();
+        for &key in self.columns.keys() {
+            if key.starts_with("score:") || key == "std.path" {
+                continue;
+            }
+            let axis = self.axis(key, bucket_count)?;
+            if axis.labels.iter().flatten().count() < 2 {
+                continue;
+            }
+            let present = axis
+                .ranks
+                .iter()
+                .filter(|&&rank| axis.label(rank).is_some())
+                .count();
+            candidates.push((key.starts_with("std."), Reverse(present), key));
+        }
+        candidates.sort_unstable();
+        Ok(std::array::from_fn(|index| {
+            candidates.get(index).map_or(NONE, |entry| entry.2)
+        }))
+    }
+
+    fn has_values(&self, key: &str, bucket_count: usize) -> Result<bool> {
+        Ok(self
+            .axis(key, bucket_count)?
+            .labels
+            .iter()
+            .any(Option::is_some))
+    }
+
+    pub fn resolve_key<'b>(&'b self, key: &'b str) -> &'b str {
+        if self.has_key(key) {
+            return key;
+        }
+        let Some(suffix) = key
+            .strip_prefix("std.url_")
+            .or_else(|| key.strip_prefix("url-catalog."))
+        else {
+            return key;
+        };
+        if !matches!(suffix, "catalog" | "page" | "linked_page") {
+            return key;
+        }
+        let suffix = format!(".{suffix}");
+        self.columns
+            .keys()
+            .copied()
+            .find(|candidate| {
+                candidate.strip_suffix(&suffix).is_some_and(|prefix| {
+                    self.columns
+                        .contains_key(format!("{prefix}.catalog").as_str())
+                        && self.columns.contains_key(format!("{prefix}.page").as_str())
+                        && self
+                            .columns
+                            .contains_key(format!("{prefix}.linked_page").as_str())
+                })
+            })
+            .unwrap_or(key)
     }
 
     pub fn has_key(&self, key: &str) -> bool {
