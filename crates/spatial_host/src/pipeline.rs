@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlPersist, ControlValue, ControlValues, ControlWidget, ProjectionPage, ProjectionRequest,
     SourceEntry, ViewKeyInput,
@@ -16,14 +17,14 @@ use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
 use spatial_plugin_protocol::{
     EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl, EnricherItemState,
-    FacetSchema, FacetValue, ItemKey, LayoutProjectParams, LayoutProjectResult, MediaFetchParams,
-    MediaFetchResult, Representation, RepresentationAccess, ScoreAxisPolicy, SourceIngestParams,
-    SourceItem, SourceItemsBatchParams,
+    FacetColumn, FacetSchema, FacetValue, ItemKey, LayoutFacetInputs, LayoutProjectParams,
+    LayoutProjectResult, MediaFetchParams, MediaFetchResult, Representation, RepresentationAccess,
+    ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
 };
 
 use crate::catalog::{
-    approved_path, columns, dock_point, generation, qualify, Catalog, Enricher, Fence, Identities,
-    Item, Origin, ScoreBindings, ScoreFilter,
+    approved_path, dock_point, generation, layout_columns, qualify, Attachments, Catalog, Enricher,
+    Fence, Identities, Item, Origin, ScoreBindings, ScoreFilter,
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
@@ -52,7 +53,6 @@ pub struct Pipeline {
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_due: Instant,
     scan_started: bool,
-    scan_version: u64,
     extensions: BTreeSet<String>,
     probe: Option<Probe>,
     probed: BTreeMap<u64, u64>,
@@ -60,6 +60,7 @@ pub struct Pipeline {
     layouts: BTreeMap<String, LayoutProjectResult>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
+    layout_input_rev: Option<(String, String)>,
     submits: VecDeque<Submit>,
     last_submit: u64,
     sections: BTreeMap<(String, String), Vec<Value>>,
@@ -162,7 +163,6 @@ impl Pipeline {
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
-            scan_version: 0,
             extensions: BTreeSet::new(),
             probe: None,
             probed: BTreeMap::new(),
@@ -170,6 +170,7 @@ impl Pipeline {
             layouts: BTreeMap::new(),
             pending_layout: None,
             layout_attempt: None,
+            layout_input_rev: None,
             submits: VecDeque::new(),
             last_submit: 0,
             sections: BTreeMap::new(),
@@ -318,7 +319,6 @@ impl Pipeline {
         self.scan = None;
         self.scan_due = Instant::now();
         self.scan_started = false;
-        self.scan_version += 1;
     }
 
     pub fn refresh_plugins(&mut self) {
@@ -628,7 +628,7 @@ impl Pipeline {
             let Some((id, rev, repr)) = next else { return };
             self.probed.insert(id, rev);
             let Some(repr) = repr else { continue };
-            if repr.mime.starts_with("video/") {
+            if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
                 let cache = self.cache.join("posters");
                 let (tx, rx) = mpsc::channel();
                 thread::spawn(move || {
@@ -664,6 +664,30 @@ impl Pipeline {
         self.poll_layout();
     }
 
+    pub fn ingest_active(&self) -> bool {
+        !self.scan_started
+            || self.scan.is_some()
+            || self.probe.is_some()
+            || self
+                .catalog
+                .items()
+                .any(|item| self.probed.get(&item.id) != Some(&item.item_rev))
+            || self.sources.values().any(|work| !work.complete)
+            || !self.enrichment.is_empty()
+            || !self.fetches.is_empty()
+    }
+
+    pub fn layout_handoff_pending(&self, previous_layout: &str) -> bool {
+        let active = self.active_layout();
+        active != GRID
+            && active != previous_layout
+            && (!self.layouts.contains_key(&active)
+                || self
+                    .pending_layout
+                    .as_ref()
+                    .is_some_and(|work| work.id == active))
+    }
+
     pub fn ready(&self) -> bool {
         let configured = self
             .entries
@@ -676,9 +700,7 @@ impl Pipeline {
             });
         let active = self.active_layout();
         self.scan_started
-            && self.scan.is_none()
-            && self.enrichment.is_empty()
-            && self.fetches.is_empty()
+            && !self.ingest_active()
             && configured.into_iter().all(|entry| {
                 self.sources
                     .get(&entry.plugin_id)
@@ -826,31 +848,62 @@ impl Pipeline {
         if plugin.status != spatial_api::PluginStatus::Running {
             return;
         }
-        let items: Vec<_> = self.catalog.items().collect();
         let bindings = self.bindings();
-        let filtered = bindings.filter(&items);
-        let eligible: Vec<_> = items
-            .into_iter()
-            .filter(|item| !filtered.contains_key(&item.id))
-            .collect();
         let submit_index = self
             .submits
             .iter()
             .position(|submit| submit.alias == plugin.alias.as_str());
         let submit = submit_index.and_then(|index| self.submits.get(index));
         let view_controls = self.current_plugin_controls(plugin, submit);
-        let signature = signature(&(
-            self.catalog.revision,
+        let place_score_channel = bindings.axis_channel(decl.score_axis);
+        let request_inputs = (
             &id,
             &view_controls,
-            &bindings.place,
+            &place_score_channel,
             self.request.offset,
             self.page_limit(),
             plugin.worker_gen,
             plugin.config_rev,
-            self.scan_version,
+        );
+        let dirty_key = signature(&(
+            self.catalog.revision,
+            &request_inputs,
+            &self.values,
+            &self.schemas,
         ));
+        if submit.is_none()
+            && self
+                .layout_input_rev
+                .as_ref()
+                .is_some_and(|(observed, revision)| {
+                    observed == &dirty_key && self.layout_attempt.as_ref() == Some(revision)
+                })
+        {
+            return;
+        }
+        let items = self.catalog.ordered_items();
+        let filtered = bindings.filter(&items);
+        let eligible: Vec<_> = items
+            .into_iter()
+            .filter(|item| !filtered.contains_key(&item.id))
+            .collect();
+        let item_ids: Vec<_> = eligible.iter().map(|item| item.id).collect();
+        let fixed = match &decl.facet_inputs {
+            Some(LayoutFacetInputs::Fixed(keys)) => Some(keys.as_slice()),
+            _ => None,
+        };
+        let (facet_columns, attachments) = layout_columns(&eligible, &self.schemas, fixed);
+        let facets_revision = layout_facets_revision(
+            &facet_columns,
+            &attachments,
+            decl.facet_inputs.as_ref(),
+            &view_controls,
+            place_score_channel.as_deref(),
+        );
+        let signature = signature(&(&request_inputs, &item_ids, facets_revision));
+        let layout_input_rev = Some((dirty_key, signature.clone()));
         if submit.is_none() && self.layout_attempt.as_ref() == Some(&signature) {
+            self.layout_input_rev = layout_input_rev;
             return;
         }
         let (_, activated) = strip_plugin_controls(
@@ -858,18 +911,17 @@ impl Pipeline {
             &self.values,
             submit.map(|submit| submit.activated.as_str()),
         );
-        let (facet_columns, attachments) = columns(&eligible, &self.schemas);
         let params = LayoutProjectParams {
             layout_id: decl.id.clone(),
-            item_ids: eligible.iter().map(|item| item.id).collect(),
+            item_ids,
             facet_columns,
             control_values: view_controls,
             activated,
             offset: self.request.offset,
             limit: self.page_limit(),
-            place_score_channel: bindings.axis_channel(decl.score_axis),
+            place_score_channel,
         };
-        if let Ok(call) = self.supervisor.call_with(
+        let call = self.supervisor.call_with(
             &plugin.id.to_string(),
             LAYOUT_PROJECT,
             &params,
@@ -878,7 +930,9 @@ impl Pipeline {
                 attachments,
                 grants: Vec::new(),
             },
-        ) {
+        );
+        self.layout_input_rev = layout_input_rev;
+        if let Ok(call) = call {
             let submit = submit_index.and_then(|index| self.submits.remove(index));
             self.layout_attempt = Some(signature.clone());
             self.pending_layout = Some(LayoutWork {
@@ -1434,9 +1488,14 @@ impl Pipeline {
     }
 
     pub fn scene(&self) -> Result<Scene> {
-        let active = self.active_layout();
+        let requested = self.active_layout();
+        let active = if self.layouts.contains_key(&requested) {
+            requested
+        } else {
+            GRID.into()
+        };
         let bindings = self.bindings();
-        let items: Vec<_> = self.catalog.items().collect();
+        let items = self.catalog.ordered_items();
         let reasons = bindings.filter(&items);
         let eligible: Vec<_> = items
             .iter()
@@ -1447,7 +1506,7 @@ impl Pipeline {
         let limit = self.page_limit();
         let grid = core_builtin::grid(&eligible, &self.values, 0);
         let frame = self.layouts.get(&active).unwrap_or(&grid);
-        let using_grid = active == GRID || !self.layouts.contains_key(&active);
+        let using_grid = active == GRID;
         let score_policy = if using_grid {
             ScoreAxisPolicy::ZOverride
         } else {
@@ -1761,8 +1820,71 @@ fn failure_output(id: u64, fence: &Fence, state: EnricherItemState) -> EnrichIte
     }
 }
 
+fn layout_facets_revision(
+    columns: &[FacetColumn],
+    attachments: &Attachments,
+    inputs: Option<&LayoutFacetInputs>,
+    controls: &ControlValues,
+    place_score_channel: Option<&str>,
+) -> String {
+    let selected = match inputs {
+        Some(LayoutFacetInputs::Axes {
+            controls: axes,
+            dependencies,
+        }) => {
+            let mut selected = BTreeSet::new();
+            for axis in axes
+                .iter()
+                .filter_map(|id| controls.get(id))
+                .filter_map(|value| match value {
+                    ControlValue::Text(key) => Some(key.as_str()),
+                    _ => None,
+                })
+                .chain(place_score_channel)
+            {
+                selected.insert(axis);
+                if let Some(keys) = dependencies.get(axis) {
+                    selected.extend(keys.iter().map(String::as_str));
+                }
+            }
+            Some(selected)
+        }
+        _ => None,
+    };
+    let mut hash = Sha256::new();
+    for column in columns {
+        let (key, name, attachment_id, numeric) = match column {
+            FacetColumn::NumericF32 {
+                key,
+                display_name,
+                attachment_id,
+                ..
+            } => (key, display_name, Some(*attachment_id), true),
+            FacetColumn::Categorical {
+                key,
+                display_name,
+                codes_attachment_id,
+                ..
+            } => (key, display_name, Some(*codes_attachment_id), false),
+            FacetColumn::CategoricalInline {
+                key, display_name, ..
+            } => (key, display_name, None, false),
+        };
+        hash.update(serde_json::to_vec(&(key, name, numeric)).expect("serializable column header"));
+        if selected
+            .as_ref()
+            .is_none_or(|axes| axes.contains(key.as_str()))
+        {
+            hash.update(serde_json::to_vec(column).expect("serializable column"));
+            if let Some(id) = attachment_id {
+                hash.update(Sha256::digest(&attachments[id as usize].1));
+            }
+        }
+    }
+    hex::encode(hash.finalize())
+}
+
 fn signature(value: &impl Serialize) -> String {
-    use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(
         serde_json::to_vec(value).expect("serializable request inputs"),
     ))
@@ -1783,5 +1905,43 @@ fn valid_value(widget: &ControlWidget, value: &ControlValue) -> bool {
         _ => widget.value().is_some_and(|default| {
             std::mem::discriminant(&default) == std::mem::discriminant(value)
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_layouts_ignore_unused_probe_values_and_track_selected_facets() {
+        let inputs = LayoutFacetInputs::Axes {
+            controls: vec!["x_axis".into()],
+            dependencies: BTreeMap::from([(
+                "std.media_length_bucket".into(),
+                vec!["std.duration_s".into()],
+            )]),
+        };
+        let columns = [FacetColumn::NumericF32 {
+            key: "std.duration_s".into(),
+            display_name: "Duration".into(),
+            attachment_id: 0,
+            len: 1,
+        }];
+        let revision = |seconds: f32, controls: &ControlValues| {
+            layout_facets_revision(
+                &columns,
+                &vec![(0, seconds.to_le_bytes().to_vec())],
+                Some(&inputs),
+                controls,
+                None,
+            )
+        };
+        let unused = ControlValues::new();
+        assert_eq!(revision(2.0, &unused), revision(5.0, &unused));
+        let selected = ControlValues::from([(
+            "x_axis".into(),
+            ControlValue::Text("std.media_length_bucket".into()),
+        )]);
+        assert_ne!(revision(2.0, &selected), revision(5.0, &selected));
     }
 }

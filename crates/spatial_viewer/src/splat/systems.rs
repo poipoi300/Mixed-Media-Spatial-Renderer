@@ -6,6 +6,8 @@
 //! camera, furthest first — so an A/B comparison measures the renderer rather
 //! than two different caching strategies.
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::prelude::*;
 
 use bevy::render::MainWorld;
@@ -107,6 +109,8 @@ pub fn clear_splat_state(
 fn supports_splat_sidecar(point: &BillboardPoint) -> bool {
     point.is_decodable()
         && !point.is_video
+        && point.tile.is_none()
+        && !point.path.is_empty()
         && !point.path.starts_with("http://")
         && !point.path.starts_with("https://")
 }
@@ -145,45 +149,56 @@ pub fn sync_splat_points(
     if !scene.is_changed() && !points.0.is_empty() {
         return;
     }
-    if points.0.len() == scene.image_points.len()
-        && points
-            .0
-            .iter()
-            .zip(scene.image_points.iter())
-            .all(|(a, b)| {
-                a.image_id == b.image_id
-                    && a.position == b.position
-                    && a.scale == b.scale
-                    && a.path == b.path
-            })
-    {
-        stats.eligible_images = points
-            .0
-            .iter()
-            .filter(|point| supports_splat_sidecar(point))
-            .count();
-        return;
+    let existing: HashMap<_, _> = points
+        .0
+        .iter()
+        .map(|point| (point.image_id, point))
+        .collect();
+    let kept: HashSet<_> = scene
+        .image_points
+        .iter()
+        .filter_map(|point| {
+            let previous = existing.get(&point.image_id)?;
+            (point.same_item(previous)
+                && point.path == previous.path
+                && point.media_rev == previous.media_rev
+                && supports_splat_sidecar(point))
+            .then_some(point.image_id)
+        })
+        .collect();
+    let removed: Vec<_> = residency
+        .iter()
+        .filter_map(|(&id, _)| {
+            if kept.contains(&id) {
+                cloud.set_point_visible(id, false);
+                None
+            } else {
+                Some(id)
+            }
+        })
+        .collect();
+    for id in removed {
+        residency.remove(id);
+        cloud.set_point_visible(id, true);
     }
-
-    // A different point set means every resident image may now be at a
-    // different place, scale, or gone entirely. Clearing keeps resident spans
-    // aligned with the live scene; restoring visibility is a no-op on a
-    // freshly rebuilt cloud and brings placeholders back after incremental
-    // folder updates.
-    let resident: Vec<usize> = residency.iter().map(|(id, _)| *id).collect();
-    for image_id in resident {
-        residency.remove(image_id);
-        cloud.set_point_visible(image_id, true);
-    }
-    queue.clear();
+    queue.in_flight.retain(|id, cancel| {
+        if kept.contains(id) {
+            true
+        } else {
+            cancel.cancel();
+            false
+        }
+    });
+    queue.unavailable.retain(|id| kept.contains(id));
+    queue.deferred.retain(|id, _| kept.contains(id));
     points.0 = scene.image_points.clone();
     stats.eligible_images = points
         .0
         .iter()
         .filter(|point| supports_splat_sidecar(point))
         .count();
-    stats.loads_in_flight = 0;
-    stats.images_without_sidecars = 0;
+    stats.loads_in_flight = queue.in_flight();
+    stats.images_without_sidecars = queue.unavailable.len();
 }
 
 fn resident_distances_descending(
@@ -803,6 +818,7 @@ mod tests {
             point_key: None,
             status: spatial_api::PointStatus::Ready,
             path: "test.png".into(),
+            display_face_path: Some("test.png".into()),
             position: Vec3::new(x, 0.0, 0.0),
             scale: 1.0,
             score: None,
@@ -834,6 +850,51 @@ mod tests {
 
     fn loaded_splat(image_id: usize) -> LoadedSplat {
         loaded_splat_with_count(image_id, 10)
+    }
+
+    #[test]
+    fn catalog_swap_remove_keeps_other_splats_and_invalidates_changed_media() {
+        let mut app = App::new();
+        let mut scene = crate::tests::test_scene();
+        scene.image_points = vec![
+            splat_point(1, 1.0),
+            splat_point(2, 2.0),
+            splat_point(3, 3.0),
+        ];
+        let mut residency = SplatResidency::new(&crate::splat::SplatSettings {
+            gaussian_capacity: 1_000,
+            ..Default::default()
+        });
+        let mut queue = SplatLoadQueue::new(4);
+        let mut cloud = cloud_with(&[1, 2, 3]);
+        let points = SplatPointList(scene.image_points.clone());
+        for point in &points.0 {
+            admit_or_evict(
+                &mut residency,
+                &mut queue,
+                &mut cloud,
+                loaded_splat(point.image_id),
+                point,
+                1.0,
+                Some(Vec3::ZERO),
+                &points,
+            );
+        }
+        scene.image_points.swap_remove(0);
+        scene.image_points[1].media_rev += 1;
+        app.insert_resource(scene)
+            .insert_resource(points)
+            .insert_resource(residency)
+            .insert_resource(queue)
+            .insert_resource(cloud)
+            .init_resource::<SplatStats>()
+            .add_systems(Update, sync_splat_points);
+        app.update();
+        let residency = app.world().resource::<SplatResidency>();
+        assert!(!residency.contains(1));
+        assert!(!residency.contains(2));
+        assert!(residency.contains(3));
+        assert!(!app.world().resource::<PointCloud>().is_point_visible(3));
     }
 
     #[test]

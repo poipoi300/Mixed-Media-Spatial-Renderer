@@ -80,9 +80,25 @@ pub struct LayoutDecl {
     pub label: String,
     #[serde(default)]
     pub score_axis: ScoreAxisPolicy,
+    /// Facet dependencies used to decide when to run the layout again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facet_inputs: Option<LayoutFacetInputs>,
     /// Optional legacy control id mapping for one-time arrangement migration.
     #[serde(default)]
     pub legacy_control_map: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LayoutFacetInputs {
+    /// The layout receives only these columns.
+    Fixed(Vec<String>),
+    /// The layout can list every column, but uses values only for its axes.
+    Axes {
+        controls: Vec<String>,
+        #[serde(default)]
+        dependencies: BTreeMap<String, Vec<String>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

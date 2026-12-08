@@ -37,7 +37,7 @@
 //! position is recorded as it plays (see [`remember_playback_positions`])
 //! and the video opens there next time, unless it was left near its end.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -135,6 +135,12 @@ pub(crate) struct VideoPlaybackClock {
 }
 
 impl VideoPlaybackClock {
+    fn matches(&self, billboard: &MediaBillboard) -> bool {
+        self.settings_key == billboard.settings_key
+            && self.path == billboard.path
+            && self.media_rev == billboard.media_rev
+    }
+
     /// A paused clock at `start_seconds`. A video of unknown length plays as
     /// one second until its length is learned, and keeps its start time
     /// until then rather than clamping it to that stand-in.
@@ -644,7 +650,7 @@ impl VideoControlsState {
                 continue;
             }
             let probed = probes
-                .info(Path::new(&*clock.path))
+                .info(&clock.settings_key)
                 .and_then(|info| info.duration_seconds);
             if let Some(duration_seconds) = probed {
                 clock.learn_duration(duration_seconds.max(MIN_VIDEO_DURATION_SECONDS));
@@ -761,19 +767,21 @@ pub(crate) struct VideoStart<'a> {
 pub(crate) fn start_video(start: VideoStart, billboard: &MediaBillboard, max_texture_side: u32) {
     let image_id = billboard.image_id;
     match start.controls.clock(image_id) {
-        Some(clock) if clock.media_rev == billboard.media_rev => return,
+        Some(clock) if clock.matches(billboard) => return,
         // The host replaced the media: what played is not what plays now.
         Some(_) => start.controls.forget(image_id),
         None => {}
     }
-    start.probes.request(Path::new(&*billboard.path));
+    start
+        .probes
+        .request(&billboard.settings_key, Path::new(&*billboard.path));
     // The catalog's length, else the probe's if the file was probed before.
     let duration_seconds = billboard
         .duration_seconds
         .or_else(|| {
             start
                 .probes
-                .info(Path::new(&*billboard.path))
+                .info(&billboard.settings_key)
                 .and_then(|info| info.duration_seconds)
         })
         .map(|duration| duration.max(MIN_VIDEO_DURATION_SECONDS));
@@ -862,17 +870,26 @@ pub(crate) fn clear_stale_video_controls(
     if controls_state.clocks.is_empty() && controls_state.reveal_seconds.is_empty() {
         return;
     }
-    let existing: HashSet<usize> = billboard_query
+    let existing: HashMap<_, _> = billboard_query
         .iter()
-        .map(|billboard| billboard.image_id)
+        .map(|billboard| (billboard.image_id, billboard))
         .collect();
-    let stale: Vec<usize> = controls_state
-        .clocks
-        .keys()
-        .chain(controls_state.reveal_seconds.keys())
-        .filter(|image_id| !existing.contains(image_id))
-        .copied()
-        .collect();
+    let stale: Vec<_> =
+        controls_state
+            .clocks
+            .iter()
+            .filter(|(id, clock)| {
+                existing
+                    .get(id)
+                    .is_none_or(|billboard| !clock.matches(billboard))
+            })
+            .map(|(&id, _)| id)
+            .chain(
+                controls_state.reveal_seconds.keys().copied().filter(|id| {
+                    !controls_state.clocks.contains_key(id) && !existing.contains_key(id)
+                }),
+            )
+            .collect();
     for image_id in stale {
         if let (true, Some(clock)) = (
             playback_settings.remember_position,
@@ -1052,7 +1069,7 @@ pub(crate) fn sync_video_audio(
     let controls = &*controls_state;
     audio_playback.follow_locations(controls.clocks.iter().filter_map(|(&image_id, clock)| {
         let path = Path::new(&*clock.path);
-        let info = probes.info(path)?;
+        let info = probes.info(&clock.settings_key)?;
         Some((image_id, info.audio_location(path)))
     }));
     audio_playback.sync(controls.clocks.iter().map(|(&image_id, clock)| {
@@ -1064,7 +1081,13 @@ pub(crate) fn sync_video_audio(
             seek_generation: clock.seek_generation,
             picture_ready: !clock.awaiting_picture(),
             gain: settings.output_gain(),
-            sound: sound_choice(probes.get(Path::new(&*clock.path)), &settings),
+            sound: if clock.path.is_empty()
+                && matches!(probes.get(&clock.settings_key), Some(MediaProbe::Failed))
+            {
+                SoundChoice::Silent
+            } else {
+                sound_choice(probes.get(&clock.settings_key), &settings)
+            },
         }
     }));
 }
@@ -1158,7 +1181,7 @@ pub(crate) fn apply_video_playback_frame(
         let Some(clock) = controls.clocks.get(&image_id) else {
             continue;
         };
-        let Some(probe) = probes.get(Path::new(&*clock.path)) else {
+        let Some(probe) = probes.get(&clock.settings_key) else {
             continue;
         };
         let subtitles = probe.info().and_then(|info| {

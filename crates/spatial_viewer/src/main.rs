@@ -355,6 +355,20 @@ struct FlyCameraInput<'w, 's> {
 
 type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, With<FlyCamera>>;
 
+fn startup_sources(
+    perf_roots: Option<&str>,
+    saved_sources: impl FnOnce() -> Vec<spatial_api::SourceEntry>,
+) -> Result<Vec<spatial_api::SourceEntry>> {
+    match perf_roots {
+        Some(roots) => {
+            let roots: Vec<String> =
+                serde_json::from_str(roots).context("Invalid performance catalog roots")?;
+            Ok(roots.into_iter().map(local_folder_entry).collect())
+        }
+        None => Ok(saved_sources()),
+    }
+}
+
 fn main() -> Result<()> {
     let args = ViewerArgs::parse()?;
     let client = match &args.api_token {
@@ -398,26 +412,19 @@ fn main() -> Result<()> {
     let initial_view_distance = initial_camera_distance(cell, BILLBOARD_WORLD_SIZE);
     let axis_labels = projection.axis_labels.clone().map(axis_label);
     // A performance run names its roots and never fetches URLs.
-    let restored_catalog = if rootless {
-        RestoredCatalog::default()
-    } else if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_some() {
-        let roots: Vec<String> =
-            serde_json::from_str(&std::env::var(performance::PERF_ROOTS_ENV).with_context(
-                || format!("Performance run requires {}", performance::PERF_ROOTS_ENV),
-            )?)
-            .context("Invalid performance catalog roots")?;
-        RestoredCatalog {
-            sources: roots.into_iter().map(local_folder_entry).collect(),
-            ..default()
-        }
-    } else {
-        RestoredCatalog {
-            sources: load_last_sources(),
-            ..default()
-        }
+    let perf_roots = std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG")
+        .map(|_| {
+            std::env::var(performance::PERF_ROOTS_ENV).with_context(|| {
+                format!("Performance run requires {}", performance::PERF_ROOTS_ENV)
+            })
+        })
+        .transpose()?;
+    let restored_catalog = RestoredCatalog {
+        sources: startup_sources(perf_roots.as_deref(), load_last_sources)?,
+        ..default()
     };
 
-    if rootless {
+    if rootless && restored_catalog.sources.is_empty() {
         println!("Opening a catalog session.");
     } else if restored_catalog.sources.is_empty() {
         println!("No previous catalog to restore; open Catalog options to load one.");
@@ -715,10 +722,7 @@ fn main() -> Result<()> {
         )
         .add_systems(
             Update,
-            (
-                download_folder::sync_media_probes,
-                download_folder::choose_download_folder,
-            )
+            download_folder::choose_download_folder
                 .before(billboard_menu::apply_billboard_menu_commands),
         )
         // Positions first, so the settings written on exit include them.
@@ -811,6 +815,8 @@ fn main() -> Result<()> {
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
+                        download_folder::sync_media_probes
+                            .before(billboard_menu::apply_billboard_menu_commands),
                         performance::stamp_stage("poll_catalog_load_task"),
                     )
                         .chain(),

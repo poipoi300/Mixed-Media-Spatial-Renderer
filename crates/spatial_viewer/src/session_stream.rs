@@ -135,6 +135,7 @@ pub(crate) struct SessionStreamTask {
     capabilities: HashSet<String>,
     safe_ceiling: Option<usize>,
     source_request: Option<ProjectionRequest>,
+    shown_layout: Option<String>,
     proxy: Option<EventLoopProxy<WinitUserEvent>>,
     stream: Option<StreamConnection>,
     viewport: Option<ViewportSender>,
@@ -215,6 +216,7 @@ impl SessionStreamTask {
                 capabilities,
                 safe_ceiling: safe_ceiling_mib.map(mib_bytes),
                 source_request: None,
+                shown_layout: None,
                 proxy: None,
                 stream: None,
                 viewport: None,
@@ -699,6 +701,7 @@ impl SessionStreamTask {
                     coord_revision,
                     upserts,
                     removals,
+                    total,
                     panel,
                     score_label,
                     trajectories,
@@ -719,18 +722,9 @@ impl SessionStreamTask {
                         // a delta that changes what is laid out hands them
                         // on, and nothing is copied either way.
                         let mut taken = None;
-                        let axis_labels = scene.projection.axis_labels.clone();
                         let projection = match changes.projection.as_mut() {
                             Some(projection) => projection,
-                            // What stays behind keeps the axis labels, which
-                            // tell whether a relabel resets the billboards.
-                            None => taken.insert(std::mem::replace(
-                                &mut scene.projection,
-                                ProjectionPage {
-                                    axis_labels,
-                                    ..ProjectionPage::default()
-                                },
-                            )),
+                            None => taken.insert(std::mem::take(&mut scene.projection)),
                         };
                         let report = self.index.apply_delta(
                             projection,
@@ -750,6 +744,13 @@ impl SessionStreamTask {
                                 scene.projection = page;
                             }
                         }
+                    }
+                    if let Some(total) = total {
+                        changes
+                            .projection
+                            .as_mut()
+                            .unwrap_or(&mut scene.projection)
+                            .total = total;
                     }
                     if panel.is_some() {
                         changes.panel = panel;
@@ -873,7 +874,7 @@ pub(crate) fn poll_session_stream(
     let Some(mut session) = session else {
         return;
     };
-    let mut changes = session.receive_updates(&mut scene);
+    let mut changes = session.receive_updates(scene.bypass_change_detection());
     if changes.clear_scene {
         state.arrangements.end_view(
             &mut state.catalog.arrangement(),
@@ -897,7 +898,17 @@ pub(crate) fn poll_session_stream(
     // Every accepted snapshot names its view, so a layout switch inside one
     // session opens that layout's arrangement, and one reached again after a
     // reconnect or a host restart finds the same one.
-    let mut view_switched = false;
+    let mut layout_changed = false;
+    if let Some(view) = &changes.view_key {
+        layout_changed = session.shown_layout.as_deref() != Some(view.layout_id.as_str());
+        session.shown_layout = Some(view.layout_id.clone());
+    }
+    let axes_changed = changes.snapshot
+        && changes.projection.as_ref().is_some_and(|projection| {
+            projection.axis_labels != scene.projection.axis_labels
+                || projection.axis_pole_labels != scene.projection.axis_pole_labels
+        });
+    let reset_placement = changes.new_session || layout_changed || axes_changed;
     // A server that sends no view key names the view once, as the session opens.
     if changes.snapshot && (changes.view_key.is_some() || changes.new_session) {
         if let Some(source) = &session.source_request {
@@ -924,7 +935,11 @@ pub(crate) fn poll_session_stream(
                     &scene.projection,
                     scene.folders.origin,
                 );
-                view_switched = true;
+                if !reset_placement && scene.folders.origin != Vec3::ZERO {
+                    state
+                        .arrangements
+                        .reload_current(&mut state.catalog.arrangement(), scene.folders.origin);
+                }
                 // A view with numbered axes may still have an older
                 // arrangement a plugin can name the facets of.
                 if let Some(input) = changes
@@ -946,7 +961,7 @@ pub(crate) fn poll_session_stream(
             }
         }
     }
-    let live_camera_untouched = view_switched
+    let live_camera_untouched = reset_placement
         || queries
             .camera
             .single()
@@ -961,7 +976,7 @@ pub(crate) fn poll_session_stream(
             });
     let camera_unchanged = !state.view_settings.remember_camera || live_camera_untouched;
     let mut migrated_live = false;
-    let reload_origin = if view_switched {
+    let reload_origin = if reset_placement {
         Vec3::ZERO
     } else {
         scene.folders.origin
@@ -978,7 +993,7 @@ pub(crate) fn poll_session_stream(
             AxesSettled::Migrated { live: false, .. } | AxesSettled::Nothing => {}
         }
     }
-    if changes.new_session || view_switched {
+    if reset_placement {
         state.folder_view.reset_to_first_open();
         let remembered = state
             .arrangements
@@ -1020,10 +1035,7 @@ pub(crate) fn poll_session_stream(
                     .take()
                     .map_or(PlayerPlacement::Initial, PlayerPlacement::Remembered)
             });
-        let reset = changes.clear_scene
-            || changes.new_session
-            || view_switched
-            || projection.axis_labels != scene.projection.axis_labels;
+        let reset = changes.clear_scene;
         let prepared = PreparedProjection::new(
             LoadedCatalog {
                 projection,
@@ -1057,6 +1069,7 @@ pub(crate) fn poll_session_stream(
             menu.initial_player_placement.placed = Some(placed);
         }
     }
+    controls.projected_total = scene.projection.total;
     if let Some(panel) = changes.panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
     }
@@ -1065,17 +1078,17 @@ pub(crate) fn poll_session_stream(
         controls.settle_applied_submits(seq);
     }
     if changes.snapshot {
+        if let Some(sources) = state.catalog.take_sources_to_remember() {
+            if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
+                if let Err(error) = save_last_sources(&sources) {
+                    eprintln!("Failed to remember sources: {error}");
+                }
+            }
+        }
         if menu.start_menu.loading {
             menu.start_menu.loading = false;
             menu.start_menu.set_status("Session connected.");
             menu.pause_menu.resume();
-            if let Some(sources) = state.catalog.take_sources_to_remember() {
-                if std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
-                    if let Err(error) = save_last_sources(&sources) {
-                        eprintln!("Failed to remember sources: {error}");
-                    }
-                }
-            }
         } else if session.connection_status.is_none()
             && menu.start_menu.status != "Session connected."
         {

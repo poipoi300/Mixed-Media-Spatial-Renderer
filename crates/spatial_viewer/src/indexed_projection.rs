@@ -210,6 +210,7 @@ mod tests {
             mutable_position: true,
             media_rev: 0,
             caps: Vec::new(),
+            face_path: None,
             face_label: None,
         }
     }

@@ -310,8 +310,45 @@ struct Worker {
     activities: BTreeMap<String, PluginActivityNotice>,
     activity_seq: u64,
     activity_dirty: bool,
+    publication: Publication,
     covers: VecDeque<(u64, Vec<String>)>,
     acknowledged: BTreeMap<String, u64>,
+}
+
+struct Publication {
+    last: Instant,
+    next_milestone: usize,
+    rejection: Option<Rejection>,
+}
+
+impl Publication {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            next_milestone: 1,
+            rejection: None,
+        }
+    }
+
+    fn due(&self, now: Instant, count: usize, ingest_active: bool) -> bool {
+        !ingest_active
+            || count >= self.next_milestone
+            || now.duration_since(self.last) >= Duration::from_secs(1)
+    }
+
+    fn record(&mut self, now: Instant, count: usize) {
+        self.last = now;
+        while count >= self.next_milestone {
+            self.next_milestone = match self.next_milestone {
+                1 => 64,
+                64 => 256,
+                milestone => milestone.saturating_mul(2),
+            };
+            if self.next_milestone == usize::MAX {
+                break;
+            }
+        }
+    }
 }
 
 impl WorkerStart {
@@ -336,13 +373,14 @@ impl WorkerStart {
             activities: BTreeMap::new(),
             activity_seq: 0,
             activity_dirty: false,
+            publication: Publication::new(now),
             covers: VecDeque::new(),
             acknowledged: BTreeMap::new(),
         };
         let finite = match startup {
             Startup::Stream(target) => {
                 worker.target = Some(target);
-                worker.publish()?;
+                worker.publish(true)?;
                 None
             }
             Startup::Finite { tx, deadline } => {
@@ -368,7 +406,7 @@ impl WorkerStart {
                         return Ok(());
                     }
                 } else if worker.target.is_some() {
-                    worker.publish()?;
+                    worker.publish(false)?;
                     if now.duration_since(worker.last_heartbeat) >= HEARTBEAT {
                         worker.send(json!({"kind": "heartbeat"}));
                     }
@@ -401,7 +439,7 @@ impl Worker {
                 self.covers.clear();
                 self.acknowledged.clear();
                 self.activity_dirty = !self.activities.is_empty();
-                let result = self.publish();
+                let result = self.publish(true);
                 let _ = reply.send(result);
             }
             Command::Submit(request, reply) => {
@@ -480,10 +518,36 @@ impl Worker {
         }
     }
 
-    fn publish(&mut self) -> Result<()> {
-        let scene = self.pipeline.scene()?;
-        if let Some(value) = self.stream.publish(scene) {
-            self.send(value);
+    fn publish(&mut self, force_baseline: bool) -> Result<()> {
+        let now = Instant::now();
+        let count = self.pipeline.catalog.items().count();
+        let previous = self.stream.previous.as_ref();
+        let handoff_pending = previous.is_some_and(|scene| {
+            self.pipeline
+                .layout_handoff_pending(&scene.view_key.layout_id)
+        });
+        let submit_finished = previous
+            .is_some_and(|scene| scene.submit_seq != self.pipeline.applied_submit)
+            || self.publication.rejection != self.pipeline.rejection;
+        if !handoff_pending
+            && (force_baseline
+                || submit_finished
+                || self
+                    .publication
+                    .due(now, count, self.pipeline.ingest_active()))
+        {
+            let scene = self.pipeline.scene()?;
+            self.publication.record(now, count);
+            self.publication.rejection = self.pipeline.rejection.clone();
+            if let Some(value) = self.stream.publish(scene) {
+                self.send(value);
+            }
+        } else if force_baseline {
+            if let Some(scene) = previous.cloned() {
+                if let Some(value) = self.stream.publish(scene) {
+                    self.send(value);
+                }
+            }
         }
         if self.activity_dirty {
             self.activity_dirty = false;
@@ -565,6 +629,9 @@ impl Worker {
                 matches!(&repr.access, RepresentationAccess::FilePath { path: candidate } if candidate == path)
             }) || item.key.as_str() == path)?,
         };
+        if let Some(path) = item.primary_path() {
+            return Some(MediaTarget::File(path.to_owned()));
+        }
         if let Some((origin, local_key, handle)) = item.stream() {
             return Some(MediaTarget::Stream {
                 plugin_id: origin.plugin_id.clone(),
@@ -572,12 +639,7 @@ impl Worker {
                 handle: handle.into(),
             });
         }
-        item.representations()
-            .into_iter()
-            .find_map(|(_, _, repr)| match &repr.access {
-                RepresentationAccess::FilePath { path } => Some(MediaTarget::File(path.clone())),
-                _ => None,
-            })
+        None
     }
 
     fn item(&self, key: &str) -> Option<ItemTarget> {
@@ -712,14 +774,13 @@ impl StreamState {
         let seq_changed = old.submit_seq != new.submit_seq;
         let inferred_total = old.page.total.max(old.page.points.len()) - old.page.points.len()
             + new.page.points.len();
-        if inferred_total != new.page.total {
-            return Some(self.snapshot(new));
-        }
+        let total_changed = old.page.total != new.page.total || inferred_total != new.page.total;
         if upserts.is_empty()
             && removals.is_empty()
             && !panel_changed
             && !score_changed
             && !seq_changed
+            && !total_changed
         {
             return None;
         }
@@ -728,6 +789,9 @@ impl StreamState {
             "coord_revision": self.coord_revision, "upserts": upserts, "removals": removals,
             "applied_submit_seq": new.submit_seq,
         });
+        if total_changed {
+            event["total"] = json!(new.page.total);
+        }
         if panel_changed {
             event["panel"] = new.panel.wire();
         }
@@ -767,4 +831,24 @@ pub fn line(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).expect("serializable event");
     bytes.push(b'\n');
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_ingest_publishes_at_milestones_timeout_and_settlement() {
+        let start = Instant::now();
+        let mut publication = Publication::new(start);
+        assert!(publication.due(start, 1, true));
+        publication.record(start, 1);
+        assert!(!publication.due(start + Duration::from_millis(999), 63, true));
+        assert!(publication.due(start, 64, true));
+        publication.record(start, 64);
+        assert!(!publication.due(start, 160, true));
+        assert!(publication.due(start + Duration::from_secs(1), 160, true));
+        assert!(publication.due(start, 160, false));
+        assert!(publication.due(start, 256, true));
+    }
 }

@@ -4,8 +4,8 @@
 //! every frame, and the default tracks pick what plays), and the context
 //! menu lists its tracks and file details.
 //!
-//! A video the catalog server streams from the web has only a thumbnail on
-//! disk. Its probe first asks the server where it plays from, probes that
+//! For a streamed video, the probe first asks the server where it plays from,
+//! then probes that
 //! through the [`StreamRelay`], and carries the answer, so playback reads
 //! the stream through the relay too.
 
@@ -172,20 +172,28 @@ impl MediaProbe {
 /// change while the viewer runs.
 #[derive(Resource, Default)]
 pub struct MediaProbes {
-    probes: HashMap<PathBuf, MediaProbe>,
-    completed: CompletedWork<(PathBuf, Result<MediaInfo, String>)>,
+    probes: HashMap<Arc<str>, MediaProbe>,
+    completed: CompletedWork<ProbeResult>,
     /// What the catalog says each path is: the item's key and media
     /// revision, and whether it streams. A probe is valid for one revision.
-    media: HashMap<PathBuf, ProbedMedia>,
+    media: HashMap<Arc<str>, ProbedMedia>,
     /// The server that says where streamed videos play from.
     client: Option<SpatialApiClient>,
     /// Started with the first streamed video.
     relay: Option<StreamRelay>,
 }
 
+struct ProbeResult {
+    key: Arc<str>,
+    path: PathBuf,
+    media: Option<ProbedMedia>,
+    result: Result<MediaInfo, String>,
+}
+
 /// What the catalog says about a path's media.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbedMedia {
+    pub path: PathBuf,
     /// The item the path belongs to, which the server names streams by.
     pub point_key: Option<String>,
     /// The media revision the probe is valid for.
@@ -195,25 +203,10 @@ pub struct ProbedMedia {
 }
 
 impl MediaProbes {
-    /// Takes up what the catalog says about each path. A path whose media
-    /// revision moved on is probed again, as is a streamed one probed before
-    /// it was known to stream, which read its thumbnail.
-    pub fn set_media(&mut self, client: SpatialApiClient, media: HashMap<PathBuf, ProbedMedia>) {
-        for (path, now) in &media {
-            let moved_on = self
-                .media
-                .get(path)
-                .is_some_and(|before| before.media_rev != now.media_rev);
-            let read_the_thumbnail = now.streamed
-                && self
-                    .probes
-                    .get(path)
-                    .and_then(MediaProbe::info)
-                    .is_some_and(|info| info.playback.is_none());
-            if moved_on || read_the_thumbnail {
-                self.probes.remove(path);
-            }
-        }
+    /// Keeps probes tied to the primary file and revision they read.
+    pub fn set_media(&mut self, client: SpatialApiClient, media: HashMap<Arc<str>, ProbedMedia>) {
+        self.probes
+            .retain(|key, _| self.media.get(key) == media.get(key));
         if media.values().any(|media| media.streamed) && self.relay.is_none() {
             match StreamRelay::start() {
                 Ok(relay) => self.relay = Some(relay),
@@ -224,50 +217,64 @@ impl MediaProbes {
         self.client = Some(client);
     }
 
-    /// Starts probing `path` unless it already was.
-    pub fn request(&mut self, path: &Path) {
-        if self.probes.contains_key(path) {
+    pub fn request(&mut self, key: &Arc<str>, path: &Path) {
+        if self.probes.contains_key(key) {
             return;
         }
-        self.probes.insert(path.to_owned(), MediaProbe::Pending);
+        let media = self.media.get(key).cloned();
+        if media.as_ref().is_some_and(|media| media.path != path)
+            || (path.as_os_str().is_empty() && !media.as_ref().is_some_and(|media| media.streamed))
+        {
+            return;
+        }
+        self.probes.insert(key.clone(), MediaProbe::Pending);
         let completed = self.completed.clone();
+        let key = key.clone();
         let path = path.to_owned();
-        let streamed = self.media.get(&path).filter(|media| media.streamed);
-        let point_key = streamed.and_then(|media| media.point_key.clone());
-        let server = self
-            .client
-            .clone()
-            .zip(self.relay.clone())
-            .filter(|_| streamed.is_some());
+        let server = self.client.clone().zip(self.relay.clone());
         spawn_background(move || {
-            let result = match server {
-                Some((client, relay)) => probe_stream(&client, &relay, &path, point_key.as_deref()),
+            let result = match media.as_ref().filter(|media| media.streamed) {
+                Some(media) => match server {
+                    Some((client, relay)) => {
+                        probe_stream(&client, &relay, &path, media.point_key.as_deref())
+                    }
+                    None => Err(anyhow::anyhow!("stream relay unavailable")),
+                },
                 None => probe_media(&MediaLocation::File(path.clone())),
             }
             .map_err(|error| format!("{error:#}"));
-            completed.push((path, result));
+            completed.push(ProbeResult {
+                key,
+                path,
+                media,
+                result,
+            });
         });
     }
 
-    /// `None` for a file nobody asked to probe.
-    pub fn get(&self, path: &Path) -> Option<&MediaProbe> {
-        self.probes.get(path)
+    pub fn get(&self, key: &str) -> Option<&MediaProbe> {
+        self.probes.get(key)
     }
 
-    pub fn info(&self, path: &Path) -> Option<&MediaInfo> {
-        self.get(path).and_then(MediaProbe::info)
+    pub fn info(&self, key: &str) -> Option<&MediaInfo> {
+        self.get(key).and_then(MediaProbe::info)
     }
 
     pub fn receive(&mut self) {
-        for (path, result) in self.completed.drain() {
-            let probe = match result {
+        for completion in self.completed.drain() {
+            if self.media.get(&completion.key) != completion.media.as_ref()
+                || !matches!(self.probes.get(&completion.key), Some(MediaProbe::Pending))
+            {
+                continue;
+            }
+            let probe = match completion.result {
                 Ok(info) => MediaProbe::Ready(Arc::new(info)),
                 Err(error) => {
-                    eprintln!("Failed to probe {}: {error}", path.display());
+                    eprintln!("Failed to probe {}: {error}", completion.path.display());
                     MediaProbe::Failed
                 }
             };
-            self.probes.insert(path, probe);
+            self.probes.insert(completion.key, probe);
         }
     }
 }
@@ -483,10 +490,11 @@ mod revision_tests {
         }))
     }
 
-    fn media(rev: u64, streamed: bool) -> HashMap<PathBuf, ProbedMedia> {
+    fn media(rev: u64, streamed: bool) -> HashMap<Arc<str>, ProbedMedia> {
         HashMap::from([(
-            PathBuf::from("/m/a.mp4"),
+            Arc::from("point:k1"),
             ProbedMedia {
+                path: PathBuf::from("/m/a.mp4"),
                 point_key: Some("k1".to_owned()),
                 media_rev: rev,
                 streamed,
@@ -495,21 +503,47 @@ mod revision_tests {
     }
 
     #[test]
+    fn stale_completions_cannot_replace_a_new_pending_probe() {
+        let client = SpatialApiClient::new("http://127.0.0.1:9");
+        let key = Arc::<str>::from("point:k1");
+        let path = PathBuf::from("/m/a.mp4");
+        let mut probes = MediaProbes::default();
+        probes.set_media(client.clone(), media(0, false));
+        probes.probes.insert(key.clone(), MediaProbe::Pending);
+        probes.completed.push(ProbeResult {
+            key: key.clone(),
+            path: path.clone(),
+            media: probes.media.get(&key).cloned(),
+            result: Err("stale failure".into()),
+        });
+        probes.set_media(client, media(1, false));
+        probes.probes.insert(key.clone(), MediaProbe::Pending);
+        probes.receive();
+        assert!(matches!(probes.get(&key), Some(MediaProbe::Pending)));
+
+        probes.completed.push(ProbeResult {
+            key: key.clone(),
+            path,
+            media: probes.media.get(&key).cloned(),
+            result: Err("current failure".into()),
+        });
+        probes.receive();
+        assert!(matches!(probes.get(&key), Some(MediaProbe::Failed)));
+    }
+
+    #[test]
     fn a_probe_is_valid_for_one_media_revision() {
         let client = SpatialApiClient::new("http://127.0.0.1:9");
         let mut probes = MediaProbes::default();
         probes.set_media(client.clone(), media(0, false));
-        probes.probes.insert(PathBuf::from("/m/a.mp4"), ready());
+        probes.probes.insert(Arc::from("point:k1"), ready());
 
         probes.set_media(client.clone(), media(0, false));
-        assert!(
-            probes.get(Path::new("/m/a.mp4")).is_some(),
-            "same revision keeps it"
-        );
+        assert!(probes.get("point:k1").is_some(), "same revision keeps it");
 
         probes.set_media(client, media(1, false));
         assert!(
-            probes.get(Path::new("/m/a.mp4")).is_none(),
+            probes.get("point:k1").is_none(),
             "a new revision is probed again"
         );
     }

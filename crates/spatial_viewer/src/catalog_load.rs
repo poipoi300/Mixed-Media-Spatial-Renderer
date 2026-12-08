@@ -54,8 +54,8 @@ use crate::sources_store::{assign_entry_ids, legacy_url_catalogs, local_roots, s
 use crate::{
     axis_label, billboard_axis_labels, drop_in_background, initial_camera_distance,
     navigation_speed, place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
-    set_scene_camera_far_plane, BillboardEntitiesQuery, ExplorerScene, FlyCamera,
-    FlyCameraProjectionQuery, FlyCameraTransformQuery,
+    set_scene_camera_far_plane, ExplorerScene, FlyCamera, FlyCameraProjectionQuery,
+    FlyCameraTransformQuery,
 };
 
 /// Result of a background catalog load kicked off from the start menu.
@@ -223,12 +223,6 @@ impl CatalogLoadTask {
             self.pending_submit.take().map(|submit| submit.seq),
         ];
         self.abandoned_submit = dropped.into_iter().fold(self.abandoned_submit, Option::max);
-        self.sources_to_remember = None;
-    }
-
-    /// Remembers the sources of the load being started, once it succeeds.
-    pub(crate) fn remember_sources_on_success(&mut self, sources: Vec<SourceEntry>) {
-        self.sources_to_remember = Some(sources);
     }
 
     /// The sources to remember for the next launch, once, when the load that
@@ -387,7 +381,8 @@ pub(crate) struct LastPickedFolder(pub Option<String>);
 #[derive(Resource, Default)]
 pub(crate) struct RestoredCatalog {
     pub sources: Vec<SourceEntry>,
-    pub rootless_started: bool,
+    pub startup_loaded: bool,
+    pub automatic_load_requested: bool,
 }
 
 /// Bundled so `poll_catalog_load_task` stays within Bevy's supported
@@ -406,7 +401,7 @@ type BillboardMotionQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static MediaBillboard,
+        &'static mut MediaBillboard,
         &'static Transform,
         &'static BillboardGrowth,
         Option<&'static mut BillboardMotion>,
@@ -416,7 +411,6 @@ type BillboardMotionQuery<'w, 's> = Query<
 
 #[derive(SystemParam)]
 pub(crate) struct SceneReloadQueries<'w, 's> {
-    billboards: BillboardEntitiesQuery<'w, 's>,
     /// Retained billboards spring to where a relayout moved them.
     billboard_motion: BillboardMotionQuery<'w, 's>,
     /// Whether a toggled folder's images leave in a stagger.
@@ -455,16 +449,18 @@ pub(crate) fn restore_last_catalog(
     mut start_menu: ResMut<StartMenuState>,
     mut pause_menu: ResMut<PauseMenuState>,
 ) {
-    if start_menu.rootless {
-        if !restored.rootless_started {
-            restored.rootless_started = true;
+    if restored.startup_loaded {
+        return;
+    }
+    restored.startup_loaded = true;
+    if restored.sources.is_empty() {
+        if start_menu.rootless {
+            restored.automatic_load_requested = true;
             start_menu.request_load();
         }
         return;
     }
-    if restored.sources.is_empty() {
-        return;
-    }
+    restored.automatic_load_requested = true;
     for entry in std::mem::take(&mut restored.sources) {
         start_menu.add_source(entry);
     }
@@ -489,6 +485,7 @@ pub(crate) fn handle_start_menu_requests(
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut session: Option<ResMut<SessionStreamTask>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
+    mut restored: ResMut<RestoredCatalog>,
 ) {
     if start_menu.take_use_current_request() {
         pause_menu.back();
@@ -499,6 +496,7 @@ pub(crate) fn handle_start_menu_requests(
             session.stop();
         }
         catalog_load_task.stop();
+        catalog_load_task.sources_to_remember = None;
         start_menu.loading = false;
         start_menu.set_status("Loading stopped; what arrived so far stays.");
     }
@@ -540,6 +538,8 @@ pub(crate) fn handle_start_menu_requests(
     // Loading again replaces a load still running, and whatever else is
     // in flight: the new load lays everything out afresh.
     catalog_load_task.stop();
+    let automatic = std::mem::take(&mut restored.automatic_load_requested);
+    catalog_load_task.sources_to_remember = (!automatic).then(|| start_menu.sources.clone());
 
     // Catalog reload + projection are blocking HTTP calls that can take
     // seconds; running them inline froze the whole app on "Load selected".
@@ -554,7 +554,6 @@ pub(crate) fn handle_start_menu_requests(
         .with_controls(submitted_values.clone(), None);
     if let Some(session) = session.as_deref_mut() {
         session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
-        catalog_load_task.remember_sources_on_success(start_menu.sources.clone());
         start_menu.loading = true;
         start_menu.set_status("Connecting to session...");
         return;
@@ -645,7 +644,6 @@ pub(crate) fn handle_start_menu_requests(
     catalog_load_task.catalog = true;
     catalog_load_task.pending_submit = None;
     catalog_load_task.loaded_sources = start_menu.sources.clone();
-    catalog_load_task.sources_to_remember = Some(start_menu.sources.clone());
     start_menu.loading = true;
     let status = match start_menu.sources.len() {
         0 | 1 => "Loading catalog...".to_owned(),
@@ -1004,7 +1002,7 @@ pub(crate) fn apply_projection_to_scene(
     };
     let reset_billboards = retired.is_none();
     if reset_billboards {
-        for (entity, billboard) in scene_queries.billboards.iter() {
+        for (entity, billboard, ..) in scene_queries.billboard_motion.iter() {
             billboard.remove_assets(images, materials);
             commands.entity(entity).despawn();
         }
@@ -1040,7 +1038,7 @@ pub(crate) fn apply_projection_to_scene(
                     billboard.surface_assets,
                 ));
         }
-        for (_, billboard) in scene_queries.billboards.iter() {
+        for (_, billboard, ..) in scene_queries.billboard_motion.iter() {
             if loading_state.loaded_point(billboard.image_id).is_some() {
                 cloud.set_point_visible(billboard.image_id, false);
             }
@@ -1150,10 +1148,11 @@ fn follow_loaded_points(
     scene_queries: &mut SceneReloadQueries,
 ) {
     let staggers = scene_queries.animations.plays(Animation::FolderSlide);
-    for (entity, billboard, transform, growth, motion) in &mut scene_queries.billboard_motion {
+    for (entity, mut billboard, transform, growth, motion) in &mut scene_queries.billboard_motion {
         let Some(point) = loading_state.loaded_point(billboard.image_id) else {
             continue;
         };
+        billboard.update_media(point);
         let layout_scale = transform.scale.x / growth.factor();
         if point.position == transform.translation && point.scale == layout_scale {
             continue;
@@ -1746,6 +1745,7 @@ pub(crate) mod tests {
                 mutable_position: false,
                 media_rev: 0,
                 caps: Vec::new(),
+                face_path: None,
                 face_label: None,
             })
             .collect();
@@ -1837,7 +1837,7 @@ pub(crate) mod tests {
         assert!(stream.stopped());
         assert!(task.is_idle());
         assert!(task.stream.is_none());
-        assert!(task.sources_to_remember.is_none());
+        assert_eq!(task.take_sources_to_remember(), Some(Vec::new()));
     }
 
     #[test]

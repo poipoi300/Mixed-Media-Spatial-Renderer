@@ -346,6 +346,53 @@ fn reconnect_starts_with_full_baseline_then_delivers_item_delta() {
     assert!(expired);
 }
 
+#[test]
+fn off_page_growth_publishes_total_without_replacing_the_full_page() {
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path().join("media");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("existing.png"), b"image").unwrap();
+    let harness = Harness::new(scratch.path(), None);
+    let mut request = projection().with_roots(vec![folder.to_string_lossy().into_owned()]);
+    request.limit = 1;
+    let initial = full_frame(&harness.api, &request, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_total = false;
+    let mut baseline = false;
+    harness
+        .api
+        .stream_catalog(&request.with_session(&initial.0, initial.1), |event| {
+            match event {
+                CatalogStreamEvent::Snapshot { projection, .. } => {
+                    assert!(!baseline, "off-page growth must arrive as a delta");
+                    assert_eq!(
+                        projection.points[0].point_key,
+                        initial.3.points[0].point_key
+                    );
+                    baseline = true;
+                    fs::write(folder.join("000_early.png"), b"image").unwrap();
+                }
+                CatalogStreamEvent::Delta {
+                    total: Some(2),
+                    upserts,
+                    removals,
+                    coord_revision,
+                    ..
+                } => {
+                    assert!(upserts.is_empty());
+                    assert!(removals.is_empty());
+                    assert_eq!(coord_revision, initial.2);
+                    saw_total = true;
+                    return false;
+                }
+                _ => {}
+            }
+            Instant::now() < deadline
+        })
+        .unwrap();
+    assert!(saw_total);
+}
+
 type Frame = (String, u64, u64, spatial_api::ProjectionPage);
 
 fn full_frame(api: &SpatialApiClient, request: &ProjectionRequest, count: usize) -> Frame {
@@ -580,6 +627,14 @@ mod live_plugin {
                     );
                     reply(&mut socket, &request, Value::Null);
                 }
+                MEDIA_RESOLVE_STREAM => reply(
+                    &mut socket,
+                    &request,
+                    json!({"video": {"url": format!(
+                        "https://example.test/{}",
+                        request.params["handle"].as_str().unwrap()
+                    )}}),
+                ),
                 ACTION_LIST => {
                     let disabled = data.join("list-disabled").exists();
                     let label = if disabled {
@@ -896,6 +951,7 @@ label = "Rows"
             fs::read_to_string(data.join("pid")).unwrap(),
             old_pid.to_string()
         );
+        let new_pid = fs::read_to_string(data.join("pid")).unwrap();
         let reconnected = request.with_session(id, epoch);
         let mut baseline = false;
         let mut replayed = false;
@@ -921,8 +977,14 @@ label = "Rows"
                 for point in points {
                     assert_eq!(point.image_id, image_id);
                     assert_eq!(point.position[0], 41.0);
-                    if point.media_rev > revision && point.web.is_some() {
-                        replayed = true;
+                    assert_eq!(point.media_rev, revision);
+                    if point.web.as_ref().is_some_and(|web| web.streamed) {
+                        replayed = harness
+                            .api
+                            .media_stream_for(&point.path, point.point_key.as_deref())
+                            .is_ok_and(|media| {
+                                media.video.url == format!("https://example.test/{new_pid}")
+                            });
                     }
                 }
                 !replayed && Instant::now() < deadline

@@ -8,7 +8,7 @@ use spatial_host::catalog::{
     columns, generation, Catalog, Enricher, Fence, Origin, ScoreBindings, ScoreFilter,
 };
 use spatial_host::composer::{compose, filter_id, status, PanelInput, Rejection, HIGHLIGHT, PLACE};
-use spatial_host::core_builtin::{file_stamp, GRID, LOCAL_FS};
+use spatial_host::core_builtin::{self, file_stamp, GRID, LOCAL_FS};
 use spatial_plugin_protocol::panel_ast::PluginSectionInput;
 use spatial_plugin_protocol::{
     ContentStamp, EnrichItemOutput, EnricherItemState, FacetColumn, FacetValue, ItemKey,
@@ -49,6 +49,180 @@ fn repr(path: &Path) -> Representation {
         height: Some(1),
         duration_seconds: None,
     }
+}
+
+fn layout_point(item_id: u64) -> LayoutPointOutput {
+    LayoutPointOutput {
+        item_id,
+        position: [0.0; 3],
+        group: None,
+        coordinate_labels: [None, None, None],
+        mutable_position: false,
+    }
+}
+
+#[test]
+fn a_video_poster_keeps_primary_path_kind_dimensions_and_duration() {
+    let root = tempfile::tempdir().unwrap();
+    let video = root.path().join("movie.mp4");
+    let poster = root.path().join("poster.jpg");
+    fs::write(&video, b"video").unwrap();
+    fs::write(&poster, b"poster").unwrap();
+    let mut catalog = Catalog::default();
+    catalog.roots.push(root.path().canonicalize().unwrap());
+    let item = core_builtin::source_item(&video, &BTreeSet::new()).unwrap();
+    let id = catalog.upsert(&origin(0, LOCAL_FS), item);
+    let initial_rev = catalog.item(id).unwrap().media_rev;
+    let face = Representation {
+        role: RepresentationRole::Poster,
+        mime: "image/jpeg".into(),
+        width: Some(512),
+        ..repr(&poster)
+    };
+    catalog.probe(
+        id,
+        BTreeMap::from([
+            ("std.width".into(), FacetValue::Int(1920)),
+            ("std.height".into(), FacetValue::Int(1080)),
+            ("std.duration_s".into(), FacetValue::Float(9.5)),
+        ]),
+        vec![face],
+    );
+    let point = catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+    assert_eq!(point.path, video.to_str().unwrap());
+    assert_eq!(point.face_path.as_deref(), poster.to_str());
+    assert_eq!(point.media_type, "video");
+    assert_eq!((point.width, point.height), (Some(1920), Some(1080)));
+    assert_eq!(point.duration_seconds, Some(9.5));
+    assert_eq!(point.media_rev, initial_rev + 1);
+}
+
+#[test]
+fn probing_image_dimensions_does_not_change_the_display_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("image.gif");
+    fs::write(&path, b"GIF89a\x02\x00\x03\x00\x00\x00\x00").unwrap();
+    let mut catalog = Catalog::default();
+    let item = core_builtin::source_item(&path, &BTreeSet::new()).unwrap();
+    let (facets, representations) = core_builtin::probe_file(&item.representations[0], root.path());
+    let id = catalog.upsert(&origin(0, LOCAL_FS), item);
+    let initial_rev = catalog.item(id).unwrap().media_rev;
+    assert!(representations.is_empty());
+    catalog.probe(id, facets, representations);
+    let point = catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+    assert_eq!(point.media_rev, initial_rev);
+    assert_eq!((point.width, point.height), (Some(2), Some(3)));
+}
+
+#[test]
+fn streams_use_a_real_face_or_a_title_and_keep_web_provenance() {
+    let root = tempfile::tempdir().unwrap();
+    let thumbnail = root.path().join("thumb.jpg");
+    let downloaded = root.path().join("copy.mp4");
+    fs::write(&thumbnail, b"thumbnail").unwrap();
+    fs::write(&downloaded, b"video").unwrap();
+    let owner = origin(0, "remote");
+    let mut catalog = Catalog::default();
+    let mut item = source(
+        "url:video",
+        None,
+        vec![Representation {
+            role: RepresentationRole::Primary,
+            mime: "video/mp4".into(),
+            access: RepresentationAccess::PluginStream {
+                handle: "first".into(),
+            },
+            stamp: Some(ContentStamp::Stream {
+                version: "video".into(),
+            }),
+            width: Some(1920),
+            height: Some(1080),
+            duration_seconds: Some(19.0),
+        }],
+    );
+    item.primary_kind = "video".into();
+    item.face_label = Some("A stream title".into());
+    item.facets.insert(
+        "std.source_url".into(),
+        FacetValue::Text("https://example.com/video".into()),
+    );
+    let id = catalog.upsert(&owner, item.clone());
+    let point =
+        |catalog: &Catalog| catalog.point(catalog.item(id).unwrap(), &layout_point(id), None);
+    let bare = point(&catalog);
+    assert!(bare.path.is_empty());
+    assert_eq!(bare.display_face_path(), None);
+    assert_eq!(bare.face_label.as_deref(), Some("A stream title"));
+    assert!(bare.web.unwrap().streamed);
+
+    item.representations.push(Representation {
+        role: RepresentationRole::Thumbnail,
+        ..repr(&thumbnail)
+    });
+    catalog.upsert(&owner, item.clone());
+    let pictured = point(&catalog);
+    assert!(pictured.path.is_empty());
+    assert_eq!(pictured.face_path.as_deref(), thumbnail.to_str());
+    assert_eq!(pictured.media_type, "video");
+    assert_eq!(
+        (pictured.width, pictured.height, pictured.duration_seconds),
+        (Some(1920), Some(1080), Some(19.0))
+    );
+    item.representations[0].access = RepresentationAccess::PluginStream {
+        handle: "renewed".into(),
+    };
+    catalog.upsert(&owner, item.clone());
+    assert_eq!(point(&catalog).media_rev, pictured.media_rev);
+
+    item.representations[0].access = RepresentationAccess::FilePath {
+        path: downloaded.to_str().unwrap().into(),
+    };
+    catalog.upsert(&owner, item);
+    let local = point(&catalog);
+    assert_eq!(local.path, downloaded.to_str().unwrap());
+    let web = local.web.unwrap();
+    assert_eq!(web.source_url, "https://example.com/video");
+    assert!(!web.streamed);
+    assert_eq!(local.media_rev, pictured.media_rev);
+}
+
+#[test]
+fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = origin(0, LOCAL_FS);
+    let mut catalog = Catalog::default();
+    catalog.roots.push(root.path().canonicalize().unwrap());
+    let scan = |catalog: &mut Catalog| {
+        core_builtin::walk_local(root.path(), &BTreeSet::new(), |item| {
+            catalog.upsert(&owner, item);
+            true
+        });
+    };
+    for name in ["z.png", "a.png", "t.png"] {
+        fs::write(root.path().join(name), b"image").unwrap();
+    }
+    scan(&mut catalog);
+    let page = |catalog: &Catalog| {
+        let ids = catalog
+            .ordered_items()
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        core_builtin::grid(&ids, &ControlValues::new(), 0)
+            .points
+            .into_iter()
+            .skip(1)
+            .take(2)
+            .map(|point| catalog.item(point.item_id).unwrap().key.to_string())
+            .collect::<Vec<_>>()
+    };
+    let before = page(&catalog);
+    assert!(before[0].ends_with("/t.png"));
+    assert!(before[1].ends_with("/z.png"));
+    fs::write(root.path().join("000_early.png"), b"image").unwrap();
+    scan(&mut catalog);
+    assert_eq!(catalog.items().count(), 4);
+    assert_eq!(page(&catalog), before);
 }
 
 #[test]
@@ -167,15 +341,34 @@ fn only_current_request_generation_and_file_stamp_can_commit() {
     let first = fence(10, 1, representation.stamp.clone());
     let next = fence(11, 2, representation.stamp.clone());
     assert!(catalog.begin(id, &ranker, first.clone()));
-    assert!(catalog.settle(&ranker, scored(id, &first, None, Some(0.5))));
+    let mut settled = scored(id, &first, None, Some(0.5));
+    let poster = root.path().join("cover.jpg");
+    fs::write(&poster, b"poster").unwrap();
+    settled.representations.push(Representation {
+        role: RepresentationRole::Poster,
+        ..repr(&poster)
+    });
+    assert!(catalog.settle(&ranker, settled));
+    let rev = catalog.item(id).unwrap().media_rev;
     assert_eq!(
         catalog.item(id).unwrap().score("score:ranker:rank"),
         Some(0.5)
     );
     assert!(catalog.begin(id, &ranker, next.clone()));
     let item = catalog.item(id).unwrap();
-    assert!(item.score("score:ranker:rank").is_none());
-    assert!(!item.facets().contains_key("std.title"));
+    assert_eq!(item.score("score:ranker:rank"), Some(0.5));
+    assert_eq!(
+        item.facets()["std.title"],
+        FacetValue::Text("Enriched".into())
+    );
+    assert_eq!(item.media_rev, rev);
+    assert_eq!(
+        catalog
+            .point(item, &layout_point(id), None)
+            .face_path
+            .as_deref(),
+        poster.to_str()
+    );
     let mut stale = scored(id, &next, None, Some(0.8));
     stale.request_id = first.request_id;
     assert!(!catalog.settle(&ranker, stale));

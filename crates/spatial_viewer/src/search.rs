@@ -214,6 +214,7 @@ mod tests {
             mutable_position: false,
             media_rev: 0,
             caps: Vec::new(),
+            face_path: None,
             face_label: None,
         };
         let projection = ProjectionPage {

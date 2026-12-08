@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::label_font::LabelFont;
+use anyhow::Context;
 use bevy::{math::primitives::Rectangle, prelude::*};
 use spatial_geometry::normalized_or;
 use spatial_viewer_ui::{
@@ -154,6 +155,16 @@ impl MediaBillboard {
         }
     }
 
+    pub(crate) fn update_media(&mut self, point: &BillboardPoint) {
+        self.point_key = point.point_key.clone();
+        self.media_rev = point.media_rev;
+        self.settings_key = point.settings_key();
+        self.path = point.path.clone();
+        self.is_video = point.is_video;
+        self.duration_seconds = point.duration_seconds;
+        self.source_size = point.source_size;
+    }
+
     pub fn remove_assets(
         &self,
         images: &mut Assets<Image>,
@@ -202,6 +213,7 @@ pub struct BillboardPoint {
     pub point_key: Option<Arc<str>>,
     pub status: PointStatus,
     pub path: Arc<str>,
+    pub display_face_path: Option<Arc<str>>,
     pub position: Vec3,
     /// Size relative to a full billboard: below 1 for the small previews a
     /// closed folder shows.
@@ -237,7 +249,29 @@ const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 3800;
 impl BillboardPoint {
     pub fn is_decodable(&self) -> bool {
         !self.is_query
-            && (self.tile.is_some() || (self.status == PointStatus::Ready && !self.path.is_empty()))
+            && (self.tile.is_some()
+                || (self.status == PointStatus::Ready && self.display_face_path.is_some()))
+    }
+
+    fn decodes_video_still(&self) -> bool {
+        self.is_video
+            && self.tile.is_none()
+            && self.display_face_path.as_deref() == Some(self.path.as_ref())
+    }
+
+    fn visual(&self) -> BillboardVisual {
+        BillboardVisual {
+            point_key: self.point_key.clone(),
+            face_path: self.display_face_path.clone(),
+            media_rev: self.media_rev,
+            tile: self.tile.clone(),
+            status: self.status,
+            video_still: self.decodes_video_still(),
+        }
+    }
+
+    pub(crate) fn same_item(&self, other: &Self) -> bool {
+        self.point_key == other.point_key && (self.point_key.is_some() || self.path == other.path)
     }
 
     /// What the point's settings are kept under: its key when it has one,
@@ -252,11 +286,25 @@ impl BillboardPoint {
     /// portrait image on a square canvas leaves a wide letterbox margin that
     /// is never encoded or uploaded.
     pub fn texture_bytes(&self, format: BillboardTextureFormat) -> usize {
-        let source = self
-            .source_size
-            .unwrap_or(UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE));
-        billboard_surface_bytes(source, format)
+        estimated_texture_bytes(self.source_size, format)
     }
+}
+
+fn estimated_texture_bytes(size: Option<UVec2>, format: BillboardTextureFormat) -> usize {
+    billboard_surface_bytes(
+        size.unwrap_or(UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE)),
+        format,
+    )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BillboardVisual {
+    point_key: Option<Arc<str>>,
+    face_path: Option<Arc<str>>,
+    media_rev: u64,
+    tile: Option<crate::kind_tile::TileFace>,
+    status: PointStatus,
+    video_still: bool,
 }
 
 #[derive(Resource)]
@@ -306,7 +354,7 @@ pub struct ImageLoadingState {
     points_revision: u64,
     in_flight: HashMap<usize, InFlightLoad>,
     loaded: HashMap<usize, LoadedBillboardRecord>,
-    failed: HashMap<usize, Arc<str>>,
+    failed: HashMap<usize, BillboardVisual>,
     completed: CompletedWork<ImageLoadResult>,
     decode_workers: Arc<AtomicUsize>,
     effective_budget_override: Option<usize>,
@@ -349,6 +397,8 @@ struct InFlightLoad {
 
 struct LoadedBillboardRecord {
     point: BillboardPoint,
+    visual: BillboardVisual,
+    resident_size: Option<UVec2>,
     entity: Entity,
     texture_side: u32,
     texture_limit: u32,
@@ -612,13 +662,9 @@ impl ImageLoadingState {
         }
     }
 
-    /// Reconciles a new point set without resetting matching loaded or
-    /// decoding media, adopting the new positions and scales. Media whose
-    /// point is gone (a folder closed over it) is dropped: its decode is
-    /// cancelled, and its billboard is returned for the caller to take off
-    /// screen. Returns `None`, changing nothing, when a retained billboard's
-    /// ID/path identity changed; callers must then tear down the scene and
-    /// reset instead.
+    /// Adopts new positions and queues individual visual replacements. A
+    /// resident's old texture stays attached until its replacement is uploaded.
+    /// Duplicate image IDs cannot share a loading slot.
     pub fn update_points(&mut self, points: Vec<BillboardPoint>) -> Option<Vec<RetiredBillboard>> {
         let mut points_by_id = HashMap::with_capacity(points.len());
         for point in points {
@@ -626,83 +672,65 @@ impl ImageLoadingState {
                 return None;
             }
         }
-
-        let has_changed_path = |point: &BillboardPoint| {
-            points_by_id.get(&point.image_id).is_some_and(|next| {
-                next.point_key == point.point_key && next.is_decodable() && next.path != point.path
-            })
-        };
-        if self
-            .loaded
-            .values()
-            .any(|record| has_changed_path(&record.point))
-        {
-            return None;
-        }
-
         self.any_scored = points_by_id.values().any(|point| point.score.is_some());
         points_by_id.retain(|_, point| point.is_decodable());
 
-        let same_media = |point: &BillboardPoint| {
-            points_by_id.get(&point.image_id).is_some_and(|next| {
-                next.point_key == point.point_key
-                    && next.path == point.path
-                    && next.media_rev == point.media_rev
-            })
-        };
-        self.in_flight.retain(|_, load| {
-            let kept = same_media(&load.point);
-            if !kept {
+        self.in_flight.retain(|id, load| {
+            let Some(next) = points_by_id
+                .get(id)
+                .filter(|next| next.visual() == load.point.visual())
+            else {
                 load.cancel.cancel();
-            }
-            kept
+                return false;
+            };
+            load.point = next.clone();
+            true
         });
-        let gone: Vec<usize> = self
-            .loaded
-            .values()
-            .filter(|record| !same_media(&record.point))
-            .map(|record| record.point.image_id)
-            .collect();
-        let retired = gone
-            .into_iter()
-            .filter_map(|image_id| self.loaded.remove(&image_id))
-            .map(|record| RetiredBillboard {
-                image_id: record.point.image_id,
+        self.failed.retain(|id, failed| {
+            points_by_id
+                .get(id)
+                .is_some_and(|point| point.visual() == *failed)
+        });
+        let mut retired = Vec::new();
+        self.loaded.retain(|id, record| {
+            if let Some(next) = points_by_id
+                .get(id)
+                .filter(|next| next.same_item(&record.point))
+            {
+                record.point = next.clone();
+                return true;
+            }
+            retired.push(RetiredBillboard {
+                image_id: *id,
                 entity: record.entity,
                 scale: record.point.scale,
-                surface_assets: record.surface_assets,
-            })
-            .collect();
-        self.points_revision += 1;
-
-        for record in self.loaded.values_mut() {
-            record.point = points_by_id
-                .get(&record.point.image_id)
-                .expect("loaded billboard identity was validated above")
-                .clone();
-        }
-        for load in self.in_flight.values_mut() {
-            load.point = points_by_id
-                .get(&load.point.image_id)
-                .expect("in-flight billboard identity was validated above")
-                .clone();
-        }
-        for image_id in self.loaded.keys().chain(self.in_flight.keys()) {
-            points_by_id.remove(image_id);
-        }
-
-        self.failed.retain(|image_id, path| {
-            points_by_id
-                .get(image_id)
-                .is_some_and(|point| point.path == *path)
+                surface_assets: record.surface_assets.clone(),
+            });
+            false
         });
+        self.points_revision += 1;
         self.pending = SpatialPendingIndex::new(
             points_by_id
                 .into_values()
-                .filter(|point| !self.failed.contains_key(&point.image_id))
+                .filter(|point| {
+                    let id = &point.image_id;
+                    !self.loaded.contains_key(id)
+                        && !self.in_flight.contains_key(id)
+                        && !self.failed.contains_key(id)
+                })
                 .collect(),
         );
         Some(retired)
+    }
+
+    fn resident_replacements(&self) -> impl Iterator<Item = &BillboardPoint> {
+        self.loaded.values().filter_map(|record| {
+            let point = &record.point;
+            (record.visual != point.visual()
+                && !self.in_flight.contains_key(&point.image_id)
+                && !self.failed.contains_key(&point.image_id))
+            .then_some(point)
+        })
     }
 
     fn discard_decode(
@@ -750,19 +778,20 @@ impl ImageLoadingState {
         let resident: usize = self
             .loaded
             .values()
-            .map(|record| record.point.texture_bytes(self.texture_format))
+            .map(|record| estimated_texture_bytes(record.resident_size, self.texture_format))
             .sum();
-        let incoming: usize = self
+        let first_loads = self
             .in_flight
             .iter()
-            .filter(|(image_id, _)| !self.loaded.contains_key(image_id))
+            .filter(|(id, _)| !self.loaded.contains_key(id));
+        let incoming: usize = first_loads
+            .clone()
             .map(|(_, load)| load.point.texture_bytes(self.texture_format))
             .sum();
-        let displaced: usize = self
-            .reserved_victims()
-            .iter()
+        let displaced: usize = first_loads
+            .flat_map(|(_, load)| &load.reserved_victims)
             .filter_map(|image_id| self.loaded.get(image_id))
-            .map(|record| record.point.texture_bytes(self.texture_format))
+            .map(|record| estimated_texture_bytes(record.resident_size, self.texture_format))
             .sum();
         (resident + incoming).saturating_sub(displaced)
     }
@@ -783,7 +812,7 @@ impl ImageLoadingState {
     /// Decode slots the image scheduler could put to use right now, used as
     /// the demand signal for the decode budget.
     pub fn pending_demand(&self) -> usize {
-        self.pending.len().min(self.max_in_flight)
+        (self.pending.len() + self.resident_replacements().count()).min(self.max_in_flight)
     }
 
     /// Seed for this frame's weighted draw. Advancing per frame keeps
@@ -833,7 +862,7 @@ impl ImageLoadingState {
         let bytes = if self.uploads_paused() {
             self.loaded
                 .values()
-                .map(|record| record.point.texture_bytes(self.texture_format))
+                .map(|record| estimated_texture_bytes(record.resident_size, self.texture_format))
                 .sum()
         } else {
             self.committed_texture_bytes()
@@ -991,7 +1020,10 @@ impl ImageLoadingState {
             if !replacement_improves_cache(candidate, resident, valuation, bar) {
                 return None;
             }
-            excess = excess.saturating_sub(resident.point.texture_bytes(self.texture_format));
+            excess = excess.saturating_sub(estimated_texture_bytes(
+                resident.resident_size,
+                self.texture_format,
+            ));
             victims.push(*image_id);
         }
         (excess == 0).then_some(victims)
@@ -1080,13 +1112,26 @@ pub fn schedule_image_loads(
     // A full cache does not stop first loads: one replacement at a time may
     // still displace a worse-placed resident, which is how camera movement
     // improves cache locality. The gate above is on workers, not on slots.
-    let first_loads = state.draw_load_candidates(valuation, capacity);
+    let reserved = state.reserved_victims();
+    let mut replacements: Vec<_> = state
+        .resident_replacements()
+        .filter(|point| !reserved.contains(&point.image_id) && valuation.of_point(point) > 0.0)
+        .cloned()
+        .collect();
+    replacements.sort_unstable_by(|a, b| {
+        valuation
+            .of_point(b)
+            .total_cmp(&valuation.of_point(a))
+            .then(a.image_id.cmp(&b.image_id))
+    });
+    let replacements = replacements.into_iter().take(capacity);
+    let first_loads = state.draw_load_candidates(valuation, capacity - replacements.len());
     // Residents do not change while this frame schedules, so the order they
     // would give up room in is computed at most once, and only if needed.
     let mut eviction_order = None;
-    for point in first_loads {
+    for point in replacements.chain(first_loads) {
         if budget.take_allowance(1) == 0 {
-            state.pending.insert(point);
+            state.return_to_pending(point);
             continue;
         }
         // Once the cache is full a new load must displace residents. It
@@ -1094,7 +1139,9 @@ pub fn schedule_image_loads(
         // without two counting on the same room; the residents stay visible
         // until their replacement is ready, and receive_image_loads performs
         // the swap.
-        let reserved_victims = if state.cache_is_full_for(&point) {
+        let reserved_victims = if state.loaded.contains_key(&point.image_id) {
+            vec![point.image_id]
+        } else if state.cache_is_full_for(&point) {
             let eviction_order =
                 eviction_order.get_or_insert_with(|| state.eviction_order(valuation));
             let Some(victims) = state.replacement_victims(
@@ -1112,7 +1159,7 @@ pub fn schedule_image_loads(
         };
         let texture_limit = billboard_texture_limit(&controls, *texture_encoding, point.is_video);
         let video_still_seconds = point
-            .is_video
+            .decodes_video_still()
             .then(|| video_still_times.still_seconds(point.image_id, &point.path));
         start_image_load(
             &mut state,
@@ -1333,6 +1380,7 @@ pub fn receive_image_loads(
                     }
                     old_assets.remove(&mut images, &mut materials);
                     if let Ok(mut billboard) = billboard_query.get_mut(entity) {
+                        billboard.update_media(&point);
                         billboard.texture_side = texture_side;
                         billboard.surface_assets = surface_assets.clone();
                     }
@@ -1340,6 +1388,8 @@ pub fn receive_image_loads(
                         .loaded
                         .get_mut(&point.image_id)
                         .expect("loaded billboard was inspected above");
+                    record.visual = point.visual();
+                    record.resident_size = point.source_size;
                     record.point = point;
                     record.texture_side = texture_side;
                     record.texture_limit = completed.texture_limit;
@@ -1430,6 +1480,8 @@ pub fn receive_image_loads(
                 state.loaded.insert(
                     point.image_id,
                     LoadedBillboardRecord {
+                        visual: point.visual(),
+                        resident_size: point.source_size,
                         point,
                         entity,
                         texture_side,
@@ -1444,7 +1496,7 @@ pub fn receive_image_loads(
                     &mut images,
                     &mut materials,
                 );
-                state.failed.insert(point.image_id, point.path.clone());
+                state.failed.insert(point.image_id, point.visual());
                 eprintln!("Failed to load image {}: {error}", point.image_id);
             }
         }
@@ -1929,7 +1981,11 @@ fn decode_billboard_image(
         return Ok(frame);
     }
 
-    let source = open_image_file(Path::new(&*point.path))?;
+    let path = point
+        .display_face_path
+        .as_deref()
+        .context("missing display face")?;
+    let source = open_image_file(Path::new(path))?;
     // Fitting is the other half of the cost, and by now the camera has had
     // the whole file read to move on.
     if cancel.is_cancelled() {
@@ -2704,6 +2760,8 @@ pub(crate) fn make_test_resident(
     state.loaded.insert(
         point.image_id,
         LoadedBillboardRecord {
+            visual: point.visual(),
+            resident_size: point.source_size,
             point,
             entity,
             texture_side: 64,
@@ -2921,6 +2979,7 @@ mod tests {
             point_key: None,
             status: PointStatus::Ready,
             path: format!("image-{image_id}.png").into(),
+            display_face_path: Some(format!("image-{image_id}.png").into()),
             position,
             scale: 1.0,
             score: None,
@@ -3012,6 +3071,8 @@ mod tests {
             state.loaded.insert(
                 point.image_id,
                 LoadedBillboardRecord {
+                    visual: point.visual(),
+                    resident_size: point.source_size,
                     point,
                     entity: Entity::PLACEHOLDER,
                     texture_side: 512,
@@ -3374,6 +3435,8 @@ mod tests {
             state.loaded.insert(
                 image_id,
                 LoadedBillboardRecord {
+                    visual: point.visual(),
+                    resident_size: point.source_size,
                     point,
                     entity: Entity::PLACEHOLDER,
                     texture_side: 1024,
@@ -3404,6 +3467,8 @@ mod tests {
         state.loaded.insert(
             1,
             LoadedBillboardRecord {
+                visual: sized_point(1, Vec3::ZERO, 4096).visual(),
+                resident_size: sized_point(1, Vec3::ZERO, 4096).source_size,
                 point: sized_point(1, Vec3::ZERO, 4096),
                 entity: Entity::PLACEHOLDER,
                 texture_side: 4096,
@@ -3440,6 +3505,8 @@ mod tests {
         };
         let candidate = test_point(2, Vec3::Z * 5.0);
         let resident = LoadedBillboardRecord {
+            visual: test_point(1, Vec3::Z * 100.0).visual(),
+            resident_size: test_point(1, Vec3::Z * 100.0).source_size,
             point: test_point(1, Vec3::Z * 100.0),
             entity: Entity::PLACEHOLDER,
             texture_side: 64,
@@ -3472,6 +3539,8 @@ mod tests {
         let valuation = unit_valuation(view, &bounds);
         let candidate = test_point(2, Vec3::Z * 9.5);
         let resident = LoadedBillboardRecord {
+            visual: test_point(1, Vec3::Z * 10.0).visual(),
+            resident_size: test_point(1, Vec3::Z * 10.0).source_size,
             point: test_point(1, Vec3::Z * 10.0),
             entity: Entity::PLACEHOLDER,
             texture_side: 64,
@@ -3562,6 +3631,8 @@ mod tests {
             state.loaded.insert(
                 image_id,
                 LoadedBillboardRecord {
+                    visual: test_point(image_id, position).visual(),
+                    resident_size: test_point(image_id, position).source_size,
                     point: test_point(image_id, position),
                     entity: Entity::PLACEHOLDER,
                     texture_side: 64,
@@ -3593,6 +3664,8 @@ mod tests {
         state.loaded.insert(
             resident.image_id,
             LoadedBillboardRecord {
+                visual: resident.visual(),
+                resident_size: resident.source_size,
                 point: resident,
                 entity: Entity::PLACEHOLDER,
                 texture_side: 512,
@@ -3621,6 +3694,8 @@ mod tests {
         state.loaded.insert(
             resident.image_id,
             LoadedBillboardRecord {
+                visual: resident.visual(),
+                resident_size: resident.source_size,
                 point: resident,
                 entity: Entity::PLACEHOLDER,
                 texture_side: 64,
@@ -3685,6 +3760,8 @@ mod tests {
 
     fn resident_record(point: BillboardPoint) -> LoadedBillboardRecord {
         LoadedBillboardRecord {
+            visual: point.visual(),
+            resident_size: point.source_size,
             point,
             entity: Entity::PLACEHOLDER,
             texture_side: 512,
@@ -3705,12 +3782,35 @@ mod tests {
         assert!(retired.is_empty());
         assert!(state.loaded.contains_key(&1));
 
-        // A new revision of the same key and path replaces it: the old
-        // texture is retired and the item waits to load again.
         point.media_rev = 1;
-        let retired = state.update_points(vec![point]).expect("reconciled");
-        assert_eq!(retired.len(), 1);
-        assert!(state.loaded.is_empty());
+        let retired = state
+            .update_points(vec![point.clone()])
+            .expect("reconciled");
+        assert!(retired.is_empty());
+        assert_eq!(state.loaded[&1].visual.media_rev, 0);
+        assert_eq!(
+            state
+                .resident_replacements()
+                .map(|point| point.image_id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+
+        let state = receive_decoded(state, Vec::new(), point);
+        assert_eq!(state.loaded[&1].visual.media_rev, 1);
+        assert!(state.resident_replacements().next().is_none());
+    }
+
+    #[test]
+    fn a_failed_decode_retries_when_the_visual_revision_changes() {
+        let mut point = test_point(1, Vec3::ZERO);
+        let mut state = ImageLoadingState::new(Vec::new(), 1024, 1, 0);
+        state.failed.insert(1, point.visual());
+        state.update_points(vec![point.clone()]).unwrap();
+        assert!(state.pending.is_empty());
+        point.media_rev += 1;
+        state.update_points(vec![point]).unwrap();
+        assert!(state.failed.is_empty());
         assert_eq!(state.pending.ids, HashSet::from([1]));
     }
 
@@ -3738,6 +3838,7 @@ mod tests {
                 mutable_position: false,
                 media_rev: 0,
                 caps: Vec::new(),
+                face_path: None,
                 face_label: None,
             })
             .expect("tile")
@@ -3754,7 +3855,7 @@ mod tests {
         let mut point = test_point(1, Vec3::ZERO);
         point.point_key = Some("point".into());
         let mut state = ImageLoadingState::new(vec![point.clone()], 16, 1, 0);
-        state.failed.insert(point.image_id, point.path.clone());
+        state.failed.insert(point.image_id, point.visual());
         let mut colors = Vec::new();
         for status in [
             PointStatus::Unexplored,
@@ -3895,6 +3996,7 @@ mod tests {
         query.score = Some(1.0);
         let mut empty = test_point(3, Vec3::Z);
         empty.path = "".into();
+        empty.display_face_path = None;
         let points = vec![image, query.clone(), empty.clone()];
 
         let mut index = SpatialPendingIndex::new(points.clone());
@@ -4221,6 +4323,8 @@ mod tests {
         state.loaded.insert(
             resident.image_id,
             LoadedBillboardRecord {
+                visual: resident.visual(),
+                resident_size: resident.source_size,
                 point: resident,
                 entity: Entity::PLACEHOLDER,
                 texture_side: 64,
@@ -4250,6 +4354,8 @@ mod tests {
             state.loaded.insert(
                 resident.image_id,
                 LoadedBillboardRecord {
+                    visual: resident.visual(),
+                    resident_size: resident.source_size,
                     point: resident,
                     entity: app.world_mut().spawn_empty().id(),
                     texture_side: side,

@@ -53,7 +53,7 @@ pub(crate) fn needs_tile(point: &ProjectionPoint) -> bool {
     }
     match point.status {
         PointStatus::Failed => true,
-        PointStatus::Ready => point.path.trim().is_empty() || !is_pictured_type(&point.media_type),
+        PointStatus::Ready => point.display_face_path().is_none(),
         PointStatus::Unexplored
         | PointStatus::Queued
         | PointStatus::Generating
@@ -98,7 +98,9 @@ fn tile_kind(point: &ProjectionPoint) -> TileKind {
         .filter(|extension| !extension.is_empty() && extension.chars().count() <= 5);
     let badge = if point.status == PointStatus::Failed {
         "FAILED".to_owned()
-    } else if !point.media_type.is_empty() && !is_pictured_type(&point.media_type) {
+    } else if !point.media_type.is_empty()
+        && (!is_pictured_type(&point.media_type) || point.path.is_empty())
+    {
         point
             .media_type
             .to_ascii_uppercase()
@@ -313,6 +315,7 @@ mod tests {
             mutable_position: false,
             media_rev: 0,
             caps: Vec::new(),
+            face_path: None,
             face_label: None,
         }
     }

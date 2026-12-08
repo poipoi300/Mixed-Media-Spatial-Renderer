@@ -266,7 +266,9 @@ pub(crate) fn open_billboard_menu(
     };
     let path = billboard.path.clone();
     if billboard.is_video {
-        media.probes.request(Path::new(&*path));
+        media
+            .probes
+            .request(&billboard.settings_key, Path::new(&*path));
     }
     let point = billboard
         .point_key
@@ -391,12 +393,17 @@ fn billboard_menu_model(
         video_menu_model(
             image_id,
             path,
-            probes.get(Path::new(&**path)),
+            probes.get(settings_key),
             &media_settings.video_or_path(settings_key, path),
         )
     } else {
         image_menu_model(image_id, path)
     };
+    if path.is_empty() {
+        if let Some(label) = point.and_then(|point| point.face_label.as_ref()) {
+            model.title.clone_from(label);
+        }
+    }
     model.sections.extend(actions.sections_for(
         ActionTargetScope::SingleBillboard,
         point,
@@ -485,7 +492,7 @@ pub(crate) fn apply_billboard_menu_commands(
                     .shown_frame_seek_seconds(*image_id)
                     .or_else(|| controls.clock(*image_id).map(|clock| clock.time_seconds()))
                     .unwrap_or(0.0);
-                let info = probes.info(Path::new(&**path));
+                let info = probes.info(settings_key);
                 let source = VideoSource {
                     location: info.map_or_else(
                         || MediaLocation::File(PathBuf::from(&**path)),
@@ -714,16 +721,20 @@ fn video_menu_model(
         },
     ];
     let mut file_items = info.map(file_details).unwrap_or_default();
-    file_items.push(ContextMenuItem::Action {
-        label: "Save frame as PNG".to_owned(),
-        command: BillboardMenuCommand::SaveFrame,
-    });
-    file_items.extend(file_actions());
+    if !path.is_empty() {
+        file_items.push(ContextMenuItem::Action {
+            label: "Save frame as PNG".to_owned(),
+            command: BillboardMenuCommand::SaveFrame,
+        });
+        file_items.extend(file_actions());
+    }
     sections.push(folder_section(image_id));
-    sections.push(ContextMenuSection {
-        heading: Some("File".to_owned()),
-        items: file_items,
-    });
+    if !file_items.is_empty() {
+        sections.push(ContextMenuSection {
+            heading: Some("File".to_owned()),
+            items: file_items,
+        });
+    }
     sections.push(ContextMenuSection {
         heading: None,
         items: vec![ContextMenuItem::Action {

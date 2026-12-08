@@ -319,6 +319,7 @@ impl ActiveVideoPlayback {
                 }
                 // The rate is unknown: play at the cap, which ffmpeg
                 // resamples to, wasting only duplicate frames.
+                MediaProbe::Failed if self.path.as_os_str().is_empty() => return None,
                 MediaProbe::Failed => {
                     self.location = Some(MediaLocation::File(self.path.clone()));
                     None

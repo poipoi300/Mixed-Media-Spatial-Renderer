@@ -150,11 +150,13 @@ fn session_snapshot_and_delta_preserve_point_identity_when_media_becomes_ready()
         stream_epoch: delta_epoch,
         coord_revision: delta_revision,
         applied_submit_seq: delta_applied,
+        total,
     } = round_trip(wire_fixture!("delta_update"))
     else {
         panic!("expected a delta");
     };
     assert_eq!(delta_applied, 0);
+    assert_eq!(total, None);
     assert_eq!(Some(delta_session_id), session_id);
     assert_eq!(
         (delta_epoch, delta_revision),
@@ -167,6 +169,7 @@ fn session_snapshot_and_delta_preserve_point_identity_when_media_becomes_ready()
     assert_eq!(ready.point_key, placeholder.point_key);
     assert_eq!(ready.status, PointStatus::Ready);
     assert_eq!(ready.path, "/media/scene.png");
+    assert_eq!(ready.display_face_path(), Some(ready.path.as_str()));
     assert_eq!(removals, [other.point_key.as_deref().unwrap()]);
     assert_eq!(panel.unwrap().summary, "1 point");
     assert_eq!(score_label, Some(Some("Similarity".to_owned())));

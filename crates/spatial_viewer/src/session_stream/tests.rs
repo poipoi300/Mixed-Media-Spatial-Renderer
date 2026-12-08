@@ -58,6 +58,7 @@ fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
         coord_revision: revision,
         upserts: Vec::new(),
         removals: Vec::new(),
+        total: None,
         panel: None,
         score_label: None,
         trajectories: None,
@@ -390,7 +391,7 @@ fn coordinate_revision_releases_pins_and_deltas_require_all_fences() {
 }
 
 #[test]
-fn a_changed_loaded_path_uses_the_reset_fallback() {
+fn a_changed_face_keeps_both_billboards_visible_until_upload() {
     let mut app = session_app();
     let stream = install_test_stream(&mut app);
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0; 3])]));
@@ -402,15 +403,162 @@ fn a_changed_loaded_path_uses_the_reset_fallback() {
         .collect();
     let mut event = snapshot(1, 1, &[(1, [0.0; 3]), (2, [1.0; 3])]);
     if let CatalogStreamEvent::Snapshot { projection, .. } = &mut event {
-        projection.points[0].path = "replacement.png".to_owned();
+        projection.points[0].face_path = Some("replacement.png".to_owned());
     }
     send(&stream, event);
     app.update();
     for (entity, texture) in residents {
-        assert!(app.world().get_entity(entity).is_err());
-        assert!(!app.world().resource::<Assets<Image>>().contains(texture));
+        assert!(app.world().get_entity(entity).is_ok());
+        assert!(app.world().resource::<Assets<Image>>().contains(texture));
     }
-    assert_eq!(app.world().resource::<BillboardStats>().pending, 2);
+    let loading = app.world().resource::<ImageLoadingState>();
+    assert_eq!(
+        loading
+            .loaded_point(1)
+            .unwrap()
+            .display_face_path
+            .as_deref(),
+        Some("replacement.png")
+    );
+    assert_eq!(loading.pending_demand(), 1);
+}
+
+#[test]
+fn changing_layout_and_axes_keeps_the_matching_texture() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let layout = |revision, id: &str, axis: &str| {
+        let mut event = snapshot(1, revision, &[(1, [revision as f32; 3])]);
+        if let CatalogStreamEvent::Snapshot {
+            projection,
+            view_key,
+            ..
+        } = &mut event
+        {
+            projection.axis_labels[0] = Some(axis.into());
+            *view_key = Some(ViewKeyInput {
+                layout_id: id.into(),
+                ..Default::default()
+            });
+        }
+        event
+    };
+    send(&stream, layout(1, "core.grid", "Grid X"));
+    app.update();
+    let point = app.world().resource::<ExplorerScene>().image_points[0].clone();
+    let (entity, texture) = make_test_resident(app.world_mut(), point);
+    send(&stream, layout(2, "shapes::shapes", "Shape X"));
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.projection.axis_labels[0].as_deref(), Some("Shape X"));
+    let loading = app.world().resource::<ImageLoadingState>();
+    assert_eq!(loading.loaded_entity(1), Some(entity));
+    assert!(app.world().resource::<Assets<Image>>().contains(texture));
+    assert_eq!(loading.pending_demand(), 0);
+}
+
+#[test]
+fn persisted_tweaks_in_one_layout_keep_the_live_camera_and_open_folders() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let view = |revision, spacing| {
+        let mut event = snapshot(1, revision, &[(1, [0.0; 3]), (2, [0.0; 3])]);
+        if let CatalogStreamEvent::Snapshot {
+            projection,
+            view_key,
+            ..
+        } = &mut event
+        {
+            for (index, point) in projection.points.iter_mut().enumerate() {
+                point.group = Some(spatial_api::PointGroup {
+                    key: "group".into(),
+                    index: [0; 3],
+                    offset: [index as f32, 0.0, 0.0],
+                });
+            }
+            *view_key = Some(ViewKeyInput {
+                layout_id: "dimensions::dimensions".into(),
+                view_values: ControlValues::from([(
+                    "dimensions::spacing".into(),
+                    ControlValue::Number(spacing),
+                )]),
+                ..default()
+            });
+        }
+        event
+    };
+    send(&stream, view(1, 1.0));
+    app.update();
+    let key = crate::folders::FolderKey::group("group");
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .open_all([&key], 0.0);
+    let position = Vec3::new(8.0, 9.0, 10.0);
+    let mut camera = app
+        .world_mut()
+        .query_filtered::<&mut Transform, With<crate::FlyCamera>>();
+    camera.single_mut(app.world_mut()).unwrap().translation = position;
+    send(&stream, view(2, 2.0));
+    app.update();
+    assert!(app.world().resource::<FolderViewState>().is_open(&key));
+    assert_eq!(camera.single(app.world()).unwrap().translation, position);
+}
+
+#[test]
+fn an_off_page_total_delta_updates_counts_without_relayout() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let generation = app.world().resource::<ExplorerScene>().folder_generation;
+    let mut event = delta(1, 1);
+    if let CatalogStreamEvent::Delta { total, .. } = &mut event {
+        *total = Some(64);
+    }
+    send(&stream, event);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.projection.total, 64);
+    assert_eq!(scene.projection.points.len(), 1);
+    assert_eq!(scene.folder_generation, generation);
+    assert_eq!(
+        app.world().resource::<ControlPanelState>().projected_total,
+        64
+    );
+}
+
+#[test]
+fn rootless_startup_restores_saved_sources_and_prefers_performance_roots() {
+    for roots in [None, Some(r#"["/performance"]"#)] {
+        let saved = || vec![spatial_viewer_ui::local_folder_entry("/saved")];
+        let sources = crate::startup_sources(roots, saved).unwrap();
+        let mut app = App::new();
+        let mut menu = StartMenuState::default();
+        menu.rootless = true;
+        app.insert_resource(menu)
+            .insert_resource(crate::catalog_load::RestoredCatalog {
+                sources,
+                ..default()
+            })
+            .init_resource::<PauseMenuState>()
+            .add_systems(Update, crate::catalog_load::restore_last_catalog);
+        app.update();
+        let mut menu = app.world_mut().resource_mut::<StartMenuState>();
+        assert!(menu.take_load_request());
+        assert_eq!(
+            local_roots(&menu.sources),
+            [if roots.is_some() {
+                "/performance"
+            } else {
+                "/saved"
+            }]
+        );
+        assert!(
+            app.world()
+                .resource::<crate::catalog_load::RestoredCatalog>()
+                .automatic_load_requested
+        );
+    }
 }
 
 fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {

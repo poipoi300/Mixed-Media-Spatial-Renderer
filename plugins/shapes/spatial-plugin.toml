@@ -9,6 +9,7 @@ host_api = "^1"
 id = "shapes"
 label = "Shapes"
 score_axis = "z_override"
+facet_inputs = ["std.path", "std.source_url", "std.hierarchy", "std.folder_root"]
 
 [layouts.legacy_control_map]
 shape = "shapes::shape"

@@ -40,7 +40,7 @@ pub struct Fence {
 
 #[derive(Debug, Clone)]
 struct Enrichment {
-    fence: Fence,
+    fence: Option<Fence>,
     input: Option<Representation>,
     state: EnricherItemState,
     attributes: BTreeMap<String, FacetValue>,
@@ -54,6 +54,8 @@ pub struct Item {
     pub key: ItemKey,
     pub item_rev: u64,
     pub media_rev: u64,
+    face_identity: Option<(PathBuf, Option<ContentStamp>)>,
+    discovery_ordinal: usize,
     pub facet_rev: u64,
     facet_revisions: BTreeMap<String, u64>,
     sources: BTreeMap<(Origin, ItemKey), SourceItem>,
@@ -74,6 +76,7 @@ pub struct Catalog {
     cap_index: BTreeMap<String, u16>,
     identities: Identities,
     pub revision: u64,
+    next_discovery_ordinal: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +110,23 @@ impl Catalog {
         self.items.values().filter(|item| !item.sources.is_empty())
     }
 
+    pub fn ordered_items(&self) -> Vec<&Item> {
+        let mut items: Vec<_> = self.items().collect();
+        items.sort_unstable_by_key(|item| {
+            (
+                item.sources
+                    .first_key_value()
+                    .expect("live item")
+                    .0
+                     .0
+                    .order,
+                item.discovery_ordinal,
+                &item.key,
+            )
+        });
+        items
+    }
+
     pub fn item(&self, id: u64) -> Option<&Item> {
         self.items
             .get(self.ids.get(&id)?)
@@ -122,24 +142,24 @@ impl Catalog {
     }
 
     pub fn requeue(&mut self, id: u64, enricher: &Enricher, fence: &Fence) {
-        if let Some(item) = self.item_mut(id) {
-            if item.enrichment.get(enricher).is_some_and(|state| {
-                state.fence == *fence && state.state == EnricherItemState::Pending
-            }) {
-                item.enrichment.remove(enricher);
+        if let Some(output) = self
+            .item_mut(id)
+            .and_then(|item| item.enrichment.get_mut(enricher))
+        {
+            if output.fence.as_ref() == Some(fence) && output.state == EnricherItemState::Pending {
+                output.fence = None;
                 self.revision += 1;
             }
         }
     }
 
     pub fn clear_pending(&mut self, id: u64, enricher: &Enricher) {
-        if let Some(item) = self.item_mut(id) {
-            if item
-                .enrichment
-                .get(enricher)
-                .is_some_and(|state| state.state == EnricherItemState::Pending)
-            {
-                item.enrichment.remove(enricher);
+        if let Some(output) = self
+            .item_mut(id)
+            .and_then(|item| item.enrichment.get_mut(enricher))
+        {
+            if output.state == EnricherItemState::Pending {
+                output.fence = None;
             }
         }
     }
@@ -151,36 +171,40 @@ impl Catalog {
     pub fn upsert(&mut self, origin: &Origin, mut source: SourceItem) -> u64 {
         let local_key = source.item_key.clone();
         let contribution = (origin.clone(), local_key.clone());
-        let key = source
+        let local_file = source
             .local_file
-            .take()
-            .and_then(|path| approved_path(Path::new(&path), &self.roots))
-            .map_or_else(
-                || {
-                    let prefix = local_key.as_str().split(':').next().unwrap_or_default();
-                    if origin.plugin_id == crate::core_builtin::LOCAL_FS
-                        || (prefix == origin.alias && prefix != "file" && prefix != "url")
-                    {
-                        return local_key.clone();
-                    }
-                    if prefix == "url"
-                        && self.items.get(&local_key).is_none_or(|item| {
-                            item.sources
-                                .keys()
-                                .all(|(owner, _)| owner.plugin_id == origin.plugin_id)
-                        })
-                    {
-                        return local_key.clone();
-                    }
-                    let namespace = if origin.alias == "file" {
-                        "source-file"
-                    } else {
-                        &origin.alias
-                    };
-                    ItemKey::parse(format!("{namespace}:{local_key}")).expect("nonempty key")
-                },
-                |path| ItemKey::file(&path),
-            );
+            .as_deref()
+            .and_then(|path| approved_path(Path::new(path), &self.roots));
+        source.local_file = local_file
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .map(str::to_owned);
+        let key = local_file.map_or_else(
+            || {
+                let prefix = local_key.as_str().split(':').next().unwrap_or_default();
+                if origin.plugin_id == crate::core_builtin::LOCAL_FS
+                    || (prefix == origin.alias && prefix != "file" && prefix != "url")
+                {
+                    return local_key.clone();
+                }
+                if prefix == "url"
+                    && self.items.get(&local_key).is_none_or(|item| {
+                        item.sources
+                            .keys()
+                            .all(|(owner, _)| owner.plugin_id == origin.plugin_id)
+                    })
+                {
+                    return local_key.clone();
+                }
+                let namespace = if origin.alias == "file" {
+                    "source-file"
+                } else {
+                    &origin.alias
+                };
+                ItemKey::parse(format!("{namespace}:{local_key}")).expect("nonempty key")
+            },
+            |path| ItemKey::file(&path),
+        );
         if self
             .contributions
             .get(&contribution)
@@ -200,11 +224,14 @@ impl Catalog {
         let item = self.items.entry(key.clone()).or_insert_with(|| {
             let id = self.identities.resolve(&key);
             self.ids.insert(id, key.clone());
+            self.next_discovery_ordinal += 1;
             Item {
                 id,
                 key,
                 item_rev: 0,
                 media_rev: 0,
+                face_identity: None,
+                discovery_ordinal: self.next_discovery_ordinal,
                 facet_rev: 0,
                 facet_revisions: BTreeMap::new(),
                 sources: BTreeMap::new(),
@@ -214,9 +241,9 @@ impl Catalog {
             }
         });
         if item.sources.get(&contribution) != Some(&source) {
-            let old_reprs = item.representation_values();
+            let old_facets = item.facets();
             item.sources.insert(contribution, source);
-            item.invalidate_inputs(old_reprs);
+            item.invalidate_inputs(old_facets);
             self.revision += 1;
         }
         item.id
@@ -225,9 +252,9 @@ impl Catalog {
     pub fn remove(&mut self, origin: &Origin, key: &ItemKey) {
         if let Some(global) = self.contributions.remove(&(origin.clone(), key.clone())) {
             let item = self.items.get_mut(&global).expect("indexed item");
-            let old_reprs = item.representation_values();
+            let old_facets = item.facets();
             item.sources.remove(&(origin.clone(), key.clone()));
-            item.invalidate_inputs(old_reprs);
+            item.invalidate_inputs(old_facets);
             self.revision += 1;
         }
     }
@@ -247,7 +274,7 @@ impl Catalog {
 
     pub fn invalidate_streams(&mut self, origin: &Origin) {
         for item in self.items.values_mut() {
-            let old_reprs = item.representation_values();
+            let old_facets = item.facets();
             let mut changed = false;
             for ((owner, _), source) in &mut item.sources {
                 if owner == origin {
@@ -257,7 +284,7 @@ impl Catalog {
                 }
             }
             if changed {
-                item.invalidate_inputs(old_reprs);
+                item.invalidate_inputs(old_facets);
                 self.revision += 1;
             }
         }
@@ -271,11 +298,10 @@ impl Catalog {
     ) {
         if let Some(item) = self.item_mut(id) {
             if item.probe_facets != facets || item.probe_reprs != reprs {
-                let old_reprs = item.representation_values();
+                let old_facets = item.facets();
                 item.probe_facets = facets;
                 item.probe_reprs = reprs;
-                item.enrichment.clear();
-                item.bump(old_reprs);
+                item.bump_output(old_facets);
                 self.revision += 1;
             }
         }
@@ -287,14 +313,14 @@ impl Catalog {
             return;
         };
         let item = self.items.get_mut(global).expect("indexed item");
-        let old_reprs = item.representation_values();
+        let old_facets = item.facets();
         let source = item
             .sources
             .get_mut(&contribution)
             .expect("indexed contribution");
         if !source.representations.contains(&repr) {
             source.representations.insert(0, repr);
-            item.invalidate_inputs(old_reprs);
+            item.invalidate_inputs(old_facets);
             self.revision += 1;
         }
     }
@@ -312,28 +338,28 @@ impl Catalog {
         if item
             .enrichment
             .get(enricher)
-            .is_some_and(|old| old.fence.gen == fence.gen)
+            .is_some_and(|old| old.fence.as_ref().is_some_and(|old| old.gen == fence.gen))
         {
             return false;
         }
-        let old_reprs = item.representation_values();
-        let old_facets = item.facets();
         let input = item
             .representations()
             .get(fence.repr_index)
             .map(|(_, _, repr)| (*repr).clone());
-        item.enrichment.insert(
-            enricher.clone(),
-            Enrichment {
-                fence,
-                input,
+        let output = item
+            .enrichment
+            .entry(enricher.clone())
+            .or_insert_with(|| Enrichment {
+                fence: None,
+                input: None,
                 state: EnricherItemState::Pending,
                 attributes: BTreeMap::new(),
                 scores: BTreeMap::new(),
                 representations: Vec::new(),
-            },
-        );
-        item.bump_output(old_reprs, old_facets);
+            });
+        output.fence = Some(fence);
+        output.input = input;
+        output.state = EnricherItemState::Pending;
         self.revision += 1;
         true
     }
@@ -345,7 +371,9 @@ impl Catalog {
         let Some(pending) = item.enrichment.get(enricher) else {
             return false;
         };
-        let fence = &pending.fence;
+        let Some(fence) = &pending.fence else {
+            return false;
+        };
         if pending.state != EnricherItemState::Pending
             || fence.request_id != output.request_id
             || fence.gen != output.gen
@@ -376,13 +404,12 @@ impl Catalog {
                 _ => None,
             };
             if current.as_ref() != Some(stamp) {
-                let old_reprs = item.representation_values();
-                item.invalidate_inputs(old_reprs);
+                let old_facets = item.facets();
+                item.invalidate_inputs(old_facets);
                 self.revision += 1;
                 return false;
             }
         }
-        let old_reprs = item.representation_values();
         let old_facets = item.facets();
         let entry = item.enrichment.get_mut(enricher).expect("checked fence");
         entry.state = output.state.unwrap_or(EnricherItemState::Done);
@@ -394,8 +421,12 @@ impl Catalog {
                 .filter(|(_, score)| score.is_finite())
                 .collect();
             entry.representations = output.representations;
+        } else if entry.state != EnricherItemState::Pending {
+            entry.attributes.clear();
+            entry.scores.clear();
+            entry.representations.clear();
         }
-        item.bump_output(old_reprs, old_facets);
+        item.bump_output(old_facets);
         self.revision += 1;
         true
     }
@@ -403,10 +434,9 @@ impl Catalog {
     pub fn withdraw(&mut self, enricher: &Enricher) {
         for item in self.items.values_mut() {
             if item.enrichment.contains_key(enricher) {
-                let old_reprs = item.representation_values();
                 let old_facets = item.facets();
                 item.enrichment.remove(enricher);
-                item.bump_output(old_reprs, old_facets);
+                item.bump_output(old_facets);
                 self.revision += 1;
             }
         }
@@ -419,29 +449,37 @@ impl Catalog {
         highlight: Option<&str>,
     ) -> ProjectionPoint {
         let face = item.face();
-        let (mut path, mut web) = (String::new(), None);
-        if let Some(repr) = face {
-            if let RepresentationAccess::FilePath { path: file } = &repr.access {
-                path = file.clone();
-            }
-        }
-        if item.stream().is_some() {
-            let facets = item.facets();
-            let source = facets
-                .get("std.source_url")
-                .map(FacetValue::as_display_string);
-            web = Some(WebMedia {
-                source_url: source.unwrap_or_default(),
-                streamed: true,
-                links_to: facets
-                    .get("std.links_to")
-                    .map(FacetValue::as_display_string),
-            });
-            if path.is_empty() {
-                path = item.key.to_string();
-            }
-        }
+        let primary = item.primary();
+        let path = item.primary_path().unwrap_or_default().to_owned();
+        let face_path = face
+            .and_then(file_path)
+            .filter(|face| *face != path)
+            .map(str::to_owned);
         let source = item.sources.values().next().expect("live item");
+        let facets = item.facets();
+        let streamed = item.stream().is_some() && path.is_empty();
+        let url = facets.get("std.source_url");
+        let web = (url.is_some() || streamed).then(|| WebMedia {
+            source_url: url.map_or_else(String::new, FacetValue::as_display_string),
+            streamed,
+            links_to: facets
+                .get("std.links_to")
+                .map(FacetValue::as_display_string),
+        });
+        let dimension = |key| match facets.get(key) {
+            Some(FacetValue::Int(size)) => u32::try_from(*size).ok(),
+            _ => None,
+        };
+        let duration = ["std.duration_s", "std.duration_seconds"]
+            .into_iter()
+            .find_map(|key| {
+                let seconds = match facets.get(key)? {
+                    FacetValue::Float(value) => *value as f32,
+                    FacetValue::Int(value) => *value as f32,
+                    _ => return None,
+                };
+                (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+            });
         let caps = item
             .sources
             .values()
@@ -452,18 +490,19 @@ impl Catalog {
             image_id: item.id as usize,
             point_key: Some(item.key.to_string()),
             path,
+            face_path,
             position: layout.position,
             group: layout.group.clone(),
-            width: face.and_then(|r| r.width),
-            height: face.and_then(|r| r.height),
-            media_type: if item.stream().is_some() {
-                source.primary_kind.clone()
-            } else {
-                face.and_then(|r| r.mime.split_once('/'))
-                    .map_or("generic", |(major, _)| major)
-                    .to_owned()
-            },
-            duration_seconds: face.and_then(|r| r.duration_seconds),
+            width: primary
+                .and_then(|r| r.width)
+                .or_else(|| dimension("std.width"))
+                .or_else(|| face.and_then(|r| r.width)),
+            height: primary
+                .and_then(|r| r.height)
+                .or_else(|| dimension("std.height"))
+                .or_else(|| face.and_then(|r| r.height)),
+            media_type: source.primary_kind.clone(),
+            duration_seconds: primary.and_then(|r| r.duration_seconds).or(duration),
             coordinate_labels: layout.coordinate_labels.clone(),
             web,
             score: highlight.and_then(|channel| item.score(channel)),
@@ -471,7 +510,10 @@ impl Catalog {
             mutable_position: layout.mutable_position,
             media_rev: item.media_rev,
             caps: caps.into_iter().collect(),
-            face_label: face.is_none().then(|| {
+            face_label: (face.is_none()
+                && (item.primary_path().is_none()
+                    || !matches!(source.primary_kind.as_str(), "image" | "video")))
+            .then(|| {
                 source
                     .face_label
                     .clone()
@@ -483,6 +525,13 @@ impl Catalog {
 
 fn is_stream(repr: &Representation) -> bool {
     matches!(repr.access, RepresentationAccess::PluginStream { .. })
+}
+
+fn file_path(repr: &Representation) -> Option<&str> {
+    match &repr.access {
+        RepresentationAccess::FilePath { path } if !path.is_empty() => Some(path),
+        _ => None,
+    }
 }
 
 impl Item {
@@ -497,27 +546,21 @@ impl Item {
             .collect()
     }
 
-    fn invalidate_inputs(&mut self, old_reprs: Vec<Representation>) {
-        self.enrichment.clear();
+    fn invalidate_inputs(&mut self, old_facets: BTreeMap<String, FacetValue>) {
+        self.item_rev += 1;
+        if self.sources.is_empty() {
+            self.enrichment.clear();
+        } else {
+            for output in self.enrichment.values_mut() {
+                output.fence = None;
+            }
+        }
         self.probe_facets.clear();
         self.probe_reprs.clear();
-        self.bump(old_reprs);
+        self.bump_output(old_facets);
     }
 
-    fn bump(&mut self, old_reprs: Vec<Representation>) {
-        self.item_rev += 1;
-        self.facet_rev += 1;
-        for key in self.facets().into_keys() {
-            self.facet_revisions.insert(key, self.facet_rev);
-        }
-        self.bump_media(old_reprs);
-    }
-
-    fn bump_output(
-        &mut self,
-        old_reprs: Vec<Representation>,
-        old_facets: BTreeMap<String, FacetValue>,
-    ) {
+    fn bump_output(&mut self, old_facets: BTreeMap<String, FacetValue>) {
         let new_facets = self.facets();
         if new_facets != old_facets {
             self.facet_rev += 1;
@@ -527,11 +570,23 @@ impl Item {
                 }
             }
         }
-        self.bump_media(old_reprs);
-    }
-
-    fn bump_media(&mut self, old_reprs: Vec<Representation>) {
-        if self.media_rev == 0 || old_reprs != self.representation_values() {
+        let face = self.face();
+        let path = face.and_then(file_path).or_else(|| {
+            let primary_kind = self.sources.values().next()?.primary_kind.as_str();
+            matches!(primary_kind, "image" | "video")
+                .then(|| self.primary_path())
+                .flatten()
+        });
+        let identity = path.map(|path| {
+            let path = Path::new(path);
+            (
+                path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+                face.and_then(|face| face.stamp.clone())
+                    .or_else(|| crate::core_builtin::file_stamp(path).ok()),
+            )
+        });
+        if self.face_identity != identity {
+            self.face_identity = identity;
             self.media_rev += 1;
         }
     }
@@ -606,22 +661,48 @@ impl Item {
         }
     }
 
-    pub fn face(&self) -> Option<&Representation> {
-        let representations = self.representations();
-        [
-            RepresentationRole::Thumbnail,
-            RepresentationRole::Poster,
-            RepresentationRole::Primary,
-        ]
-        .into_iter()
-        .find_map(|role| {
-            representations.iter().find_map(|(_, _, repr)| {
-                (repr.role == role
-                    && (repr.mime.starts_with("image/") || repr.mime.starts_with("video/"))
-                    && !matches!(repr.access, RepresentationAccess::InlineText { .. }))
-                .then_some(*repr)
-            })
+    fn primary(&self) -> Option<&Representation> {
+        let mut primary = self
+            .sources
+            .values()
+            .flat_map(|source| &source.representations)
+            .filter(|repr| repr.role == RepresentationRole::Primary);
+        let first = primary.next()?;
+        if file_path(first).is_some() {
+            Some(first)
+        } else {
+            primary
+                .find(|repr| file_path(repr).is_some())
+                .or(Some(first))
+        }
+    }
+
+    pub fn primary_path(&self) -> Option<&str> {
+        self.primary().and_then(file_path).or_else(|| {
+            self.sources
+                .values()
+                .find_map(|source| source.local_file.as_deref())
         })
+    }
+
+    fn face(&self) -> Option<&Representation> {
+        let representations = self.representations();
+        [RepresentationRole::Thumbnail, RepresentationRole::Poster]
+            .into_iter()
+            .find_map(|role| {
+                representations.iter().find_map(|(_, _, repr)| {
+                    (repr.role == role
+                        && repr.mime.starts_with("image/")
+                        && file_path(repr).is_some())
+                    .then_some(*repr)
+                })
+            })
+            .or_else(|| {
+                self.primary().filter(|repr| {
+                    file_path(repr).is_some()
+                        && (repr.mime.starts_with("image/") || repr.mime.starts_with("video/"))
+                })
+            })
     }
 
     pub fn stream(&self) -> Option<(&Origin, &ItemKey, &str)> {
@@ -710,7 +791,7 @@ impl Item {
     pub fn has_generation(&self, enricher: &Enricher, gen: &str) -> bool {
         self.enrichment
             .get(enricher)
-            .is_some_and(|state| state.fence.gen == gen)
+            .is_some_and(|state| state.fence.as_ref().is_some_and(|fence| fence.gen == gen))
     }
 
     pub fn facet_revision(&self, key: &str) -> u64 {
@@ -746,6 +827,14 @@ pub fn columns(
     items: &[&Item],
     schemas: &BTreeMap<String, FacetSchema>,
 ) -> (Vec<FacetColumn>, Attachments) {
+    layout_columns(items, schemas, None)
+}
+
+pub(crate) fn layout_columns(
+    items: &[&Item],
+    schemas: &BTreeMap<String, FacetSchema>,
+    inputs: Option<&[String]>,
+) -> (Vec<FacetColumn>, Attachments) {
     let rows: Vec<_> = items
         .iter()
         .map(|item| {
@@ -763,6 +852,7 @@ pub fn columns(
         .iter()
         .flat_map(|row| row.keys())
         .chain(schemas.keys())
+        .filter(|key| inputs.is_none_or(|inputs| inputs.contains(key)))
         .collect();
     for key in keys {
         let schema = schemas.get(key);

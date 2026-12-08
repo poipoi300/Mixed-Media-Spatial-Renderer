@@ -61,7 +61,7 @@ use crate::point_cloud::PointCloud;
 use crate::{ExplorerScene, FlyCamera};
 
 /// Names a folder across snapshots and relayouts.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum FolderKey {
     /// A group the server named; see [`spatial_api::PointGroup::key`].
     Group(Arc<str>),
@@ -535,7 +535,7 @@ impl FolderCells {
     /// Packs `contents` (what takes each wanted cell, and how large it
     /// stands) into cells of their own and places them. Two things wanting
     /// one cell keep it in order; the later one takes the nearest free cell.
-    fn pack(wanted: Vec<(Occupant, IVec3, Vec3)>) -> (Self, Vec<Vec3>) {
+    fn pack(wanted: Vec<(Occupant, IVec3, Vec3)>, keys: &[PlannedFolder]) -> (Self, Vec<Vec3>) {
         let (low, high) = wanted
             .iter()
             .fold((IVec3::MAX, IVec3::MIN), |(low, high), &(_, cell, _)| {
@@ -552,14 +552,19 @@ impl FolderCells {
             }
         };
         let mut taken = HashSet::new();
-        let placed: Vec<(Occupant, IVec3, Vec3)> = wanted
-            .into_iter()
-            .map(|(occupant, cell, extent)| {
-                let cell = free_cell(&taken, cell, spread);
-                taken.insert(cell);
-                (occupant, cell, extent)
-            })
-            .collect();
+        let mut order: Vec<_> = (0..wanted.len()).collect();
+        order.sort_unstable_by(|&a, &b| match (wanted[a].0, wanted[b].0) {
+            (Occupant::Image(a), Occupant::Image(b)) => a.cmp(&b),
+            (Occupant::Folder(a), Occupant::Folder(b)) => keys[a].key.cmp(&keys[b].key),
+            (Occupant::Folder(_), Occupant::Image(_)) => std::cmp::Ordering::Less,
+            (Occupant::Image(_), Occupant::Folder(_)) => std::cmp::Ordering::Greater,
+        });
+        let mut placed = wanted;
+        for index in order {
+            let (_, cell, _) = &mut placed[index];
+            *cell = free_cell(&taken, *cell, spread);
+            taken.insert(*cell);
+        }
         let lowest = placed
             .iter()
             .fold(IVec3::MAX, |low, &(_, cell, _)| low.min(cell));
@@ -1234,7 +1239,7 @@ pub(crate) fn lay_out_points(
                 )
             }))
             .collect();
-        let (packed, offsets) = FolderCells::pack(wanted);
+        let (packed, offsets) = FolderCells::pack(wanted, &planned);
         let child_count = children[index].len();
         for (&(child, _), &offset) in children[index].iter().zip(&offsets) {
             offset_in_parent[child] = offset;
@@ -1424,6 +1429,7 @@ pub(crate) fn lay_out_points(
             Some(BillboardPoint {
                 image_id: point.image_id,
                 path: Arc::from(point.path.as_str()),
+                display_face_path: point.display_face_path().map(Arc::from),
                 point_key: point.point_key.as_deref().map(Arc::from),
                 status: point.status,
                 position,
@@ -2828,6 +2834,7 @@ mod tests {
             mutable_position: false,
             media_rev: 0,
             caps: Vec::new(),
+            face_path: None,
             face_label: None,
         }
     }
@@ -2851,6 +2858,15 @@ mod tests {
             points,
             ..default()
         }
+    }
+
+    #[test]
+    fn a_collision_uses_image_identity_instead_of_arrival_order() {
+        let item = |id| (Occupant::Image(id), IVec3::ZERO, Vec3::ONE);
+        let (_, forward) = FolderCells::pack(vec![item(1), item(2)], &[]);
+        let (_, reverse) = FolderCells::pack(vec![item(2), item(1)], &[]);
+        assert_ne!(forward[0], forward[1]);
+        assert_eq!(forward, [reverse[1], reverse[0]]);
     }
 
     fn input(open: &[&str]) -> FolderLayoutInput {

@@ -9,3 +9,9 @@ host_api = "^1"
 id = "dimensions"
 label = "Dimensions"
 score_axis = "axis"
+
+[layouts.facet_inputs]
+controls = ["x_axis", "y_axis", "z_axis"]
+
+[layouts.facet_inputs.dependencies]
+"std.media_length_bucket" = ["std.duration_s"]

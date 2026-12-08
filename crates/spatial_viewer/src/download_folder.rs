@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{
+    mpsc::{channel, Receiver, TryRecvError},
+    Arc,
+};
 
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
@@ -13,6 +16,7 @@ use spatial_api::ProjectionPoint;
 use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 
 use crate::catalog_load::{pick_folder_dialog, FolderPickOutcome};
+use crate::image_loading::settings_key;
 use crate::media_probe::{MediaProbes, ProbedMedia};
 use crate::ExplorerScene;
 
@@ -33,19 +37,22 @@ pub(crate) fn download_directory(destination: &DownloadDestination) -> Option<Pa
 }
 
 /// What the catalog says about each path's media.
-pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<PathBuf, ProbedMedia> {
+pub(crate) fn probed_media(points: &[ProjectionPoint]) -> HashMap<Arc<str>, ProbedMedia> {
     points
         .iter()
-        .filter(|point| !point.path.is_empty())
-        .map(|point| {
-            (
-                PathBuf::from(&point.path),
-                ProbedMedia {
-                    point_key: point.point_key.clone(),
-                    media_rev: point.media_rev,
-                    streamed: point.web.as_ref().is_some_and(|web| web.streamed),
-                },
-            )
+        .filter_map(|point| {
+            let streamed = point.web.as_ref().is_some_and(|web| web.streamed);
+            (!point.path.is_empty() || (streamed && point.point_key.is_some())).then(|| {
+                (
+                    settings_key(point.point_key.as_deref(), &point.path),
+                    ProbedMedia {
+                        path: PathBuf::from(&point.path),
+                        point_key: point.point_key.clone(),
+                        media_rev: point.media_rev,
+                        streamed,
+                    },
+                )
+            })
         })
         .collect()
 }
@@ -145,19 +152,25 @@ mod tests {
             mutable_position: false,
             media_rev: rev,
             caps: Vec::new(),
+            face_path: None,
             face_label: None,
         };
         let media = probed_media(&[
             point("/m/a.mp4", "k1", 3, true),
             point("/m/b.mp4", "k2", 0, false),
             point("", "k3", 0, false),
+            point("", "k4", 0, true),
+            point("", "k5", 0, true),
         ]);
-        assert_eq!(media.len(), 2, "an item with no file has nothing to probe");
-        let a = &media[&PathBuf::from("/m/a.mp4")];
+        assert_eq!(media.len(), 4);
+        assert!(!media.contains_key("point:k3"));
+        assert!(media["point:k4"].path.as_os_str().is_empty());
+        assert_eq!(media["point:k5"].point_key.as_deref(), Some("k5"));
+        let a = &media["point:k1"];
         assert_eq!(a.point_key.as_deref(), Some("k1"));
         assert_eq!(a.media_rev, 3);
         assert!(a.streamed);
-        assert!(!media[&PathBuf::from("/m/b.mp4")].streamed);
+        assert!(!media["point:k2"].streamed);
     }
 
     #[test]

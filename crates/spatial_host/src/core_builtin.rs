@@ -235,28 +235,21 @@ pub fn probe_file(
         if let Ok(size) = imagesize::size(path) {
             facets.insert("std.width".into(), FacetValue::Int(size.width as i64));
             facets.insert("std.height".into(), FacetValue::Int(size.height as i64));
-            let mut decorated = repr.clone();
-            decorated.role = RepresentationRole::Poster;
-            decorated.width = u32::try_from(size.width).ok();
-            decorated.height = u32::try_from(size.height).ok();
-            representations.push(decorated);
         }
-    } else if repr.mime.starts_with("video/") {
-        if let Some(duration) = media_duration_seconds(path) {
-            facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+    } else if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
+        if let Some(metadata) = av_metadata(path) {
+            facets.extend(metadata);
         }
-        if let Some(poster) = video_poster(path, cache) {
-            representations.push(poster);
-        }
-    } else if repr.mime.starts_with("audio/") {
-        if let Some(duration) = media_duration_seconds(path) {
-            facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+        if repr.mime.starts_with("video/") {
+            if let Some(poster) = video_poster(path, cache) {
+                representations.push(poster);
+            }
         }
     }
     (facets, representations)
 }
 
-fn media_duration_seconds(path: &Path) -> Option<f64> {
+fn av_metadata(path: &Path) -> Option<BTreeMap<String, FacetValue>> {
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -264,9 +257,11 @@ fn media_duration_seconds(path: &Path) -> Option<f64> {
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "format=duration",
+            "stream=width,height:format=duration",
+            "-select_streams",
+            "V:0",
             "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "json",
         ])
         .arg(path)
         .stdin(Stdio::null())
@@ -287,11 +282,23 @@ fn media_duration_seconds(path: &Path) -> Option<f64> {
         }
     }
     let output = child.wait_with_output().ok()?;
-    let parsed: f64 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .ok()?;
-    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut facets = BTreeMap::new();
+    if let Some(duration) = report["format"]["duration"]
+        .as_str()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        facets.insert("std.duration_s".into(), FacetValue::Float(duration));
+    }
+    if let Some(stream) = report["streams"].get(0) {
+        for (field, facet) in [("width", "std.width"), ("height", "std.height")] {
+            if let Some(size) = stream[field].as_i64().filter(|size| *size > 0) {
+                facets.insert(facet.into(), FacetValue::Int(size));
+            }
+        }
+    }
+    Some(facets)
 }
 
 fn video_poster(path: &Path, cache: &Path) -> Option<Representation> {

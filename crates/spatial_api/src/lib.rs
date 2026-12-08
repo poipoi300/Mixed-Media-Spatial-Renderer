@@ -129,8 +129,11 @@ pub struct ProjectionPoint {
     /// Identifies this image within a session. Required on delta upserts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_key: Option<String>,
-    /// May be empty for a placeholder whose status differs from `Ready`.
+    /// Primary local media path, empty when the item has no backing file.
     pub path: String,
+    /// Local display face when it differs from the primary file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_path: Option<String>,
     /// Cube center in cube units, with neighbouring cubes touching and
     /// every group laid out open. A viewer that lays groups out itself uses
     /// `group` instead.
@@ -157,7 +160,7 @@ pub struct ProjectionPoint {
     /// The server can update this point's position within a coordinate revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutable_position: bool,
-    /// Monotonically bumped whenever the item's visual media or stream changes,
+    /// Monotonically bumped whenever the item's display file changes,
     /// so viewer caches re-key on `(point_key, media_rev)`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub media_rev: u64,
@@ -170,14 +173,24 @@ pub struct ProjectionPoint {
     pub face_label: Option<String>,
 }
 
+impl ProjectionPoint {
+    pub fn display_face_path(&self) -> Option<&str> {
+        self.face_path
+            .as_deref()
+            .or_else(|| {
+                matches!(self.media_type.as_str(), "image" | "video").then_some(self.path.as_str())
+            })
+            .filter(|path| !path.trim().is_empty())
+    }
+}
+
 /// Media a server fetched from the web.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebMedia {
     /// Where it came from: an image's address, or the page or file a
     /// video was found at.
     pub source_url: String,
-    /// The video is not on disk: the point's `path` holds its thumbnail,
-    /// and it plays from where `POST /media/stream` says.
+    /// The video plays from the address returned by `POST /media/stream`.
     #[serde(default)]
     pub streamed: bool,
     /// For a link's preview (a thumbnail or hover clip of the page a link
@@ -513,6 +526,8 @@ pub enum CatalogStreamEvent {
         /// Point keys to remove.
         #[serde(default)]
         removals: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         panel: Option<ControlPanel>,
         /// Leave unchanged when omitted, clear on null, and replace on a string.
