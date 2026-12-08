@@ -478,6 +478,9 @@ pub struct EnrichItemOutput {
     /// Omitted means `EnricherItemState::Done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<EnricherItemState>,
+    /// A pending item can retry in the background without delaying initial layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_pending: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

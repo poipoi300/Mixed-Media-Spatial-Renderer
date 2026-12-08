@@ -753,6 +753,7 @@ class EnrichItemOutput:
     scores: dict[str, float] = field(default_factory=dict)
     representations: list[Representation | dict[str, Any]] = field(default_factory=list)
     state: EnricherItemState | None = None
+    background_pending: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -770,6 +771,8 @@ class EnrichItemOutput:
             ]
         if self.state is not None:
             out["state"] = self.state.to_dict()
+        if self.background_pending:
+            out["background_pending"] = True
         return out
 
     @classmethod
@@ -783,6 +786,7 @@ class EnrichItemOutput:
             scores={str(k): float(v) for k, v in raw.get("scores", {}).items()},
             representations=[Representation.from_dict(r) for r in raw.get("representations", [])],
             state=EnricherItemState.from_dict(raw_state) if raw_state is not None else None,
+            background_pending=bool(raw.get("background_pending", False)),
         )
 
 
@@ -806,6 +810,7 @@ class EnrichBatchItem:
         representations: Iterable[Representation | dict[str, Any]] | None = None,
         state: str | EnricherItemState | None = None,
         reason: str | None = None,
+        background_pending: bool = False,
     ) -> EnrichItemOutput:
         """Builds an :class:`EnrichItemOutput` with ``item_id``, ``request_id``, and ``gen``."""
         resolved_state: EnricherItemState | None
@@ -830,6 +835,7 @@ class EnrichBatchItem:
             scores={str(k): float(v) for k, v in scores.items()} if scores else {},
             representations=list(representations) if representations else [],
             state=resolved_state,
+            background_pending=background_pending,
         )
 
     @classmethod

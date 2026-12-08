@@ -1,6 +1,6 @@
 //! Cancellable media-index connections and v2 binary vector framing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::path::Path;
@@ -22,8 +22,15 @@ const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 256 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const ROOT_RPC_TIMEOUT: Duration = Duration::from_secs(25);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_CACHE_CAPACITY: usize = 32;
 const NATIVE_HIT_LIMIT: usize = 1000;
+const NATIVE_CACHE_CAPACITY: usize = 4;
+const NATIVE_ERROR_TTL: Duration = Duration::from_secs(3);
+const EXPLICIT_PATH_LIMIT: usize = 128;
+pub(crate) const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
 const GPU_IDLE_GRACE: Duration = Duration::from_millis(750);
 const MIB: u64 = 1024 * 1024;
 const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
@@ -196,33 +203,50 @@ pub(crate) struct Daemon {
 struct QueryConnection {
     connection: Option<Connection>,
     cache: HashMap<String, Arc<Vector>>,
-    native: Option<NativeSearchCache>,
+    native: VecDeque<NativeSearchCache>,
 }
 
 struct NativeSearchCache {
     text: String,
     paths: Vec<SearchPath>,
     revision: u64,
-    result: Arc<NativeSearch>,
+    result: std::result::Result<Arc<NativeSearch>, String>,
+    expires: Option<Instant>,
 }
 
 #[derive(Default)]
 pub(crate) struct NativeSearch {
     pub hits: BTreeMap<String, SearchHit>,
-    pub roots: std::collections::BTreeSet<String>,
+    roots: BTreeSet<String>,
+    pub warning: Option<String>,
 }
 
 impl NativeSearch {
-    fn add(&mut self, hits: Vec<SearchHit>) {
-        for hit in hits {
-            if hit.score.is_finite()
-                && (0.0..=1.0).contains(&hit.score)
-                && self
+    pub fn covers(&self, path: &SearchPath) -> bool {
+        path.root
+            .as_ref()
+            .is_some_and(|root| self.roots.contains(root))
+            || Path::new(&path.path)
+                .ancestors()
+                .filter_map(Path::to_str)
+                .any(|ancestor| self.roots.contains(ancestor))
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.roots.is_empty() || !self.hits.is_empty()
+    }
+
+    fn add(&mut self, hits: Vec<SearchHit>, weight: f32) {
+        for mut hit in hits {
+            if hit.score.is_finite() && (0.0..=1.0).contains(&hit.score) {
+                hit.score *= weight;
+                if self
                     .hits
                     .get(&hit.path)
                     .is_none_or(|previous| hit.score > previous.score)
-            {
-                self.hits.insert(hit.path.clone(), hit);
+                {
+                    self.hits.insert(hit.path.clone(), hit);
+                }
             }
         }
     }
@@ -344,7 +368,7 @@ impl Daemon {
         };
         if connection.fresh {
             query.cache.clear();
-            query.native = None;
+            query.native.retain(|cache| cache.expires.is_some());
             connection.fresh = false;
         }
         let mut missing: Vec<String> = Vec::new();
@@ -357,9 +381,8 @@ impl Daemon {
             Ok(Vec::new())
         } else {
             let mut wire = connection.wire(scope);
-            wire.limit_time(Duration::from_secs(10));
             self.inference(&mut wire, ctx, missing.len(), true, |wire, device| {
-                wire.embed_text(&missing, device)
+                wire.with_timeout(TEXT_TIMEOUT, |wire| wire.embed_text(&missing, device))
             })
         };
         if result.is_ok()
@@ -392,31 +415,51 @@ impl Daemon {
         revision: u64,
     ) -> Result<Arc<NativeSearch>> {
         let mut query = lock_cancellable(&self.query, || scope.check())?;
-        let mut connection = self.connection(&mut query.connection, scope)?;
-        if connection.fresh {
-            query.native = None;
+        let now = Instant::now();
+        query
+            .native
+            .retain(|cache| cache.expires.is_none_or(|due| now < due));
+        if let Some(cache) = query
+            .native
+            .iter()
+            .find(|cache| cache.text == text && cache.revision == revision && cache.paths == paths)
+        {
+            return cache.result.clone().map_err(anyhow::Error::msg);
         }
-        if let Some(cache) = &query.native {
-            if cache.text == text && cache.paths == paths && cache.revision == revision {
-                let result = Arc::clone(&cache.result);
-                query.connection = Some(connection);
-                return Ok(result);
+        let mut native = NativeSearch::default();
+        let attempt = match self.connection(&mut query.connection, scope) {
+            Ok(mut connection) => {
+                let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
+                    self.search_with_wire(wire, ctx, text, paths, &mut native)
+                });
+                if result.is_ok() || result.as_ref().is_err_and(|err| err.is::<RemoteError>()) {
+                    query.connection = Some(connection);
+                }
+                result
             }
+            Err(error) => Err(error),
+        };
+        scope.check()?;
+        let expires = attempt.is_err().then(|| Instant::now() + NATIVE_ERROR_TTL);
+        let result = match attempt {
+            Ok(()) => Ok(Arc::new(native)),
+            Err(error) if native.is_available() => {
+                native.warning = Some(format!("{error:#}"));
+                Ok(Arc::new(native))
+            }
+            Err(error) => Err(format!("{error:#}")),
+        };
+        if query.native.len() == NATIVE_CACHE_CAPACITY {
+            query.native.pop_front();
         }
-        let mut wire = connection.wire(scope);
-        wire.limit_time(Duration::from_secs(10));
-        let result = self.search_with_wire(&mut wire, ctx, text, paths);
-        if result.is_ok() {
-            query.connection = Some(connection);
-        }
-        let result = Arc::new(result?);
-        query.native = Some(NativeSearchCache {
+        query.native.push_back(NativeSearchCache {
             text: text.to_owned(),
             paths: paths.to_vec(),
             revision,
-            result: Arc::clone(&result),
+            result: result.clone(),
+            expires,
         });
-        Ok(result)
+        result.map_err(anyhow::Error::msg)
     }
 
     fn search_with_wire(
@@ -425,9 +468,9 @@ impl Daemon {
         ctx: &PluginContext,
         text: &str,
         paths: &[SearchPath],
-    ) -> Result<NativeSearch> {
-        let mut result = NativeSearch::default();
-        let roots: std::collections::BTreeSet<_> = paths
+        result: &mut NativeSearch,
+    ) -> Result<()> {
+        let roots: BTreeSet<_> = paths
             .iter()
             .filter_map(|path| path.root.as_deref())
             .collect();
@@ -437,37 +480,40 @@ impl Daemon {
                 wire.search_roots(text, &roots, device)
             });
             if let Some(hits) = wire.search_response(response, false)? {
-                // Root hits are unit-ranked. A saturated reply can omit eligible files.
-                if hits.len() < NATIVE_HIT_LIMIT {
-                    result.roots.extend(roots.into_iter().map(str::to_owned));
-                }
-                result.add(hits);
+                result.roots.extend(roots.into_iter().map(str::to_owned));
+                result.add(hits, 1.0);
             }
         }
-        let explicit: std::collections::BTreeSet<_> = paths
+        if !wire.is_v2() || !wire.connection.path_search {
+            return Ok(());
+        }
+        let explicit: BTreeSet<_> = paths
             .iter()
-            .filter(|path| {
-                !result.hits.contains_key(&path.path)
-                    && path
-                        .root
-                        .as_ref()
-                        .is_none_or(|root| !result.roots.contains(root))
-            })
+            .filter(|path| path.root.is_none() && !result.covers(path))
             .map(|path| path.path.as_str())
             .collect();
-        let explicit: Vec<_> = explicit.into_iter().collect();
-        for chunk in explicit.chunks(64) {
-            if !wire.is_v2() || !wire.connection.path_search {
-                break;
-            }
+        let explicit: Vec<_> = explicit.into_iter().take(EXPLICIT_PATH_LIMIT).collect();
+        if explicit.is_empty() {
+            return Ok(());
+        }
+        // Exact file paths are valid vector filters. Only persisted rows can use
+        // search_paths, which would otherwise extract units again for ephemeral files.
+        let indexed = wire.vectors_for(&explicit)?;
+        let indexed: Vec<_> = explicit
+            .into_iter()
+            .filter(|path| matches!(indexed.get(*path), Some(Row::Ready(_))))
+            .collect();
+        for chunk in indexed.chunks(64) {
             let response = self.inference(wire, ctx, chunk.len(), true, |wire, device| {
                 wire.search_paths(text, chunk, device)
             });
-            if let Some(hits) = wire.search_response(response, true)? {
-                result.add(hits);
-            }
+            let Some(hits) = wire.search_response(response, true)? else {
+                break;
+            };
+            // Root hybrid search already weights semantic scores by 0.85.
+            result.add(hits, HYBRID_SEMANTIC_WEIGHT);
         }
-        Ok(result)
+        Ok(())
     }
 
     pub fn inference<T>(
@@ -644,7 +690,9 @@ impl Connection {
             path_search: true,
         };
         let mut wire = connection.wire(scope);
-        let header = wire.request(json!({"cmd": "hello", "client": "spatial-renderer", "protocol_version": 2, "pool": "mean"}))?;
+        let header = wire.with_timeout(QUERY_TIMEOUT, |wire| {
+            wire.request(json!({"cmd": "hello", "client": "spatial-renderer", "protocol_version": 2, "pool": "mean"}))
+        })?;
         match header.status() {
             Ok(2) => {
                 #[derive(Deserialize)]
@@ -701,10 +749,11 @@ pub(crate) struct Wire<'a, 'b> {
 impl Wire<'_, '_> {
     fn check(&self) -> Result<()> {
         self.scope.check()?;
-        ensure!(
-            Instant::now() < self.deadline,
-            "media-index request timed out"
-        );
+        if Instant::now() >= self.deadline {
+            return Err(
+                io::Error::new(io::ErrorKind::TimedOut, "media-index request timed out").into(),
+            );
+        }
         Ok(())
     }
 
@@ -719,7 +768,13 @@ impl Wire<'_, '_> {
         while !pending.is_empty() {
             self.check()?;
             match self.connection.socket.get_mut().write(pending) {
-                Ok(0) => bail!("media-index socket closed during write"),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "media-index socket closed during write",
+                    )
+                    .into())
+                }
                 Ok(count) => pending = &pending[count..],
                 Err(error) if retry(&error) => {}
                 Err(error) => return Err(error).context("write media-index request"),
@@ -729,7 +784,13 @@ impl Wire<'_, '_> {
         loop {
             self.check()?;
             let available = match self.connection.socket.fill_buf() {
-                Ok([]) => bail!("media-index closed before sending a response"),
+                Ok([]) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "media-index closed before sending a response",
+                    )
+                    .into())
+                }
                 Ok(bytes) => bytes,
                 Err(error) if retry(&error) => continue,
                 Err(error) => return Err(error).context("read media-index response"),
@@ -753,7 +814,13 @@ impl Wire<'_, '_> {
         while !bytes.is_empty() {
             self.check()?;
             match self.connection.socket.read(bytes) {
-                Ok(0) => bail!("Truncated media-index binary payload"),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Truncated media-index binary payload",
+                    )
+                    .into())
+                }
                 Ok(count) => bytes = &mut bytes[count..],
                 Err(error) if retry(&error) => {}
                 Err(error) => return Err(error).context("read media-index binary payload"),
@@ -786,7 +853,8 @@ impl Wire<'_, '_> {
         struct Status {
             gpu: Option<GpuStatus>,
         }
-        let header = self.request(json!({"cmd": "status"}))?;
+        let timeout = QUERY_TIMEOUT.min(self.deadline.saturating_duration_since(Instant::now()));
+        let header = self.with_timeout(timeout, |wire| wire.request(json!({"cmd": "status"})))?;
         match header.status() {
             Ok(_) => Ok(header.decode::<Status>()?.gpu),
             Err(error)
@@ -806,7 +874,9 @@ impl Wire<'_, '_> {
         estimate: bool,
         follow_job: bool,
     ) -> Result<RootPending> {
-        let status = self.request(json!({"cmd": "status"}))?;
+        let status = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            wire.request(json!({"cmd": "status"}))
+        })?;
         status.status()?;
         let value: Value = status.decode()?;
         let indexing = &value["indexing"];
@@ -840,7 +910,9 @@ impl Wire<'_, '_> {
         struct Estimate {
             pending_files: usize,
         }
-        let header = self.request(json!({"cmd": "estimate", "roots": [root]}))?;
+        let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            wire.request(json!({"cmd": "estimate", "roots": [root]}))
+        })?;
         match header.status() {
             Ok(_) => Ok(RootPending::Remaining(
                 header.decode::<Estimate>()?.pending_files,
@@ -857,10 +929,12 @@ impl Wire<'_, '_> {
     }
 
     pub fn index_folders(&mut self, root: &str, steps: usize, device: &str) -> Result<IndexStep> {
-        let header = self.request(json!({
-            "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
-            "pool": "mean", "device": device
-        }))?;
+        let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            wire.request(json!({
+                "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
+                "pool": "mean", "device": device
+            }))
+        })?;
         header.status()?;
         header.decode()
     }
@@ -922,12 +996,23 @@ impl Wire<'_, '_> {
         }
     }
 
-    pub fn limit_time(&mut self, timeout: Duration) {
-        self.deadline = self.deadline.min(Instant::now() + timeout);
+    fn with_timeout<T>(
+        &mut self,
+        timeout: Duration,
+        call: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let original = std::mem::replace(&mut self.deadline, Instant::now() + timeout);
+        let result = call(self);
+        self.deadline = original;
+        result
     }
 
     pub fn vectors(&mut self, root: &str) -> Result<Rows> {
-        let mut request = json!({"cmd": "vectors", "roots": [root], "pool": "mean"});
+        self.with_timeout(REQUEST_TIMEOUT, |wire| wire.vectors_for(&[root]))
+    }
+
+    fn vectors_for(&mut self, roots: &[&str]) -> Result<Rows> {
+        let mut request = json!({"cmd": "vectors", "roots": roots, "pool": "mean"});
         if self.is_v2() {
             request["binary"] = json!(true);
         }
@@ -947,8 +1032,10 @@ impl Wire<'_, '_> {
         } else {
             json!({"cmd": "embed_images", "paths": paths, "persist": false, "pool": "mean", "device": device})
         };
-        let header = self.request(request)?;
-        self.read_rows(header, VectorSource::Paths)
+        self.with_timeout(REQUEST_TIMEOUT, |wire| {
+            let header = wire.request(request)?;
+            wire.read_rows(header, VectorSource::Paths)
+        })
     }
 
     fn embed_text(&mut self, texts: &[String], device: &str) -> Result<Vec<Arc<Vector>>> {
@@ -1168,6 +1255,21 @@ pub(crate) struct RemoteError {
     message: String,
 }
 
+impl RemoteError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "timeout"
+                | "timed_out"
+                | "request_timeout"
+                | "deadline_exceeded"
+                | "shutting_down"
+                | "busy"
+                | "gpu_unavailable"
+        )
+    }
+}
+
 impl std::fmt::Display for RemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "media-index {}: {}", self.code, self.message)
@@ -1309,6 +1411,70 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_rpcs_leave_the_full_path_embedding_budget_intact() {
+        let (mut peer, socket) = UnixStream::pair().unwrap();
+        for fields in [
+            json!({"indexing":{"state":"idle"},"backend":{"default_layout_space_id":"test:mean"}}),
+            json!({"pending_files":1}),
+            json!({"state":"idle","indexed":1,"remaining":0}),
+            json!({"items":[],"binary_streams":[],"total_binary_bytes":0}),
+            json!({"items":[],"binary_streams":[],"total_binary_bytes":0}),
+        ] {
+            let mut reply = fields;
+            reply["protocol_version"] = json!(2);
+            reply["ok"] = json!(true);
+            writeln!(peer, "{reply}").unwrap();
+        }
+        let mut connection = Connection {
+            socket: BufReader::new(socket),
+            spaces: Some(BTreeMap::new()),
+            fresh: false,
+            root_search: true,
+            path_search: true,
+        };
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut wire = connection.wire(&scope);
+        let bulk_deadline = wire.deadline;
+        assert!(bulk_deadline > Instant::now() + Duration::from_secs(599));
+        assert!(matches!(
+            wire.pending_files("/root", true, false).unwrap(),
+            RootPending::Remaining(1)
+        ));
+        assert_eq!(wire.index_folders("/root", 1, "cpu").unwrap().indexed, 1);
+        assert!(wire.vectors("/root").unwrap().is_empty());
+        assert_eq!(wire.deadline, bulk_deadline);
+
+        // Each batch gets its own full budget even after an earlier batch used it.
+        wire.deadline = Instant::now();
+        assert!(wire
+            .embed_paths(&["/other.png".into()], &BTreeMap::new(), "cpu")
+            .unwrap()
+            .is_empty());
+        let commands: Vec<Value> = BufReader::new(peer)
+            .lines()
+            .take(5)
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            commands
+                .iter()
+                .map(|cmd| cmd["cmd"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "status",
+                "estimate",
+                "index_folders",
+                "vectors",
+                "embed_paths"
+            ]
+        );
+    }
 
     #[test]
     fn binary_rows_keep_valid_vectors_alongside_explicit_nulls() {

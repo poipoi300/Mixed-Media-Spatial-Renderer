@@ -152,7 +152,11 @@ impl Sessions {
         let (tx, stream) = Stream::channel();
         if request.force_reload {
             if let Some(id) = &request.session_id {
-                self.cancel(id)?;
+                if let Err(error) = self.cancel(id) {
+                    if !error.is::<SessionExpired>() {
+                        return Err(error);
+                    }
+                }
             }
             self.start(request, Startup::Stream(tx))?;
         } else if let Some(id) = &request.session_id {
@@ -667,9 +671,7 @@ impl Worker {
 
     fn publish(&mut self, force_baseline: bool) -> Result<()> {
         let now = Instant::now();
-        if !force_baseline {
-            self.publish_source_notices();
-        }
+        self.publish_source_notices(!force_baseline);
         let settled = self.pipeline.initial_load_settled();
         let completion_changed = !self.initial_complete && settled;
         let deferred = std::mem::take(&mut self.pipeline.deferred_rejections);
@@ -722,7 +724,7 @@ impl Worker {
             }
         }
         if force_baseline {
-            self.publish_source_notices();
+            self.publish_source_notices(true);
         }
         if self.activity_dirty {
             self.activity_dirty = false;
@@ -731,12 +733,13 @@ impl Worker {
         Ok(())
     }
 
-    fn publish_source_notices(&mut self) {
+    fn publish_source_notices(&mut self, include_progress: bool) {
         let mut latest = BTreeMap::new();
         let notices: Vec<_> = self
             .pipeline
             .source_notices
             .iter()
+            .filter(|((_, kind), _)| include_progress || *kind != "progress")
             .filter_map(|(&key, value)| {
                 latest.insert(key, value.clone());
                 (self.source_notices.get(&key) != Some(value)).then(|| value.clone())
@@ -1063,13 +1066,16 @@ impl StreamTarget {
             {
                 // A full snapshot can replace every pending delta independently
                 // of which prefix of the stream the reader already consumed.
+                let first_scene = queue
+                    .events
+                    .iter()
+                    .position(|(is_scene, _)| *is_scene)
+                    .expect("queued scene");
                 queue.events.retain(|(is_scene, _)| !is_scene);
                 if kind != Some("snapshot") {
                     value = state.snapshot(state.previous.as_ref().expect("published scene"));
                 }
-                queue.scenes = 0;
-                // The first snapshot establishes the frame for queued notices.
-                queue.events.push_front((true, value));
+                queue.events.insert(first_scene, (true, value));
                 queue.scenes = 1;
                 changed.notify_one();
                 return true;

@@ -148,6 +148,7 @@ pub fn item_result(item: &EnrichBatchItem) -> EnrichItemOutput {
         scores: Default::default(),
         representations: Vec::new(),
         state: None,
+        background_pending: false,
     }
 }
 

@@ -70,6 +70,10 @@ mod unix {
     };
     use crate::{panel, Runtime};
 
+    const ROOT_RETRY_MIN: Duration = Duration::from_secs(2);
+    const ROOT_RETRY_MAX: Duration = Duration::from_secs(16);
+    const EXTERNAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
     pub(super) fn enrich(
         runtime: &Runtime,
         ctx: &PluginContext,
@@ -155,7 +159,8 @@ mod unix {
                 stored.state.clone_from(&outcome.state);
                 stored.vector.clone_from(&outcome.vector);
                 stored.search_path = outcome.search_path;
-                let output = item_result(item).with_state(outcome.state);
+                let mut output = item_result(item).with_state(outcome.state);
+                output.background_pending = outcome.background_pending;
                 let Some(vector) = outcome.vector else {
                     return Some(output);
                 };
@@ -166,6 +171,7 @@ mod unix {
                     },
                     Ok(None) => output,
                     Err(error) if error.is::<Unavailable>() => {
+                        output.background_pending = true;
                         output.with_state(EnricherItemState::Pending)
                     }
                     Err(error) => output.failed(format!("{error:#}")),
@@ -210,13 +216,12 @@ mod unix {
     }
 
     fn rpc_outcome(error: anyhow::Error) -> Outcome {
-        if error.is::<Unavailable>()
-            || error.downcast_ref::<RemoteError>().is_some_and(|error| {
-                matches!(
-                    error.code.as_str(),
-                    "shutting_down" | "busy" | "gpu_unavailable"
-                )
-            })
+        if error.is::<Unavailable>() {
+            Outcome::background_pending()
+        } else if error.is::<std::io::Error>()
+            || error
+                .downcast_ref::<RemoteError>()
+                .is_some_and(RemoteError::is_retryable)
         {
             Outcome::pending()
         } else {
@@ -292,9 +297,18 @@ mod unix {
         size: SliceSize,
         remaining: Option<usize>,
         last_attempt: Option<Instant>,
+        last_refresh: Option<Instant>,
+        refresh_needed: bool,
+        retry: Option<IndexRetry>,
     }
 
-    #[derive(Default)]
+    struct IndexRetry {
+        due: Instant,
+        delay: Duration,
+        reason: String,
+    }
+
+    #[derive(Default, PartialEq, Eq)]
     enum IndexPhase {
         #[default]
         Indexing,
@@ -321,6 +335,7 @@ mod unix {
         state: EnricherItemState,
         vector: Option<Arc<Vector>>,
         search_path: Option<SearchPath>,
+        background_pending: bool,
     }
 
     impl Outcome {
@@ -329,6 +344,14 @@ mod unix {
                 state: EnricherItemState::Pending,
                 vector: None,
                 search_path: None,
+                background_pending: false,
+            }
+        }
+
+        fn background_pending() -> Self {
+            Self {
+                background_pending: true,
+                ..Self::pending()
             }
         }
 
@@ -337,6 +360,7 @@ mod unix {
                 state: EnricherItemState::Done,
                 vector: Some(vector),
                 search_path: None,
+                background_pending: false,
             }
         }
 
@@ -347,6 +371,7 @@ mod unix {
                 },
                 vector: None,
                 search_path: None,
+                background_pending: false,
             }
         }
 
@@ -357,6 +382,7 @@ mod unix {
                 },
                 vector: None,
                 search_path: None,
+                background_pending: false,
             }
         }
 
@@ -456,7 +482,11 @@ mod unix {
                 .iter()
                 .filter(|(root, items)| {
                     bulk.indexed.get(**root).is_none_or(|snapshot| {
-                        !snapshot.phase.settled() || snapshot.files_changed(items)
+                        snapshot.files_changed(items)
+                            || snapshot.retry.as_ref().map_or_else(
+                                || !snapshot.phase.settled(),
+                                |retry| Instant::now() >= retry.due,
+                            )
                     })
                 })
                 .min_by_key(|(root, _)| {
@@ -484,9 +514,11 @@ mod unix {
                     }
                 }
                 if let Some(error) = error {
-                    snapshot.phase = IndexPhase::Failed(format!("{error:#}"));
-                    // A wire timeout or transport error can leave an unread reply.
-                    index_error = Some(error);
+                    snapshot.record_error(&error);
+                    if !error.is::<RemoteError>() {
+                        // A transport error can leave an unread reply.
+                        index_error = Some(error);
+                    }
                 }
             }
             for (root, items) in persistent {
@@ -502,12 +534,14 @@ mod unix {
                     }
                     let mut outcome = match snapshot.rows.get(&item.path) {
                         Some(row) => Outcome::from_row(row),
+                        None if snapshot.retry.is_some() => Outcome::pending(),
                         None => match &snapshot.phase {
                             IndexPhase::Complete => {
                                 Outcome::not_applicable("File has no indexed embedding")
                             }
                             IndexPhase::Failed(reason) => Outcome::failed(reason.clone()),
                             IndexPhase::Stalled => Outcome::failed("media-index indexing stalled"),
+                            IndexPhase::Paused => Outcome::background_pending(),
                             _ => Outcome::pending(),
                         },
                     };
@@ -566,6 +600,9 @@ mod unix {
                 size: SliceSize::default(),
                 remaining: None,
                 last_attempt: None,
+                last_refresh: None,
+                refresh_needed: true,
+                retry: None,
             }
         }
 
@@ -597,6 +634,8 @@ mod unix {
             }
             self.started = SystemTime::now();
             self.remaining = None;
+            self.refresh_needed = true;
+            self.retry = None;
             if self.phase.settled() {
                 self.phase = IndexPhase::Indexing;
             }
@@ -610,11 +649,10 @@ mod unix {
             root: &Path,
         ) -> Result<()> {
             let root = root.to_str().context("Indexed root is not UTF-8")?;
-            let start = Instant::now();
             let estimate = runtime.config.device != "cpu" && wire.is_v2();
-            let follow_job = matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
-            wire.limit_time(Duration::from_secs(25));
-            self.phase = match wire.pending_files(root, estimate, follow_job)? {
+            let follow_job = self.retry.is_some()
+                || matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
+            let next_phase = match wire.pending_files(root, estimate, follow_job)? {
                 RootPending::Paused => IndexPhase::Paused,
                 RootPending::Running => IndexPhase::Running,
                 RootPending::Failed(reason) => IndexPhase::Failed(reason),
@@ -624,13 +662,18 @@ mod unix {
                         _ => self.remaining,
                     };
                     let steps = self.size.count.min(remaining.unwrap_or(usize::MAX).max(1));
-                    let step = runtime.daemon.inference(
+                    let (step, elapsed) = runtime.daemon.inference(
                         wire,
                         ctx,
                         steps,
                         remaining != Some(0),
-                        |wire, device| wire.index_folders(root, steps, device),
+                        |wire, device| {
+                            let start = Instant::now();
+                            let step = wire.index_folders(root, steps, device)?;
+                            Ok((step, start.elapsed()))
+                        },
                     )?;
+                    self.refresh_needed |= step.indexed > 0;
                     self.failures.extend(step.errors);
                     let stalled = step.indexed == 0
                         && self.remaining.is_some_and(|old| step.remaining >= old);
@@ -645,22 +688,55 @@ mod unix {
                         }
                         _ if step.remaining == 0 => IndexPhase::Complete,
                         _ if stalled => IndexPhase::Stalled,
-                        _ => IndexPhase::Indexing,
+                        _ => {
+                            self.size.observe(elapsed, runtime.config.batch_time, 64);
+                            IndexPhase::Indexing
+                        }
                     }
                 }
             };
-            let mut rows = wire.vectors(root)?;
-            self.failures.retain(|path, _| !rows.contains_key(path));
+            self.refresh_needed |= self.phase != next_phase;
+            self.phase = next_phase;
+            let external_progress = matches!(self.phase, IndexPhase::Paused | IndexPhase::Running)
+                && self
+                    .last_refresh
+                    .is_some_and(|last| last.elapsed() >= EXTERNAL_PROGRESS_INTERVAL);
+            if self.refresh_needed || external_progress {
+                self.rows = wire.vectors(root)?;
+                self.failures
+                    .retain(|path, _| !self.rows.contains_key(path));
+                self.last_refresh = Some(Instant::now());
+                self.refresh_needed = false;
+            }
             for (path, reason) in &self.failures {
-                rows.entry(path.clone())
+                self.rows
+                    .entry(path.clone())
                     .or_insert_with(|| Row::Failed(reason.clone()));
             }
-            self.rows = rows;
-            if matches!(self.phase, IndexPhase::Indexing) {
-                self.size
-                    .observe(start.elapsed(), runtime.config.batch_time, 64);
-            }
+            self.retry = None;
             Ok(())
+        }
+
+        fn record_error(&mut self, error: &anyhow::Error) {
+            if matches!(self.phase, IndexPhase::Failed(_)) {
+                self.retry = None;
+            } else if error
+                .downcast_ref::<RemoteError>()
+                .is_some_and(|remote| !remote.is_retryable())
+            {
+                self.phase = IndexPhase::Failed(format!("{error:#}"));
+                self.retry = None;
+            } else {
+                self.refresh_needed = true;
+                let delay = self.retry.as_ref().map_or(ROOT_RETRY_MIN, |retry| {
+                    (retry.delay * 2).min(ROOT_RETRY_MAX)
+                });
+                self.retry = Some(IndexRetry {
+                    due: Instant::now() + delay,
+                    delay,
+                    reason: format!("{error:#}"),
+                });
+            }
         }
 
         fn status(&self) -> String {
@@ -675,6 +751,9 @@ mod unix {
             } else {
                 ready.to_string()
             };
+            if let Some(retry) = &self.retry {
+                return format!("Indexing {progress} · retrying · {}", retry.reason);
+            }
             match &self.phase {
                 IndexPhase::Indexing | IndexPhase::Running => format!("Indexing {progress}"),
                 IndexPhase::Paused => format!("Indexing paused · {progress}"),

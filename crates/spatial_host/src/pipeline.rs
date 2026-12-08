@@ -77,7 +77,7 @@ pub struct Pipeline {
     schemas: BTreeMap<String, FacetSchema>,
     enrichment: BTreeMap<(String, Enricher), EnrichWork>,
     retry_batches: BTreeMap<(String, Enricher), VecDeque<Vec<u64>>>,
-    pending_retry_due: BTreeMap<(String, Enricher, u64), Instant>,
+    pending_retry: BTreeMap<(String, Enricher, u64), PendingRetry>,
     poisoned: BTreeMap<(Enricher, u64), String>,
     fetches: BTreeMap<(u64, usize), Fetch>,
     fetch_attempted: BTreeMap<(u64, usize), String>,
@@ -148,6 +148,11 @@ struct EnrichWork {
     submit: Option<Submit>,
 }
 
+struct PendingRetry {
+    due: Instant,
+    background: bool,
+}
+
 struct Fetch {
     call: PendingCall,
     origin: Origin,
@@ -213,7 +218,7 @@ impl Pipeline {
             schemas: BTreeMap::new(),
             enrichment: BTreeMap::new(),
             retry_batches: BTreeMap::new(),
-            pending_retry_due: BTreeMap::new(),
+            pending_retry: BTreeMap::new(),
             poisoned: BTreeMap::new(),
             fetches: BTreeMap::new(),
             fetch_attempted: BTreeMap::new(),
@@ -471,8 +476,7 @@ impl Pipeline {
                     true
                 }
             });
-            self.pending_retry_due
-                .retain(|(owner, _, _), _| owner != id);
+            self.pending_retry.retain(|(owner, _, _), _| owner != id);
             for decl in &plugin.manifest.enrichers {
                 self.catalog.withdraw(&enricher(plugin, decl));
             }
@@ -508,8 +512,7 @@ impl Pipeline {
             .retain(|_, fetch| fetch.origin.plugin_id != plugin_id);
         self.fetch_attempted.clear();
         self.announced.retain(|(id, _, _, _)| id != plugin_id);
-        self.pending_retry_due
-            .retain(|(id, _, _), _| id != plugin_id);
+        self.pending_retry.retain(|(id, _, _), _| id != plugin_id);
     }
 
     pub fn session_id(&self) -> u64 {
@@ -965,7 +968,11 @@ impl Pipeline {
     pub fn initial_load_settled(&self) -> bool {
         let active = self.active_layout();
         !self.discovery_active()
+            && self.fetches.is_empty()
             && self.pending_layout.is_none()
+            && self
+                .layout_plugin(&active)
+                .is_none_or(|(plugin, _)| !self.layout_enrichment_active(plugin))
             && (active == GRID
                 || self.layouts.contains_key(&active)
                 || self
@@ -975,6 +982,19 @@ impl Pipeline {
                 || self
                     .layout_plugin(&active)
                     .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Error))
+    }
+
+    fn layout_enrichment_active(&self, plugin: &Plugin) -> bool {
+        let owner = plugin.id.to_string();
+        plugin.status == spatial_api::PluginStatus::Running
+            && (self.enrichment.keys().any(|(id, _)| id == &owner)
+                || self.pending_retry.iter().any(|((id, _, item), retry)| {
+                    id == &owner && !retry.background && self.catalog.item(*item).is_some()
+                })
+                || self
+                    .retry_batches
+                    .iter()
+                    .any(|((id, _), batches)| id == &owner && !batches.is_empty()))
     }
 
     pub fn ready(&self) -> bool {
@@ -1145,11 +1165,8 @@ impl Pipeline {
         let place_score_channel = bindings.axis_channel(decl.score_axis);
         let owner = plugin.id.to_string();
         let catalog_complete = !self.discovery_active()
-            && !self.enrichment.keys().any(|(plugin, _)| plugin == &owner)
-            && !self
-                .pending_retry_due
-                .keys()
-                .any(|(plugin, _, _)| plugin == &owner);
+            && self.fetches.is_empty()
+            && !self.layout_enrichment_active(plugin);
         let catalog_id = signature(&self.entries);
         let request_key = signature(&(
             &catalog_id,
@@ -1544,11 +1561,11 @@ impl Pipeline {
                 break;
             }
             let retry_key = (key.0.clone(), enricher.clone(), id);
-            if let Some(&due) = self.pending_retry_due.get(&retry_key) {
-                if now < due {
+            if let Some(retry) = self.pending_retry.get(&retry_key) {
+                if now < retry.due {
                     continue;
                 }
-                self.pending_retry_due.remove(&retry_key);
+                self.pending_retry.remove(&retry_key);
                 self.catalog.clear_pending(id, &enricher);
             }
             let Some(item) = self.catalog.item(id) else {
@@ -1784,9 +1801,12 @@ impl Pipeline {
                         && output.gen == fence.gen
                     {
                         remaining.remove(&id);
-                        self.pending_retry_due.insert(
+                        self.pending_retry.insert(
                             (plugin_id.clone(), enricher.clone(), id),
-                            Instant::now() + PENDING_RETRY_DELAY,
+                            PendingRetry {
+                                due: Instant::now() + PENDING_RETRY_DELAY,
+                                background: output.background_pending,
+                            },
                         );
                         continue;
                     }
@@ -1801,7 +1821,7 @@ impl Pipeline {
                             .entry(plugin_id.clone())
                             .or_default() += 1;
                         remaining.remove(&id);
-                        self.pending_retry_due
+                        self.pending_retry
                             .remove(&(plugin_id.clone(), enricher.clone(), id));
                         self.known_scores.extend(scores);
                     }
@@ -2287,6 +2307,7 @@ fn failure_output(id: u64, fence: &Fence, state: EnricherItemState) -> EnrichIte
         scores: BTreeMap::new(),
         representations: Vec::new(),
         state: Some(state),
+        background_pending: false,
     }
 }
 

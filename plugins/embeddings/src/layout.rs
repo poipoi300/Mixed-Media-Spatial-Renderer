@@ -149,18 +149,6 @@ fn project(
             value: error,
         });
     }
-    let mut cohort = Vec::new();
-    for (space, items) in groups {
-        if Some(&space) == selected_space.as_ref() {
-            cohort = items;
-        } else {
-            unmapped.extend(
-                items
-                    .into_iter()
-                    .map(|(id, _)| (id, distinct_space(&space))),
-            );
-        }
-    }
     let lookup = |text: &str| {
         embeddings
             .get(text)
@@ -168,87 +156,94 @@ fn project(
             .filter(|vector| Some(&vector.space) == selected_space.as_ref())
     };
     let query = lookup(&controls.query);
-    let mut native_scores = BTreeMap::new();
-    let mut native_available = false;
     #[cfg(unix)]
-    if !controls.query.is_empty() && !cohort.is_empty() {
-        let paths: Vec<_> = cohort
-            .iter()
-            .filter_map(|(id, _)| search_paths.get(id).map(|(path, _)| path.clone()))
+    let native = if !controls.query.is_empty() && !search_paths.is_empty() {
+        let paths: Vec<_> = search_paths
+            .values()
+            .map(|(path, _)| path.clone())
             .collect();
-        let revision = cohort
-            .iter()
-            .filter_map(|(id, _)| search_paths.get(id))
+        let revision = search_paths
+            .values()
             .map(|(_, rev)| *rev)
             .max()
             .unwrap_or_default();
-        if !paths.is_empty() {
-            let scope = crate::client::Scope {
-                cancel,
-                superseded: Some(&query_token),
-            };
-            match runtime
-                .daemon
-                .search(ctx, &scope, &controls.query, &paths, revision)
-            {
-                Ok(native) => {
-                    for (id, vector) in &cohort {
-                        let Some((path, _)) = search_paths.get(id) else {
-                            continue;
-                        };
-                        let hit = native.hits.get(&path.path).filter(|hit| {
-                            hit.space_id
-                                .as_ref()
-                                .is_none_or(|space| space == &vector.space.id)
-                                && hit.sha256.as_ref().is_none_or(|sha| {
-                                    vector.sha256.as_ref().is_none_or(|digest| digest == sha)
-                                })
-                        });
-                        if let Some(hit) = hit {
-                            native_scores.insert(
-                                *id,
-                                Some(LayoutScore {
-                                    score: hit.score,
-                                    detail: Some(hit.detail()),
-                                }),
-                            );
-                        } else if path
-                            .root
-                            .as_ref()
-                            .is_some_and(|root| native.roots.contains(root))
-                        {
-                            native_scores.insert(*id, None);
-                        }
-                    }
-                    native_available = !native_scores.is_empty();
-                }
-                Err(error) => {
-                    scope.check()?;
+        let scope = crate::client::Scope {
+            cancel,
+            superseded: Some(&query_token),
+        };
+        match runtime
+            .daemon
+            .search(ctx, &scope, &controls.query, &paths, revision)
+        {
+            Ok(native) => {
+                if let Some(warning) = &native.warning {
                     result.stats.push(StatLine {
                         label: "Native search".into(),
-                        value: error.to_string(),
+                        value: warning.clone(),
                     });
                 }
+                native.is_available().then_some(native)
+            }
+            Err(error) => {
+                scope.check()?;
+                result.stats.push(StatLine {
+                    label: "Native search".into(),
+                    value: error.to_string(),
+                });
+                None
             }
         }
-    }
-    #[cfg(not(unix))]
-    let _ = (&mut native_scores, &mut native_available);
-
-    let search_available = query.is_some() || native_available;
+    } else {
+        None
+    };
+    let search_available = query.is_some();
+    #[cfg(unix)]
+    let search_available = search_available || native.is_some();
     let matches = rank_matches(
-        &cohort,
+        groups.values().flatten(),
         controls.threshold,
         controls.top_k,
         |id, vector| {
-            native_scores.get(&id).cloned().unwrap_or_else(|| {
+            let cosine = || {
                 query.and_then(|query| {
                     vector.cosine(query).map(|cosine| LayoutScore {
                         score: similarity(cosine),
                         detail: None,
                     })
                 })
-            })
+            };
+            #[cfg(unix)]
+            if let Some(native) = &native {
+                if let Some((path, _)) = search_paths.get(&id) {
+                    if let Some(hit) = native.hits.get(&path.path).filter(|hit| {
+                        hit.space_id
+                            .as_ref()
+                            .is_none_or(|space| space == &vector.space.id)
+                            && hit.sha256.as_ref().is_none_or(|sha| {
+                                vector.sha256.as_ref().is_none_or(|digest| digest == sha)
+                            })
+                    }) {
+                        return Some(LayoutScore {
+                            score: hit.score,
+                            detail: Some(hit.detail()),
+                        });
+                    }
+                    // Root hits are unit-ranked and capped. Omitted root paths
+                    // are non-matches, even when the reply fills its hit limit.
+                    if native.covers(path) {
+                        return None;
+                    }
+                }
+                // Use the root hybrid semantic weight for standalone cosine
+                // scores whenever daemon hits participate in the same ranking.
+                return cosine().map(|mut score| {
+                    score.score *= crate::client::HYBRID_SEMANTIC_WEIGHT;
+                    score
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = id;
+            cosine()
         },
         || {
             cancel.check()?;
@@ -257,10 +252,7 @@ fn project(
     )?;
     let placed_search = place && search_available;
     let filter = controls.search_mode == SearchMode::Filter && search_available;
-    let scores: BTreeMap<_, _> = matches
-        .iter()
-        .map(|(index, score)| (cohort[*index].0, score.clone()))
-        .collect();
+    let scores: BTreeMap<_, _> = matches.iter().cloned().collect();
     if filter {
         result.excluded_ids.extend(
             params
@@ -269,16 +261,34 @@ fn project(
                 .copied()
                 .filter(|id| !scores.contains_key(id)),
         );
-        unmapped.retain(|id, _| !result.excluded_ids.contains(id));
+        unmapped.retain(|id, _| scores.contains_key(id));
+    }
+
+    let cohort = selected_space
+        .as_ref()
+        .and_then(|space| groups.remove(space))
+        .unwrap_or_default();
+    for (space, items) in groups {
+        unmapped.extend(
+            items
+                .into_iter()
+                .filter(|(id, _)| !filter || scores.contains_key(id))
+                .map(|(id, _)| (id, distinct_space(&space))),
+        );
     }
     let axes = ProjectionAxes::new(&controls, frame, &lookup, placed_search);
     let can_project = frame.is_some() || controls.mode == Mode::Text || placed_search;
     let selected = if !can_project {
+        let reason = if params.catalog_complete && cohort.len() == 1 {
+            "PCA requires at least 2 vectors in the same embedding space"
+        } else {
+            "Waiting for the PCA basis"
+        };
         unmapped.extend(
             cohort
                 .iter()
-                .filter(|(id, _)| !result.excluded_ids.contains(id))
-                .map(|(id, _)| (*id, "Waiting for the PCA basis".to_owned())),
+                .filter(|(id, _)| !filter || scores.contains_key(id))
+                .map(|(id, _)| (*id, reason.to_owned())),
         );
         Vec::new()
     } else if filter || placed_search {
@@ -290,7 +300,10 @@ fn project(
                     .map(|(id, _)| (*id, "Outside search matches".to_owned())),
             );
         }
-        matches.iter().map(|(index, _)| *index).collect()
+        matches
+            .iter()
+            .filter_map(|(id, _)| cohort.binary_search_by_key(id, |(id, _)| *id).ok())
+            .collect()
     } else {
         (0..cohort.len()).collect::<Vec<_>>()
     };
@@ -412,6 +425,8 @@ impl LayoutState {
         check: impl Fn() -> Result<()>,
     ) -> Result<SelectedFrame> {
         let catalog = &params.catalog_id;
+        let preferred_space = preferred_space
+            .filter(|space| groups.get(space).is_some_and(|items| !items.is_empty()));
         let largest = groups
             .iter()
             .max_by(|(space, cohort), (other, other_cohort)| {
@@ -667,27 +682,24 @@ impl<'a> ProjectionAxes<'a> {
     }
 }
 
-fn rank_matches(
-    cohort: &Cohort,
+fn rank_matches<'a>(
+    items: impl IntoIterator<Item = &'a (u64, Arc<Vector>)>,
     threshold: f32,
     top_k: usize,
     score: impl Fn(u64, &Vector) -> Option<LayoutScore>,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<(usize, LayoutScore)>> {
+) -> Result<Vec<(u64, LayoutScore)>> {
     let mut matches = Vec::new();
-    for (index, (id, vector)) in cohort.iter().enumerate() {
+    for (index, (id, vector)) in items.into_iter().enumerate() {
         if index % 64 == 0 {
             check()?;
         }
         if let Some(score) = score(*id, vector).filter(|score| score.score >= threshold) {
-            matches.push((index, score));
+            matches.push((*id, score));
         }
     }
-    matches.sort_unstable_by(|(ia, a), (ib, b)| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| cohort[*ia].0.cmp(&cohort[*ib].0))
-    });
+    matches
+        .sort_unstable_by(|(ia, a), (ib, b)| b.score.total_cmp(&a.score).then_with(|| ia.cmp(ib)));
     matches.truncate(top_k);
     check()?;
     Ok(matches)
@@ -849,7 +861,7 @@ mod tests {
         };
         let query_values: Vec<f32> = (0..DIM).map(|column| (column % 7 + 1) as f32).collect();
         let query = Vector::normalized(space.clone(), query_values.clone(), None).unwrap();
-        let cohort = (0..COUNT)
+        let cohort: Cohort = (0..COUNT)
             .map(|index| {
                 let values = if index == 123 {
                     query_values.clone()

@@ -366,6 +366,27 @@ fn reconnect_starts_with_full_baseline_then_delivers_item_delta() {
         false
     }).unwrap();
     assert!(expired);
+    let mut reload = modern;
+    reload.force_reload = true;
+    let mut restarted = false;
+    harness
+        .api
+        .stream_catalog(&reload, |event| {
+            let CatalogStreamEvent::Snapshot {
+                session_id: Some(id),
+                complete,
+                ..
+            } = event
+            else {
+                panic!("expected a new session baseline");
+            };
+            assert_ne!(id, "unknown");
+            assert!(!complete);
+            restarted = true;
+            false
+        })
+        .unwrap();
+    assert!(restarted);
 }
 
 #[test]
@@ -474,7 +495,8 @@ mod live_plugin {
     use std::io::{BufRead, BufReader, Write};
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
 
     use spatial_api::{
         ActionExecuteRequest, ActionJobStatus, PluginStatus, TypedEffect,
@@ -643,8 +665,12 @@ mod live_plugin {
         let Ok(raw) = std::env::var("SPATIAL_HOST_FD") else {
             return;
         };
-        let mut socket = unsafe { UnixStream::from_raw_fd(raw.parse().unwrap()) };
         let alias = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap();
+        if alias == "embeddings" {
+            spatial_plugin_embeddings::server().run().unwrap();
+            return;
+        }
+        let mut socket = unsafe { UnixStream::from_raw_fd(raw.parse().unwrap()) };
         let data = std::path::PathBuf::from(std::env::var_os("SPATIAL_DATA_DIR").unwrap());
         fs::write(data.join("pid"), std::process::id().to_string()).unwrap();
         if alias == "unlucky" {
@@ -1027,19 +1053,194 @@ label = "Demo"
             .path()
     }
 
+    fn embeddings_fixture(path: &Path, socket: &Path) -> (Harness, ProjectionRequest) {
+        let plugins = path.join("plugins");
+        let plugin = plugins.join("embeddings");
+        let state = path.join("state");
+        let media = path.join("media");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&media).unwrap();
+        fs::write(
+            plugin.join("spatial-plugin.toml"),
+            spatial_plugin_embeddings::MANIFEST.replace(
+                "entry = \"spatial-plugin-embeddings\"",
+                "entry = \"worker\"",
+            ),
+        )
+        .unwrap();
+        executable(&plugins, "embeddings");
+        fs::write(
+            state.join("plugins.toml"),
+            format!(
+                "[plugins.\"builtin:embeddings\".settings]\nsocket_path = {}\ndevice = \"cpu\"\n",
+                json!(socket),
+            ),
+        )
+        .unwrap();
+        for name in ["a.png", "b.png"] {
+            fs::write(media.join(name), b"image").unwrap();
+        }
+        (
+            Harness::new(&state, Some(&plugins)),
+            projection().with_roots(vec![media.to_str().unwrap().into()]),
+        )
+    }
+
+    #[test]
+    fn active_embeddings_stream_waits_for_indexing_and_its_first_pca_frame() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("media.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (release, wait) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let (peer, _) = listener.accept().unwrap();
+            let mut peer = BufReader::new(peer);
+            let mut indexed = false;
+            let mut sliced = false;
+            loop {
+                let mut line = String::new();
+                if peer.read_line(&mut line).unwrap() == 0 {
+                    return;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let mut response = match request["cmd"].as_str().unwrap() {
+                    "hello" => {
+                        json!({"ok":false,"error":{"code":"unknown_command","message":"legacy"}})
+                    }
+                    "status" => json!({"indexing":{"state":"idle"}}),
+                    "index_folders" if sliced => {
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        indexed = true;
+                        json!({"state":"idle","indexed":2,"remaining":0})
+                    }
+                    "index_folders" => {
+                        sliced = true;
+                        json!({"state":"idle","indexed":0,"remaining":2})
+                    }
+                    "vectors" => {
+                        let root = Path::new(request["roots"][0].as_str().unwrap());
+                        let vectors = if indexed {
+                            BTreeMap::from([
+                                (root.join("a.png"), [1.0, 0.0]),
+                                (root.join("b.png"), [0.0, 1.0]),
+                            ])
+                        } else {
+                            BTreeMap::new()
+                        };
+                        json!({"layout_space_id":"visual","dim":2,"vectors":vectors})
+                    }
+                    cmd => panic!("unexpected media-index command {cmd}"),
+                };
+                response["protocol_version"] = json!(1);
+                if response["ok"].is_null() {
+                    response["ok"] = json!(true);
+                }
+                writeln!(peer.get_mut(), "{response}").unwrap();
+                if indexed && request["cmd"] == "vectors" {
+                    return;
+                }
+            }
+        });
+        let (harness, request) = embeddings_fixture(scratch.path(), &socket);
+        let request = request.with_controls(
+            ControlValues::from([(
+                LAYOUT.into(),
+                spatial_api::ControlValue::Text("embeddings::embeddings".into()),
+            )]),
+            None,
+        );
+        let mut release = Some(release);
+        let mut complete = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        harness
+            .api
+            .stream_catalog(&request, |event| {
+                let (done, panel) = match event {
+                    CatalogStreamEvent::Snapshot {
+                        complete, panel, ..
+                    } => (complete, Some(panel)),
+                    CatalogStreamEvent::Delta {
+                        complete, panel, ..
+                    } => (complete == Some(true), panel),
+                    _ => return Instant::now() < deadline,
+                };
+                if done {
+                    assert!(
+                        release.is_none(),
+                        "load completed before the cold root could finish indexing"
+                    );
+                    complete = true;
+                    return false;
+                }
+                if panel.is_some_and(|panel| {
+                    serde_json::to_string(&panel)
+                        .unwrap()
+                        .contains("Indexing 0 / 2")
+                }) {
+                    if let Some(release) = release.take() {
+                        release.send(()).unwrap();
+                    }
+                }
+                Instant::now() < deadline
+            })
+            .unwrap();
+        assert!(complete, "load never completed after indexing");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn grid_and_embeddings_streams_settle_when_media_index_is_offline() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("missing.sock");
+        let (harness, request) = embeddings_fixture(scratch.path(), &socket);
+        for layout in ["core.grid", "embeddings::embeddings"] {
+            let request = request.clone().with_controls(
+                ControlValues::from([(
+                    LAYOUT.into(),
+                    spatial_api::ControlValue::Text(layout.into()),
+                )]),
+                None,
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut complete = false;
+            harness
+                .api
+                .stream_catalog(&request, |event| {
+                    complete = matches!(
+                        event,
+                        CatalogStreamEvent::Delta {
+                            complete: Some(true),
+                            ..
+                        } | CatalogStreamEvent::Snapshot { complete: true, .. }
+                    );
+                    !complete && Instant::now() < deadline
+                })
+                .unwrap();
+            assert!(complete, "{layout} did not settle offline");
+        }
+    }
+
     #[test]
     fn session_stream_reports_progress_warnings_and_failed_ingest() {
         let scratch = tempfile::tempdir().unwrap();
         let (harness, request) = source_fixture(scratch.path(), "fail");
         let mut seen = Vec::new();
+        let mut session = None;
         let deadline = Instant::now() + Duration::from_secs(5);
         harness
             .api
             .stream_catalog(&request, |event| {
                 match event {
                     CatalogStreamEvent::Snapshot {
-                        complete: false, ..
-                    } if seen.is_empty() => seen.push("baseline"),
+                        complete: false,
+                        session_id,
+                        stream_epoch,
+                        ..
+                    } if seen.is_empty() => {
+                        session = Some((session_id.unwrap(), stream_epoch));
+                        seen.push("baseline");
+                    }
                     CatalogStreamEvent::Progress {
                         message,
                         count: Some(0),
@@ -1071,6 +1272,28 @@ label = "Demo"
         assert!(seen.contains(&"warning"), "{seen:?}");
         assert!(seen.contains(&"error"), "{seen:?}");
         assert_eq!(seen.last(), Some(&"settled"));
+        let (session, epoch) = session.unwrap();
+        let mut attached = Vec::new();
+        harness
+            .api
+            .stream_catalog(&request.with_session(session, epoch), |event| {
+                match event {
+                    CatalogStreamEvent::Warning { .. } => attached.push("warning"),
+                    CatalogStreamEvent::Error {
+                        source: Some(_), ..
+                    } => attached.push("error"),
+                    CatalogStreamEvent::Snapshot { complete: true, .. } => {
+                        attached.push("settled");
+                        return false;
+                    }
+                    _ => {}
+                }
+                Instant::now() < deadline
+            })
+            .unwrap();
+        assert!(attached.contains(&"warning"), "{attached:?}");
+        assert!(attached.contains(&"error"), "{attached:?}");
+        assert_eq!(attached.last(), Some(&"settled"));
     }
 
     #[test]

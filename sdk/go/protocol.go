@@ -449,10 +449,11 @@ type MediaFetchResult struct {
 
 // EnrichResultOptions configures an EnrichItemOutput built via EnrichBatchItem.Result.
 type EnrichResultOptions struct {
-	Attributes      map[string]any
-	Scores          map[string]float32
-	Representations []Representation
-	State           *EnricherItemState
+	Attributes        map[string]any
+	Scores            map[string]float32
+	Representations   []Representation
+	State             *EnricherItemState
+	BackgroundPending bool
 }
 
 // EnrichBatchItem represents one item in an enrich.batch request.
@@ -473,13 +474,14 @@ func (item EnrichBatchItem) Result(opts EnrichResultOptions) EnrichItemOutput {
 		state = nil
 	}
 	return EnrichItemOutput{
-		ItemID:          item.ItemID,
-		RequestID:       item.RequestID,
-		Gen:             item.Gen,
-		Attributes:      opts.Attributes,
-		Scores:          opts.Scores,
-		Representations: opts.Representations,
-		State:           state,
+		ItemID:            item.ItemID,
+		RequestID:         item.RequestID,
+		Gen:               item.Gen,
+		Attributes:        opts.Attributes,
+		Scores:            opts.Scores,
+		Representations:   opts.Representations,
+		State:             state,
+		BackgroundPending: opts.BackgroundPending,
 	}
 }
 
@@ -502,13 +504,14 @@ type EnrichBatchParams struct {
 }
 
 type EnrichItemOutput struct {
-	ItemID          uint64             `json:"item_id"`
-	RequestID       uint64             `json:"request_id"`
-	Gen             string             `json:"gen"`
-	Attributes      map[string]any     `json:"attributes,omitempty"`
-	Scores          map[string]float32 `json:"scores,omitempty"`
-	Representations []Representation   `json:"representations,omitempty"`
-	State           *EnricherItemState `json:"state,omitempty"`
+	ItemID            uint64             `json:"item_id"`
+	RequestID         uint64             `json:"request_id"`
+	Gen               string             `json:"gen"`
+	Attributes        map[string]any     `json:"attributes,omitempty"`
+	Scores            map[string]float32 `json:"scores,omitempty"`
+	Representations   []Representation   `json:"representations,omitempty"`
+	State             *EnricherItemState `json:"state,omitempty"`
+	BackgroundPending bool               `json:"background_pending,omitempty"`
 }
 
 type EnrichBatchResult struct {

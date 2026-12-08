@@ -354,6 +354,7 @@ fn scored(
             .unwrap_or_default(),
         attributes: BTreeMap::from([("std.title".into(), FacetValue::Text("Enriched".into()))]),
         representations: vec![],
+        background_pending: false,
     }
 }
 

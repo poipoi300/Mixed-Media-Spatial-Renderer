@@ -199,6 +199,9 @@ impl Mock {
                                         body: body.clone(),
                                     });
                                     let (header, binary) = handle(body);
+                                    if header.is_null() {
+                                        break;
+                                    }
                                     let mut bytes = serde_json::to_vec(&header).unwrap();
                                     bytes.push(b'\n');
                                     bytes.extend(binary);
@@ -248,9 +251,13 @@ fn ndjson(mut value: Value) -> MockResponse {
 }
 
 fn unsupported() -> MockResponse {
+    remote_error("unknown_command", "unsupported command")
+}
+
+fn remote_error(code: &str, message: &str) -> MockResponse {
     (
         json!({"ok": false, "protocol_version": 1,
-        "error": {"code": "unknown_command", "message": "unsupported command"}}),
+        "error": {"code": code, "message": message}}),
         Vec::new(),
     )
 }
@@ -944,34 +951,46 @@ fn cold_root_publishes_each_slice_without_waiting_for_completion() {
         let done = AtomicUsize::new(0);
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
-            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "status" => ndjson(json!({
+                "indexing": {"state": "idle"},
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "gpu": {"supports_gpu": false, "gpu_resident": false,
+                        "peak_vram_mib": 0, "active_leases": []}
+            })),
+            "estimate" => {
+                thread::sleep(Duration::from_millis(300));
+                ndjson(json!({"pending_files":paths.len() - done.load(Ordering::Relaxed)}))
+            }
             "index_folders" => {
                 let count = request["steps"].as_u64().unwrap() as usize;
                 let new = done.fetch_add(count, Ordering::Relaxed) + count;
                 ndjson(json!({"state": "idle", "indexed": count, "remaining": paths.len() - new}))
             }
-            "vectors" => indexed(
-                paths
-                    .iter()
-                    .take(done.load(Ordering::Relaxed))
-                    .map(|path| {
-                        (
-                            path.to_str().unwrap().into(),
-                            "image",
-                            "visual",
-                            None,
-                            Some([1.0, 0.0, 0.0, 0.0]),
-                        )
-                    })
-                    .collect(),
-            ),
+            "vectors" => {
+                thread::sleep(Duration::from_millis(300));
+                indexed(
+                    paths
+                        .iter()
+                        .take(done.load(Ordering::Relaxed))
+                        .map(|path| {
+                            (
+                                path.to_str().unwrap().into(),
+                                "image",
+                                "visual",
+                                None,
+                                Some([1.0, 0.0, 0.0, 0.0]),
+                            )
+                        })
+                        .collect(),
+                )
+            }
             cmd => panic!("unexpected media-index command {cmd}"),
         }
     });
     let mut session = Session::start();
     session.configure(
         &socket,
-        json!({"roots": folder.path(), "batch_time_ms": 10000}),
+        json!({"roots": folder.path(), "batch_time_ms": 200, "device":"auto"}),
     );
     let items: Vec<_> = paths
         .iter()
@@ -1015,6 +1034,56 @@ fn cold_root_publishes_each_slice_without_waiting_for_completion() {
         .map(|call| call.body["steps"].as_u64().unwrap())
         .collect();
     assert_eq!(steps, [1, 2, 4]);
+    session.finish();
+}
+
+#[test]
+fn root_transport_error_keeps_items_pending_and_retries() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "cold.png", b"a");
+    let daemon = Mock::start(&socket, {
+        let path = path.clone();
+        let first = AtomicBool::new(true);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing": {"state":"idle"}})),
+            "index_folders" if first.swap(false, Ordering::Relaxed) => (Value::Null, vec![]),
+            "index_folders" => ndjson(json!({"state":"idle", "indexed":1, "remaining":0})),
+            "vectors" => indexed(vec![(
+                path.to_str().unwrap().into(),
+                "image",
+                "visual",
+                None,
+                Some([1.0, 0.0, 0.0, 0.0]),
+            )]),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let items = [item(
+        1,
+        &path,
+        true,
+        RepresentationRole::Primary,
+        "image/png",
+    )];
+    for id in 3..=4 {
+        let result = session.enrich(id, &items, json!({}));
+        assert_eq!(result.results[0].state, Some(EnricherItemState::Pending));
+        assert!(result.sections[0]["children"][0]["value"]
+            .as_str()
+            .unwrap()
+            .contains("retrying"));
+    }
+    assert_eq!(daemon.calls("index_folders").len(), 1);
+    thread::sleep(Duration::from_secs(2));
+    let result = session.enrich(5, &items, json!({}));
+    assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
+    let calls = daemon.calls("index_folders");
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].connection, calls[1].connection);
     session.finish();
 }
 
@@ -1081,6 +1150,13 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
             "hello" => hello_v2(),
             "status" => ndjson(json!({"indexing": {"state":"idle"}})),
             "index_folders" => ndjson(json!({"state":"idle", "remaining":0})),
+            "vectors" if request["roots"] == json!([video]) => indexed(vec![(
+                video.to_str().unwrap().into(),
+                "video",
+                "visual",
+                None,
+                Some([0.0, 1.0, 0.0, 0.0]),
+            )]),
             "vectors" => indexed(vec![
                 (
                     document.to_str().unwrap().into(),
@@ -1160,6 +1236,7 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
         .contains("Exact OCR hit"));
     assert!(scores[&1].detail.as_ref().unwrap().contains("region"));
     assert!(scores[&3].detail.as_ref().unwrap().contains("12.5–15.0 s"));
+    assert!((scores[&3].score - 0.81 * 0.85).abs() < 1e-6);
 
     let place = session.project(
         6,
@@ -1181,15 +1258,324 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
 }
 
 #[test]
-fn a_paused_daemon_serves_indexed_vectors_without_queuing_index_work() {
+fn saturated_root_search_does_not_backfill_or_inflate_standalone_scores() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let best = file(&root, "best.png", b"a");
+    let omitted = file(&root, "omitted.png", b"a");
+    let standalone = file(folder.path(), "standalone.png", b"a");
+    let daemon = Mock::start(&socket, {
+        let (root, best, omitted, standalone) = (
+            root.clone(),
+            best.clone(),
+            omitted.clone(),
+            standalone.clone(),
+        );
+        move |request| {
+            let row = |path: &Path, values| {
+                (
+                    path.to_str().unwrap().to_owned(),
+                    "image",
+                    "visual",
+                    None,
+                    Some(values),
+                )
+            };
+            match request["cmd"].as_str().unwrap() {
+                "hello" => hello_v2(),
+                "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+                "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+                "vectors" if request["roots"] == json!([root]) => indexed(vec![
+                    row(&best, [1.0, 0.0, 0.0, 0.0]),
+                    row(&omitted, [0.9, 0.43, 0.0, 0.0]),
+                ]),
+                "vectors" => indexed(vec![]),
+                "embed_paths" => binary(vec![row(&standalone, [0.8, 0.6, 0.0, 0.0])]),
+                "embed_text" => text(&request),
+                "search" => ndjson(json!({"hits": (0..1000).map(|page|
+                    json!({"path":best,"kind":"image","score":0.85,"page":page})
+                ).collect::<Vec<_>>()})),
+                "search_paths" => ndjson(json!({"hits":[
+                    {"path":omitted,"kind":"image","score":0.95}
+                ]})),
+                cmd => panic!("unexpected media-index command {cmd}"),
+            }
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root}));
+    let items = [
+        item(1, &best, true, RepresentationRole::Primary, "image/png"),
+        item(2, &omitted, true, RepresentationRole::Primary, "image/png"),
+        item(
+            3,
+            &standalone,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        ),
+    ];
+    session.enrich(3, &items, json!({}));
+    let result = session.project(
+        4,
+        &[1, 2, 3],
+        json!({
+            "query":"east","search_mode":"filter","top_k":2
+        }),
+        false,
+    );
+    let scores = result.scores.unwrap().values;
+    assert_eq!(scores.keys().copied().collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(result.excluded_ids, BTreeSet::from([2]));
+    assert!(scores[&1].score > scores[&3].score);
+    assert!((scores[&3].score - 0.9 * 0.85).abs() < 1e-6);
+    assert!(daemon.calls("search_paths").is_empty());
+    assert_eq!(
+        daemon.calls("vectors")[1].body["roots"],
+        json!([standalone])
+    );
+    session.finish();
+}
+
+#[test]
+fn explicit_search_keeps_successful_chunks_and_caches_partial_errors() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let paths: Vec<_> = (0..130)
+        .map(|i| file(folder.path(), &format!("{i:03}.png"), b"b"))
+        .collect();
+    let daemon = Mock::start(&socket, {
+        let first = paths[0].clone();
+        let ephemeral_path = paths[1].clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => ephemeral(&request),
+            "embed_text" => text(&request),
+            "vectors" => indexed(
+                request["roots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|path| **path != json!(ephemeral_path))
+                    .map(|path| {
+                        (
+                            path.as_str().unwrap().to_owned(),
+                            "image",
+                            "visual",
+                            None,
+                            Some([-1.0, 0.0, 0.0, 0.0]),
+                        )
+                    })
+                    .collect(),
+            ),
+            "search_paths" if request["paths"][0] == json!(first) => {
+                ndjson(json!({"hits":[{"path":first, "kind":"image", "score":0.8}]}))
+            }
+            "search_paths" => remote_error("timeout", "search chunk timed out"),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({}));
+    let ids: Vec<_> = (1..=paths.len() as u64).collect();
+    let items: Vec<_> = paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| item(id, path, false, RepresentationRole::Primary, "image/png"))
+        .collect();
+    session.enrich(3, &items, json!({}));
+    for id in 4..=5 {
+        let result = session.project(id, &ids, json!({"query":"east","threshold":0.5}), false);
+        assert_eq!(
+            result
+                .scores
+                .unwrap()
+                .values
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(result
+            .stats
+            .iter()
+            .any(|stat| stat.value.contains("search chunk timed out")));
+    }
+    let probe = daemon.calls("vectors");
+    assert_eq!(probe.len(), 1);
+    assert_eq!(probe[0].body["roots"].as_array().unwrap().len(), 128);
+    let calls = daemon.calls("search_paths");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].body["paths"].as_array().unwrap().len(), 64);
+    assert_eq!(calls[1].body["paths"].as_array().unwrap().len(), 63);
+    assert!(calls.iter().all(|call| !call.body["paths"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(paths[1]))));
+    session.finish();
+}
+
+#[test]
+fn native_transport_errors_are_cached_until_the_catalog_revision_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "image.png", b"a");
+    let daemon = Mock::start(&socket, {
+        let path = path.clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(vec![(
+                path.to_str().unwrap().into(),
+                "image",
+                "visual",
+                None,
+                Some([1.0, 0.0, 0.0, 0.0]),
+            )]),
+            "embed_text" => text(&request),
+            "search" => (Value::Null, vec![]),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let items = [item(
+        1,
+        &path,
+        true,
+        RepresentationRole::Primary,
+        "image/png",
+    )];
+    session.enrich(3, &items, json!({}));
+    for id in 4..=5 {
+        let result = session.project(id, &[1], json!({"query":"east"}), false);
+        assert_eq!(result.scores.unwrap().values[&1].score, 1.0);
+        assert!(result
+            .stats
+            .iter()
+            .any(|stat| stat.label == "Native search"));
+        assert!(result.unmapped_reasons[&1].contains("PCA requires at least 2 vectors"));
+    }
+    assert_eq!(daemon.calls("search").len(), 1);
+    session.enrich(6, &items, json!({}));
+    session.project(7, &[1], json!({"query":"east"}), false);
+    assert_eq!(daemon.calls("search").len(), 2);
+    session.finish();
+}
+
+#[test]
+fn native_filter_keeps_other_spaces_and_handles_absent_text_space() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let image_root = folder.path().join("images");
+    let audio_root = folder.path().join("audio");
+    fs::create_dir(&image_root).unwrap();
+    fs::create_dir(&audio_root).unwrap();
+    let image_a = file(&image_root, "a.png", b"a");
+    let image_b = file(&image_root, "b.png", b"b");
+    let audio_a = file(&audio_root, "a.wav", b"a");
+    let audio_b = file(&audio_root, "b.wav", b"b");
+    let daemon = Mock::start(&socket, {
+        let (image_root, image_a, image_b, audio_a, audio_b) = (
+            image_root.clone(),
+            image_a.clone(),
+            image_b.clone(),
+            audio_a.clone(),
+            audio_b.clone(),
+        );
+        move |request| {
+            let row = |path: &Path, kind, space, values| {
+                (
+                    path.to_str().unwrap().to_owned(),
+                    kind,
+                    space,
+                    None,
+                    Some(values),
+                )
+            };
+            match request["cmd"].as_str().unwrap() {
+                "hello" => hello_v2(),
+                "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+                "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+                "vectors" if request["roots"] == json!([image_root]) => indexed(vec![
+                    row(&image_a, "image", "visual", [1.0, 0.0, 0.0, 0.0]),
+                    row(&image_b, "image", "visual", [0.0, 1.0, 0.0, 0.0]),
+                ]),
+                "vectors" => {
+                    let (mut header, body) = indexed(vec![
+                        row(&audio_a, "audio", "audio-only", [1.0, 0.0, 0.0, 0.0]),
+                        row(&audio_b, "audio", "audio-only", [0.0, 1.0, 0.0, 0.0]),
+                    ]);
+                    header["layout_space_id"] = json!("audio-only");
+                    (header, body)
+                }
+                "embed_text" => text(&request),
+                "search" => ndjson(json!({"hits":[
+                    {"path":image_a,"kind":"image","score":0.75},
+                    {"path":audio_a,"kind":"audio","score":0.95,"snippet":"Matching transcript"}
+                ]})),
+                cmd => panic!("unexpected media-index command {cmd}"),
+            }
+        }
+    });
+    let mut session = Session::start();
+    session.configure(
+        &socket,
+        json!({"roots": format!("{}\n{}", image_root.display(), audio_root.display())}),
+    );
+    let items = [
+        item(1, &image_a, true, RepresentationRole::Primary, "image/png"),
+        item(2, &image_b, true, RepresentationRole::Primary, "image/png"),
+        item(3, &audio_a, true, RepresentationRole::Primary, "audio/wav"),
+        item(4, &audio_b, true, RepresentationRole::Primary, "audio/wav"),
+    ];
+    session.enrich(3, &items, json!({}));
+    session.enrich(4, &items, json!({}));
+    let filter = json!({"query":"east","search_mode":"filter","threshold":0.5,"top_k":2});
+    let mixed = session.project(5, &[1, 2, 3, 4], filter.clone(), false);
+    assert_eq!(mixed.points[0].item_id, 1);
+    assert_eq!(mixed.points.len(), 1);
+    assert_eq!(mixed.excluded_ids, BTreeSet::from([2, 4]));
+    assert_eq!(
+        mixed.unmapped_reasons[&3],
+        "distinct embedding space: audio-only"
+    );
+    assert!(mixed.scores.unwrap().values[&3]
+        .detail
+        .as_ref()
+        .unwrap()
+        .contains("Matching transcript"));
+    assert_eq!(
+        daemon.calls("search")[0].body["roots"],
+        json!([audio_root, image_root])
+    );
+
+    let audio_only = session.project(6, &[3, 4], filter, false);
+    assert_eq!(audio_only.excluded_ids, BTreeSet::from([4]));
+    assert_eq!(audio_only.points[0].item_id, 3);
+    assert_eq!(audio_only.points.len(), 1);
+    session.finish();
+}
+
+#[test]
+fn unchanged_paused_or_running_jobs_reuse_their_vectors() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");
     let ready = file(folder.path(), "ready.png", b"a");
     let missing = file(folder.path(), "missing.png", b"b");
+    let running = Arc::new(AtomicBool::new(false));
     let daemon = Mock::start(&socket, {
         let ready = ready.to_str().unwrap().to_owned();
+        let root = folder.path().to_owned();
+        let running = Arc::clone(&running);
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
+            "status" if running.load(Ordering::Relaxed) => ndjson(json!({
+                "indexing": {"state":"running", "requests":[{"state":"running","roots":[root]}]}
+            })),
             "status" => ndjson(json!({"indexing": {"state": "paused"}})),
             "index_folders" => ndjson(json!({"state": "paused", "indexed": 0, "remaining": 1})),
             "vectors" => indexed(vec![(
@@ -1210,14 +1596,22 @@ fn a_paused_daemon_serves_indexed_vectors_without_queuing_index_work() {
     for device in ["auto", "cpu"] {
         let mut session = Session::start();
         session.configure(&socket, json!({"device": device, "roots": folder.path()}));
-        for id in 3..=4 {
-            let result = session.enrich(id, &items, json!({}));
-            assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
-            assert_eq!(result.results[1].state, Some(EnricherItemState::Pending));
-            assert!(result.sections[0]["children"][0]["value"]
-                .as_str()
-                .unwrap()
-                .contains("paused"));
+        for (state, ids) in [(false, 3..=4), (true, 5..=6)] {
+            running.store(state, Ordering::Relaxed);
+            let before = daemon.calls("vectors").len();
+            for id in ids {
+                let result = session.enrich(id, &items, json!({}));
+                assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
+                assert_eq!(result.results[1].state, Some(EnricherItemState::Pending));
+                assert_eq!(
+                    result.sections[0]["children"][0]["value"]
+                        .as_str()
+                        .unwrap()
+                        .contains("paused"),
+                    !state
+                );
+            }
+            assert_eq!(daemon.calls("vectors").len(), before + 1);
         }
         assert!(
             daemon.calls("index_folders").is_empty(),
@@ -1386,6 +1780,7 @@ fn search_uses_text_space_even_when_default_pca_is_in_another_space() {
         "hello" => hello_v2(),
         "embed_paths" => ephemeral(&request),
         "embed_text" => text(&request),
+        "vectors" => indexed(vec![]),
         "search" | "search_paths" => unsupported(),
         cmd => panic!("unexpected media-index command {cmd}"),
     });
