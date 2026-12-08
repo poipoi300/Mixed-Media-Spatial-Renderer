@@ -77,6 +77,23 @@ fn delta(epoch: u64, revision: u64) -> CatalogStreamEvent {
     }
 }
 
+fn added_point(id: usize) -> ProjectionPoint {
+    let CatalogStreamEvent::Snapshot { mut projection, .. } =
+        snapshot(1, 1, &[(id, [id as f32, 0.0, 0.0])])
+    else {
+        unreachable!()
+    };
+    projection.points.remove(0)
+}
+
+fn upsert(point: ProjectionPoint) -> CatalogStreamEvent {
+    let mut event = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut event {
+        upserts.push(point);
+    }
+    event
+}
+
 fn activity(epoch: u64, seq: u64, busy: bool, target: Option<u32>) -> CatalogStreamEvent {
     CatalogStreamEvent::Activity {
         session_id: "session-1".to_owned(),
@@ -99,6 +116,7 @@ fn session_app() -> App {
         .init_resource::<ViewerNotices>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<CameraFlight>()
+        .init_resource::<SessionHudState>()
         .add_systems(
             Update,
             poll_session_stream.before(crate::folders::apply_folder_changes),
@@ -328,6 +346,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     if let CatalogStreamEvent::Delta {
         upserts,
         score_label,
+        complete,
         ..
     } = &mut promote
     {
@@ -337,6 +356,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
         };
         upserts.append(&mut projection.points);
         *score_label = Some(None);
+        *complete = Some(true);
     }
     send(&stream, promote);
     app.update();
@@ -374,11 +394,13 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     if let CatalogStreamEvent::Delta {
         removals,
         score_label,
+        complete,
         ..
     } = &mut remove
     {
         removals.push("key-3".to_owned());
         *score_label = Some(Some("Updated scores".to_owned()));
+        *complete = Some(true);
     }
     send(&stream, remove);
     app.update();
@@ -494,14 +516,14 @@ fn a_capability_only_delta_updates_the_points_in_place_and_lays_nothing_out_agai
     );
     assert_eq!(scene.image_points.len(), 3);
 
-    // A new media revision is a change to what is drawn.
+    // A new media revision updates what is drawn in place.
     let mut revised = delta(1, 1);
     if let CatalogStreamEvent::Delta { upserts, .. } = &mut revised {
         upserts.push(upsert_of(vec![4, 5], 1));
     }
     send(&stream, revised);
     app.update();
-    assert!(generation(&app) > before);
+    assert_eq!(generation(&app), before);
     let scene = app.world().resource::<ExplorerScene>();
     assert_eq!(scene.projection.points.len(), 3);
     assert_eq!(
@@ -530,6 +552,195 @@ fn a_capability_only_delta_updates_the_points_in_place_and_lays_nothing_out_agai
             .len(),
         3
     );
+}
+
+#[test]
+fn dimensions_revisions_and_folder_facets_patch_the_existing_scene() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let mut first = snapshot(1, 1, &[(1, [1.0, 0.0, 0.0]), (2, [2.0, 0.0, 0.0])]);
+    if let CatalogStreamEvent::Snapshot { projection, .. } = &mut first {
+        for point in &mut projection.points {
+            point.group = Some(spatial_api::PointGroup {
+                key: "album".to_owned(),
+                index: [0; 3],
+                offset: point.position,
+            });
+            point.coordinate_labels[0] = Some("before".to_owned());
+        }
+    }
+    send(&stream, first);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    let generation = scene.folder_generation;
+    let originals = scene.projection.points.clone();
+    let points_ptr = scene.image_points.as_ptr();
+    let face = scene.image_points[0].clone();
+    let (entity, texture) = make_test_resident(app.world_mut(), face);
+    let id = app
+        .world()
+        .get::<crate::image_loading::MediaBillboard>(entity)
+        .unwrap()
+        .image_id;
+    let mut point = originals
+        .iter()
+        .find(|point| point.image_id == id)
+        .unwrap()
+        .clone();
+    point.width = Some(960);
+    point.height = Some(540);
+    point.media_rev = 2;
+    point.primary_rev = 3;
+    point.face_path = Some("poster.png".to_owned());
+    point.coordinate_labels[0] = Some("after".to_owned());
+    send(&stream, upsert(point.clone()));
+    app.update();
+
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.folder_generation, generation);
+    assert_eq!(scene.image_points.as_ptr(), points_ptr);
+    assert_eq!(
+        scene.projection.points.iter().find(|p| p.image_id == id),
+        Some(&point)
+    );
+    assert_eq!(scene.folders.folders[0].shared_coordinates[0], None);
+    let state = app.world().resource::<ImageLoadingState>();
+    let resident = state.loaded_point(id).unwrap();
+    assert_eq!(resident.source_size, Some(UVec2::new(960, 540)));
+    assert_eq!(resident.media_rev, 2);
+    assert_eq!(resident.primary_rev, 3);
+    assert_eq!(state.loaded_entity(id), Some(entity));
+    assert!(app.world().resource::<Assets<Image>>().contains(texture));
+
+    let mut other = originals.into_iter().find(|p| p.image_id != id).unwrap();
+    other.coordinate_labels[0] = Some("after".to_owned());
+    send(&stream, upsert(other));
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.folder_generation, generation);
+    assert_eq!(
+        scene.folders.folders[0].shared_coordinates[0].as_deref(),
+        Some("after")
+    );
+}
+
+#[test]
+fn structural_deltas_coalesce_and_completion_and_submissions_flush_early() {
+    use bevy::time::TimeUpdateStrategy;
+
+    let mut app = session_app();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[]));
+    app.update();
+    app.world_mut().resource_mut::<ViewBounds>().radius = 0.5;
+    send(&stream, upsert(added_point(1)));
+    app.update();
+    let scene_state = |app: &App| {
+        let scene = app.world().resource::<ExplorerScene>();
+        (scene.projection.points.len(), scene.folder_generation)
+    };
+    let (count, first_generation) = scene_state(&app);
+    assert_eq!(count, 1);
+    assert!(app.world().resource::<ViewBounds>().radius.is_infinite());
+
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        125,
+    )));
+    send(&stream, upsert(added_point(2)));
+    app.update();
+    assert_eq!(scene_state(&app), (1, first_generation));
+    send(&stream, upsert(added_point(3)));
+    app.update();
+    assert_eq!(scene_state(&app), (3, first_generation + 1));
+
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    send(&stream, upsert(added_point(4)));
+    app.update();
+    assert_eq!(scene_state(&app), (3, first_generation + 1));
+    let mut complete = delta(1, 1);
+    if let CatalogStreamEvent::Delta { complete, .. } = &mut complete {
+        *complete = Some(true);
+    }
+    send(&stream, complete);
+    app.update();
+    assert_eq!(scene_state(&app), (4, first_generation + 2));
+
+    send(&stream, upsert(added_point(5)));
+    let mut applied = delta(1, 1);
+    if let CatalogStreamEvent::Delta {
+        applied_submit_seq, ..
+    } = &mut applied
+    {
+        *applied_submit_seq = 1;
+    }
+    send(&stream, applied);
+    app.update();
+    assert_eq!(scene_state(&app), (5, first_generation + 3));
+}
+
+#[test]
+fn saved_camera_waits_for_completion_and_respects_user_movement() {
+    use crate::arrangement_store::SavedCamera;
+
+    for moved in [false, true] {
+        let mut app = session_app();
+        let stream = install_test_stream(&mut app);
+        let view = ArrangementStore::view_key(&[], &[], &ControlValues::new());
+        let saved = SavedCamera {
+            position: [5000.0, 2.0, 3.0],
+            yaw: 0.4,
+            pitch: 0.1,
+            base_speed: 8.0,
+        };
+        app.world_mut()
+            .resource_mut::<ArrangementStore>()
+            .insert_test_camera(view, saved);
+        app.world_mut()
+            .resource_mut::<ViewSettings>()
+            .remember_camera = true;
+        send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+        app.update();
+        let camera = app
+            .world_mut()
+            .query_filtered::<Entity, With<FlyCamera>>()
+            .single(app.world())
+            .unwrap();
+        let initial = app.world().get::<Transform>(camera).unwrap().translation;
+        assert!(initial.length() < 100.0);
+        assert_eq!(
+            app.world()
+                .resource::<crate::catalog_load::InitialPlayerPlacement>()
+                .remembered,
+            Some(saved)
+        );
+        if moved {
+            app.world_mut()
+                .get_mut::<Transform>(camera)
+                .unwrap()
+                .translation += Vec3::X;
+        }
+
+        let mut complete = delta(1, 1);
+        if let CatalogStreamEvent::Delta { complete, .. } = &mut complete {
+            *complete = Some(true);
+        }
+        send(&stream, complete);
+        app.update();
+        let expected = if moved {
+            initial + Vec3::X
+        } else {
+            Vec3::from_array(saved.position)
+        };
+        assert_eq!(
+            app.world().get::<Transform>(camera).unwrap().translation,
+            expected
+        );
+        assert!(app
+            .world()
+            .resource::<crate::catalog_load::InitialPlayerPlacement>()
+            .settled());
+    }
 }
 
 #[test]
@@ -1060,7 +1271,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
         !session.connected && session.frame.is_some()
     });
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (0, true));
+    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
     assert_eq!(session.retry, 1);
     advance_until(&mut app, |app| {
         app.world()
@@ -1102,11 +1313,15 @@ fn viewport_round_trips_cube_coordinates_and_preserves_coalesced_requests() {
         yielded: true,
         budget: 0,
         active: true,
+        decode_backlog: 12,
+        lend_gpu: true,
     };
     let go = viewport_request(report.clone(), &scene, &camera, Vec3::X * 16.0, true);
     assert_eq!(go.position_cube, [1.0, 2.0, 3.0]);
     assert_eq!(go.forward, [0.0, 0.0, -1.0]);
     assert_eq!(go.speed, 2.0);
+    assert_eq!(go.decode_backlog, 12);
+    assert!(go.lend_gpu);
     assert_eq!(go.nearest_point_key.as_deref(), Some("key-2"));
     let mut slot = ViewportSlot::default();
     slot.replace(go);
@@ -1207,12 +1422,13 @@ fn ack_only_viewport_sends_yield_and_settlement_without_camera_reports() {
 
     {
         let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
-        session.accept_activity("session-1", 1, 2, true, Some(0), None);
+        session.accept_activity("session-1", 1, 2, true, Some(0), None, None);
         session.rejection_ack = 5;
     }
     app.update();
     let report = take().unwrap();
     assert_eq!((report.yield_ack_seq, report.rejection_ack), (2, 5));
+    assert!(!report.yielded);
     assert!(!report.request_around_camera);
     app.update();
     assert!(
@@ -1234,7 +1450,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     });
     let slot = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
     session.viewport = Some(ViewportSender(slot.clone()));
-    session.accept_activity("session-1", 1, 1, true, Some(0), None);
+    session.accept_activity("session-1", 1, 1, true, Some(0), None, None);
     let menu = PauseMenuState {
         paused: true,
         ..default()
@@ -1257,14 +1473,33 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
 
     let take_report = || slot.0.lock().unwrap().request.take().unwrap();
     let report = take_report();
-    assert_eq!(
-        (
-            report.yield_ack_seq,
-            report.yielded,
-            report.effective_budget_bytes
-        ),
-        (1, true, 0)
+    assert_eq!(report.yield_ack_seq, 1);
+    assert_eq!(report.effective_budget_bytes, mib_bytes(512) as u64);
+    assert!(!report.yielded);
+    assert!(!report.lend_gpu);
+    assert!(!app.world().resource::<ImageLoadingState>().uploads_paused());
+    assert!(
+        !app.world()
+            .resource::<SessionStreamTask>()
+            .gpu_policy(mib_bytes(6144))
+            .1
     );
+    assert_eq!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        WinitSettings::game().focused_mode
+    );
+
+    app.world_mut()
+        .resource_mut::<SessionHudState>()
+        .lend_gpu_to_plugins = true;
+    app.update();
+    let report = take_report();
+    assert_eq!(
+        (report.yield_ack_seq, report.yielded, report.lend_gpu),
+        (1, true, true)
+    );
+    assert_eq!(report.effective_budget_bytes, 0);
+    assert!(app.world().resource::<ImageLoadingState>().uploads_paused());
     assert!(!report.active);
     assert!(!report.request_around_camera);
     let settings = app.world().resource::<WinitSettings>();
@@ -1278,8 +1513,19 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     );
 
     app.world_mut()
+        .resource_mut::<SessionHudState>()
+        .lend_gpu_to_plugins = false;
+    app.update();
+    let report = take_report();
+    assert_eq!(
+        (report.yield_ack_seq, report.yielded, report.lend_gpu),
+        (1, false, false)
+    );
+    assert!(!app.world().resource::<ImageLoadingState>().uploads_paused());
+
+    app.world_mut()
         .resource_mut::<SessionStreamTask>()
-        .accept_activity("session-1", 1, 2, false, None, None);
+        .accept_activity("session-1", 1, 2, false, None, None, None);
     app.update();
     let report = take_report();
     assert_eq!(
@@ -1315,6 +1561,139 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
         );
         assert_eq!(report.yielded, action == Action::ToggleGpuYield);
     }
+}
+
+#[test]
+fn activity_queue_updates_only_on_revision_or_presence_changes() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let with_tasks = |seq, rev, label: &str| {
+        let mut event = activity(1, seq, true, None);
+        if let CatalogStreamEvent::Activity { tasks, .. } = &mut event {
+            *tasks = Some(TaskSummary {
+                rev,
+                running: 1,
+                tasks: vec![spatial_api::TaskEntry {
+                    label: label.to_owned(),
+                    ..default()
+                }],
+                ..default()
+            });
+        }
+        event
+    };
+    let label = |app: &App| {
+        app.world()
+            .resource::<SessionHudState>()
+            .tasks
+            .as_ref()
+            .map(|summary| summary.tasks[0].label.clone())
+    };
+    send(&stream, snapshot(1, 1, &[]));
+    send(&stream, with_tasks(1, 8, "Scan"));
+    app.update();
+    assert_eq!(label(&app).as_deref(), Some("Scan"));
+
+    app.world_mut().clear_trackers();
+    send(&stream, with_tasks(2, 8, "Ignored"));
+    app.update();
+    assert_eq!(label(&app).as_deref(), Some("Scan"));
+    assert!(!app
+        .world()
+        .get_resource_ref::<SessionHudState>()
+        .unwrap()
+        .is_changed());
+
+    send(&stream, with_tasks(3, 9, "Probe"));
+    app.update();
+    assert_eq!(label(&app).as_deref(), Some("Probe"));
+    send(&stream, activity(1, 4, false, None));
+    app.update();
+    assert!(label(&app).is_none());
+    send(&stream, with_tasks(5, 9, "Probe"));
+    app.update();
+    assert_eq!(label(&app).as_deref(), Some("Probe"));
+
+    stream.send(StreamUpdate::Closed).unwrap();
+    app.update();
+    assert!(label(&app).is_none());
+}
+
+#[test]
+fn viewport_reports_decode_backlog_transitions_and_task_controls_are_async() {
+    use spatial_api::TaskControlAction;
+    use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let (reported, report) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let (line, body) = read_request(&mut socket);
+        let control: TaskControlRequest = serde_json::from_slice(&body).unwrap();
+        reported.send((line, control)).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        reply(&mut socket, "200 OK", "{}");
+    });
+
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let slot = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
+    app.world_mut().resource_mut::<SessionStreamTask>().viewport =
+        Some(ViewportSender(slot.clone()));
+    app.world_mut().resource_mut::<ExplorerScene>().client = client;
+    app.init_resource::<ControlBindings>()
+        .init_resource::<ControlInputState>()
+        .init_resource::<TypingFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(
+            Update,
+            (apply_session_gpu_policy, report_session_viewport)
+                .chain()
+                .after(poll_session_stream),
+        );
+
+    send(&stream, snapshot(1, 1, &[]));
+    app.update();
+    let take = || slot.0.lock().unwrap().request.take().unwrap();
+    assert_eq!(take().decode_backlog, 0);
+
+    send(&stream, upsert(added_point(1)));
+    app.update();
+    assert_eq!(take().decode_backlog, 1);
+    {
+        let mut hud = app.world_mut().resource_mut::<SessionHudState>();
+        hud.lend_gpu_to_plugins = true;
+        hud.pending_task_controls
+            .push(("probe".to_owned(), TaskControlAction::Pause));
+    }
+    let mut settled = delta(1, 1);
+    if let CatalogStreamEvent::Delta {
+        complete, removals, ..
+    } = &mut settled
+    {
+        *complete = Some(true);
+        removals.push("key-1".to_owned());
+    }
+    send(&stream, settled);
+    app.update();
+    let viewport = take();
+    assert_eq!(viewport.decode_backlog, 0);
+    assert!(viewport.lend_gpu);
+    let (line, control) = report.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(line.starts_with("POST /tasks/control "));
+    assert_eq!(
+        control,
+        TaskControlRequest {
+            session_id: "session-1".to_owned(),
+            task_id: "probe".to_owned(),
+            action: TaskControlAction::Pause,
+        }
+    );
+    release.send(()).unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -1371,6 +1750,9 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     let stream = install_test_stream(&mut app);
 
     // Epoch 1 yields to 0 MiB while local GPU work runs.
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .lend_gpu_to_plugins = true;
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
     send(&stream, activity(1, 1, true, Some(0)));
     app.update();
@@ -1452,6 +1834,9 @@ fn session_without_explicit_ceiling_follows_slider_and_yields_on_activity() {
     task.source_request = Some(ProjectionRequest::new(10));
     app.insert_resource(task);
 
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .lend_gpu_to_plugins = true;
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
@@ -2005,8 +2390,12 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         .unwrap()
         .sources = vec![source];
     let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
-    if let CatalogStreamEvent::Snapshot { view_key, .. } = &mut opened {
+    if let CatalogStreamEvent::Snapshot {
+        view_key, complete, ..
+    } = &mut opened
+    {
         *view_key = Some(input);
+        *complete = true;
     }
     send(&stream, opened);
 
@@ -2149,8 +2538,12 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             .unwrap()
             .sources = vec![source.clone()];
         let mut opened = snapshot(1, 1, &[(1, [0.0; 3])]);
-        if let CatalogStreamEvent::Snapshot { view_key, .. } = &mut opened {
+        if let CatalogStreamEvent::Snapshot {
+            view_key, complete, ..
+        } = &mut opened
+        {
             *view_key = Some(input.clone());
+            *complete = true;
         }
         send(&stream, opened);
         app.update();

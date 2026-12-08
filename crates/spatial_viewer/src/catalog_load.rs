@@ -30,7 +30,8 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use spatial_api::{
-    CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, ProjectionRequest, SourceEntry,
+    CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, ProjectionPoint,
+    ProjectionRequest, SourceEntry,
 };
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
@@ -87,6 +88,7 @@ pub(crate) struct PreparedProjection {
     nearest_gap: Option<f32>,
     navigation_targets: NavigationTargets,
     point_index: ImagePointIndex,
+    metadata_slots: ProjectionMetadataSlots,
     point_cloud_layout: PointCloudLayout,
     /// Pending-load index over every point, used when the snapshot resets
     /// the billboard cache (first snapshot or changed identity contract).
@@ -107,6 +109,7 @@ impl PreparedProjection {
         let nearest_gap = estimate_smallest_axis_gap(positions());
         let navigation_targets = NavigationTargets::from_positions(positions());
         let point_index = ImagePointIndex::new(&image_points);
+        let metadata_slots = ProjectionMetadataSlots::new(&projection, &image_points, &folders);
         let point_cloud_layout = PointCloudLayout::new(
             point_cloud_points(&image_points),
             point_cloud_point_size(&bounds),
@@ -124,6 +127,7 @@ impl PreparedProjection {
             nearest_gap,
             navigation_targets,
             point_index,
+            metadata_slots,
             point_cloud_layout,
             pending_index,
         }
@@ -348,6 +352,38 @@ impl InitialPlayerPlacement {
         });
     }
 
+    pub(crate) fn for_projection(
+        &mut self,
+        has_points: bool,
+        complete: bool,
+        camera: Option<(&Transform, &FlyCamera)>,
+        base_speed: f32,
+    ) -> Option<PlayerPlacement> {
+        if !has_points {
+            return None;
+        }
+        if self.positioned
+            && camera.is_some_and(|(transform, camera)| {
+                !self.untouched(transform.translation, camera.yaw, camera.pitch, base_speed)
+            })
+        {
+            self.remembered = None;
+        }
+        if complete {
+            if let Some(saved) = self.remembered.take() {
+                self.positioned = true;
+                return Some(PlayerPlacement::Remembered(saved));
+            }
+        }
+        if self.positioned {
+            return None;
+        }
+        // Keep the first arriving images in view while the saved location
+        // may still be empty. A settled load can restore the saved pose.
+        self.positioned = true;
+        Some(PlayerPlacement::Initial)
+    }
+
     /// True before the view has placed the camera, or while the camera still
     /// sits at the exact automatically placed pose.
     pub(crate) fn untouched(
@@ -436,6 +472,171 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     animations: Res<'w, AnimationSettings>,
     pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
+    pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
+}
+
+pub(crate) type CoordinateValues = [Option<String>; 3];
+
+#[derive(Resource)]
+pub(crate) struct ProjectionMetadataSlots {
+    points: HashMap<usize, usize>,
+    billboards: HashMap<usize, usize>,
+    folder_coordinates: Vec<[HashMap<Arc<str>, usize>; 3]>,
+}
+
+impl ProjectionMetadataSlots {
+    fn new(
+        projection: &ProjectionPage,
+        billboards: &[BillboardPoint],
+        folders: &FolderScene,
+    ) -> Self {
+        let mut slots = Self {
+            points: projection
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, point)| (point.image_id, i))
+                .collect(),
+            billboards: billboards
+                .iter()
+                .enumerate()
+                .map(|(i, point)| (point.image_id, i))
+                .collect(),
+            folder_coordinates: (0..folders.folders.len())
+                .map(|_| Default::default())
+                .collect(),
+        };
+        // Duplicate ids cannot safely address a billboard by id.
+        if slots.points.len() != projection.points.len() {
+            slots.points.clear();
+        }
+        for point in &projection.points {
+            let mut folder = folders
+                .folder_of(point.image_id)
+                .and_then(|f| folders.index_of(&f.key));
+            while let Some(index) = folder {
+                for (counts, value) in slots.folder_coordinates[index]
+                    .iter_mut()
+                    .zip(&point.coordinate_labels)
+                {
+                    if let Some(value) = value {
+                        *counts.entry(Arc::from(value.as_str())).or_default() += 1;
+                    }
+                }
+                folder = folders.folders[index].parent;
+            }
+        }
+        slots
+    }
+
+    pub(crate) fn point<'a>(
+        &self,
+        projection: &'a ProjectionPage,
+        id: usize,
+    ) -> Option<&'a ProjectionPoint> {
+        projection.points.get(*self.points.get(&id)?)
+    }
+
+    fn patch_folder_coordinates(
+        &mut self,
+        folders: &mut FolderScene,
+        image_id: usize,
+        previous: &CoordinateValues,
+        latest: &CoordinateValues,
+    ) {
+        let mut folder = folders
+            .folder_of(image_id)
+            .and_then(|f| folders.index_of(&f.key));
+        while let Some(index) = folder {
+            let current = &mut folders.folders[index];
+            for axis in 0..3 {
+                if previous[axis] == latest[axis] {
+                    continue;
+                }
+                let counts = &mut self.folder_coordinates[index][axis];
+                if let Some(value) = previous[axis].as_deref() {
+                    if let Some(count) = counts.get_mut(value) {
+                        *count -= 1;
+                        if *count == 0 {
+                            counts.remove(value);
+                        }
+                    }
+                }
+                if let Some(value) = latest[axis].as_deref() {
+                    *counts.entry(Arc::from(value)).or_default() += 1;
+                }
+                current.shared_coordinates[axis] = if counts.len() == 1 {
+                    counts.iter().next().and_then(|(value, count)| {
+                        (*count == current.image_count).then(|| value.clone())
+                    })
+                } else {
+                    None
+                };
+            }
+            folder = current.parent;
+        }
+    }
+}
+
+impl SceneReloadQueries<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn patch_point_metadata(
+        &mut self,
+        commands: &mut Commands,
+        scene: &mut ExplorerScene,
+        loading: &mut ImageLoadingState,
+        cloud: &mut PointCloud,
+        stats: &mut BillboardStats,
+        assets: &mut SceneReloadAssets,
+        edits: HashMap<usize, CoordinateValues>,
+        score_strength: f32,
+    ) {
+        let Some(slots) = self.metadata_slots.as_deref_mut() else {
+            return;
+        };
+        for (id, previous_coordinates) in edits {
+            let Some(point) = slots.point(&scene.projection, id) else {
+                continue;
+            };
+            let coordinates = point.coordinate_labels.clone();
+            if previous_coordinates != coordinates {
+                slots.patch_folder_coordinates(
+                    &mut scene.folders,
+                    id,
+                    &previous_coordinates,
+                    &coordinates,
+                );
+            }
+            let Some(&slot) = slots.billboards.get(&id) else {
+                continue;
+            };
+            let point = slots
+                .point(&scene.projection, id)
+                .expect("indexed projection point");
+            let drawn = &mut scene.image_points[slot];
+            let previous = drawn.clone();
+            drawn.update_projection_metadata(point);
+            if let Some(retired) = loading.patch_point_metadata(&previous, drawn) {
+                retired
+                    .surface_assets
+                    .remove(&mut assets.images, &mut assets.materials);
+                commands.entity(retired.entity).despawn();
+                cloud.set_point_visible(id, true);
+            } else if let Some(entity) = loading.loaded_entity(id) {
+                if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
+                    billboard.update_media(drawn);
+                }
+            }
+            if previous.is_decodable() != drawn.is_decodable() {
+                if drawn.is_decodable() {
+                    stats.entity_count += 1;
+                } else {
+                    stats.entity_count = stats.entity_count.saturating_sub(1);
+                }
+            }
+            cloud.update_colors(&[(id, scored_point_color(drawn, score_strength))]);
+        }
+    }
 }
 
 /// Asset stores a scene reload writes to; bundled so
@@ -473,6 +674,7 @@ pub(crate) fn restore_last_catalog(
     }
     restored.startup_loaded = true;
     if restored.sources.is_empty() {
+        pause_menu.open_catalog_options_screen();
         if start_menu.rootless {
             restored.automatic_load_requested = true;
             start_menu.request_load();
@@ -484,9 +686,7 @@ pub(crate) fn restore_last_catalog(
         start_menu.add_source(entry);
     }
     start_menu.request_load();
-    // Show the catalog screen while the restore runs so the status line and
-    // the loaded roots are visible; a successful load closes it again.
-    pause_menu.open_catalog_options_screen();
+    pause_menu.resume();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,15 +964,14 @@ pub(crate) fn poll_catalog_load_task(
     };
     match result {
         Ok(mut loaded) => {
-            if !catalog_load_task.catalog && !catalog_load_task.first_snapshot {
-                // A capability-only delta can land without replacing a pending
-                // folder layout. Keep its point bits and their shared table.
-                preserve_capabilities(&mut loaded.projection, &scene.projection);
-            }
+            let relayout = loaded.panel.is_none();
+            let metadata_changed =
+                relayout && preserve_live_metadata(&mut loaded.projection, &scene.projection);
             // An image may have been moved, or a folder made, opened or
             // closed, while the snapshot was being laid out; only then is it
             // laid out again, here.
-            if loaded.arrangement_revision != catalog_load_task.arrangement().revision()
+            if metadata_changed
+                || loaded.arrangement_revision != catalog_load_task.arrangement().revision()
                 || loaded.folders.revision != folder_view.revision()
             {
                 let input = folder_view.layout_input(
@@ -783,15 +982,16 @@ pub(crate) fn poll_catalog_load_task(
                 loaded = loaded.relaid_out(&input);
             }
             let first_snapshot = catalog_load_task.first_snapshot;
-            let placement = &mut menu.initial_player_placement;
-            let player_placement = (!placement.positioned && !loaded.projection.points.is_empty())
-                .then(|| {
-                    placement.positioned = true;
-                    placement
-                        .remembered
-                        .take()
-                        .map_or(PlayerPlacement::Initial, PlayerPlacement::Remembered)
-                });
+            let player_placement = if relayout {
+                None
+            } else {
+                menu.initial_player_placement.for_projection(
+                    !loaded.projection.points.is_empty(),
+                    loaded.complete,
+                    scene_queries.camera.single().ok(),
+                    navigation_settings.base_speed,
+                )
+            };
             catalog_load_task.first_snapshot = false;
             if loaded.complete {
                 *catalog_load_task
@@ -799,7 +999,9 @@ pub(crate) fn poll_catalog_load_task(
                     .get_mut()
                     .expect("catalog load task lock") = None;
                 catalog_load_task.stream = None;
-                menu.start_menu.loading = false;
+                if !relayout {
+                    menu.start_menu.loading = false;
+                }
             }
             // Preserve textures while coordinates move. A changed identity or
             // label contract requires recreating the outgoing billboards.
@@ -813,6 +1015,7 @@ pub(crate) fn poll_catalog_load_task(
             catalog_load_task
                 .arrangement()
                 .index_points(&loaded.projection, false);
+            let was_empty = scene.projection.points.is_empty();
             let placed = apply_projection_to_scene(
                 &mut commands,
                 &mut scene,
@@ -831,6 +1034,7 @@ pub(crate) fn poll_catalog_load_task(
                 &mut scene_queries,
                 loaded,
                 reset,
+                was_empty,
                 player_placement,
             );
             if let Some(placed) = placed {
@@ -839,11 +1043,13 @@ pub(crate) fn poll_catalog_load_task(
             if let Some(seq) = catalog_load_task.answering_submit.take() {
                 controls.settle_submit(seq);
             }
-            menu.start_menu.set_status(catalog_load_status(
-                scene.projection.points.len(),
-                scene.projection.total,
-                complete,
-            ));
+            if !relayout {
+                menu.start_menu.set_status(catalog_load_status(
+                    scene.projection.points.len(),
+                    scene.projection.total,
+                    complete,
+                ));
+            }
             if complete && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
                 if let Some(sources) = catalog_load_task.sources_to_remember.take() {
                     if let Err(error) = save_last_sources(&sources) {
@@ -853,6 +1059,7 @@ pub(crate) fn poll_catalog_load_task(
             }
             if catalog_load_task.catalog
                 && first_snapshot
+                && menu.pause_menu.catalog_options_open()
                 && (!scene.projection.points.is_empty() || complete)
             {
                 menu.pause_menu.resume();
@@ -976,10 +1183,7 @@ pub(crate) fn stabilize_streamed_point(
     }
 }
 
-fn preserve_capabilities(relayout: &mut ProjectionPage, current: &ProjectionPage) {
-    // Only a delta that preserves point membership and order can leave a
-    // relayout running. Guard at runtime so release builds never copy caps
-    // onto the wrong point if a future caller violates that assumption.
+fn preserve_live_metadata(relayout: &mut ProjectionPage, current: &ProjectionPage) -> bool {
     if relayout.points.len() != current.points.len()
         || relayout
             .points
@@ -989,12 +1193,20 @@ fn preserve_capabilities(relayout: &mut ProjectionPage, current: &ProjectionPage
                 point.point_key != latest.point_key || point.image_id != latest.image_id
             })
     {
-        return;
+        return false;
     }
     relayout.cap_table.clone_from(&current.cap_table);
+    relayout.score_label.clone_from(&current.score_label);
+    relayout.total = current.total;
+    let mut reprepare = false;
     for (point, latest) in relayout.points.iter_mut().zip(&current.points) {
         point.caps.clone_from(&latest.caps);
+        if *point != *latest {
+            point.clone_from(latest);
+            reprepare = true;
+        }
     }
+    reprepare
 }
 
 /// Tears down the current projection scene (markers, billboards, gizmo) and
@@ -1019,6 +1231,7 @@ pub(crate) fn apply_projection_to_scene(
     scene_queries: &mut SceneReloadQueries,
     prepared: PreparedProjection,
     reset_billboards: bool,
+    was_empty: bool,
     player_placement: Option<PlayerPlacement>,
 ) -> Option<PlacedCamera> {
     let PreparedProjection {
@@ -1030,6 +1243,7 @@ pub(crate) fn apply_projection_to_scene(
         nearest_gap,
         navigation_targets: prepared_targets,
         point_index,
+        metadata_slots,
         point_cloud_layout,
         pending_index,
         ..
@@ -1043,6 +1257,9 @@ pub(crate) fn apply_projection_to_scene(
 
     cloud.rebuild_from_layout(commands, meshes, materials, point_cloud_layout);
     *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
+    if was_empty && !projection.points.is_empty() {
+        *view_bounds = ViewBounds::default();
+    }
     let retired = if reset_billboards {
         None
     } else {
@@ -1097,19 +1314,10 @@ pub(crate) fn apply_projection_to_scene(
     // Manual selection state points at billboards of the outgoing projection;
     // start the new scene with a clean slate and a matching id index.
     commands.insert_resource(point_index);
+    commands.insert_resource(metadata_slots);
     if reset_billboards {
         commands.insert_resource(SelectionState::default());
         commands.insert_resource(SelectionHighlights::default());
-    }
-    if let Some(placement) = player_placement {
-        match placement {
-            PlayerPlacement::Initial => navigation_settings.base_speed = camera_speed,
-            PlayerPlacement::Remembered(camera) => {
-                navigation_settings.set_base_speed(camera.base_speed);
-            }
-        }
-        navigation_settings.retarget_reference_distance(navigation_reference_distance);
-        navigation_settings.status.effective_speed = navigation_settings.base_speed;
     }
     let decodable = image_points
         .iter()
@@ -1148,40 +1356,52 @@ pub(crate) fn apply_projection_to_scene(
         }
     }
 
-    let mut placed = None;
-    if let (Some(placement), Ok((mut transform, mut camera))) =
-        (player_placement, scene_queries.camera.single_mut())
-    {
-        match placement {
-            PlayerPlacement::Initial => {
-                if let Some(point) = scene.image_points.first() {
-                    place_camera_at_initial_view(
-                        &mut transform,
-                        &mut camera,
-                        point.position,
-                        scene.initial_view_distance,
-                    );
-                }
-            }
-            PlayerPlacement::Remembered(saved) => place_camera_at_pose(
-                &mut transform,
-                &mut camera,
-                scene.folders.origin + Vec3::from_array(saved.position),
-                saved.yaw,
-                saved.pitch,
-            ),
-        }
-        placed = Some(PlacedCamera {
-            translation: transform.translation,
-            yaw: camera.yaw,
-            pitch: camera.pitch,
-            base_speed: navigation_settings.base_speed,
-        });
-    }
     if let Ok(mut camera_projection) = scene_queries.camera_projection.single_mut() {
         set_scene_camera_far_plane(&mut camera_projection, scene.bounds.max_extent);
     }
-    placed
+    player_placement
+        .and_then(|placement| place_player(scene, navigation_settings, scene_queries, placement))
+}
+
+pub(crate) fn place_player(
+    scene: &ExplorerScene,
+    navigation: &mut NavigationSettings,
+    queries: &mut SceneReloadQueries,
+    placement: PlayerPlacement,
+) -> Option<PlacedCamera> {
+    match placement {
+        PlayerPlacement::Initial => navigation.base_speed = scene.camera_speed,
+        PlayerPlacement::Remembered(camera) => navigation.set_base_speed(camera.base_speed),
+    }
+    navigation.retarget_reference_distance(scene.navigation_reference_distance);
+    navigation.status.effective_speed = navigation.base_speed;
+
+    let (mut transform, mut camera) = queries.camera.single_mut().ok()?;
+    match placement {
+        PlayerPlacement::Initial => {
+            if let Some(point) = scene.image_points.first() {
+                place_camera_at_initial_view(
+                    &mut transform,
+                    &mut camera,
+                    point.position,
+                    scene.initial_view_distance,
+                );
+            }
+        }
+        PlayerPlacement::Remembered(saved) => place_camera_at_pose(
+            &mut transform,
+            &mut camera,
+            scene.folders.origin + Vec3::from_array(saved.position),
+            saved.yaw,
+            saved.pitch,
+        ),
+    }
+    Some(PlacedCamera {
+        translation: transform.translation,
+        yaw: camera.yaw,
+        pitch: camera.pitch,
+        base_speed: navigation.base_speed,
+    })
 }
 
 /// Starts every retained billboard springing to where and how large its
@@ -1881,6 +2101,35 @@ pub(crate) mod tests {
             (poll_catalog_load_task, apply_folder_changes).chain(),
         );
         (app, camera, sender)
+    }
+
+    #[test]
+    fn startup_with_saved_sources_loads_in_the_scene_and_empty_sources_open_options() {
+        for (saved, rootless) in [(true, false), (false, false), (false, true)] {
+            let mut app = App::new();
+            let sources = saved.then(|| crate::sources_store::local_root_entry("/media/catalog"));
+            app.insert_resource(RestoredCatalog {
+                sources: sources.into_iter().collect(),
+                ..default()
+            })
+            .init_resource::<StartMenuState>()
+            .init_resource::<PauseMenuState>()
+            .add_systems(Update, restore_last_catalog);
+            app.world_mut().resource_mut::<StartMenuState>().rootless = rootless;
+            app.update();
+
+            let world = app.world_mut();
+            let pause = world.resource::<PauseMenuState>();
+            assert_eq!(pause.paused, !saved);
+            assert_eq!(pause.catalog_options_open(), !saved);
+            let mut start = world.resource_mut::<StartMenuState>();
+            assert_eq!(start.take_load_request(), saved || rootless);
+            assert_eq!(start.sources.len(), usize::from(saved));
+            assert_eq!(
+                world.resource::<RestoredCatalog>().automatic_load_requested,
+                saved || rootless
+            );
+        }
     }
 
     #[test]
