@@ -49,8 +49,8 @@ const OUTLINE_PIXELS: f32 = 4.0;
 /// How far behind the content the outline and the screen's panel sit, so
 /// they never fight it for depth.
 const OUTLINE_DEPTH: f32 = 0.004;
-/// Frames a window keeps while it is in view but does not have the
-/// keyboard; with the keyboard it keeps every frame.
+/// Frames a window keeps while it is in view but unfocused; a window with
+/// viewer keyboard focus or niri compositor focus keeps every frame.
 const IN_VIEW_FRAMES_PER_SECOND: u32 = 30;
 
 pub(crate) struct LiveWindowsPlugin;
@@ -459,8 +459,8 @@ fn show_live_window_frames(
     }
 }
 
-/// Every frame for the window with the keyboard, 30 a second for the others
-/// in view, none for those out of view.
+/// Every frame for a focused window (viewer keyboard or niri focus), 30 a
+/// second for others in view, none for those out of view.
 fn pace_live_windows(
     keyboard: Res<keyboard::LiveWindowKeyboard>,
     mut windows: Query<(Entity, &mut LiveWindow)>,

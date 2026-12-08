@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | Windows 10 1903+ | Windows.Graphics.Capture | passthrough: low-level hooks, the window lined up under the pointer |
 //! | macOS | not yet implemented | not yet implemented |
-//! | Linux (Wayland) | niri window capture via PipeWire, foreign toplevel listing on other compositors | niri window focus |
+//! | Linux (Wayland) | niri window capture via PipeWire, foreign toplevel listing on other compositors | passthrough unavailable (niri focus API only) |
 //! | Linux (X11) | not yet implemented | not yet implemented |
 //!
 //! Unimplemented platforms compile and return [`Error::UnsupportedPlatform`]

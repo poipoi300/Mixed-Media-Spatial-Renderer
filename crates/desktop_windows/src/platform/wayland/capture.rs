@@ -109,24 +109,40 @@ fn capture(
     ready: &mut Option<mpsc::SyncSender<Result<(), Error>>>,
 ) -> Result<(), Error> {
     while !state.stop.load(Ordering::Acquire) {
-        state.update_focus(niri, id)?;
+        if ready.is_some() {
+            state.update_focus(niri, id)?;
+        } else {
+            poll_focus(niri, id, state)?;
+        }
         let (_cast, node) = ScreenCast::open(niri.pid, id, include_pointer)
             .map_err(|error| stream_error(niri, id, error))?;
         let stream = VideoStream::connect(node, Arc::clone(mailbox))?;
-        let result = receive(niri, id, &stream, state, ready);
+        let result = receive(niri, id, &stream, mailbox, state, ready);
         if let Err(error) = result {
             return Err(stream_error(niri, id, error));
         }
         // niri sends video only on damage. Starting a new cast guarantees
-        // an initial frame when resuming after we skipped a changed frame.
+        // an initial frame after we skipped a changed frame.
     }
     Ok(())
+}
+
+fn poll_focus(niri: &Niri, id: u64, state: &CaptureState) -> Result<(), Error> {
+    match state.update_focus(niri, id) {
+        Ok(()) => Ok(()),
+        Err(Error::WindowClosed) => Err(Error::WindowClosed),
+        Err(error) => {
+            log::debug!("niri focus poll failed for window {id}; keeping capture alive: {error}");
+            Ok(())
+        }
+    }
 }
 
 fn receive(
     niri: &Niri,
     id: u64,
     stream: &VideoStream,
+    mailbox: &FrameMailbox,
     state: &CaptureState,
     ready: &mut Option<mpsc::SyncSender<Result<(), Error>>>,
 ) -> Result<(), Error> {
@@ -139,13 +155,16 @@ fn receive(
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Ok(()));
             }
+            if mailbox.take_throttled_refresh_due() {
+                break;
+            }
         } else if Instant::now() >= deadline {
             return Err(Error::Platform(
                 "timed out waiting for a PipeWire video frame".into(),
             ));
         }
         if Instant::now() >= next_window_check {
-            state.update_focus(niri, id)?;
+            poll_focus(niri, id, state)?;
             next_window_check = Instant::now() + WINDOW_CHECK_INTERVAL;
         }
     }

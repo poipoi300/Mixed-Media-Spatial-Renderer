@@ -30,8 +30,9 @@ pub(crate) struct FramePacer {
     /// (rather than restarting from each kept frame's arrival) keeps the
     /// average rate on target when arrivals jitter around the due time.
     next_due: Option<Instant>,
-    /// A frame arrived while paused, so what is shown may be stale.
-    missed_while_paused: bool,
+    /// A frame arrived and was skipped (while paused or throttled), so what is
+    /// shown may be stale on damage-driven compositors.
+    missed_frame: bool,
 }
 
 impl FramePacer {
@@ -39,25 +40,31 @@ impl FramePacer {
         Self {
             pacing,
             next_due: None,
-            missed_while_paused: false,
+            missed_frame: false,
         }
     }
 
-    /// Switches pacing. Returns whether the window changed during a pause
-    /// that this ends, in which case the caller needs a fresh frame: the OS
-    /// only sends one when the window changes again.
+    /// Switches pacing. Returns whether a skipped frame now needs a fresh
+    /// capture: the OS only sends another when the window changes again.
     pub(crate) fn set(&mut self, pacing: FramePacing) -> bool {
-        let leaving_pause = self.pacing == FramePacing::Paused && pacing != FramePacing::Paused;
+        let should_flush = match (self.pacing, pacing) {
+            (FramePacing::Paused, next) => next != FramePacing::Paused,
+            (FramePacing::Throttled { .. }, FramePacing::Native) => true,
+            _ => false,
+        };
         self.pacing = pacing;
         self.next_due = None;
-        leaving_pause && std::mem::take(&mut self.missed_while_paused)
+        should_flush && std::mem::take(&mut self.missed_frame)
     }
 
     pub(crate) fn admit(&mut self, arrival: Instant) -> bool {
         match self.pacing {
-            FramePacing::Native => true,
+            FramePacing::Native => {
+                self.missed_frame = false;
+                true
+            }
             FramePacing::Paused => {
-                self.missed_while_paused = true;
+                self.missed_frame = true;
                 false
             }
             FramePacing::Throttled { minimum_interval } => {
@@ -67,6 +74,7 @@ impl FramePacer {
                 let slack = minimum_interval / 4;
                 let due = self.next_due.unwrap_or(arrival);
                 if arrival + slack < due {
+                    self.missed_frame = true;
                     return false;
                 }
                 // Fell more than an interval behind (the window was idle):
@@ -77,9 +85,32 @@ impl FramePacer {
                 } else {
                     due + minimum_interval
                 });
+                self.missed_frame = false;
                 true
             }
         }
+    }
+
+    /// Returns true once a throttled stream has gone quiet past the next due
+    /// slot (plus half an interval of grace) after rejecting a frame, so a
+    /// damage-driven backend can fetch the final settled window contents
+    /// without interrupting continuous animation.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn throttled_refresh_due(&mut self, now: Instant) -> bool {
+        let FramePacing::Throttled { minimum_interval } = self.pacing else {
+            return false;
+        };
+        if !self.missed_frame {
+            return false;
+        }
+        let ready = self
+            .next_due
+            .is_none_or(|due| now >= due + minimum_interval / 2);
+        if ready {
+            self.missed_frame = false;
+            self.next_due = None;
+        }
+        ready
     }
 }
 
@@ -144,5 +175,29 @@ mod tests {
         assert!(!pacer.admit(Instant::now()));
         assert!(pacer.set(FramePacing::Native));
         assert!(pacer.admit(Instant::now()));
+    }
+
+    #[test]
+    fn throttled_burst_requests_one_trailing_refresh_after_grace() {
+        let interval = Duration::from_millis(33);
+        let mut pacer = FramePacer::new(FramePacing::Throttled {
+            minimum_interval: interval,
+        });
+        let t0 = Instant::now();
+        assert!(pacer.admit(t0));
+        assert!(!pacer.admit(t0 + Duration::from_millis(16)));
+        assert!(!pacer.throttled_refresh_due(t0 + interval));
+        assert!(pacer.throttled_refresh_due(t0 + interval + interval / 2));
+        assert!(!pacer.throttled_refresh_due(t0 + interval * 3));
+    }
+
+    #[test]
+    fn throttled_drop_survives_pause_and_flushes_on_resume() {
+        let mut pacer = FramePacer::new(FramePacing::frames_per_second(30));
+        let t0 = Instant::now();
+        assert!(pacer.admit(t0));
+        assert!(!pacer.admit(t0 + Duration::from_millis(16)));
+        assert!(!pacer.set(FramePacing::Paused));
+        assert!(pacer.set(FramePacing::frames_per_second(30)));
     }
 }

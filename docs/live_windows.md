@@ -11,7 +11,7 @@ machine the viewer runs on, and windows are not catalog files.
 | Platform | Listing | Capture | Input |
 |---|---|---|---|
 | Windows | Yes | Windows.Graphics.Capture | Pointer and keyboard passthrough |
-| Linux with niri | Yes | Per-window PipeWire stream | Focus through niri IPC |
+| Linux with niri | Yes | Per-window PipeWire stream | Unavailable (crate exposes niri window focus) |
 | Other Wayland compositors | With `ext-foreign-toplevel-list-v1` | Unavailable | Unavailable |
 | macOS and X11 | Unavailable | Unavailable | Unavailable |
 
@@ -186,4 +186,4 @@ Limits:
   restart, so slots will be keyed by executable and title and reattach when
   the application is running again.
 - Several screens, and moving or resizing the screen itself.
-- macOS and Linux backends.
+- macOS and X11 backends, and Wayland input passthrough.

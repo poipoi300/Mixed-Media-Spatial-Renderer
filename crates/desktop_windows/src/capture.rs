@@ -126,6 +126,13 @@ impl FrameMailbox {
         self.lock().pacer.admit(Instant::now())
     }
 
+    /// Whether a throttled damage-driven capture should refresh to pick up a
+    /// skipped trailing frame once the stream goes quiet past its due interval.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_throttled_refresh_due(&self) -> bool {
+        self.lock().pacer.throttled_refresh_due(Instant::now())
+    }
+
     fn lock(&self) -> MutexGuard<'_, MailboxState> {
         // A panic while holding this lock can only interrupt a field
         // assignment, which leaves the state valid.
