@@ -19,9 +19,10 @@ use super::{label_font::LabelFont, BillboardLabelFont, FlyCamera, PRESENTATION_R
 
 const GIZMO_RENDER_LAYER: usize = 1;
 // Camera pulled back far enough that the axis labels at
-// `GIZMO_LABEL_DISTANCE` stay inside the square render target at any
-// orientation instead of clipping at the canvas edge.
-const GIZMO_CAMERA_DISTANCE: f32 = 6.4;
+// `GIZMO_LABEL_DISTANCE` (including hovered labels) stay inside the square
+// render target at any orientation while keeping visual edge padding aligned
+// with the HUD inset.
+const GIZMO_CAMERA_DISTANCE: f32 = 5.8;
 const GIZMO_CAMERA_FOV_DEGREES: f32 = 44.0;
 const GIZMO_TEXTURE_SIZE: u32 = 512;
 const GIZMO_CANVAS_Z: f32 = 10.0;
@@ -1720,16 +1721,16 @@ mod tests {
         }
     }
 
-    /// The canvas hugs the bottom-right corner of the HUD frame, 18px in,
-    /// on wide, 16:9, 16:10, square and ultrawide windows alike.
+    /// The canvas hugs the bottom-right corner of the HUD frame on wide,
+    /// 16:9, 16:10, square and ultrawide windows alike.
     #[test]
     fn canvas_sits_bottom_right_in_the_hud_frame() {
         for (window, top_left, size) in [
-            (Vec2::new(1600.0, 900.0), Vec2::new(1330.0, 630.0), 252.0),
-            (Vec2::new(1440.0, 900.0), Vec2::new(1170.0, 630.0), 252.0),
-            (Vec2::new(1000.0, 1000.0), Vec2::new(702.0, 702.0), 280.0),
+            (Vec2::new(1600.0, 900.0), Vec2::new(1411.0, 711.0), 189.0),
+            (Vec2::new(1440.0, 900.0), Vec2::new(1251.0, 711.0), 189.0),
+            (Vec2::new(1000.0, 1000.0), Vec2::new(790.0, 790.0), 210.0),
             // A 1920px frame centered in the window: its right edge is 2240.
-            (Vec2::new(2560.0, 1080.0), Vec2::new(1920.0, 760.0), 302.0),
+            (Vec2::new(2560.0, 1080.0), Vec2::new(2013.0, 853.0), 227.0),
         ] {
             let layout = axis_gizmo_canvas_layout(window).expect("layout");
             assert_eq!((layout.top_left, layout.size), (top_left, size), "{window}");
@@ -1743,13 +1744,13 @@ mod tests {
             ..default()
         };
 
-        // Canvas spans 702..982 on both axes; its center is texture center.
+        // Canvas spans 790..1000 on both axes; its center is texture center.
         assert_eq!(
-            cursor_in_canvas(&window, Vec2::new(842.0, 842.0)),
+            cursor_in_canvas(&window, Vec2::new(895.0, 895.0)),
             Some(Vec2::splat(256.0))
         );
-        assert_eq!(cursor_in_canvas(&window, Vec2::new(701.0, 842.0)), None);
-        assert_eq!(cursor_in_canvas(&window, Vec2::new(842.0, 983.0)), None);
+        assert_eq!(cursor_in_canvas(&window, Vec2::new(789.0, 895.0)), None);
+        assert_eq!(cursor_in_canvas(&window, Vec2::new(895.0, 1001.0)), None);
     }
 
     fn mesh_positions(mesh: &Mesh) -> Vec<Vec3> {

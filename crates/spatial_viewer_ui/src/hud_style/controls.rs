@@ -564,15 +564,19 @@ pub fn sync_key_pips(
     }
 }
 
-/// Give key labels their key's ink and the theme's control font.
+/// Give key labels their enclosing key's ink and the theme's control font.
 pub fn style_key_labels(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
+    parents: Query<&ChildOf>,
     keys: Query<(Ref<HudKey>, Ref<HudInteraction>)>,
-    mut labels: Query<(&ChildOf, Ref<HudKeyLabel>, &mut TextFont, &mut TextColor)>,
+    mut labels: Query<(Entity, Ref<HudKeyLabel>, &mut TextFont, &mut TextColor)>,
 ) {
-    for (parent, label, mut font, mut color) in &mut labels {
-        let Ok((key, state)) = keys.get(parent.parent()) else {
+    for (entity, label, mut font, mut color) in &mut labels {
+        let Some((key, state)) = parents
+            .iter_ancestors(entity)
+            .find_map(|ancestor| keys.get(ancestor).ok())
+        else {
             continue;
         };
         let stale =
@@ -707,5 +711,26 @@ mod tests {
         let on = lamp_uniform(&lamp, &theme, node);
         assert_eq!(on.fill_top, srgb(theme.status.ok));
         assert_eq!(lamp.box_shadow(&theme, default()).expect("owned").len(), 2);
+    }
+
+    #[test]
+    fn nested_key_labels_take_their_enclosing_keys_ink() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<HudTheme>()
+            .init_resource::<HudFonts>()
+            .add_systems(Update, style_key_labels);
+        let mut label_entity = Entity::PLACEHOLDER;
+        app.world_mut()
+            .spawn(HudKey::flat().with_selected(true))
+            .with_children(|key| {
+                key.spawn(Node::default()).with_children(|wrapper| {
+                    label_entity = wrapper.spawn((Text::new("nested"), HudKeyLabel)).id();
+                });
+            });
+        app.update();
+        let theme = app.world().resource::<HudTheme>();
+        let color = app.world().get::<TextColor>(label_entity).expect("color");
+        assert_eq!(color.0, ui_color(theme.ink.primary));
     }
 }

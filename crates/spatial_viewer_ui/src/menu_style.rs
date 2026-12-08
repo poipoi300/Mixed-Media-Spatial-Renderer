@@ -15,7 +15,7 @@ use spatial_theme::Theme;
 
 use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    chassis_drop_shadow, ui_color, Chassis, DotMatrix, EngravedLabel, GrilleSlot, HudFonts,
+    chassis_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel, GrilleSlot, HudFonts,
     HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme, HudToggle,
     LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
@@ -173,7 +173,7 @@ pub(crate) type MenuPanel = (
 pub(crate) fn menu_chassis(panel: ViewerUiPanel, width: f32) -> MenuPanel {
     (
         panel_node(width),
-        Chassis::panel(),
+        Chassis::panel().with_chamfers(&[Corner::TopRight, Corner::BottomLeft]),
         chassis_drop_shadow(),
         panel,
         Interaction::default(),

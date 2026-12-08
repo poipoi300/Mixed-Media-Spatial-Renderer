@@ -6,7 +6,7 @@
 //! spec (selected, on, slider fraction) in step with the panel state.
 
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiTransform};
 use spatial_api::{
     ButtonVariant, ControlSection, ControlWidget, GridColumns, GroupStyle, MeterSegment, MeterTone,
     WidgetAccent,
@@ -16,12 +16,14 @@ use spatial_theme::{Rgba, Theme};
 use super::{
     ControlAction, ControlTextRole, ControlWidgetButton, ControlWidgetPanel,
     ControlWidgetPanelRole, ControlWidgetRoot, CONTROL_DROPDOWN_VISIBLE_OPTIONS,
+    CONTROL_STAT_LINES,
 };
+use crate::hud_chrome::{spawn_expand_arrow, spawn_hud_icon, ExpandArrowTarget};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, ColumnLevel, DotMatrix,
-    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudInteraction, HudKey, HudKeyLabel, HudKeyPip,
-    HudSegment, HudSegmented, HudToggle, LabelInk, LampTone, StatusLamp, TextRole,
-    MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
+    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
+    HudKeyPip, HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS,
+    NEEDLE_OVERHANG_PX,
 };
 use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
@@ -46,8 +48,13 @@ const ROW_SLOT_MIN_WIDTH: f32 = 124.0;
 const ROW_GAP: f32 = 6.0;
 /// Horizontal padding inside a text well.
 const WELL_PADDING: f32 = 10.0;
+/// Uniform width share given to select header widgets inside a group header
+/// so every axis dropdown trigger has identical length.
+const HEADER_SELECT_WIDTH_PERCENT: f32 = 64.0;
+/// Minimum width of the right-aligned detail column in option dropdowns.
+const DROPDOWN_DETAIL_MIN_WIDTH: f32 = 68.0;
 /// Narrowest the floating dropdown gets.
-pub(super) const DROPDOWN_MIN_WIDTH: f32 = 240.0;
+pub(super) const DROPDOWN_MIN_WIDTH: f32 = 268.0;
 /// Gap between the opening control and the dropdown below it.
 pub(super) const DROPDOWN_GAP: f32 = 6.0;
 /// Above the HUD's pills, below the context menu and prompts.
@@ -60,8 +67,6 @@ pub(super) const PILL_ROW_GAP: f32 = 10.0;
 pub(super) const PILL_BODY_TOP: f32 = PILL_PADDING_Y + CONTROL_HEIGHT + PILL_ROW_GAP;
 /// Glyph for a value swap.
 const SWAP_GLYPH: &str = "↔";
-/// Glyph after a select's value.
-const CHEVRON_GLYPH: &str = "▼";
 
 /// Theme color a control-panel text or fill takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +186,14 @@ pub struct ControlPanelBody;
 #[derive(Component, Debug, Clone)]
 pub struct SectionHeading(pub String);
 
+/// Clipped label viewport for one pooled dropdown option row.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DropdownOptionMarqueeViewport(pub usize);
+
+/// Scrolling single-line text inside a dropdown option's marquee viewport.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DropdownOptionMarqueeText(pub usize);
+
 fn text(value: &str, ink: PanelInk) -> impl Bundle {
     (
         Text::new(value),
@@ -212,18 +225,6 @@ fn widget_button(control_id: &str, action: ControlAction) -> ControlWidgetButton
         control_id: control_id.to_owned(),
         action,
     }
-}
-
-fn lamp(tone: LampTone, lit: bool) -> impl Bundle {
-    (
-        Node {
-            width: Val::Px(6.0),
-            height: Val::Px(6.0),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        StatusLamp { tone, lit },
-    )
 }
 
 fn spacer() -> Node {
@@ -338,15 +339,20 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
 
 fn spawn_pill_header(pill: &mut ChildSpawnerCommands) {
     pill.spawn((
+        Button,
         Node {
             width: Val::Percent(100.0),
-            ..key_node(true)
+            height: Val::Px(CONTROL_HEIGHT),
+            padding: UiRect::horizontal(Val::Px(4.0)),
+            column_gap: Val::Px(8.0),
+            align_items: AlignItems::Center,
+            overflow: Overflow::clip(),
+            ..default()
         },
-        HudKey::flat(),
         ViewerUiButton::ToggleControlPanelPill,
     ))
     .with_children(|header| {
-        header.spawn(lamp(LampTone::Live, true));
+        spawn_expand_arrow(header, ExpandArrowTarget::ControlPanel);
         header.spawn((
             text("", PanelInk::new(TextRole::Mono, PanelTone::Primary)),
             Node {
@@ -384,15 +390,91 @@ fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
                         flex_grow: 1.0,
                         flex_basis: Val::Px(220.0),
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(3.0),
                         overflow: Overflow::clip(),
                         ..default()
                     },
                     Chassis::well(),
                 ))
-                .with_child((
-                    text("", PanelInk::new(TextRole::Label, PanelTone::Secondary)),
-                    ViewerUiText::ControlPanelStats,
-                ));
+                .with_children(|well| {
+                    for index in 0..CONTROL_STAT_LINES {
+                        well.spawn((
+                            Node {
+                                display: Display::None,
+                                width: Val::Percent(100.0),
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                column_gap: Val::Px(12.0),
+                                ..default()
+                            },
+                            ViewerUiPanel::ControlStatRow(index),
+                        ))
+                        .with_children(|row| {
+                            row.spawn((
+                                text("", PanelInk::new(TextRole::Label, PanelTone::Secondary)),
+                                TextLayout::new_with_no_wrap(),
+                                ViewerUiText::ControlStatLabel(index),
+                            ));
+                            row.spawn((
+                                text("", PanelInk::new(TextRole::Mono, PanelTone::Primary)),
+                                TextLayout::new_with_no_wrap(),
+                                Node {
+                                    flex_shrink: 0.0,
+                                    ..default()
+                                },
+                                ViewerUiText::ControlStatValue(index),
+                            ));
+                        });
+                    }
+                    well.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(12.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            text(
+                                "slice",
+                                PanelInk::new(TextRole::Label, PanelTone::Secondary),
+                            ),
+                            TextLayout::new_with_no_wrap(),
+                        ));
+                        row.spawn((
+                            text("", PanelInk::new(TextRole::Mono, PanelTone::Primary)),
+                            TextLayout::new_with_no_wrap(),
+                            Node {
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                            ViewerUiText::ControlStatSlice,
+                        ));
+                    });
+                    well.spawn((
+                        Node {
+                            display: Display::None,
+                            width: Val::Percent(100.0),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(12.0),
+                            ..default()
+                        },
+                        ViewerUiPanel::ControlStatErrorRow,
+                    ))
+                    .with_children(|row| {
+                        row.spawn((
+                            text("error", PanelInk::new(TextRole::Label, PanelTone::Error)),
+                            TextLayout::new_with_no_wrap(),
+                        ));
+                        row.spawn((
+                            text("", PanelInk::new(TextRole::Mono, PanelTone::Error)),
+                            TextLayout::new_with_no_wrap(),
+                            ViewerUiText::ControlStatError,
+                        ));
+                    });
+                });
             strip
                 .spawn(Node {
                     flex_direction: FlexDirection::Column,
@@ -464,6 +546,8 @@ fn spawn_control_option_button(dropdown: &mut ChildSpawnerCommands, row_index: u
                 display: Display::None,
                 width: Val::Percent(100.0),
                 justify_content: JustifyContent::FlexStart,
+                column_gap: Val::Px(10.0),
+                padding: UiRect::horizontal(Val::Px(10.0)),
                 ..key_node(false)
             },
             HudKey::flat(),
@@ -475,14 +559,49 @@ fn spawn_control_option_button(dropdown: &mut ChildSpawnerCommands, row_index: u
                 Node {
                     width: Val::Px(4.0),
                     height: Val::Px(4.0),
+                    flex_shrink: 0.0,
                     ..default()
                 },
                 HudKeyPip,
             ));
             row.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    min_width: Val::Px(0.0),
+                    height: Val::Percent(100.0),
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                DropdownOptionMarqueeViewport(row_index),
+            ))
+            .with_child((
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
                 Text::new(""),
+                TextLayout::new_with_no_wrap(),
                 HudKeyLabel,
+                UiTransform::default(),
+                DropdownOptionMarqueeText(row_index),
                 ViewerUiText::ControlDropdownOption(row_index),
+            ));
+            row.spawn((
+                Node {
+                    display: Display::None,
+                    min_width: Val::Px(DROPDOWN_DETAIL_MIN_WIDTH),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::FlexEnd,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                ViewerUiPanel::ControlDropdownOptionDetail(row_index),
+            ))
+            .with_child((
+                text("", PanelInk::new(TextRole::Mono, PanelTone::Secondary)),
+                TextLayout::new_with_no_wrap(),
+                ViewerUiText::ControlDropdownOptionDetail(row_index),
             ));
         });
 }
@@ -546,7 +665,8 @@ fn spawn_widget_in(
             columns, children, ..
         } => spawn_grid(parent, *columns, children, depth, accent),
         ControlWidget::Select { id, compact, .. } => {
-            spawn_select_row(parent, id, *compact || inline, depth);
+            let compact = *compact || inline;
+            spawn_select_row(parent, id, compact, !compact, depth);
         }
         ControlWidget::Segmented {
             id,
@@ -647,10 +767,6 @@ fn spawn_sections(parent: &mut ChildSpawnerCommands, sections: &[ControlSection]
 
 fn spawn_section(bays: &mut ChildSpawnerCommands, section: &ControlSection) {
     let accent = section.accent;
-    let lamp_tone = match hud_accent(accent) {
-        HudAccent::Search => LampTone::Search,
-        HudAccent::Hardware => LampTone::Hardware,
-    };
     bays.spawn((
         Node {
             flex_grow: 1.0,
@@ -665,7 +781,6 @@ fn spawn_section(bays: &mut ChildSpawnerCommands, section: &ControlSection) {
     ))
     .with_children(|tray| {
         tray.spawn(control_row(20.0)).with_children(|head| {
-            head.spawn(lamp(lamp_tone, true));
             head.spawn((
                 EngravedLabel::new(&section.label).with_ink(LabelInk::Header),
                 SectionHeading(section.id.clone()),
@@ -714,7 +829,6 @@ fn spawn_section_error(tray: &mut ChildSpawnerCommands, section_id: &str) {
         widget_panel(section_id, ControlWidgetPanelRole::SectionError),
     ))
     .with_children(|line| {
-        line.spawn(lamp(LampTone::Error, true));
         line.spawn(widget_text(
             section_id,
             ControlTextRole::SectionError,
@@ -741,7 +855,6 @@ fn spawn_staged_strip(tray: &mut ChildSpawnerCommands, section_id: &str, scope: 
         widget_panel(section_id, ControlWidgetPanelRole::SectionStaged),
     ))
     .with_children(|strip| {
-        strip.spawn(lamp(LampTone::Warning, true));
         strip.spawn(widget_text(
             section_id,
             ControlTextRole::StagedCount,
@@ -816,8 +929,8 @@ fn spawn_group(parent: &mut ChildSpawnerCommands, group: GroupSpec, depth: usize
     });
 }
 
-/// A group's heading row: its label (a collapse key when collapsible) and
-/// the server's header widget on the right.
+/// A group's heading row: its label (with an animated chevron when
+/// collapsible) and the server's header widget on the right.
 fn spawn_group_header(column: &mut ChildSpawnerCommands, group: &GroupSpec, card: bool) {
     let tone = if card {
         PanelTone::Accent(group.accent)
@@ -828,21 +941,22 @@ fn spawn_group_header(column: &mut ChildSpawnerCommands, group: &GroupSpec, card
     column.spawn(control_row(26.0)).with_children(|row| {
         if group.collapsible {
             row.spawn((
+                Button,
                 Node {
                     flex_grow: 1.0,
+                    min_width: Val::Px(0.0),
+                    height: Val::Px(CONTROL_HEIGHT),
+                    padding: UiRect::horizontal(Val::Px(4.0)),
+                    column_gap: Val::Px(6.0),
                     justify_content: JustifyContent::FlexStart,
-                    padding: UiRect::horizontal(Val::Px(8.0)),
-                    ..key_node(true)
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
                 },
-                HudKey::flat(),
                 widget_button(group.id, ControlAction::ToggleGroup),
             ))
             .with_children(|header| {
-                header.spawn(widget_text(
-                    group.id,
-                    ControlTextRole::Mark,
-                    PanelInk::new(TextRole::Mono, PanelTone::Muted),
-                ));
+                spawn_expand_arrow(header, ExpandArrowTarget::ControlGroup(group.id.to_owned()));
                 header.spawn(widget_text(group.id, ControlTextRole::Heading, heading));
             });
         } else {
@@ -850,17 +964,33 @@ fn spawn_group_header(column: &mut ChildSpawnerCommands, group: &GroupSpec, card
                 widget_text(group.id, ControlTextRole::Heading, heading),
                 Node {
                     flex_grow: 1.0,
+                    min_width: Val::Px(0.0),
                     ..default()
                 },
             ));
         }
         if let Some(header) = group.header {
-            row.spawn(Node {
-                flex_shrink: 0.0,
-                min_width: Val::Px(0.0),
-                ..default()
-            })
-            .with_children(|slot| spawn_widget(slot, header, 0, group.accent));
+            match header {
+                ControlWidget::Select { id, .. } => {
+                    // Uniform width across sibling groups (e.g. X/Y/Z axis cards)
+                    // so every dropdown trigger aligns vertically.
+                    row.spawn(Node {
+                        width: Val::Percent(HEADER_SELECT_WIDTH_PERCENT),
+                        flex_shrink: 0.0,
+                        min_width: Val::Px(0.0),
+                        ..default()
+                    })
+                    .with_children(|slot| spawn_select_row(slot, id, true, true, 0));
+                }
+                _ => {
+                    row.spawn(Node {
+                        flex_shrink: 0.0,
+                        min_width: Val::Px(0.0),
+                        ..default()
+                    })
+                    .with_children(|slot| spawn_widget(slot, header, 0, group.accent));
+                }
+            }
         }
     });
 }
@@ -932,6 +1062,7 @@ pub(super) fn spawn_select_row(
     parent: &mut ChildSpawnerCommands,
     control_id: &str,
     compact: bool,
+    fill_width: bool,
     depth: usize,
 ) {
     parent
@@ -943,16 +1074,27 @@ pub(super) fn spawn_select_row(
                     if !compact {
                         row.spawn(label_column(control_id));
                     }
+                    let mut button_node = Node {
+                        justify_content: JustifyContent::SpaceBetween,
+                        ..key_node(fill_width)
+                    };
+                    if fill_width && compact {
+                        button_node.width = Val::Percent(100.0);
+                    }
                     row.spawn((
-                        Node {
-                            justify_content: JustifyContent::SpaceBetween,
-                            ..key_node(!compact)
-                        },
+                        button_node,
                         HudKey::raised(),
                         widget_button(control_id, ControlAction::ToggleDropdown),
                     ))
                     .with_children(|key| {
-                        key.spawn((
+                        key.spawn(Node {
+                            flex_grow: 1.0,
+                            min_width: Val::Px(0.0),
+                            overflow: Overflow::clip(),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        })
+                        .with_child((
                             Text::new(""),
                             TextLayout::new_with_no_wrap(),
                             HudKeyLabel,
@@ -961,10 +1103,7 @@ pub(super) fn spawn_select_row(
                                 role: ControlTextRole::Value,
                             },
                         ));
-                        key.spawn(text(
-                            CHEVRON_GLYPH,
-                            PanelInk::new(TextRole::Label, PanelTone::Muted),
-                        ));
+                        spawn_hud_icon(key, HudIcon::ChevronDown, 12.0, LabelInk::Muted);
                     });
                 });
             spawn_widget_detail(column, control_id);
@@ -1016,15 +1155,6 @@ fn spawn_segmented_row(
                                     widget_button(control_id, ControlAction::SelectOption(index)),
                                 ))
                                 .with_children(|key| {
-                                    key.spawn((
-                                        Node {
-                                            width: Val::Px(4.0),
-                                            height: Val::Px(4.0),
-                                            flex_shrink: 0.0,
-                                            ..default()
-                                        },
-                                        HudKeyPip,
-                                    ));
                                     key.spawn((
                                         Text::new(""),
                                         HudKeyLabel,

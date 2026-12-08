@@ -1,26 +1,32 @@
+use std::f32::consts::FRAC_PI_2;
+
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, UiSystems, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
+use spatial_theme::Rgba;
 
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, CapLed, Chassis, Corner,
-    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudKey, HudKeyLabel,
-    HudLayoutSystems, HudTheme, HudToggle, LabelInk, LampTone, StatusLamp, TextRole,
+    chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, Chassis, Corner, DotMatrix,
+    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel, HudLayoutSystems,
+    HudTheme, HudToggle, LabelInk, TextRole,
 };
 use crate::session_hud::SessionPillLane;
 use crate::{
-    display_if, hud_gizmo_rect, hud_safe_frame, ControlPanelState, EditControls,
-    ExperimentalSettings, FolderControls, NavigationSettings, PauseMenuState, PerformanceMetrics,
-    SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, hud_gizmo_rect, hud_safe_frame, ControlPanelState, DebugSettings,
+    NavigationSettings, PauseMenuState, PerformanceMetrics, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
 pub struct HudFramePlugin;
 
-/// The camera whose orientation the HUD reports.
+/// The camera whose orientation the HUD tracks.
 #[derive(Component)]
 pub struct HudViewCamera;
+
+/// Duration of the expand/collapse chevron rotation & crossfade, in seconds.
+const EXPAND_ARROW_DURATION_SECS: f32 = 0.15;
 
 impl Plugin for HudFramePlugin {
     fn build(&self, app: &mut App) {
@@ -30,7 +36,8 @@ impl Plugin for HudFramePlugin {
                 fit_dock,
                 (sync_caps, fit_drawers).chain(),
                 sync_readout,
-                sync_heading,
+                (sync_expand_arrows, animate_expand_arrows).chain(),
+                crate::control_panel::animate_dropdown_option_marquee,
                 (crate::session_hud::style_viewer_notices, style_ink).chain(),
             )
                 .before(HudLayoutSystems)
@@ -48,7 +55,6 @@ pub(crate) struct HudInk {
 #[derive(Clone, Copy)]
 enum Ink {
     Label(LabelInk),
-    Accent,
     Readout,
 }
 
@@ -66,6 +72,85 @@ impl HudInk {
             source: Ink::Readout,
         }
     }
+}
+
+/// An SVG icon seated inside a [`CapButton`]; dims automatically when its
+/// parent cap is disabled.
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct CapIcon;
+
+/// Which collapsible panel or group an [`ExpandArrow`] reflects.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpandArrowTarget {
+    ControlPanel,
+    Navigation,
+    Debug,
+    ControlGroup(String),
+}
+
+/// Animated disclosure chevron: points right when collapsed (`progress = 0.0`)
+/// and smoothly rotates 90° downward while brightening when expanded (`1.0`).
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct ExpandArrow {
+    pub expanded: bool,
+    pub progress: f32,
+    initialized: bool,
+}
+
+impl Default for ExpandArrow {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            progress: 0.0,
+            initialized: false,
+        }
+    }
+}
+
+pub(crate) fn spawn_expand_arrow(parent: &mut ChildSpawnerCommands, target: ExpandArrowTarget) {
+    parent.spawn((
+        Node {
+            width: Val::Px(12.0),
+            height: Val::Px(12.0),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        ImageNode::new(HudIcon::ChevronRight.handle()),
+        UiTransform::default(),
+        ExpandArrow::default(),
+        target,
+    ));
+}
+
+pub(crate) fn spawn_hud_icon(
+    parent: &mut ChildSpawnerCommands,
+    icon: HudIcon,
+    size_px: f32,
+    ink: LabelInk,
+) {
+    parent.spawn((
+        Node {
+            width: Val::Px(size_px),
+            height: Val::Px(size_px),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        ImageNode::new(icon.handle()),
+        HudInk::new(TextRole::Control, ink),
+    ));
+}
+
+pub(crate) fn spawn_cap_icon(parent: &mut ChildSpawnerCommands, icon: HudIcon, size_px: f32) {
+    parent.spawn((
+        Node {
+            width: Val::Px(size_px),
+            height: Val::Px(size_px),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        ImageNode::new(icon.handle()),
+        CapIcon,
+    ));
 }
 
 pub(crate) fn spawn_hud_text(
@@ -155,16 +240,25 @@ pub(crate) fn spawn_hud_toggle(
         });
 }
 
+type InkShapeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Ref<'static, HudInk>, &'static mut BackgroundColor),
+    (Without<Text>, Without<ImageNode>),
+>;
+
 fn style_ink(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
+    caps: Query<Ref<CapButton>>,
     mut text: Query<(Ref<HudInk>, &mut TextFont, &mut TextColor)>,
-    mut shapes: Query<(Ref<HudInk>, &mut BackgroundColor), Without<Text>>,
+    mut shapes: InkShapeQuery,
+    mut icons: Query<(Ref<HudInk>, &mut ImageNode), Without<CapIcon>>,
+    mut cap_icons: Query<(&ChildOf, &mut ImageNode), With<CapIcon>>,
 ) {
     let color = |spec: &HudInk| {
         ui_color(match spec.source {
             Ink::Label(ink) => ink.color(&theme),
-            Ink::Accent => theme.hardware.domain.accent,
             Ink::Readout => theme.meter.matrix.readout,
         })
     };
@@ -183,17 +277,129 @@ fn style_ink(
             ink.set_if_neq(BackgroundColor(color(&spec)));
         }
     }
+    for (spec, mut image) in &mut icons {
+        if spec.is_changed() || theme.is_changed() {
+            let next = color(&spec);
+            if image.color != next {
+                image.color = next;
+            }
+        }
+    }
+    let primary = ui_color(theme.ink.primary);
+    let disabled = ui_color(theme.ink.disabled);
+    for (parent, mut image) in &mut cap_icons {
+        let Ok(cap) = caps.get(parent.parent()) else {
+            continue;
+        };
+        let next = if cap.disabled { disabled } else { primary };
+        if image.color != next {
+            image.color = next;
+        }
+    }
+}
+
+fn sync_expand_arrows(
+    control_panel: Option<Res<ControlPanelState>>,
+    navigation: Option<Res<NavigationSettings>>,
+    debug: Option<Res<DebugSettings>>,
+    mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
+) {
+    for (target, mut arrow) in &mut arrows {
+        let expanded = match target {
+            ExpandArrowTarget::ControlPanel => control_panel
+                .as_deref()
+                .is_some_and(|state| state.pill_expanded),
+            ExpandArrowTarget::Navigation => navigation
+                .as_deref()
+                .is_some_and(|settings| settings.speed_pill_expanded),
+            ExpandArrowTarget::Debug => debug
+                .as_deref()
+                .is_some_and(|settings| settings.debug_pill_expanded),
+            ExpandArrowTarget::ControlGroup(id) => control_panel
+                .as_deref()
+                .is_some_and(|state| !state.group_collapsed(id)),
+        };
+        if !arrow.initialized {
+            arrow.expanded = expanded;
+            arrow.progress = if expanded { 1.0 } else { 0.0 };
+            arrow.initialized = true;
+        } else if arrow.expanded != expanded {
+            arrow.expanded = expanded;
+        }
+    }
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    ui_color(Rgba::new(
+        a.0[0] + (b.0[0] - a.0[0]) * t,
+        a.0[1] + (b.0[1] - a.0[1]) * t,
+        a.0[2] + (b.0[2] - a.0[2]) * t,
+        a.0[3] + (b.0[3] - a.0[3]) * t,
+    ))
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn animate_expand_arrows(
+    time: Option<Res<Time>>,
+    theme: Option<Res<HudTheme>>,
+    parents: Query<&ChildOf>,
+    interactions: Query<&Interaction>,
+    mut arrows: Query<(Entity, &mut ExpandArrow, &mut UiTransform, &mut ImageNode)>,
+) {
+    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
+    let step = if dt > 0.0 {
+        dt / EXPAND_ARROW_DURATION_SECS
+    } else {
+        0.0
+    };
+    let (collapsed_ink, expanded_ink) = theme.as_deref().map_or(
+        (
+            Rgba::new(0.65, 0.67, 0.72, 0.8),
+            Rgba::new(0.95, 0.96, 0.98, 1.0),
+        ),
+        |theme| (theme.ink.secondary.with_alpha(0.75), theme.ink.primary),
+    );
+    for (entity, mut arrow, mut transform, mut image) in &mut arrows {
+        let target = if arrow.expanded { 1.0 } else { 0.0 };
+        if step > 0.0 {
+            if arrow.progress < target {
+                arrow.progress = (arrow.progress + step).min(target);
+            } else if arrow.progress > target {
+                arrow.progress = (arrow.progress - step).max(target);
+            }
+        }
+        let eased = ease_out_cubic(arrow.progress);
+        let next_rotation = Rot2::radians(eased * FRAC_PI_2);
+        if transform.rotation != next_rotation {
+            transform.rotation = next_rotation;
+        }
+        let hovered = parents.iter_ancestors(entity).take(2).any(|ancestor| {
+            interactions
+                .get(ancestor)
+                .is_ok_and(|interaction| *interaction != Interaction::None)
+        });
+        let tint_t = if hovered {
+            (eased + 0.5).min(1.0)
+        } else {
+            eased
+        };
+        let next_color = lerp_rgba(collapsed_ink, expanded_ink, tint_t);
+        if image.color != next_color {
+            image.color = next_color;
+        }
+    }
 }
 
 #[derive(Component)]
 enum Readout {
-    Catalog,
     Speed,
     Fps,
 }
-
-#[derive(Component)]
-struct Heading;
 
 fn spawn_readout_text(parent: &mut ChildSpawnerCommands, kind: Readout, ink: HudInk) {
     parent.spawn((
@@ -205,70 +411,7 @@ fn spawn_readout_text(parent: &mut ChildSpawnerCommands, kind: Readout, ink: Hud
     ));
 }
 
-pub(crate) fn spawn_title_block(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn(Node {
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(9.0),
-            ..default()
-        })
-        .with_children(|title| {
-            icon(title, &BRAND, 2.0);
-            title
-                .spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(2.0),
-                    ..default()
-                })
-                .with_children(|label| {
-                    label.spawn((
-                        EngravedLabel::new("Mixed Media Spatial Renderer")
-                            .with_role(TextRole::Title)
-                            .with_ink(LabelInk::Primary),
-                        Node::default(),
-                    ));
-                    spawn_readout_text(
-                        label,
-                        Readout::Catalog,
-                        HudInk::new(TextRole::Mono, LabelInk::Secondary),
-                    );
-                });
-        });
-}
-
-pub(crate) const READOUT_WIDTH: f32 = 356.0;
-
-pub(crate) fn spawn_heading(parent: &mut ChildSpawnerCommands) {
-    parent.spawn((
-        Heading,
-        EngravedLabel::new("").with_ink(LabelInk::Secondary),
-        Node {
-            margin: UiRect::right(Val::Px(14.0)),
-            ..default()
-        },
-    ));
-}
-
-fn sync_heading(
-    camera: Query<&Transform, With<HudViewCamera>>,
-    mut labels: Query<&mut EngravedLabel, With<Heading>>,
-) {
-    let Ok(camera) = camera.single() else { return };
-    let forward = camera.forward();
-    let heading = forward
-        .x
-        .atan2(-forward.z)
-        .to_degrees()
-        .round()
-        .rem_euclid(360.0);
-    let pitch = forward.y.clamp(-1.0, 1.0).asin().to_degrees();
-    let next = format!("HDG {heading:03.0}   PITCH {pitch:+03.0}");
-    for mut label in &mut labels {
-        if label.text != next {
-            label.text.clone_from(&next);
-        }
-    }
-}
+pub(crate) const READOUT_WIDTH: f32 = 340.0;
 
 pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
     spawn_readout_text(parent, Readout::Speed, HudInk::readout(TextRole::Display));
@@ -290,17 +433,6 @@ pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
         DotMatrix::meter(0.0),
         CruiseMeter,
     ));
-    parent.spawn((
-        Node {
-            width: Val::Px(8.0),
-            height: Val::Px(8.0),
-            ..default()
-        },
-        StatusLamp {
-            tone: LampTone::Live,
-            lit: true,
-        },
-    ));
     spawn_readout_text(parent, Readout::Fps, HudInk::readout(TextRole::Mono));
     parent.spawn(EngravedLabel::new("fps"));
     parent
@@ -310,51 +442,29 @@ pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
             cap_seat(32.0),
             CapButton::default(),
         ))
-        .with_children(|face| icon(face, &PERFORMANCE, 1.0));
+        .with_children(|face| spawn_cap_icon(face, HudIcon::Performance, 15.0));
 }
 
 fn sync_readout(
-    controls: Res<ControlPanelState>,
-    folders: Res<FolderControls>,
     navigation: Res<NavigationSettings>,
     performance: Res<PerformanceMetrics>,
     mut text: Query<(&Readout, &mut Text)>,
     mut matrices: Query<&mut DotMatrix, With<CruiseMeter>>,
-    mut perf_cap: Query<&mut CapButton, (With<ViewerUiButton>, Without<DockCap>)>,
+    mut perf_cap: Query<(&ViewerUiButton, &mut CapButton), Without<DockCap>>,
 ) {
     for (kind, mut shown) in &mut text {
         let next = match kind {
-            Readout::Catalog if controls.is_changed() || folders.is_changed() => {
-                let projection = controls
-                    .panel()
-                    .stats
-                    .iter()
-                    .find(|stat| {
-                        ["model", "projection", "shape"]
-                            .iter()
-                            .any(|label| stat.label.eq_ignore_ascii_case(label))
-                    })
-                    .map(|stat| stat.value.as_str())
-                    .unwrap_or(&controls.panel().title);
-                let counts = format!(
-                    "{} items / {} folders",
-                    controls.projected_total, folders.folder_count
-                );
-                if projection.is_empty() {
-                    counts
-                } else {
-                    format!("{counts} / {}", crate::truncate_ui_label(projection, 26))
-                }
-            }
             Readout::Speed => format!("{:.1}", navigation.status.effective_speed),
             Readout::Fps => format!("{:.0}", performance.fps),
-            Readout::Catalog => continue,
         };
         if shown.0 != next {
             shown.0 = next;
         }
     }
-    for mut cap in &mut perf_cap {
+    for (button, mut cap) in &mut perf_cap {
+        if !matches!(button, ViewerUiButton::TogglePerformancePill) {
+            continue;
+        }
         if cap.open != performance.metrics_pill_expanded {
             cap.open = performance.metrics_pill_expanded;
         }
@@ -381,7 +491,6 @@ pub(crate) enum DockCap {
     Billboards,
     Folders,
     Search,
-    Undo,
     Menu,
 }
 
@@ -424,32 +533,31 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
                 },
                 GrilleSlot::default(),
             ));
-            for (kind, action, label, image) in [
+            for (kind, action, label, icon) in [
                 (
                     DockCap::Billboards,
                     ViewerUiButton::ToggleBillboardsPill,
                     "Billboards",
-                    &BILLBOARDS,
+                    HudIcon::Billboards,
                 ),
                 (
                     DockCap::Folders,
                     ViewerUiButton::ToggleFolderPill,
                     "Folders",
-                    &FOLDERS,
+                    HudIcon::Folders,
                 ),
                 (
                     DockCap::Search,
                     ViewerUiButton::ToggleSearchPill,
                     "Search",
-                    &SEARCH,
+                    HudIcon::Search,
                 ),
                 (
-                    DockCap::Undo,
-                    ViewerUiButton::UndoArrangement,
-                    "Undo",
-                    &UNDO,
+                    DockCap::Menu,
+                    ViewerUiButton::PauseMenu,
+                    "Menu",
+                    HudIcon::Menu,
                 ),
-                (DockCap::Menu, ViewerUiButton::PauseMenu, "Menu", &MENU),
             ] {
                 dock.spawn(Node {
                     flex_direction: FlexDirection::Column,
@@ -467,7 +575,7 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
                         // The same cap must stay clickable over the pause scrim.
                         seat.insert(GlobalZIndex(1));
                     }
-                    seat.with_children(|face| icon(face, image, 1.75));
+                    seat.with_children(|face| spawn_cap_icon(face, icon, 20.0));
                     unit.spawn((
                         Text::new(label),
                         TextFont::default(),
@@ -498,7 +606,7 @@ pub(crate) fn spawn_dock_drawers(
         .with_children(contents);
 }
 
-fn cap_seat(side: f32) -> Node {
+pub(crate) fn cap_seat(side: f32) -> Node {
     Node {
         width: Val::Px(side),
         max_width: Val::Percent(100.0),
@@ -584,9 +692,6 @@ fn fit_drawers(
 }
 
 fn sync_caps(
-    (edit, experimental): (Res<EditControls>, Res<ExperimentalSettings>),
-    folders: Res<FolderControls>,
-    search: Res<SearchControls>,
     pause: Res<PauseMenuState>,
     mut caps: Query<(&DockCap, &mut CapButton)>,
     mut drawers: Query<(&DockDrawer, &Children, &mut Node)>,
@@ -611,32 +716,22 @@ fn sync_caps(
         }
     }
     for (kind, mut face) in &mut caps {
-        let next = match kind {
-            DockCap::Billboards => {
-                panel_cap(open[0], !experimental.splats_active(), HudAccent::Hardware)
-            }
-            DockCap::Folders => panel_cap(open[1], folders.open_count > 0, HudAccent::Hardware),
-            DockCap::Search => panel_cap(open[2], !search.query().is_empty(), HudAccent::Search),
-            DockCap::Undo => CapButton {
-                disabled: !edit.can_undo,
-                ..default()
-            },
-            DockCap::Menu => panel_cap(pause.paused, pause.paused, HudAccent::Hardware),
+        let is_open = match kind {
+            DockCap::Billboards => open[0],
+            DockCap::Folders => open[1],
+            DockCap::Search => open[2],
+            DockCap::Menu => pause.paused,
         };
-        face.set_if_neq(next);
+        face.set_if_neq(dock_panel_cap(is_open));
     }
 }
 
-fn panel_cap(open: bool, engaged: bool, accent: HudAccent) -> CapButton {
+fn dock_panel_cap(open: bool) -> CapButton {
     CapButton {
-        engaged,
+        engaged: open,
         open,
-        accent,
-        led: Some(if engaged || open {
-            CapLed::On
-        } else {
-            CapLed::Off
-        }),
+        accent: HudAccent::Hardware,
+        led: None,
         ..default()
     }
 }
@@ -671,75 +766,158 @@ pub(crate) fn style_cruise(parent: &mut ChildSpawnerCommands) {
         ));
 }
 
-const BRAND: [u16; 9] = [
-    0x000, 0x03c, 0x066, 0x0e2, 0x0ea, 0x0e2, 0x066, 0x03c, 0x000,
-];
-const BILLBOARDS: [u16; 9] = [
-    0x000, 0x0ee, 0x0aa, 0x0ee, 0x000, 0x0ee, 0x0aa, 0x0ee, 0x000,
-];
-const FOLDERS: [u16; 9] = [
-    0x000, 0x000, 0x00e, 0x0fa, 0x082, 0x082, 0x0fe, 0x000, 0x000,
-];
-const SEARCH: [u16; 9] = [
-    0x000, 0x01c, 0x022, 0x022, 0x022, 0x05c, 0x080, 0x100, 0x000,
-];
-const UNDO: [u16; 9] = [
-    0x000, 0x008, 0x004, 0x07e, 0x084, 0x088, 0x080, 0x070, 0x000,
-];
-const MENU: [u16; 9] = [
-    0x000, 0x000, 0x0fe, 0x000, 0x0fe, 0x000, 0x0fe, 0x000, 0x000,
-];
-const PERFORMANCE: [u16; 9] = [
-    0x000, 0x000, 0x010, 0x028, 0x1ab, 0x044, 0x000, 0x000, 0x000,
-];
-
-// Each row is a nine-pixel mask, least significant bit at the left.
-fn icon(parent: &mut ChildSpawnerCommands, rows: &[u16; 9], pitch: f32) {
-    parent
-        .spawn(Node {
-            width: Val::Px(9.0 * pitch),
-            height: Val::Px(9.0 * pitch),
-            flex_shrink: 0.0,
-            ..default()
-        })
-        .with_children(|glyph| {
-            for (y, row) in rows.iter().enumerate() {
-                let mut remaining = *row;
-                while remaining != 0 {
-                    let x = remaining.trailing_zeros();
-                    let width = (remaining >> x).trailing_ones();
-                    remaining &= !(((1 << width) - 1) << x);
-                    glyph.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(x as f32 * pitch),
-                            top: Val::Px(y as f32 * pitch),
-                            width: Val::Px(width as f32 * pitch),
-                            height: Val::Px(pitch),
-                            ..default()
-                        },
-                        BackgroundColor::default(),
-                        HudInk {
-                            role: TextRole::Control,
-                            source: if rows == &BRAND && x + width == 8 {
-                                Ink::Accent
-                            } else {
-                                Ink::Label(LabelInk::Primary)
-                            },
-                        },
-                    ));
-                }
-            }
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud_style::StatusLamp;
+    use crate::{EditControls, ExperimentalSettings, FolderControls, SearchControls};
     use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
     use bevy::ecs::system::RunSystemOnce;
     use bevy::input::InputPlugin;
     use bevy::ui::{UiGlobalTransform, UiPlugin};
+
+    #[test]
+    fn dock_caps_only_engage_red_when_opened_and_have_no_led_dots() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<PauseMenuState>()
+            .init_resource::<crate::BillboardStats>()
+            .init_resource::<crate::BillboardFacingSettings>()
+            .init_resource::<crate::BenchmarkControls>()
+            .init_resource::<FolderControls>()
+            .init_resource::<SearchControls>()
+            .insert_resource(crate::BillboardControls::new(512, 0))
+            .add_systems(Startup, |mut commands: Commands| {
+                crate::spawn_viewer_ui(&mut commands);
+            })
+            .add_systems(
+                Update,
+                (
+                    crate::update_billboard_panels,
+                    crate::update_folder_panels,
+                    crate::update_search_panels,
+                ),
+            )
+            .add_systems(PostUpdate, sync_caps);
+        app.update();
+
+        let caps: Vec<(DockCap, CapButton)> = app
+            .world_mut()
+            .query::<(&DockCap, &CapButton)>()
+            .iter(app.world())
+            .map(|(kind, cap)| (*kind, *cap))
+            .collect();
+        assert_eq!(caps.len(), 4);
+        for (_, cap) in &caps {
+            assert!(!cap.engaged, "closed dock caps must not start red");
+            assert!(!cap.open);
+            assert_eq!(cap.led, None, "dock caps must not show dot indicators");
+        }
+
+        // Open the Billboards drawer: Billboards cap turns engaged red, others stay neutral.
+        app.world_mut()
+            .resource_mut::<crate::BillboardControls>()
+            .billboards_pill_expanded = true;
+        app.update();
+        let mut query = app.world_mut().query::<(&DockCap, &CapButton)>();
+        for (kind, cap) in query.iter(app.world()) {
+            let expected_open = matches!(kind, DockCap::Billboards);
+            assert_eq!(cap.engaged, expected_open);
+            assert_eq!(cap.open, expected_open);
+            assert_eq!(cap.accent, HudAccent::Hardware);
+            assert_eq!(cap.led, None);
+        }
+    }
+
+    #[test]
+    fn dot_indicators_only_exist_in_selectmenus_and_pause_screens() {
+        let mut world = World::new();
+        world
+            .commands()
+            .queue(|world: &mut World| crate::spawn_viewer_ui(&mut world.commands()));
+        world.flush();
+
+        let mut lamps = world.query_filtered::<Entity, With<StatusLamp>>();
+        let lamp_entities: Vec<Entity> = lamps.iter(&world).collect();
+        assert!(
+            !lamp_entities.is_empty(),
+            "selectmenus and pause screens keep lamps"
+        );
+        for lamp in lamp_entities {
+            let mut ancestor = lamp;
+            let mut allowed = false;
+            while let Some(parent) = world.get::<ChildOf>(ancestor) {
+                ancestor = parent.parent();
+                if let Some(panel) = world.get::<ViewerUiPanel>(ancestor) {
+                    if matches!(
+                        panel,
+                        ViewerUiPanel::ControlDropdown
+                            | ViewerUiPanel::ControlDropdownOption(_)
+                            | ViewerUiPanel::PauseOverlay
+                            | ViewerUiPanel::StartOverlay
+                    ) {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                allowed,
+                "unexpected StatusLamp outside selectmenus and pause screens"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_arrows_rotate_down_when_expanded() {
+        use bevy::time::TimeUpdateStrategy;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(20),
+            ))
+            .insert_resource(NavigationSettings::new(1.0, 1.0))
+            .add_systems(
+                PostUpdate,
+                (sync_expand_arrows, animate_expand_arrows).chain(),
+            );
+        let root = app.world_mut().spawn(Node::default()).id();
+        app.world_mut()
+            .commands()
+            .entity(root)
+            .with_children(|parent| spawn_expand_arrow(parent, ExpandArrowTarget::Navigation));
+        app.update();
+
+        let mut query = app.world_mut().query::<(&ExpandArrow, &UiTransform)>();
+        let (arrow, transform) = query.single(app.world()).unwrap();
+        assert!(!arrow.expanded);
+        assert_eq!(arrow.progress, 0.0);
+        assert_eq!(transform.rotation, Rot2::IDENTITY);
+
+        app.world_mut()
+            .resource_mut::<NavigationSettings>()
+            .speed_pill_expanded = true;
+        // One step moves smoothly between 0 and 1.
+        app.update();
+        let mut query = app.world_mut().query::<(&ExpandArrow, &UiTransform)>();
+        let (arrow, transform) = query.single(app.world()).unwrap();
+        assert!(arrow.expanded);
+        assert!(arrow.progress > 0.0 && arrow.progress < 1.0);
+        assert!(
+            transform.rotation.as_radians() > 0.0 && transform.rotation.as_radians() < FRAC_PI_2
+        );
+
+        // Advance past the 150ms transition.
+        for _ in 0..10 {
+            app.update();
+        }
+        let mut query = app.world_mut().query::<(&ExpandArrow, &UiTransform)>();
+        let (arrow, transform) = query.single(app.world()).unwrap();
+        assert!(arrow.expanded);
+        assert_eq!(arrow.progress, 1.0);
+        assert!((transform.rotation.as_radians() - FRAC_PI_2).abs() < 1e-4);
+    }
 
     #[test]
     fn all_drawers_clear_the_right_column_status_and_gizmo() {

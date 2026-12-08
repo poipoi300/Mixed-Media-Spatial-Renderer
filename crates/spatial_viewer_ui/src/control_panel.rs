@@ -24,7 +24,7 @@ use bevy::ecs::message::MessageCursor;
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
+use bevy::ui::{RelativeCursorPosition, UiGlobalTransform, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 
 use spatial_api::{
@@ -46,6 +46,7 @@ mod view;
 
 pub(crate) use view::spawn_control_panel_pill;
 pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
+use view::{DropdownOptionMarqueeText, DropdownOptionMarqueeViewport};
 
 /// Option rows the dropdown menu can show at once.
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = 9;
@@ -57,7 +58,13 @@ const CONTROL_SLICE_STEP_CELLS: f32 = 0.5;
 const CONTROL_SLICE_MAX_CELLS: f32 = 24.0;
 /// Stat lines the pill reserves room for, so the widgets below never move as
 /// a server's numbers change.
-const CONTROL_STAT_LINES: usize = 6;
+pub(super) const CONTROL_STAT_LINES: usize = 6;
+/// Marquee dwell time at each end of an overflowing dropdown option label.
+const DROPDOWN_MARQUEE_PAUSE_SECS: f32 = 0.9;
+/// Forward horizontal scroll speed for overflowing dropdown option labels (logical px/s).
+const DROPDOWN_MARQUEE_SPEED_PX: f32 = 36.0;
+/// Return scroll speed back to the start of an overflowing dropdown option label (logical px/s).
+const DROPDOWN_MARQUEE_RETURN_PX: f32 = 72.0;
 /// Width of the panel while collapsed to its header.
 const PILL_COLLAPSED_WIDTH: f32 = 250.0;
 /// Width of the open panel for a flat list of widgets.
@@ -1201,10 +1208,21 @@ pub(crate) fn control_stats_text(state: &ControlPanelState) -> String {
 }
 
 pub(crate) fn control_summary_text(state: &ControlPanelState) -> String {
-    if state.panel.summary.is_empty() {
-        return format!("{:>6} pts", crate::compact_usize(state.projected_points));
+    if !state.panel.title.is_empty() {
+        return truncate_ui_label(&state.panel.title, 30);
     }
-    truncate_ui_label(&state.panel.summary, 30)
+    if !state.panel.summary.is_empty() {
+        return truncate_ui_label(&state.panel.summary, 30);
+    }
+    format!("{:>6} pts", crate::compact_usize(state.projected_points))
+}
+
+pub(crate) fn control_stat_slice_value(state: &ControlPanelState) -> String {
+    if state.slice_depth_cells > 0.0 {
+        format!("hide nearest {:.1} cells", state.slice_depth_cells)
+    } else {
+        "off".to_owned()
+    }
 }
 
 /// Always two lines: range summary plus the live filter prompt.
@@ -1231,27 +1249,122 @@ pub(crate) fn control_dropdown_title(state: &ControlPanelState) -> String {
 }
 
 pub(crate) fn control_dropdown_option_label(state: &ControlPanelState, row_index: usize) -> String {
-    let Some(control_id) = state.open_dropdown_id() else {
-        return String::new();
-    };
     let Some(option) = state.dropdown_option(row_index) else {
         return String::new();
     };
-    let selected = state
-        .values
-        .get(control_id)
-        .map(ControlValue::as_text)
-        .is_some_and(|value| value == option.value);
-    format!(
-        "{}{}{}",
-        truncate_ui_label(&option.label, 20),
-        option
-            .detail
-            .as_ref()
-            .map(|detail| format!("  ({detail})"))
-            .unwrap_or_default(),
-        if selected { "  [selected]" } else { "" },
-    )
+    option.label.clone()
+}
+
+pub(crate) fn control_dropdown_option_detail(
+    state: &ControlPanelState,
+    row_index: usize,
+) -> String {
+    state
+        .dropdown_option(row_index)
+        .and_then(|option| option.detail.as_deref())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+pub(crate) fn dropdown_has_details(state: &ControlPanelState) -> bool {
+    state
+        .filtered_options()
+        .iter()
+        .any(|option| option.detail.as_deref().is_some_and(|d| !d.is_empty()))
+}
+
+/// Horizontal marquee offset (logical pixels to shift left) for an overflowing
+/// single-line dropdown option label at `elapsed` seconds since the menu opened.
+pub(crate) fn marquee_offset(elapsed: f32, overflow: f32) -> f32 {
+    if overflow <= 1.0 || elapsed <= 0.0 {
+        return 0.0;
+    }
+    let forward = overflow / DROPDOWN_MARQUEE_SPEED_PX;
+    let backward = overflow / DROPDOWN_MARQUEE_RETURN_PX;
+    let cycle = DROPDOWN_MARQUEE_PAUSE_SECS + forward + DROPDOWN_MARQUEE_PAUSE_SECS + backward;
+    let t = elapsed.rem_euclid(cycle);
+    if t < DROPDOWN_MARQUEE_PAUSE_SECS {
+        0.0
+    } else if t < DROPDOWN_MARQUEE_PAUSE_SECS + forward {
+        ((t - DROPDOWN_MARQUEE_PAUSE_SECS) / forward) * overflow
+    } else if t < DROPDOWN_MARQUEE_PAUSE_SECS * 2.0 + forward {
+        overflow
+    } else {
+        let back_t = (t - (DROPDOWN_MARQUEE_PAUSE_SECS * 2.0 + forward)) / backward;
+        overflow * (1.0 - back_t).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DropdownMarqueeClock {
+    open_id: Option<String>,
+    filter: String,
+    start: usize,
+    elapsed: f32,
+}
+
+/// Scrolls overflowing option labels inside an open control-panel dropdown.
+pub(crate) fn animate_dropdown_option_marquee(
+    state: Option<Res<ControlPanelState>>,
+    time: Option<Res<Time>>,
+    mut clock: Local<DropdownMarqueeClock>,
+    viewports: Query<(&DropdownOptionMarqueeViewport, &ComputedNode)>,
+    mut texts: Query<(&DropdownOptionMarqueeText, &ComputedNode, &mut UiTransform)>,
+) {
+    let active = state
+        .as_deref()
+        .filter(|state| state.pill_expanded && state.dropdown_active());
+    let Some(state) = active else {
+        clock.open_id = None;
+        clock.filter.clear();
+        clock.start = 0;
+        clock.elapsed = 0.0;
+        for (_, _, mut transform) in &mut texts {
+            if transform.translation != Val2::ZERO {
+                transform.translation = Val2::ZERO;
+            }
+        }
+        return;
+    };
+    let open_id = state.open_dropdown_id().map(str::to_owned);
+    if clock.open_id != open_id
+        || clock.filter != state.filter
+        || clock.start != state.dropdown_start
+    {
+        clock.open_id = open_id;
+        clock.filter.clone_from(&state.filter);
+        clock.start = state.dropdown_start;
+        clock.elapsed = 0.0;
+    } else if let Some(time) = time.as_deref() {
+        clock.elapsed += time.delta_secs();
+    }
+
+    let mut viewport_widths = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
+    for (viewport, computed) in &viewports {
+        if viewport.0 < viewport_widths.len() {
+            viewport_widths[viewport.0] = computed.size().x * computed.inverse_scale_factor();
+        }
+    }
+    for (text, computed, mut transform) in &mut texts {
+        let Some(&view_width) = viewport_widths.get(text.0) else {
+            continue;
+        };
+        let text_width = computed.size().x * computed.inverse_scale_factor();
+        let overflow = if view_width > 0.0 {
+            (text_width - view_width).max(0.0)
+        } else {
+            0.0
+        };
+        let offset = marquee_offset(clock.elapsed, overflow);
+        let translation = if offset > 0.0 {
+            Val2::px(-offset, 0.0)
+        } else {
+            Val2::ZERO
+        };
+        if transform.translation != translation {
+            transform.translation = translation;
+        }
+    }
 }
 
 /// Label on a widget's own row: the server's label, marked when the control
@@ -1639,9 +1752,29 @@ pub fn update_control_text(
         let value = match text_kind {
             ViewerUiText::ControlPanelSummary => control_summary_text(&state),
             ViewerUiText::ControlPanelStats => control_stats_text(&state),
+            ViewerUiText::ControlStatLabel(index) => state
+                .panel
+                .stats
+                .get(*index)
+                .map(|stat| truncate_ui_label(&stat.label, 20))
+                .unwrap_or_default(),
+            ViewerUiText::ControlStatValue(index) => state
+                .panel
+                .stats
+                .get(*index)
+                .map(|stat| truncate_ui_label(&stat.value, 24))
+                .unwrap_or_default(),
+            ViewerUiText::ControlStatSlice => control_stat_slice_value(&state),
+            ViewerUiText::ControlStatError => state
+                .error()
+                .map(|error| truncate_ui_label(error, 28))
+                .unwrap_or_default(),
             ViewerUiText::ControlDropdownTitle => control_dropdown_title(&state),
             ViewerUiText::ControlDropdownOption(row_index) => {
                 control_dropdown_option_label(&state, *row_index)
+            }
+            ViewerUiText::ControlDropdownOptionDetail(row_index) => {
+                control_dropdown_option_detail(&state, *row_index)
             }
             _ => continue,
         };
@@ -1873,6 +2006,8 @@ pub fn update_control_panels(
             })
             .map(|(_, node, transform)| logical_rect(node, transform))
     });
+    let show_dropdown_details =
+        state.pill_expanded && state.dropdown_active() && dropdown_has_details(&state);
     for (mut node, panel, ..) in &mut shell_panels {
         match panel {
             ViewerUiPanel::ControlPanelPill => {
@@ -1890,6 +2025,15 @@ pub fn update_control_panels(
                 set_if_differs(&mut node.display, display_if(state.pill_expanded));
                 let max_height = room.map_or(Val::Auto, |room| Val::Px(room.body_height));
                 set_if_differs(&mut node.max_height, max_height);
+            }
+            ViewerUiPanel::ControlStatRow(index) => {
+                set_if_differs(
+                    &mut node.display,
+                    display_if(*index < state.panel.stats.len()),
+                );
+            }
+            ViewerUiPanel::ControlStatErrorRow => {
+                set_if_differs(&mut node.display, display_if(state.error().is_some()));
             }
             ViewerUiPanel::ControlDropdown => {
                 let open = state.pill_expanded && state.dropdown_active();
@@ -1914,6 +2058,14 @@ pub fn update_control_panels(
                         state.pill_expanded
                             && state.dropdown_active()
                             && state.dropdown_option(*row_index).is_some(),
+                    ),
+                );
+            }
+            ViewerUiPanel::ControlDropdownOptionDetail(row_index) => {
+                set_if_differs(
+                    &mut node.display,
+                    display_if(
+                        show_dropdown_details && state.dropdown_option(*row_index).is_some(),
                     ),
                 );
             }
@@ -2007,16 +2159,32 @@ pub fn update_control_button_colors(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
     mut shell_keys: Query<(&ViewerUiButton, &mut HudKey), Without<ControlWidgetButton>>,
+    mut dropdown_details: Query<(&ViewerUiText, &mut PanelInk)>,
     mut widget_keys: WidgetKeyQuery,
 ) {
+    let selected_value = state.open_dropdown_id().and_then(|id| state.values.get(id));
+    let is_row_selected = |row_index: usize| {
+        state
+            .dropdown_option(row_index)
+            .zip(selected_value)
+            .is_some_and(|(option, value)| option.value == value.as_text())
+    };
     for (button, mut key) in &mut shell_keys {
         if let ViewerUiButton::SelectControlDropdownOption(row_index) = button {
-            let selected = state
-                .dropdown_option(*row_index)
-                .zip(state.open_dropdown_id().and_then(|id| state.values.get(id)))
-                .is_some_and(|(option, value)| option.value == value.as_text());
-            let next = key.with_selected(selected);
+            let next = key.with_selected(is_row_selected(*row_index));
             key.set_if_neq(next);
+        }
+    }
+    for (text_kind, mut ink) in &mut dropdown_details {
+        if let ViewerUiText::ControlDropdownOptionDetail(row_index) = text_kind {
+            let tone = if is_row_selected(*row_index) {
+                view::PanelTone::Primary
+            } else {
+                view::PanelTone::Secondary
+            };
+            if ink.tone != tone {
+                ink.tone = tone;
+            }
         }
     }
     for (button, key, toggle, outline) in &mut widget_keys {
@@ -3844,5 +4012,180 @@ mod tests {
             .resource_mut::<ControlPanelState>()
             .toggle_dropdown("x_source");
         assert_eq!(wheel_down(&mut app, true), scrolled, "the dropdown owns it");
+    }
+
+    #[test]
+    fn control_summary_uses_panel_title_instead_of_dims_summary() {
+        let mut state = ControlPanelState::default();
+        let mut panel = sample_panel(1);
+        panel.title = "Dimensions".to_owned();
+        panel.summary = "Dims 0/1/2  1.2K pts".to_owned();
+        state.apply_panel(panel, 1200, 1200);
+        assert_eq!(control_summary_text(&state), "Dimensions");
+    }
+
+    #[test]
+    fn dropdown_options_split_label_and_detail_without_selected_suffix() {
+        let mut state = ControlPanelState::default();
+        let options = vec![
+            ControlOption {
+                value: "0".to_owned(),
+                label: "very_long_dimension_name_that_exceeds_twenty_characters".to_owned(),
+                detail: Some("14 coords".to_owned()),
+            },
+            ControlOption {
+                value: "none".to_owned(),
+                label: "None".to_owned(),
+                detail: None,
+            },
+        ];
+        let panel = ControlPanel {
+            revision: 1,
+            title: "Dimensions".to_owned(),
+            summary: "Dims 0/1/2".to_owned(),
+            layout_hint: PanelLayoutHint::Compact,
+            stats: vec![
+                StatLine {
+                    label: "X".to_owned(),
+                    value: "dim 0 (14 coords)".to_owned(),
+                },
+                StatLine {
+                    label: "shown".to_owned(),
+                    value: "1.2K / 1.2K".to_owned(),
+                },
+            ],
+            error: None,
+            clear_drafts: false,
+            theme: None,
+            widgets: vec![ControlWidget::Select {
+                id: "x".to_owned(),
+                label: "X Axis".to_owned(),
+                value: "0".to_owned(),
+                options,
+                submits: true,
+                detail: None,
+                placeholder: None,
+                searchable: true,
+                compact: false,
+                disabled: false,
+                submit_action: None,
+                persist: Default::default(),
+            }],
+        };
+        state.apply_panel(panel, 1200, 1200);
+        state.pill_expanded = true;
+        state.toggle_dropdown("x");
+
+        let label = control_dropdown_option_label(&state, 0);
+        assert_eq!(
+            label,
+            "very_long_dimension_name_that_exceeds_twenty_characters"
+        );
+        assert!(
+            !label.contains("[selected]"),
+            "selected suffix must not appear: {label}"
+        );
+        assert!(!label.contains("14 coords"));
+        assert_eq!(control_dropdown_option_detail(&state, 0), "14 coords");
+        assert_eq!(control_dropdown_option_detail(&state, 1), "");
+        assert!(dropdown_has_details(&state));
+    }
+
+    #[test]
+    fn marquee_offset_pauses_scrolls_and_returns_for_overflowing_text() {
+        assert_eq!(marquee_offset(0.0, 80.0), 0.0);
+        assert_eq!(marquee_offset(2.0, 0.5), 0.0);
+        assert_eq!(marquee_offset(0.5, 72.0), 0.0);
+        let mid = marquee_offset(DROPDOWN_MARQUEE_PAUSE_SECS + 1.0, 72.0);
+        assert!((mid - 36.0).abs() < 1e-3, "mid = {mid}");
+        let end = marquee_offset(DROPDOWN_MARQUEE_PAUSE_SECS + 2.2, 72.0);
+        assert!((end - 72.0).abs() < 1e-3, "end = {end}");
+    }
+
+    #[test]
+    fn axis_group_header_selects_share_equal_width_across_dims() {
+        let make_group = |id: &str, label: &str, selected_label: &str| ControlWidget::Group {
+            id: format!("{id}_group"),
+            label: label.to_owned(),
+            detail: None,
+            collapsible: false,
+            default_collapsed: false,
+            style: spatial_api::GroupStyle::Card,
+            accent: WidgetAccent::Red,
+            submit_action: None,
+            header_widget: Some(Box::new(ControlWidget::Select {
+                id: id.to_owned(),
+                label: id.to_uppercase(),
+                value: "v".to_owned(),
+                options: vec![ControlOption {
+                    value: "v".to_owned(),
+                    label: selected_label.to_owned(),
+                    detail: Some("14 coords".to_owned()),
+                }],
+                submits: true,
+                detail: None,
+                placeholder: None,
+                searchable: true,
+                compact: true,
+                disabled: false,
+                submit_action: None,
+                persist: Default::default(),
+            })),
+            children: vec![],
+        };
+        let panel = ControlPanel {
+            revision: 1,
+            title: "Dimensions".to_owned(),
+            summary: "Dims 0/1/2".to_owned(),
+            layout_hint: PanelLayoutHint::Compact,
+            stats: vec![
+                StatLine {
+                    label: "X".to_owned(),
+                    value: "14 coords".to_owned(),
+                },
+                StatLine {
+                    label: "shown".to_owned(),
+                    value: "42 / 42".to_owned(),
+                },
+            ],
+            error: None,
+            clear_drafts: false,
+            theme: None,
+            widgets: vec![
+                make_group("x", "X Axis", "None"),
+                make_group(
+                    "y",
+                    "Y Axis",
+                    "extremely_long_dimension_label_name_for_width_test",
+                ),
+                make_group("z", "Z Axis", "Seed"),
+            ],
+        };
+        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), panel);
+        let world = app.world_mut();
+        let mut buttons = world.query::<(Entity, &ControlWidgetButton)>();
+        let rects: Vec<(String, Rect)> = buttons
+            .iter(world)
+            .filter(|(_, b)| b.action == ControlAction::ToggleDropdown)
+            .map(|(entity, b)| (b.control_id.clone(), outer_rect(world, entity)))
+            .collect();
+        assert_eq!(rects.len(), 3);
+        let first_width = rects[0].1.width();
+        assert!(first_width > 120.0, "select width too small: {first_width}");
+        for (id, rect) in &rects[1..] {
+            assert!(
+                (rect.width() - first_width).abs() < 0.5,
+                "{id} width {} differs from {} ({})",
+                rect.width(),
+                rects[0].0,
+                first_width
+            );
+            assert!(
+                (rect.min.x - rects[0].1.min.x).abs() < 0.5,
+                "{id} left edge {} differs from {}",
+                rect.min.x,
+                rects[0].1.min.x
+            );
+        }
     }
 }

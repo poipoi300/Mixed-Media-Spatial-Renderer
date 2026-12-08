@@ -117,8 +117,8 @@ use edit_panel::spawn_edit_pill;
 use experimental_panel::spawn_experimental_screen;
 use folder_panel::spawn_folder_pill;
 use hud_chrome::{
-    spawn_cruise_readout, spawn_dock, spawn_dock_drawers, spawn_heading, spawn_title_block,
-    style_cruise, style_pill, DockCap, DockDrawer, HudInk, READOUT_WIDTH,
+    spawn_cruise_readout, spawn_dock, spawn_dock_drawers, spawn_expand_arrow, style_cruise,
+    style_pill, DockCap, DockDrawer, ExpandArrowTarget, HudInk, READOUT_WIDTH,
 };
 use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
 use menu_style::{
@@ -898,8 +898,13 @@ pub enum ViewerUiText {
     SpeedDetails,
     ControlPanelSummary,
     ControlPanelStats,
+    ControlStatLabel(usize),
+    ControlStatValue(usize),
+    ControlStatSlice,
+    ControlStatError,
     ControlDropdownTitle,
     ControlDropdownOption(usize),
+    ControlDropdownOptionDetail(usize),
     BillboardsSummary,
     BillboardsDetails,
     BillboardCoordinatesMark,
@@ -979,8 +984,11 @@ pub enum ViewerUiPanel {
     NavigationExpanded,
     ControlPanelPill,
     ControlPanelExpanded,
+    ControlStatRow(usize),
+    ControlStatErrorRow,
     ControlDropdown,
     ControlDropdownOption(usize),
+    ControlDropdownOptionDetail(usize),
     BillboardsPill,
     BillboardsExpanded,
     BillboardTextureBudgetFill,
@@ -1931,7 +1939,6 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             HudRightColumn,
                         ))
                         .with_children(|menus| {
-                            spawn_heading(menus);
                             spawn_performance_pill(menus);
                             spawn_speed_pill(menus);
                             spawn_debug_pill(menus);
@@ -1947,7 +1954,6 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             ..default()
                         })
                         .with_children(|view| {
-                            spawn_title_block(view);
                             view.spawn(Node {
                                 align_items: AlignItems::FlexStart,
                                 column_gap: Val::Px(hud_frame::HUD_GAP),
@@ -3562,11 +3568,11 @@ pub(crate) fn spawn_pill_button(
         return;
     }
     let heading = match action {
-        ViewerUiButton::ToggleNavigationPill => Some("Navigation"),
-        ViewerUiButton::ToggleDebugPill => Some("Developer"),
+        ViewerUiButton::ToggleNavigationPill => Some(("Navigation", ExpandArrowTarget::Navigation)),
+        ViewerUiButton::ToggleDebugPill => Some(("Developer", ExpandArrowTarget::Debug)),
         _ => None,
     };
-    if let Some(heading) = heading {
+    if let Some((heading, arrow_target)) = heading {
         style_pill(parent, true);
         parent
             .spawn((
@@ -3577,14 +3583,21 @@ pub(crate) fn spawn_pill_button(
                     padding: UiRect::horizontal(Val::Px(4.0)),
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
-                    border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
+                    column_gap: Val::Px(6.0),
                     ..default()
                 },
-                HudKey::flat(),
                 action,
             ))
             .with_children(|row| {
-                row.spawn(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+                row.spawn(Node {
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|left| {
+                    spawn_expand_arrow(left, arrow_target);
+                    left.spawn(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+                });
                 if matches!(action, ViewerUiButton::ToggleDebugPill) {
                     row.spawn((
                         Text::default(),
@@ -3622,32 +3635,6 @@ pub(crate) fn spawn_pill_button(
             TextColor(Color::srgb(0.94, 0.96, 0.98)),
             text_kind,
         ));
-}
-
-pub(crate) fn spawn_button_row(
-    parent: &mut ChildSpawnerCommands,
-    buttons: &[(ViewerUiButton, &str)],
-) {
-    // The edit pill keeps Redo. Undo lives on the dock with the same action.
-    let has_undo = buttons
-        .iter()
-        .any(|(action, _)| matches!(action, ViewerUiButton::UndoArrangement));
-    if has_undo {
-        style_pill(parent, true);
-    }
-    parent
-        .spawn(Node {
-            height: Val::Px(30.0),
-            column_gap: Val::Px(8.0),
-            ..default()
-        })
-        .with_children(|row| {
-            for (action, label) in buttons {
-                if !matches!(action, ViewerUiButton::UndoArrangement) {
-                    spawn_button(row, *action, label);
-                }
-            }
-        });
 }
 
 pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiButton, label: &str) {

@@ -33,17 +33,20 @@ pub fn hud_safe_frame(window_size: Vec2) -> Rect {
 
 /// The inset every corner element keeps from the frame edge.
 pub const HUD_INSET: f32 = 18.0;
-/// The largest the axis gizmo gets, in window pixels.
-pub const HUD_GIZMO_MAX: f32 = 340.0;
-const HUD_GIZMO_MIN: f32 = 220.0;
-const HUD_GIZMO_FRACTION: f32 = 0.28;
-const HUD_DOCK_WIDTH: f32 = 420.0;
+/// The largest the axis gizmo canvas gets, in window pixels.
+pub const HUD_GIZMO_MAX: f32 = 240.0;
+const HUD_GIZMO_MIN: f32 = 164.0;
+const HUD_GIZMO_FRACTION: f32 = 0.21;
+const HUD_DOCK_WIDTH: f32 = 350.0;
 pub(crate) const HUD_DOCK_HEIGHT: f32 = 86.0;
 pub(crate) const HUD_GAP: f32 = 8.0;
 
-/// The square the axis gizmo occupies: the bottom-right corner of
-/// [`hud_safe_frame`], [`HUD_INSET`] in, sized to the frame height. `None`
-/// when the window is too small to fit it.
+/// The square the axis gizmo render target occupies at the bottom-right corner
+/// of [`hud_safe_frame`], sized to the frame height. The gizmo's perspective
+/// frustum reserves transparent hover-label headroom around its edges (~10.5%
+/// of the square on each side), so anchoring the canvas flush with the frame
+/// edge aligns the visible gizmo to [`HUD_INSET`] alongside the dock. Returns
+/// `None` when the window is too small to fit it.
 pub fn hud_gizmo_rect(window_size: Vec2) -> Option<Rect> {
     if window_size.x <= f32::EPSILON || window_size.y <= f32::EPSILON {
         return None;
@@ -55,7 +58,7 @@ pub fn hud_gizmo_rect(window_size: Vec2) -> Option<Rect> {
     if frame.width() <= size + HUD_INSET * 2.0 || frame.height() <= size + HUD_INSET * 2.0 {
         return None;
     }
-    let max = frame.max - Vec2::splat(HUD_INSET);
+    let max = frame.max;
     Some(Rect::from_corners(max - Vec2::splat(size), max))
 }
 
@@ -151,13 +154,13 @@ mod tests {
             },
             PrimaryWindow,
         ));
-        // An expanded column 600px tall shown in 276px.
+        // An expanded column 600px tall shown in 350px.
         let column = app
             .world_mut()
             .spawn((
                 Node::default(),
                 ComputedNode {
-                    size: Vec2::new(300.0, 276.0),
+                    size: Vec2::new(300.0, 350.0),
                     content_size: Vec2::new(300.0, 600.0),
                     ..default()
                 },
@@ -191,10 +194,10 @@ mod tests {
         let world = app.world();
         assert_eq!(
             world.get::<Node>(column).unwrap().max_height,
-            Val::Px(276.0)
+            Val::Px(350.0)
         );
-        // Scrolled to the end and no further: 600 - 276.
-        assert_eq!(world.get::<ScrollPosition>(column).unwrap().y, 324.0);
+        // Scrolled to the end and no further: 600 - 350.
+        assert_eq!(world.get::<ScrollPosition>(column).unwrap().y, 250.0);
     }
 
     #[test]
@@ -207,11 +210,11 @@ mod tests {
 
     #[test]
     fn the_right_column_stops_above_the_gizmo() {
-        // 960x540: gizmo is 220px from y=302 to 522.
+        // 960x540: gizmo canvas is 164px from y=376 to 540.
         let window = Vec2::new(960.0, 540.0);
         let gizmo = hud_gizmo_rect(window).unwrap();
-        assert_eq!(gizmo, Rect::new(722.0, 302.0, 942.0, 522.0));
-        assert_eq!(hud_right_column_max_height(window), 302.0 - 8.0 - 18.0);
+        assert_eq!(gizmo, Rect::new(796.0, 376.0, 960.0, 540.0));
+        assert_eq!(hud_right_column_max_height(window), 376.0 - 8.0 - 18.0);
     }
 
     #[test]

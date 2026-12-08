@@ -78,23 +78,33 @@ fn grille(p: vec2<f32>, scale: f32) -> vec4<f32> {
     return over(color, with_alpha(m.grille_recess, strength * (1.0 - smoothstep(0.0, soft, hole))));
 }
 
-// Accent line along the chamfer with a soft halo; returns premultiplied.
-// The uniform's cuts are already fitted to the node, so the line is the
-// silhouette's cut even when a compact node clamps it.
+// Accent line along each chamfered corner with a soft halo; returns
+// premultiplied. `m.glow.x` holds a 4-bit corner bitmask in Corner order.
+// The uniform's cuts are already fitted to the node, so each line follows
+// the silhouette's cut even when a compact node clamps it.
 fn chamfer_glow(p: vec2<f32>, size: vec2<f32>, scale: f32) -> vec4<f32> {
-    let corner = i32(m.glow.x);
-    if m.glow.x < 0.0 {
+    let mask = u32(max(m.glow.x, 0.0));
+    if mask == 0u {
         return vec4(0.0);
     }
-    let cut = pick(m.chamfers, corner);
-    let segment = chamfer_segment(p, size, corner, cut);
-    let t = segment.y;
-    let envelope = clamp(t / 0.32, 0.0, 1.0) * clamp((1.0 - t) / 0.32, 0.0, 1.0);
-    let tint = mix(m.glow_start, m.glow_end, smoothstep(0.32, 0.68, t));
-    let edge = segment.x - m.glow.y * 0.5;
     var color = vec4(0.0);
-    color = over(color, with_alpha(m.glow_start, m.glow.w * envelope * soft_edge(edge, m.glow.z)));
-    return over(color, with_alpha(tint, envelope * coverage(edge, scale)));
+    for (var corner: i32 = 0; corner < 4; corner = corner + 1) {
+        if (mask & (1u << u32(corner))) == 0u {
+            continue;
+        }
+        let cut = pick(m.chamfers, corner);
+        if cut <= 0.0 {
+            continue;
+        }
+        let segment = chamfer_segment(p, size, corner, cut);
+        let t = segment.y;
+        let envelope = clamp(t / 0.32, 0.0, 1.0) * clamp((1.0 - t) / 0.32, 0.0, 1.0);
+        let tint = mix(m.glow_start, m.glow_end, smoothstep(0.32, 0.68, t));
+        let edge = segment.x - m.glow.y * 0.5;
+        color = over(color, with_alpha(m.glow_start, m.glow.w * envelope * soft_edge(edge, m.glow.z)));
+        color = over(color, with_alpha(tint, envelope * coverage(edge, scale)));
+    }
+    return color;
 }
 
 @fragment

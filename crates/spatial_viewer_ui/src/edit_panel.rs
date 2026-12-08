@@ -1,14 +1,16 @@
-//! The edit pill: undo and redo for how things are arranged by hand, moves
-//! and folders alike.
+//! The edit pill: icon-only undo and redo buttons for arrangement history.
 
 use bevy::prelude::*;
+use bevy::ui::FocusPolicy;
 
-use crate::{
-    pill_node, set_button_color, set_disabled_button_color, spawn_button_row,
-    ButtonInteractionQuery, UiButtonColorQuery, ViewerUiButton, ViewerUiPanel,
-};
+use crate::hud_chrome::{cap_seat, spawn_cap_icon};
+use crate::hud_style::{chassis_drop_shadow, CapButton, Chassis, HudIcon};
+use crate::{ButtonInteractionQuery, ViewerUiButton, ViewerUiPanel};
 
-const WIDTH: f32 = 190.0;
+/// Side length of the Undo and Redo cap sockets inside the edit pill.
+const EDIT_CAP_SIZE: f32 = 34.0;
+/// Size of the embedded SVG glyph inside each edit cap.
+const EDIT_ICON_SIZE: f32 = 16.0;
 
 /// A button press waiting for the viewer, which owns the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,15 +36,37 @@ impl EditControls {
 
 pub(crate) fn spawn_edit_pill(parent: &mut ChildSpawnerCommands) {
     parent
-        .spawn(pill_node(WIDTH, ViewerUiPanel::EditPill))
+        .spawn((
+            Node {
+                height: Val::Px(48.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(7.0)),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+            Chassis::panel().with_chamfer(None).with_glow(false),
+            chassis_drop_shadow(),
+            ViewerUiPanel::EditPill,
+            Interaction::default(),
+            FocusPolicy::Block,
+        ))
         .with_children(|pill| {
-            spawn_button_row(
-                pill,
-                &[
-                    (ViewerUiButton::UndoArrangement, "Undo"),
-                    (ViewerUiButton::RedoArrangement, "Redo"),
-                ],
-            );
+            for (action, icon) in [
+                (ViewerUiButton::UndoArrangement, HudIcon::Undo),
+                (ViewerUiButton::RedoArrangement, HudIcon::Redo),
+            ] {
+                pill.spawn((
+                    Button,
+                    action,
+                    cap_seat(EDIT_CAP_SIZE),
+                    CapButton {
+                        disabled: true,
+                        ..default()
+                    },
+                ))
+                .with_children(|face| spawn_cap_icon(face, icon, EDIT_ICON_SIZE));
+            }
         });
 }
 
@@ -68,18 +92,86 @@ pub fn handle_edit_buttons(
 
 pub fn update_edit_button_colors(
     controls: Res<EditControls>,
-    mut button_query: UiButtonColorQuery,
+    mut caps: Query<(&ViewerUiButton, &mut CapButton), With<Button>>,
 ) {
-    for (button, interaction, color) in &mut button_query {
-        let available = match button {
-            ViewerUiButton::UndoArrangement => controls.can_undo,
-            ViewerUiButton::RedoArrangement => controls.can_redo,
+    for (button, mut cap) in &mut caps {
+        let disabled = match button {
+            ViewerUiButton::UndoArrangement => !controls.can_undo,
+            ViewerUiButton::RedoArrangement => !controls.can_redo,
             _ => continue,
         };
-        if available {
-            set_button_color(color, false, interaction);
-        } else {
-            set_disabled_button_color(color);
+        if cap.disabled != disabled {
+            cap.disabled = disabled;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_pill_places_undo_left_of_redo_with_icons_and_no_labels() {
+        let mut world = World::new();
+        let root = world.spawn(Node::default()).id();
+        world.commands().entity(root).with_children(spawn_edit_pill);
+        world.flush();
+
+        let pill = world
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(&world)
+            .find_map(|(entity, panel)| matches!(panel, ViewerUiPanel::EditPill).then_some(entity))
+            .expect("edit pill spawned");
+        let children: Vec<Entity> = world.get::<Children>(pill).expect("buttons").to_vec();
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            world.get::<ViewerUiButton>(children[0]),
+            Some(ViewerUiButton::UndoArrangement)
+        ));
+        assert!(matches!(
+            world.get::<ViewerUiButton>(children[1]),
+            Some(ViewerUiButton::RedoArrangement)
+        ));
+
+        for (button, expected_icon) in [
+            (children[0], HudIcon::Undo.handle()),
+            (children[1], HudIcon::Redo.handle()),
+        ] {
+            let icon_children = world.get::<Children>(button).expect("icon child");
+            assert_eq!(icon_children.len(), 1);
+            let icon_entity = icon_children[0];
+            assert!(
+                world.get::<Text>(icon_entity).is_none(),
+                "edit buttons should not carry text labels"
+            );
+            let image = world.get::<ImageNode>(icon_entity).expect("svg icon image");
+            assert_eq!(image.image, expected_icon);
+        }
+    }
+
+    #[test]
+    fn edit_caps_enable_and_disable_with_history() {
+        let mut app = App::new();
+        app.insert_resource(EditControls {
+            can_undo: true,
+            can_redo: false,
+            request: None,
+        })
+        .add_systems(Update, update_edit_button_colors);
+        let root = app.world_mut().spawn(Node::default()).id();
+        app.world_mut()
+            .commands()
+            .entity(root)
+            .with_children(spawn_edit_pill);
+        app.update();
+
+        let mut query = app.world_mut().query::<(&ViewerUiButton, &CapButton)>();
+        for (button, cap) in query.iter(app.world()) {
+            match button {
+                ViewerUiButton::UndoArrangement => assert!(!cap.disabled),
+                ViewerUiButton::RedoArrangement => assert!(cap.disabled),
+                _ => {}
+            }
         }
     }
 }

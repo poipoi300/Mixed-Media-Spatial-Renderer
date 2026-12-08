@@ -12,6 +12,8 @@ spatial_theme = { path = "../spatial_theme" }
 serde_json.workspace = true
 # Ctrl+V in text boxes, for pasting URLs.
 arboard = { version = "3", default-features = false }
+# Rasterize embedded SVG HUD icons cleanly into anti-aliased GPU textures.
+resvg = { version = "0.45.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

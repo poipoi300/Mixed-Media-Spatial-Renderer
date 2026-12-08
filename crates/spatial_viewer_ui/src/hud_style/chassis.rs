@@ -56,9 +56,10 @@ pub struct GrilleRegion {
 pub struct Chassis {
     /// Theme surface.
     pub surface: ChassisSurface,
-    /// Corner that takes the surface's chamfer, for panels and the dock.
-    pub chamfer: Option<Corner>,
-    /// Draw the accent glow along the chamfer.
+    /// Corners (in [`Corner`] order) that take the surface's chamfer, for
+    /// panels and the dock.
+    pub chamfers: [bool; 4],
+    /// Draw the accent glow along chamfered corners.
     pub glow: bool,
     /// Optional speaker-grille perforation. A [`GrilleSlot`] child keeps it
     /// over its own laid-out rect.
@@ -67,6 +68,13 @@ pub struct Chassis {
     /// pill radius for chips. Clamped to the node like any radius.
     pub radius: Option<f32>,
 }
+
+const ALL_CORNERS: [Corner; 4] = [
+    Corner::TopLeft,
+    Corner::TopRight,
+    Corner::BottomRight,
+    Corner::BottomLeft,
+];
 
 impl Chassis {
     /// A floating panel with its chamfer and glow at the upper right.
@@ -103,7 +111,7 @@ impl Chassis {
     const fn chamfered(surface: ChassisSurface) -> Self {
         Self {
             surface,
-            chamfer: Some(Corner::TopRight),
+            chamfers: [false, true, false, false],
             glow: true,
             grille: None,
             radius: None,
@@ -113,7 +121,7 @@ impl Chassis {
     const fn plain(surface: ChassisSurface) -> Self {
         Self {
             surface,
-            chamfer: None,
+            chamfers: [false; 4],
             glow: false,
             grille: None,
             radius: None,
@@ -135,7 +143,19 @@ impl Chassis {
 
     /// The same chassis with its chamfer at `corner`, or none.
     pub fn with_chamfer(mut self, corner: Option<Corner>) -> Self {
-        self.chamfer = corner;
+        self.chamfers = [false; 4];
+        if let Some(corner) = corner {
+            self.chamfers[corner.index()] = true;
+        }
+        self
+    }
+
+    /// The same chassis with chamfers on each corner in `corners`.
+    pub fn with_chamfers(mut self, corners: &[Corner]) -> Self {
+        self.chamfers = [false; 4];
+        for &corner in corners {
+            self.chamfers[corner.index()] = true;
+        }
         self
     }
 
@@ -156,13 +176,15 @@ impl Chassis {
             ChassisSurface::Well | ChassisSurface::Raised => (shape.control_radius_px, 0.0),
             ChassisSurface::Floating => (shape.popover_radius_px, 0.0),
         };
-        let rounded = CornerShape::rounded(self.radius.unwrap_or(radius));
-        match self.chamfer {
-            Some(corner) if chamfer > 0.0 => {
-                rounded.with_chamfer(corner, chamfer, CHAMFER_SOFTEN_PX)
+        let mut outline = CornerShape::rounded(self.radius.unwrap_or(radius));
+        if chamfer > 0.0 {
+            for corner in ALL_CORNERS {
+                if self.chamfers[corner.index()] {
+                    outline = outline.with_chamfer(corner, chamfer, CHAMFER_SOFTEN_PX);
+                }
             }
-            _ => rounded,
         }
+        outline
     }
 }
 
@@ -284,8 +306,8 @@ pub struct ChassisUniform {
     pub glow_start: Vec4,
     /// Chamfer glow end color.
     pub glow_end: Vec4,
-    /// Glow corner index (negative: none), stroke width, halo blur and
-    /// halo opacity.
+    /// Glow corner bitmask (4-bit mask in [`Corner`] order, 0 = none),
+    /// stroke width, halo blur and halo opacity.
     pub glow: Vec4,
 }
 
@@ -394,9 +416,15 @@ fn surface_look(surface: ChassisSurface, theme: &Theme) -> SurfaceLook {
 pub fn chassis_uniform(chassis: &Chassis, theme: &Theme, node: NodeMetrics) -> ChassisUniform {
     let look = surface_look(chassis.surface, theme);
     let shape = chassis.shape(theme).fit(node.size);
-    let glow_corner = chassis
-        .chamfer
-        .filter(|corner| chassis.glow && shape.chamfers[corner.index()] > 0.0);
+    let mut glow_mask = 0u32;
+    if chassis.glow {
+        for corner in ALL_CORNERS {
+            let index = corner.index();
+            if chassis.chamfers[index] && shape.chamfers[index] > 0.0 {
+                glow_mask |= 1u32 << index;
+            }
+        }
+    }
     let grille = &theme.grille;
     let (grille_rect, edge_fade) = chassis.grille.map_or((Vec4::ZERO, 0.0), |region| {
         let rect = region.rect;
@@ -427,12 +455,7 @@ pub fn chassis_uniform(chassis: &Chassis, theme: &Theme, node: NodeMetrics) -> C
         grille_rim: srgb(grille.rim),
         glow_start: srgb(theme.shape.chamfer_glow_start),
         glow_end: srgb(theme.shape.chamfer_glow_end),
-        glow: Vec4::new(
-            glow_corner.map_or(-1.0, |corner| corner.index() as f32),
-            theme.border.chamfer_stroke_px,
-            6.0,
-            0.45,
-        ),
+        glow: Vec4::new(glow_mask as f32, theme.border.chamfer_stroke_px, 6.0, 0.45),
     }
 }
 
@@ -462,9 +485,26 @@ mod tests {
         );
         assert_eq!(uniform.chamfers.y, theme.shape.chamfer_px);
         assert_eq!(uniform.radii.x, theme.shape.corner_radius_px);
-        assert_eq!(uniform.glow.x, Corner::TopRight.index() as f32);
+        assert_eq!(uniform.glow.x, (1u32 << Corner::TopRight.index()) as f32);
         assert_eq!(uniform.shape.w, 2.0);
         assert_eq!(uniform.inset.w, theme.surface.grain_strength);
+    }
+
+    #[test]
+    fn multi_corner_chamfers_cut_and_glow_every_selected_corner() {
+        let theme = Theme::default();
+        let chassis = Chassis::panel().with_chamfers(&[Corner::TopRight, Corner::BottomLeft]);
+        let uniform = chassis_uniform(&chassis, &theme, NODE);
+        assert_eq!(uniform.chamfers.x, 0.0);
+        assert_eq!(uniform.chamfers.y, theme.shape.chamfer_px);
+        assert_eq!(uniform.chamfers.z, 0.0);
+        assert_eq!(uniform.chamfers.w, theme.shape.chamfer_px);
+        let expected_mask =
+            (1u32 << Corner::TopRight.index()) | (1u32 << Corner::BottomLeft.index());
+        assert_eq!(uniform.glow.x, expected_mask as f32);
+        let radius = chassis.shape(&theme).border_radius();
+        assert_eq!(radius.top_right, Val::Px(theme.shape.chamfer_px));
+        assert_eq!(radius.bottom_left, Val::Px(theme.shape.chamfer_px));
     }
 
     #[test]
@@ -472,7 +512,7 @@ mod tests {
         let theme = ThemeRegistry::get(CLASSIC_PRESET_ID).expect("classic preset");
         let uniform = chassis_uniform(&Chassis::panel(), &theme, NODE);
         assert_eq!(uniform.chamfers, Vec4::ZERO);
-        assert!(uniform.glow.x < 0.0);
+        assert_eq!(uniform.glow.x, 0.0);
         assert_eq!(uniform.grille.z, 0.0);
     }
 
@@ -554,7 +594,7 @@ mod tests {
         // The glow reads its cut from this uniform, so it follows the 15 px
         // outline rather than the theme's 22 px.
         assert_eq!(uniform.chamfers.y, 15.0);
-        assert_eq!(uniform.glow.x, Corner::TopRight.index() as f32);
+        assert_eq!(uniform.glow.x, (1u32 << Corner::TopRight.index()) as f32);
         let line = Chassis::panel()
             .shape(&theme)
             .chamfer_line(size, Corner::TopRight)

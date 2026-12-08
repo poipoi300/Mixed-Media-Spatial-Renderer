@@ -17,6 +17,7 @@ mod color;
 mod controls;
 mod dot_matrix;
 mod fonts;
+mod icons;
 mod interaction;
 mod label;
 mod material;
@@ -53,6 +54,7 @@ pub use dot_matrix::{
     MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
 pub use fonts::{HudFonts, TextRole, DOTO, GEIST, GEIST_MONO};
+pub use icons::HudIcon;
 pub use interaction::{sync_hud_interactions, HudInteraction};
 pub use label::{layout_engraved_labels, EngravedGlyph, EngravedLabel, LabelInk};
 pub use material::{
@@ -98,6 +100,7 @@ impl Plugin for HudStylePlugin {
         embedded_asset!(app, "shaders/cap_button.wgsl");
         embedded_asset!(app, "shaders/control.wgsl");
         fonts::add_embedded_fonts(app);
+        icons::add_embedded_icons(app);
         app.add_plugins(HudThemePlugin {
             user_theme_path: self.user_theme_path.clone(),
         })
