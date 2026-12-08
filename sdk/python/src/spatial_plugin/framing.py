@@ -347,7 +347,16 @@ def write_frame(writer: Any, kind: FrameKind, payload: bytes | bytearray | memor
 def write_json_rpc(writer: Any, message: RpcMessage | dict[str, Any]) -> None:
     """Encodes and writes a JSON-RPC 2.0 message frame."""
     body = message if isinstance(message, dict) else message.to_dict()
-    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    text = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    try:
+        payload = text.encode("utf-8")
+    except UnicodeEncodeError:
+        # UTF-16 combines paired surrogates and replaces unpaired ones.
+        payload = (
+            text.encode("utf-16", errors="surrogatepass")
+            .decode("utf-16", errors="replace")
+            .encode("utf-8")
+        )
     write_frame(writer, FrameKind.JSON_RPC, payload)
 
 

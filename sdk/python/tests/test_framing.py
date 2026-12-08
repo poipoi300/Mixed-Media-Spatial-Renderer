@@ -31,6 +31,19 @@ from spatial_plugin import (
 )
 
 
+def test_json_rpc_replaces_lone_surrogates_with_unicode_replacement() -> None:
+    wire = io.BytesIO()
+    write_json_rpc(
+        wire, RpcNotification(method="plugin.log", params={"message": "\ud800é\ud83d\ude80\udfff"})
+    )
+    wire.seek(0)
+    frame = read_frame(wire)
+    assert frame is not None
+    assert frame.decode_json_rpc() == RpcNotification(
+        method="plugin.log", params={"message": "�é🚀�"}
+    )
+
+
 def test_round_trips_interleaved_json_rpc_and_binary_attachments() -> None:
     wire = io.BytesIO()
     req = RpcRequest(id=42, method="layout.project", params={"limit": 100})
