@@ -62,7 +62,7 @@ mod unix {
     };
 
     use super::*;
-    use crate::client::{RemoteError, Row, Rows, Scope, Unavailable, Wire};
+    use crate::client::{RemoteError, RootPending, Row, Rows, Scope, Unavailable, Wire};
     use crate::store::{distinct_space, lock_cancellable, similarity, StoredItem, Vector};
     use crate::{panel, Runtime};
 
@@ -468,12 +468,14 @@ mod unix {
         let root = root.to_str().context("Indexed root is not UTF-8")?;
         let started = SystemTime::now();
         let mut failures = BTreeMap::new();
-        let mut previous_remaining = if runtime.config.device != "cpu" && wire.is_v2() {
-            wire.pending_files(root)?.unwrap_or(usize::MAX)
-        } else {
-            usize::MAX
-        };
+        let estimate = runtime.config.device != "cpu" && wire.is_v2();
+        let mut pending = wire.pending_files(root, estimate)?;
         let complete = loop {
+            let previous_remaining = match pending {
+                RootPending::Paused => break false,
+                RootPending::Remaining(count) => count,
+                RootPending::Unknown => usize::MAX,
+            };
             scope.check()?;
             let start = Instant::now();
             let step = runtime.daemon.inference(
@@ -497,7 +499,7 @@ mod unix {
             if step.indexed == 0 && step.remaining >= previous_remaining {
                 break false;
             }
-            previous_remaining = step.remaining;
+            pending = RootPending::Remaining(step.remaining);
         };
         scope.check()?;
         let mut rows = wire.vectors(root)?;

@@ -684,6 +684,8 @@ impl Pipeline {
     }
 
     fn poll_probe(&mut self) {
+        self.unapproved_probes
+            .retain(|id| self.catalog.item(*id).is_some());
         if let Some(probe) = &self.probe {
             match probe.rx.try_recv() {
                 Ok((facets, reprs)) => {
@@ -2255,6 +2257,34 @@ mod tests {
             pipeline.catalog.item(id).unwrap().facets().get("std.width"),
             Some(&FacetValue::Int(2))
         );
+    }
+
+    #[test]
+    fn removed_items_do_not_keep_unapproved_probe_entries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let external = scratch.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        let image = external.join("picture.png");
+        std::fs::write(&image, b"image").unwrap();
+        let supervisor = Supervisor::start(&scratch.path().join("state"), None, &[]).unwrap();
+        let request = ProjectionRequest::new(8)
+            .with_url_catalogs(vec![UrlCatalog::new("https://example.test")]);
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            request,
+            Identities::default(),
+        );
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let source = core_builtin::source_item(&image, &BTreeSet::new()).unwrap();
+        let key = source.item_key.clone();
+        let id = pipeline.catalog.upsert(&origin, source);
+        pipeline.poll_probe();
+        assert!(pipeline.unapproved_probes.contains(&id));
+        pipeline.catalog.remove(&origin, &key);
+        pipeline.poll_probe();
+        assert!(!pipeline.unapproved_probes.contains(&id));
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub use theme::{
 };
 
 use reqwest::blocking::{Client, Response};
+use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
@@ -663,6 +664,27 @@ pub struct ViewportRequest {
     pub effective_budget_bytes: u64,
 }
 
+/// A POST failure that preserves whether a viewport report can be retried.
+#[derive(Debug)]
+pub struct PostError {
+    message: String,
+    retryable: bool,
+}
+
+impl PostError {
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+}
+
+impl std::fmt::Display for PostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PostError {}
+
 impl SpatialApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
@@ -812,7 +834,13 @@ impl SpatialApiClient {
 
     /// Reports the viewer's camera and GPU yield state to a session server.
     pub fn viewport(&self, request: &ViewportRequest) -> Result<(), String> {
-        let response = self.post("/viewport", request, READ_TIMEOUT)?;
+        self.viewport_with_error(request)
+            .map_err(|error| error.message)
+    }
+
+    /// Reports a viewport update and preserves whether the request can be retried.
+    pub fn viewport_with_error(&self, request: &ViewportRequest) -> Result<(), PostError> {
+        let response = self.post_with_error("/viewport", request, READ_TIMEOUT)?;
         // Drain any optional 2xx response body so keep-alive connections stay reusable.
         let _ = response.bytes();
         Ok(())
@@ -1097,6 +1125,16 @@ impl SpatialApiClient {
         body: &impl Serialize,
         timeout: Duration,
     ) -> Result<Response, String> {
+        self.post_with_error(path, body, timeout)
+            .map_err(|error| error.message)
+    }
+
+    fn post_with_error(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<Response, PostError> {
         let response = self
             .apply_auth(
                 self.client
@@ -1105,13 +1143,17 @@ impl SpatialApiClient {
                     .json(body),
             )
             .send()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PostError {
+                retryable: error.is_timeout() || error.is_request(),
+                message: error.to_string(),
+            })?;
         let status = response.status();
         if !status.is_success() {
-            let message = response.text().unwrap_or_default();
-            return Err(match server_message(&message) {
-                Some(message) => message,
-                None => format!("{status}"),
+            let body = response.text().unwrap_or_default();
+            let message = server_message(&body).unwrap_or_else(|| status.to_string());
+            return Err(PostError {
+                retryable: status == StatusCode::SERVICE_UNAVAILABLE && message == "session_busy",
+                message,
             });
         }
         Ok(response)

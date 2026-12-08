@@ -150,20 +150,35 @@ struct GpuStatus {
 }
 
 impl GpuStatus {
+    fn gpu_blocker(&self) -> Option<&'static str> {
+        if !self.supports_gpu {
+            return Some("media-index backend does not support GPU inference");
+        }
+        if !self.active_leases.is_empty() {
+            return Some("media-index GPU is reserved by another client");
+        }
+        None
+    }
+
     fn admits_auto(&self) -> bool {
         let model_mib = if self.gpu_resident {
             0
         } else {
             self.peak_vram_mib
         };
-        self.supports_gpu
-            && self.active_leases.is_empty()
+        self.gpu_blocker().is_none()
             && self.driver_vram_free_bytes.is_some_and(|free| {
                 free >= model_mib
                     .saturating_add(DAEMON_GPU_HEADROOM_MIB)
                     .saturating_mul(MIB)
             })
     }
+}
+
+pub(crate) enum RootPending {
+    Paused,
+    Remaining(usize),
+    Unknown,
 }
 
 pub(crate) struct Daemon {
@@ -295,25 +310,31 @@ impl Daemon {
         if !may_infer || self.config.device == "cpu" {
             return call(wire, "cpu");
         }
+        let auto = self.config.device == "auto";
         let status = wire.gpu_status()?;
-        if self.config.device == "auto" && !status.as_ref().is_some_and(GpuStatus::admits_auto) {
+        if let Some(blocker) = status.as_ref().and_then(GpuStatus::gpu_blocker) {
+            ensure!(auto, "{blocker}");
             return call(wire, "cpu");
-        }
-        if let Some(status) = status {
-            ensure!(
-                status.supports_gpu,
-                "media-index backend does not support GPU inference"
-            );
-            ensure!(
-                status.active_leases.is_empty(),
-                "media-index GPU is reserved by another client"
-            );
         }
         let gpu = self
             .gpu
             .begin(wire.scope, ctx, jobs, self.config.yield_timeout)?;
-        let result = call(wire, "gpu");
-        if self.config.device == "auto"
+        // Viewers may still hold their textures in the first VRAM sample.
+        let status = if auto && status.as_ref().is_some_and(|status| !status.admits_auto()) {
+            wire.gpu_status()?
+        } else {
+            status
+        };
+        let device = match (auto, status) {
+            (true, None) => "auto",
+            (true, Some(status)) if !status.admits_auto() => {
+                drop(gpu);
+                return call(wire, "cpu");
+            }
+            _ => "gpu",
+        };
+        let result = call(wire, device);
+        if auto
             && result.as_ref().is_err_and(|error| {
                 error.downcast_ref::<RemoteError>().is_some_and(|error| {
                     matches!(
@@ -604,17 +625,18 @@ impl Wire<'_, '_> {
         }
     }
 
-    pub fn pending_files(&mut self, root: &str) -> Result<Option<usize>> {
+    pub fn pending_files(&mut self, root: &str, estimate: bool) -> Result<RootPending> {
         let status = self.request(json!({"cmd": "status"}))?;
         let value: Value = status.decode()?;
         if value["indexing"]["state"] == "paused" {
-            return Ok(Some(0));
+            return Ok(RootPending::Paused);
         }
-        if !value["backend"]["default_layout_space_id"]
-            .as_str()
-            .is_some_and(|id| id.ends_with(":mean"))
+        if !estimate
+            || !value["backend"]["default_layout_space_id"]
+                .as_str()
+                .is_some_and(|id| id.ends_with(":mean"))
         {
-            return Ok(None);
+            return Ok(RootPending::Unknown);
         }
         #[derive(Deserialize)]
         struct Estimate {
@@ -622,13 +644,15 @@ impl Wire<'_, '_> {
         }
         let header = self.request(json!({"cmd": "estimate", "roots": [root]}))?;
         match header.status() {
-            Ok(_) => Ok(Some(header.decode::<Estimate>()?.pending_files)),
+            Ok(_) => Ok(RootPending::Remaining(
+                header.decode::<Estimate>()?.pending_files,
+            )),
             Err(error)
                 if error
                     .downcast_ref::<RemoteError>()
                     .is_some_and(|error| error.code == "unknown_command") =>
             {
-                Ok(None)
+                Ok(RootPending::Unknown)
             }
             Err(error) => Err(error),
         }

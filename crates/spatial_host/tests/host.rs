@@ -470,15 +470,17 @@ fn full_frame(api: &SpatialApiClient, request: &ProjectionRequest, count: usize)
 mod live_plugin {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
     use spatial_api::{
-        ActionExecuteRequest, ActionJobStatus, PluginStatus, TypedEffect, CAPABILITY_POINT_KEYS,
+        ActionExecuteRequest, ActionJobStatus, PluginStatus, TypedEffect,
+        CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_POINT_KEYS,
     };
     use spatial_host::catalog::approved_path;
+    use spatial_host::session::{Sessions, Stream};
     use spatial_host::supervisor::{CallOptions, ReadGrant, Supervisor};
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
@@ -659,6 +661,17 @@ mod live_plugin {
                             }),
                         );
                     }
+                }
+                "test.request_yield" => {
+                    notification(
+                        &mut socket,
+                        PLUGIN_ACTIVITY,
+                        json!({
+                            "busy_local_gpu": true, "local_gpu_shared": true,
+                            "yield_request": request.params["seq"],
+                        }),
+                    );
+                    reply(&mut socket, &request, Value::Null);
                 }
                 PLUGIN_HEALTH => reply(&mut socket, &request, json!({"ok":true})),
                 SOURCE_INGEST => {
@@ -1406,6 +1419,122 @@ role = "primary"
         assert!(filtered && refilled);
     }
 
+    fn yield_fixture(scratch: &Path) -> (Sessions, Supervisor, std::path::PathBuf) {
+        let state = scratch.join("state");
+        let plugins = scratch.join("plugins");
+        manifest(
+            &plugins,
+            "yield-check",
+            "[[layouts]]\nid = \"test\"\nlabel = \"Test\"",
+        );
+        executable(&plugins, "yield-check");
+        let supervisor = Supervisor::start(&state, Some(&plugins), &[]).unwrap();
+        let sessions = Sessions::new(supervisor.clone(), scratch.join("cache"));
+        let plugin = spatial_plugin_protocol::CanonicalPluginId::builtin("yield-check").unwrap();
+        let ack = state.join("plugins").join(plugin.short_hash()).join("ack");
+        (sessions, supervisor, ack)
+    }
+
+    fn request_yield(supervisor: &Supervisor, seq: u64) {
+        let timeout = Duration::from_secs(3);
+        supervisor
+            .call(
+                "builtin:yield-check",
+                "test.request_yield",
+                &json!({"seq": seq}),
+                timeout,
+            )
+            .unwrap()
+            .wait::<Value>(timeout)
+            .unwrap();
+    }
+
+    fn next_stream_event(stream: &mut BufReader<Stream>) -> Value {
+        let mut line = String::new();
+        assert!(stream.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn read_activity(stream: &mut BufReader<Stream>) {
+        loop {
+            let event = next_stream_event(stream);
+            assert_ne!(event["kind"], "heartbeat", "activity was never sent");
+            if event["kind"] == "activity" {
+                break;
+            }
+        }
+    }
+
+    fn wait_for_yield_ack(ack: &Path, seq: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(ack)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            != Some(seq)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not receive acknowledgement {seq}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn activity_only_clients_do_not_hold_yield_open() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (sessions, supervisor, ack) = yield_fixture(scratch.path());
+        let request = projection().with_client_capabilities(vec![
+            CAPABILITY_PANEL_V2.into(),
+            CAPABILITY_ACTIVITY_EVENTS.into(),
+        ]);
+        let mut stream = BufReader::new(sessions.stream(request).unwrap());
+        assert_eq!(next_stream_event(&mut stream)["kind"], "snapshot");
+        request_yield(&supervisor, 42);
+        read_activity(&mut stream);
+        wait_for_yield_ack(&ack, 42);
+    }
+
+    #[test]
+    fn reattaching_without_yield_ack_releases_an_in_flight_wait() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (sessions, supervisor, ack) = yield_fixture(scratch.path());
+        let request = projection().with_client_capabilities(vec![
+            CAPABILITY_PANEL_V2.into(),
+            CAPABILITY_GPU_YIELD_ACK.into(),
+        ]);
+        let mut stream = BufReader::new(sessions.stream(request).unwrap());
+        let frame = next_stream_event(&mut stream);
+        request_yield(&supervisor, 42);
+        read_activity(&mut stream);
+        assert!(!ack.exists());
+        let request = projection().with_session(
+            frame["session_id"].as_str().unwrap(),
+            frame["stream_epoch"].as_u64().unwrap(),
+        );
+        let mut reattached = BufReader::new(sessions.stream(request).unwrap());
+        assert_eq!(next_stream_event(&mut reattached)["kind"], "snapshot");
+        wait_for_yield_ack(&ack, 42);
+        request_yield(&supervisor, 43);
+        wait_for_yield_ack(&ack, 43);
+    }
+
+    #[test]
+    fn clients_without_activity_or_yield_ack_do_not_receive_activity() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (sessions, supervisor, _) = yield_fixture(scratch.path());
+        let mut stream = BufReader::new(sessions.stream(projection()).unwrap());
+        assert_eq!(next_stream_event(&mut stream)["kind"], "snapshot");
+        request_yield(&supervisor, 42);
+        loop {
+            let event = next_stream_event(&mut stream);
+            assert_ne!(event["kind"], "activity");
+            if event["kind"] == "heartbeat" {
+                break;
+            }
+        }
+    }
+
     #[test]
     fn yield_sequences_increase_across_reattach_and_a_second_viewer() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1464,21 +1593,14 @@ role = "primary"
                 })
                 .unwrap();
             let (id, epoch, seq) = activity.unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while fs::read_to_string(&ack_path)
-                .ok()
-                .and_then(|text| text.parse::<u64>().ok())
-                != Some(seq)
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "worker did not receive acknowledgement {seq}"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_yield_ack(&ack_path, seq);
             (id, epoch, seq)
         };
-        let request = projection();
+        let request = projection().with_client_capabilities(vec![
+            CAPABILITY_PANEL_V2.into(),
+            CAPABILITY_ACTIVITY_EVENTS.into(),
+            CAPABILITY_GPU_YIELD_ACK.into(),
+        ]);
         let first = capture(&request);
         let reattached = capture(&request.clone().with_session(&first.0, first.1));
         let second = capture(&request);
@@ -1510,13 +1632,19 @@ id = "editor"
         executable(&plugins, "alpha");
         executable(&plugins, "beta");
         let harness = Harness::new(&state, Some(&plugins));
-        let request = projection().with_controls(
-            ControlValues::from([(
-                LAYOUT.into(),
-                spatial_api::ControlValue::Text("alpha::editor".into()),
-            )]),
-            None,
-        );
+        let request = projection()
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_ACTIVITY_EVENTS.into(),
+                CAPABILITY_GPU_YIELD_ACK.into(),
+            ])
+            .with_controls(
+                ControlValues::from([(
+                    LAYOUT.into(),
+                    spatial_api::ControlValue::Text("alpha::editor".into()),
+                )]),
+                None,
+            );
         let mut frame = None;
         let mut phase = 0;
         let mut acknowledged = false;

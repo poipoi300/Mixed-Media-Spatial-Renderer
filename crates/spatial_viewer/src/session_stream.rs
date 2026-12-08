@@ -1423,13 +1423,12 @@ impl ViewportSender {
                         slot.generation,
                     )
                 };
-                if let Err(error) = client.viewport(&request) {
-                    if error == "session_busy"
-                        || (request.rejection_ack != 0 && !is_session_expired_error(&error))
-                    {
+                if let Err(error) = client.viewport_with_error(&request) {
+                    if error.is_retryable() {
                         std::thread::sleep(Duration::from_millis(250));
                         let mut slot = slot.lock().unwrap();
-                        if slot.generation == generation && slot.request.is_none() {
+                        if !slot.stopped && slot.generation == generation && slot.request.is_none()
+                        {
                             slot.request = Some(request);
                         }
                     } else {

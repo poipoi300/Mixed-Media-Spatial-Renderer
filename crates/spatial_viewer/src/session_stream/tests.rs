@@ -1392,6 +1392,59 @@ fn session_expired_answers_are_recognized() {
 }
 
 #[test]
+fn viewport_retries_busy_and_transport_errors_but_drops_client_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let (observed, requests) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for response in [
+            Some(("400 Bad Request", r#"{"error":"bad viewport"}"#)),
+            Some(("503 Service Unavailable", r#"{"error":"session_busy"}"#)),
+            None,
+            Some(("204 No Content", "")),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (route, body) = read_request(&mut socket);
+            assert!(route.starts_with("POST /viewport"));
+            let request: ViewportRequest = serde_json::from_slice(&body).unwrap();
+            let _ = observed.send(request.rejection_ack);
+            if let Some((status, body)) = response {
+                reply(&mut socket, status, body);
+            }
+        }
+    });
+    let sender = ViewportSender::start(client);
+    let mut request = ViewportRequest {
+        session_id: "test".into(),
+        stream_epoch: 1,
+        coord_revision: 1,
+        position_cube: [0.0; 3],
+        forward: [0.0, 0.0, 1.0],
+        speed: 0.0,
+        active: true,
+        request_around_camera: false,
+        nearest_point_key: None,
+        yield_ack_seq: 0,
+        rejection_ack: 1,
+        yielded: false,
+        effective_budget_bytes: 0,
+    };
+    sender.send(request.clone());
+    assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    assert_eq!(
+        requests.recv_timeout(Duration::from_millis(600)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+
+    request.rejection_ack = 0;
+    sender.send(request);
+    for _ in 0..3 {
+        assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn an_expired_session_on_a_control_post_reopens_with_the_values_sent() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));

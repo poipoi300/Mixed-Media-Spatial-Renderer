@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use spatial_api::{
-    ProjectionRequest, SubmitRejection, ViewportRequest, CAPABILITY_PANEL_V2,
-    CAPABILITY_SESSION_SETTLEMENT,
+    ProjectionRequest, SubmitRejection, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT,
 };
 use spatial_plugin_protocol::{ItemKey, PluginActivityNotice, RepresentationAccess};
 
@@ -292,11 +292,13 @@ impl Sessions {
                     }
                     found = Some(value);
                 }
-                Err(RecvTimeoutError::Timeout) => return Err(SessionBusy(id).into()),
+                Err(RecvTimeoutError::Timeout) if session.is_some() => {
+                    return Err(SessionBusy(id).into());
+                }
                 Err(RecvTimeoutError::Disconnected) if session.is_some() => {
                     return Err(SessionExpired(id).into());
                 }
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+                Ok(None) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
             }
         }
         Ok(found)
@@ -360,6 +362,8 @@ struct Worker {
     activities: BTreeMap<String, (u64, PluginActivityNotice)>,
     activity_seq: u64,
     activity_dirty: bool,
+    activity_events: bool,
+    gpu_yield_ack: bool,
     publication: Publication,
     submit_replies: BTreeMap<u64, Result<Option<Value>, String>>,
     settlement: bool,
@@ -416,6 +420,8 @@ impl WorkerStart {
         let events = supervisor.subscribe(session)?;
         let now = Instant::now();
         let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
+        let activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
+        let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
         let mut worker = Worker {
             pipeline: Pipeline::new(supervisor, session, cache, request, identities),
             stream: StreamState::new(id),
@@ -424,6 +430,8 @@ impl WorkerStart {
             activities: BTreeMap::new(),
             activity_seq: 0,
             activity_dirty: false,
+            activity_events,
+            gpu_yield_ack,
             publication: Publication::new(now),
             submit_replies: BTreeMap::new(),
             settlement,
@@ -488,7 +496,7 @@ impl Worker {
         self.target = Some(target);
         self.pipeline
             .supervisor
-            .viewer_presence(self.pipeline.session_id(), true);
+            .viewer_presence(self.pipeline.session_id(), self.gpu_yield_ack);
     }
 
     fn detach(&mut self) {
@@ -508,6 +516,8 @@ impl Worker {
                 }
                 self.stream.resync(request.stream_epoch);
                 self.settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
+                self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
+                self.gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
                 self.attach(target);
                 self.covers.clear();
                 self.activity_dirty = !self.activities.is_empty();
@@ -679,6 +689,9 @@ impl Worker {
     }
 
     fn publish_activity(&mut self) {
+        if !self.activity_events && !self.gpu_yield_ack {
+            return;
+        }
         self.activity_seq = self.pipeline.supervisor.id();
         let seq = self.activity_seq;
         let plus: Vec<_> = self
@@ -697,22 +710,24 @@ impl Worker {
             .activities
             .values()
             .find_map(|(_, notice)| notice.message.as_deref());
-        self.covers.push_back((
-            seq,
-            plus.iter()
-                .map(|(id, (generation, notice))| {
-                    (
-                        (*id).clone(),
-                        YieldCover {
-                            generation: *generation,
-                            request: notice.yield_request.unwrap_or(seq),
-                        },
-                    )
-                })
-                .collect(),
-        ));
-        if self.covers.len() > 128 {
-            self.covers.pop_front();
+        if self.gpu_yield_ack {
+            self.covers.push_back((
+                seq,
+                plus.iter()
+                    .map(|(id, (generation, notice))| {
+                        (
+                            (*id).clone(),
+                            YieldCover {
+                                generation: *generation,
+                                request: notice.yield_request.unwrap_or(seq),
+                            },
+                        )
+                    })
+                    .collect(),
+            ));
+            if self.covers.len() > 128 {
+                self.covers.pop_front();
+            }
         }
         self.send(json!({
             "kind": "activity", "session_id": self.stream.id, "stream_epoch": self.stream.epoch,
@@ -1095,6 +1110,52 @@ pub fn line(value: &Value) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unscoped_lookup_uses_responding_sessions_and_rejects_conflicts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
+        let (busy, _commands) = mpsc::channel();
+        let (ready, ready_commands) = mpsc::channel();
+        sessions.manager.sessions.lock().unwrap().extend([
+            ("busy".into(), SessionHandle { tx: busy }),
+            ("ready".into(), SessionHandle { tx: ready }),
+        ]);
+        let reply_once = |commands: Receiver<Command>, path: &str| {
+            let path = path.to_owned();
+            thread::spawn(move || {
+                let Command::Media(_, _, reply) = commands.recv().unwrap() else {
+                    panic!("expected media lookup");
+                };
+                reply.send(Some(MediaTarget::File(path))).unwrap();
+            })
+        };
+        let responder = reply_once(ready_commands, "/one");
+        assert_eq!(
+            sessions.media(None, "media".into(), None).unwrap(),
+            Some(MediaTarget::File("/one".into()))
+        );
+        responder.join().unwrap();
+
+        let mut responders = Vec::new();
+        {
+            let mut handles = sessions.manager.sessions.lock().unwrap();
+            for path in ["/one", "/two"] {
+                let (tx, commands) = mpsc::channel();
+                handles.insert(path.into(), SessionHandle { tx });
+                responders.push(reply_once(commands, path));
+            }
+        }
+        let error = sessions.media(None, "media".into(), None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Catalog target belongs to multiple sessions"
+        );
+        for responder in responders {
+            responder.join().unwrap();
+        }
+    }
 
     #[test]
     fn a_retried_submit_replays_its_validation_failure() {

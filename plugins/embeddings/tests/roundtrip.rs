@@ -500,6 +500,7 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
         let picture = picture.to_str().unwrap().to_owned();
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
             "index_folders" => ndjson(json!({"state": "idle", "indexed": 2, "remaining": 0})),
             "vectors" => indexed(vec![
                 (
@@ -805,6 +806,151 @@ fn gpu_status(supports_gpu: bool) -> MockResponse {
         "driver_vram_free_bytes": 8_u64 * 1024 * 1024 * 1024,
         "peak_vram_mib": 1024, "active_leases": []
     }, "backend": {"default_layout_space_id": "mock:mean"}}))
+}
+
+fn auto_gpu_after_yield(free_after_yield: Option<u64>, expected_device: &str) {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "poster.png", b"a");
+    let yielded = Arc::new(AtomicBool::new(false));
+    let daemon = Mock::start(&socket, {
+        let yielded = Arc::clone(&yielded);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => {
+                let Some(free) = free_after_yield else {
+                    return ndjson(json!({}));
+                };
+                let (mut status, bytes) = gpu_status(true);
+                status["gpu"]["driver_vram_free_bytes"] =
+                    json!(if yielded.load(Ordering::Acquire) {
+                        free
+                    } else {
+                        0
+                    });
+                (status, bytes)
+            }
+            "embed_paths" => ephemeral(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "yield_timeout_ms": 2000}));
+    session.enrich_async(
+        3,
+        &[item(
+            1,
+            &path,
+            false,
+            RepresentationRole::Poster,
+            "image/png",
+        )],
+        json!({}),
+    );
+    let activity = session.activity();
+    assert!(activity.busy_local_gpu && activity.local_gpu_shared);
+    assert_eq!(daemon.calls("status").len(), 1);
+    assert!(daemon.calls("embed_paths").is_empty());
+    yielded.store(true, Ordering::Release);
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": activity.yield_request.unwrap()}),
+    );
+    assert_eq!(
+        session.result::<EnrichBatchResult>(3).results[0].state,
+        Some(EnricherItemState::Done)
+    );
+    assert_eq!(
+        daemon.calls("status").len(),
+        if free_after_yield.is_some() { 2 } else { 1 }
+    );
+    let embeds = daemon.calls("embed_paths");
+    assert_eq!(embeds.len(), 1);
+    assert_eq!(embeds[0].body["device"], expected_device);
+    assert_eq!(session.activity(), PluginActivityNotice::default());
+    session.finish();
+}
+
+#[test]
+fn auto_rechecks_low_vram_after_the_viewer_yields() {
+    auto_gpu_after_yield(Some(8 * 1024 * 1024 * 1024), "gpu");
+}
+
+#[test]
+fn auto_releases_yield_and_uses_cpu_when_vram_stays_low() {
+    auto_gpu_after_yield(Some(0), "cpu");
+}
+
+#[test]
+fn auto_without_gpu_telemetry_still_yields_and_lets_the_daemon_choose() {
+    auto_gpu_after_yield(None, "auto");
+}
+
+#[test]
+fn auto_respects_an_external_gpu_lease_without_requesting_yield() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "poster.png", b"a");
+    let daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "status" => {
+            let (mut status, bytes) = gpu_status(true);
+            status["gpu"]["active_leases"] = json!([{"lease_id": "external"}]);
+            (status, bytes)
+        }
+        "embed_paths" => ephemeral(&request),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto"}));
+    let input = item(1, &path, false, RepresentationRole::Poster, "image/png");
+    assert_eq!(
+        session.enrich(3, &[input], json!({})).results[0].state,
+        Some(EnricherItemState::Done)
+    );
+    assert_eq!(daemon.calls("embed_paths")[0].body["device"], "cpu");
+    session.finish();
+}
+
+#[test]
+fn a_paused_daemon_serves_indexed_vectors_without_queuing_index_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let ready = file(folder.path(), "ready.png", b"a");
+    let missing = file(folder.path(), "missing.png", b"b");
+    let daemon = Mock::start(&socket, {
+        let ready = ready.to_str().unwrap().to_owned();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing": {"state": "paused"}})),
+            "index_folders" => ndjson(json!({"state": "paused", "indexed": 0, "remaining": 1})),
+            "vectors" => indexed(vec![(
+                ready.clone(),
+                "image",
+                "visual",
+                None,
+                Some([1.0, 0.0, 0.0, 0.0]),
+            )]),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let items = [
+        item(1, &ready, true, RepresentationRole::Primary, "image/png"),
+        item(2, &missing, true, RepresentationRole::Primary, "image/png"),
+    ];
+    for device in ["auto", "cpu"] {
+        let mut session = Session::start();
+        session.configure(&socket, json!({"device": device, "roots": folder.path()}));
+        let result = session.enrich(3, &items, json!({}));
+        assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
+        assert_eq!(result.results[1].state, Some(EnricherItemState::Pending));
+        assert!(
+            daemon.calls("index_folders").is_empty(),
+            "{device} queued paused work"
+        );
+        session.finish();
+    }
+    assert!(daemon.calls("estimate").is_empty());
 }
 
 #[test]
