@@ -70,6 +70,10 @@ pub(crate) enum BillboardMenuCommand {
     RevealInFileBrowser,
     OpenInDefaultApp,
     CopyPath,
+    Download,
+    RevealDownload,
+    CopySourceAddress,
+    OpenLinkedPage,
     /// A row of what the host's plugins offer.
     Action(ItemActionCommand),
     Folder(FolderCommand),
@@ -140,15 +144,16 @@ pub(crate) struct BillboardMenuMedia<'w> {
     proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
 }
 
-/// The point named `key` in `projection`.
+/// Finds the point for a menu target, including finite catalogs without keys.
 fn find_point<'a>(
     projection: &'a spatial_api::ProjectionPage,
-    key: &str,
+    image_id: usize,
+    key: Option<&str>,
 ) -> Option<&'a ProjectionPoint> {
     projection
         .points
         .iter()
-        .find(|point| point.point_key.as_deref() == Some(key))
+        .find(|point| point.image_id == image_id && point.point_key.as_deref() == key)
 }
 
 /// Opens the menu of what is under a right-click: a folder, as a left press
@@ -270,10 +275,11 @@ pub(crate) fn open_billboard_menu(
             .probes
             .request(&billboard.settings_key, Path::new(&*path));
     }
-    let point = billboard
-        .point_key
-        .as_deref()
-        .and_then(|key| find_point(&scene.projection, key));
+    let point = find_point(
+        &scene.projection,
+        billboard.image_id,
+        billboard.point_key.as_deref(),
+    );
     if let Some(key) = billboard.point_key.as_deref() {
         let wake = media.proxy.as_ref().map(|proxy| (***proxy).clone());
         media.actions.fetch_live(&scene.client, key, wake);
@@ -366,9 +372,7 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     }
-    let point = point_key
-        .as_deref()
-        .and_then(|key| find_point(&scene.projection, key));
+    let point = find_point(&scene.projection, *image_id, point_key.as_deref());
     menu.update(billboard_menu_model(
         *image_id,
         path,
@@ -414,6 +418,12 @@ fn billboard_menu_model(
     if let Some(detail) = point.and_then(|point| point.score_detail.as_deref()) {
         model.title = format!("{} · {detail}", model.title);
     }
+    if let Some(section) = point
+        .and_then(|point| point.web.as_ref())
+        .and_then(|web| actions.legacy_web_section(settings_key, web))
+    {
+        model.sections.push(section);
+    }
     model.sections.extend(actions.sections_for(
         ActionTargetScope::SingleBillboard,
         point,
@@ -456,6 +466,7 @@ pub(crate) fn apply_billboard_menu_commands(
             image_id,
             path,
             settings_key,
+            point_key,
             ..
         }) = target.0.as_ref()
         else {
@@ -519,6 +530,16 @@ pub(crate) fn apply_billboard_menu_commands(
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
+            BillboardMenuCommand::Download
+            | BillboardMenuCommand::RevealDownload
+            | BillboardMenuCommand::CopySourceAddress
+            | BillboardMenuCommand::OpenLinkedPage => item_actions.handle_legacy_web(
+                command,
+                *image_id,
+                point_key.as_deref(),
+                settings_key,
+                &mut clipboard,
+            ),
             // Handled before a billboard target was required.
             BillboardMenuCommand::Folder(_) | BillboardMenuCommand::Action(_) => {}
         }
@@ -1044,6 +1065,56 @@ impl ClipboardHandle {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_web_point_without_a_key_has_the_legacy_menu_when_item_actions_are_absent() {
+        let mut projection =
+            crate::catalog_load::tests::test_snapshot(&[(1, [0.0; 3])], true).projection;
+        let point = &mut projection.points[0];
+        point.point_key = None;
+        point.web = Some(spatial_api::WebMedia {
+            source_url: "https://example.test/video".into(),
+            streamed: true,
+            links_to: Some("https://example.test/gallery".into()),
+        });
+        let image_id = point.image_id;
+        let path = Arc::<str>::from(point.path.as_str());
+        let point = find_point(&projection, image_id, None);
+        for supported in [false, true] {
+            let model = billboard_menu_model(
+                image_id,
+                &path,
+                &path,
+                false,
+                &MediaProbes::default(),
+                &MediaSettings::in_memory(),
+                &ItemActions::new(supported),
+                point,
+                &[],
+            );
+            let web = model
+                .sections
+                .iter()
+                .find(|section| section.heading.as_deref() == Some("Web"));
+            if supported {
+                assert!(web.is_none());
+                continue;
+            }
+            let items = &web.unwrap().items;
+            for (wanted, expected) in [
+                ("Download video", BillboardMenuCommand::Download),
+                (
+                    "Copy source address",
+                    BillboardMenuCommand::CopySourceAddress,
+                ),
+                ("Open linked page", BillboardMenuCommand::OpenLinkedPage),
+            ] {
+                assert!(items.iter().any(|item| matches!(item,
+                    ContextMenuItem::Action { label, command } if label == wanted && command == &expected
+                )));
+            }
+        }
+    }
+
     use std::sync::Arc;
 
     use super::*;

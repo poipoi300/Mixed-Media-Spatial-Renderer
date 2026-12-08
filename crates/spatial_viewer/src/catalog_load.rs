@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
-use spatial_api::{CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, SourceEntry};
+use spatial_api::{
+    CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, ProjectionRequest, SourceEntry,
+};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
@@ -140,6 +142,23 @@ impl PreparedProjection {
             },
             input,
         )
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct DynamicSources(pub bool);
+
+fn with_catalog_sources(
+    request: ProjectionRequest,
+    sources: &[SourceEntry],
+    dynamic: bool,
+) -> ProjectionRequest {
+    if dynamic {
+        request.with_sources(sources.to_vec())
+    } else {
+        request
+            .with_roots(local_roots(sources))
+            .with_url_catalogs(legacy_url_catalogs(sources))
     }
 }
 
@@ -475,6 +494,7 @@ pub(crate) fn handle_start_menu_requests(
     mut start_menu: ResMut<StartMenuState>,
     mut pause_menu: ResMut<PauseMenuState>,
     scene: Res<ExplorerScene>,
+    dynamic_sources: Option<Res<DynamicSources>>,
     controls: Res<ControlPanelState>,
     mut folder_view: ResMut<FolderViewState>,
     mut folder_pick_task: ResMut<FolderPickTask>,
@@ -548,10 +568,10 @@ pub(crate) fn handle_start_menu_requests(
     // so reloading a catalog keeps the view the user set up; unapplied
     // edits stay drafts.
     let submitted_values = controls.submitted_values();
-    let mut request = scene
-        .projection_request()
-        .with_sources(start_menu.sources.clone())
-        .with_controls(submitted_values.clone(), None);
+    let dynamic = dynamic_sources.as_deref().is_some_and(|support| support.0);
+    let mut request =
+        with_catalog_sources(scene.projection_request(), &start_menu.sources, dynamic)
+            .with_controls(submitted_values.clone(), None);
     request.force_reload = !automatic;
     if let Some(session) = session.as_deref_mut() {
         session.start(client, request, proxy.map(|proxy| (**proxy).clone()));
@@ -744,6 +764,11 @@ pub(crate) fn poll_catalog_load_task(
     };
     match result {
         Ok(mut loaded) => {
+            if !catalog_load_task.catalog && !catalog_load_task.first_snapshot {
+                // A capability-only delta can land without replacing a pending
+                // folder layout. Keep its point bits and their shared table.
+                preserve_capabilities(&mut loaded.projection, &scene.projection);
+            }
             // An image may have been moved, or a folder made, opened or
             // closed, while the snapshot was being laid out; only then is it
             // laid out again, here.
@@ -954,6 +979,18 @@ pub(crate) fn stabilize_streamed_point(
 /// Tears down the current projection scene (markers, billboards, gizmo) and
 /// rebuilds it for `projection`, updating navigation, loading, and camera
 /// state to match. Shared by catalog reloads and dimension changes.
+fn preserve_capabilities(relayout: &mut ProjectionPage, current: &ProjectionPage) {
+    // Only a delta that preserves point membership and order can leave a
+    // relayout running. Its bits are indexed against the current table.
+    debug_assert_eq!(relayout.points.len(), current.points.len());
+    relayout.cap_table.clone_from(&current.cap_table);
+    for (point, latest) in relayout.points.iter_mut().zip(&current.points) {
+        debug_assert_eq!(point.point_key, latest.point_key);
+        debug_assert_eq!(point.image_id, latest.image_id);
+        point.caps.clone_from(&latest.caps);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_projection_to_scene(
     commands: &mut Commands,
@@ -1177,6 +1214,7 @@ pub(crate) fn apply_control_submit_requests(
     mut controls: ResMut<ControlPanelState>,
     mut folder_view: ResMut<FolderViewState>,
     scene: Res<ExplorerScene>,
+    dynamic_sources: Option<Res<DynamicSources>>,
     mut task: ResMut<CatalogLoadTask>,
     mut arrangements: ResMut<ArrangementStore>,
     mut session: Option<ResMut<SessionStreamTask>>,
@@ -1218,10 +1256,12 @@ pub(crate) fn apply_control_submit_requests(
         &scene.projection,
         scene.folders.origin,
     );
-    let request = scene
-        .projection_request()
-        .with_sources(task.loaded_sources.clone())
-        .with_controls(submit.values, submit.activated);
+    let request = with_catalog_sources(
+        scene.projection_request(),
+        &task.loaded_sources,
+        dynamic_sources.as_deref().is_some_and(|support| support.0),
+    )
+    .with_controls(submit.values, submit.activated);
     let client = scene.client.clone();
     let input = folder_view.layout_input(
         scene.billboard_world_size,
@@ -1706,6 +1746,21 @@ fn catalog_load_status(shown: usize, total: usize, complete: bool) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn finite_catalog_requests_use_the_sources_supported_by_the_server() {
+        let root = crate::sources_store::local_root_entry("/media/one");
+        let catalog = spatial_api::UrlCatalog::new("https://example.test/gallery/*");
+        let sources = [root, catalog.to_source_entry()];
+        let legacy = with_catalog_sources(ProjectionRequest::new(10), &sources, false);
+        assert_eq!(legacy.roots, ["/media/one"]);
+        assert_eq!(legacy.url_catalogs, [catalog]);
+        assert!(legacy.sources.is_empty());
+
+        let dynamic = with_catalog_sources(ProjectionRequest::new(10), &sources, true);
+        assert_eq!(dynamic.sources, sources);
+        assert!(dynamic.roots.is_empty() && dynamic.url_catalogs.is_empty());
+    }
 
     #[test]
     fn load_status_marks_streamed_totals_as_partial_and_reports_the_limit() {

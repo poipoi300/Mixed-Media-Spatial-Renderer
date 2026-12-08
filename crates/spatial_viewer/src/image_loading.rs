@@ -1203,9 +1203,7 @@ pub fn schedule_image_loads(
             Vec::new()
         };
         let texture_limit = billboard_texture_limit(&controls, *texture_encoding, point.is_video);
-        let video_still_seconds = point
-            .decodes_video_still()
-            .then(|| video_still_times.still_seconds(point.image_id, &point.path));
+        let video_still_seconds = initial_video_still_seconds(&point, &video_still_times);
         start_image_load(
             &mut state,
             point,
@@ -1214,6 +1212,12 @@ pub fn schedule_image_loads(
             reserved_victims,
         );
     }
+}
+
+fn initial_video_still_seconds(point: &BillboardPoint, times: &VideoStillTimes) -> Option<f32> {
+    point
+        .decodes_video_still()
+        .then(|| times.still_seconds(point.image_id, &point.settings_key()))
 }
 
 pub fn publish_image_loading_stats(
@@ -3039,6 +3043,43 @@ mod tests {
             primary_rev: 0,
             tile: None,
         }
+    }
+
+    #[test]
+    fn initial_still_uses_the_saved_time_for_each_key_sharing_a_video_path() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut one = test_point(1, Vec3::ZERO);
+        one.path = "shared.mp4".into();
+        one.display_face_path = Some(one.path.clone());
+        one.point_key = Some("one".into());
+        one.is_video = true;
+        let mut two = one.clone();
+        two.image_id = 2;
+        two.point_key = Some("two".into());
+        let mut settings = MediaSettings::in_memory();
+        settings.update(&one.path, |video| video.resume_seconds = Some(3.0));
+        settings.update(&one.settings_key(), |video| {
+            video.resume_seconds = Some(10.0)
+        });
+        settings.update(&two.settings_key(), |video| {
+            video.resume_seconds = Some(20.0)
+        });
+        let mut world = World::new();
+        world.init_resource::<VideoControlsState>();
+        world.insert_resource(PlaybackSettings {
+            remember_position: true,
+        });
+        world.insert_resource(settings);
+        let times = world
+            .run_system_once(move |times: VideoStillTimes| {
+                [
+                    initial_video_still_seconds(&one, &times),
+                    initial_video_still_seconds(&two, &times),
+                ]
+            })
+            .unwrap();
+        assert_eq!(times, [Some(10.0), Some(20.0)]);
     }
 
     /// Draws from the pending index the way the scheduler does.

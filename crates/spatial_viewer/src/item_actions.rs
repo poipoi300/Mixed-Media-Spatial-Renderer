@@ -26,6 +26,7 @@ use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
     ActionExecuteResponse, ActionJobState, ActionJobStatus, ActionTargetScope, ControlValue,
     EffectKind, PluginRuntimeKind, ProjectionPoint, SourceEntry, SpatialApiClient, TypedEffect,
+    UrlCatalog, WebMedia,
 };
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection, DownloadSettings,
@@ -42,7 +43,7 @@ use crate::effects::{
     SourceChange,
 };
 use crate::session_stream::SessionStreamTask;
-use crate::sources_store::local_roots;
+use crate::sources_store::{legacy_url_catalogs, local_roots};
 use crate::ExplorerScene;
 
 /// Longest failure detail a menu row shows.
@@ -340,9 +341,17 @@ enum CatalogState {
     Failed(Instant),
 }
 
+enum LegacyDownload {
+    Running(Receiver<Result<String, String>>),
+    Saved(String),
+    Failed(String),
+}
+
 /// The host's actions, the jobs they started, and the rules effects run by.
 #[derive(Resource)]
 pub(crate) struct ItemActions {
+    supported: bool,
+    legacy_downloads: HashMap<String, LegacyDownload>,
     session_id: Option<String>,
     catalog: Vec<ActionDescriptor>,
     state: CatalogState,
@@ -367,6 +376,8 @@ pub(crate) struct ItemActions {
 impl Default for ItemActions {
     fn default() -> Self {
         Self {
+            supported: false,
+            legacy_downloads: HashMap::new(),
             session_id: None,
             catalog: Vec::new(),
             state: CatalogState::NotAsked,
@@ -385,6 +396,68 @@ impl Default for ItemActions {
 }
 
 impl ItemActions {
+    pub(crate) fn new(supported: bool) -> Self {
+        Self {
+            supported,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn legacy_web_section(
+        &self,
+        settings_key: &str,
+        web: &WebMedia,
+    ) -> Option<ContextMenuSection<BillboardMenuCommand>> {
+        if self.supported {
+            return None;
+        }
+        let action = |label: &str, command| ContextMenuItem::Action {
+            label: label.to_owned(),
+            command,
+        };
+        let mut items = Vec::new();
+        if web.links_to.is_some() {
+            items.push(action(
+                "Open linked page",
+                BillboardMenuCommand::OpenLinkedPage,
+            ));
+        }
+        match self.legacy_downloads.get(settings_key) {
+            Some(LegacyDownload::Running(_)) => items.push(ContextMenuItem::Info {
+                label: "Download".to_owned(),
+                value: "Saving...".to_owned(),
+            }),
+            Some(LegacyDownload::Saved(_)) => items.push(action(
+                "Show download in file browser",
+                BillboardMenuCommand::RevealDownload,
+            )),
+            state => {
+                if let Some(LegacyDownload::Failed(error)) = state {
+                    items.push(ContextMenuItem::Info {
+                        label: "Download failed".to_owned(),
+                        value: cut(error, DETAIL_CHARS),
+                    });
+                }
+                items.push(action(
+                    if web.streamed {
+                        "Download video"
+                    } else {
+                        "Download file"
+                    },
+                    BillboardMenuCommand::Download,
+                ));
+            }
+        }
+        items.push(action(
+            "Copy source address",
+            BillboardMenuCommand::CopySourceAddress,
+        ));
+        Some(ContextMenuSection {
+            heading: Some("Web".into()),
+            items,
+        })
+    }
+
     pub(crate) fn remember_anchor(&mut self, anchor: Vec2) {
         self.anchor = anchor;
     }
@@ -731,6 +804,94 @@ pub(crate) struct ItemActionParams<'w> {
 }
 
 impl ItemActionParams<'_> {
+    pub(crate) fn handle_legacy_web(
+        &mut self,
+        command: BillboardMenuCommand,
+        image_id: usize,
+        point_key: Option<&str>,
+        settings_key: &str,
+        clipboard: &mut ClipboardHandle,
+    ) {
+        if self.actions.supported {
+            return;
+        }
+        let Some(point) =
+            self.scene.projection.points.iter().find(|point| {
+                point.image_id == image_id && point.point_key.as_deref() == point_key
+            })
+        else {
+            return;
+        };
+        let Some(web) = &point.web else {
+            return;
+        };
+        match command {
+            BillboardMenuCommand::CopySourceAddress => clipboard.copy(&web.source_url),
+            BillboardMenuCommand::OpenLinkedPage => {
+                let Some(url) = &web.links_to else {
+                    return;
+                };
+                let mut catalogs = legacy_url_catalogs(&self.start_menu.sources);
+                let options = catalogs.last().cloned().unwrap_or_default();
+                catalogs.retain(|catalog| &catalog.url != url);
+                for catalog in &mut catalogs {
+                    catalog.as_folder = true;
+                }
+                catalogs.push(UrlCatalog {
+                    url: url.clone(),
+                    as_folder: false,
+                    ..options
+                });
+                let mut sources = self.start_menu.sources.clone();
+                sources.retain(|entry| {
+                    !matches!(
+                        entry.plugin_id.as_str(),
+                        UrlCatalog::SOURCE_PLUGIN_ID | "url-catalog"
+                    )
+                });
+                sources.extend(catalogs.iter().map(UrlCatalog::to_source_entry));
+                self.start_menu.set_sources(sources);
+                self.start_menu.set_status("Opening the linked page...");
+                self.start_menu.request_load();
+            }
+            BillboardMenuCommand::Download => {
+                if matches!(
+                    self.actions.legacy_downloads.get(settings_key),
+                    Some(LegacyDownload::Running(_))
+                ) {
+                    return;
+                }
+                let client = self.scene.client.clone();
+                let path = point.path.clone();
+                let key = point.point_key.clone();
+                let directory = download_directory(&self.download_settings.destination);
+                let wake = self.proxy.as_ref().map(|proxy| (***proxy).clone());
+                let (send, reply) = bounded(1);
+                self.actions
+                    .legacy_downloads
+                    .insert(settings_key.to_owned(), LegacyDownload::Running(reply));
+                std::thread::spawn(move || {
+                    let directory = directory.as_deref().map(|path| path.to_string_lossy());
+                    let result = client
+                        .media_download_for(&path, key.as_deref(), directory.as_deref())
+                        .map(|download| download.saved_path);
+                    let _ = send.send(result);
+                    if let Some(wake) = wake {
+                        let _ = wake.send_event(WinitUserEvent::WakeUp);
+                    }
+                });
+            }
+            BillboardMenuCommand::RevealDownload => {
+                if let Some(LegacyDownload::Saved(path)) =
+                    self.actions.legacy_downloads.get(settings_key)
+                {
+                    reveal_in_file_browser(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Carries out a picked menu row. `point_key` is the item the menu was
     /// opened on, `scope` where.
     pub(crate) fn handle_command(
@@ -817,9 +978,22 @@ pub(crate) fn drive_item_actions(
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
-    let supported = session
-        .as_deref()
-        .is_some_and(|session| session.connected() && session.supports_item_actions());
+    if !actions.supported {
+        for state in actions.legacy_downloads.values_mut() {
+            if let LegacyDownload::Running(reply) = state {
+                match reply.try_recv() {
+                    Ok(Ok(path)) => *state = LegacyDownload::Saved(path),
+                    Ok(Err(error)) => *state = LegacyDownload::Failed(error),
+                    Err(TryRecvError::Disconnected) => {
+                        *state = LegacyDownload::Failed("Download worker stopped.".to_owned());
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
+        return;
+    }
+    let supported = session.as_deref().is_none_or(SessionStreamTask::connected);
     if !supported {
         if !matches!(actions.state, CatalogState::NotAsked) {
             actions.forget_host();

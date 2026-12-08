@@ -54,6 +54,21 @@ const CAPTURING_INK: MenuInk = MenuInk::PRIMARY;
 pub struct ControlsSheetState {
     filter: String,
     editing_filter: bool,
+    session_viewport: bool,
+}
+
+impl ControlsSheetState {
+    pub fn with_session_viewport(session_viewport: bool) -> Self {
+        Self {
+            session_viewport,
+            ..Self::default()
+        }
+    }
+
+    fn shows_action(&self, bindings: &ControlBindings, action: Action, needle: &str) -> bool {
+        (action != Action::SessionGenerateHere || self.session_viewport)
+            && (needle.is_empty() || matches_filter(bindings, action, needle))
+    }
 }
 
 /// A button on the sheet.
@@ -607,7 +622,7 @@ pub fn update_controls_sheet(
         })
     };
     let needle = sheet.filter.trim().to_lowercase();
-    let shown = |action: Action| needle.is_empty() || matches_filter(&bindings, action, &needle);
+    let shown = |action: Action| sheet.shows_action(&bindings, action, &needle);
     let any_shown = Action::ALL.iter().any(|&action| shown(action));
 
     for (mut text, mut color, mut node, kind) in &mut texts {
@@ -763,6 +778,19 @@ pub fn update_controls_sheet_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_work_appears_only_when_camera_paging_is_advertised() {
+        let bindings = ControlBindings::default();
+        for supported in [false, true] {
+            let sheet = ControlsSheetState::with_session_viewport(supported);
+            assert_eq!(
+                sheet.shows_action(&bindings, Action::SessionGenerateHere, "request work"),
+                supported
+            );
+            assert!(sheet.shows_action(&bindings, Action::ToggleGpuYield, ""));
+        }
+    }
 
     #[test]
     fn the_filter_matches_descriptions_categories_and_bindings() {

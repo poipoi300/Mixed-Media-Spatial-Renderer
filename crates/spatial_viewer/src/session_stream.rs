@@ -266,50 +266,54 @@ impl SessionStreamTask {
             .into_iter()
             .filter(|capability| CAPABILITIES.contains(&capability.as_str()))
             .collect();
-        capabilities
-            .contains(CAPABILITY_SESSION_VIEWPORT)
-            .then(|| Self {
-                capabilities,
-                safe_ceiling: safe_ceiling_mib.map(mib_bytes),
-                source_request: None,
-                shown_layout: None,
-                proxy: None,
-                stream: None,
-                viewport: None,
-                retry: 0,
-                frame: None,
-                stable_positions: HashMap::new(),
-                index: ProjectionIndex::default(),
-                action_states: Vec::new(),
-                connected: false,
-                stopped: false,
-                reset_scene: false,
-                connection_status: None,
-                load_complete: false,
-                load_progress: None,
-                load_error: None,
-                activity_message: None,
-                pending_submit: None,
-                rejection_ack: 0,
-                submission: None,
-                abandoned_submit: None,
-                last_activity_seq: 0,
-                yield_ack_seq: 0,
-                yielded: false,
-                server_yield: false,
-                server_budget: None,
-                manual_yield: false,
-                cadence: ViewportCadence::default(),
-                notice: None,
-                refresh_requested: false,
-                refresh: None,
-                axes_lookup: LegacyAxesLookup::default(),
-            })
+        (capabilities.contains(CAPABILITY_DELTA_STREAM)
+            || capabilities.contains(CAPABILITY_SESSION_VIEWPORT))
+        .then(|| Self {
+            capabilities,
+            safe_ceiling: safe_ceiling_mib.map(mib_bytes),
+            source_request: None,
+            shown_layout: None,
+            proxy: None,
+            stream: None,
+            viewport: None,
+            retry: 0,
+            frame: None,
+            stable_positions: HashMap::new(),
+            index: ProjectionIndex::default(),
+            action_states: Vec::new(),
+            connected: false,
+            stopped: false,
+            reset_scene: false,
+            connection_status: None,
+            load_complete: false,
+            load_progress: None,
+            load_error: None,
+            activity_message: None,
+            pending_submit: None,
+            rejection_ack: 0,
+            submission: None,
+            abandoned_submit: None,
+            last_activity_seq: 0,
+            yield_ack_seq: 0,
+            yielded: false,
+            server_yield: false,
+            server_budget: None,
+            manual_yield: false,
+            cadence: ViewportCadence::default(),
+            notice: None,
+            refresh_requested: false,
+            refresh: None,
+            axes_lookup: LegacyAxesLookup::default(),
+        })
     }
 
     /// Whether the session is open on the server.
     pub(crate) fn connected(&self) -> bool {
         self.connected
+    }
+
+    pub(crate) fn supports_viewport(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_SESSION_VIEWPORT)
     }
 
     /// Whether the host serves source schemas and validation.
@@ -319,11 +323,6 @@ impl SessionStreamTask {
 
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.frame.as_ref().map(|frame| frame.id.as_str())
-    }
-
-    /// Whether the host serves item actions.
-    pub(crate) fn supports_item_actions(&self) -> bool {
-        self.capabilities.contains(CAPABILITY_ITEM_ACTIONS_V1)
     }
 
     /// Asks the server to project the session again with the values it last
@@ -380,7 +379,11 @@ impl SessionStreamTask {
         self.load_error = None;
         self.source_request = Some(request.with_client_capabilities(advertise_capabilities()));
         self.proxy = proxy;
-        if self.viewport.is_none() {
+        if self.viewport.is_none()
+            && (self.supports_viewport()
+                || self.capabilities.contains(CAPABILITY_GPU_YIELD_ACK)
+                || self.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT))
+        {
             self.viewport = Some(ViewportSender::start(client.clone()));
         }
         self.retry = 0;
@@ -1103,8 +1106,14 @@ pub(crate) fn poll_session_stream(
     // A server that sends no view key names the view once, as the session opens.
     if changes.snapshot && (changes.view_key.is_some() || changes.new_session) {
         if let Some(source) = &session.source_request {
-            let roots = local_roots(&source.sources);
-            let url_catalogs = legacy_url_catalogs(&source.sources);
+            let (roots, url_catalogs) = if source.sources.is_empty() {
+                (source.roots.clone(), source.url_catalogs.clone())
+            } else {
+                (
+                    local_roots(&source.sources),
+                    legacy_url_catalogs(&source.sources),
+                )
+            };
             let view = ArrangementStore::session_view_key(
                 changes.view_key.as_ref(),
                 &roots,
@@ -1150,16 +1159,15 @@ pub(crate) fn poll_session_stream(
                     .as_ref()
                     .filter(|input| is_dimensions_layout(&input.layout_id))
                 {
-                    if let Some(probe) = state.arrangements.legacy_axes_probe(&axes_view, &legacy) {
-                        let proxy = session.proxy.clone();
-                        session.axes_lookup.start(
-                            scene.client.clone(),
-                            axes_view,
-                            input.clone(),
-                            probe,
-                            move || wake(&proxy),
-                        );
-                    }
+                    let probes = state.arrangements.legacy_axes_probes(&axes_view, &legacy);
+                    let proxy = session.proxy.clone();
+                    session.axes_lookup.start(
+                        scene.client.clone(),
+                        axes_view,
+                        input.clone(),
+                        probes,
+                        move || wake(&proxy),
+                    );
                 }
             }
         }
@@ -1191,7 +1199,10 @@ pub(crate) fn poll_session_stream(
         reload_origin,
     ) {
         match settled {
-            AxesSettled::Ambiguous(notice) => state.notices.post(notice),
+            AxesSettled::Ambiguous { notice, live } => {
+                state.notices.post(notice);
+                migrated_live |= live;
+            }
             AxesSettled::Migrated { live: true, .. } => migrated_live = true,
             AxesSettled::Migrated { live: false, .. } | AxesSettled::Nothing => {}
         }
@@ -1514,8 +1525,9 @@ pub(crate) fn report_session_viewport(
     if !session.connected {
         return;
     }
-    let manual = active && input.just_pressed(Action::SessionGenerateHere);
-    let dwell = session.cadence.dwell_due(now);
+    let camera_reports = session.supports_viewport();
+    let manual = camera_reports && active && input.just_pressed(Action::SessionGenerateHere);
+    let dwell = camera_reports && session.cadence.dwell_due(now);
     let (Some(frame), Some(viewport)) = (&session.frame, &session.viewport) else {
         return;
     };
@@ -1527,7 +1539,23 @@ pub(crate) fn report_session_viewport(
             || last.budget != budget
             || last.active != active
     });
-    if !(manual || dwell || transitioned || (moving && session.cadence.movement_due(now))) {
+    let ack_due = |serial, previous: fn(&ReportedState) -> u64| {
+        serial != 0
+            && session.cadence.last_state.as_ref().is_none_or(|last| {
+                last.frame.id != frame.id
+                    || last.frame.epoch != frame.epoch
+                    || previous(last) != serial
+            })
+    };
+    let send = if camera_reports {
+        manual || dwell || transitioned || (moving && session.cadence.movement_due(now))
+    } else {
+        (session.capabilities.contains(CAPABILITY_GPU_YIELD_ACK)
+            && ack_due(session.yield_ack_seq, |last| last.ack))
+            || (session.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT)
+                && ack_due(session.rejection_ack, |last| last.rejection_ack))
+    };
+    if !send {
         return;
     }
     let report = ReportedState {

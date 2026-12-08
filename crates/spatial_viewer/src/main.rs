@@ -387,7 +387,18 @@ fn main() -> Result<()> {
         .capabilities
         .iter()
         .any(|capability| capability == spatial_api::CAPABILITY_PLUGINS_V1);
+    let supports_dynamic_sources = health
+        .capabilities
+        .iter()
+        .any(|capability| capability == spatial_api::CAPABILITY_DYNAMIC_SOURCES_V1);
+    let supports_item_actions = health
+        .capabilities
+        .iter()
+        .any(|capability| capability == spatial_api::CAPABILITY_ITEM_ACTIONS_V1);
     let session = SessionStreamTask::from_health(health, args.session_vram_budget_mib);
+    let session_viewport = session
+        .as_ref()
+        .is_some_and(SessionStreamTask::supports_viewport);
     let rootless = session.as_ref().is_some_and(SessionStreamTask::rootless);
 
     // No catalog is loaded at startup: the scene starts empty and the last
@@ -587,7 +598,8 @@ fn main() -> Result<()> {
         .init_resource::<HudVisibility>()
         .insert_resource(settings.media)
         .init_resource::<MediaProbes>()
-        .init_resource::<item_actions::ItemActions>()
+        .insert_resource(item_actions::ItemActions::new(supports_item_actions))
+        .insert_resource(catalog_load::DynamicSources(supports_dynamic_sources))
         .insert_resource(VideoPlaybackState::new(args.max_video_fps))
         .insert_resource(ExplorerScene {
             projection,
@@ -624,7 +636,7 @@ fn main() -> Result<()> {
         .insert_resource(controls_store)
         .init_resource::<ControlInputState>()
         .init_resource::<BindingEditor>()
-        .init_resource::<ControlsSheetState>()
+        .insert_resource(ControlsSheetState::with_session_viewport(session_viewport))
         .init_resource::<TextEntry>()
         .init_resource::<TypingFocus>()
         .init_resource::<RightDragCursorState>()

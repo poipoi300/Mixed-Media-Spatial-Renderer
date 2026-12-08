@@ -820,11 +820,11 @@ pub(crate) struct VideoStillTimes<'w> {
 impl VideoStillTimes<'_> {
     /// Where the video's clock stands, else where it will open, so the
     /// still shows the frame playback continues from.
-    pub(crate) fn still_seconds(&self, image_id: usize, path: &str) -> f32 {
+    pub(crate) fn still_seconds(&self, image_id: usize, settings_key: &str) -> f32 {
         self.controls.clock(image_id).map_or_else(
             || {
                 self.media_settings
-                    .video(path)
+                    .video(settings_key)
                     .opening_seconds(self.playback_settings.remember_position)
             },
             VideoPlaybackClock::time_seconds,

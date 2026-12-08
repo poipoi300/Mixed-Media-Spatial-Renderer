@@ -12,9 +12,12 @@ use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
+use crate::Modifier;
+
 /// Enough for any name or filter; addresses get [`MAX_LONG_CHARS`].
 const MAX_CHARS: usize = 80;
 const MAX_LONG_CHARS: usize = 2048;
+const MAX_PLUGIN_CHARS: usize = 4096;
 const PROMPT_WIDTH: f32 = 360.0;
 const PROMPT_Z_INDEX: i32 = 90;
 
@@ -67,8 +70,9 @@ impl TextEntryTarget {
 
     fn max_chars(self) -> usize {
         match self {
-            Self::SourceField | Self::PluginSpec => MAX_LONG_CHARS,
-            Self::FolderName | Self::Search | Self::ControlsFilter | Self::PluginField => MAX_CHARS,
+            Self::PluginSpec => MAX_LONG_CHARS,
+            Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
+            Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }
 }
@@ -81,6 +85,7 @@ pub struct TextEntryBox(pub TextEntryTarget);
 #[derive(Resource, Default)]
 pub struct TextEntry {
     editing: Option<TextEntryTarget>,
+    multiline: bool,
     text: String,
     submitted: Option<(TextEntryTarget, String)>,
 }
@@ -89,7 +94,14 @@ impl TextEntry {
     /// Starts editing `initial` for `target`, replacing any other edit.
     pub fn begin(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
+        self.multiline = false;
         self.text = initial.chars().take(target.max_chars()).collect();
+    }
+
+    /// Allows line breaks from paste or Shift+Enter; Enter commits the field.
+    pub(crate) fn begin_multiline(&mut self, target: TextEntryTarget, initial: &str) {
+        self.begin(target, initial);
+        self.multiline = true;
     }
 
     /// Ends the edit without submitting it.
@@ -131,12 +143,30 @@ impl TextEntry {
         }
     }
 
-    /// Types `text` in, one line of it: a pasted line break would otherwise
-    /// end up inside a name or an address.
     fn paste(&mut self, text: &str) {
-        let line = text.lines().next().unwrap_or_default().trim();
-        for character in line.chars().filter(|character| !character.is_control()) {
-            self.push(character);
+        let Some(target) = self.editing else {
+            return;
+        };
+        let remaining = target.max_chars().saturating_sub(self.text.chars().count());
+        let text = if self.multiline {
+            text
+        } else {
+            text.lines().next().unwrap_or_default().trim()
+        };
+        self.text.extend(
+            text.chars()
+                .filter(|character| {
+                    !character.is_control() || (self.multiline && *character == '\n')
+                })
+                .take(remaining),
+        );
+    }
+
+    fn enter(&mut self, shift_held: bool) {
+        if self.multiline && shift_held {
+            self.push('\n');
+        } else {
+            self.submit();
         }
     }
 
@@ -165,6 +195,7 @@ pub fn handle_text_entry_keyboard(
     mut focus_lost: MessageReader<KeyboardFocusLost>,
     mut control_held: Local<bool>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     boxes: Query<(&Interaction, &TextEntryBox)>,
 ) {
     if focus_lost.read().count() > 0 {
@@ -217,7 +248,7 @@ pub fn handle_text_entry_keyboard(
             Key::Backspace => {
                 entry.text.pop();
             }
-            Key::Enter => entry.submit(),
+            Key::Enter => entry.enter(keys.any_pressed(Modifier::Shift.keys())),
             _ => {}
         }
     }
@@ -395,6 +426,32 @@ mod tests {
                 .text(TextEntryTarget::FolderName)
                 .map(|text| text.chars().count()),
             Some(MAX_CHARS)
+        );
+    }
+
+    #[test]
+    fn plugin_edits_keep_long_multiline_text_and_shift_enter_inserts_a_line() {
+        let mut entry = TextEntry::default();
+        let target = TextEntryTarget::PluginField;
+        let first = "a".repeat(160);
+        entry.begin_multiline(target, "");
+        entry.paste(&format!("{first}\r\nsecond"));
+        entry.enter(true);
+        entry.paste("third");
+        entry.enter(false);
+        assert_eq!(
+            entry.take_submitted(target).unwrap(),
+            format!("{first}\nsecond\nthird")
+        );
+
+        entry.begin(TextEntryTarget::SourceField, "");
+        entry.paste("https://example.test\nignored");
+        entry.enter(true);
+        assert_eq!(
+            entry
+                .take_submitted(TextEntryTarget::SourceField)
+                .as_deref(),
+            Some("https://example.test")
         );
     }
 }

@@ -23,8 +23,9 @@ use crate::hud_style::{Chassis, TextRole};
 use crate::menu_style::menu_chassis;
 use crate::menu_style::{
     key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head, spawn_menu_text,
-    spawn_small_key, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    spawn_small_key, spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
+use crate::sources_panel::chevron;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::{
     display_if, set_button_color, set_disabled_button_color, ButtonInteractionQuery,
@@ -32,7 +33,7 @@ use crate::{
     ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
-/// Plugins the screen has room for; the rest are counted below them.
+/// Plugins shown on each page.
 pub const PLUGIN_ROWS: usize = 10;
 /// Settings fields the form has room for.
 pub const PLUGIN_FIELD_ROWS: usize = 8;
@@ -488,6 +489,7 @@ pub struct ConfigField {
     pub label: String,
     pub kind: FieldKind,
     pub disabled: bool,
+    pub submit_on_enter: bool,
     /// What the host holds.
     pub saved: ControlValue,
 }
@@ -561,6 +563,13 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
                 },
                 kind,
                 disabled,
+                submit_on_enter: matches!(
+                    widget,
+                    ControlWidget::Text {
+                        submit_on_enter: true,
+                        ..
+                    }
+                ),
                 saved: widget.value()?,
             })
         })
@@ -632,6 +641,7 @@ pub struct PluginsPanel {
     support: Support,
     connected: bool,
     plugins: Vec<PluginSummary>,
+    page: usize,
     loaded: bool,
     error: Option<String>,
     status: String,
@@ -702,6 +712,7 @@ impl PluginsPanel {
     /// with the list as it is now.
     pub fn show_list(&mut self, list: PluginsListResponse) {
         self.plugins = list.plugins;
+        self.page = self.page.min(self.page_count() - 1);
         self.rollback_available = list.rollback_available;
         self.loaded = true;
         self.error = None;
@@ -763,8 +774,28 @@ impl PluginsPanel {
         self.detail.as_ref()
     }
 
+    fn page_count(&self) -> usize {
+        self.plugins.len().div_ceil(PLUGIN_ROWS).max(1)
+    }
+
+    fn can_step_page(&self, step: Step) -> bool {
+        match step {
+            Step::Lower => self.page > 0,
+            Step::Higher => self.page + 1 < self.page_count(),
+        }
+    }
+
+    fn step_page(&mut self, step: Step) {
+        if self.can_step_page(step) {
+            self.page = match step {
+                Step::Lower => self.page - 1,
+                Step::Higher => self.page + 1,
+            };
+        }
+    }
+
     fn plugin_at(&self, index: usize) -> Option<&PluginSummary> {
-        self.plugins.get(index)
+        self.plugins.get(self.page * PLUGIN_ROWS + index)
     }
 
     fn actionable(&self) -> bool {
@@ -785,11 +816,9 @@ impl PluginsPanel {
         if !self.loaded {
             return "Loading plugins...".to_owned();
         }
-        let hidden = self.plugins.len().saturating_sub(PLUGIN_ROWS);
-        let summary = match (self.plugins.len(), hidden) {
-            (0, _) => "No plugins found.".to_owned(),
-            (count, 0) => format!("{count} plugins"),
-            (count, hidden) => format!("{count} plugins (+{hidden} more not shown)"),
+        let summary = match self.plugins.len() {
+            0 => "No plugins found.".to_owned(),
+            count => format!("{count} plugins"),
         };
         if self.status.is_empty() {
             summary
@@ -1433,6 +1462,27 @@ pub(crate) fn spawn_plugins_screen(overlay: &mut ChildSpawnerCommands) {
                         spawn_plugin_row(rows, row_index);
                     }
                 });
+                body.spawn((
+                    Node {
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                    ViewerUiPanel::PluginsPager,
+                ))
+                .with_children(|pager| {
+                    spawn_small_key_content(
+                        pager,
+                        ViewerUiButton::PluginsPage(Step::Lower),
+                        chevron(Step::Lower),
+                    );
+                    spawn_menu_text(pager, ViewerUiText::PluginsPageLabel, MenuInk::SECONDARY);
+                    spawn_small_key_content(
+                        pager,
+                        ViewerUiButton::PluginsPage(Step::Higher),
+                        chevron(Step::Higher),
+                    );
+                });
                 spawn_plugin_detail(body);
             });
             spawn_key_row(
@@ -1941,6 +1991,7 @@ pub fn handle_plugins_buttons(
                 panel.request_list();
             }
             ViewerUiButton::PluginsRefresh => panel.request_list(),
+            ViewerUiButton::PluginsPage(step) => panel.step_page(step),
             ViewerUiButton::PluginEnable(index) => panel.begin_toggle(index, true),
             ViewerUiButton::PluginDisable(index) => panel.begin_toggle(index, false),
             ViewerUiButton::PluginRestart(index) => panel.restart(index),
@@ -2006,7 +2057,11 @@ fn begin_text_edit(panel: &mut PluginsPanel, text_entry: &mut TextEntry, field_i
     };
     let current = panel.effective(&plugin.id, field).as_text();
     panel.editing_field = Some(field_index);
-    text_entry.begin(TextEntryTarget::PluginField, &current);
+    if field.submit_on_enter {
+        text_entry.begin(TextEntryTarget::PluginField, &current);
+    } else {
+        text_entry.begin_multiline(TextEntryTarget::PluginField, &current);
+    }
 }
 
 /// Throttles the open log's refreshes against real time.
@@ -2030,6 +2085,9 @@ pub fn update_plugins_text(
     for (mut text, kind) in &mut text_query {
         match *kind {
             ViewerUiText::PluginsStatus => **text = panel.status_line(),
+            ViewerUiText::PluginsPageLabel => {
+                **text = format!("{} / {}", panel.page + 1, panel.page_count())
+            }
             ViewerUiText::PluginRowTitle(index) => {
                 **text = panel
                     .plugin_at(index)
@@ -2180,15 +2238,10 @@ pub fn update_plugins_text(
                             if panel.editing_field == Some(index)
                                 && text_entry.text(TextEntryTarget::PluginField).is_some() =>
                         {
-                            format!(
-                                "{}|",
-                                truncated(
-                                    text_entry
-                                        .text(TextEntryTarget::PluginField)
-                                        .unwrap_or_default(),
-                                    DETAIL_VALUE_CHARS
-                                )
-                            )
+                            let typed = text_entry
+                                .text(TextEntryTarget::PluginField)
+                                .unwrap_or_default();
+                            format!("{}|", crate::truncate_path_label(typed, DETAIL_VALUE_CHARS))
                         }
                         Some(field) => truncated(
                             &field_text(field, &panel.effective(&plugin.id, field)),
@@ -2260,8 +2313,9 @@ pub fn update_plugins_panels(
                     display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Plugins);
             }
             ViewerUiPanel::PluginRow(index) => {
-                node.display = display_if(index < panel.plugins.len().min(PLUGIN_ROWS));
+                node.display = display_if(panel.plugin_at(index).is_some());
             }
+            ViewerUiPanel::PluginsPager => node.display = display_if(panel.page_count() > 1),
             ViewerUiPanel::PluginConfirm(index) => {
                 let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
                 node.display = display_if(
@@ -2329,6 +2383,13 @@ pub fn update_plugins_button_colors(
             ViewerUiButton::PausePlugins => set_button_color(color, false, interaction),
             ViewerUiButton::PluginsRefresh => {
                 if panel.connected && panel.support == Support::Supported {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginsPage(step) => {
+                if panel.can_step_page(step) {
                     set_button_color(color, false, interaction);
                 } else {
                     set_disabled_button_color(color);
@@ -2645,7 +2706,7 @@ mod tests {
         panel.show_list(list(
             (0..12).map(|n| plugin(&format!("p{n}"), true)).collect(),
         ));
-        assert_eq!(panel.status_line(), "12 plugins (+2 more not shown)");
+        assert_eq!(panel.status_line(), "12 plugins");
         panel.fail("Restart failed");
         assert!(panel.status_line().ends_with("Restart failed"));
     }
@@ -3385,5 +3446,23 @@ mod tests {
         panel.changed(list(vec![]), "Rolled back to the previous plugin set.");
         assert!(panel.pending_rollback().is_none());
         assert!(panel.take_projection_refresh());
+    }
+
+    #[test]
+    fn plugin_rows_follow_the_page_and_clamp_after_removal() {
+        let plugins: Vec<_> = (0..12)
+            .map(|n| plugin(&format!("plugin-{n}"), true))
+            .collect();
+        let mut panel = ready(plugins.clone());
+        assert_eq!(panel.page_count(), 2);
+        assert_eq!(panel.plugin_at(9).unwrap().id, "plugin-9");
+        panel.step_page(Step::Higher);
+        assert_eq!(panel.plugin_at(0).unwrap().id, "plugin-10");
+        assert_eq!(panel.plugin_at(1).unwrap().id, "plugin-11");
+        assert!(panel.plugin_at(2).is_none());
+        assert!(!panel.can_step_page(Step::Higher));
+        panel.show_list(list(plugins[..4].to_vec()));
+        assert_eq!(panel.page, 0);
+        assert_eq!(panel.plugin_at(0).unwrap().id, "plugin-0");
     }
 }

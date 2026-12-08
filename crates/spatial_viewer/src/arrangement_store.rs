@@ -7,7 +7,7 @@
 //! new load starts. Changes are saved in the background shortly after they
 //! happen, and once more on exit.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -326,12 +326,13 @@ const LEGACY_AXIS_IDS: [&str; 3] = ["x", "y", "z"];
 /// What a view's axis controls end in, once a plugin namespaced them.
 const AXIS_CONTROL_IDS: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
-/// An older arrangement whose key named the axes by number.
+/// An older arrangement whose key identifies its axes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LegacyAxesProbe {
     pub legacy_key: String,
     /// The number each axis was saved under, where it had one.
     pub indices: [Option<i64>; 3],
+    pub named: [Option<String>; 3],
 }
 
 fn legacy_axis_index(value: &ControlValue) -> Option<i64> {
@@ -394,6 +395,10 @@ fn with_axes(input: &ViewKeyInput, axes: &[Option<String>; 3]) -> ViewKeyInput {
         }
     }
     input
+}
+
+pub(crate) fn legacy_axes_target(input: &ViewKeyInput, axes: &[Option<String>; 3]) -> String {
+    with_axes(input, axes).canonical_json()
 }
 
 /// Decodes `(roots, values)`, `(roots, url_catalogs, values)`, and either one
@@ -787,37 +792,21 @@ impl ArrangementStore {
         {
             return;
         }
-        let found = self.find_legacy_key(legacy, ids);
-        let outcome = match found {
-            Some((key, outcome)) => {
-                if let Some(mut saved) = self.views.get(&key).cloned() {
-                    let needs_axis_lookup = decode_legacy_key(&key).is_some_and(|decoded| {
-                        LEGACY_AXIS_IDS.iter().any(|axis| {
-                            decoded
-                                .values
-                                .get(*axis)
-                                .and_then(legacy_axis_index)
-                                .is_some()
-                        })
-                    });
-                    if let Some(axes) = dimensions_view_axes(view)
-                        .filter(|_| outcome == MigrationOutcome::Migrated || !needs_axis_lookup)
-                    {
-                        saved.translate_group_keys(&axes, legacy.url_alias.as_deref());
-                    }
-                    self.views.insert(view.to_owned(), saved);
+        let dimensions = dimensions_view_axes(view);
+        let outcome = if let Some(key) = self.find_legacy_key(legacy, ids, dimensions.is_some()) {
+            if let Some(mut saved) = self.views.get(&key).cloned() {
+                if let Some(axes) = dimensions {
+                    saved.translate_group_keys(&axes, legacy.url_alias.as_deref());
                 }
-                if let Some(camera) = self.cameras.get(&key).copied() {
-                    self.cameras.insert(view.to_owned(), camera);
-                }
-                outcome
+                self.views.insert(view.to_owned(), saved);
             }
-            None => MigrationOutcome::Orphaned,
+            if let Some(camera) = self.cameras.get(&key).copied() {
+                self.cameras.insert(view.to_owned(), camera);
+            }
+            MigrationOutcome::Migrated
+        } else {
+            MigrationOutcome::Orphaned
         };
-        if outcome == MigrationOutcome::Partial {
-            self.partial_baselines
-                .insert(view.to_owned(), self.entry_json(view));
-        }
         self.migrations.insert(view.to_owned(), outcome);
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
@@ -840,16 +829,23 @@ impl ArrangementStore {
     }
 
     /// The stored key whose arrangement an older viewer saved for `legacy`:
-    /// by exact value first, then by sources alone.
+    /// by matching the saved control values.
     fn find_legacy_key(
         &self,
         legacy: &LegacyViewSources,
         ids: &LegacyControlIds,
-    ) -> Option<(String, MigrationOutcome)> {
+        resolve_axes: bool,
+    ) -> Option<String> {
         let mut value_sets = vec![legacy.values.clone(), ids.legacy_values(&legacy.values)];
         value_sets.dedup();
         let candidates: Vec<String> = value_sets
             .iter()
+            .filter(|values| {
+                !resolve_axes
+                    || !LEGACY_AXIS_IDS
+                        .iter()
+                        .any(|id| values.get(*id).and_then(legacy_axis_index).is_some())
+            })
             .map(|values| Self::view_key(&legacy.roots, &legacy.url_catalogs, values))
             .collect();
         let fullest = |keys: Vec<&String>| {
@@ -868,11 +864,7 @@ impl ArrangementStore {
                 })
             })
             .collect();
-        if let Some(key) = fullest(exact) {
-            return Some((key, MigrationOutcome::Migrated));
-        }
-        let same_sources = self.same_source_keys(legacy);
-        fullest(same_sources).map(|key| (key, MigrationOutcome::Partial))
+        fullest(exact)
     }
 
     /// The stored older keys built from the sources of `legacy`, whatever
@@ -895,15 +887,12 @@ impl ArrangementStore {
             .collect()
     }
 
-    /// The older arrangement a view with numeric axes could still take its
-    /// arrangement from: one saved for the same sources whose key names an
-    /// axis by its number. `None` once the view has an arrangement of its
-    /// own, was matched exactly, or was already answered in this run.
-    pub(crate) fn legacy_axes_probe(
+    /// Older arrangements for these sources whose axes can be matched.
+    pub(crate) fn legacy_axes_probes(
         &self,
         view: &str,
         legacy: &LegacyViewSources,
-    ) -> Option<LegacyAxesProbe> {
+    ) -> Vec<LegacyAxesProbe> {
         let outcome = self.migrations.get(view).copied();
         let copied_without_axes = outcome == Some(MigrationOutcome::Partial);
         let has_entry = self.views.contains_key(view) || self.cameras.contains_key(view);
@@ -911,24 +900,73 @@ impl ArrangementStore {
             || (has_entry && !copied_without_axes)
             || self.axes_asked.contains(view)
         {
-            return None;
+            return Vec::new();
         }
-        let (legacy_key, indices) = self
-            .same_source_keys(legacy)
+        self.same_source_keys(legacy)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(|key| {
                 let values = decode_legacy_key(key)?.values;
                 let indices = LEGACY_AXIS_IDS.map(|id| values.get(id).and_then(legacy_axis_index));
-                indices
-                    .iter()
-                    .any(Option::is_some)
-                    .then_some((key, indices))
+                let named = std::array::from_fn(|axis| {
+                    if indices[axis].is_some() {
+                        return None;
+                    }
+                    let ControlValue::Text(key) = values.get(LEGACY_AXIS_IDS[axis])? else {
+                        return None;
+                    };
+                    let key = key.trim();
+                    if key.is_empty() || key.eq_ignore_ascii_case("none") {
+                        return None;
+                    }
+                    Some(
+                        legacy
+                            .url_alias
+                            .as_deref()
+                            .map_or_else(|| key.to_owned(), |alias| resolve_url_axis(key, alias)),
+                    )
+                });
+                (named.iter().any(Option::is_some) || indices.iter().any(Option::is_some)).then(
+                    || LegacyAxesProbe {
+                        legacy_key: key.clone(),
+                        indices,
+                        named,
+                    },
+                )
             })
-            .max_by_key(|(key, _)| (self.weight(key), std::cmp::Reverse((*key).clone())))?;
-        Some(LegacyAxesProbe {
-            legacy_key: legacy_key.clone(),
-            indices,
-        })
+            .collect()
+    }
+
+    pub(crate) fn discard_partial(&mut self, view: &str, view_unchanged: bool) -> bool {
+        let live = self.current_view() == Some(view);
+        if self.migrations.get(view) != Some(&MigrationOutcome::Partial)
+            || self.partial_baselines.get(view) != Some(&self.entry_json(view))
+            || (live && !view_unchanged)
+        {
+            return false;
+        }
+        self.views.remove(view);
+        self.cameras.remove(view);
+        self.partial_baselines.remove(view);
+        self.migrations
+            .insert(view.to_owned(), MigrationOutcome::Orphaned);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+        live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_partial(&mut self, view: &str, from: &str) {
+        if let Some(saved) = self.views.get(from).cloned() {
+            self.views.insert(view.to_owned(), saved);
+        }
+        if let Some(camera) = self.cameras.get(from).copied() {
+            self.cameras.insert(view.to_owned(), camera);
+        }
+        self.partial_baselines
+            .insert(view.to_owned(), self.entry_json(view));
+        self.migrations
+            .insert(view.to_owned(), MigrationOutcome::Partial);
     }
 
     /// Records that `view`'s numeric axes got a definite answer.
@@ -949,16 +987,16 @@ impl ArrangementStore {
         axes: &[Option<String>; 3],
         view_unchanged: bool,
     ) -> Option<String> {
-        let target = with_axes(input, axes).canonical_json();
+        let target = legacy_axes_target(input, axes);
+        let live = self.current_view() == Some(target.as_str());
         let blocked = match self.migrations.get(&target) {
             Some(MigrationOutcome::Migrated) => true,
             Some(MigrationOutcome::Partial) => {
                 self.partial_baselines.get(&target) != Some(&self.entry_json(&target))
-                    || (!view_unchanged && self.current_view() == Some(target.as_str()))
             }
             _ => self.views.contains_key(&target) || self.cameras.contains_key(&target),
         };
-        if blocked {
+        if blocked || (live && !view_unchanged) {
             return None;
         }
         let saved = self.views.get(&probe.legacy_key).cloned();
@@ -1683,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn same_sources_under_other_values_migrate_partially_and_unknown_ones_orphan() {
+    fn same_sources_under_other_values_wait_for_a_compatible_match() {
         let legacy = legacy_sources(ControlValues::from([(
             "seed".to_owned(),
             ControlValue::Number(1.0),
@@ -1694,9 +1732,9 @@ mod tests {
         store.migrate_legacy("partial", &legacy, &LegacyControlIds::shapes());
         assert_eq!(
             store.migration_outcome("partial"),
-            Some(MigrationOutcome::Partial)
+            Some(MigrationOutcome::Orphaned)
         );
-        assert!(store.views.contains_key("partial"));
+        assert!(!store.views.contains_key("partial"));
 
         let unrelated = LegacyViewSources {
             roots: vec!["E:/elsewhere".to_owned()],
@@ -1886,6 +1924,7 @@ mod tests {
         let probe = LegacyAxesProbe {
             legacy_key: "legacy".into(),
             indices: [Some(2), Some(3), None],
+            named: [None, None, None],
         };
         let axes = [Some("web.catalog".into()), Some("web.page".into()), None];
         let target = store
@@ -1968,8 +2007,7 @@ mod tests {
             &[],
             &ControlValues::from([("x".to_owned(), ControlValue::Text("0".into()))]),
         );
-        // A fuller older entry, which the view is first given as the best
-        // guess for these sources.
+        // A fuller older entry that older builds copied based on sources alone.
         let fuller = ArrangementStore::view_key(
             &legacy.roots,
             &[],
@@ -2003,6 +2041,7 @@ mod tests {
                     (fuller.clone(), camera(5.0)),
                 ],
             );
+            store.insert_test_partial(&view, &fuller);
             let mut arrangement = ManualArrangement::default();
             let page = projection();
             store.switch_view_migrating(
@@ -2019,7 +2058,8 @@ mod tests {
             );
             arrangement.index_points(&page, true);
             let probe = store
-                .legacy_axes_probe(&view, &legacy)
+                .legacy_axes_probes(&view, &legacy)
+                .pop()
                 .expect("numbered axes");
 
             match meanwhile {

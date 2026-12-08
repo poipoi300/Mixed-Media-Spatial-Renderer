@@ -323,11 +323,10 @@ impl SourcesForm {
     }
 
     fn submit_text_field(&mut self, index: usize, text: String) {
-        let submit = self.visible_fields().get(index).is_some_and(|field| {
-            self.selected_schema().is_some_and(|schema| schema.widgets.iter().any(|widget| {
-                matches!(widget, spatial_api::ControlWidget::Text { id, submit_on_enter: true, .. } if id == &field.id)
-            }))
-        });
+        let submit = self
+            .visible_fields()
+            .get(index)
+            .is_some_and(|field| field.submit_on_enter);
         self.set_text_field(index, text);
         if submit {
             self.begin_add();
@@ -513,7 +512,7 @@ fn preset_step(presets: &[f64], current: f64, step: Step) -> Option<f64> {
     .copied()
 }
 
-fn chevron(step: Step) -> (ImageNode, Node) {
+pub(crate) fn chevron(step: Step) -> (ImageNode, Node) {
     let icon = match step {
         Step::Lower => HudIcon::ChevronLeft,
         Step::Higher => HudIcon::ChevronRight,
@@ -742,7 +741,11 @@ fn begin_text_edit(form: &mut SourcesForm, text_entry: &mut TextEntry, index: us
     };
     let current = form.effective(field).as_text();
     form.editing_field = Some(index);
-    text_entry.begin(TextEntryTarget::SourceField, &current);
+    if field.submit_on_enter {
+        text_entry.begin(TextEntryTarget::SourceField, &current);
+    } else {
+        text_entry.begin_multiline(TextEntryTarget::SourceField, &current);
+    }
 }
 
 /// Carries what is typed into a field over to the draft as it is typed, so

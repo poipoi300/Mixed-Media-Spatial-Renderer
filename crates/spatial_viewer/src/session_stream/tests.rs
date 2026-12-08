@@ -399,6 +399,50 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
 }
 
 #[test]
+fn a_pending_folder_relayout_keeps_the_latest_capability_bits_and_table() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let previous = app.world().resource::<ExplorerScene>().projection.clone();
+    let generation = app.world().resource::<ExplorerScene>().folder_generation;
+    let mut changed = previous.points[0].clone();
+    changed.caps = vec![0];
+    app.world_mut()
+        .resource_mut::<ExplorerScene>()
+        .projection
+        .cap_table
+        .push("file:local".into());
+    let mut update = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut update {
+        upserts.push(changed);
+    }
+    send(&stream, update);
+    app.update();
+
+    // Model a completed background job holding the pre-upsert projection.
+    let input = app
+        .world_mut()
+        .resource_mut::<FolderViewState>()
+        .layout_input(
+            1.0,
+            &crate::folders::FolderScene::default(),
+            &Default::default(),
+        );
+    app.world_mut()
+        .resource_mut::<CatalogLoadTask>()
+        .start_relayout(previous, input);
+    advance_until(&mut app, |app| {
+        app.world().resource::<ExplorerScene>().folders.revision
+            == app.world().resource::<FolderViewState>().revision()
+            && app.world().resource::<ExplorerScene>().folder_generation > generation
+    });
+    let projection = &app.world().resource::<ExplorerScene>().projection;
+    assert_eq!(projection.cap_table, ["file:local"]);
+    assert_eq!(projection.points[0].caps, [0]);
+}
+
+#[test]
 fn a_capability_only_delta_updates_the_points_in_place_and_lays_nothing_out_again() {
     let mut app = session_app();
     let stream = install_test_stream(&mut app);
@@ -1103,6 +1147,77 @@ fn movement_throttles_and_a_stationary_period_requests_work_once() {
     assert!(cadence.movement_due(ms(751)));
     assert!(!cadence.update_motion(ms(800), &pose, false, true));
     assert!(!cadence.dwell_due(ms(1201)));
+}
+
+#[test]
+fn ack_only_viewport_sends_yield_and_settlement_without_camera_reports() {
+    use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+    let (mut app, camera, _) = catalog_app();
+    app.world_mut().resource_mut::<CatalogLoadTask>().stop();
+    let mut session = SessionStreamTask::from_health(
+        HealthResponse {
+            status: "ok".into(),
+            capabilities: [
+                CAPABILITY_DELTA_STREAM,
+                CAPABILITY_ACTIVITY_EVENTS,
+                CAPABILITY_GPU_YIELD_ACK,
+                CAPABILITY_SESSION_SETTLEMENT,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        },
+        Some(512),
+    )
+    .expect("delta streaming opens a session");
+    session.accept_frame(SessionFrame {
+        id: "session-1".into(),
+        epoch: 1,
+        coord_revision: 1,
+    });
+    let slot = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
+    session.viewport = Some(ViewportSender(slot.clone()));
+    app.insert_resource(session)
+        .insert_resource(BillboardControls::new(6144, 0))
+        .init_resource::<SessionHudState>()
+        .init_resource::<ControlBindings>()
+        .init_resource::<ControlInputState>()
+        .init_resource::<TypingFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(
+            Update,
+            (apply_session_gpu_policy, report_session_viewport).chain(),
+        );
+    let take = || slot.0.lock().unwrap().request.take();
+    app.update();
+    assert!(take().is_none());
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation += Vec3::X;
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyG);
+    app.update();
+    assert!(
+        take().is_none(),
+        "camera movement and the old shortcut send nothing"
+    );
+
+    {
+        let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+        session.accept_activity("session-1", 1, 2, true, Some(0), None);
+        session.rejection_ack = 5;
+    }
+    app.update();
+    let report = take().unwrap();
+    assert_eq!((report.yield_ack_seq, report.rejection_ack), (2, 5));
+    assert!(!report.request_around_camera);
+    app.update();
+    assert!(
+        take().is_none(),
+        "an unchanged acknowledgement sends nothing"
+    );
 }
 
 #[test]
@@ -1864,20 +1979,11 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         pitch: -0.25,
         base_speed: 6.0,
     };
-    // Numbered key holds only the legacy camera (weight 1); an unnumbered key
-    // holds a saved view with NO camera (weight 1, wins tie lexicographically
-    // because `"a"` < `"x"`), so initial Partial migration has camera = None.
     let numbered_key = ArrangementStore::view_key(
         &[FOLDER.to_owned()],
         &[],
         &ControlValues::from([("x".to_owned(), ControlValue::Number(0.0))]),
     );
-    let guess_key = ArrangementStore::view_key(
-        &[FOLDER.to_owned()],
-        &[],
-        &ControlValues::from([("a".to_owned(), ControlValue::Bool(true))]),
-    );
-
     let mut app = session_app();
     app.add_systems(Update, remember_camera_pose.after(poll_session_stream));
     app.world_mut()
@@ -1887,7 +1993,6 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
     {
         let mut store = app.world_mut().resource_mut::<ArrangementStore>();
         store.insert_test_camera(numbered_key, legacy_cam);
-        store.insert_test_view(guess_key);
     }
     let stream = install_test_stream(&mut app);
     app.world_mut()
@@ -1913,12 +2018,12 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         app.world()
             .resource::<ArrangementStore>()
             .migration_outcome(&view),
-        Some(MigrationOutcome::Partial)
+        Some(MigrationOutcome::Orphaned)
     );
     assert_eq!(
         app.world().resource::<ArrangementStore>().current_camera(),
         None,
-        "automatic default placement must not save over a partial baseline"
+        "automatic default placement must leave the deferred view empty"
     );
 
     release_tx.send(()).unwrap();
@@ -2031,6 +2136,7 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             store.insert_test_camera(numbered_key.clone(), exact_cam);
             store.insert_test_view(guess_key.clone());
             store.insert_test_camera(guess_key.clone(), partial_cam);
+            store.insert_test_partial(&view, &guess_key);
         }
         let stream = install_test_stream(&mut app);
         app.world_mut()
@@ -2095,7 +2201,7 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             if app
                 .world()
                 .resource::<ArrangementStore>()
-                .legacy_axes_probe(
+                .legacy_axes_probes(
                     &view,
                     &LegacyViewSources {
                         roots: vec![FOLDER.to_owned()],
@@ -2103,7 +2209,7 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
                         ..Default::default()
                     },
                 )
-                .is_none()
+                .is_empty()
             {
                 break;
             }
@@ -2268,7 +2374,7 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
 
 #[test]
 fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
-    use crate::arrangement_store::{MigrationOutcome, SavedCamera};
+    use crate::arrangement_store::MigrationOutcome;
 
     const FOLDER: &str = "/media/photos";
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -2306,8 +2412,7 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
         )]),
     };
     let view = input.canonical_json();
-    // Partial guess places `kept.png` at x = 1.0; exact numbered entry has no
-    // manual image placement (only a camera), so `kept.png` must return to x = 0.
+    // Same-source entries must wait until the numbered axes resolve.
     let numbered_key = ArrangementStore::view_key(
         &[FOLDER.to_owned()],
         &[],
@@ -2323,15 +2428,7 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
     app.world_mut().resource_mut::<ExplorerScene>().client = client;
     {
         let mut store = app.world_mut().resource_mut::<ArrangementStore>();
-        store.insert_test_camera(
-            numbered_key,
-            SavedCamera {
-                position: [2.0, 2.0, 2.0],
-                yaw: 0.0,
-                pitch: 0.0,
-                base_speed: 2.0,
-            },
-        );
+        store.insert_test_view(numbered_key);
         store.insert_test_view(guess_key);
     }
     let stream = install_test_stream(&mut app);
@@ -2357,11 +2454,10 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
     assert!(
         (app.world().resource::<ExplorerScene>().image_points[0]
             .position
-            .x
-            - 1.0)
+            .x)
             .abs()
             < 1e-4,
-        "partial guess should initially place kept.png at x = 1.0"
+        "the point stays at its projected position while the axes resolve"
     );
 
     // Open a folder before the delayed lookup answers; same-view migration must
@@ -2390,7 +2486,7 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
         .position
         .x;
     assert!(
-        updated_x.abs() < 1e-4,
-        "migrating to an unplaced exact arrangement must refresh rendered layout to x = 0, got {updated_x}"
+        (updated_x - 1.0).abs() < 1e-4,
+        "a resolved arrangement refreshes the scene at x = 1, got {updated_x}"
     );
 }

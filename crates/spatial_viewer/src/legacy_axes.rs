@@ -10,6 +10,7 @@
 //! is skipped. A view counts as asked only once the host gave a definite
 //! answer, so one that failed is asked again when the view next opens.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bevy::prelude::Vec3;
@@ -19,7 +20,7 @@ use spatial_api::{
     SpatialApiClient, UrlCatalog, ViewKeyInput, AUTH_TOKEN_HEADER,
 };
 
-use crate::arrangement_store::{ArrangementStore, LegacyAxesProbe};
+use crate::arrangement_store::{legacy_axes_target, ArrangementStore, LegacyAxesProbe};
 use crate::folders::ManualArrangement;
 
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
@@ -162,7 +163,10 @@ pub(crate) enum AxesSettled {
     },
     /// The plugin could not tell some axes apart; this says which, for the
     /// user, and nothing was copied.
-    Ambiguous(String),
+    Ambiguous {
+        notice: String,
+        live: bool,
+    },
     Nothing,
 }
 
@@ -170,8 +174,8 @@ pub(crate) enum AxesSettled {
 pub(crate) struct PendingAxes {
     view: String,
     input: ViewKeyInput,
-    probe: LegacyAxesProbe,
-    reply: Receiver<LookupReply>,
+    probes: Vec<LegacyAxesProbe>,
+    reply: Receiver<Vec<LookupReply>>,
 }
 
 /// The lookups in flight, at most one per view.
@@ -187,23 +191,42 @@ impl LegacyAxesLookup {
         client: SpatialApiClient,
         view: String,
         input: ViewKeyInput,
-        probe: LegacyAxesProbe,
+        probes: Vec<LegacyAxesProbe>,
         wake: impl FnOnce() + Send + 'static,
     ) {
-        if self.pending.iter().any(|pending| pending.view == view) {
+        if probes.is_empty() || self.pending.iter().any(|pending| pending.view == view) {
             return;
         }
         let (send, reply) = bounded(1);
-        let indices = probe.indices;
+        let indices: Vec<_> = probes.iter().map(|probe| probe.indices).collect();
         let sources = input.sources.clone();
         std::thread::spawn(move || {
-            let _ = send.send(lookup(&client, &indices, &sources));
+            let mut answers = BTreeMap::new();
+            let replies = indices
+                .into_iter()
+                .map(|indices| {
+                    answers
+                        .entry(indices)
+                        .or_insert_with(|| {
+                            if indices.iter().all(Option::is_none) {
+                                Ok(Some(LegacyAxesResponse {
+                                    axes: Vec::new(),
+                                    ambiguous: Vec::new(),
+                                }))
+                            } else {
+                                lookup(&client, &indices, &sources)
+                            }
+                        })
+                        .clone()
+                })
+                .collect();
+            let _ = send.send(replies);
             wake();
         });
         self.pending.push(PendingAxes {
             view,
             input,
-            probe,
+            probes,
             reply,
         });
     }
@@ -224,18 +247,22 @@ impl LegacyAxesLookup {
                     Ok(answer) => Some((at, answer)),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => {
-                        Some((at, Err("The lookup ended unexpectedly.".to_owned())))
+                        Some((at, vec![Err("The lookup ended unexpectedly.".to_owned())]))
                     }
                 }
             })?;
         let pending = self.pending.remove(at);
-        match &answer {
-            Ok(_) => store.mark_axes_asked(&pending.view),
-            Err(error) => eprintln!("Failed to look up older axes: {error}"),
+        if let Some(Err(error)) = answer.iter().find(|reply| reply.is_err()) {
+            eprintln!("Failed to look up older axes: {error}");
+            return Some(AxesSettled::Nothing);
         }
+        store.mark_axes_asked(&pending.view);
         let unchanged = camera_unchanged && store.unchanged_since_kept(arrangement);
         let settled = settle_answer(store, &pending, answer, unchanged);
-        if let AxesSettled::Migrated { live: true, .. } = &settled {
+        if matches!(
+            settled,
+            AxesSettled::Migrated { live: true, .. } | AxesSettled::Ambiguous { live: true, .. }
+        ) {
             store.reload_current(arrangement, origin);
         }
         Some(settled)
@@ -261,34 +288,104 @@ fn ambiguity_notice(ambiguous: &[LegacyAxisAmbiguity]) -> String {
     )
 }
 
+fn could_match(
+    probe: &LegacyAxesProbe,
+    answer: &LegacyAxesResponse,
+    axes: &[Option<String>; 3],
+) -> bool {
+    axes.iter().enumerate().all(|(axis, wanted)| {
+        if let Some(choices) = answer
+            .ambiguous
+            .iter()
+            .find(|choices| choices.index == axis)
+        {
+            return choices.candidates.is_empty()
+                || wanted
+                    .as_ref()
+                    .is_some_and(|key| choices.candidates.contains(key));
+        }
+        if probe.indices[axis].is_none() {
+            return &probe.named[axis] == wanted;
+        }
+        answer
+            .axes
+            .get(axis)
+            .and_then(Option::as_ref)
+            .is_none_or(|facet| wanted.as_ref() == Some(facet))
+    })
+}
+
 fn settle_answer(
     store: &mut ArrangementStore,
     pending: &PendingAxes,
-    answer: LookupReply,
+    answers: Vec<LookupReply>,
     view_unchanged: bool,
 ) -> AxesSettled {
-    let Ok(Some(answer)) = answer else {
-        return AxesSettled::Nothing;
-    };
-    if !answer.ambiguous.is_empty() {
-        return AxesSettled::Ambiguous(ambiguity_notice(&answer.ambiguous));
-    }
-    let mut axes: [Option<String>; 3] = [None, None, None];
-    for (axis, index) in pending.probe.indices.iter().enumerate() {
-        if index.is_none() {
+    let mut resolved = BTreeMap::<_, Vec<_>>::new();
+    let mut notice = None;
+    let mut ambiguities = Vec::new();
+    for (probe, answer) in pending.probes.iter().zip(answers) {
+        let Ok(Some(answer)) = answer else {
+            continue;
+        };
+        if !answer.ambiguous.is_empty() {
+            notice.get_or_insert_with(|| ambiguity_notice(&answer.ambiguous));
+            ambiguities.push((probe, answer));
             continue;
         }
-        match answer.axes.get(axis) {
-            Some(Some(key)) if !key.is_empty() => axes[axis] = Some(key.clone()),
-            _ => return AxesSettled::Nothing,
+        let axes = std::array::from_fn(|axis| {
+            if probe.indices[axis].is_some() {
+                answer.axes.get(axis)?.clone().filter(|key| !key.is_empty())
+            } else {
+                probe.named[axis].clone()
+            }
+        });
+        if probe
+            .indices
+            .iter()
+            .zip(&axes)
+            .any(|(index, key)| index.is_some() && key.is_none())
+        {
+            continue;
+        }
+        let target = legacy_axes_target(&pending.input, &axes);
+        resolved.entry(target).or_default().push((probe, axes));
+    }
+    let current = store.current_view().map(str::to_owned);
+    let mut migrated = AxesSettled::Nothing;
+    let mut live = false;
+    for (target, matches) in resolved {
+        if matches.len() > 1 {
+            notice.get_or_insert_with(|| "Multiple older arrangements resolve to the same axes. Pick the axes by hand to start a new one.".to_owned());
+            live |= store.discard_partial(&target, view_unchanged);
+            continue;
+        }
+        let (probe, axes) = &matches[0];
+        if ambiguities
+            .iter()
+            .any(|(probe, answer)| could_match(probe, answer, axes))
+        {
+            live |= store.discard_partial(&target, view_unchanged);
+            continue;
+        }
+        if let Some(target) = store.migrate_legacy_axes(&pending.input, probe, axes, view_unchanged)
+        {
+            let is_live = current.as_deref() == Some(&target);
+            if is_live || matches!(migrated, AxesSettled::Nothing) {
+                migrated = AxesSettled::Migrated {
+                    target,
+                    live: is_live,
+                };
+            }
+            live |= is_live;
         }
     }
-    match store.migrate_legacy_axes(&pending.input, &pending.probe, &axes, view_unchanged) {
-        Some(target) => {
-            let live = view_unchanged && store.current_view() == Some(target.as_str());
-            AxesSettled::Migrated { target, live }
+    match notice {
+        Some(notice) => {
+            live |= store.discard_partial(&pending.view, view_unchanged);
+            AxesSettled::Ambiguous { notice, live }
         }
-        None => AxesSettled::Nothing,
+        None => migrated,
     }
 }
 

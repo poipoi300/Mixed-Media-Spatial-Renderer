@@ -74,13 +74,12 @@ fn store_with_legacy_entry() -> ArrangementStore {
 fn pending(store: &mut ArrangementStore) -> PendingAxes {
     let input = view_input();
     let view = input.canonical_json();
-    let probe = store
-        .legacy_axes_probe(&view, &legacy_sources())
-        .expect("a legacy entry with numbered axes");
+    let probes = store.legacy_axes_probes(&view, &legacy_sources());
+    assert_eq!(probes.len(), 1);
     PendingAxes {
         view,
         input,
-        probe,
+        probes,
         reply: bounded(1).1,
     }
 }
@@ -117,14 +116,14 @@ fn target_of(pending: &PendingAxes) -> String {
 fn an_unambiguous_answer_copies_placements_folders_and_camera_and_keeps_the_old_entry() {
     let mut store = store_with_legacy_entry();
     let pending = pending(&mut store);
-    assert_eq!(pending.probe.indices, [Some(0), Some(1), Some(2)]);
+    assert_eq!(pending.probes[0].indices, [Some(0), Some(1), Some(2)]);
     let target = target_of(&pending);
     assert_ne!(
         target, pending.view,
         "the saved axes are not the opened ones"
     );
 
-    let settled = settle_answer(&mut store, &pending, Ok(Some(resolved())), true);
+    let settled = settle_answer(&mut store, &pending, vec![Ok(Some(resolved()))], true);
     assert_eq!(
         settled,
         AxesSettled::Migrated {
@@ -156,8 +155,10 @@ fn an_ambiguous_answer_names_the_candidates_and_changes_nothing() {
             reason: "two facets tie".to_owned(),
         }],
     };
-    let AxesSettled::Ambiguous(notice) =
-        settle_answer(&mut store, &pending, Ok(Some(ambiguous)), true)
+    let AxesSettled::Ambiguous {
+        notice,
+        live: false,
+    } = settle_answer(&mut store, &pending, vec![Ok(Some(ambiguous))], true)
     else {
         panic!("an ambiguous answer is reported");
     };
@@ -189,7 +190,7 @@ fn an_answer_that_leaves_a_needed_axis_open_or_no_answer_copies_nothing() {
         Err("refused".to_owned()),
     ] {
         assert_eq!(
-            settle_answer(&mut store, &pending, answer, true),
+            settle_answer(&mut store, &pending, vec![answer], true),
             AxesSettled::Nothing
         );
         assert_eq!(store.test_contents(&target), None);
@@ -201,14 +202,15 @@ fn a_view_with_its_own_arrangement_or_one_already_answered_is_not_looked_up() {
     let mut store = store_with_legacy_entry();
     let own = view_input().canonical_json();
     store.insert_test_view(own.clone());
-    assert_eq!(store.legacy_axes_probe(&own, &legacy_sources()), None);
+    assert!(store.legacy_axes_probes(&own, &legacy_sources()).is_empty());
 
     let mut store = store_with_legacy_entry();
     let first = pending(&mut store);
     store.mark_axes_asked(&first.view);
-    assert_eq!(
-        store.legacy_axes_probe(&first.view, &legacy_sources()),
-        None,
+    assert!(
+        store
+            .legacy_axes_probes(&first.view, &legacy_sources())
+            .is_empty(),
         "answered once per run"
     );
 }
@@ -222,7 +224,9 @@ fn an_arrangement_without_numbered_axes_is_not_a_candidate() {
         &ControlValues::new(),
     ));
     let view = view_input().canonical_json();
-    assert_eq!(store.legacy_axes_probe(&view, &legacy_sources()), None);
+    assert!(store
+        .legacy_axes_probes(&view, &legacy_sources())
+        .is_empty());
 }
 
 fn read_request(socket: &mut TcpStream) -> (String, String, Vec<u8>) {
@@ -370,16 +374,15 @@ fn an_answer_for_the_view_on_show_fills_it_unless_the_user_has_arranged_it() {
             &ProjectionPage::default(),
             Vec3::ZERO,
         );
-        let probe = store
-            .legacy_axes_probe(&view, &legacy_sources())
-            .expect("a candidate");
+        let probes = store.legacy_axes_probes(&view, &legacy_sources());
+        assert_eq!(probes.len(), 1);
         let (send, reply) = bounded(1);
-        send.send(Ok(Some(resolved()))).unwrap();
+        send.send(vec![Ok(Some(resolved()))]).unwrap();
         let mut lookup = LegacyAxesLookup {
             pending: vec![PendingAxes {
                 view: view.clone(),
                 input,
-                probe,
+                probes,
                 reply,
             }],
         };
@@ -448,18 +451,17 @@ fn settled(lookup: &mut LegacyAxesLookup, store: &mut ArrangementStore) -> AxesS
 fn ask_once(client: &SpatialApiClient, store: &mut ArrangementStore) -> AxesSettled {
     let input = view_input();
     let view = input.canonical_json();
-    let probe = store
-        .legacy_axes_probe(&view, &legacy_sources())
-        .expect("the view is still to be asked about");
+    let probes = store.legacy_axes_probes(&view, &legacy_sources());
+    assert_eq!(probes.len(), 1);
     let mut lookup = LegacyAxesLookup::default();
-    lookup.start(client.clone(), view, input, probe, || {});
+    lookup.start(client.clone(), view, input, probes, || {});
     settled(&mut lookup, store)
 }
 
 fn still_to_ask(store: &ArrangementStore) -> bool {
-    store
-        .legacy_axes_probe(&view_input().canonical_json(), &legacy_sources())
-        .is_some()
+    !store
+        .legacy_axes_probes(&view_input().canonical_json(), &legacy_sources())
+        .is_empty()
 }
 
 #[test]
@@ -514,16 +516,15 @@ fn a_view_being_asked_about_is_not_asked_about_twice() {
     let mut store = store_with_legacy_entry();
     let input = view_input();
     let view = input.canonical_json();
-    let probe = store
-        .legacy_axes_probe(&view, &legacy_sources())
-        .expect("a candidate");
+    let probes = store.legacy_axes_probes(&view, &legacy_sources());
+    assert_eq!(probes.len(), 1);
     let mut lookup = LegacyAxesLookup::default();
     for _ in 0..2 {
         lookup.start(
             client.clone(),
             view.clone(),
             input.clone(),
-            probe.clone(),
+            probes.clone(),
             || {},
         );
     }
@@ -553,4 +554,134 @@ fn legacy_web_facets_use_the_active_source_alias() {
         resolve_url_axis("std.hierarchy", "web-pages"),
         "std.hierarchy"
     );
+}
+
+#[test]
+fn the_worker_inspects_every_numbered_arrangement_before_migrating() {
+    let mut store = store_with_legacy_entry();
+    let second = ArrangementStore::view_key(
+        &legacy_sources().roots,
+        &[],
+        &ControlValues::from([("x".to_owned(), ControlValue::Number(7.0))]),
+    );
+    store.insert_test_camera(second, camera());
+    let input = view_input();
+    let view = input.canonical_json();
+    let probes = store.legacy_axes_probes(&view, &legacy_sources());
+    assert_eq!(probes.len(), 2);
+    let wanted = [Some("std.created_at".to_owned()), None, None];
+    let (client, server) = serve(vec![
+        listed(vec![summary("example.layout", true)]),
+        ("200 OK", serde_json::to_string(&resolved()).unwrap()),
+        listed(vec![summary("example.layout", true)]),
+        (
+            "200 OK",
+            serde_json::to_string(&answer([Some("std.created_at"), None, None])).unwrap(),
+        ),
+    ]);
+    let mut lookup = LegacyAxesLookup::default();
+    lookup.start(client, view, input.clone(), probes, || {});
+    assert!(matches!(
+        settled(&mut lookup, &mut store),
+        AxesSettled::Migrated { .. }
+    ));
+    let target = legacy_axes_target(&input, &wanted);
+    let mut arrangement = ManualArrangement::default();
+    store.switch_view(
+        target,
+        &mut arrangement,
+        &ProjectionPage::default(),
+        Vec3::ZERO,
+    );
+    assert_eq!(store.current_camera(), Some(camera()));
+    server.join().unwrap();
+}
+
+#[test]
+fn ambiguous_axes_clear_an_unchanged_provisional_copy_on_screen() {
+    let mut store = store_with_legacy_entry();
+    let mut pending = pending(&mut store);
+    store.insert_test_partial(&pending.view, &legacy_key());
+    let mut arrangement = ManualArrangement::default();
+    store.switch_view(
+        pending.view.clone(),
+        &mut arrangement,
+        &ProjectionPage::default(),
+        Vec3::ZERO,
+    );
+    assert_eq!(arrangement.folders_made(), 1);
+    let (send, reply) = bounded(1);
+    pending.reply = reply;
+    send.send(vec![Ok(Some(LegacyAxesResponse {
+        axes: vec![None, None, None],
+        ambiguous: vec![LegacyAxisAmbiguity {
+            index: 0,
+            candidates: vec!["one".into(), "two".into()],
+            reason: String::new(),
+        }],
+    }))])
+    .unwrap();
+    let mut lookup = LegacyAxesLookup {
+        pending: vec![pending],
+    };
+    assert!(matches!(
+        lookup.settle(&mut store, &mut arrangement, true, Vec3::ZERO),
+        Some(AxesSettled::Ambiguous { live: true, .. })
+    ));
+    assert!(arrangement.snapshot().contents.made_folders.is_empty());
+    assert_eq!(store.current_camera(), None);
+    assert!(store.test_contents(&legacy_key()).is_some());
+}
+
+#[test]
+fn a_source_match_with_named_axes_waits_for_the_matching_view() {
+    let mut store = ArrangementStore::in_memory();
+    let named = ArrangementStore::view_key(
+        &legacy_sources().roots,
+        &[],
+        &ControlValues::from([
+            ("x".into(), ControlValue::Text("std.created_at".into())),
+            ("y".into(), ControlValue::Text("std.hierarchy".into())),
+        ]),
+    );
+    store.insert_test_camera(named, camera());
+    let input = view_input();
+    let view = input.canonical_json();
+    let mut arrangement = ManualArrangement::default();
+    store.switch_view_migrating(
+        view.clone(),
+        &legacy_sources(),
+        &Default::default(),
+        &mut arrangement,
+        &ProjectionPage::default(),
+        Vec3::ZERO,
+    );
+    assert_eq!(store.current_camera(), None);
+    let probes = store.legacy_axes_probes(&view, &legacy_sources());
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].indices, [None; 3]);
+    let mut lookup = LegacyAxesLookup::default();
+    lookup.start(
+        SpatialApiClient::new("http://127.0.0.1:1"),
+        view.clone(),
+        input,
+        probes,
+        || {},
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(settled) = lookup.settle(&mut store, &mut arrangement, true, Vec3::ZERO) {
+            assert_eq!(
+                settled,
+                AxesSettled::Migrated {
+                    target: view,
+                    live: true
+                }
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(store.current_camera(), Some(camera()));
 }
