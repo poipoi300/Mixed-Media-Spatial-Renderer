@@ -81,6 +81,14 @@ impl<'a> Facets<'a> {
             .is_some_and(|(_, column)| matches!(column, FacetColumn::NumericF32 { .. }))
     }
 
+    pub fn uses_numeric_buckets(&self, key: &str) -> bool {
+        key != CREATED_AT
+            && self
+                .columns
+                .get(key)
+                .is_some_and(|(_, column)| matches!(column, FacetColumn::NumericF32 { .. }))
+    }
+
     pub fn display_name(&self, key: &str) -> String {
         if let Some((name, _)) = self.columns.get(key) {
             if !name.is_empty() && *name != key {
@@ -131,7 +139,7 @@ impl<'a> Facets<'a> {
                     values.len() == self.count,
                     "facet {key} must have one value per item"
                 );
-                if key != CREATED_AT {
+                if self.uses_numeric_buckets(key) {
                     return Ok(numeric_buckets(&values, bucket_count));
                 }
                 values

@@ -354,6 +354,17 @@ fn unavailable_facet_keys_survive_but_numeric_axis_indices_are_rejected() {
 }
 
 #[test]
+fn membership_growth_preserves_the_coordinate_frame() {
+    let (mut params, _) = mixed();
+    params.control_values.clear();
+    params.facet_columns.clear();
+    let before = run(&params, &AttachmentMap::default());
+    params.item_ids.push(99);
+    let after = run(&params, &AttachmentMap::default());
+    assert_eq!(before.frame_id, after.frame_id);
+}
+
+#[test]
 fn packing_and_spacing_change_the_block_frame() {
     let (mut params, attachments) = mixed();
     params.control_values.clear();

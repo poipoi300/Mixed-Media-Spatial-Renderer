@@ -110,20 +110,16 @@ pub fn project_layout(
     hash.update(serde_json::to_vec(&keys)?);
     hash.update(controls.packing.id());
     hash.update(controls.spacing.to_le_bytes());
-    for &(id, index, _) in &items {
-        hash.update(id.to_le_bytes());
-        for rank in index {
-            hash.update(rank.to_le_bytes());
-        }
+    if keys.iter().any(|key| facets.uses_numeric_buckets(key)) {
+        hash.update(controls.bucket_count.to_le_bytes());
     }
+    hash.update([u8::from(controls.unmapped_missing)]);
     let cells = cells
         .into_iter()
         .map(|(index, size)| {
             let raw_labels = std::array::from_fn::<_, 3, _>(|axis| axes[axis].label(index[axis]));
             // The values, including null, identify a group across projected pages.
             let key = serde_json::to_string(&(keys, raw_labels))?;
-            hash.update((key.len() as u64).to_le_bytes());
-            hash.update(&key);
             let labels = std::array::from_fn(|axis| {
                 (keys[axis] != NONE).then(|| {
                     raw_labels[axis]

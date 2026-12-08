@@ -174,6 +174,31 @@ fn frame_tracks_coordinates_and_ignores_debug_and_page_changes() {
 }
 
 #[test]
+fn an_append_preserves_the_frame_and_capped_page_after_randomizing() {
+    let shapes = Shapes::default();
+    let mut params = params(20);
+    params.limit = 8;
+    let plain = run(&shapes, &params);
+    params.item_ids.push(20);
+    assert_eq!(run(&shapes, &params).frame_id, plain.frame_id);
+
+    params.activated = Some("randomize".into());
+    let randomized = run(&shapes, &params);
+    params.activated = None;
+    params.item_ids.push(21);
+    let appended = run(&shapes, &params);
+    assert_eq!(appended.frame_id, randomized.frame_id);
+    let ids = |result: LayoutProjectResult| {
+        result
+            .points
+            .into_iter()
+            .map(|point| point.item_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(appended), ids(randomized));
+}
+
+#[test]
 fn invalid_submission_is_rejected_without_randomizing() {
     let mut params = params(9);
     let shapes = Shapes::default();

@@ -23,10 +23,11 @@ use crate::panel::{Controls, RANDOMIZE};
 
 const MAX_SHUFFLED_CATALOGS: usize = 32;
 
-/// Keeps Randomize repeatable across pages and isolated by catalog membership.
+/// Keeps Randomize repeatable across pages. Later admissions are appended
+/// behind the items that were present when it was pressed.
 #[derive(Default)]
 pub struct Shapes {
-    shuffles: Mutex<VecDeque<([u8; 32], u64)>>,
+    shuffles: Mutex<VecDeque<(Vec<u64>, u64)>>,
 }
 
 impl PluginLifecycle for Shapes {
@@ -91,19 +92,15 @@ impl Shapes {
             Vec::new()
         };
         let videos = paths.iter().flatten().filter(|path| is_video(path)).count();
-        let mut hash = Sha256::new();
-        for item_id in &params.item_ids {
-            hash.update(item_id.to_le_bytes());
-        }
-        let catalog: [u8; 32] = hash.finalize_reset().into();
-        let shuffle_round = self.shuffle_round(
-            catalog,
+        let (shuffled_count, shuffle_round) = self.shuffle(
+            &params.item_ids,
             total != 0 && params.activated.as_deref() == Some(RANDOMIZE),
         );
         let seed = controls.seed_value();
         let mut order: Vec<_> = (0..total).collect();
-        if shuffle_round > 0 {
-            Rng::new(seed ^ shuffle_round.wrapping_mul(0x9E37_79B9)).shuffle(&mut order);
+        if shuffled_count > 0 {
+            Rng::new(seed ^ shuffle_round.wrapping_mul(0x9E37_79B9))
+                .shuffle(&mut order[..shuffled_count]);
         }
 
         let points = if hierarchical {
@@ -138,20 +135,13 @@ impl Shapes {
         };
         cancel.check()?;
 
-        hash.update(catalog);
+        let mut hash = Sha256::new();
         hash.update(controls.shape.id());
         hash.update(shuffle_round.to_le_bytes());
         if shuffle_round != 0 || (!hierarchical && controls.jitter) {
             hash.update(seed.to_le_bytes());
         }
-        if hierarchical {
-            for row in &levels {
-                for label in row {
-                    hash.update((label.len() as u64).to_le_bytes());
-                    hash.update(label);
-                }
-            }
-        } else {
+        if !hierarchical {
             hash.update((controls.radius as f32).to_le_bytes());
             hash.update([u8::from(controls.jitter)]);
             if controls.shape.has_fill() {
@@ -193,11 +183,19 @@ impl Shapes {
         })
     }
 
-    fn shuffle_round(&self, catalog: [u8; 32], activate: bool) -> u64 {
+    fn shuffle(&self, catalog: &[u64], activate: bool) -> (usize, u64) {
         let mut shuffles = self.shuffles.lock().unwrap();
-        let entry = shuffles.iter().position(|(key, _)| *key == catalog);
+        let entry = shuffles
+            .iter()
+            .enumerate()
+            .filter(|(_, (items, _))| catalog.starts_with(items))
+            .max_by_key(|(_, (items, _))| items.len())
+            .map(|(index, _)| index);
         if !activate {
-            return entry.map_or(0, |index| shuffles[index].1);
+            return entry.map_or((0, 0), |index| {
+                let (items, round) = &shuffles[index];
+                (items.len(), *round)
+            });
         }
         let round = entry
             .and_then(|index| shuffles.remove(index))
@@ -205,8 +203,8 @@ impl Shapes {
         if shuffles.len() == MAX_SHUFFLED_CATALOGS {
             shuffles.pop_front();
         }
-        shuffles.push_back((catalog, round));
-        round
+        shuffles.push_back((catalog.to_vec(), round));
+        (catalog.len(), round)
     }
 }
 
