@@ -1013,6 +1013,7 @@ pub enum ViewerUiPanel {
     StartOverlay,
     SourceRow(usize),
     SourceField(usize),
+    SourceFieldSteps(usize),
     PauseWindows,
     WindowRow(usize),
     WindowKeyboardHint,

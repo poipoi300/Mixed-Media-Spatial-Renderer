@@ -664,31 +664,42 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
                         ViewerUiText::SourceFieldValue(field_index),
                     ));
-                for (step, label) in [(Step::Lower, "−"), (Step::Higher, "+")] {
-                    spawn_small_key_content(
-                        controls,
-                        ViewerUiButton::SourceFieldStep(field_index, step),
-                        Children::spawn((
-                            Spawn((
-                                chevron(step),
-                                HudKeyLabel,
-                                SourceStepGlyph {
-                                    index: field_index,
-                                    choice: true,
-                                },
-                            )),
-                            Spawn((
-                                Text::new(label),
-                                Node::default(),
-                                HudKeyLabel,
-                                SourceStepGlyph {
-                                    index: field_index,
-                                    choice: false,
-                                },
-                            )),
-                        )),
-                    );
-                }
+                controls
+                    .spawn((
+                        Node {
+                            display: Display::None,
+                            column_gap: Val::Px(4.0),
+                            ..default()
+                        },
+                        ViewerUiPanel::SourceFieldSteps(field_index),
+                    ))
+                    .with_children(|steppers| {
+                        for (step, label) in [(Step::Lower, "−"), (Step::Higher, "+")] {
+                            spawn_small_key_content(
+                                steppers,
+                                ViewerUiButton::SourceFieldStep(field_index, step),
+                                Children::spawn((
+                                    Spawn((
+                                        chevron(step),
+                                        HudKeyLabel,
+                                        SourceStepGlyph {
+                                            index: field_index,
+                                            choice: true,
+                                        },
+                                    )),
+                                    Spawn((
+                                        Text::new(label),
+                                        Node::default(),
+                                        HudKeyLabel,
+                                        SourceStepGlyph {
+                                            index: field_index,
+                                            choice: false,
+                                        },
+                                    )),
+                                )),
+                            );
+                        }
+                    });
             });
         });
 }
@@ -801,7 +812,7 @@ pub(crate) fn source_form_text(
             .map(|entry| describe_source(entry, form.schema_of(&entry.plugin_id)))
             .unwrap_or_default(),
         ViewerUiText::SourceTypeLabel => form.type_label(),
-        ViewerUiText::SourceTypeDetail => truncate_path_label(&form.type_detail(), 80),
+        ViewerUiText::SourceTypeDetail => form.type_detail(),
         ViewerUiText::SourceFormStatus => form.status_line(),
         ViewerUiText::SourceFieldLabel(index) => form
             .visible_fields()
@@ -846,6 +857,11 @@ pub(crate) fn source_form_panel_display(
     match panel {
         ViewerUiPanel::SourceRow(index) => Some(display_if(index < start_menu.sources.len())),
         ViewerUiPanel::SourceField(index) => Some(display_if(index < form.field_count())),
+        ViewerUiPanel::SourceFieldSteps(index) => Some(display_if(
+            form.visible_fields()
+                .get(index)
+                .is_some_and(|field| field.kind != FieldKind::Text),
+        )),
         _ => None,
     }
 }
@@ -861,7 +877,11 @@ pub(crate) fn source_key_enabled(
             !start_menu.picking_folder
         }
         ViewerUiButton::SourceTypeStep(_) => form.schemas.len() > 1 && !form.validating(),
-        ViewerUiButton::SourceFieldStep(index, _) | ViewerUiButton::SourceFieldEdit(index) => form
+        ViewerUiButton::SourceFieldStep(index, _) => form
+            .visible_fields()
+            .get(index)
+            .is_some_and(|field| field.kind != FieldKind::Text && !field.disabled),
+        ViewerUiButton::SourceFieldEdit(index) => form
             .visible_fields()
             .get(index)
             .is_some_and(|field| !field.disabled),
@@ -957,6 +977,8 @@ mod tests {
     #[test]
     fn numbered_url_form_renders_all_fields_and_uses_embedded_type_arrows() {
         let mut schema = url_schema();
+        schema.description = "Collect images, videos, and streams from a web page, with options for paging and following links.".into();
+        let description = schema.description.clone();
         schema.widgets.extend([
             number_widget("page_step", "Page step", 1.0),
             number_widget("max_items", "Max items", 10.0),
@@ -983,10 +1005,26 @@ mod tests {
         let visible = rows
             .iter(world)
             .filter(|&&panel| {
-                source_form_panel_display(panel, &start, &form) == Some(Display::Flex)
+                matches!(panel, ViewerUiPanel::SourceField(_))
+                    && source_form_panel_display(panel, &start, &form) == Some(Display::Flex)
             })
             .count();
         assert_eq!(visible, 10);
+        for (index, expected) in [(0, Display::None), (1, Display::Flex)] {
+            assert!(rows.iter(world).any(|&panel| {
+                matches!(panel, ViewerUiPanel::SourceFieldSteps(row) if row == index)
+                    && source_form_panel_display(panel, &start, &form) == Some(expected)
+            }));
+        }
+        assert_eq!(
+            source_form_text(
+                ViewerUiText::SourceTypeDetail,
+                &start,
+                &form,
+                &TextEntry::default()
+            ),
+            Some(description)
+        );
 
         let mut buttons = world.query::<(&ViewerUiButton, &Children)>();
         let icons: Vec<_> = buttons
@@ -995,6 +1033,7 @@ mod tests {
                 let ViewerUiButton::SourceTypeStep(step) = button else {
                     return None;
                 };
+                assert!(world.get::<HudKeyLabel>(children[0]).is_some());
                 let image = world.get::<ImageNode>(children[0]).unwrap();
                 Some((*step, image.image.clone()))
             })

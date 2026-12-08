@@ -141,11 +141,14 @@ fn legacy_request(
     }
 }
 
-fn resolve_url_axis(key: &str, alias: &str) -> String {
+pub(crate) fn legacy_url_axis_suffix(key: &str) -> Option<&str> {
     key.strip_prefix("std.url_")
         .or_else(|| key.strip_prefix("url-catalog."))
         .filter(|suffix| matches!(*suffix, "catalog" | "page" | "linked_page"))
-        .map_or_else(|| key.to_owned(), |suffix| format!("{alias}.{suffix}"))
+}
+
+pub(crate) fn resolve_url_axis(key: &str, alias: &str) -> String {
+    legacy_url_axis_suffix(key).map_or_else(|| key.to_owned(), |suffix| format!("{alias}.{suffix}"))
 }
 
 /// What the viewer does with an answer.

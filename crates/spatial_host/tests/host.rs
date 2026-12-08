@@ -729,14 +729,14 @@ mod live_plugin {
                     reply(&mut socket, &request, Value::Null);
                 }
                 PLUGIN_HEALTH => reply(&mut socket, &request, json!({"ok":true})),
-                SOURCE_VALIDATE if alias == "plot" => {
+                SOURCE_VALIDATE if matches!(alias.as_str(), "plot" | "plot-secondary") => {
                     let config = &request.params["config"];
                     let path = config["path"].as_str().unwrap_or_default();
                     reply(
                         &mut socket,
                         &request,
                         json!({
-                            "valid": Path::new(path).is_file(),
+                            "valid": Path::new(path).exists(),
                             "normalized": config,
                         }),
                     );
@@ -744,18 +744,22 @@ mod live_plugin {
                 SOURCE_INGEST => {
                     let params: SourceIngestParams =
                         serde_json::from_value(request.params.clone()).unwrap();
-                    if alias == "plot" {
+                    if matches!(alias.as_str(), "plot" | "plot-secondary") {
                         let config = &params.entries[0].config;
                         let items: Vec<_> = ["path", "outside"]
                             .into_iter()
-                            .map(|key| {
-                                let path = config[key].as_text();
-                                json!({
-                                    "item_key": format!("plot:{key}"), "primary_kind": "image",
+                            .filter_map(|key| {
+                                let path = config.get(key)?.as_text();
+                                if !Path::new(&path).is_file() {
+                                    return None;
+                                }
+                                Some(json!({
+                                    "item_key": format!("{alias}:{key}"), "primary_kind": "image",
+                                    "local_file": path,
                                     "face_label": key,
                                     "representations": [{"role": "primary", "mime": "image/png",
                                         "access": {"kind": "file_path", "path": path}}],
-                                })
+                                }))
                             })
                             .collect();
                         notification(
@@ -1015,7 +1019,10 @@ mod live_plugin {
         let images = root.join("standalone");
         fs::create_dir(&images).unwrap();
         let media = images.join("sample.png");
-        let outside = root.join("outside.png");
+        let secondary = root.join("secondary");
+        fs::create_dir(&secondary).unwrap();
+        let anchor = secondary.join("anchor.png");
+        let outside = secondary.join("sample.png");
         // A PNG header is enough for dimensions, with no external image fixture.
         let header = [
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 32, 0,
@@ -1023,7 +1030,11 @@ mod live_plugin {
         ];
         fs::write(&media, header).unwrap();
         fs::write(&outside, header).unwrap();
-        manifest(&plugins, "plot", "[[sources]]\nid = 'plot'\nlabel = 'Plot'");
+        fs::write(&anchor, header).unwrap();
+        for alias in ["plot", "plot-secondary"] {
+            manifest(&plugins, alias, "[[sources]]\nid = 'plot'\nlabel = 'Plot'");
+            executable(&plugins, alias);
+        }
         manifest(
             &plugins,
             "probe-reader",
@@ -1036,10 +1047,9 @@ role = "primary"
 mime = ["image/png"]
 "#,
         );
-        executable(&plugins, "plot");
         executable(&plugins, "probe-reader");
         let harness = Harness::new(&state, Some(&plugins));
-        let request = projection().with_sources(vec![spatial_api::SourceEntry {
+        let primary = spatial_api::SourceEntry {
             plugin_id: "builtin:plot".into(),
             entry_id: "standalone".into(),
             config: [
@@ -1053,7 +1063,17 @@ mime = ["image/png"]
                 ),
             ]
             .into(),
-        }]);
+        };
+        let secondary = spatial_api::SourceEntry {
+            plugin_id: "builtin:plot-secondary".into(),
+            entry_id: "secondary".into(),
+            config: [(
+                "path".into(),
+                spatial_api::ControlValue::Text(anchor.to_string_lossy().into_owned()),
+            )]
+            .into(),
+        };
+        let request = projection().with_sources(vec![primary, secondary]);
         let projection = harness.api.projection(&request).unwrap().projection;
         let inside = projection
             .points
@@ -1067,6 +1087,12 @@ mime = ["image/png"]
             .find(|point| point.point_key.as_deref() == Some("plot:outside"))
             .unwrap();
         assert_eq!((outside.width, outside.height), (None, None));
+        let secondary = projection
+            .points
+            .iter()
+            .find(|point| point.point_key.as_deref() == Some("plot-secondary:path"))
+            .unwrap();
+        assert_eq!((secondary.width, secondary.height), (Some(32), Some(24)));
 
         let readings = fs::read_dir(state.join("plugins"))
             .unwrap()
@@ -1081,6 +1107,80 @@ mime = ["image/png"]
         assert_eq!(inside["read"], true);
         assert!(inside["facets"]["std.created_at"].is_number(), "{inside}");
         assert_eq!(read("plot-outside")["read"], false);
+        assert_eq!(read("plot-secondary-path")["read"], true);
+    }
+
+    #[test]
+    fn local_scan_keeps_media_in_shared_plugin_source_folders() {
+        use spatial_api::{ControlValue, SourceEntry};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        let local = scratch.path().join("local");
+        let shared = local.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let plot = shared.join("plot.png");
+        let ordinary = shared.join("ordinary.png");
+        fs::write(&plot, b"plot").unwrap();
+        fs::write(&ordinary, b"ordinary image").unwrap();
+        manifest(&plugins, "plot", "[[sources]]\nid = 'plot'\nlabel = 'Plot'");
+        executable(&plugins, "plot");
+        let harness = Harness::new(&state, Some(&plugins));
+
+        for path in [&shared, &plot] {
+            let request = projection()
+                .with_roots(vec![local.to_string_lossy().into_owned()])
+                .with_sources(vec![SourceEntry {
+                    plugin_id: "builtin:plot".into(),
+                    entry_id: "shared".into(),
+                    config: [(
+                        "path".into(),
+                        ControlValue::Text(path.to_string_lossy().into_owned()),
+                    )]
+                    .into(),
+                }]);
+            let page = harness.api.projection(&request).unwrap().projection;
+            assert_eq!(page.total, 2, "{path:?}");
+            for path in [&plot, &ordinary] {
+                assert!(page
+                    .points
+                    .iter()
+                    .any(|point| point.path == path.to_string_lossy()));
+            }
+        }
+    }
+
+    #[test]
+    fn local_scan_skips_managed_url_cache_under_a_custom_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        let media = scratch.path().join("media");
+        let cache = media.join("custom-cache");
+        fs::create_dir_all(&state).unwrap();
+        for dir in ["catalogs", "downloads"] {
+            let managed = cache.join("v1").join(dir);
+            fs::create_dir_all(&managed).unwrap();
+            fs::write(managed.join("managed.png"), b"managed").unwrap();
+        }
+        let ordinary = cache.join("ordinary.png");
+        fs::write(&ordinary, b"ordinary image").unwrap();
+        fs::write(
+            state.join("plugins.toml"),
+            format!(
+                "[plugins.\"builtin:url-catalog\".settings]\ncache_dir = {:?}\n",
+                cache.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        manifest(&plugins, "url-catalog", "");
+        executable(&plugins, "url-catalog");
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = projection().with_roots(vec![media.to_string_lossy().into_owned()]);
+        let page = harness.api.projection(&request).unwrap().projection;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.points[0].path, ordinary.to_string_lossy());
     }
 
     #[test]

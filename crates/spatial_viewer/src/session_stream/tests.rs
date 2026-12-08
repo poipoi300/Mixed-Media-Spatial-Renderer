@@ -2100,7 +2100,7 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
                     &LegacyViewSources {
                         roots: vec![FOLDER.to_owned()],
                         url_catalogs: Vec::new(),
-                        values: ControlValues::new(),
+                        ..Default::default()
                     },
                 )
                 .is_none()

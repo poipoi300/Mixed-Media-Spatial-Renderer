@@ -22,6 +22,7 @@ use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewS
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement, PlacedCamera};
 use crate::catalog_session::user_state_directory;
 use crate::folders::{ArrangedContents, FolderKey, ManualArrangement, ManualPlacement};
+use crate::legacy_axes::resolve_url_axis;
 use crate::manual_spacing::SelectionState;
 use crate::media_settings::{read_state_file, SettingsWriter};
 use crate::{ExplorerScene, FlyCamera};
@@ -66,10 +67,13 @@ struct SavedArrangement {
 }
 
 impl SavedArrangement {
-    fn translate_group_keys(&mut self, axes: &[Option<String>; 3]) {
-        let axes = axes
-            .each_ref()
-            .map(|axis| axis.as_deref().unwrap_or("none"));
+    fn translate_group_keys(&mut self, axes: &[Option<String>; 3], url_alias: Option<&str>) {
+        let axes = axes.each_ref().map(|axis| {
+            resolve_url_axis(
+                axis.as_deref().unwrap_or("none"),
+                url_alias.unwrap_or("url-catalog"),
+            )
+        });
         let translate = |key: &mut String| {
             let parts: Vec<_> = key.split('\x1f').collect();
             let Ok(parts) = <[_; 3]>::try_from(parts) else {
@@ -82,7 +86,7 @@ impl SavedArrangement {
                             && matches!(*label, "no length" | "(no length)"))
                 })
             });
-            *key = serde_json::to_string(&(axes, labels)).expect("group key encodes");
+            *key = serde_json::to_string(&(&axes, labels)).expect("group key encodes");
         };
         let folder_key = |key: &mut SavedFolderKey| {
             if let SavedFolderKey::Group(key) = key {
@@ -275,6 +279,7 @@ impl LegacyControlIds {
 pub(crate) struct LegacyViewSources {
     pub roots: Vec<String>,
     pub url_catalogs: Vec<UrlCatalog>,
+    pub url_alias: Option<String>,
     pub values: ControlValues,
 }
 
@@ -798,7 +803,7 @@ impl ArrangementStore {
                     if let Some(axes) = dimensions_view_axes(view)
                         .filter(|_| outcome == MigrationOutcome::Migrated || !needs_axis_lookup)
                     {
-                        saved.translate_group_keys(&axes);
+                        saved.translate_group_keys(&axes, legacy.url_alias.as_deref());
                     }
                     self.views.insert(view.to_owned(), saved);
                 }
@@ -964,7 +969,7 @@ impl ArrangementStore {
         match saved {
             Some(mut saved) => {
                 if input.layout_id.rsplit("::").next() == Some("dimensions") {
-                    saved.translate_group_keys(axes);
+                    saved.translate_group_keys(axes, None);
                 }
                 self.views.insert(target.clone(), saved);
             }
@@ -1264,8 +1269,8 @@ mod tests {
     fn legacy_sources(values: ControlValues) -> LegacyViewSources {
         LegacyViewSources {
             roots: vec!["E:/b".to_owned(), "E:/a".to_owned()],
-            url_catalogs: Vec::new(),
             values,
+            ..default()
         }
     }
 
@@ -1907,6 +1912,45 @@ mod tests {
             );
         }
         assert_eq!(store.views["legacy"], saved);
+    }
+
+    #[test]
+    fn legacy_named_url_axes_use_the_current_alias_in_group_keys() {
+        let values = ControlValues::new();
+        let mut legacy = legacy_sources(values.clone());
+        legacy.url_catalogs = vec![UrlCatalog::new("https://example.test")];
+        legacy.url_alias = Some("web".into());
+        let old = ArrangementStore::view_key(&legacy.roots, &legacy.url_catalogs, &values);
+        let saved = SavedArrangement {
+            deleted_groups: vec!["=Gallery\x1f=2\x1f=Linked".into()],
+            ..Default::default()
+        };
+        let mut store = store_with([(old, saved)], []);
+        let mut input = view_input("dimensions::dimensions");
+        input.view_values = ControlValues::from([
+            (
+                "dimensions::x_axis".into(),
+                ControlValue::Text("std.url_catalog".into()),
+            ),
+            (
+                "dimensions::y_axis".into(),
+                ControlValue::Text("url-catalog.page".into()),
+            ),
+            (
+                "dimensions::z_axis".into(),
+                ControlValue::Text("std.url_linked_page".into()),
+            ),
+        ]);
+        let target = input.canonical_json();
+        store.migrate_legacy(&target, &legacy, &LegacyControlIds::shapes());
+        assert_eq!(
+            store.views[&target].deleted_groups,
+            [serde_json::json!([
+                ["web.catalog", "web.page", "web.linked_page"],
+                ["Gallery", "2", "Linked"]
+            ])
+            .to_string()]
+        );
     }
 
     #[test]

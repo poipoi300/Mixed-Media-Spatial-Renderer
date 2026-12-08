@@ -41,6 +41,8 @@ const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 128;
 const MAX_IN_FLIGHT: usize = 64;
 
+pub type SourceReadRoots = Arc<RwLock<BTreeMap<String, Vec<PathBuf>>>>;
+
 #[derive(Debug, Clone)]
 pub struct ReadGrant {
     pub item_id: u64,
@@ -49,7 +51,7 @@ pub struct ReadGrant {
     pub mime: String,
     pub stamp: Option<ContentStamp>,
     pub roots: Arc<Vec<PathBuf>>,
-    pub source_roots: Option<Arc<RwLock<Vec<PathBuf>>>>,
+    pub source_roots: Option<(SourceReadRoots, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,12 +63,15 @@ struct ReadItemParams {
 
 fn read_grant(grant: &ReadGrant, limit: Option<usize>) -> Result<Vec<u8>> {
     let mut file = {
-        let roots = grant
+        let source = grant
             .source_roots
             .as_ref()
-            .and_then(|roots| roots.read().ok());
+            .and_then(|(roots, owner)| Some((roots.read().ok()?, owner)));
         let path = approved_path(&grant.path, &grant.roots)
-            .or_else(|| approved_path(&grant.path, roots.as_deref()?))
+            .or_else(|| {
+                let (roots, owner) = source.as_ref()?;
+                approved_path(&grant.path, roots.get(*owner)?)
+            })
             .context("access denied")?;
         transport::open_approved(&path)?
     };

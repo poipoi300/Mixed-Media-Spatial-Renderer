@@ -70,18 +70,23 @@ impl<'a> Facets<'a> {
         }
     }
 
-    pub fn default_axes(&self, bucket_count: usize) -> Result<[&str; 3]> {
-        let has_values = |key| self.has_values(key, bucket_count);
+    pub fn default_axes(&self, bucket_count: usize) -> [&str; 3] {
+        let usable = |key| self.axis(key, bucket_count).is_ok();
         for &key in self.columns.keys() {
             let Some(prefix) = key.strip_suffix(".catalog") else {
                 continue;
             };
-            if has_values(key)? {
+            if self
+                .axis(key, bucket_count)
+                .is_ok_and(|axis| axis.labels.iter().any(Option::is_some))
+            {
                 let page = format!("{prefix}.page");
                 let linked = format!("{prefix}.linked_page");
                 let lookup = |key: &str| self.columns.get_key_value(key).map(|(&key, _)| key);
                 if let (Some(page), Some(linked)) = (lookup(&page), lookup(&linked)) {
-                    return Ok([key, page, linked]);
+                    if usable(page) && usable(linked) {
+                        return [key, page, linked];
+                    }
                 }
             }
         }
@@ -95,17 +100,22 @@ impl<'a> Facets<'a> {
                 } else {
                     key
                 };
-                let axis = self.axis(identities, bucket_count)?;
-                plots.extend(axis.labels.iter().flatten().map(|_| prefix));
+                if let Ok(axis) = self.axis(identities, bucket_count) {
+                    plots.extend(axis.labels.iter().flatten().map(|_| prefix));
+                }
             }
         }
         if let [prefix] = plots.as_slice() {
             let keys = ["xyz_x", "xyz_y", "xyz_z"].map(|axis| format!("{prefix}.{axis}"));
-            return Ok(keys.each_ref().map(|key| {
+            let axes = keys.each_ref().map(|key| {
                 self.columns
                     .get_key_value(key.as_str())
+                    .filter(|&(&key, _)| usable(key))
                     .map_or(NONE, |(&key, _)| key)
-            }));
+            });
+            if axes.iter().any(|&key| key != NONE) {
+                return axes;
+            }
         }
 
         let mut candidates = Vec::new();
@@ -113,7 +123,9 @@ impl<'a> Facets<'a> {
             if key.starts_with("score:") || key == "std.path" {
                 continue;
             }
-            let axis = self.axis(key, bucket_count)?;
+            let Ok(axis) = self.axis(key, bucket_count) else {
+                continue;
+            };
             if axis.labels.iter().flatten().count() < 2 {
                 continue;
             }
@@ -125,17 +137,7 @@ impl<'a> Facets<'a> {
             candidates.push((key.starts_with("std."), Reverse(present), key));
         }
         candidates.sort_unstable();
-        Ok(std::array::from_fn(|index| {
-            candidates.get(index).map_or(NONE, |entry| entry.2)
-        }))
-    }
-
-    fn has_values(&self, key: &str, bucket_count: usize) -> Result<bool> {
-        Ok(self
-            .axis(key, bucket_count)?
-            .labels
-            .iter()
-            .any(Option::is_some))
+        std::array::from_fn(|index| candidates.get(index).map_or(NONE, |entry| entry.2))
     }
 
     pub fn resolve_key<'b>(&'b self, key: &'b str) -> &'b str {

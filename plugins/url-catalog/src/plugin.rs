@@ -610,7 +610,7 @@ impl SourceHandler for UrlCatalogPlugin {
             let parsed =
                 parse_catalog_entry(&entry.config, settings.default_cookie_browser.as_deref())
                     .map_err(|error| invalid_params(error.to_string()))?;
-            let (cat_hash, variant) = catalog_variant(&parsed, &settings);
+            let (cat_hash, variant) = catalog_variant(&parsed);
             let fetch_options = FetchOptions {
                 cache_dir: if variant {
                     cache.catalogs_dir.join("variants").join(&cat_hash)
@@ -1030,18 +1030,23 @@ impl ActionHandler for UrlCatalogPlugin {
     }
 }
 
-fn catalog_variant(parsed: &ParsedCatalogEntry, settings: &PluginSettings) -> (String, bool) {
-    let mut catalog = parsed.catalog.clone();
-    // Opening a linked page changes presentation of its parent, not its identity.
-    catalog.as_folder = false;
-    let default = UrlCatalog::new(&catalog.url);
-    let variant = catalog != default
-        || parsed.page_step != 1
-        || parsed.cookies_from_browser != settings.default_cookie_browser;
+fn catalog_variant(parsed: &ParsedCatalogEntry) -> (String, bool) {
+    let crawl_fields = |catalog: &UrlCatalog, page_step| {
+        (
+            catalog.first_page,
+            catalog.page_limit,
+            page_step,
+            catalog.search_depth,
+            catalog.max_items,
+            catalog.scroll_for_more,
+        )
+    };
+    let catalog = &parsed.catalog;
+    let fields = crawl_fields(catalog, parsed.page_step);
+    let variant = fields != crawl_fields(&UrlCatalog::default(), 1);
     let hash = if variant {
         let identity =
-            serde_json::to_string(&(&catalog, parsed.page_step, &parsed.cookies_from_browser))
-                .expect("catalog identity encodes");
+            serde_json::to_string(&(&catalog.url, fields)).expect("catalog identity encodes");
         catalog_hash(&identity)
     } else {
         catalog_hash(&catalog.url)
@@ -1333,8 +1338,25 @@ mod parity_tests {
 
     #[test]
     fn crawl_variants_have_distinct_item_namespaces() {
-        let settings = PluginSettings::default();
-        let key = |entries: &[(&str, ControlValue)]| {
+        let item = FetchedItem {
+            path: PathBuf::new(),
+            media_kind: MediaKind::Image,
+            media_url: "https://example.test/fixture.png".into(),
+            page_url: "https://example.test/page/1".into(),
+            links_to: None,
+            stream: None,
+            hierarchy: url_catalog::UrlHierarchy {
+                catalog: "Gallery".into(),
+                page: "1".into(),
+                linked_page: "Gallery".into(),
+            },
+            page_number: Some(1),
+        };
+        let key = |entries: &[(&str, ControlValue)], browser: &str| {
+            let settings = PluginSettings {
+                default_cookie_browser: Some(browser.into()),
+                ..PluginSettings::default()
+            };
             let mut config = crate::schema::default_entry_config("https://example.test/page/*");
             config.extend(
                 entries
@@ -1343,20 +1365,35 @@ mod parity_tests {
             );
             let parsed =
                 parse_catalog_entry(&config, settings.default_cookie_browser.as_deref()).unwrap();
-            catalog_variant(&parsed, &settings).0
+            stable_item_key(&catalog_variant(&parsed).0, &item)
         };
         let variants = [
-            key(&[]),
-            key(&[("page_end", ControlValue::Number(3.0))]),
-            key(&[("page_step", ControlValue::Number(2.0))]),
-            key(&[("max_items", ControlValue::Number(10.0))]),
-            key(&[("max_video_height", ControlValue::Text("1080".into()))]),
-            key(&[("scroll_for_more", ControlValue::Bool(true))]),
+            key(&[], "firefox"),
+            key(&[("page_start", ControlValue::Number(2.0))], "firefox"),
+            key(&[("page_end", ControlValue::Number(3.0))], "firefox"),
+            key(&[("page_step", ControlValue::Number(2.0))], "firefox"),
+            key(&[("search_depth", ControlValue::Number(1.0))], "firefox"),
+            key(&[("max_items", ControlValue::Number(10.0))], "firefox"),
+            key(&[("scroll_for_more", ControlValue::Bool(true))], "firefox"),
         ];
         assert_eq!(
             variants.iter().collect::<HashSet<_>>().len(),
             variants.len()
         );
-        assert_eq!(variants[0], key(&[("as_folder", ControlValue::Bool(true))]));
+        for crawl in [None, Some(("max_items", ControlValue::Number(10.0)))] {
+            let baseline: Vec<_> = crawl.into_iter().collect();
+            let expected = key(&baseline, "firefox");
+            assert_eq!(expected, key(&baseline, "chromium"));
+            for option in [
+                ("cookies_from_browser", ControlValue::Text("none".into())),
+                ("max_video_height", ControlValue::Text("1080".into())),
+                ("save_videos_to_disk", ControlValue::Bool(true)),
+                ("as_folder", ControlValue::Bool(true)),
+            ] {
+                let mut config = baseline.clone();
+                config.push(option);
+                assert_eq!(expected, key(&config, "firefox"), "{config:?}");
+            }
+        }
     }
 }

@@ -15,16 +15,17 @@ use crossbeam_channel::{bounded, Receiver};
 use spatial_api::{
     ActionJobState, CatalogStreamEvent, ControlPanel, ControlValues, HealthResponse,
     ProjectionPage, ProjectionRequest, SessionSubmitReply, SpatialApiClient, TrajectoryPath,
-    ViewKeyInput, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
-    CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
-    CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
-    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC,
-    CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
+    UrlCatalog, ViewKeyInput, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1,
+    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV,
+    CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
+    CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
+    CAPABILITY_SUBMIT_SEQ, CAPABILITY_THEME_SPEC, CAPABILITY_TRAJECTORIES, CAPABILITY_VIEW_KEY,
 };
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
-    NavigationTargets, PauseMenuState, PendingSubmit, SessionHudState, ViewSettings, ViewerNotices,
+    NavigationTargets, PauseMenuState, PendingSubmit, SessionHudState, SourcesForm, ViewSettings,
+    ViewerNotices,
 };
 
 use crate::{
@@ -40,7 +41,7 @@ use crate::{
     folders::FolderViewState,
     image_loading::ImageLoadingState,
     indexed_projection::ProjectionIndex,
-    legacy_axes::{AxesSettled, LegacyAxesLookup},
+    legacy_axes::{legacy_url_axis_suffix, AxesSettled, LegacyAxesLookup},
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
     trajectories::TrajectoryPaths,
@@ -76,6 +77,24 @@ const DWELL_INTERVAL: Duration = Duration::from_millis(400);
 /// host qualifies it (`<alias>::dimensions`).
 fn is_dimensions_layout(layout_id: &str) -> bool {
     layout_id.rsplit("::").next() == Some(DIMENSIONS_LAYOUT_ID)
+}
+
+fn rendered_url_alias(view: &ViewKeyInput, panel: &ControlPanel) -> Option<String> {
+    if !is_dimensions_layout(&view.layout_id) {
+        return None;
+    }
+    view.view_values.iter().find_map(|(id, value)| {
+        let key = value.as_text();
+        let suffix = legacy_url_axis_suffix(&key)?;
+        let rendered = panel.find(id)?.value()?.as_text();
+        (key != rendered)
+            .then(|| {
+                rendered
+                    .strip_suffix(&format!(".{suffix}"))
+                    .map(str::to_owned)
+            })
+            .flatten()
+    })
 }
 
 fn mib_bytes(mib: u32) -> usize {
@@ -1021,6 +1040,7 @@ pub(crate) struct SessionSceneState<'w> {
     flight: ResMut<'w, CameraFlight>,
     view_settings: Res<'w, ViewSettings>,
     notices: ResMut<'w, ViewerNotices>,
+    sources_form: Option<Res<'w, SourcesForm>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1095,6 +1115,18 @@ pub(crate) fn poll_session_stream(
                 let legacy = LegacyViewSources {
                     roots,
                     url_catalogs,
+                    url_alias: changes
+                        .view_key
+                        .as_ref()
+                        .zip(changes.panel.as_ref())
+                        .and_then(|(view, panel)| rendered_url_alias(view, panel))
+                        .or_else(|| {
+                            state
+                                .sources_form
+                                .as_ref()?
+                                .schema_of(UrlCatalog::SOURCE_PLUGIN_ID)
+                                .map(|schema| schema.alias.clone())
+                        }),
                     values: source.control_values.clone(),
                 };
                 let axes_view = view.clone();

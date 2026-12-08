@@ -499,3 +499,22 @@ fn varying_metadata_rank_by_prevalence_then_fall_back_to_standard_dimensions() {
         ["std.height", "std.width", "none"]
     );
 }
+
+#[test]
+fn malformed_unselected_facets_do_not_prevent_automatic_axes() {
+    let (mut params, _) = mixed();
+    params.control_values.clear();
+    params.facet_columns = vec![
+        inline("gallery.catalog", "Catalog", &["Gallery"], &[0; 6]),
+        inline("gallery.page", "Page", &["1"], &[0; 6]),
+        numeric("gallery.linked_page", 11, 6),
+        inline("workflow.xyz_plot", "Plot", &["Run"], &[0; 6]),
+        numeric("workflow.xyz_x", 12, 6),
+        numeric("other.invalid", 13, 6),
+        inline("std.width", "Width", &["100", "200"], &[0, 0, 0, 1, 1, 1]),
+    ];
+    assert_eq!(
+        axis_values(&run(&params, &AttachmentMap::default())),
+        ["std.width", "none", "none"]
+    );
+}

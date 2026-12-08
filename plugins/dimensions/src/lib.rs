@@ -54,7 +54,7 @@ pub fn project_layout(
     );
     cancel.check()?;
     let facets = Facets::new(&params.facet_columns, attachments, params.item_ids.len());
-    let (controls, error) = Controls::read(&params.control_values, &facets)?;
+    let (controls, error) = Controls::read(&params.control_values, &facets);
     if let Some(activated) = params.activated.as_deref() {
         let error = error.or_else(|| {
             (!Controls::accepts_activation(activated))

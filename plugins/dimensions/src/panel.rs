@@ -35,10 +35,7 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
-    pub fn read(
-        values: &ControlValues,
-        facets: &Facets<'_>,
-    ) -> spatial_sdk::Result<(Self, Option<String>)> {
+    pub fn read(values: &ControlValues, facets: &Facets<'_>) -> (Self, Option<String>) {
         let mut error = None;
         let mut axes = AXIS_IDS.map(|id| {
             let key = values
@@ -100,14 +97,14 @@ impl Controls {
                 }
             });
         if AXIS_IDS.iter().any(|id| !values.contains_key(*id)) {
-            for (index, default) in facets.default_axes(bucket_count)?.into_iter().enumerate() {
+            for (index, default) in facets.default_axes(bucket_count).into_iter().enumerate() {
                 if !values.contains_key(AXIS_IDS[index]) && !axes.iter().any(|axis| axis == default)
                 {
                     axes[index] = default.to_owned();
                 }
             }
         }
-        Ok((
+        (
             Self {
                 axes,
                 packing,
@@ -116,7 +113,7 @@ impl Controls {
                 unmapped_missing,
             },
             error,
-        ))
+        )
     }
 
     pub fn accepts_activation(activated: &str) -> bool {

@@ -24,7 +24,7 @@ fn legacy_sources() -> LegacyViewSources {
     LegacyViewSources {
         roots: vec!["/media/photos".to_owned()],
         url_catalogs: Vec::new(),
-        values: ControlValues::new(),
+        ..Default::default()
     }
 }
 

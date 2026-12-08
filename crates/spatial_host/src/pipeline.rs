@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,9 @@ use crate::catalog::{
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
-use crate::supervisor::{CallOptions, Failure, PendingCall, Plugin, ReadGrant, Supervisor};
+use crate::supervisor::{
+    CallOptions, Failure, PendingCall, Plugin, ReadGrant, SourceReadRoots, Supervisor,
+};
 
 const LOCAL_RESCAN: Duration = Duration::from_secs(3);
 const PENDING_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -41,6 +43,7 @@ const SOURCE_CONCURRENCY: usize = 4;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const BATCH_SIZE: usize = 16;
 const MAX_PAGE: usize = 100_000;
+const DIMENSIONS_AXES: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
 pub struct Pipeline {
     pub catalog: Catalog,
@@ -57,7 +60,7 @@ pub struct Pipeline {
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
     next_origin: usize,
     source_validation: BTreeMap<SourceKey, SourceValidation>,
-    source_read_roots: Arc<RwLock<Vec<PathBuf>>>,
+    source_read_roots: SourceReadRoots,
     scan: Option<Scan>,
     cancelled: Arc<AtomicBool>,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
@@ -854,9 +857,7 @@ impl Pipeline {
             }
         }
         let extensions = self.extensions.clone();
-        let mut excluded = self.scan_exclusions();
-        let owned = self.source_read_roots.read().expect("source roots").clone();
-        excluded.extend(owned.iter().cloned());
+        let excluded = self.scan_exclusions();
         let (tx, rx) = mpsc::sync_channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.scan = Some(Scan {
@@ -872,11 +873,7 @@ impl Pipeline {
                 core_builtin::walk_local(
                     &root,
                     &extensions,
-                    &excluded
-                        .iter()
-                        .filter(|path| **path != root || !owned.contains(*path))
-                        .cloned()
-                        .collect(),
+                    &excluded,
                     || cancelled.load(Ordering::Acquire),
                     |item| {
                         batch.push(item);
@@ -907,10 +904,11 @@ impl Pipeline {
                     .and_then(|plugin| plugin.settings.get("cache_dir"))
                     .map(ControlValue::as_text)
                     .filter(|dir| !dir.trim().is_empty())
-                    .map(|dir| {
-                        PathBuf::from(dir.trim())
-                            .join(spatial_plugin_url_catalog::CACHE_VERSION_DIR)
-                            .join("catalogs")
+                    .into_iter()
+                    .flat_map(|dir| {
+                        let version_dir = PathBuf::from(dir.trim())
+                            .join(spatial_plugin_url_catalog::CACHE_VERSION_DIR);
+                        ["catalogs", "downloads"].map(|name| version_dir.join(name))
                     }),
             )
             .chain(core_builtin::legacy_url_cache())
@@ -919,17 +917,20 @@ impl Pipeline {
     }
 
     fn refresh_source_read_roots(&mut self) {
-        let roots: Vec<_> = self
-            .source_validation
-            .values()
-            .filter_map(|validation| match validation {
-                SourceValidation::Pending(_) => None,
-                SourceValidation::Settled(roots) => Some(roots),
-            })
-            .flatten()
-            .cloned()
-            .collect::<BTreeSet<_>>()
+        let mut roots_by_plugin = BTreeMap::<_, BTreeSet<_>>::new();
+        for ((owner, _, _), validation) in &self.source_validation {
+            if let SourceValidation::Settled(roots) = validation {
+                if !roots.is_empty() {
+                    roots_by_plugin
+                        .entry(owner.clone())
+                        .or_default()
+                        .extend(roots.iter().cloned());
+                }
+            }
+        }
+        let roots: BTreeMap<_, Vec<_>> = roots_by_plugin
             .into_iter()
+            .map(|(owner, roots)| (owner, roots.into_iter().collect()))
             .collect();
         let previous = {
             let mut current = self.source_read_roots.write().expect("source roots");
@@ -938,17 +939,17 @@ impl Pipeline {
             }
             std::mem::replace(&mut *current, roots.clone())
         };
-        self.scan = None;
-        self.scan_due = Instant::now();
-        self.scan_started = false;
         let changed: Vec<_> = self
             .catalog
             .items()
             .filter_map(|item| {
-                let (_, _, path) = item.primary_file()?;
-                let path = Path::new(path);
-                (approved_path(path, &previous).is_some() != approved_path(path, &roots).is_some())
-                    .then_some(item.id)
+                let (owner, _, path) = item.primary_file()?;
+                let approved = |roots: &BTreeMap<String, Vec<PathBuf>>| {
+                    roots
+                        .get(&owner.plugin_id)
+                        .is_some_and(|roots| approved_path(Path::new(path), roots).is_some())
+                };
+                (approved(&previous) != approved(&roots)).then_some(item.id)
             })
             .collect();
         for id in changed {
@@ -1025,7 +1026,7 @@ impl Pipeline {
         }
     }
 
-    fn approved_representation(&self, path: &Path, owner: Option<&Origin>) -> bool {
+    fn representation_roots(&self, owner: Option<&Origin>) -> Vec<PathBuf> {
         let mut roots = self.catalog.roots.clone();
         roots.push(self.cache.clone());
         if let Some(plugin) = owner.and_then(|origin| self.plugins.get(&origin.plugin_id)) {
@@ -1034,8 +1035,18 @@ impl Pipeline {
                 roots.extend(core_builtin::legacy_url_cache());
             }
         }
-        approved_path(path, &roots).is_some()
-            || approved_path(path, &self.source_read_roots.read().expect("source roots")).is_some()
+        roots
+    }
+
+    fn approved_representation(&self, path: &Path, owner: Option<&Origin>) -> bool {
+        approved_path(path, &self.representation_roots(owner)).is_some()
+            || owner.is_some_and(|origin| {
+                self.source_read_roots
+                    .read()
+                    .expect("source roots")
+                    .get(&origin.plugin_id)
+                    .is_some_and(|roots| approved_path(path, roots).is_some())
+            })
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -1209,6 +1220,15 @@ impl Pipeline {
             controls.extend(proposed);
         }
         if let Some(mut defaults) = self.plugin_control_defaults(plugin) {
+            if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions") {
+                // Displayed automatic axes must be recalculated as facets arrive.
+                for axis in DIMENSIONS_AXES {
+                    defaults.remove(axis);
+                    if let Some(value) = controls.remove(axis) {
+                        defaults.insert(axis.to_owned(), value);
+                    }
+                }
+            }
             for (key, value) in controls {
                 if let Some(current) = defaults.get_mut(&key) {
                     *current = value;
@@ -1369,7 +1389,7 @@ impl Pipeline {
         // Unset Dimensions axes can pick any facet as their values arrive.
         let facet_inputs = decl.facet_inputs.as_ref().filter(|_| {
             !matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions")
-                || ["x_axis", "y_axis", "z_axis"]
+                || DIMENSIONS_AXES
                     .iter()
                     .all(|id| view_controls.contains_key(*id))
         });
@@ -1771,16 +1791,13 @@ impl Pipeline {
                 RepresentationAccess::FilePath { path } => Some(PathBuf::from(path)),
                 _ => None,
             };
-            let owner = owner.cloned();
             let Some(input) = item.enrich_input(&fence, &enricher) else {
                 continue;
             };
             if let Some(path) = read_path {
-                let mut roots = self.catalog.roots.clone();
-                roots.push(self.cache.clone());
-                roots.push(plugin.data_dir.clone());
-                if let Some(source) = owner.and_then(|origin| self.plugins.get(&origin.plugin_id)) {
-                    roots.push(source.data_dir.join("cache"));
+                let mut roots = self.representation_roots(owner);
+                if owner.is_none() {
+                    roots.push(plugin.data_dir.clone());
                 }
                 // The wire item contains exactly one selected representation.
                 grants.push(ReadGrant {
@@ -1790,7 +1807,8 @@ impl Pipeline {
                     mime: input.repr.mime.clone(),
                     stamp: fence.stamp.clone(),
                     roots: Arc::new(roots),
-                    source_roots: Some(self.source_read_roots.clone()),
+                    source_roots: owner
+                        .map(|origin| (self.source_read_roots.clone(), origin.plugin_id.clone())),
                 });
             }
             if self.catalog.begin(id, &enricher, fence.clone()) {
@@ -2715,18 +2733,19 @@ mod tests {
             ProjectionRequest::new(8).with_sources(vec![entry.clone()]),
             Identities::default(),
         );
-        let key = pipeline.source_specs.keys().next().unwrap().clone();
+        let (key, (origin, _)) = pipeline.source_specs.first_key_value().unwrap();
+        let (key, origin) = (key.clone(), origin.clone());
         pipeline.source_validation.insert(
             key,
             SourceValidation::Settled(validated_source_roots(&entry.config, &entry.config)),
         );
         pipeline.refresh_source_read_roots();
         let shared = pipeline.source_read_roots.clone();
-        assert!(approved_path(&sibling, &shared.read().unwrap()).is_some());
-        assert!(pipeline.approved_representation(&sibling, None));
+        assert!(approved_path(&sibling, &shared.read().unwrap()[&origin.plugin_id]).is_some());
+        assert!(pipeline.approved_representation(&sibling, Some(&origin)));
         pipeline.update_request(ProjectionRequest::new(8)).unwrap();
         assert!(shared.read().unwrap().is_empty());
-        assert!(!pipeline.approved_representation(&sibling, None));
+        assert!(!pipeline.approved_representation(&sibling, Some(&origin)));
     }
 
     #[test]

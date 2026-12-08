@@ -471,7 +471,7 @@ pub fn source_schema(plugin_id: &str, alias: &str) -> SourceSchema {
         ],
         visible_when,
         numeric_presets: BTreeMap::from([
-            ("page_end".into(), vec![0., 1., 2., 3., 5., 10., 20., 50., 100., 200., 500., 1000.]),
+            ("page_end".into(), vec![1., 2., 3., 5., 10., 20., 50., 100., 200., 500., 1000.]),
             ("max_items".into(), vec![0., 10., 20., 50., 100., 200., 500., 1000., 2000., 5000., 10000.]),
         ]),
         uses_browser_cookies: true,
@@ -834,6 +834,7 @@ mod legacy_tests {
                     displayed.contains(&"scroll_for_more")
                         && displayed.contains(&"cookies_from_browser")
                 );
+                assert_eq!(schema.numeric_presets["page_end"].first(), Some(&1.));
                 assert!(schema.numeric_presets["page_end"].contains(&50.));
                 assert!(schema.numeric_presets["max_items"].contains(&500.));
             }
