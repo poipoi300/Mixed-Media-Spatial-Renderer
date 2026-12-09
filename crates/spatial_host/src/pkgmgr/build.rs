@@ -319,18 +319,21 @@ pub fn run_streaming(
         child.stdout.take().map(|pipe| Box::new(pipe) as _),
         child.stderr.take().map(|pipe| Box::new(pipe) as _),
     ];
+    let mut readers = Vec::new();
     for pipe in pipes.into_iter().flatten() {
         let send = send.clone();
-        thread::spawn(move || {
+        readers.push(thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if send.send(line).is_err() {
                     return;
                 }
             }
-        });
+        }));
     }
     drop(send);
     let mut last_activity = Instant::now();
+    let mut exited = None;
+    let mut disconnected = false;
     let kill = |child: &mut std::process::Child| {
         #[cfg(unix)]
         // The child leads its own process group.
@@ -341,40 +344,68 @@ pub fn run_streaming(
         let _ = child.wait();
     };
     loop {
-        match lines.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => {
+        if disconnected {
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+            if last_activity.elapsed() >= IDLE_TICK {
                 last_activity = Instant::now();
-                if tail.len() >= TAIL_LINES {
-                    tail.remove(0);
-                }
-                tail.push(line.clone());
-                if !tick(Tick::Line(line)) {
-                    kill(&mut child);
+                if !tick(Tick::Idle) {
+                    if exited.is_none() {
+                        kill(&mut child);
+                    }
                     bail!("Cancelled");
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                if last_activity.elapsed() >= IDLE_TICK {
+        } else {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            match lines.recv_timeout(wait) {
+                Ok(line) => {
                     last_activity = Instant::now();
-                    if !tick(Tick::Idle) {
-                        kill(&mut child);
+                    if tail.len() >= TAIL_LINES {
+                        tail.remove(0);
+                    }
+                    tail.push(line.clone());
+                    if !tick(Tick::Line(line)) {
+                        if exited.is_none() {
+                            kill(&mut child);
+                        }
                         bail!("Cancelled");
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if last_activity.elapsed() >= IDLE_TICK {
+                        last_activity = Instant::now();
+                        if !tick(Tick::Idle) {
+                            if exited.is_none() {
+                                kill(&mut child);
+                            }
+                            bail!("Cancelled");
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                }
             }
         }
-        if let Some(status) = child.try_wait()? {
-            for line in lines.try_iter() {
-                if tail.len() >= TAIL_LINES {
-                    tail.remove(0);
-                }
-                tail.push(line.clone());
-                let _ = tick(Tick::Line(line));
+        if exited.is_none() {
+            exited = child.try_wait()?;
+        }
+        if let Some(status) = exited.filter(|_| disconnected) {
+            for reader in readers {
+                let _ = reader.join();
             }
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            kill(&mut child);
+            if exited.is_none() {
+                kill(&mut child);
+            }
             bail!("Timed out");
         }
     }
@@ -796,5 +827,29 @@ mod tests {
             recipe(PluginRuntimeKind::Rust, "bin/demo", true),
             "prebuilt-asset"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_streaming_drains_output_written_right_before_exit() {
+        for iteration in 0..25 {
+            let mut command = Command::new("sh");
+            command.args(["-c", "printf 'first\\nlast\\n'"]);
+            let mut seen = Vec::new();
+            let status = run_streaming(
+                command,
+                Instant::now() + Duration::from_secs(10),
+                &mut |tick| {
+                    if let Tick::Line(line) = tick {
+                        seen.push(line);
+                    }
+                    true
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert!(status.success());
+            assert_eq!(seen, ["first", "last"], "iteration {iteration}");
+        }
     }
 }
