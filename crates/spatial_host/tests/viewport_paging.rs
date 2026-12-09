@@ -746,7 +746,7 @@ mod live_plugin {
                 .map(|line| line.parse::<usize>().unwrap())
                 .collect::<Vec<_>>()
         };
-        let descent = vec![4096, 2048, 1024, 512, 256, 128, 64, 32, 16];
+        let descent = [4096, 2048, 1024, 512, 256, 128, 64, 32, 16];
         let deadline = Instant::now() + WAIT;
         while read_limits().len() < descent.len() {
             assert!(Instant::now() < deadline, "limits: {:?}", read_limits());
