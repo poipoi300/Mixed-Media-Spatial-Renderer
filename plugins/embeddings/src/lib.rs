@@ -30,6 +30,8 @@ struct Config {
     socket_path: Option<PathBuf>,
     daemon_command: String,
     device: String,
+    gpu_contention: String,
+    auto_index: String,
     roots: Vec<String>,
     batch_time: Duration,
     yield_timeout: Duration,
@@ -65,8 +67,31 @@ impl Config {
             matches!(device.as_str(), "" | "auto" | "cpu" | "gpu"),
             "Device must be auto, cpu, or gpu"
         );
+        let gpu_contention = panel::read(values, "gpu_contention");
+        ensure!(
+            matches!(
+                gpu_contention.as_str(),
+                "" | "wait" | "cpu" | "borrow_viewer"
+            ),
+            "GPU contention must be wait, cpu, or borrow_viewer"
+        );
+        let auto_index = panel::read(values, "auto_index");
+        ensure!(
+            matches!(auto_index.as_str(), "" | "idle" | "always" | "off"),
+            "Automatic indexing must be idle, always, or off"
+        );
         Ok(Self {
             socket_path,
+            gpu_contention: if gpu_contention.is_empty() {
+                "wait".into()
+            } else {
+                gpu_contention
+            },
+            auto_index: if auto_index.is_empty() {
+                "idle".into()
+            } else {
+                auto_index
+            },
             daemon_command: panel::read(values, "daemon_command"),
             device: if device.is_empty() {
                 "auto".into()

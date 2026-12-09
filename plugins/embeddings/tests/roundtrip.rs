@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -25,6 +25,7 @@ const DIM: usize = 4;
 
 struct Session {
     host: UnixStream,
+    notices: VecDeque<PluginActivityNotice>,
     server: Option<thread::JoinHandle<Result<()>>>,
 }
 
@@ -36,6 +37,7 @@ impl Session {
         let server = server().with_identity(PluginIdentity::default());
         let mut session = Self {
             host,
+            notices: VecDeque::new(),
             server: Some(thread::spawn(move || server.run_over_streams(reader, peer))),
         };
         session.send_request(1, PLUGIN_HELLO, json!({
@@ -85,11 +87,20 @@ impl Session {
     }
 
     fn response(&mut self, id: u64) -> RpcResponse {
-        let RpcMessage::Response(response) = self.next() else {
-            panic!("expected response for {id}")
-        };
-        assert_eq!(response.id, RpcId::Number(id));
-        response
+        loop {
+            match self.next() {
+                RpcMessage::Response(response) => {
+                    assert_eq!(response.id, RpcId::Number(id));
+                    return response;
+                }
+                RpcMessage::Notification(activity) => {
+                    assert_eq!(activity.method, PLUGIN_ACTIVITY);
+                    self.notices
+                        .push_back(serde_json::from_value(activity.params).unwrap());
+                }
+                other => panic!("expected response for {id}, received {other:?}"),
+            }
+        }
     }
 
     fn result<T: DeserializeOwned>(&mut self, id: u64) -> T {
@@ -99,6 +110,9 @@ impl Session {
     }
 
     fn activity(&mut self) -> PluginActivityNotice {
+        if let Some(notice) = self.notices.pop_front() {
+            return notice;
+        }
         let RpcMessage::Notification(activity) = self.next() else {
             panic!("expected plugin activity")
         };
@@ -495,7 +509,14 @@ fn manifest_selects_multimodal_files_and_explicit_stream_fetch() {
         .filter(|(widget, _)| widget.value().is_some())
         .map(|(widget, _)| (widget.id(), widget.own_persist()))
         .collect();
-    for id in ["daemon_command", "socket_path", "device", "batch_time_ms"] {
+    for id in [
+        "daemon_command",
+        "socket_path",
+        "device",
+        "gpu_contention",
+        "auto_index",
+        "batch_time_ms",
+    ] {
         assert_eq!(fields[id], ControlPersist::None);
     }
 }
@@ -579,7 +600,7 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
     assert!(wire_output["results"][1].get("attributes").is_none());
     assert_eq!(daemon.calls("vectors")[0].body["binary"], true);
     assert_eq!(daemon.calls("vectors")[0].body["roots"], json!([root]));
-    assert_eq!(daemon.calls("index_folders")[0].body["steps"], 1);
+    assert!(daemon.calls("index_folders").is_empty());
     let requests = daemon.calls("embed_paths");
     assert_eq!(requests.len(), 2);
     assert!(requests
@@ -758,10 +779,8 @@ fn v1_fallback_indexes_multimodal_root_and_embeds_selected_representations() {
     assert_eq!(result.results[0].scores["similarity"], 1.0);
     assert_eq!(result.results[1].scores["similarity"], 0.5);
     assert_eq!(result.results[2].scores["similarity"], 0.0);
-    assert_eq!(
-        daemon.calls("index_folders")[0].body["roots"],
-        json!([root])
-    );
+    assert!(daemon.calls("index_folders").is_empty());
+    assert_eq!(daemon.calls("vectors")[0].body["roots"], json!([root]));
     assert_ne!(daemon.calls("vectors")[0].body["binary"], true);
     let images = daemon.calls("embed_images");
     assert_eq!(images.len(), 2);
@@ -846,7 +865,7 @@ fn gpu_status(supports_gpu: bool) -> MockResponse {
     }, "backend": {"default_layout_space_id": "mock:mean"}}))
 }
 
-fn auto_gpu_after_yield(free_after_yield: Option<u64>, expected_device: &str) {
+fn auto_gpu_after_yield(free_after_yield: u64, acknowledge: bool) {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");
     let path = file(folder.path(), "poster.png", b"a");
@@ -856,13 +875,10 @@ fn auto_gpu_after_yield(free_after_yield: Option<u64>, expected_device: &str) {
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
             "status" => {
-                let Some(free) = free_after_yield else {
-                    return ndjson(json!({}));
-                };
                 let (mut status, bytes) = gpu_status(true);
                 status["gpu"]["driver_vram_free_bytes"] =
                     json!(if yielded.load(Ordering::Acquire) {
-                        free
+                        free_after_yield
                     } else {
                         0
                     });
@@ -874,7 +890,12 @@ fn auto_gpu_after_yield(free_after_yield: Option<u64>, expected_device: &str) {
         }
     });
     let mut session = Session::start();
-    session.configure(&socket, json!({"device": "auto", "yield_timeout_ms": 2000}));
+    session.configure(
+        &socket,
+        json!({
+            "device": "auto", "gpu_contention": "borrow_viewer", "yield_timeout_ms": 100
+        }),
+    );
     session.enrich_async(
         3,
         &[item(
@@ -890,39 +911,48 @@ fn auto_gpu_after_yield(free_after_yield: Option<u64>, expected_device: &str) {
     assert!(activity.busy_local_gpu && activity.local_gpu_shared);
     assert_eq!(daemon.calls("status").len(), 1);
     assert!(daemon.calls("embed_paths").is_empty());
-    yielded.store(true, Ordering::Release);
-    session.notify(
-        "host.yield_ack",
-        json!({"seq": activity.yield_request.unwrap()}),
-    );
-    assert_eq!(
-        session.result::<EnrichBatchResult>(3).results[0].state,
-        Some(EnricherItemState::Done)
-    );
-    assert_eq!(
-        daemon.calls("status").len(),
-        if free_after_yield.is_some() { 2 } else { 1 }
-    );
-    let embeds = daemon.calls("embed_paths");
-    assert_eq!(embeds.len(), 1);
-    assert_eq!(embeds[0].body["device"], expected_device);
+    if acknowledge {
+        yielded.store(true, Ordering::Release);
+        session.notify(
+            "host.yield_ack",
+            json!({"seq": activity.yield_request.unwrap()}),
+        );
+    }
+    let outcome = &session.result::<EnrichBatchResult>(3).results[0];
+    assert_eq!(daemon.calls("status").len(), 2);
+    if free_after_yield > 0 && acknowledge {
+        assert_eq!(outcome.state, Some(EnricherItemState::Done));
+        assert_eq!(daemon.calls("embed_paths")[0].body["device"], "gpu");
+    } else {
+        assert_eq!(outcome.state, Some(EnricherItemState::Pending));
+        assert!(outcome.background_pending);
+        assert!(daemon.calls("embed_paths").is_empty());
+    }
     assert_eq!(session.activity(), PluginActivityNotice::default());
+    if outcome.background_pending {
+        let notice = session.activity();
+        assert_eq!(
+            notice.message.as_deref(),
+            Some("Waiting for GPU memory (press Y to lend)")
+        );
+        assert!(notice.yield_request.is_none());
+    }
     session.finish();
 }
 
 #[test]
 fn auto_rechecks_low_vram_after_the_viewer_yields() {
-    auto_gpu_after_yield(Some(8 * 1024 * 1024 * 1024), "gpu");
+    auto_gpu_after_yield(8 * 1024 * 1024 * 1024, true);
 }
 
 #[test]
-fn auto_releases_yield_and_uses_cpu_when_vram_stays_low() {
-    auto_gpu_after_yield(Some(0), "cpu");
+fn borrowed_gpu_work_defers_when_vram_stays_low() {
+    auto_gpu_after_yield(0, true);
 }
 
 #[test]
-fn auto_without_gpu_telemetry_still_yields_and_lets_the_daemon_choose() {
-    auto_gpu_after_yield(None, "auto");
+fn deferred_borrow_clears_the_request_after_timeout() {
+    auto_gpu_after_yield(0, false);
 }
 
 #[test]
@@ -944,11 +974,86 @@ fn auto_respects_an_external_gpu_lease_without_requesting_yield() {
     let mut session = Session::start();
     session.configure(&socket, json!({"device": "auto"}));
     let input = item(1, &path, false, RepresentationRole::Poster, "image/png");
-    assert_eq!(
-        session.enrich(3, &[input], json!({})).results[0].state,
-        Some(EnricherItemState::Done)
+    let out = session.enrich(3, &[input], json!({}));
+    assert_eq!(out.results[0].state, Some(EnricherItemState::Pending));
+    assert!(out.results[0].background_pending);
+    let notice = session.activity();
+    assert_eq!(notice.message.as_deref(), Some("Waiting for GPU memory"));
+    assert!(!notice.local_gpu_shared);
+    assert!(notice.yield_request.is_none());
+    assert!(daemon.calls("embed_paths").is_empty());
+    session.finish();
+}
+
+#[test]
+fn interactive_text_retries_on_cpu_when_the_admitted_gpu_becomes_unavailable() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let daemon = Mock::start(&socket, |request| match request["cmd"].as_str().unwrap() {
+        "hello" => hello_v2(),
+        "status" => gpu_status(true),
+        "embed_text" if request["device"] == "gpu" => {
+            remote_error("insufficient_vram", "GPU memory changed")
+        }
+        "embed_text" => text(&request),
+        cmd => panic!("unexpected media-index command {cmd}"),
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "gpu"}));
+    session.enrich(3, &[], json!({"query": "east"}));
+    let notice = session.activity();
+    assert!(notice.busy_local_gpu);
+    assert!(notice.yield_request.is_none());
+    assert!(!notice.local_gpu_shared);
+    assert_eq!(session.activity(), PluginActivityNotice::default());
+    let devices: Vec<_> = daemon
+        .calls("embed_text")
+        .into_iter()
+        .map(|call| call.body["device"].clone())
+        .collect();
+    assert_eq!(devices, [json!("gpu"), json!("cpu")]);
+    session.finish();
+}
+
+#[test]
+fn indexing_off_reads_vectors_without_estimating_or_indexing() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "indexed.png", b"a");
+    let daemon = Mock::start(&socket, {
+        let path = path.clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "vectors" => indexed(vec![(
+                path.to_string_lossy().into_owned(),
+                "image",
+                "visual",
+                None,
+                Some([1.0, 0.0, 0.0, 0.0]),
+            )]),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(
+        &socket,
+        json!({"device": "auto", "roots": folder.path(), "auto_index": "off"}),
     );
-    assert_eq!(daemon.calls("embed_paths")[0].body["device"], "cpu");
+    let out = session.enrich(
+        3,
+        &[item(
+            1,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(out.results[0].state, Some(EnricherItemState::Done));
+    assert!(daemon.calls("estimate").is_empty());
+    assert!(daemon.calls("index_folders").is_empty());
+    assert_eq!(session.activity().progress, Some((1, 1)));
     session.finish();
 }
 
@@ -1005,7 +1110,7 @@ fn cold_root_publishes_each_slice_without_waiting_for_completion() {
     let mut session = Session::start();
     session.configure(
         &socket,
-        json!({"roots": folder.path(), "batch_time_ms": 200, "device":"auto"}),
+        json!({"roots": folder.path(), "batch_time_ms": 200, "device":"auto", "gpu_contention":"cpu"}),
     );
     let items: Vec<_> = paths
         .iter()
@@ -1060,11 +1165,16 @@ fn root_transport_error_keeps_items_pending_and_retries() {
     let daemon = Mock::start(&socket, {
         let path = path.clone();
         let first = AtomicBool::new(true);
+        let indexed_file = AtomicBool::new(false);
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
             "status" => ndjson(json!({"indexing": {"state":"idle"}})),
             "index_folders" if first.swap(false, Ordering::Relaxed) => (Value::Null, vec![]),
-            "index_folders" => ndjson(json!({"state":"idle", "indexed":1, "remaining":0})),
+            "index_folders" => {
+                indexed_file.store(true, Ordering::Relaxed);
+                ndjson(json!({"state":"idle", "indexed":1, "remaining":0}))
+            }
+            "vectors" if !indexed_file.load(Ordering::Relaxed) => indexed(vec![]),
             "vectors" => indexed(vec![(
                 path.to_str().unwrap().into(),
                 "image",
@@ -1638,7 +1748,7 @@ fn unchanged_paused_or_running_jobs_reuse_their_vectors() {
 }
 
 #[test]
-fn gpu_batches_share_a_yield_and_text_waits_for_its_own_ack() {
+fn gpu_batches_and_text_report_activity_without_requesting_yield() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");
     let first = file(folder.path(), "first.png", b"a");
@@ -1657,17 +1767,17 @@ fn gpu_batches_share_a_yield_and_text_waits_for_its_own_ack() {
     session.configure(&socket, json!({"device": "auto", "yield_timeout_ms": 1000}));
     session.enrich_async(3, std::slice::from_ref(&first), json!({}));
     let activity = session.activity();
-    assert!(activity.busy_local_gpu && activity.local_gpu_shared);
+    assert!(activity.busy_local_gpu);
+    assert!(!activity.local_gpu_shared);
+    assert!(activity.yield_request.is_none());
     assert_eq!(activity.active_jobs, 1);
-    assert!(daemon.calls("embed_paths").is_empty());
-    let first_ack = activity.yield_request.unwrap();
-    session.notify("host.yield_ack", json!({"seq": first_ack}));
     assert_eq!(
         session.result::<EnrichBatchResult>(3).results[0].state,
         Some(EnricherItemState::Done)
     );
 
-    // Both another cold slice and a digest-only query return before the one idle notice.
+    assert_eq!(session.activity(), PluginActivityNotice::default());
+    // A new slice reports its own activity. A matching digest avoids inference.
     assert_eq!(
         session.enrich(4, &[second], json!({})).results[0].state,
         Some(EnricherItemState::Done)
@@ -1684,7 +1794,11 @@ fn gpu_batches_share_a_yield_and_text_waits_for_its_own_ack() {
             .collect::<Vec<_>>(),
         ["gpu", "gpu", "cpu"]
     );
-    assert!(!session.activity().busy_local_gpu);
+    let activity = session.activity();
+    assert!(activity.busy_local_gpu);
+    assert!(!activity.local_gpu_shared);
+    assert!(activity.yield_request.is_none());
+    assert_eq!(session.activity(), PluginActivityNotice::default());
 
     session.send_request(
         6,
@@ -1694,12 +1808,10 @@ fn gpu_batches_share_a_yield_and_text_waits_for_its_own_ack() {
             "control_values": {"query": "east", "search_mode": "place"}
         }),
     );
-    let next_ack = session.activity().yield_request.unwrap();
-    assert!(next_ack > first_ack);
-    session.notify("host.yield_ack", json!({"seq": first_ack}));
-    thread::sleep(Duration::from_millis(30));
-    assert!(daemon.calls("embed_text").is_empty());
-    session.notify("host.yield_ack", json!({"seq": next_ack}));
+    let activity = session.activity();
+    assert!(activity.busy_local_gpu);
+    assert!(!activity.local_gpu_shared);
+    assert!(activity.yield_request.is_none());
     session.result::<LayoutProjectResult>(6);
     assert_eq!(daemon.calls("embed_text")[0].body["device"], "gpu");
     assert!(!session.activity().busy_local_gpu);
@@ -1707,7 +1819,7 @@ fn gpu_batches_share_a_yield_and_text_waits_for_its_own_ack() {
 }
 
 #[test]
-fn cpu_resolved_and_empty_gpu_batches_emit_no_activity() {
+fn cpu_fallback_and_caught_up_roots_need_no_gpu() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");
     let root = folder.path().join("indexed");
@@ -1733,7 +1845,10 @@ fn cpu_resolved_and_empty_gpu_batches_emit_no_activity() {
         }
     });
     let mut session = Session::start();
-    session.configure(&socket, json!({"device": "auto", "roots": root}));
+    session.configure(
+        &socket,
+        json!({"device": "auto", "roots": root, "gpu_contention": "cpu"}),
+    );
     let items = [
         item(
             1,
@@ -1757,7 +1872,10 @@ fn cpu_resolved_and_empty_gpu_batches_emit_no_activity() {
         .all(|item| item.state == Some(EnricherItemState::Done)));
     assert_eq!(daemon.calls("estimate").len(), 1);
     assert!(daemon.calls("estimate")[0].body.get("excludes").is_none());
-    assert_eq!(daemon.calls("index_folders")[0].body["device"], "cpu");
+    assert!(daemon.calls("index_folders").is_empty());
+    let notice = session.activity();
+    assert_eq!(notice.progress, Some((1, 1)));
+    assert!(!notice.busy_local_gpu);
     assert_eq!(daemon.calls("embed_paths")[0].body["device"], "cpu");
     session.finish();
 }

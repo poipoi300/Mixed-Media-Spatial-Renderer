@@ -9,6 +9,7 @@ cache_version = "1"
 
 [[enrichers]]
 id = "embeddings"
+resources = "gpu"
 provides = ["score:similarity"]
 
 [[enrichers.accepts]]

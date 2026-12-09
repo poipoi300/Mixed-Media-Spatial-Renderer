@@ -32,7 +32,6 @@ const TEXT_SCORE_CACHE_CAPACITY: usize = 4;
 const NATIVE_ERROR_TTL: Duration = Duration::from_secs(3);
 const EXPLICIT_PATH_LIMIT: usize = 128;
 pub(crate) const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
-const GPU_IDLE_GRACE: Duration = Duration::from_millis(750);
 const MIB: u64 = 1024 * 1024;
 const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
 
@@ -59,48 +58,64 @@ pub(crate) struct GpuGate(Mutex<GpuBurst>);
 struct GpuBurst {
     request: Option<u64>,
     running: usize,
-    idle_at: Option<Instant>,
-    release_scheduled: bool,
+    borrowers: usize,
+    idle_notice: PluginActivityNotice,
 }
 
 struct GpuWork {
     gate: Arc<GpuGate>,
     ctx: PluginContext,
+    borrowed: bool,
 }
 
 impl GpuGate {
+    fn report(
+        self: &Arc<Self>,
+        ctx: &PluginContext,
+        jobs: usize,
+        progress: Option<(u64, u64)>,
+        borrowed: bool,
+    ) -> Result<(GpuWork, Option<u64>)> {
+        let mut burst = self.0.lock().unwrap();
+        let notice = PluginActivityNotice {
+            busy_local_gpu: true,
+            local_gpu_shared: borrowed,
+            active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
+            message: Some("Embedding media".into()),
+            progress,
+            ..Default::default()
+        };
+        if borrowed {
+            if burst.request.is_none() {
+                burst.request = Some(ctx.request_gpu_yield(notice)?);
+            }
+            burst.borrowers += 1;
+        } else if burst.request.is_none() {
+            ctx.send_activity(notice)?;
+        }
+        burst.running += 1;
+        burst.idle_notice = PluginActivityNotice::default();
+        Ok((
+            GpuWork {
+                gate: Arc::clone(self),
+                ctx: ctx.clone(),
+                borrowed,
+            },
+            burst.request,
+        ))
+    }
+
     fn begin(
         self: &Arc<Self>,
         scope: &Scope<'_>,
         ctx: &PluginContext,
         jobs: usize,
+        progress: Option<(u64, u64)>,
         timeout: Duration,
     ) -> Result<GpuWork> {
         scope.check()?;
-        let request = {
-            let mut burst = self.0.lock().unwrap();
-            let request = match burst.request {
-                Some(request) => request,
-                None => {
-                    let request = ctx.request_gpu_yield(PluginActivityNotice {
-                        busy_local_gpu: true,
-                        local_gpu_shared: true,
-                        active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
-                        message: Some("Embedding media".into()),
-                        ..PluginActivityNotice::default()
-                    })?;
-                    burst.request = Some(request);
-                    request
-                }
-            };
-            burst.running += 1;
-            burst.idle_at = None;
-            request
-        };
-        let work = GpuWork {
-            gate: Arc::clone(self),
-            ctx: ctx.clone(),
-        };
+        let (work, request) = self.report(ctx, jobs, progress, true)?;
+        let request = request.expect("borrow request");
         let deadline = Instant::now() + timeout;
         while ctx.last_yield_ack() < request {
             scope.check()?;
@@ -113,39 +128,44 @@ impl GpuGate {
         scope.check()?;
         Ok(work)
     }
+
+    fn idle_activity(
+        &self,
+        ctx: &PluginContext,
+        reason: Option<&str>,
+        progress: Option<(u64, u64)>,
+    ) {
+        let mut burst = self.0.lock().unwrap();
+        let notice = PluginActivityNotice {
+            message: reason.map(str::to_owned),
+            progress,
+            ..Default::default()
+        };
+        if burst.running == 0
+            && notice != burst.idle_notice
+            && ctx.send_activity(notice.clone()).is_ok()
+        {
+            burst.idle_notice = notice;
+        }
+    }
 }
 
 impl Drop for GpuWork {
     fn drop(&mut self) {
         let mut burst = self.gate.0.lock().unwrap();
         burst.running -= 1;
-        if burst.running != 0 {
-            return;
+        if self.borrowed {
+            burst.borrowers -= 1;
+            if burst.borrowers == 0 {
+                burst.request = None;
+            }
         }
-        burst.idle_at = Some(Instant::now() + GPU_IDLE_GRACE);
-        if burst.release_scheduled {
-            return;
+        if burst.request.is_none() && (self.borrowed || burst.running == 0) {
+            let _ = self.ctx.send_activity(PluginActivityNotice {
+                busy_local_gpu: burst.running != 0,
+                ..Default::default()
+            });
         }
-        burst.release_scheduled = true;
-        let gate = Arc::clone(&self.gate);
-        let ctx = self.ctx.clone();
-        thread::spawn(move || loop {
-            let delay = {
-                let mut burst = gate.0.lock().unwrap();
-                let Some(idle_at) = burst.idle_at else {
-                    burst.release_scheduled = false;
-                    return;
-                };
-                let remaining = idle_at.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = ctx.send_activity(PluginActivityNotice::default());
-                    *burst = GpuBurst::default();
-                    return;
-                }
-                remaining
-            };
-            thread::sleep(delay);
-        });
     }
 }
 
@@ -182,6 +202,33 @@ impl GpuStatus {
                     .saturating_mul(MIB)
             })
     }
+}
+
+enum Inference {
+    Interactive,
+    Background(Option<(u64, u64)>),
+}
+
+fn gpu_contention<T>(result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error.downcast_ref::<RemoteError>().is_some_and(|error| {
+            matches!(
+                error.code.as_str(),
+                "gpu_yield_blocked" | "insufficient_vram" | "gpu_unavailable"
+            )
+        })
+    })
+}
+
+fn estimated_remaining(stats: &Value) -> Option<usize> {
+    let total = stats["total_estimated"]
+        .as_u64()
+        .filter(|total| *total > 0)
+        .or_else(|| stats["total_files"].as_u64())?;
+    let done = stats["indexed_files"]
+        .as_u64()
+        .or_else(|| stats["done_files"].as_u64())?;
+    usize::try_from(total.saturating_sub(done)).ok()
 }
 
 pub(crate) enum RootPending {
@@ -669,49 +716,86 @@ impl Daemon {
         may_infer: bool,
         call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
     ) -> Result<T> {
-        if !may_infer || self.config.device == "cpu" {
+        if !may_infer {
             return call(wire, "cpu");
         }
-        let auto = self.config.device == "auto";
+        self.inference_with_policy(wire, ctx, jobs, Inference::Interactive, call)
+    }
+
+    pub fn background_inference<T>(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        jobs: usize,
+        progress: Option<(u64, u64)>,
+        call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
+    ) -> Result<T> {
+        self.inference_with_policy(wire, ctx, jobs, Inference::Background(progress), call)
+    }
+
+    pub fn index_progress(&self, ctx: &PluginContext, progress: Option<(u64, u64)>) {
+        self.gpu.idle_activity(ctx, None, progress);
+    }
+
+    fn inference_with_policy<T>(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        jobs: usize,
+        inference: Inference,
+        call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
+    ) -> Result<T> {
+        if self.config.device == "cpu" {
+            return call(wire, "cpu");
+        }
         let status = wire.gpu_status()?;
-        if let Some(blocker) = status.as_ref().and_then(GpuStatus::gpu_blocker) {
-            if !auto {
-                return Err(GpuBlocked(blocker.to_owned()).into());
+        let explicit_gpu = self.config.device == "gpu";
+        let progress = match inference {
+            Inference::Interactive => None,
+            Inference::Background(progress) => progress,
+        };
+        if status.as_ref().is_some_and(|status| {
+            if explicit_gpu {
+                status.gpu_blocker().is_none()
+            } else {
+                status.admits_auto()
             }
-            return call(wire, "cpu");
+        }) {
+            let _work = self.gpu.report(ctx, jobs, progress, false)?;
+            let result = call(wire, "gpu");
+            if !gpu_contention(&result) {
+                return result;
+            }
         }
-        let gpu = self
-            .gpu
-            .begin(wire.scope, ctx, jobs, self.config.yield_timeout)?;
-        // Viewers may still hold their textures in the first VRAM sample.
-        let status = if auto && status.as_ref().is_some_and(|status| !status.admits_auto()) {
-            wire.gpu_status()?
-        } else {
-            status
-        };
-        let device = match (auto, status) {
-            (true, None) => "auto",
-            (true, Some(status)) if !status.admits_auto() => {
-                drop(gpu);
-                return call(wire, "cpu");
-            }
-            _ => "gpu",
-        };
-        let result = call(wire, device);
-        if auto
-            && result.as_ref().is_err_and(|error| {
-                error.downcast_ref::<RemoteError>().is_some_and(|error| {
-                    matches!(
-                        error.code.as_str(),
-                        "gpu_yield_blocked" | "insufficient_vram" | "gpu_unavailable"
-                    )
-                })
-            })
+        let borrow = self.config.gpu_contention == "borrow_viewer";
+        if borrow
+            && status
+                .as_ref()
+                .is_some_and(|status| status.gpu_blocker().is_none())
         {
-            drop(gpu);
+            let _work =
+                self.gpu
+                    .begin(wire.scope, ctx, jobs, progress, self.config.yield_timeout)?;
+            if wire
+                .gpu_status()?
+                .is_some_and(|status| status.admits_auto())
+            {
+                let result = call(wire, "gpu");
+                if !gpu_contention(&result) {
+                    return result;
+                }
+            }
+        }
+        if matches!(inference, Inference::Interactive) || self.config.gpu_contention == "cpu" {
             return call(wire, "cpu");
         }
-        result
+        let reason = if borrow {
+            "Waiting for GPU memory (press Y to lend)"
+        } else {
+            "Waiting for GPU memory"
+        };
+        self.gpu.idle_activity(ctx, Some(reason), progress);
+        Err(GpuBlocked(reason.into()).into())
     }
 
     fn connection(&self, slot: &mut Option<Connection>, scope: &Scope<'_>) -> Result<Connection> {
@@ -1069,16 +1153,37 @@ impl Wire<'_, '_> {
                 }
                 _ => {}
             }
+            if job["state"] == "idle" || job["state"] == "completed" {
+                if let Some(remaining) = estimated_remaining(job) {
+                    return Ok(RootPending::Remaining(remaining));
+                }
+            }
         }
         if indexing["state"] == "paused" {
             return Ok(RootPending::Paused);
         }
+        let fallback = || {
+            let roots = indexing["roots"].as_array();
+            let counts = roots
+                .and_then(|roots| {
+                    roots.iter().find(|entry| {
+                        entry["root"].as_str().or_else(|| entry["path"].as_str()) == Some(root)
+                    })
+                })
+                .or_else(|| {
+                    let roots = roots?;
+                    (roots.len() == 1 && roots[0].as_str() == Some(root)).then_some(indexing)
+                });
+            counts
+                .and_then(estimated_remaining)
+                .map_or(RootPending::Unknown, RootPending::Remaining)
+        };
         if !estimate
             || !value["backend"]["default_layout_space_id"]
                 .as_str()
                 .is_some_and(|id| id.ends_with(":mean"))
         {
-            return Ok(RootPending::Unknown);
+            return Ok(fallback());
         }
         #[derive(Deserialize)]
         struct Estimate {
@@ -1097,7 +1202,7 @@ impl Wire<'_, '_> {
                     .downcast_ref::<RemoteError>()
                     .is_some_and(|error| error.code == "unknown_command") =>
             {
-                Ok(RootPending::Unknown)
+                Ok(fallback())
             }
             Err(error) => Err(error),
         }

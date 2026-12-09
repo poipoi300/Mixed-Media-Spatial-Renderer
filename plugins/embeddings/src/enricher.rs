@@ -666,7 +666,16 @@ mod unix {
             root: &Path,
         ) -> Result<()> {
             let root = root.to_str().context("Indexed root is not UTF-8")?;
-            let estimate = runtime.config.device != "cpu" && wire.is_v2();
+            if runtime.config.auto_index == "off" {
+                self.rows = wire.vectors(root)?;
+                self.phase = IndexPhase::Complete;
+                self.retry = None;
+                runtime
+                    .daemon
+                    .index_progress(ctx, Some((self.rows.len() as u64, self.rows.len() as u64)));
+                return Ok(());
+            }
+            let estimate = wire.is_v2();
             let follow_job = self.retry.is_some()
                 || matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
             let next_phase = match wire.pending_files(root, estimate, follow_job)? {
@@ -678,12 +687,35 @@ mod unix {
                         RootPending::Remaining(count) => Some(count),
                         _ => self.remaining,
                     };
-                    let steps = self.size.count.min(remaining.unwrap_or(usize::MAX).max(1));
-                    let (step, elapsed) = runtime.daemon.inference(
+                    // Unknown counts require a vector refresh before deciding whether
+                    // the daemon needs an indexing slice.
+                    if self.last_refresh.is_none() || (remaining.is_none() && self.refresh_needed) {
+                        self.rows = wire.vectors(root)?;
+                        self.last_refresh = Some(Instant::now());
+                        self.refresh_needed = false;
+                    }
+                    if remaining == Some(0) || (remaining.is_none() && !self.rows.is_empty()) {
+                        self.remaining = remaining;
+                        self.phase = IndexPhase::Complete;
+                        self.retry = None;
+                        if self.refresh_needed {
+                            self.rows = wire.vectors(root)?;
+                            self.last_refresh = Some(Instant::now());
+                            self.refresh_needed = false;
+                        }
+                        runtime.daemon.index_progress(ctx, self.progress());
+                        return Ok(());
+                    }
+                    let steps = self.size.count.min(remaining.unwrap_or(usize::MAX));
+                    let progress = remaining.map(|remaining| {
+                        let done = self.rows.len() as u64;
+                        (done, done.saturating_add(remaining as u64))
+                    });
+                    let (step, elapsed) = runtime.daemon.background_inference(
                         wire,
                         ctx,
                         steps,
-                        remaining != Some(0),
+                        progress,
                         |wire, device| {
                             let start = Instant::now();
                             let step = wire.index_folders(root, steps, device)?;
@@ -731,7 +763,14 @@ mod unix {
                     .or_insert_with(|| Row::Failed(reason.clone()));
             }
             self.retry = None;
+            runtime.daemon.index_progress(ctx, self.progress());
             Ok(())
+        }
+
+        fn progress(&self) -> Option<(u64, u64)> {
+            let done = self.rows.len() as u64;
+            self.remaining
+                .map(|remaining| (done, done.saturating_add(remaining as u64)))
         }
 
         fn record_error(&mut self, error: &anyhow::Error) {
@@ -847,12 +886,17 @@ mod unix {
                     }
                 }
             }
-            let mut reply =
-                runtime
-                    .daemon
-                    .inference(wire, ctx, paths.len(), may_infer, |wire, device| {
-                        wire.embed_paths(&paths, &known, device)
-                    })?;
+            let mut reply = if may_infer {
+                runtime.daemon.background_inference(
+                    wire,
+                    ctx,
+                    paths.len(),
+                    None,
+                    |wire, device| wire.embed_paths(&paths, &known, device),
+                )?
+            } else {
+                wire.embed_paths(&paths, &known, "cpu")?
+            };
             let retry_paths: Vec<_> = paths
                 .iter()
                 .filter(|path| {
@@ -867,11 +911,11 @@ mod unix {
             let retry_error = if retry_paths.is_empty() {
                 None
             } else {
-                match runtime.daemon.inference(
+                match runtime.daemon.background_inference(
                     wire,
                     ctx,
                     retry_paths.len(),
-                    true,
+                    None,
                     |wire, device| wire.embed_paths(&retry_paths, &BTreeMap::new(), device),
                 ) {
                     Ok(mut retry) => {

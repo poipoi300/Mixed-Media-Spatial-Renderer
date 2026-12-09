@@ -453,6 +453,8 @@ fn slider(id: &str, label: &str, value: f64, [min, max, step]: [f64; 3], persist
 /// Build the configuration panel for the host's plugin summary.
 pub fn config_panel(settings: &ControlValues) -> ControlPanel {
     let device = read(settings, "device");
+    let gpu_contention = read(settings, "gpu_contention");
+    let auto_index = read(settings, "auto_index");
     let widgets: Vec<_> = serde_json::from_value(json!([{
         "kind": "sections", "id": "embedding_config",
         "sections": [{
@@ -467,6 +469,12 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
                 { "kind": "select", "id": "device", "label": "Device",
                   "value": if device.is_empty() { "auto" } else { &device },
                   "options": options(&[("auto", "Auto"), ("cpu", "CPU"), ("gpu", "GPU")]), "persist": "none" },
+                { "kind": "select", "id": "gpu_contention", "label": "When GPU memory is low",
+                  "value": if gpu_contention.is_empty() { "wait" } else { &gpu_contention },
+                  "options": options(&[("wait", "Wait"), ("cpu", "Use CPU"), ("borrow_viewer", "Ask viewer to lend")]), "persist": "none" },
+                { "kind": "select", "id": "auto_index", "label": "Automatic indexing",
+                  "value": if auto_index.is_empty() { "idle" } else { &auto_index },
+                  "options": options(&[("idle", "When idle"), ("always", "Always"), ("off", "Off")]), "persist": "none" },
                 slider("batch_time_ms", "Batch time (ms)", number(settings, "batch_time_ms", 2000.0, 50.0, 10_000.0),
                        [50.0, 10_000.0, 50.0], "none")
             ]
