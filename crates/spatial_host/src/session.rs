@@ -1030,10 +1030,9 @@ impl Worker {
     }
 
     fn send_scenes(&mut self, scene: Arc<Scene>) {
-        let frame = scene.coordinate_frame.clone();
-        let events = self.stream.publish(scene);
+        let events = self.stream.publish(scene.clone());
         self.pipeline
-            .frame_published(&frame, self.stream.coord_revision);
+            .frame_published(&scene, self.stream.coord_revision);
         if !events.is_empty()
             && self
                 .target

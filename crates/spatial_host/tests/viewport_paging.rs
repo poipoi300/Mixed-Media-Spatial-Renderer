@@ -525,7 +525,7 @@ mod live_plugin {
                         .open(data.join("limits"))
                         .unwrap();
                     writeln!(limits, "{}", params.limit).unwrap();
-                    if bulky && params.limit > 16 {
+                    if data.join("reject_all").exists() || (bulky && params.limit > 16) {
                         write_json_rpc(
                             &mut socket,
                             &RpcMessage::Response(RpcResponse::err(
@@ -716,6 +716,81 @@ mod live_plugin {
         view.until("the page around the camera", |view| {
             view.names() == expected
         });
+    }
+
+    #[test]
+    fn failed_oversized_descent_does_not_pin_slice_limit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = media(scratch.path(), 10);
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        plugin(
+            &plugins,
+            "flaky_size",
+            "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
+        );
+        let data = data_dir(&state, "flaky_size");
+        fs::create_dir_all(&data).unwrap();
+        let reject_flag = data.join("reject_all");
+        fs::write(&reject_flag, b"1").unwrap();
+        let harness = Harness::new(&state, Some(&plugins));
+        let line_request = request(&folder, 4).with_controls(
+            ControlValues::from([(LAYOUT.into(), ControlValue::Text("flaky_size::line".into()))]),
+            None,
+        );
+        let mut view = View::open(&harness.api, line_request);
+        let read_limits = || {
+            fs::read_to_string(data.join("limits"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| line.parse::<usize>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let descent = vec![4096, 2048, 1024, 512, 256, 128, 64, 32, 16];
+        let deadline = Instant::now() + WAIT;
+        while read_limits().len() < descent.len() {
+            assert!(Instant::now() < deadline, "limits: {:?}", read_limits());
+            view.drain(Duration::from_millis(20));
+        }
+        assert_eq!(read_limits()[..descent.len()], descent[..]);
+
+        // Switch away to let the failed pass settle, remove the fault, and
+        // confirm the next layout read starts back at 4,096 rather than 16.
+        let grid_req = request(&folder, 4)
+            .with_session(view.session.clone(), view.epoch)
+            .with_submit_seq(1)
+            .with_controls(
+                ControlValues::from([(LAYOUT.into(), ControlValue::Text("core.grid".into()))]),
+                Some(LAYOUT.into()),
+            );
+        assert_eq!(
+            harness.api.session_projection_reply(&grid_req).unwrap(),
+            spatial_api::SessionSubmitReply::Accepted
+        );
+        view.until("switched back to grid", |view| view.total == 10);
+        let _ = fs::remove_file(data.join("limits"));
+        fs::remove_file(&reject_flag).unwrap();
+        let retry_req = request(&folder, 4)
+            .with_session(view.session.clone(), view.epoch)
+            .with_submit_seq(2)
+            .with_controls(
+                ControlValues::from([(
+                    LAYOUT.into(),
+                    ControlValue::Text("flaky_size::line".into()),
+                )]),
+                Some(LAYOUT.into()),
+            );
+        assert_eq!(
+            harness.api.session_projection_reply(&retry_req).unwrap(),
+            spatial_api::SessionSubmitReply::Accepted
+        );
+        let deadline = Instant::now() + WAIT;
+        while read_limits().is_empty() {
+            assert!(Instant::now() < deadline, "no post-recovery layout call");
+            view.drain(Duration::from_millis(20));
+        }
+        let after = read_limits();
+        assert_eq!(after[0], 4096, "limits after recovery: {after:?}");
     }
 
     #[test]

@@ -159,8 +159,8 @@ struct Camera {
 
 /// The items kept on a capped first page while the camera moves, and the
 /// placed candidates they were chosen from.
-#[derive(Default)]
-struct ResidentPage {
+#[derive(Clone, Default)]
+pub(crate) struct ResidentPage {
     /// Published `coord_revision` the residents belong to; a new one starts over.
     coord_revision: u64,
     ids: BTreeSet<u64>,
@@ -330,15 +330,29 @@ impl LayoutSlices {
     }
 
     /// Merges `slice` and reports whether it placed any new item. Each item
-    /// keeps what its first slice said about it.
+    /// keeps the placement, dock, or exclusion decision from the first slice
+    /// that mentioned it.
     fn merge(&mut self, mut slice: LayoutProjectResult) -> Result<bool> {
-        slice.points.retain(|point| self.seen.insert(point.item_id));
+        let mut seen_points = BTreeSet::new();
+        slice.points.retain(|point| {
+            !self.seen.contains(&point.item_id) && seen_points.insert(point.item_id)
+        });
+        slice
+            .unmapped_reasons
+            .retain(|id, _| !self.seen.contains(id));
+        slice.excluded_ids.retain(|id| !self.seen.contains(id));
         let added = !slice.points.is_empty();
+        let record_decided = |seen: &mut BTreeSet<u64>, part: &LayoutProjectResult| {
+            seen.extend(part.points.iter().map(|point| point.item_id));
+            seen.extend(part.unmapped_reasons.keys().copied());
+            seen.extend(part.excluded_ids.iter().copied());
+        };
         let Some(merged) = &mut self.merged else {
+            record_decided(&mut self.seen, &slice);
             self.merged = Some(slice);
             return Ok(added);
         };
-        match (&mut merged.scores, slice.scores) {
+        match (&mut merged.scores, slice.scores.take()) {
             (Some(scores), Some(slice)) => {
                 if (&scores.label, scores.places, scores.filters)
                     != (&slice.label, slice.places, slice.filters)
@@ -352,6 +366,7 @@ impl LayoutSlices {
             (scores @ None, slice) => *scores = slice,
             (Some(_), None) => {}
         }
+        record_decided(&mut self.seen, &slice);
         merged.points.append(&mut slice.points);
         for (id, reason) in slice.unmapped_reasons {
             merged.unmapped_reasons.entry(id).or_insert(reason);
@@ -431,6 +446,7 @@ pub struct Scene {
     /// Identity of the coordinate frame: axis labels, paging, view key and
     /// roots. The stream advances `coord_revision` when it changes.
     pub coordinate_frame: String,
+    pub(crate) resident_page: ResidentPage,
 }
 
 impl Pipeline {
@@ -1618,14 +1634,19 @@ impl Pipeline {
         }
     }
 
-    /// Records the coordinate frame the stream published as `coord_revision`.
-    pub(crate) fn frame_published(&mut self, frame: &str, coord_revision: u64) {
-        if self
-            .published_frame
-            .as_ref()
-            .is_none_or(|published| published.0 != frame || published.1 != coord_revision)
-        {
-            self.published_frame = Some((frame.to_owned(), coord_revision));
+    /// Records the scene's coordinate frame and resident page as published at
+    /// `coord_revision`, so the first camera report in a new revision pins and
+    /// applies hysteresis against the residents actually sent to the viewer.
+    pub(crate) fn frame_published(&mut self, scene: &Scene, coord_revision: u64) {
+        self.built_frame.replace(scene.coordinate_frame.clone());
+        if self.published_frame.as_ref().is_none_or(|published| {
+            published.0 != scene.coordinate_frame || published.1 != coord_revision
+        }) {
+            let mut adopted = scene.resident_page.clone();
+            adopted.coord_revision = coord_revision;
+            *self.page.borrow_mut() = adopted;
+            self.published_frame = Some((scene.coordinate_frame.clone(), coord_revision));
+            self.camera = None;
         }
     }
 
@@ -2459,26 +2480,37 @@ impl Pipeline {
             return;
         };
         match pending.call.try_result::<LayoutProjectResult>() {
-            Some(reply) => match self.next_layout_slice(&mut pending, reply) {
-                Ok(next) => {
+            Some(reply) => self.apply_layout_reply(pending, reply),
+            None => self.pending_layout = Some(pending),
+        }
+    }
+
+    fn apply_layout_reply(
+        &mut self,
+        mut pending: LayoutWork,
+        reply: std::result::Result<LayoutProjectResult, Failure>,
+    ) {
+        let succeeded = matches!(&reply, Ok(result) if result.error.is_none());
+        match self.next_layout_slice(&mut pending, reply) {
+            Ok(next) => {
+                if succeeded {
                     if let Some(slices) = &pending.slices {
                         self.layout_slice_limits
                             .insert(pending.id.clone(), slices.params.limit);
                     }
-                    match next {
-                        Some(result) => self.handle_layout_result(pending, result),
-                        None => self.pending_layout = Some(pending),
-                    }
                 }
-                Err(error) => self.fail_layout(
-                    pending.id,
-                    pending.signature,
-                    pending.submit,
-                    error.to_string(),
-                    false,
-                ),
-            },
-            None => self.pending_layout = Some(pending),
+                match next {
+                    Some(result) => self.handle_layout_result(pending, result),
+                    None => self.pending_layout = Some(pending),
+                }
+            }
+            Err(error) => self.fail_layout(
+                pending.id,
+                pending.signature,
+                pending.submit,
+                error.to_string(),
+                false,
+            ),
         }
     }
 
@@ -3771,6 +3803,7 @@ impl Pipeline {
                 .filter(|(_, position)| page.ids.contains(&position.item_id))
                 .collect()
         };
+        let resident_page = page.clone();
         let candidate_positions = page.candidates.clone();
         for (item, position) in visible {
             points.push(project_point(item, &position));
@@ -3844,6 +3877,7 @@ impl Pipeline {
                 submit_seq: self.published_submit(),
                 roots,
                 coordinate_frame,
+                resident_page,
             },
             candidate_positions,
         ))
@@ -4298,13 +4332,13 @@ role = "primary"
     /// Publishes the current scene as a stream would, advancing the
     /// revision when its frame changed, and returns that revision.
     fn publish(pipeline: &mut Pipeline) -> u64 {
-        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+        let scene = pipeline.cached_scene().unwrap();
         let revision = match &pipeline.published_frame {
-            Some((published, revision)) if *published == frame => *revision,
+            Some((published, revision)) if *published == scene.coordinate_frame => *revision,
             Some((_, revision)) => revision + 1,
             None => 1,
         };
-        pipeline.frame_published(&frame, revision);
+        pipeline.frame_published(&scene, revision);
         revision
     }
 
@@ -4376,6 +4410,58 @@ role = "primary"
         assert_eq!(page_ids(&pipeline), paged);
         assert_eq!(publish(&mut pipeline), 1);
         assert!(pipeline.current_camera().is_some());
+    }
+
+    #[test]
+    fn publishing_a_new_frame_adopts_its_resident_page_for_pinning() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 24, 6, ControlValues::new(), 4);
+        assert_eq!(publish(&mut pipeline), 1);
+        pipeline
+            .values
+            .insert(core_builtin::COLUMNS.to_owned(), ControlValue::Number(6.0));
+        let rev2 = publish(&mut pipeline);
+        assert_eq!(rev2, 2);
+        let pinned_id = ids[5];
+        assert!(page_ids(&pipeline).contains(&pinned_id));
+        let pinned_key = pipeline.catalog.item(pinned_id).unwrap().key.to_string();
+        pipeline.viewport(rev2, [6.0, 3.6, 0.0], Some(&pinned_key), false);
+        assert!(
+            page_ids(&pipeline).contains(&pinned_id),
+            "first viewport report in new revision evicted pinned resident {pinned_id}"
+        );
+    }
+
+    #[test]
+    fn later_slice_cannot_override_earlier_placement_dock_or_exclusion() {
+        let (result, _) = read_slices(slices(4), |params| match params.offset {
+            0 => LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points([0, 3, 4, 5].into_iter()),
+                unmapped_reasons: BTreeMap::from([(1, "missing facet".into())]),
+                excluded_ids: BTreeSet::from([2]),
+                ..Default::default()
+            },
+            _ => LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points([1, 2, 6].into_iter()),
+                unmapped_reasons: BTreeMap::from([
+                    (0, "late dock".into()),
+                    (1, "other reason".into()),
+                    (2, "dock after exclude".into()),
+                ]),
+                excluded_ids: BTreeSet::from([0, 1]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let placed: Vec<u64> = result.points.iter().map(|point| point.item_id).collect();
+        assert_eq!(placed, [0, 3, 4, 5, 6]);
+        assert_eq!(
+            result.unmapped_reasons,
+            BTreeMap::from([(1, "missing facet".into())])
+        );
+        assert_eq!(result.excluded_ids, BTreeSet::from([2]));
     }
 
     #[test]
