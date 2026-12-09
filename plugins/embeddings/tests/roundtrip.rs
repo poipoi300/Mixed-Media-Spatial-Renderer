@@ -2731,3 +2731,377 @@ fn estimate_zero_after_invalidation_reloads_externally_indexed_vector() {
     assert_eq!(daemon.calls("vectors").len(), 2);
     session.finish();
 }
+
+#[test]
+fn viewer_lend_gpu_borrows_with_evict_cap_and_wakes_blocked_root() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let photo = file(folder.path(), "photo.png", b"png");
+    let yielded = Arc::new(AtomicBool::new(false));
+    let yielded_flag = Arc::clone(&yielded);
+    let done_indexing = Arc::new(AtomicBool::new(false));
+    let indexed_flag = Arc::clone(&done_indexing);
+    let photo_path = photo.to_string_lossy().into_owned();
+    let daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => ndjson(json!({
+            "ok": true,
+            "protocol_version": 2,
+            "backend": {"default_layout_space_id": "visual:mean"},
+            "gpu": {
+                "supports_gpu": true,
+                "gpu_resident": false,
+                "driver_vram_free_bytes": if yielded_flag.load(Ordering::Acquire) {
+                    8_u64 * 1024 * 1024 * 1024
+                } else {
+                    0
+                },
+                "peak_vram_mib": 4096,
+                "active_gpu_rpcs": 0,
+                "active_leases": [],
+            },
+            "indexing": {"state": "idle", "roots": [], "requests": []},
+        })),
+        Some("estimate") => ndjson(json!({
+            "pending_files": if indexed_flag.load(Ordering::Acquire) { 0 } else { 1 }
+        })),
+        Some("vectors") => {
+            if indexed_flag.load(Ordering::Acquire) {
+                indexed(vec![(
+                    photo_path.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                )])
+            } else {
+                indexed(vec![])
+            }
+        }
+        Some("index_folders") => {
+            indexed_flag.store(true, Ordering::Release);
+            ndjson(json!({"state": "completed", "indexed": 1, "remaining": 0}))
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+    let mut session = Session::start();
+    // Default gpu_contention is "wait" — should defer without borrowing when lend_gpu is false.
+    session.configure(
+        &socket,
+        json!({"device": "auto", "roots": folder.path(), "yield_timeout_ms": 200}),
+    );
+    let first = session.enrich(
+        3,
+        &[item(
+            1,
+            &photo,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert!(first.results[0].background_pending);
+    assert!(daemon.calls("index_folders").is_empty());
+    let wait_notice = session.activity();
+    assert_eq!(
+        wait_notice.message.as_deref(),
+        Some("Waiting for GPU memory")
+    );
+    assert!(wait_notice.yield_request.is_none());
+
+    // Immediately re-enrich with lend_gpu = true: bypasses GPU retry backoff,
+    // emits yield request with evict_to_mib = Some(256), and runs on GPU once acked.
+    session.send_request(
+        4,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 4,
+            "items": [item(1, &photo, true, RepresentationRole::Primary, "image/png")],
+            "control_values": {},
+            "lend_gpu": true,
+        }),
+    );
+    let borrow_notice = session.activity();
+    assert!(borrow_notice.busy_local_gpu && borrow_notice.local_gpu_shared);
+    assert_eq!(borrow_notice.evict_to_mib, Some(256));
+    yielded.store(true, Ordering::Release);
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": borrow_notice.yield_request.unwrap()}),
+    );
+    let second = session.result::<EnrichBatchResult>(4);
+    assert_eq!(second.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(daemon.calls("index_folders").len(), 1);
+    assert_eq!(daemon.calls("index_folders")[0].body["device"], "gpu");
+    session.finish();
+}
+
+#[test]
+fn multi_root_progress_aggregates_across_known_roots() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let socket = dir_a.path().join("media.sock");
+    let file_a = file(dir_a.path(), "a.png", b"a");
+    let file_b = file(dir_b.path(), "b.png", b"b");
+    let root_a = dir_a.path().to_string_lossy().into_owned();
+    let root_b = dir_b.path().to_string_lossy().into_owned();
+    let path_a = file_a.to_string_lossy().into_owned();
+    let path_b = file_b.to_string_lossy().into_owned();
+    let _daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => ndjson(json!({
+            "ok": true,
+            "protocol_version": 2,
+            "backend": {"default_layout_space_id": "visual:mean"},
+            "gpu": {
+                "supports_gpu": true,
+                "gpu_resident": true,
+                "driver_vram_free_bytes": 8_000_000_000u64,
+                "peak_vram_mib": 4096,
+                "active_gpu_rpcs": 0,
+                "active_leases": [],
+            },
+            "indexing": {"state": "idle", "roots": [], "requests": []},
+        })),
+        Some("estimate") => ndjson(json!({"pending_files": 0})),
+        Some("vectors") => {
+            let root = request["roots"][0].as_str().unwrap();
+            if root == root_a {
+                indexed(vec![(
+                    path_a.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                )])
+            } else {
+                assert_eq!(root, root_b);
+                indexed(vec![(
+                    path_b.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([0.0, 1.0, 0.0, 0.0]),
+                )])
+            }
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+    let mut session = Session::start();
+    let joined_roots = format!("{}\n{}", dir_a.path().display(), dir_b.path().display());
+    session.configure(&socket, json!({"device": "auto", "roots": joined_roots}));
+    let batch = [
+        item(1, &file_a, true, RepresentationRole::Primary, "image/png"),
+        item(2, &file_b, true, RepresentationRole::Primary, "image/png"),
+    ];
+    let _ = session.enrich(3, &batch, json!({}));
+    assert_eq!(session.activity().progress, Some((1, 1)));
+    let _ = session.enrich(4, &batch, json!({}));
+    assert_eq!(session.activity().progress, Some((2, 2)));
+    session.finish();
+
+    // auto_index = "off" must also record remaining = 0 so multi-root totals sum both roots.
+    let mut off_session = Session::start();
+    off_session.configure(
+        &socket,
+        json!({"device": "auto", "auto_index": "off", "roots": joined_roots}),
+    );
+    let _ = off_session.enrich(5, &batch, json!({}));
+    assert_eq!(off_session.activity().progress, Some((1, 1)));
+    let _ = off_session.enrich(6, &batch, json!({}));
+    assert_eq!(off_session.activity().progress, Some((2, 2)));
+    off_session.finish();
+}
+
+#[test]
+fn lend_gpu_epoch_reawakens_blocked_root_without_intervening_off_batch() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let photo = file(folder.path(), "photo.png", b"png");
+    let yielded_epoch2 = Arc::new(AtomicBool::new(false));
+    let yielded_flag = Arc::clone(&yielded_epoch2);
+    let done_indexing = Arc::new(AtomicBool::new(false));
+    let indexed_flag = Arc::clone(&done_indexing);
+    let photo_path = photo.to_string_lossy().into_owned();
+    let daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => ndjson(json!({
+            "ok": true,
+            "protocol_version": 2,
+            "backend": {"default_layout_space_id": "visual:mean"},
+            "gpu": {
+                "supports_gpu": true,
+                "gpu_resident": false,
+                "driver_vram_free_bytes": if yielded_flag.load(Ordering::Acquire) {
+                    8_u64 * 1024 * 1024 * 1024
+                } else {
+                    0
+                },
+                "peak_vram_mib": 4096,
+                "active_gpu_rpcs": 0,
+                "active_leases": [],
+            },
+            "indexing": {"state": "idle", "roots": [], "requests": []},
+        })),
+        Some("estimate") => ndjson(json!({
+            "pending_files": if indexed_flag.load(Ordering::Acquire) { 0 } else { 1 }
+        })),
+        Some("vectors") => {
+            if indexed_flag.load(Ordering::Acquire) {
+                indexed(vec![(
+                    photo_path.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                )])
+            } else {
+                indexed(vec![])
+            }
+        }
+        Some("index_folders") => {
+            indexed_flag.store(true, Ordering::Release);
+            ndjson(json!({"state": "completed", "indexed": 1, "remaining": 0}))
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+    let mut session = Session::start();
+    session.configure(
+        &socket,
+        json!({"device": "auto", "roots": folder.path(), "yield_timeout_ms": 100}),
+    );
+    // Epoch 1 borrows and still sees 0 free VRAM -> enters GPU-blocked retry backoff.
+    session.send_request(
+        3,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 3,
+            "items": [item(1, &photo, true, RepresentationRole::Primary, "image/png")],
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 1,
+        }),
+    );
+    let borrow1 = session.activity();
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": borrow1.yield_request.unwrap()}),
+    );
+    let out1 = session.result::<EnrichBatchResult>(3);
+    assert!(out1.results[0].background_pending);
+    let _clear = session.activity();
+    let wait_notice = session.activity();
+    assert_eq!(
+        wait_notice.message.as_deref(),
+        Some("Waiting for GPU memory (viewer yielded)")
+    );
+
+    // Same epoch 1 does not spin while retry backoff is active.
+    let status_before = daemon.calls("status").len();
+    session.send_request(
+        4,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 4,
+            "items": [item(1, &photo, true, RepresentationRole::Primary, "image/png")],
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 1,
+        }),
+    );
+    let out2 = session.result::<EnrichBatchResult>(4);
+    assert!(out2.results[0].background_pending);
+    assert_eq!(daemon.calls("status").len(), status_before);
+
+    // Epoch 2 arrives directly (no batch ran while lending was off) -> wakes immediately.
+    session.send_request(
+        5,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 5,
+            "items": [item(1, &photo, true, RepresentationRole::Primary, "image/png")],
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 2,
+        }),
+    );
+    let borrow2 = session.activity();
+    yielded_epoch2.store(true, Ordering::Release);
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": borrow2.yield_request.unwrap()}),
+    );
+    let out3 = session.result::<EnrichBatchResult>(5);
+    assert_eq!(out3.results[0].state, Some(EnricherItemState::Done));
+    session.finish();
+}
+
+#[test]
+fn gpu_blocked_root_keeps_estimate_in_multi_root_progress() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir_a = parent.path().join("a");
+    let dir_b = parent.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let socket = parent.path().join("media.sock");
+    let file_a = file(&dir_a, "a.png", b"a");
+    let file_b = file(&dir_b, "b.png", b"b");
+    let root_a = dir_a.to_string_lossy().into_owned();
+    let path_b = file_b.to_string_lossy().into_owned();
+    let _daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => ndjson(json!({
+            "ok": true,
+            "protocol_version": 2,
+            "backend": {"default_layout_space_id": "visual:mean"},
+            "gpu": {
+                "supports_gpu": true,
+                "gpu_resident": false,
+                "driver_vram_free_bytes": 0,
+                "peak_vram_mib": 4096,
+                "active_gpu_rpcs": 0,
+                "active_leases": [],
+            },
+            "indexing": {"state": "idle", "roots": [], "requests": []},
+        })),
+        Some("estimate") => {
+            let root = request["roots"][0].as_str().unwrap();
+            let pending = if root == root_a { 5 } else { 0 };
+            ndjson(json!({"pending_files": pending}))
+        }
+        Some("vectors") => {
+            let root = request["roots"][0].as_str().unwrap();
+            if root == root_a {
+                indexed(vec![])
+            } else {
+                indexed(vec![(
+                    path_b.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([0.0, 1.0, 0.0, 0.0]),
+                )])
+            }
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+    let mut session = Session::start();
+    let joined_roots = format!("{}\n{}", dir_a.display(), dir_b.display());
+    session.configure(&socket, json!({"device": "auto", "roots": joined_roots}));
+    let batch = [
+        item(1, &file_a, true, RepresentationRole::Primary, "image/png"),
+        item(2, &file_b, true, RepresentationRole::Primary, "image/png"),
+    ];
+    // Root A estimates 5 pending and blocks on GPU memory before finishing inference.
+    let _ = session.enrich(3, &batch, json!({}));
+    assert_eq!(session.activity().progress, Some((0, 5)));
+    // Root B has 1/1 done; aggregate must preserve root A's 0/5 -> (1, 6).
+    let _ = session.enrich(4, &batch, json!({}));
+    assert_eq!(session.activity().progress, Some((1, 6)));
+    session.finish();
+}

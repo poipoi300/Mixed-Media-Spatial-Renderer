@@ -68,6 +68,9 @@ struct GpuWork {
     borrowed: bool,
 }
 
+/// Temporary viewer billboard VRAM cap requested when borrowing the viewer's GPU.
+const BORROW_EVICT_TO_MIB: u32 = 256;
+
 impl GpuGate {
     fn report(
         self: &Arc<Self>,
@@ -80,6 +83,7 @@ impl GpuGate {
         let notice = PluginActivityNotice {
             busy_local_gpu: true,
             local_gpu_shared: borrowed,
+            evict_to_mib: borrowed.then_some(BORROW_EVICT_TO_MIB),
             active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
             message: Some("Embedding media".into()),
             progress,
@@ -206,7 +210,10 @@ impl GpuStatus {
 
 enum Inference {
     Interactive,
-    Background(Option<(u64, u64)>),
+    Background {
+        progress: Option<(u64, u64)>,
+        lend_gpu: bool,
+    },
 }
 
 fn gpu_contention<T>(result: &Result<T>) -> bool {
@@ -728,9 +735,16 @@ impl Daemon {
         ctx: &PluginContext,
         jobs: usize,
         progress: Option<(u64, u64)>,
+        lend_gpu: bool,
         call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
     ) -> Result<T> {
-        self.inference_with_policy(wire, ctx, jobs, Inference::Background(progress), call)
+        self.inference_with_policy(
+            wire,
+            ctx,
+            jobs,
+            Inference::Background { progress, lend_gpu },
+            call,
+        )
     }
 
     pub fn index_progress(&self, ctx: &PluginContext, progress: Option<(u64, u64)>) {
@@ -753,9 +767,9 @@ impl Daemon {
         if status.is_none() && !explicit_gpu {
             return call(wire, "auto");
         }
-        let progress = match inference {
-            Inference::Interactive => None,
-            Inference::Background(progress) => progress,
+        let (progress, viewer_lending) = match inference {
+            Inference::Interactive => (None, false),
+            Inference::Background { progress, lend_gpu } => (progress, lend_gpu),
         };
         if status.as_ref().is_some_and(|status| {
             if explicit_gpu {
@@ -770,7 +784,7 @@ impl Daemon {
                 return result;
             }
         }
-        let borrow = self.config.gpu_contention == "borrow_viewer";
+        let borrow = viewer_lending || self.config.gpu_contention == "borrow_viewer";
         if borrow
             && status
                 .as_ref()
@@ -792,7 +806,9 @@ impl Daemon {
         if matches!(inference, Inference::Interactive) || self.config.gpu_contention == "cpu" {
             return call(wire, "cpu");
         }
-        let reason = if borrow {
+        let reason = if viewer_lending {
+            "Waiting for GPU memory (viewer yielded)"
+        } else if borrow {
             "Waiting for GPU memory (press Y to lend)"
         } else {
             "Waiting for GPU memory"

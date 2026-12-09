@@ -65,8 +65,8 @@ mod unix {
 
     use super::*;
     use crate::client::{
-        can_reuse_connection, is_retryable, DaemonIdentity, RemoteError, RootPending, Row, Rows,
-        Scope, Wire,
+        can_reuse_connection, is_retryable, DaemonIdentity, GpuBlocked, RemoteError, RootPending,
+        Row, Rows, Scope, Wire,
     };
     use crate::store::{
         distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
@@ -298,12 +298,15 @@ mod unix {
         last_refresh: Option<Instant>,
         refresh_needed: bool,
         retry: Option<IndexRetry>,
+        last_lend_epoch: u64,
+        was_lending: bool,
     }
 
     struct IndexRetry {
         due: Instant,
         delay: Duration,
         reason: String,
+        gpu_blocked: bool,
     }
 
     #[derive(Default, PartialEq, Eq)]
@@ -481,6 +484,36 @@ mod unix {
                 }
             }
 
+            // When the viewer newly enables GPU lending (including a fresh
+            // lend_gpu_epoch when no batch ran while lending was off), wake
+            // GPU-blocked roots once immediately without busy-spinning if VRAM
+            // stays short.
+            for root in persistent.keys() {
+                if let Some(snapshot) = bulk.indexed.get_mut(*root) {
+                    if !params.lend_gpu {
+                        snapshot.was_lending = false;
+                    } else {
+                        let new_activation = if params.lend_gpu_epoch != 0 {
+                            params.lend_gpu_epoch != snapshot.last_lend_epoch
+                        } else {
+                            !snapshot.was_lending
+                        };
+                        if new_activation
+                            && snapshot
+                                .retry
+                                .as_ref()
+                                .is_some_and(|retry| retry.gpu_blocked)
+                        {
+                            snapshot.retry = None;
+                        }
+                        if params.lend_gpu_epoch != 0 {
+                            snapshot.last_lend_epoch = params.lend_gpu_epoch;
+                        }
+                        snapshot.was_lending = true;
+                    }
+                }
+            }
+
             // Give one root a slice per batch, rotating among the roots with work.
             let next_root = persistent
                 .iter()
@@ -501,16 +534,47 @@ mod unix {
                 .map(|(root, _)| *root);
             let mut index_error = None;
             if let Some(root) = next_root {
+                // Sum progress from all other known roots so multi-root activity
+                // reports stay aggregate instead of alternating per root.
+                let other_progress = bulk
+                    .indexed
+                    .iter()
+                    .filter(|(other, _)| *other != root)
+                    .filter_map(|(_, snap)| snap.progress())
+                    .fold((0u64, 0u64), |(acc_done, acc_total), (done, total)| {
+                        (
+                            acc_done.saturating_add(done),
+                            acc_total.saturating_add(total),
+                        )
+                    });
                 let snapshot = bulk
                     .indexed
                     .entry(root.clone())
                     .or_insert_with(IndexSnapshot::new);
+                if params.lend_gpu {
+                    if params.lend_gpu_epoch != 0 {
+                        snapshot.last_lend_epoch = params.lend_gpu_epoch;
+                    }
+                    snapshot.was_lending = true;
+                } else {
+                    snapshot.was_lending = false;
+                }
                 let items = &persistent[root];
                 if snapshot.files_changed(items) {
                     snapshot.invalidate(items);
                 }
                 snapshot.last_attempt = Some(Instant::now());
-                let error = snapshot.step(wire, runtime, ctx, root, items).err();
+                let error = snapshot
+                    .step(
+                        wire,
+                        runtime,
+                        ctx,
+                        root,
+                        items,
+                        params.lend_gpu,
+                        other_progress,
+                    )
+                    .err();
                 scope.check()?;
                 for item in items {
                     if let Some(stamp) = &item.stamp {
@@ -563,9 +627,16 @@ mod unix {
                 return Err(error);
             }
             if !ephemeral.is_empty() {
-                if let Err(error) =
-                    embed_paths(wire, scope, runtime, ctx, &mut bulk, &ephemeral, results)
-                {
+                if let Err(error) = embed_paths(
+                    wire,
+                    scope,
+                    runtime,
+                    ctx,
+                    &mut bulk,
+                    &ephemeral,
+                    params.lend_gpu,
+                    results,
+                ) {
                     let outcome = rpc_outcome(&error);
                     for item in &ephemeral {
                         if results[item.index].state == EnricherItemState::Pending {
@@ -620,6 +691,8 @@ mod unix {
                 last_refresh: None,
                 refresh_needed: true,
                 retry: None,
+                last_lend_epoch: 0,
+                was_lending: false,
             }
         }
 
@@ -658,6 +731,7 @@ mod unix {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn step(
             &mut self,
             wire: &mut Wire<'_, '_>,
@@ -665,15 +739,24 @@ mod unix {
             ctx: &PluginContext,
             root: &Path,
             inputs: &[&Input],
+            lend_gpu: bool,
+            other_progress: (u64, u64),
         ) -> Result<()> {
+            let combine = |own: Option<(u64, u64)>| {
+                own.map(|(done, total)| {
+                    (
+                        other_progress.0.saturating_add(done),
+                        other_progress.1.saturating_add(total),
+                    )
+                })
+            };
             let root = root.to_str().context("Indexed root is not UTF-8")?;
             if runtime.config.auto_index == "off" {
                 self.rows = wire.vectors(root)?;
+                self.remaining = Some(0);
                 self.phase = IndexPhase::Complete;
                 self.retry = None;
-                runtime
-                    .daemon
-                    .index_progress(ctx, Some((self.rows.len() as u64, self.rows.len() as u64)));
+                runtime.daemon.index_progress(ctx, combine(self.progress()));
                 return Ok(());
             }
             let estimate = wire.is_v2();
@@ -701,23 +784,23 @@ mod unix {
                         && inputs
                             .iter()
                             .all(|input| self.rows.contains_key(&input.path));
+                    // Persist the known estimate before inference so a GPU-blocked
+                    // failure keeps this root's progress in multi-root aggregates.
+                    self.remaining = remaining;
                     if remaining == Some(0) || (remaining.is_none() && all_present) {
-                        self.remaining = remaining;
                         self.phase = IndexPhase::Complete;
                         self.retry = None;
-                        runtime.daemon.index_progress(ctx, self.progress());
+                        runtime.daemon.index_progress(ctx, combine(self.progress()));
                         return Ok(());
                     }
                     let steps = self.size.count.min(remaining.unwrap_or(usize::MAX));
-                    let progress = remaining.map(|remaining| {
-                        let done = self.rows.len() as u64;
-                        (done, done.saturating_add(remaining as u64))
-                    });
+                    let progress = combine(self.progress());
                     let (step, elapsed) = runtime.daemon.background_inference(
                         wire,
                         ctx,
                         steps,
                         progress,
+                        lend_gpu,
                         |wire, device| {
                             let start = Instant::now();
                             let step = wire.index_folders(root, steps, device)?;
@@ -765,7 +848,7 @@ mod unix {
                     .or_insert_with(|| Row::Failed(reason.clone()));
             }
             self.retry = None;
-            runtime.daemon.index_progress(ctx, self.progress());
+            runtime.daemon.index_progress(ctx, combine(self.progress()));
             Ok(())
         }
 
@@ -790,6 +873,7 @@ mod unix {
                     due: Instant::now() + delay,
                     delay,
                     reason: format!("{error:#}"),
+                    gpu_blocked: error.is::<GpuBlocked>(),
                 });
             }
         }
@@ -854,6 +938,7 @@ mod unix {
         Ok(hex::encode(sha256.finalize()) != known)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn embed_paths(
         wire: &mut Wire<'_, '_>,
         scope: &Scope<'_>,
@@ -861,6 +946,7 @@ mod unix {
         ctx: &PluginContext,
         bulk: &mut BulkState,
         inputs: &[&Input],
+        lend_gpu: bool,
         results: &mut [Outcome],
     ) -> Result<()> {
         let mut by_path = BTreeMap::<&str, Vec<&Input>>::new();
@@ -894,6 +980,7 @@ mod unix {
                     ctx,
                     paths.len(),
                     None,
+                    lend_gpu,
                     |wire, device| wire.embed_paths(&paths, &known, device),
                 )?
             } else {
@@ -918,6 +1005,7 @@ mod unix {
                     ctx,
                     retry_paths.len(),
                     None,
+                    lend_gpu,
                     |wire, device| wire.embed_paths(&retry_paths, &BTreeMap::new(), device),
                 ) {
                     Ok(mut retry) => {
