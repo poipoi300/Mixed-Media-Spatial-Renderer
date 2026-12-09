@@ -17,21 +17,32 @@ conformance runner for out-of-process Mixed-Media-Spatial-Renderer plugins.
 - `examples/go-conformance/`: Full Go conformance plugin (enricher, layout with
   binary attachments, cancellation, and poison crash hook).
 - `examples/luau-warm-score/`: Minimal sandboxed Luau enricher fixture.
+- `examples/rust-conformance/`: Standalone Cargo package covering enrichment,
+  binary layout attachments, cancellation, and the poison crash hook.
 - `run_conformance.py`: Stdlib-only runner exercising both Unix `SPATIAL_HOST_FD`
   and TCP `SPATIAL_HOST_ADDR` + `SPATIAL_HOST_TOKEN` (`plugin.auth`) transports.
+  It also loads one plugin per runtime in `spatial_host` and checks that the
+  fixture images appear in a completed catalog stream.
 
 ## Usage
 
-Run the full packaged suite (builds Go binaries into a temp directory):
+From the renderer repository root, run the packaged Python, Go, Luau, and Rust
+suite with Python 3.12+, Go, and Cargo. The runner builds and stages plugins in
+a temporary directory.
 
 ```bash
-python3 viewer/sdk/conformance/run_conformance.py
+python3 sdk/conformance/run_conformance.py
 ```
 
-Run against any external plugin binary (Rust, Python, Go, or Lua worker):
+Pass `--host-bin /path/to/spatial_host` or set `SPATIAL_HOST_BIN` to reuse a host
+binary. Otherwise the runner uses `target/debug/spatial_host` if present,
+or builds the host in the temporary directory. Use `--transport tcp` on systems
+without Unix file descriptor passing.
+
+Run against any external plugin binary (Rust, Python, Go, or Luau worker):
 
 ```bash
-python3 viewer/sdk/conformance/run_conformance.py \
+python3 sdk/conformance/run_conformance.py \
   --plugin-cmd "/path/to/plugin --flag" \
   --plugin-dir /path/to/plugin-dir \
   --mode full

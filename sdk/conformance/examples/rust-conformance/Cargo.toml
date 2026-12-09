@@ -1,0 +1,10 @@
+[package]
+name = "rust-conformance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+spatial_sdk = { path = "../../../../crates/spatial_sdk" }
+
+[workspace]

@@ -14,17 +14,21 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hmac
+import http.client
 import json
 import math
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import venv
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +36,8 @@ CONFORMANCE_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = CONFORMANCE_DIR / "fixtures"
 EXAMPLES_DIR = CONFORMANCE_DIR / "examples"
 PYTHON_SDK_DIR = CONFORMANCE_DIR.parent / "python"
+VIEWER_DIR = CONFORMANCE_DIR.parents[1]
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 FRAME_KIND_JSON_RPC = 0
@@ -282,6 +288,7 @@ def run_plugin_conformance(
     run_cancel: bool,
     run_poison: bool,
     extra_env: dict[str, str] | None = None,
+    expected_score: tuple[str, float] = ("aspect", 2.0),
 ) -> None:
     for transport in transports:
         with tempfile.TemporaryDirectory(prefix="spatial-conformance-data-") as tmp_data:
@@ -316,6 +323,9 @@ def run_plugin_conformance(
                 assert hello["protocol_version"] == 1
                 assert isinstance(hello.get("plugin_version"), str) and hello["plugin_version"]
                 caps = list(hello.get("capabilities", []))
+                assert "enricher" in caps, f"{name} ({transport}): missing enricher capability"
+                if mode == "full":
+                    assert "layout" in caps, f"{name} ({transport}): missing layout capability"
 
                 cfg_resp = sess.call(
                     2,
@@ -397,7 +407,7 @@ def run_plugin_conformance(
                                         "width": 1600,
                                         "height": 800,
                                     },
-                                    "facets": {},
+                                    "facets": {"std.width": 1600, "std.height": 800},
                                 },
                                 {
                                     "item_id": 202,
@@ -419,7 +429,8 @@ def run_plugin_conformance(
                     assert len(results) == 2
                     r0, r1 = results
                     assert (r0["item_id"], r0["request_id"], r0["gen"]) == (201, 10, "gen-a")
-                    assert abs(float(r0["scores"]["aspect"]) - 2.0) < 1e-4
+                    score_name, score_value = expected_score
+                    assert abs(float(r0["scores"][score_name]) - score_value) < 1e-4
                     assert "state" not in r0
                     assert (r1["item_id"], r1["request_id"], r1["gen"]) == (202, 10, "gen-b")
                     assert r1["state"]["state"] == "n/a"
@@ -592,6 +603,7 @@ def run_plugin_conformance(
 
 
 def _build_go_example(example_dir: Path, output_bin: Path) -> None:
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["go", "build", "-o", str(output_bin), "."],
         cwd=str(example_dir),
@@ -599,7 +611,173 @@ def _build_go_example(example_dir: Path, output_bin: Path) -> None:
     )
 
 
-def run_builtin_suite(transports: list[str]) -> None:
+def _stage_plugin(example_dir: Path, scratch: Path) -> tuple[Path, Path]:
+    plugin_dir = scratch / example_dir.name
+    plugin_dir.mkdir()
+    manifest = (example_dir / "spatial-plugin.toml").read_text(encoding="utf-8")
+    metadata = tomllib.loads(manifest)
+    entry = metadata["entry"]
+    if EXE_SUFFIX and metadata["runtime"] in {"go", "rust"}:
+        manifest = manifest.replace(json.dumps(entry), json.dumps(entry + EXE_SUFFIX), 1)
+        entry += EXE_SUFFIX
+    (plugin_dir / "spatial-plugin.toml").write_text(manifest, encoding="utf-8")
+    return plugin_dir, plugin_dir / entry
+
+
+def _build_rust_example(example_dir: Path, plugin_dir: Path, entry: Path, target_dir: Path) -> None:
+    shutil.copytree(example_dir / "src", plugin_dir / "src")
+    manifest = (example_dir / "Cargo.toml").read_text(encoding="utf-8")
+    sdk_path = tomllib.loads(manifest)["dependencies"]["spatial_sdk"]["path"]
+    absolute_sdk = (example_dir / sdk_path).resolve(strict=True)
+    # Cargo puts the standalone package's lockfile next to its manifest.
+    staged_manifest = plugin_dir / "Cargo.toml"
+    staged_manifest.write_text(
+        manifest.replace(json.dumps(sdk_path), json.dumps(str(absolute_sdk), ensure_ascii=False), 1),
+        encoding="utf-8",
+    )
+    shutil.copyfile(VIEWER_DIR / "Cargo.lock", plugin_dir / "Cargo.lock")
+    subprocess.run(
+        ["cargo", "build", "--manifest-path", str(staged_manifest), "--target-dir", str(target_dir)],
+        check=True,
+    )
+    entry.parent.mkdir()
+    shutil.copy2(target_dir / "debug" / f"rust-conformance{EXE_SUFFIX}", entry)
+
+
+def _resolve_host_bin(host_bin: Path | None, target_dir: Path) -> Path:
+    if host_bin is None and (env_host := os.environ.get("SPATIAL_HOST_BIN")):
+        host_bin = Path(env_host)
+    if host_bin is not None:
+        host_bin = host_bin.expanduser().resolve()
+        if not host_bin.is_file():
+            raise FileNotFoundError(f"spatial_host binary does not exist: {host_bin}")
+        return host_bin
+
+    name = f"spatial_host{EXE_SUFFIX}"
+    prebuilt = VIEWER_DIR / "target" / "debug" / name
+    if prebuilt.is_file():
+        return prebuilt
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--manifest-path",
+            str(VIEWER_DIR / "Cargo.toml"),
+            "--bin",
+            "spatial_host",
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+    )
+    return target_dir / "debug" / name
+
+
+def _check_host_catalog(port: int, token: str, plugins: dict[Path, str]) -> None:
+    headers = {"X-Spatial-Token": token}
+    expected = {path.resolve(): runtime for path, runtime in plugins.items()}
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+        deadline = time.monotonic() + 15
+        while True:
+            conn.request("GET", "/plugins", headers=headers)
+            with conn.getresponse() as response:
+                assert response.status == 200, f"GET /plugins returned HTTP {response.status}: {response.read()!r}"
+                entries = {
+                    Path(plugin["id"].removeprefix("path:")).resolve(): plugin
+                    for plugin in json.load(response)["plugins"]
+                    if plugin["id"].startswith("path:")
+                }
+            running = {
+                plugin_id: plugin["runtime"]
+                for plugin_id, plugin in entries.items()
+                if plugin_id in expected and plugin["enabled"] and plugin["status"] == "running"
+            }
+            if running == expected:
+                break
+            if time.monotonic() >= deadline:
+                statuses = {plugin_id: entries.get(plugin_id) for plugin_id in expected}
+                raise AssertionError(f"spatial_host plugins did not start: {statuses!r}")
+            time.sleep(0.05)
+
+        images = {path.resolve() for path in (FIXTURES_DIR / "images").glob("*.jpg")}
+        assert images, "no fixture images for spatial_host"
+        conn.request(
+            "POST",
+            "/catalog/stream",
+            body=json.dumps(
+                {
+                    "roots": sorted(map(str, images)),
+                    "limit": len(images),
+                    "client_capabilities": ["panel_layout_v2"],
+                }
+            ),
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        with conn.getresponse() as response:
+            assert response.status == 200, f"POST /catalog/stream returned HTTP {response.status}: {response.read()!r}"
+            assert response.headers.get_content_type() == "application/x-ndjson"
+            deadline = time.monotonic() + 15
+            for line in response:
+                event = json.loads(line)
+                assert event["kind"] not in {"error", "warning", "session_expired"}, event
+                if event["kind"] == "snapshot" and event["complete"]:
+                    points = event["projection"]["points"]
+                    point_paths = {Path(point["path"]).resolve() for point in points}
+                    assert len(points) == len(images) and point_paths == images, points
+                    return
+                if time.monotonic() >= deadline:
+                    break
+        raise AssertionError("no completed catalog snapshot from spatial_host")
+
+
+def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> None:
+    token = secrets.token_hex(16)
+    cmd = [
+        str(host_bin),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--state-dir",
+        str(scratch / "state"),
+        "--token",
+        token,
+    ]
+    for plugin_dir in plugins:
+        cmd.extend(("--path-plugin", str(plugin_dir)))
+    log_path = scratch / "spatial_host.log"
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 15
+        prefix = "Spatial host listening on http://127.0.0.1:"
+        while proc.poll() is None and time.monotonic() < deadline:
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+            port, newline, _ = output.partition(prefix)[2].partition("\n")
+            if newline:
+                _check_host_catalog(int(port), token, plugins)
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"spatial_host failed to listen (exit status: {proc.poll()})")
+    except Exception as exc:
+        exc.add_note(log_path.read_text(encoding="utf-8", errors="replace"))
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+    if os.name != "nt":
+        assert proc.returncode == 0, f"spatial_host exited with status {proc.returncode}"
+
+
+def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> None:
     check_golden_fixtures()
     print("PASS  golden_frames          fixtures=13")
 
@@ -609,11 +787,7 @@ def run_builtin_suite(transports: list[str]) -> None:
     # 1. Packaged Python EXIF enricher (with synthetic EXIF & non-EXIF JPEGs)
     exif_dir = EXAMPLES_DIR / "python-exif"
     exif_venv_python = exif_dir / ".venv" / "bin" / "python"
-    exif_cmd = (
-        [str(exif_venv_python), str(exif_dir / "main.py")]
-        if exif_venv_python.exists()
-        else [sys.executable, str(exif_dir / "main.py")]
-    )
+    exif_cmd = [str(exif_venv_python) if exif_venv_python.exists() else sys.executable, "-B", "main.py"]
     run_plugin_conformance(
         name="python-exif",
         cmd=exif_cmd,
@@ -630,11 +804,7 @@ def run_builtin_suite(transports: list[str]) -> None:
     # 2. Full Python conformance plugin
     py_conf_dir = EXAMPLES_DIR / "python-conformance"
     sdk_venv_python = PYTHON_SDK_DIR / ".venv" / "bin" / "python"
-    py_conf_cmd = (
-        [str(sdk_venv_python), str(py_conf_dir / "main.py")]
-        if sdk_venv_python.exists()
-        else [sys.executable, str(py_conf_dir / "main.py")]
-    )
+    py_conf_cmd = [str(sdk_venv_python) if sdk_venv_python.exists() else sys.executable, "-B", "main.py"]
     run_plugin_conformance(
         name="python-conformance",
         cmd=py_conf_cmd,
@@ -648,10 +818,10 @@ def run_builtin_suite(transports: list[str]) -> None:
         extra_env=None if sdk_venv_python.exists() else py_env,
     )
 
-    # 3 & 4. Packaged Go examples compiled into a temporary directory (no repo artifacts).
-    with tempfile.TemporaryDirectory(prefix="spatial-go-conformance-") as build_dir:
+    with tempfile.TemporaryDirectory(prefix="spatial-conformance-") as build_dir:
+        scratch = Path(build_dir)
         go_aspect_dir = EXAMPLES_DIR / "go-aspect"
-        go_aspect_bin = Path(build_dir) / "go-aspect"
+        go_aspect_package, go_aspect_bin = _stage_plugin(go_aspect_dir, scratch)
         _build_go_example(go_aspect_dir, go_aspect_bin)
         run_plugin_conformance(
             name="go-aspect",
@@ -666,7 +836,7 @@ def run_builtin_suite(transports: list[str]) -> None:
         )
 
         go_conf_dir = EXAMPLES_DIR / "go-conformance"
-        go_conf_bin = Path(build_dir) / "go-conformance"
+        go_conf_bin = scratch / f"go-conformance{EXE_SUFFIX}"
         _build_go_example(go_conf_dir, go_conf_bin)
         run_plugin_conformance(
             name="go-conformance",
@@ -680,6 +850,53 @@ def run_builtin_suite(transports: list[str]) -> None:
             run_poison=True,
         )
 
+        host = _resolve_host_bin(host_bin, scratch / "host-target")
+        luau_dir = EXAMPLES_DIR / "luau-warm-score"
+        luau_package, luau_entry = _stage_plugin(luau_dir, scratch)
+        shutil.copy2(luau_dir / luau_entry.name, luau_entry)
+        run_plugin_conformance(
+            name="luau-warm-score",
+            cmd=[str(host), "--lua-worker", "--entry", luau_entry.name],
+            plugin_dir=luau_package,
+            mode="enricher",
+            enricher_id="warm",
+            layout_id="",
+            transports=transports,
+            run_cancel=False,
+            run_poison=False,
+            expected_score=("warm", 1.0),
+        )
+
+        rust_dir = EXAMPLES_DIR / "rust-conformance"
+        rust_package, rust_bin = _stage_plugin(rust_dir, scratch)
+        _build_rust_example(rust_dir, rust_package, rust_bin, scratch / "rust-target")
+        run_plugin_conformance(
+            name="rust-conformance",
+            cmd=[str(rust_bin)],
+            plugin_dir=rust_package,
+            mode="full",
+            enricher_id="conformance",
+            layout_id="conformance",
+            transports=transports,
+            run_cancel=True,
+            run_poison=True,
+        )
+
+        exif_package, exif_entry = _stage_plugin(exif_dir, scratch)
+        shutil.copy2(exif_dir / exif_entry.name, exif_entry)
+        shutil.copytree(
+            PYTHON_SDK_DIR / "src" / "spatial_plugin",
+            exif_package / "spatial_plugin",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        venv.create(exif_package / ".venv", symlinks=os.name != "nt", with_pip=False)
+        _run_host_smoke(
+            host,
+            scratch,
+            {rust_package: "rust", luau_package: "luau", exif_package: "python", go_aspect_package: "go"},
+        )
+        print("PASS  spatial_host           plugins=4 catalog=complete")
+
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -688,6 +905,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--plugin-cmd",
         help="Shell command to spawn an external plugin executable (e.g. Rust or Lua worker)",
+    )
+    parser.add_argument(
+        "--host-bin",
+        type=Path,
+        help="Prebuilt spatial_host binary for the packaged suite (also settable via SPATIAL_HOST_BIN)",
     )
     parser.add_argument(
         "--plugin-dir",
@@ -750,7 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             run_poison=not args.skip_poison,
         )
     else:
-        run_builtin_suite(transports)
+        run_builtin_suite(transports, args.host_bin)
 
     return 0
 
