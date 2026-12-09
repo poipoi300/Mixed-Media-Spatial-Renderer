@@ -861,10 +861,8 @@ impl Worker {
                         );
                         if viewport.coord_revision == self.stream.coord_revision {
                             self.viewport_pose = Some(pose);
-                            let frame_rev =
-                                self.stream.previous.as_ref().map(|scene| scene.frame_rev);
                             self.pipeline.viewport(
-                                frame_rev,
+                                viewport.coord_revision,
                                 viewport.position_cube,
                                 viewport.nearest_point_key.as_deref(),
                                 viewport.request_around_camera,
@@ -1032,7 +1030,10 @@ impl Worker {
     }
 
     fn send_scenes(&mut self, scene: Arc<Scene>) {
+        let frame = scene.coordinate_frame.clone();
         let events = self.stream.publish(scene);
+        self.pipeline
+            .frame_published(&frame, self.stream.coord_revision);
         if !events.is_empty()
             && self
                 .target

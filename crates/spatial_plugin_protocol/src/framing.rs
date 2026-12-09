@@ -337,6 +337,8 @@ impl RpcError {
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
     pub const CANCELLED: i64 = -32800;
+    /// The reply would exceed [`MAX_FRAME_BYTES`]; a smaller request may fit.
+    pub const FRAME_TOO_LARGE: i64 = -32002;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self {

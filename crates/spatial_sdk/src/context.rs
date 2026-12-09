@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::protocol::content::methods;
 use crate::protocol::{
     CatalogSnapshot, CatalogSnapshotParams, MemoryBudget, MemoryReservation, PluginActivityNotice,
-    PluginHelloParams, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+    PluginHelloParams, RpcError, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
     SourceItemsBatchParams, MAX_FRAME_BYTES,
 };
 use crate::{rpc_failure, AttachmentMap, CancelToken, Result};
@@ -115,11 +115,17 @@ impl Connection {
     }
 
     fn encode(&self, message: RpcMessage) -> Result<Packet> {
-        let mut payload = BoundedPayload(Vec::new());
-        serde_json::to_writer(&mut payload, &message)?;
-        let reservation = self.budget.try_reserve(payload.0.capacity())?;
+        let mut payload = BoundedPayload::default();
+        if let Err(error) = serde_json::to_writer(&mut payload, &message) {
+            if payload.overflowed {
+                // A typed code lets the host ask again for less.
+                return Err(rpc_failure(RpcError::FRAME_TOO_LARGE, OVERSIZED_FRAME));
+            }
+            return Err(error.into());
+        }
+        let reservation = self.budget.try_reserve(payload.bytes.capacity())?;
         Ok(Packet {
-            payload: payload.0,
+            payload: payload.bytes,
             _reservation: reservation,
         })
     }
@@ -407,16 +413,21 @@ impl Drop for PendingCallback<'_> {
     }
 }
 
-struct BoundedPayload(Vec<u8>);
+const OVERSIZED_FRAME: &str = "plugin frame exceeds maximum payload size";
+
+#[derive(Default)]
+struct BoundedPayload {
+    bytes: Vec<u8>,
+    overflowed: bool,
+}
 
 impl Write for BoundedPayload {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
-            return Err(io::Error::other(
-                "plugin frame exceeds maximum payload size",
-            ));
+        if bytes.len() > MAX_FRAME_BYTES - self.bytes.len() {
+            self.overflowed = true;
+            return Err(io::Error::other(OVERSIZED_FRAME));
         }
-        self.0.write(bytes)
+        self.bytes.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {

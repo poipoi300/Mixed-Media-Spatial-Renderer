@@ -401,7 +401,7 @@ session epoch. A layout change during delivery keeps them valid.
 | `speed` | Camera speed in cubes per second |
 | `active` | Whether the viewer is active |
 | `request_around_camera` | Explicit request for work around the camera: queued file reads and enrichment move to the items nearest `position_cube` |
-| `nearest_point_key` | Optional key of the nearest point; with `session_viewport` that point stays on the page |
+| `nearest_point_key` | Optional key of the nearest point; with `session_viewport` it keeps that point on the page only while the point is already there |
 | `rejection_ack` | Highest deferred rejection serial processed, or zero |
 | `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
 | `yielded` | Whether the viewer is currently yielding GPU resources |

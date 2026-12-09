@@ -378,4 +378,51 @@ mod unix {
         assert_eq!(session.response(3).error.unwrap().code, RpcError::CANCELLED);
         session.finish();
     }
+    /// Returns a reply over the frame limit unless asked for one item.
+    struct Bulky;
+    impl LayoutHandler for Bulky {
+        fn project(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            params: LayoutProjectParams,
+            _: AttachmentMap,
+        ) -> Result<LayoutProjectResult> {
+            let summary = if params.limit > 1 {
+                "x".repeat(MAX_FRAME_BYTES)
+            } else {
+                String::new()
+            };
+            Ok(LayoutProjectResult {
+                frame_id: params.layout_id,
+                summary,
+                ..LayoutProjectResult::default()
+            })
+        }
+    }
+
+    #[test]
+    fn an_oversized_reply_reports_a_typed_frame_error() {
+        let server = PluginServer::new(Lifecycle)
+            .with_identity(PluginIdentity {
+                plugin_dir: "/plugin".into(),
+                ..PluginIdentity::default()
+            })
+            .with_layout(Bulky);
+        let mut session = Session::spawn(server);
+        session.request(1, PLUGIN_HELLO, json!({
+            "protocol_version": PROTOCOL_VERSION, "host_version": "test", "plugin_id": "builtin:test", "alias": "test", "data_dir": "/data"
+        }));
+        session.ok(1);
+        session.request(2, PLUGIN_CONFIGURE, json!({"config_rev": 18}));
+        session.ok(2);
+        let layout = |limit: usize| json!({"layout_id": "bulky", "item_ids": [1, 2], "offset": 0, "limit": limit});
+        session.request(3, LAYOUT_PROJECT, layout(2));
+        let error = session.response(3).error.unwrap();
+        assert_eq!(error.code, RpcError::FRAME_TOO_LARGE);
+        assert!(error.message.contains("exceeds maximum payload size"));
+        session.request(4, LAYOUT_PROJECT, layout(1));
+        assert_eq!(session.ok(4)["frame_id"], "bulky");
+        session.finish();
+    }
 }

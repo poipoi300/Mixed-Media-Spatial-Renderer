@@ -52,9 +52,12 @@ const IMAGE_PROBE_BATCH: usize = 32;
 const MAX_PAGE: usize = 100_000;
 /// Items per layout slice when a first page reads every placed item.
 const LAYOUT_SLICE: usize = 4096;
-/// Smallest slice, and the number of halvings, after timed-out slices.
-const MIN_LAYOUT_SLICE: usize = 256;
-const LAYOUT_SLICE_RETRIES: u32 = 4;
+/// Smallest slice after a plugin reports a reply over the frame limit.
+const MIN_LAYOUT_SLICE: usize = 16;
+/// Smallest slice, and the number of halvings, after timed-out slices. A
+/// timeout costs a full call deadline, so it shrinks less far.
+const MIN_TIMED_OUT_SLICE: usize = 256;
+const TIMED_OUT_SLICE_RETRIES: u32 = 4;
 const DIMENSIONS_AXES: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
 pub struct Pipeline {
@@ -79,9 +82,10 @@ pub struct Pipeline {
     camera: Option<Camera>,
     camera_requests: u64,
     camera_planned: BTreeMap<(String, Enricher), u64>,
-    /// Coordinate frame of the last built scene and its revision, which
-    /// advances on every frame change, even back to an earlier frame.
-    built_frame: RefCell<(String, u64)>,
+    /// Coordinate frame of the last built scene.
+    built_frame: RefCell<String>,
+    /// Coordinate frame the stream last published, and its `coord_revision`.
+    published_frame: Option<(String, u64)>,
     positions: RefCell<BTreeMap<u64, [f32; 3]>>,
     positions_rev: std::cell::Cell<u64>,
     page: RefCell<ResidentPage>,
@@ -117,6 +121,8 @@ pub struct Pipeline {
     gpu_waits: BTreeMap<String, String>,
     seen_lend_epoch: u64,
     pending_layout: Option<LayoutWork>,
+    /// Slice size each layout last read at, so later reads skip re-shrinking.
+    layout_slice_limits: BTreeMap<String, usize>,
     layout_attempt: Option<String>,
     last_layout_request: Option<(String, u64)>,
     failed_layout: Option<(String, String)>,
@@ -138,9 +144,12 @@ pub struct Pipeline {
 
 pub(crate) type SourceKey = (String, String, usize);
 
-/// A camera report, valid only in the coordinate frame revision it was made in.
+/// A placed item and its position in the scene's coordinate frame.
+type PlacedPosition = (u64, [f32; 3]);
+
+/// A camera report, valid only in the published `coord_revision` it names.
 struct Camera {
-    frame_rev: u64,
+    coord_revision: u64,
     position: [f32; 3],
     /// The resident item the viewer is nearest to.
     pinned: Option<u64>,
@@ -152,10 +161,10 @@ struct Camera {
 /// placed candidates they were chosen from.
 #[derive(Default)]
 struct ResidentPage {
-    /// Coordinate frame revision the residents belong to; a new one starts over.
-    frame_rev: u64,
+    /// Published `coord_revision` the residents belong to; a new one starts over.
+    coord_revision: u64,
     ids: BTreeSet<u64>,
-    candidates: Vec<(u64, [f32; 3])>,
+    candidates: Vec<PlacedPosition>,
     capacity: usize,
 }
 
@@ -254,29 +263,37 @@ struct LayoutSlices {
     merged: Option<LayoutProjectResult>,
     seen: BTreeSet<u64>,
     restarted: bool,
-    retries: u32,
+    timeouts: u32,
 }
 
 impl LayoutSlices {
-    /// Takes a slice reply, as [`Self::accept`] does. A timed-out slice is
-    /// asked for again at half the size, a bounded number of times, because
-    /// the transport drops a reply over the frame size limit and the call
-    /// then times out; the smaller size stays for the rest of the read.
+    /// Takes a slice reply, as [`Self::accept`] does, and asks again at half
+    /// the size when the reply was too large; the smaller size stays for the
+    /// rest of the read. A plugin that knows its reply exceeds the frame limit
+    /// says so at once. Otherwise the transport drops the oversized reply and
+    /// the call times out, so a timeout also halves the slice, a bounded
+    /// number of times and not as far.
     fn reply(
         &mut self,
         reply: std::result::Result<LayoutProjectResult, Failure>,
     ) -> Result<Option<LayoutProjectResult>> {
-        match reply {
-            Ok(result) => self.accept(result),
-            Err(Failure::TimedOut)
-                if self.retries < LAYOUT_SLICE_RETRIES && self.params.limit > MIN_LAYOUT_SLICE =>
-            {
-                self.retries += 1;
-                self.params.limit = (self.params.limit / 2).max(MIN_LAYOUT_SLICE);
-                Ok(None)
-            }
-            Err(failure) => Err(failure.into()),
+        let failure = match reply {
+            Ok(result) => return self.accept(result),
+            Err(failure) => failure,
+        };
+        let floor = match failure {
+            Failure::ResponseTooLarge(_) => MIN_LAYOUT_SLICE,
+            Failure::TimedOut if self.timeouts < TIMED_OUT_SLICE_RETRIES => MIN_TIMED_OUT_SLICE,
+            _ => return Err(failure.into()),
+        };
+        if self.params.limit <= floor {
+            return Err(failure.into());
         }
+        if matches!(failure, Failure::TimedOut) {
+            self.timeouts += 1;
+        }
+        self.params.limit = (self.params.limit / 2).max(floor);
+        Ok(None)
     }
 
     /// Takes the reply to `params` and returns the whole layout when the
@@ -305,30 +322,42 @@ impl LayoutSlices {
             return Ok(None);
         }
         let returned = result.points.len() + result.synthetic_points.len();
-        if !self.merge(result) || returned < self.params.limit {
+        if !self.merge(result)? || returned < self.params.limit {
             return Ok(self.merged.take());
         }
         self.params.offset += returned;
         Ok(None)
     }
 
-    /// Merges `slice` and reports whether it placed any new item.
-    fn merge(&mut self, mut slice: LayoutProjectResult) -> bool {
+    /// Merges `slice` and reports whether it placed any new item. Each item
+    /// keeps what its first slice said about it.
+    fn merge(&mut self, mut slice: LayoutProjectResult) -> Result<bool> {
         slice.points.retain(|point| self.seen.insert(point.item_id));
         let added = !slice.points.is_empty();
         let Some(merged) = &mut self.merged else {
             self.merged = Some(slice);
-            return added;
+            return Ok(added);
         };
-        merged.points.append(&mut slice.points);
-        merged.unmapped_reasons.extend(slice.unmapped_reasons);
-        merged.excluded_ids.extend(slice.excluded_ids);
         match (&mut merged.scores, slice.scores) {
-            (Some(scores), Some(slice)) => scores.values.extend(slice.values),
+            (Some(scores), Some(slice)) => {
+                if (&scores.label, scores.places, scores.filters)
+                    != (&slice.label, slice.places, slice.filters)
+                {
+                    anyhow::bail!("The layout changed its score channel while it was being read");
+                }
+                for (id, score) in slice.values {
+                    scores.values.entry(id).or_insert(score);
+                }
+            }
             (scores @ None, slice) => *scores = slice,
             (Some(_), None) => {}
         }
-        added
+        merged.points.append(&mut slice.points);
+        for (id, reason) in slice.unmapped_reasons {
+            merged.unmapped_reasons.entry(id).or_insert(reason);
+        }
+        merged.excluded_ids.extend(slice.excluded_ids);
+        Ok(added)
     }
 }
 
@@ -400,11 +429,8 @@ pub struct Scene {
     pub roots: Vec<String>,
     pub complete: bool,
     /// Identity of the coordinate frame: axis labels, paging, view key and
-    /// roots.
+    /// roots. The stream advances `coord_revision` when it changes.
     pub coordinate_frame: String,
-    /// Advances whenever a built scene's coordinate frame differs from the
-    /// previous one. Camera reports are valid only within one revision.
-    pub frame_rev: u64,
 }
 
 impl Pipeline {
@@ -458,6 +484,7 @@ impl Pipeline {
             camera_requests: 0,
             camera_planned: BTreeMap::new(),
             built_frame: RefCell::default(),
+            published_frame: None,
             positions: RefCell::default(),
             positions_rev: std::cell::Cell::default(),
             page: RefCell::default(),
@@ -493,6 +520,7 @@ impl Pipeline {
             gpu_waits: BTreeMap::new(),
             seen_lend_epoch,
             pending_layout: None,
+            layout_slice_limits: BTreeMap::new(),
             layout_attempt: None,
             last_layout_request: None,
             failed_layout: None,
@@ -1590,26 +1618,36 @@ impl Pipeline {
         }
     }
 
-    /// Applies a camera report made in the published frame revision `frame_rev`.
+    /// Records the coordinate frame the stream published as `coord_revision`.
+    pub(crate) fn frame_published(&mut self, frame: &str, coord_revision: u64) {
+        if self
+            .published_frame
+            .as_ref()
+            .is_none_or(|published| published.0 != frame || published.1 != coord_revision)
+        {
+            self.published_frame = Some((frame.to_owned(), coord_revision));
+        }
+    }
+
+    /// Applies a camera report made in the published `coord_revision`.
     ///
     /// The camera ranks probe and enrichment work and, on a capped first page,
     /// chooses which placed items are resident; a resident `nearest_key` is
     /// never evicted. `around_camera` re-ranks queued work right away and asks
-    /// each enricher to plan around the camera once. A report from an older
-    /// frame revision, or any frame change, discards the camera and its
-    /// pending request.
+    /// each enricher to plan around the camera once. Camera state only counts
+    /// while its revision is the published one and the scene is built in that
+    /// frame; scenes built but never published leave it untouched.
     pub(crate) fn viewport(
         &mut self,
-        frame_rev: Option<u64>,
+        coord_revision: u64,
         position: [f32; 3],
         nearest_key: Option<&str>,
         around_camera: bool,
     ) {
         let previous = self.camera.take();
-        let Some(frame_rev) = frame_rev.filter(|_| position.iter().all(|value| value.is_finite()))
-        else {
+        if !position.iter().all(|value| value.is_finite()) {
             return;
-        };
+        }
         let pinned = nearest_key
             .and_then(|key| ItemKey::parse(key).ok())
             .and_then(|key| self.catalog.by_key(&key))
@@ -1620,32 +1658,34 @@ impl Pipeline {
             Some(self.camera_requests)
         } else {
             previous
-                .filter(|previous| previous.frame_rev == frame_rev)
+                .filter(|previous| previous.coord_revision == coord_revision)
                 .and_then(|previous| previous.request)
         };
         self.camera = Some(Camera {
-            frame_rev,
+            coord_revision,
             position,
             pinned,
             request,
         });
         let page = self.page.borrow();
-        let changed = self
-            .current_camera()
-            .filter(|_| page.candidates.len() > page.capacity)
-            .is_some_and(|camera| page.select(camera.position, camera.pinned) != page.ids);
+        let changed = self.current_camera().is_some_and(|camera| {
+            page.coord_revision != camera.coord_revision
+                || (page.candidates.len() > page.capacity
+                    && page.select(camera.position, camera.pinned) != page.ids)
+        });
         drop(page);
         if changed {
             self.page_rev += 1;
         }
     }
 
-    /// The camera, when it was reported in the frame revision of the last
-    /// built scene.
+    /// The camera, when it was reported in the published revision and the
+    /// last built scene is in that revision's frame.
     fn current_camera(&self) -> Option<&Camera> {
-        self.camera
-            .as_ref()
-            .filter(|camera| camera.frame_rev == self.built_frame.borrow().1)
+        let (frame, revision) = self.published_frame.as_ref()?;
+        self.camera.as_ref().filter(|camera| {
+            camera.coord_revision == *revision && *frame == *self.built_frame.borrow()
+        })
     }
 
     fn distance_to_view(&self, id: u64) -> u32 {
@@ -2318,7 +2358,10 @@ impl Pipeline {
         );
         let first_page = self.request.offset == 0;
         let limit = if first_page {
-            LAYOUT_SLICE
+            self.layout_slice_limits
+                .get(&id)
+                .copied()
+                .unwrap_or(LAYOUT_SLICE)
         } else {
             self.page_limit()
         };
@@ -2347,7 +2390,7 @@ impl Pipeline {
             merged: None,
             seen: BTreeSet::new(),
             restarted: false,
-            retries: 0,
+            timeouts: 0,
         });
         let lane = if submit.is_some() {
             Lane::Interactive
@@ -2417,8 +2460,16 @@ impl Pipeline {
         };
         match pending.call.try_result::<LayoutProjectResult>() {
             Some(reply) => match self.next_layout_slice(&mut pending, reply) {
-                Ok(Some(result)) => self.handle_layout_result(pending, result),
-                Ok(None) => self.pending_layout = Some(pending),
+                Ok(next) => {
+                    if let Some(slices) = &pending.slices {
+                        self.layout_slice_limits
+                            .insert(pending.id.clone(), slices.params.limit);
+                    }
+                    match next {
+                        Some(result) => self.handle_layout_result(pending, result),
+                        None => self.pending_layout = Some(pending),
+                    }
+                }
                 Err(error) => self.fail_layout(
                     pending.id,
                     pending.signature,
@@ -3490,14 +3541,11 @@ impl Pipeline {
         {
             return Ok(scene.clone());
         }
-        let scene = Arc::new(self.build_scene()?);
-        let mut positions: BTreeMap<_, _> = self
-            .page
-            .borrow()
-            .candidates
-            .iter()
+        let (scene, candidates) = self.build_scene()?;
+        let scene = Arc::new(scene);
+        let mut positions: BTreeMap<_, _> = candidates
+            .into_iter()
             .filter(|(_, position)| position.iter().all(|value| value.is_finite()))
-            .copied()
             .collect();
         positions.extend(
             scene
@@ -3514,7 +3562,8 @@ impl Pipeline {
         Ok(scene)
     }
 
-    fn build_scene(&self) -> Result<Scene> {
+    /// Builds the scene and returns it with every placed candidate position.
+    fn build_scene(&self) -> Result<(Scene, Vec<PlacedPosition>)> {
         let requested = self.active_layout();
         let active = if self.layouts.contains_key(&requested) {
             requested
@@ -3643,14 +3692,14 @@ impl Pipeline {
             &view_key,
             &roots,
         ));
-        let frame_rev = {
-            let mut built = self.built_frame.borrow_mut();
-            if built.0 != coordinate_frame {
-                built.0.clone_from(&coordinate_frame);
-                built.1 += 1;
-            }
-            built.1
-        };
+        self.built_frame.replace(coordinate_frame.clone());
+        // Only a scene in the published frame may use or change the camera's
+        // resident page; any other build pages from a scratch copy.
+        let published = self
+            .published_frame
+            .as_ref()
+            .filter(|(frame, _)| *frame == coordinate_frame)
+            .map(|(_, revision)| *revision);
         let mut positions = frame.points.iter().filter(|position| {
             position.position.iter().all(|value| value.is_finite())
                 && !layout_excludes(&position.item_id)
@@ -3672,9 +3721,27 @@ impl Pipeline {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut page = self.page.borrow_mut();
+        let mut stored;
+        let mut scratch;
+        let page: &mut ResidentPage = match published {
+            Some(coord_revision) => {
+                stored = self.page.borrow_mut();
+                if stored.coord_revision != coord_revision {
+                    *stored = ResidentPage {
+                        coord_revision,
+                        ..ResidentPage::default()
+                    };
+                }
+                &mut stored
+            }
+            None => {
+                scratch = ResidentPage::default();
+                &mut scratch
+            }
+        };
         let visible = if offset > 0 {
-            *page = ResidentPage::default();
+            page.ids.clear();
+            page.candidates.clear();
             placed_items(if using_grid {
                 positions.by_ref().skip(offset).take(available).collect()
             } else {
@@ -3682,21 +3749,14 @@ impl Pipeline {
             })
         } else {
             let candidates = placed_items(positions.collect());
-            if page.frame_rev != frame_rev {
-                *page = ResidentPage {
-                    frame_rev,
-                    ..ResidentPage::default()
-                };
-            }
             page.capacity = available;
             page.candidates = candidates
                 .iter()
                 .map(|(_, position)| (position.item_id, position.position))
                 .collect();
-            let camera = self
-                .camera
-                .as_ref()
-                .filter(|camera| camera.frame_rev == frame_rev && candidates.len() > available);
+            let camera = self.camera.as_ref().filter(|camera| {
+                Some(camera.coord_revision) == published && candidates.len() > available
+            });
             page.ids = match camera {
                 Some(camera) => page.select(camera.position, camera.pinned),
                 None => page
@@ -3711,7 +3771,7 @@ impl Pipeline {
                 .filter(|(_, position)| page.ids.contains(&position.item_id))
                 .collect()
         };
-        drop(page);
+        let candidate_positions = page.candidates.clone();
         for (item, position) in visible {
             points.push(project_point(item, &position));
         }
@@ -3763,28 +3823,30 @@ impl Pipeline {
             );
         }
         points.extend(synthetic);
-        Ok(Scene {
-            complete: self.initial_load_settled(),
-            frame: format!("{active}:{}", frame.frame_id),
-            page: ProjectionPage {
-                axis_labels,
-                axis_pole_labels,
-                score_label: layout_scores
-                    .map(|scores| scores.label.clone())
-                    .or(bindings.highlight),
-                cap_table: self.catalog.caps().to_vec(),
-                offset,
-                limit,
-                total: visible_total.saturating_sub(if hidden { dock_total } else { 0 }),
-                points,
+        Ok((
+            Scene {
+                complete: self.initial_load_settled(),
+                frame: format!("{active}:{}", frame.frame_id),
+                page: ProjectionPage {
+                    axis_labels,
+                    axis_pole_labels,
+                    score_label: layout_scores
+                        .map(|scores| scores.label.clone())
+                        .or(bindings.highlight),
+                    cap_table: self.catalog.caps().to_vec(),
+                    offset,
+                    limit,
+                    total: visible_total.saturating_sub(if hidden { dock_total } else { 0 }),
+                    points,
+                },
+                panel,
+                view_key,
+                submit_seq: self.published_submit(),
+                roots,
+                coordinate_frame,
             },
-            panel,
-            view_key,
-            submit_seq: self.published_submit(),
-            roots,
-            coordinate_frame,
-            frame_rev,
-        })
+            candidate_positions,
+        ))
     }
 
     fn panel(
@@ -4233,10 +4295,23 @@ role = "primary"
         ControlValues::from([(LAYOUT.into(), ControlValue::Text(FIXTURE_LAYOUT.into()))])
     }
 
-    /// Reports the camera in the frame of the current scene.
+    /// Publishes the current scene as a stream would, advancing the
+    /// revision when its frame changed, and returns that revision.
+    fn publish(pipeline: &mut Pipeline) -> u64 {
+        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+        let revision = match &pipeline.published_frame {
+            Some((published, revision)) if *published == frame => *revision,
+            Some((_, revision)) => revision + 1,
+            None => 1,
+        };
+        pipeline.frame_published(&frame, revision);
+        revision
+    }
+
+    /// Reports the camera in the published frame of the current scene.
     fn report(pipeline: &mut Pipeline, position: [f32; 3], around_camera: bool) {
-        let frame_rev = pipeline.cached_scene().unwrap().frame_rev;
-        pipeline.viewport(Some(frame_rev), position, None, around_camera);
+        let revision = publish(pipeline);
+        pipeline.viewport(revision, position, None, around_camera);
     }
 
     fn mark_probed(pipeline: &mut Pipeline, ids: &[u64]) {
@@ -4261,6 +4336,46 @@ role = "primary"
 
     fn dispatched(pipeline: &Pipeline, key: &(String, Enricher)) -> BTreeSet<u64> {
         pipeline.enrichment[key].fences.keys().copied().collect()
+    }
+
+    fn page_ids(pipeline: &Pipeline) -> BTreeSet<u64> {
+        let scene = pipeline.cached_scene().unwrap();
+        scene
+            .page
+            .points
+            .iter()
+            .map(|point| point.image_id as u64)
+            .collect()
+    }
+
+    #[test]
+    fn an_unpublished_frame_leaves_the_camera_page_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 24, 6, ControlValues::new(), 4);
+        // Twelve grid columns: item 23 sits at the end of the second row.
+        report(&mut pipeline, [13.2, 1.2, 0.0], false);
+        let paged: BTreeSet<_> = [23, 22, 21, 11, 10, 9].map(|index| ids[index]).into();
+        assert_eq!(page_ids(&pipeline), paged);
+        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+
+        // A rejected submit renders its reply from a six-column scene that the
+        // stream never publishes.
+        let columns = |count: f64| {
+            (
+                core_builtin::COLUMNS.to_owned(),
+                ControlValue::Number(count),
+            )
+        };
+        pipeline.values.extend([columns(6.0)]);
+        assert_ne!(pipeline.cached_scene().unwrap().coordinate_frame, frame);
+        assert_eq!(page_ids(&pipeline), ids[..6].iter().copied().collect());
+        assert_eq!(pipeline.page.borrow().ids, paged);
+        pipeline.values.extend([columns(12.0)]);
+        assert_eq!(pipeline.cached_scene().unwrap().coordinate_frame, frame);
+
+        assert_eq!(page_ids(&pipeline), paged);
+        assert_eq!(publish(&mut pipeline), 1);
+        assert!(pipeline.current_camera().is_some());
     }
 
     #[test]
@@ -4294,7 +4409,7 @@ role = "primary"
         let scratch = tempfile::tempdir().unwrap();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 10, 4, fixture_layout(), 1);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
-        let frame = pipeline.cached_scene().unwrap().frame_rev;
+        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
         report(&mut pipeline, [9.0, 0.0, 0.0], false);
         // Hold the only CPU slot so ranking happens without starting probes.
         let _busy = pipeline
@@ -4305,7 +4420,7 @@ role = "primary"
         assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[9]));
 
         line_layout(&mut pipeline, on_line(&ids, |index| 9.0 - index as f32));
-        assert_eq!(pipeline.cached_scene().unwrap().frame_rev, frame);
+        assert_eq!(pipeline.cached_scene().unwrap().coordinate_frame, frame);
         pipeline.poll_probe();
         assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[0]));
     }
@@ -4438,7 +4553,7 @@ role = "primary"
             merged: None,
             seen: BTreeSet::new(),
             restarted: false,
-            retries: 0,
+            timeouts: 0,
         }
     }
 
@@ -4565,7 +4680,10 @@ role = "primary"
             error.downcast_ref::<Failure>(),
             Some(Failure::TimedOut)
         ));
-        assert_eq!(*limits.borrow(), [4096, 2048, 1024, 512, MIN_LAYOUT_SLICE]);
+        assert_eq!(
+            *limits.borrow(),
+            [4096, 2048, 1024, 512, MIN_TIMED_OUT_SLICE]
+        );
 
         // Other failures are not retried.
         let error = try_read_slices(slices(LAYOUT_SLICE), |_| {
@@ -4573,6 +4691,104 @@ role = "primary"
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "Layout rejected");
+    }
+
+    #[test]
+    fn oversized_slices_shrink_quickly_and_further_than_timeouts() {
+        // A plugin that reports replies over 20 points as too large.
+        let limits = RefCell::new(Vec::new());
+        let (result, calls) = try_read_slices(slices(LAYOUT_SLICE), |params| {
+            limits.borrow_mut().push(params.limit);
+            if params.limit > 20 {
+                return Err(Failure::ResponseTooLarge("too large".into()));
+            }
+            Ok(LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points((0..40).skip(params.offset).take(params.limit)),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let placed: Vec<_> = result.points.iter().map(|point| point.item_id).collect();
+        assert_eq!(placed, (0..40).collect::<Vec<_>>());
+        assert_eq!(
+            *limits.borrow(),
+            [4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 16, 16]
+        );
+        assert_eq!(calls, 11);
+
+        let error = try_read_slices(slices(LAYOUT_SLICE), |_| {
+            Err(Failure::ResponseTooLarge("too large".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Failure>(),
+            Some(Failure::ResponseTooLarge(_))
+        ));
+    }
+
+    fn priority(
+        ids: impl IntoIterator<Item = u64>,
+        score: f32,
+    ) -> spatial_plugin_protocol::LayoutScores {
+        spatial_plugin_protocol::LayoutScores {
+            label: "Priority".into(),
+            values: ids
+                .into_iter()
+                .map(|id| {
+                    let score = spatial_plugin_protocol::LayoutScore {
+                        score,
+                        detail: None,
+                    };
+                    (id, score)
+                })
+                .collect(),
+            places: false,
+            filters: false,
+        }
+    }
+
+    #[test]
+    fn slices_with_conflicting_score_channels_fail_the_layout() {
+        let changes: [fn(&mut spatial_plugin_protocol::LayoutScores); 3] = [
+            |scores| scores.label = "Similarity".into(),
+            |scores| scores.places = true,
+            |scores| scores.filters = true,
+        ];
+        for change in changes {
+            let error = read_slices(slices(4), |params| {
+                let mut scores = priority(params.offset as u64..params.offset as u64 + 4, 1.0);
+                if params.offset > 0 {
+                    change(&mut scores);
+                }
+                LayoutProjectResult {
+                    frame_id: "rows".into(),
+                    points: line_points((0..10).skip(params.offset).take(params.limit)),
+                    scores: Some(scores),
+                    ..Default::default()
+                }
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("score channel"));
+        }
+    }
+
+    #[test]
+    fn a_repeated_item_keeps_its_first_slice_score() {
+        // Each slice scores every item so far, with the slice's own value.
+        let (result, _) = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: "rows".into(),
+            points: line_points((0..10).skip(params.offset).take(params.limit)),
+            scores: Some(priority(
+                0..(params.offset as u64 + 4).min(10),
+                params.offset as f32,
+            )),
+            ..Default::default()
+        })
+        .unwrap();
+        let scores = result.scores.unwrap();
+        let firsts: Vec<_> = (0..10).map(|id| scores.values[&id].score).collect();
+        assert_eq!(firsts, [0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 4.0, 4.0, 8.0, 8.0]);
     }
 
     #[test]

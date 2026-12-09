@@ -119,11 +119,16 @@ pub enum Event {
 
 #[derive(Debug, Clone)]
 pub enum Failure {
-    Crashed { attributed: bool, reason: String },
+    Crashed {
+        attributed: bool,
+        reason: String,
+    },
     Unavailable(String),
     NotEnabled(String),
     Rejected(String),
     MethodNotFound(String),
+    /// The plugin's reply would exceed the frame size limit.
+    ResponseTooLarge(String),
     TimedOut,
     Cancelled,
 }
@@ -135,7 +140,8 @@ impl fmt::Display for Failure {
             | Self::Unavailable(reason)
             | Self::NotEnabled(reason)
             | Self::Rejected(reason)
-            | Self::MethodNotFound(reason) => f.write_str(reason),
+            | Self::MethodNotFound(reason)
+            | Self::ResponseTooLarge(reason) => f.write_str(reason),
             Self::TimedOut => f.write_str("Plugin request timed out"),
             Self::Cancelled => f.write_str("Plugin request cancelled"),
         }
@@ -1589,6 +1595,7 @@ impl Actor {
                     Err(match error.code {
                         RpcError::CANCELLED => Failure::Cancelled,
                         RpcError::METHOD_NOT_FOUND => Failure::MethodNotFound(error.message),
+                        RpcError::FRAME_TOO_LARGE => Failure::ResponseTooLarge(error.message),
                         _ => Failure::Rejected(error.message),
                     })
                 } else {

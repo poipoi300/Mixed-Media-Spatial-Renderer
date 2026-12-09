@@ -440,7 +440,7 @@ mod live_plugin {
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
         read_frame, write_json_rpc, CanonicalPluginId, EnrichBatchParams, FrameKind,
-        LayoutProjectParams, MemoryBudget, RpcMessage, RpcRequest, RpcResponse,
+        LayoutProjectParams, MemoryBudget, RpcError, RpcMessage, RpcRequest, RpcResponse,
     };
 
     fn plugin(root: &Path, name: &str, roles: &str) {
@@ -495,7 +495,11 @@ mod live_plugin {
         let data = PathBuf::from(std::env::var_os("SPATIAL_DATA_DIR").unwrap());
         // A "marked" layout leads its first slice with a query marker and
         // counts it in `offset`, as search layouts do.
-        let marked = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap() == "marked";
+        let alias = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap();
+        let marked = alias == "marked";
+        // A "bulky" layout answers like an SDK plugin whose reply would
+        // exceed the frame limit when asked for more than 16 points.
+        let bulky = alias == "bulky";
         let budget = MemoryBudget::default_plugin();
         while let Ok(Some(frame)) = read_frame(&mut socket, Some(&budget)) {
             if frame.kind == FrameKind::BinaryAttachment {
@@ -515,6 +519,26 @@ mod live_plugin {
                     let params: LayoutProjectParams =
                         serde_json::from_value(request.params.clone()).unwrap();
                     fs::write(data.join("limit"), params.limit.to_string()).unwrap();
+                    let mut limits = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(data.join("limits"))
+                        .unwrap();
+                    writeln!(limits, "{}", params.limit).unwrap();
+                    if bulky && params.limit > 16 {
+                        write_json_rpc(
+                            &mut socket,
+                            &RpcMessage::Response(RpcResponse::err(
+                                request.id.clone(),
+                                RpcError::new(
+                                    RpcError::FRAME_TOO_LARGE,
+                                    "plugin frame exceeds maximum payload size",
+                                ),
+                            )),
+                        )
+                        .unwrap();
+                        continue;
+                    }
                     let marker = usize::from(marked && params.offset == 0 && params.limit > 0);
                     let points: Vec<_> = params
                         .item_ids
@@ -648,6 +672,50 @@ mod live_plugin {
             view.names() == expected
         });
         assert!(view.points.contains_key("__query"));
+    }
+
+    #[test]
+    fn an_oversized_layout_reply_shrinks_the_slices_without_losing_items() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = media(scratch.path(), 40);
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        plugin(
+            &plugins,
+            "bulky",
+            "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
+        );
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = request(&folder, 4).with_controls(
+            ControlValues::from([(LAYOUT.into(), ControlValue::Text("bulky::line".into()))]),
+            None,
+        );
+        let mut view = View::open(&harness.api, request);
+        let line = |index: usize| [index as f32, 0.0, 0.0];
+        view.until("the bulky line layout", |view| {
+            view.total == 40
+                && view.points.values().all(|point| point.position[0] < 4.0)
+                && view.names() == (0..4).map(name).collect()
+        });
+        let limits: Vec<usize> = fs::read_to_string(data_dir(&state, "bulky").join("limits"))
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        // One descent to a size that fits; later slices and later reads,
+        // such as one after the catalog grows, start from that size.
+        let descent = [4096, 2048, 1024, 512, 256, 128, 64, 32];
+        assert_eq!(limits[..descent.len()], descent);
+        assert!(limits[descent.len()..].iter().all(|limit| *limit == 16));
+        assert!(limits.len() >= descent.len() + 3);
+
+        // The last slice's items were placed too.
+        let camera = line(39);
+        let expected = nearest(line, 40, camera, 4);
+        harness.api.viewport(&view.report(camera)).unwrap();
+        view.until("the page around the camera", |view| {
+            view.names() == expected
+        });
     }
 
     #[test]
