@@ -1799,11 +1799,17 @@ pub(crate) fn choice_options<'a>(
     }
 }
 
-/// Assign `value` only when it differs, so an unchanged node is not marked
-/// for layout.
-fn set_if_differs<T: PartialEq>(field: &mut T, value: T) {
-    if *field != value {
-        *field = value;
+/// Assign a `Node` field only when it differs, bypassing `DerefMut` until the
+/// comparison fails so unchanged nodes are not marked dirty for layout.
+fn set_if_differs<T: PartialEq>(
+    node: &mut Mut<Node>,
+    field: impl FnOnce(&mut Node) -> &mut T,
+    value: T,
+) {
+    let slot = field(node.bypass_change_detection());
+    if *slot != value {
+        *slot = value;
+        node.set_changed();
     }
 }
 
@@ -2034,24 +2040,33 @@ pub fn update_control_panels(
                     PILL_NARROW_WIDTH
                 };
                 let width = room.map_or(wanted, |room| room.width.min(wanted));
-                set_if_differs(&mut node.width, Val::Px(width));
+                set_if_differs(&mut node, |n| &mut n.width, Val::Px(width));
             }
             ViewerUiPanel::ControlPanelExpanded => {
-                set_if_differs(&mut node.display, display_if(state.pill_expanded));
+                set_if_differs(
+                    &mut node,
+                    |n| &mut n.display,
+                    display_if(state.pill_expanded),
+                );
                 let max_height = room.map_or(Val::Auto, |room| Val::Px(room.body_height));
-                set_if_differs(&mut node.max_height, max_height);
+                set_if_differs(&mut node, |n| &mut n.max_height, max_height);
             }
             ViewerUiPanel::ControlStatRow(index) => {
                 set_if_differs(
-                    &mut node.display,
+                    &mut node,
+                    |n| &mut n.display,
                     display_if(*index < state.panel.stats.len()),
                 );
             }
             ViewerUiPanel::ControlStatErrorRow => {
-                set_if_differs(&mut node.display, display_if(state.error().is_some()));
+                set_if_differs(
+                    &mut node,
+                    |n| &mut n.display,
+                    display_if(state.error().is_some()),
+                );
             }
             ViewerUiPanel::ControlDropdown => {
-                set_if_differs(&mut node.display, display_if(dropdown_open));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(dropdown_open));
                 // Float under the control that opened it, as wide as its
                 // widest option and inside the HUD frame above the dock.
                 if let (true, Some(pill), Some(anchor), Some(bounds)) =
@@ -2061,15 +2076,16 @@ pub fn update_control_panels(
                     let width = popup_width(anchor.width(), widest, bounds.width());
                     let height = computed.size().y * computed.inverse_scale_factor();
                     let rect = popup_rect(anchor, Vec2::new(width, height), bounds);
-                    set_if_differs(&mut node.left, Val::Px(rect.min.x - pill.min.x));
-                    set_if_differs(&mut node.top, Val::Px(rect.min.y - pill.min.y));
-                    set_if_differs(&mut node.width, Val::Px(rect.width()));
-                    set_if_differs(&mut node.max_height, Val::Px(bounds.height()));
+                    set_if_differs(&mut node, |n| &mut n.left, Val::Px(rect.min.x - pill.min.x));
+                    set_if_differs(&mut node, |n| &mut n.top, Val::Px(rect.min.y - pill.min.y));
+                    set_if_differs(&mut node, |n| &mut n.width, Val::Px(rect.width()));
+                    set_if_differs(&mut node, |n| &mut n.max_height, Val::Px(bounds.height()));
                 }
             }
             ViewerUiPanel::ControlDropdownOption(row_index) => {
                 set_if_differs(
-                    &mut node.display,
+                    &mut node,
+                    |n| &mut n.display,
                     display_if(
                         state.pill_expanded
                             && state.dropdown_active()
@@ -2082,7 +2098,7 @@ pub fn update_control_panels(
                     && state
                         .dropdown_option(*row_index)
                         .is_some_and(crate::choice_control::has_detail);
-                set_if_differs(&mut node.display, display_if(has_detail));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(has_detail));
             }
             _ => {}
         }
@@ -2092,7 +2108,11 @@ pub fn update_control_panels(
         let section = || find_section(&state.panel.widgets, id);
         match panel.role {
             ControlWidgetPanelRole::GroupChildren => {
-                set_if_differs(&mut node.display, display_if(!state.group_collapsed(id)));
+                set_if_differs(
+                    &mut node,
+                    |n| &mut n.display,
+                    display_if(!state.group_collapsed(id)),
+                );
             }
             ControlWidgetPanelRole::SliderFill => {
                 if let Some(mut display) = display {
@@ -2105,7 +2125,7 @@ pub fn update_control_panels(
                     Some(widget) => widget.detail().is_some_and(|detail| !detail.is_empty()),
                     None => false,
                 };
-                set_if_differs(&mut node.display, display_if(shown));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(shown));
             }
             ControlWidgetPanelRole::SegmentedTrack => {
                 if let Some(mut group) = group {
@@ -2128,17 +2148,17 @@ pub fn update_control_panels(
                 let shown = section()
                     .and_then(|section| section.badge.as_deref())
                     .is_some_and(|badge| !badge.is_empty());
-                set_if_differs(&mut node.display, display_if(shown));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(shown));
             }
             ControlWidgetPanelRole::SectionError => {
                 let shown = section().is_some_and(|section| section.error.is_some());
-                set_if_differs(&mut node.display, display_if(shown));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(shown));
             }
             ControlWidgetPanelRole::SectionStaged => {
                 let shown = section()
                     .and_then(|section| section.submit_action.as_deref())
                     .is_some_and(|scope| state.staged_count(scope) > 0);
-                set_if_differs(&mut node.display, display_if(shown));
+                set_if_differs(&mut node, |n| &mut n.display, display_if(shown));
             }
         }
     }
@@ -2154,7 +2174,8 @@ pub fn update_control_panels(
             .and_then(|parent| containers.get(parent.parent()).ok())
             .map_or(f32::MAX, |node| node.size().x * node.inverse_scale_factor());
         set_if_differs(
-            &mut node.min_width,
+            &mut node,
+            |n| &mut n.min_width,
             Val::Px(trigger_min_width(widest, container)),
         );
     }
@@ -4700,6 +4721,52 @@ mod tests {
                 .map(ControlValue::as_text)
                 .as_deref(),
             Some("stale")
+        );
+    }
+
+    #[test]
+    fn update_control_panels_leaves_unchanged_nodes_clean() {
+        #[derive(Resource, Default)]
+        struct ChangedPanelNodes(usize);
+
+        fn count_changed_nodes(
+            mut count: ResMut<ChangedPanelNodes>,
+            changed: Query<
+                Entity,
+                (
+                    Changed<Node>,
+                    Or<(
+                        With<ViewerUiPanel>,
+                        With<ControlWidgetPanel>,
+                        With<ControlWidgetButton>,
+                    )>,
+                ),
+            >,
+        ) {
+            count.0 = changed.iter().count();
+        }
+
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), tall_patchbay_panel());
+        app.init_resource::<ChangedPanelNodes>();
+        app.add_systems(Update, count_changed_nodes.after(update_control_panels));
+
+        // Prime the observer's change tick, then run a steady-state frame.
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<ChangedPanelNodes>().0,
+            0,
+            "steady-state update_control_panels must not mark unchanged Nodes dirty"
+        );
+
+        // A real state transition must still mark the affected Nodes changed.
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .pill_expanded = false;
+        app.update();
+        assert!(
+            app.world().resource::<ChangedPanelNodes>().0 > 0,
+            "collapsing the pill must mark changed Nodes dirty"
         );
     }
 }
