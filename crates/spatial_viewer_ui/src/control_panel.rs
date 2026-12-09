@@ -324,7 +324,8 @@ impl ControlPanelState {
         &self.values
     }
 
-    /// What the server holds or has been sent, without unsubmitted drafts:
+    /// What the server holds or has been sent (or unapplied initial `--control`
+    /// overrides before the first panel arrives), without unsubmitted drafts:
     /// the values a fresh load should start from.
     pub fn submitted_values(&self) -> ControlValues {
         self.baseline()
@@ -350,10 +351,14 @@ impl ControlPanelState {
             .collect()
     }
 
-    /// Server values overlaid with every unanswered submitted value: what the
-    /// controls hold once the server accepts what it was sent.
+    /// Server values (or unapplied initial `--control` overrides before the
+    /// first panel arrives) overlaid with every unanswered submitted value:
+    /// what the controls hold once the server accepts what it was sent.
     fn baseline(&self) -> ControlValues {
         let mut baseline = self.committed.clone();
+        if !self.initial_values_applied {
+            baseline.extend(self.initial_values.clone());
+        }
         for entry in &self.in_flight_drafts {
             baseline.insert(entry.control_id.clone(), entry.submitted.clone());
         }
@@ -366,6 +371,11 @@ impl ControlPanelState {
             .rev()
             .find(|entry| entry.control_id == control_id)
             .map(|entry| &entry.submitted)
+            .or_else(|| {
+                (!self.initial_values_applied)
+                    .then(|| self.initial_values.get(control_id))
+                    .flatten()
+            })
             .or_else(|| self.committed.get(control_id))
     }
 
@@ -2737,6 +2747,45 @@ mod tests {
     }
 
     #[test]
+    fn submitted_values_include_unapplied_initial_controls() {
+        let initial = ControlValues::from([
+            ("shape".to_owned(), ControlValue::Text("cube".to_owned())),
+            ("unknown".to_owned(), ControlValue::Text("1".to_owned())),
+        ]);
+        let mut state = ControlPanelState::new(initial.clone());
+        assert_eq!(state.submitted_values(), initial);
+
+        let mut echoed = sample_panel(1);
+        for widget in &mut echoed.widgets {
+            if let ControlWidget::Select { id, value, .. } = widget {
+                if id == "shape" {
+                    *value = state.submitted_values()[id].as_text();
+                }
+            }
+        }
+        state.apply_panel(echoed.clone(), 10, 10);
+        assert_eq!(
+            state.take_unknown_initial_controls(),
+            vec!["unknown".to_owned()]
+        );
+
+        echoed.revision = 2;
+        state.apply_panel(echoed, 10, 10);
+        assert_eq!(
+            state.value("shape"),
+            Some(&ControlValue::Text("cube".to_owned()))
+        );
+        assert_eq!(
+            state.submitted_values().get("shape"),
+            Some(&ControlValue::Text("cube".to_owned()))
+        );
+        assert!(!state.submitted_values().contains_key("unknown"));
+
+        state.reset_session();
+        assert_eq!(state.submitted_values(), initial);
+    }
+
+    #[test]
     fn a_request_failure_outranks_a_server_rejection_then_clears() {
         let mut state = sample_state();
         let mut rejected = sample_panel(1);
@@ -4729,19 +4778,15 @@ mod tests {
         #[derive(Resource, Default)]
         struct ChangedPanelNodes(usize);
 
+        type PanelNode = Or<(
+            With<ViewerUiPanel>,
+            With<ControlWidgetPanel>,
+            With<ControlWidgetButton>,
+        )>;
+
         fn count_changed_nodes(
             mut count: ResMut<ChangedPanelNodes>,
-            changed: Query<
-                Entity,
-                (
-                    Changed<Node>,
-                    Or<(
-                        With<ViewerUiPanel>,
-                        With<ControlWidgetPanel>,
-                        With<ControlWidgetButton>,
-                    )>,
-                ),
-            >,
+            changed: Query<Entity, (Changed<Node>, PanelNode)>,
         ) {
             count.0 = changed.iter().count();
         }
