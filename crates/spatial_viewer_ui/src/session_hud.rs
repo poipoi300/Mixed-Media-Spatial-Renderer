@@ -693,6 +693,7 @@ pub fn update_session_hud(
         .as_ref()
         .map_or(&[], |summary| summary.tasks.as_slice());
     let popover = state.popover_open && state.has_visible_tasks() && !paused;
+    let pill_seen = !paused && !hud.as_deref().is_some_and(|hud| hud.hidden) && !summary.is_empty();
     let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
     for (part, mut node) in &mut parts {
         match *part {
@@ -703,15 +704,34 @@ pub fn update_session_hud(
                     display_if(fill != BarFill::Hidden),
                 );
             }
-            SessionPart::BarFill => {
-                let (left, width) = match fill {
-                    BarFill::Fraction(fraction) => (0.0, fraction * 100.0),
-                    BarFill::Pulse => (pulse_left_percent(elapsed), PULSE_WIDTH_PERCENT),
-                    BarFill::Hidden => (0.0, 0.0),
-                };
-                set_field(&mut node, |node| &mut node.left, Val::Percent(left));
-                set_field(&mut node, |node| &mut node.width, Val::Percent(width));
-            }
+            SessionPart::BarFill => match fill {
+                BarFill::Fraction(fraction) => {
+                    set_field(&mut node, |node| &mut node.left, Val::Percent(0.0));
+                    set_field(
+                        &mut node,
+                        |node| &mut node.width,
+                        Val::Percent(fraction * 100.0),
+                    );
+                }
+                BarFill::Pulse => {
+                    if pill_seen {
+                        set_field(
+                            &mut node,
+                            |node| &mut node.left,
+                            Val::Percent(pulse_left_percent(elapsed)),
+                        );
+                    }
+                    set_field(
+                        &mut node,
+                        |node| &mut node.width,
+                        Val::Percent(PULSE_WIDTH_PERCENT),
+                    );
+                }
+                BarFill::Hidden => {
+                    set_field(&mut node, |node| &mut node.left, Val::Percent(0.0));
+                    set_field(&mut node, |node| &mut node.width, Val::Percent(0.0));
+                }
+            },
             SessionPart::Popover => {
                 set_field(&mut node, |node| &mut node.display, display_if(popover))
             }
@@ -1534,5 +1554,55 @@ mod tests {
         assert!(!state.popover_open);
         state.press_task(0, TaskKey::Cancel);
         assert!(state.drain_task_controls().is_empty());
+    }
+
+    #[test]
+    fn pulse_left_does_not_advance_on_redraw_while_hud_is_hidden() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(HudVisibility { hidden: true });
+        app.insert_resource(SessionHudState {
+            tasks: Some(TaskSummary {
+                rev: 1,
+                running: 1,
+                ..default()
+            }),
+            ..default()
+        });
+        app.add_systems(Startup, |mut commands: Commands| {
+            commands
+                .spawn(Node::default())
+                .with_children(spawn_session_hud);
+        });
+        app.add_systems(Update, update_session_hud);
+        app.update();
+        let initial_left = {
+            let world = app.world_mut();
+            let mut q = world.query::<(&SessionPart, &Node)>();
+            q.iter(world)
+                .find(|(part, _)| **part == SessionPart::BarFill)
+                .unwrap()
+                .1
+                .left
+        };
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_millis(700));
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(TaskSummary {
+            rev: 2,
+            running: 1,
+            ..default()
+        });
+        app.update();
+        let after_left = {
+            let world = app.world_mut();
+            let mut q = world.query::<(&SessionPart, &Node)>();
+            q.iter(world)
+                .find(|(part, _)| **part == SessionPart::BarFill)
+                .unwrap()
+                .1
+                .left
+        };
+        assert_eq!(after_left, initial_left);
     }
 }

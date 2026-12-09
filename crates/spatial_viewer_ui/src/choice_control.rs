@@ -688,6 +688,7 @@ type TipQuery<'w, 's> = Query<
         &'static mut Node,
         &'static mut Visibility,
         &'static ComputedNode,
+        &'static Interaction,
     ),
     (With<ComboTip>, Without<ComboTipText>),
 >;
@@ -724,17 +725,37 @@ pub fn update_combo_tip(
     } else {
         None
     };
+    let list = |source: ComboSource| match source {
+        ComboSource::Menu => menu.as_deref().map(|menu| menu.list.clone()),
+        ComboSource::Control => control.as_deref().map(|state| state.combo_list().clone()),
+    };
+    let tip_owns_pointer = tips.iter().any(|(_, visibility, _, interaction)| {
+        *visibility != Visibility::Hidden
+            && matches!(*interaction, Interaction::Hovered | Interaction::Pressed)
+    });
     let hovered = source.and_then(|source| {
         rows.iter()
             .find(|(row, interaction, ..)| {
                 row.source == source && **interaction == Interaction::Hovered
             })
             .map(|(row, _, node, transform)| (*row, logical_rect(node, transform)))
+            .or_else(|| {
+                if !tip_owns_pointer {
+                    return None;
+                }
+                let (saved_source, saved_row, saved_start, saved_filter) = dwell.key.as_ref()?;
+                if *saved_source != source {
+                    return None;
+                }
+                let current = list(source)?;
+                if current.start() != *saved_start || current.filter() != saved_filter {
+                    return None;
+                }
+                rows.iter()
+                    .find(|(row, ..)| row.source == source && row.row == *saved_row)
+                    .map(|(row, _, node, transform)| (*row, logical_rect(node, transform)))
+            })
     });
-    let list = |source: ComboSource| match source {
-        ComboSource::Menu => menu.as_deref().map(|menu| menu.list.clone()),
-        ComboSource::Control => control.as_deref().map(|state| state.combo_list().clone()),
-    };
     let option = |row: ComboRow| -> Option<ControlOption> {
         match row.source {
             ComboSource::Menu => menu.as_deref()?.row_option(row.row).cloned(),
@@ -762,7 +783,7 @@ pub fn update_combo_tip(
     let Some((row, row_rect, title, body, list)) = content else {
         dwell.key = None;
         dwell.elapsed = 0.0;
-        for (mut node, mut visibility, _) in &mut tips {
+        for (mut node, mut visibility, _, _) in &mut tips {
             set_field(&mut node, |node| &mut node.display, Display::None);
             set_field(&mut visibility, |visibility| visibility, Visibility::Hidden);
         }
@@ -804,7 +825,7 @@ pub fn update_combo_tip(
         .single()
         .ok()
         .map(|window| combo_bounds(window.resolution.size()));
-    for (mut node, mut visibility, computed) in &mut tips {
+    for (mut node, mut visibility, computed, _) in &mut tips {
         // Laid out as it is now: shown in the last layout, with these lines.
         let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
         set_field(&mut node, |node| &mut node.display, display_if(shown));
@@ -1217,11 +1238,13 @@ type MenuPopupQuery<'w, 's> = Query<
 type ScrimQuery<'w, 's> =
     Query<'w, 's, &'static mut Node, (With<ComboScrim>, Without<ViewerUiPanel>)>;
 
-/// Which opening of the menus' combobox the last layout saw.
+/// Which opening and laid-out geometry `(opening, width_bits, visible_rows)`
+/// the menus' combobox last settled on before revealing.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct PopupReveal {
-    opening: Option<u64>,
+    layout: Option<(u64, u32, usize)>,
+    revealed: Option<u64>,
 }
 
 /// Shows the menus' combobox under the key that opened it, sized to its
@@ -1254,11 +1277,17 @@ pub fn update_menu_combobox(
         }
     }
     let open = combo.is_open();
-    // Laid out since it opened: shown, with its options measured, in the
-    // last layout.
     let opening = open.then_some(combo.opened);
-    let laid_out = opening.is_some() && reveal.opening == opening;
-    reveal.opening = opening;
+    if reveal.revealed != opening {
+        reveal.revealed = None;
+    }
+    let visible_rows = if open {
+        (0..COMBO_VISIBLE_ROWS)
+            .filter(|&row| combo.row_option(row).is_some())
+            .count()
+    } else {
+        0
+    };
     for mut node in &mut scrims {
         set_field(&mut node, |node| &mut node.display, display_if(open));
     }
@@ -1277,14 +1306,20 @@ pub fn update_menu_combobox(
         .single()
         .ok()
         .map(|window| combo_bounds(window.resolution.size()));
+    let mut next_layout = None;
     for (mut node, mut visibility, panel, computed) in &mut panels {
         match *panel {
             ViewerUiPanel::MenuCombobox => {
                 set_field(&mut node, |node| &mut node.display, display_if(open));
                 let height = computed.size().y * computed.inverse_scale_factor();
                 let mut placed = false;
-                if let (true, Some(anchor), Some(bounds)) = (open, anchor, bounds) {
+                if let (true, Some(anchor), Some(bounds), Some(id)) =
+                    (open, anchor, bounds, opening)
+                {
                     let width = popup_width(anchor.width(), widest, bounds.width());
+                    let current_layout = measured.then_some((id, width.to_bits(), visible_rows));
+                    let settled = current_layout.is_some() && reveal.layout == current_layout;
+                    next_layout = current_layout;
                     let rect = popup_rect(anchor, Vec2::new(width, height), bounds);
                     set_field(&mut node, |node| &mut node.width, Val::Px(rect.width()));
                     set_field(&mut node, |node| &mut node.left, Val::Px(rect.min.x));
@@ -1294,7 +1329,10 @@ pub fn update_menu_combobox(
                         |node| &mut node.max_height,
                         Val::Px(bounds.height()),
                     );
-                    placed = laid_out && measured && height > 0.0;
+                    if height > 0.0 && (reveal.revealed == Some(id) || settled) {
+                        placed = true;
+                        reveal.revealed = Some(id);
+                    }
                 }
                 let next = if placed {
                     Visibility::Inherited
@@ -1320,6 +1358,7 @@ pub fn update_menu_combobox(
             _ => {}
         }
     }
+    reveal.layout = next_layout;
     if !open {
         return;
     }
@@ -2395,17 +2434,28 @@ mod menu_combo_tests {
         assert_eq!(visibility, Visibility::Hidden, "but not drawn at a guess");
 
         // What the layout gives it: a real height and a measured label.
+        // The first frame that observes the measured width waits one layout
+        // pass before revealing so height reflects the settled width and rows.
         let world = app.world_mut();
         world.get_mut::<ComputedNode>(entity).unwrap().size = Vec2::new(268.0, 200.0);
         let mut measures = world.query_filtered::<&mut ComputedNode, With<OptionMeasure>>();
         measures.single_mut(world).unwrap().size = Vec2::new(90.0, 18.0);
         app.update();
+        assert_eq!(popup(&mut app).2, Visibility::Hidden);
+        app.update();
         assert_eq!(popup(&mut app).2, Visibility::Inherited);
 
-        // Closed and opened again: hidden again until laid out again.
+        // Closed and opened again: typing a filter on the reveal frame waits
+        // one more layout pass so the popup reveals at its filtered height.
         app.world_mut().resource_mut::<MenuCombobox>().close();
         app.update();
         open(&mut app, 5);
+        app.update();
+        assert_eq!(popup(&mut app).2, Visibility::Hidden);
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .list
+            .push_char('1');
         app.update();
         assert_eq!(popup(&mut app).2, Visibility::Hidden);
         app.update();
@@ -2472,5 +2522,172 @@ mod menu_combo_tests {
         let tall = tip_rect(popup, row, Vec2::new(300.0, 5000.0), bounds);
         assert!(tall.min.y >= bounds.min.y, "{tall:?}");
         assert!(tall.max.y <= bounds.max.y, "never over the dock: {tall:?}");
+    }
+
+    #[test]
+    fn tip_stays_visible_while_hovered_and_closes_when_list_changes() {
+        let mut app = combo_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(400),
+        ));
+        let choices = ComboChoices {
+            identity: "test:detail".into(),
+            title: "Detail".into(),
+            options: (0..4)
+                .map(|i| ControlOption {
+                    value: format!("v{i}"),
+                    label: format!("Option {i}"),
+                    detail: Some(format!("Full explanation for option {i}")),
+                })
+                .collect(),
+            selected: "v0".into(),
+        };
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .toggle(ComboOwner::SourceType, choices);
+        app.update();
+        let row_entity = {
+            let world = app.world_mut();
+            let mut q = world.query::<(Entity, &ComboRow)>();
+            q.iter(world)
+                .find(|(_, row)| row.source == ComboSource::Menu && row.row == 0)
+                .unwrap()
+                .0
+        };
+        let tip_entity = {
+            let world = app.world_mut();
+            world
+                .query_filtered::<Entity, With<ComboTip>>()
+                .single(world)
+                .unwrap()
+        };
+        {
+            let world = app.world_mut();
+            *world.get_mut::<Interaction>(row_entity).unwrap() = Interaction::Hovered;
+            world.get_mut::<ComputedNode>(tip_entity).unwrap().size = Vec2::new(200.0, 48.0);
+        }
+        // Pass 1 registers dwell key, pass 2 crosses 350ms and writes text,
+        // pass 3 observes settled layout and reveals tooltip.
+        app.update();
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(tip_entity).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Tooltip covers the pointer: row stops being hovered while tip takes hover.
+        {
+            let world = app.world_mut();
+            *world.get_mut::<Interaction>(row_entity).unwrap() = Interaction::None;
+            *world.get_mut::<Interaction>(tip_entity).unwrap() = Interaction::Hovered;
+        }
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(tip_entity).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Filtering invalidates the active tooltip even while pointer stays on it.
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .list
+            .push_char('9');
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(tip_entity).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn pressing_stale_plugin_combo_option_closes_without_writing_replacement_field() {
+        use crate::plugins_panel::{handle_plugins_buttons, PluginDetail, PluginsPanel};
+        use spatial_api::{
+            ControlPanel, ControlWidget, PluginRuntimeKind, PluginStatus, PluginSummary,
+            PluginsListResponse,
+        };
+        let make_select = |id: &str| ControlWidget::Select {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            value: "v0".to_owned(),
+            options: options(4),
+            submits: false,
+            detail: None,
+            placeholder: None,
+            searchable: false,
+            compact: false,
+            disabled: false,
+            submit_action: None,
+            persist: Default::default(),
+        };
+        let make_list = |widgets: Vec<ControlWidget>| PluginsListResponse {
+            plugins: vec![PluginSummary {
+                id: "p".to_owned(),
+                alias: "p".to_owned(),
+                name: "p".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: String::new(),
+                runtime: PluginRuntimeKind::Rust,
+                roles: Vec::new(),
+                enabled: true,
+                builtin: false,
+                status: PluginStatus::Running,
+                status_message: None,
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                permissions: Vec::new(),
+                os_trusted: false,
+                config_panel: Some(ControlPanel {
+                    revision: 1,
+                    widgets,
+                    ..ControlPanel::default()
+                }),
+                can_rollback: false,
+            }],
+            rollback_available: false,
+        };
+        let mut panel = PluginsPanel::default();
+        panel.show_list(make_list(vec![make_select("alpha"), make_select("beta")]));
+        panel.toggle_detail(0, PluginDetail::Config);
+        let choices = panel.field_choices(0).unwrap();
+
+        let mut app = combo_app();
+        app.init_resource::<PauseMenuState>();
+        app.init_resource::<crate::TextEntry>();
+        app.insert_resource(panel);
+        app.add_systems(
+            Update,
+            handle_plugins_buttons.before(close_stale_menu_combobox),
+        );
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .toggle(ComboOwner::PluginField(0), choices);
+        app.world_mut().resource_mut::<MenuCombobox>().mark_shown();
+
+        // Refresh swaps field 0 from "alpha" to "beta" with identical option values.
+        app.world_mut()
+            .resource_mut::<PluginsPanel>()
+            .show_list(make_list(vec![make_select("beta")]));
+        let row_entity = {
+            let world = app.world_mut();
+            let mut q = world.query::<(Entity, &ViewerUiButton)>();
+            q.iter(world)
+                .find(|(_, button)| matches!(button, ViewerUiButton::MenuComboOption(1)))
+                .unwrap()
+                .0
+        };
+        *app.world_mut().get_mut::<Interaction>(row_entity).unwrap() = Interaction::Pressed;
+        app.update();
+        assert!(!app.world().resource::<MenuCombobox>().is_open());
+        let beta = app
+            .world()
+            .resource::<PluginsPanel>()
+            .field_choices(0)
+            .unwrap();
+        assert_eq!(
+            beta.selected, "v0",
+            "replacement field must remain unchanged"
+        );
     }
 }

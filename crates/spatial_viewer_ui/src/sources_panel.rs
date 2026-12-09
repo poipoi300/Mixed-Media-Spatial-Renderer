@@ -822,10 +822,13 @@ pub(crate) fn handle_source_press(
             }
         }
         ViewerUiButton::MenuComboOption(row) => {
-            if !matches!(
-                combo.owner(),
-                Some(ComboOwner::SourceType | ComboOwner::SourceField(_))
-            ) {
+            let current = match combo.owner() {
+                Some(ComboOwner::SourceType) => Some(form.type_choices()),
+                Some(ComboOwner::SourceField(index)) => form.field_choices(index),
+                _ => return,
+            };
+            if !combo.still_offered(current.as_ref()) {
+                combo.close();
                 return;
             }
             match combo.pick(row) {

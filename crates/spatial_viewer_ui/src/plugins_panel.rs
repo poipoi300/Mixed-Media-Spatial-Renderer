@@ -2081,8 +2081,13 @@ pub fn handle_plugins_buttons(
                 }
             }
             ViewerUiButton::MenuComboOption(row) => {
-                if matches!(combo.owner(), Some(ComboOwner::PluginField(_))) {
-                    if let Some((ComboOwner::PluginField(field_index), value)) = combo.pick(row) {
+                if let Some(ComboOwner::PluginField(field_index)) = combo.owner() {
+                    let current = panel.field_choices(field_index);
+                    if !combo.still_offered(current.as_ref()) {
+                        combo.close();
+                    } else if let Some((ComboOwner::PluginField(field_index), value)) =
+                        combo.pick(row)
+                    {
                         panel.pick_field_value(field_index, value);
                     }
                 }
