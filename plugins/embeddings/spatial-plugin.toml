@@ -5,6 +5,7 @@ version = "0.1.0"
 runtime = "rust"
 entry = "spatial-plugin-embeddings"
 host_api = "^1"
+update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/embeddings"
 cache_version = "1"
 
 [[enrichers]]

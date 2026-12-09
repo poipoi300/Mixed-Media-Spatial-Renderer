@@ -1,6 +1,11 @@
 //! The plugin package manager: resolves GitHub plugins and their
 //! dependencies, binds the user's consent to an exact plan, and installs,
 //! updates, uninstalls and rolls back plugins as atomic lockfile changes.
+//!
+//! A bundled `builtin:` plugin that declares an `update_source` is updated the
+//! same way: its newer release is pinned in the lockfile under the built-in's
+//! own id and runs in place of the bundled copy, which stays on disk as the
+//! fallback that uninstall and rollback return to.
 
 pub mod build;
 pub mod fetch;
@@ -31,6 +36,7 @@ pub use fetch::{GitFetcher, PluginSource, RemoteTag, RepoFetcher};
 pub use install::InstallJob;
 pub use lock::InstallLock;
 
+use crate::registry::{overrides_bundled, Plugin};
 use crate::supervisor::Supervisor;
 
 /// The host API version plugins declare compatibility with.
@@ -122,7 +128,18 @@ pub(crate) struct PlanNode {
     /// only being marked as installed by the user.
     pub fetch: bool,
     pub asset: Option<ReleaseAssetDecl>,
-    pub previous: Option<LockedPlugin>,
+    /// The version this node replaces, when it is an update.
+    pub prior: Option<Prior>,
+}
+
+/// The running version an update replaces: an installed release, or the
+/// bundled copy of a built-in plugin.
+#[derive(Debug, Clone)]
+pub(crate) struct Prior {
+    pub version: Version,
+    pub permissions: Vec<String>,
+    /// Copied into the new version's data directory.
+    pub data_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +309,12 @@ impl PackageManager {
                 preflight_errors: preflight,
             });
         }
+        let bundled_plugins: BTreeMap<CanonicalPluginId, Plugin> = inner
+            .supervisor
+            .bundled_plugins()?
+            .into_iter()
+            .map(|plugin| (plugin.id.clone(), plugin))
+            .collect();
         let spec = if request.spec.trim().is_empty() {
             if !request.update_all {
                 return Err(PkgError::BadRequest(
@@ -300,10 +323,16 @@ impl PackageManager {
             }
             None
         } else {
-            Some(
-                fetch::parse_spec(&request.spec)
-                    .map_err(|error| PkgError::BadRequest(error.to_string()))?,
-            )
+            let spec = fetch::parse_spec(&request.spec)
+                .map_err(|error| PkgError::BadRequest(error.to_string()))?;
+            if spec.id.is_builtin() {
+                fetch::builtin_update_source(
+                    &spec.id,
+                    bundled_plugins.get(&spec.id).map(|plugin| &plugin.manifest),
+                )
+                .map_err(|error| PkgError::BadRequest(error.to_string()))?;
+            }
+            Some(spec)
         };
 
         let plugins = inner.supervisor.plugins()?;
@@ -312,9 +341,27 @@ impl PackageManager {
             .filter(|plugin| plugin.id.is_builtin())
             .map(|plugin| (plugin.id.clone(), plugin.manifest.version.clone()))
             .collect();
+        let bundled: BTreeMap<CanonicalPluginId, resolve::Bundled> = bundled_plugins
+            .iter()
+            .map(|(id, plugin)| {
+                let bundled = resolve::Bundled {
+                    manifest: plugin.manifest.clone(),
+                    source: plugin.manifest.update_source_id(),
+                };
+                (id.clone(), bundled)
+            })
+            .collect();
+        // A stale update of a built-in (no newer than its bundled copy) is not
+        // running, so it is resolved as if it were not installed.
         let locked = current
             .plugins
             .iter()
+            .filter(|entry| {
+                !entry.id.is_builtin()
+                    || bundled_plugins
+                        .get(&entry.id)
+                        .is_some_and(|plugin| overrides_bundled(entry, &plugin.manifest))
+            })
             .map(|entry| {
                 let manifest = lockfile::load_manifest(&inner.state, entry)?;
                 Ok(resolve::LockedNode {
@@ -330,6 +377,7 @@ impl PackageManager {
             locked: &locked,
             update_all: request.update_all,
             builtins: &builtins,
+            bundled: &bundled,
             host_api: &host_api,
             os: std::env::consts::OS,
         })
@@ -358,8 +406,22 @@ impl PackageManager {
             .collect();
         let mut nodes = Vec::new();
         let mut lockfile_after = Vec::new();
-        for (id, node) in &resolution.nodes {
-            let previous = current.find(id).cloned();
+        for (id, node) in resolution.nodes.iter().filter(|(_, node)| !node.bundled) {
+            let installed = locked.iter().find(|locked| &locked.entry.id == id);
+            let previous = installed.map(|locked| locked.entry.clone());
+            let prior = match (installed, bundled_plugins.get(id)) {
+                (Some(installed), _) => Some(Prior {
+                    version: installed.entry.version.clone(),
+                    permissions: installed.manifest.permissions.display_lines(),
+                    data_dir: lockfile::data_path(&inner.state, &installed.entry)?,
+                }),
+                (None, Some(plugin)) => Some(Prior {
+                    version: plugin.manifest.version.clone(),
+                    permissions: plugin.manifest.permissions.display_lines(),
+                    data_dir: plugin.data_dir.clone(),
+                }),
+                (None, None) => None,
+            };
             let root = resolution.roots.contains(id)
                 || previous
                     .as_ref()
@@ -384,7 +446,7 @@ impl PackageManager {
                         manifest: node.manifest.clone(),
                         fetch: false,
                         asset: None,
-                        previous: previous.clone(),
+                        prior,
                     });
                 }
                 lockfile_after.push(entry);
@@ -403,6 +465,18 @@ impl PackageManager {
                     taken.insert(alias.to_string());
                     alias
                 }
+            };
+            let source = if id.is_builtin() {
+                let source = bundled
+                    .get(id)
+                    .and_then(|bundled| bundled.source.clone())
+                    .or_else(|| previous.as_ref().and_then(|entry| entry.source.clone()))
+                    .ok_or_else(|| {
+                        PkgError::Internal(format!("{id} has no repository to update from"))
+                    })?;
+                Some(source)
+            } else {
+                None
             };
             let asset = usable_asset(&node.manifest, inner.fetcher.as_ref());
             let layout = lockfile::version_path(id, &node.version, &node.sha);
@@ -426,13 +500,14 @@ impl PackageManager {
                 data_dir: layout,
                 dependencies,
                 root,
+                source,
             };
             nodes.push(PlanNode {
                 locked: entry.clone(),
                 manifest: node.manifest.clone(),
                 fetch: true,
                 asset,
-                previous,
+                prior,
             });
             lockfile_after.push(entry);
         }
@@ -457,21 +532,12 @@ impl PackageManager {
         let mut permission_digests = BTreeMap::new();
         for node in &nodes {
             let lines = node.manifest.permissions.display_lines();
-            let added = match &node.previous {
-                Some(previous) => {
-                    let before = locked
-                        .iter()
-                        .find(|node| node.entry.id == previous.id)
-                        .expect("previous plugin is in the resolved lockfile")
-                        .manifest
-                        .permissions
-                        .display_lines();
-                    lines
-                        .iter()
-                        .filter(|line| !before.contains(line))
-                        .cloned()
-                        .collect()
-                }
+            let added = match &node.prior {
+                Some(prior) => lines
+                    .iter()
+                    .filter(|line| !prior.permissions.contains(line))
+                    .cloned()
+                    .collect(),
                 None => Vec::new(),
             };
             permission_digests.insert(
@@ -493,11 +559,8 @@ impl PackageManager {
                 added_permissions: added,
                 os_trusted: node.manifest.runtime != PluginRuntimeKind::Luau,
                 digest_verified: true,
-                is_update: node.previous.is_some(),
-                previous_version: node
-                    .previous
-                    .as_ref()
-                    .map(|entry| entry.version.to_string()),
+                is_update: node.prior.is_some(),
+                previous_version: node.prior.as_ref().map(|prior| prior.version.to_string()),
             });
         }
         plan_nodes.sort_by(|left, right| left.id.cmp(&right.id));
@@ -568,9 +631,13 @@ impl PackageManager {
                     .to_owned(),
             ));
         }
-        if plan.nodes.iter().any(|node| node.locked.id.is_builtin()) {
+        let unsourced_builtin = plan.nodes.iter().any(|node| {
+            node.locked.id.is_builtin()
+                && !matches!(node.locked.source, Some(CanonicalPluginId::GitHub { .. }))
+        });
+        if unsourced_builtin {
             return Err(PkgError::BadRequest(
-                "Built-in plugins cannot be replaced from GitHub.".to_owned(),
+                "Built-in plugins are only updated from their declared update source.".to_owned(),
             ));
         }
         self.inner.reconcile(&current)?;

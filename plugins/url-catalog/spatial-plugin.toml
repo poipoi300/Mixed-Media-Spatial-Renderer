@@ -6,6 +6,7 @@ description = "Fetch images, videos, and streams from web pages and numbered gal
 runtime = "rust"
 entry = "spatial-plugin-url-catalog"
 host_api = "^1"
+update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/url-catalog"
 cache_version = "1"
 
 [[sources]]

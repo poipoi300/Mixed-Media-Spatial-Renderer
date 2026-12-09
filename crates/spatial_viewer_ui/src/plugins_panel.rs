@@ -171,6 +171,8 @@ pub struct PendingUninstall {
     /// Installed plugins that depend on it; any of them blocks the uninstall.
     pub blocked_by: Vec<String>,
     pub arrangement_loss: Option<String>,
+    /// An update of a built-in: uninstalling it returns to the bundled copy.
+    pub bundled_override: bool,
 }
 
 impl PendingUninstall {
@@ -186,6 +188,12 @@ impl PendingUninstall {
                  Uninstall or disable them first.",
                 self.name,
                 self.blocked_by.join(", ")
+            );
+        }
+        if self.bundled_override {
+            return format!(
+                "Uninstall the update of {}? It returns to the version bundled with the viewer.",
+                self.name
             );
         }
         let mut text = format!("Uninstall {}? Its files are removed.", self.name);
@@ -454,9 +462,10 @@ impl PendingRollback {
     }
 }
 
-/// Whether the package manager can remove `plugin`: only GitHub installs.
+/// Whether the package manager can remove `plugin`: GitHub installs and
+/// installed updates of built-ins.
 pub fn can_uninstall(plugin: &PluginSummary) -> bool {
-    !plugin.builtin && plugin.id.starts_with("github.com/")
+    plugin.bundled_override || (!plugin.builtin && plugin.id.starts_with("github.com/"))
 }
 
 fn capitalized(text: &str) -> String {
@@ -1126,6 +1135,7 @@ impl PluginsPanel {
             name: plugin.name.clone(),
             blocked_by,
             arrangement_loss,
+            bundled_override: plugin.bundled_override,
         });
     }
 
@@ -1447,7 +1457,9 @@ fn status_ink(status: PluginStatus) -> MenuInk {
 
 /// Where the plugin comes from, as its id says.
 fn origin_label(plugin: &PluginSummary) -> Option<&'static str> {
-    if plugin.builtin || plugin.id.starts_with("builtin:") {
+    if plugin.bundled_override {
+        Some("built-in · updated")
+    } else if plugin.builtin || plugin.id.starts_with("builtin:") {
         Some("built-in")
     } else if plugin.id.starts_with("path:") {
         Some("local path")
@@ -2737,6 +2749,8 @@ mod tests {
             os_trusted: false,
             config_panel: None,
             can_rollback: false,
+            updatable: false,
+            bundled_override: false,
         }
     }
 
@@ -3542,6 +3556,31 @@ mod tests {
                 plugin_id: "github.com/o/app".to_owned(),
                 op: PluginPreviewOp::Uninstall,
             }]
+        );
+    }
+
+    #[test]
+    fn an_updated_builtin_offers_uninstall_back_to_its_bundled_copy() {
+        let mut updated = plugin("builtin:shapes", true);
+        updated.bundled_override = true;
+        updated.updatable = true;
+        assert!(badges(&updated).ends_with("built-in · updated"));
+        let mut panel = ready(vec![updated]);
+        panel.begin_uninstall(0);
+        assert_eq!(
+            panel.take_requests(),
+            vec![PluginsRequest::Preview {
+                plugin_id: "builtin:shapes".to_owned(),
+                op: PluginPreviewOp::Uninstall,
+            }]
+        );
+        panel.resolve_uninstall("builtin:shapes", Vec::new(), None);
+        let pending = panel.pending_uninstall().unwrap();
+        assert!(pending.bundled_override);
+        assert!(
+            pending.text().contains("returns to the version bundled"),
+            "{}",
+            pending.text()
         );
     }
 

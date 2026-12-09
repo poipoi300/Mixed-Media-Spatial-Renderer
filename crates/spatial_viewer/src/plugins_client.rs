@@ -391,6 +391,8 @@ mod tests {
             os_trusted: false,
             config_panel: None,
             can_rollback: false,
+            updatable: false,
+            bundled_override: false,
         }
     }
 

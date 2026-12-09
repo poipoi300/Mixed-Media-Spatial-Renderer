@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use semver::{Version, VersionReq};
 use sha2::{Digest, Sha256};
-use spatial_plugin_protocol::CanonicalPluginId;
+use spatial_plugin_protocol::{CanonicalPluginId, PluginManifest};
 use walkdir::WalkDir;
 
 use super::lockfile::{id_hash, MANIFEST};
@@ -28,17 +28,21 @@ pub struct Spec {
     pub req: VersionReq,
 }
 
-/// Parses `owner/repo[@ref]` or `owner/repo//subdir[@ref]`. A ref is a release
-/// version (`1.2.0`, `v1.2.0`) or a SemVer range (`^1`).
+/// Parses `owner/repo[@ref]`, `owner/repo//subdir[@ref]` or, to update a
+/// bundled plugin, `builtin:<name>[@ref]`. A ref is a release version
+/// (`1.2.0`, `v1.2.0`) or a SemVer range (`^1`).
 pub fn parse_spec(raw: &str) -> Result<Spec> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("Enter a plugin as owner/repo or owner/repo//subdir");
     }
     if raw.starts_with("builtin:") {
-        bail!(
-            "Built-in plugins ship with the host and cannot be installed or replaced from GitHub"
-        );
+        let (name, reference) = split_reference(raw)?;
+        let id = CanonicalPluginId::parse(name).map_err(|error| anyhow!("{error}"))?;
+        return Ok(Spec {
+            req: version_req(&id, reference)?,
+            id,
+        });
     }
     if raw.starts_with("path:") {
         bail!(
@@ -46,13 +50,7 @@ pub fn parse_spec(raw: &str) -> Result<Spec> {
              the package manager only installs GitHub plugins"
         );
     }
-    let (location, reference) = match raw.rsplit_once('@') {
-        Some((location, reference)) if !reference.is_empty() && !location.is_empty() => {
-            (location, Some(reference))
-        }
-        Some(_) => bail!("Missing version after `@`"),
-        None => (raw, None),
-    };
+    let (location, reference) = split_reference(raw)?;
     let qualified = if location.starts_with("github.com/")
         || location.starts_with("https://github.com/")
         || location.starts_with("github:")
@@ -68,23 +66,56 @@ pub fn parse_spec(raw: &str) -> Result<Spec> {
     if !matches!(id, CanonicalPluginId::GitHub { .. }) {
         bail!("Only GitHub plugins can be installed");
     }
-    let req = match reference {
-        None => VersionReq::STAR,
-        Some(reference) => {
-            let trimmed = id
-                .subdir()
-                .and_then(|subdir| reference.strip_prefix(&format!("{subdir}/")))
-                .unwrap_or(reference);
-            let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
-            match Version::parse(bare) {
-                Ok(version) => VersionReq::parse(&format!("={version}"))?,
-                Err(_) => VersionReq::parse(trimmed).map_err(|_| {
-                    anyhow!("Unknown version `{reference}`; use a release such as 1.2.0 or a range such as ^1")
-                })?,
-            }
+    Ok(Spec {
+        req: version_req(&id, reference)?,
+        id,
+    })
+}
+
+fn split_reference(raw: &str) -> Result<(&str, Option<&str>)> {
+    match raw.rsplit_once('@') {
+        Some((location, reference)) if !reference.is_empty() && !location.is_empty() => {
+            Ok((location, Some(reference)))
         }
+        Some(_) => bail!("Missing version after `@`"),
+        None => Ok((raw, None)),
+    }
+}
+
+fn version_req(id: &CanonicalPluginId, reference: Option<&str>) -> Result<VersionReq> {
+    let Some(reference) = reference else {
+        return Ok(VersionReq::STAR);
     };
-    Ok(Spec { id, req })
+    let trimmed = id
+        .subdir()
+        .and_then(|subdir| reference.strip_prefix(&format!("{subdir}/")))
+        .unwrap_or(reference);
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    match Version::parse(bare) {
+        Ok(version) => Ok(VersionReq::parse(&format!("={version}"))?),
+        Err(_) => VersionReq::parse(trimmed).map_err(|_| {
+            anyhow!(
+                "Unknown version `{reference}`; use a release such as 1.2.0 or a range such as ^1"
+            )
+        }),
+    }
+}
+
+/// The repository a bundled plugin updates from. `bundled` is the manifest
+/// the host ships for `id`, or `None` when the host does not bundle it.
+pub fn builtin_update_source(
+    id: &CanonicalPluginId,
+    bundled: Option<&PluginManifest>,
+) -> Result<CanonicalPluginId> {
+    let Some(manifest) = bundled else {
+        bail!("Built-in plugin {id} is not bundled with this host");
+    };
+    manifest.update_source_id().ok_or_else(|| {
+        anyhow!(
+            "Built-in plugin {id} declares no update_source, so it ships with the host and \
+             cannot be installed or replaced from GitHub"
+        )
+    })
 }
 
 /// One release tag of a plugin repository, resolved to its commit.
@@ -673,7 +704,8 @@ mod tests {
     fn unsafe_or_unsupported_specs_are_refused_with_a_reason() {
         for (raw, needle) in [
             ("", "Enter a plugin"),
-            ("builtin:shapes", "Built-in plugins"),
+            ("builtin:Bad Name", "invalid canonical plugin id"),
+            ("builtin:shapes@banana", "Unknown version"),
             ("path:/tmp/x", "--path-plugin"),
             ("owner", "owner/repo"),
             ("owner/repo//../escape", "subdirectory"),
@@ -686,6 +718,43 @@ mod tests {
             let error = parse_spec(raw).unwrap_err().to_string();
             assert!(error.contains(needle), "{raw}: {error}");
         }
+    }
+
+    #[test]
+    fn builtin_specs_update_only_bundled_plugins_that_declare_a_source() {
+        let shapes = CanonicalPluginId::builtin("shapes").unwrap();
+        assert_eq!(spec("builtin:shapes").id, shapes);
+        assert_eq!(spec("builtin:shapes").req, VersionReq::STAR);
+        assert_eq!(
+            spec("builtin:shapes@v0.2.0").req,
+            VersionReq::parse("=0.2.0").unwrap()
+        );
+        let manifest = |extra: &str| {
+            PluginManifest::parse_toml(&format!(
+                "id = \"shapes\"\nversion = \"0.1.0\"\nruntime = \"rust\"\n\
+                 entry = \"shapes\"\nhost_api = \"^1\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let opted_in = manifest("update_source = \"github.com/o/mono//plugins/shapes\"\n");
+        assert_eq!(
+            builtin_update_source(&shapes, Some(&opted_in))
+                .unwrap()
+                .to_string(),
+            "github.com/o/mono//plugins/shapes"
+        );
+        let error = builtin_update_source(&shapes, Some(&manifest("")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declares no update_source"), "{error}");
+        assert!(
+            error.starts_with("Built-in plugin builtin:shapes"),
+            "{error}"
+        );
+        let error = builtin_update_source(&shapes, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not bundled"), "{error}");
     }
 
     #[test]

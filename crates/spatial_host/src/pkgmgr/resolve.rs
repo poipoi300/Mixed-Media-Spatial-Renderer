@@ -6,6 +6,11 @@
 //! one is tried. Plugins that are already installed are preferred over newer
 //! releases unless an update was asked for, so installing one plugin never
 //! moves another.
+//!
+//! A bundled `builtin:` plugin that declares an `update_source` resolves its
+//! releases from that repository, only ever moving forward from the bundled
+//! (or already installed) version; its bundled copy is the fallback that needs
+//! nothing installed.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +43,16 @@ pub struct Node {
     pub chain: Vec<String>,
     /// Kept exactly as installed.
     pub locked: bool,
+    /// The bundled copy of a `builtin:` plugin: nothing to install.
+    pub bundled: bool,
+}
+
+/// A plugin bundled with the host.
+#[derive(Debug, Clone)]
+pub struct Bundled {
+    pub manifest: PluginManifest,
+    /// Repository its updates come from, when it opts into updates.
+    pub source: Option<Id>,
 }
 
 pub struct Request<'a> {
@@ -45,8 +60,10 @@ pub struct Request<'a> {
     pub requested: Option<Spec>,
     pub locked: &'a [LockedNode],
     pub update_all: bool,
-    /// The bundled `builtin:` plugins and their versions.
+    /// The active versions of the `builtin:` plugins.
     pub builtins: &'a BTreeMap<Id, Version>,
+    /// The bundled copies of the `builtin:` plugins.
+    pub bundled: &'a BTreeMap<Id, Bundled>,
     pub host_api: &'a Version,
     /// `std::env::consts::OS`.
     pub os: &'a str,
@@ -155,6 +172,20 @@ pub fn resolve(request: &Request<'_>) -> Result<Resolution, ResolveError> {
         state.pending.insert(id.clone());
         roots.insert(id.clone());
     }
+    if request.update_all {
+        let updatable = request
+            .bundled
+            .iter()
+            .filter(|(id, bundled)| bundled.source.is_some() && !resolver.locked.contains_key(id));
+        for (id, _) in updatable {
+            state.reqs.entry(id.clone()).or_default().push(Req {
+                req: VersionReq::STAR,
+                by: vec!["update of all plugins".to_owned()],
+            });
+            state.pending.insert(id.clone());
+            roots.insert(id.clone());
+        }
+    }
     if let Some(spec) = requested {
         state.reqs.entry(spec.id.clone()).or_default().push(Req {
             req: spec.req.clone(),
@@ -221,6 +252,7 @@ impl Resolver<'_> {
                     manifest_sha256: locked.entry.manifest_sha256.clone(),
                     chain: reqs.first().map(|req| req.by.clone()).unwrap_or_default(),
                     locked: true,
+                    bundled: false,
                 };
                 match self.attempt(&state, node)? {
                     Ok(done) => return Ok(done),
@@ -259,6 +291,15 @@ impl Resolver<'_> {
             }
         }
 
+        if let Some(node) = self.baseline(&id, &reqs, installed.is_some()) {
+            match self.attempt(&state, node)? {
+                Ok(done) => return Ok(done),
+                Err(message) => {
+                    first_failure.get_or_insert(message);
+                }
+            }
+        }
+
         Err(Fail::Conflict(first_failure.unwrap_or_else(|| {
             let required: Vec<_> = reqs
                 .iter()
@@ -275,10 +316,50 @@ impl Resolver<'_> {
         })))
     }
 
+    /// The repository releases of `id` come from: a bundled plugin's
+    /// `update_source`, the source an installed update was fetched from, or
+    /// `id` itself.
+    fn remote<'s>(&'s self, id: &'s Id) -> &'s Id {
+        self.request
+            .bundled
+            .get(id)
+            .and_then(|bundled| bundled.source.as_ref())
+            .or_else(|| {
+                self.locked
+                    .get(id)
+                    .and_then(|locked| locked.entry.source.as_ref())
+            })
+            .unwrap_or(id)
+    }
+
+    /// The bundled copy of an un-updated `builtin:` plugin, when it satisfies
+    /// every requirement.
+    fn baseline(&self, id: &Id, reqs: &[Req], installed: bool) -> Option<Node> {
+        let bundled = self.request.bundled.get(id).filter(|_| !installed)?;
+        let version = &bundled.manifest.version;
+        if !reqs.iter().all(|req| req.req.matches(version)) {
+            return None;
+        }
+        let mut manifest = bundled.manifest.clone();
+        manifest.dependencies.clear();
+        Some(Node {
+            id: id.clone(),
+            version: version.clone(),
+            tag: String::new(),
+            sha: String::new(),
+            manifest,
+            manifest_sha256: String::new(),
+            chain: reqs.first().map(|req| req.by.clone()).unwrap_or_default(),
+            locked: true,
+            bundled: true,
+        })
+    }
+
     /// Releases of `id` that satisfy every requirement, newest first.
     fn candidates(&self, id: &Id, reqs: &[Req]) -> Result<Vec<Candidate>, Fail> {
+        let remote = self.remote(id);
         if !self.tags.borrow().contains_key(id) {
-            let listed = self.request.source.tags(id).map_err(|error| {
+            let listed = self.request.source.tags(remote).map_err(|error| {
                 let message = format!("Cannot list releases of {id}: {error:#}");
                 if reqs.iter().all(|req| req.by.len() > 1) {
                     Fail::Conflict(message)
@@ -291,12 +372,12 @@ impl Resolver<'_> {
         let tags = self.tags.borrow();
         let mut all: Vec<Candidate> = tags[id]
             .iter()
-            .filter_map(|remote| {
-                let parsed = VersionTag::parse_for_subdir(&remote.tag, id.subdir()).ok()?;
+            .filter_map(|tag| {
+                let parsed = VersionTag::parse_for_subdir(&tag.tag, remote.subdir()).ok()?;
                 Some(Candidate {
-                    tag: remote.tag.clone(),
+                    tag: tag.tag.clone(),
                     version: parsed.version,
-                    sha: remote.sha.clone(),
+                    sha: tag.sha.clone(),
                 })
             })
             .collect();
@@ -330,6 +411,15 @@ impl Resolver<'_> {
             }
         }
         all.retain(|candidate| reqs.iter().all(|req| req.req.matches(&candidate.version)));
+        // A bundled plugin only moves forward: past its bundled copy, and
+        // never below an update that is already installed.
+        if let Some(bundled) = self.request.bundled.get(id) {
+            let installed = self.locked.get(id).map(|locked| &locked.entry.version);
+            all.retain(|candidate| {
+                candidate.version > bundled.manifest.version
+                    && installed.is_none_or(|installed| &candidate.version >= installed)
+            });
+        }
         all.sort_by(|left, right| {
             right
                 .version
@@ -348,7 +438,11 @@ impl Resolver<'_> {
         reqs: &[Req],
     ) -> Result<Result<Node, String>, Fail> {
         let name = format!("v{}", candidate.version);
-        let raw = match self.request.source.manifest(id, &candidate.sha) {
+        let raw = match self
+            .request
+            .source
+            .manifest(self.remote(id), &candidate.sha)
+        {
             Ok(raw) => raw,
             Err(error) => return Ok(Err(format!("{name} (manifest unreadable: {error:#})"))),
         };
@@ -362,6 +456,11 @@ impl Resolver<'_> {
                 candidate.tag,
                 manifest.version
             )));
+        }
+        if let Id::Builtin(slug) = id {
+            if &manifest.id != slug {
+                return Ok(Err(format!("{name} (declares plugin `{}`)", manifest.id)));
+            }
         }
         if manifest.yanked {
             return Ok(Err(format!("{name} (yanked)")));
@@ -388,6 +487,7 @@ impl Resolver<'_> {
             manifest,
             chain: reqs.first().map(|req| req.by.clone()).unwrap_or_default(),
             locked: false,
+            bundled: false,
         }))
     }
 
@@ -404,7 +504,12 @@ impl Resolver<'_> {
         for (key, spec) in &dependencies {
             let dependency = Id::parse(key).map_err(|error| Fail::Fatal(anyhow!("{error}")))?;
             if dependency.is_builtin() {
-                match self.request.builtins.get(&dependency) {
+                let active = next
+                    .selected
+                    .get(&dependency)
+                    .map(|chosen| &chosen.version)
+                    .or_else(|| self.request.builtins.get(&dependency));
+                match active {
                     None => {
                         return Ok(Err(format!(
                             "{} requires {dependency}, which this host does not bundle",
@@ -591,6 +696,7 @@ mod tests {
             locked,
             update_all,
             builtins: &builtins,
+            bundled: &BTreeMap::new(),
             host_api: &Version::parse("1.0.0").unwrap(),
             os: "linux",
         })
@@ -623,6 +729,7 @@ mod tests {
                 data_dir: String::new(),
                 dependencies: Vec::new(),
                 root,
+                source: None,
             },
             manifest: PluginManifest::parse_toml(raw).unwrap(),
         }
@@ -863,6 +970,82 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("bundled version is 1.2.0"), "{error}");
+    }
+
+    #[test]
+    fn a_bundled_plugin_updates_from_its_source_and_never_below_its_bundled_copy() {
+        let shapes = Id::builtin("shapes").unwrap();
+        let source = Id::github("o", "mono", Some("plugins/shapes")).unwrap();
+        let mut fake = Fake::default();
+        let publish = |fake: &mut Fake, version: &str, id: &str| {
+            let sha = sha_of(&source, version);
+            fake.manifests.insert(
+                sha.clone(),
+                format!(
+                    "id = \"{id}\"\nversion = \"{version}\"\nruntime = \"luau\"\n\
+                     entry = \"main.lua\"\nhost_api = \"^1\"\n"
+                ),
+            );
+            fake.tags
+                .entry(source.clone())
+                .or_default()
+                .push(RemoteTag {
+                    tag: format!("plugins/shapes/v{version}"),
+                    sha,
+                });
+        };
+        publish(&mut fake, "0.0.9", "shapes");
+        publish(&mut fake, "0.1.0", "shapes");
+        let manifest = |version: &str, source: Option<&Id>| {
+            let mut raw = format!(
+                "id = \"shapes\"\nversion = \"{version}\"\nruntime = \"rust\"\n\
+                 entry = \"shapes\"\nhost_api = \"^1\"\n"
+            );
+            if let Some(source) = source {
+                raw.push_str(&format!("update_source = \"{source}\"\n"));
+            }
+            PluginManifest::parse_toml(&raw).unwrap()
+        };
+        let resolve_with = |fake: &Fake, spec: Option<&str>, opted_in: bool| {
+            let bundled = BTreeMap::from([(
+                shapes.clone(),
+                Bundled {
+                    manifest: manifest("0.1.0", opted_in.then_some(&source)),
+                    source: opted_in.then(|| source.clone()),
+                },
+            )]);
+            let builtins = BTreeMap::from([(shapes.clone(), Version::new(0, 1, 0))]);
+            resolve(&Request {
+                source: fake,
+                requested: spec.map(|raw| super::super::fetch::parse_spec(raw).unwrap()),
+                locked: &[],
+                update_all: spec.is_none(),
+                builtins: &builtins,
+                bundled: &bundled,
+                host_api: &Version::parse("1.0.0").unwrap(),
+                os: "linux",
+            })
+            .unwrap()
+        };
+
+        // Nothing newer than the bundled copy: the bundled copy stays.
+        let held = resolve_with(&fake, Some("builtin:shapes"), true);
+        assert!(held.nodes[&shapes].bundled);
+        assert_eq!(held.nodes[&shapes].version, Version::new(0, 1, 0));
+
+        publish(&mut fake, "0.2.0", "shapes");
+        publish(&mut fake, "0.3.0", "impostor");
+        let updated = resolve_with(&fake, Some("builtin:shapes"), true);
+        let node = &updated.nodes[&shapes];
+        assert!(!node.bundled && !node.locked);
+        assert_eq!(node.version, Version::new(0, 2, 0));
+        assert!(fake.listings.borrow().contains(&source.to_string()));
+        assert_eq!(
+            resolve_with(&fake, None, true).nodes[&shapes].version,
+            Version::new(0, 2, 0)
+        );
+        // Without an update source, update_all leaves the built-in alone.
+        assert!(resolve_with(&fake, None, false).nodes.is_empty());
     }
 
     #[test]

@@ -300,6 +300,24 @@ pub struct PluginManifest {
     /// Optional plugin-defined cache schema version string.
     #[serde(default)]
     pub cache_version: Option<String>,
+    /// GitHub repository (`github.com/<owner>/<repo>[//<subdir>]`) whose
+    /// release tags a bundled `builtin:` plugin may be updated from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_source: Option<String>,
+}
+
+/// Accepts only an explicit `github.com/<owner>/<repo>[//<subdir>]` spec.
+fn parse_update_source(raw: &str) -> Result<CanonicalPluginId, String> {
+    if !raw.starts_with("github.com/") {
+        return Err(format!(
+            "`{raw}` must be a `github.com/<owner>/<repo>[//<subdir>]` repository"
+        ));
+    }
+    match CanonicalPluginId::parse(raw) {
+        Ok(id @ CanonicalPluginId::GitHub { .. }) => Ok(id),
+        Ok(_) => Err(format!("`{raw}` is not a GitHub repository")),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn default_schema_version() -> u32 {
@@ -359,6 +377,10 @@ impl PluginManifest {
                 ));
             }
         }
+        if let Some(raw) = &self.update_source {
+            parse_update_source(raw)
+                .map_err(|reason| ManifestError::InvalidField("update_source", reason))?;
+        }
         for dep_key in self.dependencies.keys() {
             let parsed = CanonicalPluginId::parse(dep_key)
                 .map_err(|err| ManifestError::InvalidField("dependencies", err.to_string()))?;
@@ -388,6 +410,13 @@ impl PluginManifest {
             roles.push(PluginRole::Action);
         }
         roles
+    }
+
+    /// The validated repository a bundled copy of this plugin updates from.
+    pub fn update_source_id(&self) -> Option<CanonicalPluginId> {
+        self.update_source
+            .as_deref()
+            .and_then(|raw| parse_update_source(raw).ok())
     }
 
     pub fn os_trusted(&self) -> bool {
@@ -434,6 +463,17 @@ pub struct LockedPlugin {
     /// True when the user explicitly requested this plugin (a lockfile root).
     #[serde(default)]
     pub root: bool,
+    /// Repository the release was fetched from when it differs from `id`
+    /// (an update of a bundled `builtin:` plugin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CanonicalPluginId>,
+}
+
+impl LockedPlugin {
+    /// The repository this entry's code was checked out from.
+    pub fn fetched_from(&self) -> &CanonicalPluginId {
+        self.source.as_ref().unwrap_or(&self.id)
+    }
 }
 
 /// Atomic lockfile (`plugins.lock.toml` and `plugins.lock.prev.toml` for rollback).
@@ -564,5 +604,37 @@ entry = "../escape.lua"
 host_api = "^1"
 "#;
         assert!(PluginManifest::parse_toml(bad_entry).is_err());
+    }
+
+    #[test]
+    fn update_source_must_name_a_github_repository() {
+        let manifest = |source: &str| {
+            PluginManifest::parse_toml(&format!(
+                "id = \"demo\"\nversion = \"0.1.0\"\nruntime = \"rust\"\nentry = \"demo\"\n\
+                 host_api = \"^1\"\nupdate_source = \"{source}\"\n"
+            ))
+        };
+        let parsed = manifest("github.com/Owner/Repo//plugins/demo").unwrap();
+        assert_eq!(
+            parsed.update_source_id().unwrap().to_string(),
+            "github.com/owner/repo//plugins/demo"
+        );
+        for bad in [
+            "path:/tmp/demo",
+            "builtin:demo",
+            "github:owner/repo",
+            "https://github.com/owner/repo",
+            "github.com/owner",
+            "github.com/owner/repo//../escape",
+        ] {
+            let error = manifest(bad).unwrap_err().to_string();
+            assert!(error.contains("update_source"), "{bad}: {error}");
+        }
+        let plain = PluginManifest::parse_toml(
+            "id = \"demo\"\nversion = \"0.1.0\"\nruntime = \"rust\"\nentry = \"demo\"\nhost_api = \"^1\"\n",
+        )
+        .unwrap();
+        assert!(plain.update_source_id().is_none());
+        assert!(!toml::to_string(&plain).unwrap().contains("update_source"));
     }
 }

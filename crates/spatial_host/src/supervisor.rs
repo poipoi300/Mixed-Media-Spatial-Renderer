@@ -240,6 +240,7 @@ enum Command {
     Plugins(mpsc::Sender<Vec<Plugin>>),
     HttpRoute(HttpMethod, String, mpsc::Sender<Option<String>>),
     AttachCatalog(CatalogReader),
+    Bundled(mpsc::Sender<Vec<Plugin>>),
     Subscribe(u64, SyncSender<Event>),
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
@@ -432,6 +433,14 @@ impl Supervisor {
 
     pub(crate) fn attach_catalog(&self, catalog: CatalogReader) -> Result<()> {
         self.send(Command::AttachCatalog(catalog))
+    }
+
+    /// The bundled copies of the `builtin:` plugins, including those an
+    /// installed update currently runs in place of.
+    pub fn bundled_plugins(&self) -> Result<Vec<Plugin>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Bundled(tx))?;
+        rx.recv().context("Supervisor stopped")
     }
 
     fn admin<T: DeserializeOwned>(&self, op: Admin) -> Result<T> {
@@ -803,6 +812,9 @@ impl Actor {
                 let _ = reply.send(self.registry.http_route(method, &path));
             }
             Command::AttachCatalog(catalog) => self.catalog = Some(catalog),
+            Command::Bundled(reply) => {
+                let _ = reply.send(self.registry.bundled().cloned().collect());
+            }
             Command::Subscribe(id, target) => {
                 self.listeners.insert(id, target);
                 for (plugin_id, notice) in &self.activities {
@@ -1031,6 +1043,7 @@ impl Actor {
         mut change: PluginChange,
         current: PluginsConfig,
     ) -> Result<()> {
+        self.registry.restore_bundled(&mut change);
         let leaving: Vec<String> = change
             .removes
             .iter()

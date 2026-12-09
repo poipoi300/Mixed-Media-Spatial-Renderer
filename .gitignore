@@ -1,3 +1,5 @@
 target/
 # Debug screenshots captured while testing the viewer
 *.png
+# Keep CI workflows tracked even where a parent ignore rule hides `workflows/`
+!/.github/workflows/

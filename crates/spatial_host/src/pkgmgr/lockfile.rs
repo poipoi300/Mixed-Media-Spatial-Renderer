@@ -61,7 +61,7 @@ pub fn code_root(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
 /// subdirectory for a monorepo plugin).
 pub fn plugin_dir(state: &Path, entry: &LockedPlugin) -> Result<PathBuf> {
     let root = code_root(state, entry)?;
-    Ok(match entry.id.subdir() {
+    Ok(match entry.fetched_from().subdir() {
         Some(subdir) => root.join(subdir),
         None => root,
     })
@@ -71,7 +71,7 @@ pub(super) fn verified_plugin_dir(state: &Path, entry: &LockedPlugin) -> Result<
     let code = state.join(CODE_ROOT).canonicalize()?;
     let root = super::fetch::contained_path(&code, &checked_relative(&entry.install_dir)?, false)?
         .canonicalize()?;
-    match entry.id.subdir() {
+    match entry.fetched_from().subdir() {
         Some(subdir) => super::fetch::contained_path(&root, Path::new(subdir), false)?
             .canonicalize()
             .map_err(Into::into),
@@ -359,6 +359,7 @@ mod tests {
             data_dir: relative,
             dependencies: Vec::new(),
             root: true,
+            source: None,
         }
     }
 

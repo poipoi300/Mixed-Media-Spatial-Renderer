@@ -553,6 +553,14 @@ pub struct PluginSummary {
     pub config_panel: Option<ControlPanel>,
     #[serde(default)]
     pub can_rollback: bool,
+    /// The package manager can install newer releases: a GitHub plugin, or a
+    /// built-in that declares an update source.
+    #[serde(default)]
+    pub updatable: bool,
+    /// A built-in running an installed update instead of its bundled copy;
+    /// uninstalling it returns to the bundled copy.
+    #[serde(default)]
+    pub bundled_override: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

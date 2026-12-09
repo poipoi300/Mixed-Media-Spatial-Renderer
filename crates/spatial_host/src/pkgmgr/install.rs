@@ -245,7 +245,7 @@ impl InstallJob {
             )?;
             inner
                 .fetcher
-                .checkout(id, &node.locked.commit_sha, &root)
+                .checkout(node.locked.fetched_from(), &node.locked.commit_sha, &root)
                 .with_context(|| format!("Fetch {id}"))?;
         }
         let dir = lockfile::verified_plugin_dir(state, &node.locked)?;
@@ -295,17 +295,12 @@ impl InstallJob {
         }
         if !data.exists() {
             created.push(data.clone());
-            match &node.previous {
-                Some(previous) => {
-                    let old = lockfile::data_path(state, previous)?;
+            match &node.prior {
+                Some(prior) if prior.data_dir.is_dir() => {
                     out.progress(Some(id), "Copying the previous version's data")?;
-                    if old.is_dir() {
-                        lockfile::copy_tree(&old, &data)?;
-                    } else {
-                        fs::create_dir_all(&data)?;
-                    }
+                    lockfile::copy_tree(&prior.data_dir, &data)?;
                 }
-                None => fs::create_dir_all(&data)?,
+                _ => fs::create_dir_all(&data)?,
             }
         }
         Ok(())
@@ -359,35 +354,41 @@ pub(super) fn uninstall(
 ) -> Result<PluginsListResponse, PkgError> {
     let id =
         CanonicalPluginId::parse(raw).map_err(|error| PkgError::BadRequest(error.to_string()))?;
-    match &id {
-        CanonicalPluginId::Builtin(_) => {
-            return Err(PkgError::BadRequest(
-                "Built-in plugins ship with the host and cannot be uninstalled.".to_owned(),
-            ))
-        }
-        CanonicalPluginId::LocalPath(_) => return Err(PkgError::BadRequest(
+    if let CanonicalPluginId::LocalPath(_) = &id {
+        return Err(PkgError::BadRequest(
             "Local path plugins are registered with --path-plugin; stop passing it to remove one."
                 .to_owned(),
-        )),
-        CanonicalPluginId::GitHub { .. } => {}
+        ));
     }
     let current = lockfile::load_current(&inner.state)?;
     inner.reconcile(&current)?;
-    let entry = current
-        .find(&id)
-        .ok_or_else(|| PkgError::NotFound(format!("{id} is not installed.")))?;
-    let dependents = match inner.supervisor.preview(PluginPreviewRequest {
-        op: PluginPreviewOp::Uninstall,
-        plugin_ids: vec![id.to_string()],
-        plan_id: None,
-    }) {
-        Ok(preview) => preview.blocked_by_dependents,
-        Err(_) => current
-            .plugins
-            .iter()
-            .filter(|other| other.id != id && other.dependencies.contains(&id))
-            .map(|other| other.id.to_string())
-            .collect(),
+    let Some(entry) = current.find(&id) else {
+        return Err(if id.is_builtin() {
+            PkgError::BadRequest(
+                "Built-in plugins ship with the host and cannot be uninstalled.".to_owned(),
+            )
+        } else {
+            PkgError::NotFound(format!("{id} is not installed."))
+        });
+    };
+    let dependents = if id.is_builtin() {
+        // Uninstalling an update of a built-in returns to its bundled copy;
+        // only plugins that copy does not satisfy are in the way.
+        builtin_revert_blockers(inner, &id)?
+    } else {
+        match inner.supervisor.preview(PluginPreviewRequest {
+            op: PluginPreviewOp::Uninstall,
+            plugin_ids: vec![id.to_string()],
+            plan_id: None,
+        }) {
+            Ok(preview) => preview.blocked_by_dependents,
+            Err(_) => current
+                .plugins
+                .iter()
+                .filter(|other| other.id != id && other.dependencies.contains(&id))
+                .map(|other| other.id.to_string())
+                .collect(),
+        }
     };
     if !dependents.is_empty() {
         return Err(PkgError::Conflict(format!(
@@ -422,6 +423,45 @@ pub(super) fn uninstall(
     Ok(list)
 }
 
+/// Enabled plugins whose requirement on `id` its bundled copy does not meet.
+fn builtin_revert_blockers(
+    inner: &Arc<Inner>,
+    id: &CanonicalPluginId,
+) -> Result<Vec<String>, PkgError> {
+    let key = id.to_string();
+    let Some(bundled) = inner
+        .supervisor
+        .bundled_plugins()?
+        .into_iter()
+        .find(|plugin| &plugin.id == id)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(inner
+        .supervisor
+        .plugins()?
+        .into_iter()
+        .filter(|plugin| {
+            plugin.enabled
+                && plugin
+                    .manifest
+                    .dependencies
+                    .get(&key)
+                    .is_some_and(|spec| !spec.version.matches(&bundled.manifest.version))
+        })
+        .map(|plugin| plugin.id.to_string())
+        .collect())
+}
+
+/// Whether `entry` runs: every installed plugin does, except an update of a
+/// built-in that is no newer than the copy bundled with this host.
+fn runs(entry: &LockedPlugin, bundled: &[Plugin]) -> bool {
+    !entry.id.is_builtin()
+        || bundled.iter().any(|plugin| {
+            plugin.id == entry.id && crate::registry::overrides_bundled(entry, &plugin.manifest)
+        })
+}
+
 pub(super) fn rollback(
     inner: &Arc<Inner>,
     _lock: InstallLock,
@@ -431,11 +471,16 @@ pub(super) fn rollback(
     let previous = previous.ok_or_else(|| {
         PkgError::NotFound("There is no earlier plugin state to roll back to.".to_owned())
     })?;
+    let bundled = inner.supervisor.bundled_plugins()?;
     let mut upserts = Vec::new();
-    for entry in &previous.plugins {
+    for entry in previous
+        .plugins
+        .iter()
+        .filter(|entry| runs(entry, &bundled))
+    {
         let unchanged = current
             .find(&entry.id)
-            .is_some_and(|now| same_install(now, entry));
+            .is_some_and(|now| same_install(now, entry) && runs(now, &bundled));
         if unchanged {
             continue;
         }
@@ -459,7 +504,14 @@ pub(super) fn rollback(
         generation: current.generation + 1,
         plugins: previous.plugins.clone(),
     };
-    let removes = removed_ids(&current, &next);
+    // A built-in whose earlier entry does not run goes back to its bundled copy.
+    let mut removes = removed_ids(&current, &next);
+    removes.extend(
+        next.plugins
+            .iter()
+            .filter(|entry| !runs(entry, &bundled) && current.find(&entry.id).is_some())
+            .map(|entry| entry.id.to_string()),
+    );
     let committed = Arc::new(AtomicBool::new(false));
     let (list, publication) = publish_probed(
         inner,

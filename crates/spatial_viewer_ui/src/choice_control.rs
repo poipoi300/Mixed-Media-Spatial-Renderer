@@ -2394,6 +2394,8 @@ mod menu_combo_tests {
                     ..ControlPanel::default()
                 }),
                 can_rollback: false,
+                updatable: false,
+                bundled_override: false,
             }],
             rollback_available: false,
         };
@@ -2644,6 +2646,8 @@ mod menu_combo_tests {
                     ..ControlPanel::default()
                 }),
                 can_rollback: false,
+                updatable: false,
+                bundled_override: false,
             }],
             rollback_available: false,
         };

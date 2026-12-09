@@ -9,7 +9,8 @@ use spatial_api::{
     PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
 };
 use spatial_plugin_protocol::{
-    CanonicalPluginId, HttpMethod, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
+    CanonicalPluginId, HttpMethod, LockedPlugin, PluginAlias, PluginManifest, PluginsConfig,
+    PluginsLockfile,
 };
 
 use crate::core_builtin::{COLUMNS, GRID, LOCAL_FS, PROBE, SPACING};
@@ -48,9 +49,19 @@ pub struct PluginChange {
     pub rollback_ids: BTreeSet<String>,
 }
 
+/// Whether an installed update of a built-in plugin runs instead of its
+/// bundled copy: only while it is newer, so a host upgrade that bundles a newer
+/// version is never downgraded by an older installed update.
+pub(crate) fn overrides_bundled(entry: &LockedPlugin, bundled: &PluginManifest) -> bool {
+    entry.version > bundled.version
+}
+
 #[derive(Clone)]
 pub struct Registry {
     pub plugins: BTreeMap<String, Plugin>,
+    /// The bundled copies of `builtin:` plugins, kept while an installed
+    /// update runs in their place.
+    bundled: BTreeMap<String, Plugin>,
     config: PluginsConfig,
     path: PathBuf,
     pub view_controls: BTreeMap<String, Vec<String>>,
@@ -76,6 +87,7 @@ impl Registry {
         let initial_config = config.clone();
         let mut registry = Self {
             plugins: BTreeMap::new(),
+            bundled: BTreeMap::new(),
             config,
             path,
             view_controls: BTreeMap::new(),
@@ -141,26 +153,27 @@ impl Registry {
             fs::create_dir_all(data_dir.join("cache"))?;
             let enabled = registry.config.is_enabled(&id, &manifest);
             let settings = registry.config.settings_for(&id);
-            registry.plugins.insert(
-                key,
-                Plugin {
-                    id,
-                    alias,
-                    dir,
-                    data_dir,
-                    manifest,
-                    enabled,
-                    settings,
-                    config_rev: 1,
-                    worker_gen: 0,
-                    status: if enabled {
-                        PluginStatus::Starting
-                    } else {
-                        PluginStatus::Disabled
-                    },
-                    message: None,
+            let plugin = Plugin {
+                id,
+                alias,
+                dir,
+                data_dir,
+                manifest,
+                enabled,
+                settings,
+                config_rev: 1,
+                worker_gen: 0,
+                status: if enabled {
+                    PluginStatus::Starting
+                } else {
+                    PluginStatus::Disabled
                 },
-            );
+                message: None,
+            };
+            if builtin {
+                registry.bundled.insert(key.clone(), plugin.clone());
+            }
+            registry.plugins.insert(key, plugin);
         }
         registry.load_installed(state_dir)?;
         if !existed || registry.config != initial_config {
@@ -172,13 +185,45 @@ impl Registry {
         Ok(registry)
     }
 
-    /// Registers the plugins the lockfile pins. One that cannot be loaded is
-    /// reported and left out rather than failing the whole host.
+    /// Whether `entry` runs: every installed plugin does, except an update of
+    /// a built-in this host does not bundle or bundles at a newer version.
+    fn runs(&self, entry: &LockedPlugin) -> bool {
+        !entry.id.is_builtin()
+            || self
+                .bundled
+                .get(&entry.id.to_string())
+                .is_some_and(|bundled| overrides_bundled(entry, &bundled.manifest))
+    }
+
+    /// Whether an installed update runs in place of the bundled copy of `id`.
+    fn overridden(&self, id: &str) -> bool {
+        self.bundled.get(id).is_some_and(|bundled| {
+            self.plugins
+                .get(id)
+                .is_some_and(|plugin| plugin.dir != bundled.dir)
+        })
+    }
+
+    /// The bundled copies of the `builtin:` plugins.
+    pub fn bundled(&self) -> impl Iterator<Item = &Plugin> {
+        self.bundled.values()
+    }
+
+    /// Registers the plugins the lockfile pins; an update of a built-in
+    /// replaces its bundled copy. One that cannot be loaded is reported and
+    /// left out rather than failing the whole host.
     fn load_installed(&mut self, state_dir: &Path) -> Result<()> {
         let lockfile = crate::pkgmgr::lockfile::load_current(state_dir)?;
         for entry in &lockfile.plugins {
             let key = entry.id.to_string();
-            if self.plugins.contains_key(&key) {
+            if !self.runs(entry) {
+                eprintln!(
+                    "Keeping the bundled {} instead of its installed {} update",
+                    entry.id, entry.version
+                );
+                continue;
+            }
+            if !entry.id.is_builtin() && self.plugins.contains_key(&key) {
                 bail!("Duplicate plugin {}", entry.id)
             }
             let plugin =
@@ -191,8 +236,8 @@ impl Registry {
                 };
             if self
                 .plugins
-                .values()
-                .any(|other| other.alias == plugin.alias)
+                .iter()
+                .any(|(other_key, other)| *other_key != key && other.alias == plugin.alias)
             {
                 bail!("Duplicate configured plugin alias {}", plugin.alias);
             }
@@ -261,7 +306,7 @@ impl Registry {
         let state = self.path.parent().expect("config parent");
         let config = crate::pkgmgr::read_config(state);
         let mut upserts = Vec::new();
-        for entry in &lock.plugins {
+        for entry in lock.plugins.iter().filter(|entry| self.runs(entry)) {
             let plugin = crate::pkgmgr::lockfile::plugin_from_lock(state, entry, &config)?;
             let unchanged = self.plugins.get(&entry.id.to_string()).is_some_and(|old| {
                 old.dir == plugin.dir
@@ -277,12 +322,15 @@ impl Registry {
         }
         let removes = self
             .plugins
-            .values()
-            .filter(|plugin| {
-                matches!(plugin.id, CanonicalPluginId::GitHub { .. })
-                    && lock.find(&plugin.id).is_none()
+            .iter()
+            .filter(|(key, plugin)| match plugin.id {
+                CanonicalPluginId::GitHub { .. } => lock.find(&plugin.id).is_none(),
+                CanonicalPluginId::Builtin(_) => {
+                    self.overridden(key) && !lock.find(&plugin.id).is_some_and(|e| self.runs(e))
+                }
+                CanonicalPluginId::LocalPath(_) => false,
             })
-            .map(|plugin| plugin.id.to_string())
+            .map(|(key, _)| key.clone())
             .collect();
         Ok(PluginChange {
             upserts,
@@ -297,7 +345,8 @@ impl Registry {
         request: PluginPreviewRequest,
         lock: &PluginsLockfile,
     ) -> Result<PluginPreviewResponse> {
-        let change = self.installed_change(lock, false, BTreeSet::new())?;
+        let mut change = self.installed_change(lock, false, BTreeSet::new())?;
+        self.restore_bundled(&mut change);
         let mut snapshot = self.clone();
         snapshot.apply_plugins(&change);
         snapshot.preview(request)
@@ -320,6 +369,34 @@ impl Registry {
             }
             Err(error) => Err(error).with_context(|| format!("Read {}", self.path.display())),
         }
+    }
+
+    /// Turns the removal of an installed update of a built-in into a return
+    /// to its bundled copy, which is never removed.
+    pub fn restore_bundled(&self, change: &mut PluginChange) {
+        let upserts = &mut change.upserts;
+        change.removes.retain(|id| {
+            let Some(bundled) = self.bundled.get(id) else {
+                return true;
+            };
+            let running = self
+                .plugins
+                .get(id)
+                .is_some_and(|plugin| plugin.dir == bundled.dir);
+            if !running && !upserts.iter().any(|plugin| plugin.id == bundled.id) {
+                let mut plugin = bundled.clone();
+                plugin.enabled = self.config.is_enabled(&plugin.id);
+                plugin.settings = self.config.settings_for(&plugin.id);
+                plugin.status = if plugin.enabled {
+                    PluginStatus::Starting
+                } else {
+                    PluginStatus::Disabled
+                };
+                plugin.message = None;
+                upserts.push(plugin);
+            }
+            false
+        });
     }
 
     /// Applies installs, replacements and removals using a validated configuration snapshot.
@@ -531,6 +608,17 @@ impl Registry {
                 os_trusted: plugin.manifest.os_trusted(),
                 config_panel: builtin_config_panel(id, &plugin.settings),
                 can_rollback: self.rollback_available && self.rollback_ids.contains(id),
+                updatable: match &plugin.id {
+                    CanonicalPluginId::GitHub { .. } => true,
+                    CanonicalPluginId::Builtin(_) => {
+                        self.overridden(id)
+                            || self.bundled.get(id).is_some_and(|bundled| {
+                                bundled.manifest.update_source_id().is_some()
+                            })
+                    }
+                    CanonicalPluginId::LocalPath(_) => false,
+                },
+                bundled_override: self.overridden(id),
             }
         }));
         PluginsListResponse {
@@ -547,24 +635,48 @@ impl Registry {
         }
         if request.op == PluginPreviewOp::Uninstall {
             for id in &request.plugin_ids {
-                if self.plugins[id].id.is_builtin() {
+                if self.plugins[id].id.is_builtin() && !self.overridden(id) {
                     bail!("Built-in plugin {id} cannot be uninstalled")
                 }
             }
         }
+        // Uninstalling updates of built-ins returns them to their bundled copies.
+        let reverting = request.op == PluginPreviewOp::Uninstall
+            && !request.plugin_ids.is_empty()
+            && request
+                .plugin_ids
+                .iter()
+                .all(|id| self.bundled.contains_key(id));
         let dependents = self.dependents(&request.plugin_ids);
-        let disabling = matches!(
-            request.op,
-            PluginPreviewOp::Disable | PluginPreviewOp::Uninstall
-        );
+        let disabling = !reverting
+            && matches!(
+                request.op,
+                PluginPreviewOp::Disable | PluginPreviewOp::Uninstall
+            );
         let enabling = request.op == PluginPreviewOp::Enable;
-        let blocked: Vec<_> = dependents
-            .iter()
-            .filter(|id| {
-                disabling && (request.op == PluginPreviewOp::Uninstall || self.plugins[*id].enabled)
-            })
-            .cloned()
-            .collect();
+        let blocked: Vec<_> = if reverting {
+            self.plugins
+                .iter()
+                .filter(|(_, plugin)| {
+                    plugin.enabled
+                        && request.plugin_ids.iter().any(|id| {
+                            plugin.manifest.dependencies.get(id).is_some_and(|spec| {
+                                !spec.version.matches(&self.bundled[id].manifest.version)
+                            })
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            dependents
+                .iter()
+                .filter(|id| {
+                    disabling
+                        && (request.op == PluginPreviewOp::Uninstall || self.plugins[*id].enabled)
+                })
+                .cloned()
+                .collect()
+        };
         let mut response = PluginPreviewResponse {
             proposed_layout_ids: vec![GRID.into()],
             proposed_view_controls: BTreeMap::from([(
@@ -579,10 +691,13 @@ impl Registry {
             let selected = request.plugin_ids.contains(id);
             let will_enable = (plugin.enabled || (enabling && selected))
                 && !(disabling && (selected || dependents.contains(id)));
+            let manifest = match self.bundled.get(id) {
+                Some(bundled) if reverting && selected => &bundled.manifest,
+                _ => &plugin.manifest,
+            };
             if will_enable {
                 response.proposed_layout_ids.extend(
-                    plugin
-                        .manifest
+                    manifest
                         .layouts
                         .iter()
                         .map(|layout| plugin.layout_id(&layout.id)),
@@ -630,5 +745,7 @@ fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
         os_trusted: true,
         config_panel: None,
         can_rollback: false,
+        updatable: false,
+        bundled_override: false,
     }
 }

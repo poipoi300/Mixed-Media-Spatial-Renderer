@@ -1,0 +1,237 @@
+# Releases one bundled plugin from a `plugins/<slug>/v<semver>` tag.
+#
+# 1. Run this workflow by hand with the tag you are about to create. It builds
+#    the plugin for every target, attaches the binaries, archives and
+#    SHA256SUMS.txt to a draft release for that tag, and attaches assets.toml:
+#    the `[[assets]]` pins to commit into plugins/<slug>/spatial-plugin.toml.
+# 2. Commit those pins, tag that commit `plugins/<slug>/v<semver>` and push the
+#    tag. The tag run checks the pins against the draft's files and publishes
+#    the release. A tag whose manifest pins nothing is built and published
+#    directly.
+#
+# The workflow only creates and edits releases; it never pushes commits or
+# moves tags.
+name: Release plugins
+
+on:
+  push:
+    tags:
+      - "plugins/*/v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to prepare, such as plugins/shapes/v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plugins-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Check tag and manifest
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      slug: ${{ steps.meta.outputs.slug }}
+      version: ${{ steps.meta.outputs.version }}
+      package: ${{ steps.meta.outputs.package }}
+      entry: ${{ steps.meta.outputs.entry }}
+      pinned: ${{ steps.meta.outputs.pinned }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        name: Parse the tag and match it to the plugin manifest
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        shell: python3 {0}
+        run: |
+          import os, re, subprocess, sys, tomllib
+
+          tag = os.environ["TAG"].strip()
+          semver = (
+              r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+          )
+          match = re.fullmatch(rf"plugins/([a-z0-9][a-z0-9_-]{{0,63}})/v({semver})", tag)
+          if not match:
+              sys.exit(f"Tag `{tag}` must look like plugins/<slug>/v<semver>")
+          slug, version = match.group(1), match.group(2)
+          path = f"plugins/{slug}/spatial-plugin.toml"
+          if not os.path.isfile(path):
+              sys.exit(f"{path} does not exist")
+          with open(path, "rb") as file:
+              manifest = tomllib.load(file)
+          if manifest.get("id") != slug:
+              sys.exit(f"{path} declares id `{manifest.get('id')}`, not `{slug}`")
+          if manifest.get("version") != version:
+              sys.exit(f"{path} declares version {manifest.get('version')}, not {version}")
+          with open(f"plugins/{slug}/Cargo.toml", "rb") as file:
+              package = tomllib.load(file)["package"]["name"]
+          assets = manifest.get("assets", [])
+          for asset in assets:
+              if asset.get("binary_path") or not re.fullmatch(r"[0-9a-f]{64}", asset.get("sha256", "")):
+                  sys.exit(f"{path}: every [[assets]] entry needs a raw binary and a sha256")
+          if os.environ["EVENT"] == "workflow_dispatch":
+              tagged = subprocess.run(
+                  ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
+                  check=True, capture_output=True, text=True,
+              ).stdout.strip()
+              if tagged:
+                  sys.exit(f"{tag} is already tagged; releases are never rebuilt for an existing tag")
+              if assets:
+                  sys.exit(f"{path} already pins assets; bump the version before preparing a release")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tag={tag}\nslug={slug}\nversion={version}\n")
+              out.write(f"package={package}\nentry={manifest['entry']}\n")
+              out.write(f"pinned={'true' if assets else 'false'}\n")
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: meta
+    if: needs.meta.outputs.pinned != 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: ".exe"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      PACKAGE: ${{ needs.meta.outputs.package }}
+      ENTRY: ${{ needs.meta.outputs.entry }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      SUFFIX: ${{ matrix.suffix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked -p "$PACKAGE" --bin "$ENTRY" --target "$TARGET"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          built="target/$TARGET/release/$ENTRY$SUFFIX"
+          name="$ENTRY-$VERSION-$TARGET"
+          cp "$built" "dist/$name$SUFFIX"
+          cp "$built" "stage/$ENTRY$SUFFIX"
+          cp LICENSE stage/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd stage && 7z a -tzip "../dist/$name.zip" .)
+          else
+            tar -C stage -czf "dist/$name.tar.gz" .
+          fi
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [meta, build]
+    if: >-
+      always() && needs.meta.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      SLUG: ${{ needs.meta.outputs.slug }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      ENTRY: ${{ needs.meta.outputs.entry }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: needs.build.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Write checksums and asset pins
+        if: needs.build.result == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for file in "$ENTRY-$VERSION-$target" "$ENTRY-$VERSION-$target.exe"; do
+              [ -f "$file" ] || continue
+              printf '[[assets]]\ntarget = "%s"\nurl = "https://github.com/%s/releases/download/%s/%s"\nsha256 = "%s"\n\n' \
+                "$target" "$GH_REPO" "$TAG" "$file" "$(sha256sum -- "$file" | cut -d' ' -f1)"
+            done
+          done > assets.toml
+          cat assets.toml
+      - name: Prepare a draft release
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" \
+              --title "$SLUG $VERSION" \
+              --notes "Commit assets.toml into plugins/$SLUG/spatial-plugin.toml, then push the tag $TAG."
+          fi
+      - name: Publish a release built from the tag
+        if: github.event_name == 'push' && needs.meta.outputs.pinned != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$SLUG $VERSION" --notes "$SLUG $VERSION"
+          fi
+      - name: Check the pinned assets and publish the prepared release
+        if: github.event_name == 'push' && needs.meta.outputs.pinned == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir pinned
+          python3 - > pinned-urls.txt <<'EOF'
+          import hashlib, os, sys, tomllib
+          from pathlib import Path
+
+          with open(f"plugins/{os.environ['SLUG']}/spatial-plugin.toml", "rb") as file:
+              assets = tomllib.load(file)["assets"]
+          for asset in assets:
+              name = asset["url"].rsplit("/", 1)[-1]
+              path = Path("pinned") / name
+              if not path.is_file():
+                  sys.exit(f"The draft release has no {name}")
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              if digest != asset["sha256"].lower():
+                  sys.exit(f"{name} is {digest}, but the manifest pins {asset['sha256']}")
+              print(asset["url"])
+          EOF
+          gh release edit "$TAG" --draft=false --tag "$TAG"
+          while read -r url; do
+            curl -fsSIL --retry 3 "$url" >/dev/null || { echo "::error::$url does not resolve"; exit 1; }
+          done < pinned-urls.txt

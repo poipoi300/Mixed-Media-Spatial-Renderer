@@ -64,6 +64,9 @@ Open **Plugins** in the pause menu to manage the bundled and installed
 plugins. Local folders can also open in the built-in grid layout. Use
 `Shift+Enter` to add a line break in a multiline plugin field and `Enter`
 to commit the edit.
+Bundled plugins can be updated from their GitHub releases without updating
+the viewer; [docs/plugin_updates.md](docs/plugin_updates.md) describes how
+updates, rollback and releases work.
 
 ### Embedding layouts
 
