@@ -510,7 +510,7 @@ mod unix {
                     snapshot.invalidate(items);
                 }
                 snapshot.last_attempt = Some(Instant::now());
-                let error = snapshot.step(wire, runtime, ctx, root).err();
+                let error = snapshot.step(wire, runtime, ctx, root, items).err();
                 scope.check()?;
                 for item in items {
                     if let Some(stamp) = &item.stamp {
@@ -664,6 +664,7 @@ mod unix {
             runtime: &Runtime,
             ctx: &PluginContext,
             root: &Path,
+            inputs: &[&Input],
         ) -> Result<()> {
             let root = root.to_str().context("Indexed root is not UTF-8")?;
             if runtime.config.auto_index == "off" {
@@ -694,15 +695,14 @@ mod unix {
                         self.last_refresh = Some(Instant::now());
                         self.refresh_needed = false;
                     }
-                    if remaining == Some(0) || (remaining.is_none() && !self.rows.is_empty()) {
+                    let all_present = !inputs.is_empty()
+                        && inputs
+                            .iter()
+                            .all(|input| self.rows.contains_key(&input.path));
+                    if remaining == Some(0) || (remaining.is_none() && all_present) {
                         self.remaining = remaining;
                         self.phase = IndexPhase::Complete;
                         self.retry = None;
-                        if self.refresh_needed {
-                            self.rows = wire.vectors(root)?;
-                            self.last_refresh = Some(Instant::now());
-                            self.refresh_needed = false;
-                        }
                         runtime.daemon.index_progress(ctx, self.progress());
                         return Ok(());
                     }

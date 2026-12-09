@@ -376,6 +376,10 @@ pub struct ImageLoadingState {
     effective_budget_override: Option<usize>,
     gpu_yield: bool,
     budget_draining: bool,
+    /// True while unscheduled `pending` points may still fit or be admitted;
+    /// cleared once a scheduling pass finds no admissible pending candidate so
+    /// large catalogs settle `decode_backlog()` to zero when parked.
+    pending_admissible: bool,
     /// VRAM ceiling for resident billboard textures, from the Billboards
     /// panel slider. Replaces a count cap: images differ ~100x in size, so a
     /// count cannot bound the memory that actually runs out.
@@ -607,6 +611,7 @@ impl ImageLoadingState {
         _max_texture_side: u32,
     ) -> Self {
         let pending = PreparedPendingIndex::new(points);
+        let pending_admissible = !pending.index.is_empty();
         Self {
             pending: pending.index,
             scored_points: pending.scored_points,
@@ -621,6 +626,7 @@ impl ImageLoadingState {
             effective_budget_override: None,
             gpu_yield: false,
             budget_draining: false,
+            pending_admissible,
             texture_budget_bytes,
             max_in_flight: max_in_flight.max(1),
             sample_seed: 0,
@@ -659,6 +665,7 @@ impl ImageLoadingState {
         self.failed.clear();
         self.evicted_ids.clear();
         self.completed = CompletedWork::default();
+        self.pending_admissible = !self.pending.is_empty();
         self.texture_budget_bytes = self
             .effective_budget_override
             .unwrap_or(texture_budget_bytes);
@@ -749,6 +756,7 @@ impl ImageLoadingState {
                 })
                 .collect(),
         );
+        self.pending_admissible = !self.pending.is_empty();
         Some(retired)
     }
 
@@ -913,14 +921,25 @@ impl ImageLoadingState {
     }
 
     /// Outstanding decode and upload demand for the session viewport.
+    ///
+    /// Counts only work in progress, queued uploads, resident replacements, and
+    /// pending points that currently have budget headroom and have not been
+    /// rejected as inadmissible on the latest scheduling pass.
     pub fn decode_backlog(&self) -> u32 {
-        let demand = self
+        let active = self
             .in_flight
             .len()
             .saturating_add(self.completed.len())
-            .saturating_add(self.pending.len())
             .saturating_add(self.resident_replacements().count());
-        u32::try_from(demand).unwrap_or(u32::MAX)
+        let pending = if self.pending_admissible
+            && !self.uploads_paused()
+            && self.committed_texture_bytes() < self.effective_texture_budget_bytes()
+        {
+            self.pending.len()
+        } else {
+            0
+        };
+        u32::try_from(active.saturating_add(pending)).unwrap_or(u32::MAX)
     }
 
     /// Decode slots the image scheduler could put to use right now, used as
@@ -1013,6 +1032,9 @@ impl ImageLoadingState {
             budget < previous
                 || (budget == previous && self.budget_draining && !self.yield_complete())
         });
+        if budget > self.texture_budget_bytes && !self.pending.is_empty() {
+            self.pending_admissible = true;
+        }
         self.effective_budget_override = Some(budget);
         self.texture_budget_bytes = budget;
         self.gpu_yield = yielding;
@@ -1227,9 +1249,13 @@ pub fn schedule_image_loads(
         return;
     }
     state.texture_format = texture_encoding.format;
-    state.texture_budget_bytes = state
+    let next_budget = state
         .effective_budget_override
         .unwrap_or_else(|| controls.texture_budget_bytes());
+    if next_budget > state.texture_budget_bytes && !state.pending.is_empty() {
+        state.pending_admissible = true;
+    }
+    state.texture_budget_bytes = next_budget;
     if paused
         && !state.uploads_paused()
         && !(state.effective_budget_override.is_some() && state.cache_over_limit())
@@ -1280,13 +1306,20 @@ pub fn schedule_image_loads(
             .total_cmp(&valuation.of_point(a))
             .then(a.image_id.cmp(&b.image_id))
     });
-    let replacements = replacements.into_iter().take(capacity);
-    let first_loads = state.draw_load_candidates(valuation, capacity - replacements.len());
+    let replacements: Vec<_> = replacements.into_iter().take(capacity).collect();
+    let first_load_slots = capacity - replacements.len();
+    let first_loads = state.draw_load_candidates(valuation, first_load_slots);
+    let mut started_first_load = false;
+    let mut deferred_first_load = false;
     // Residents do not change while this frame schedules, so the order they
     // would give up room in is computed at most once, and only if needed.
     let mut eviction_order = None;
-    for point in replacements.chain(first_loads) {
+    for point in replacements.into_iter().chain(first_loads) {
+        let is_resident = state.loaded.contains_key(&point.image_id);
         if budget.take_allowance(1) == 0 {
+            if !is_resident {
+                deferred_first_load = true;
+            }
             state.return_to_pending(point);
             continue;
         }
@@ -1295,7 +1328,7 @@ pub fn schedule_image_loads(
         // without two counting on the same room; the residents stay visible
         // until their replacement is ready, and receive_image_loads performs
         // the swap.
-        let reserved_victims = if state.loaded.contains_key(&point.image_id) {
+        let reserved_victims = if is_resident {
             vec![point.image_id]
         } else if state.cache_is_full_for(&point) {
             let eviction_order =
@@ -1313,6 +1346,9 @@ pub fn schedule_image_loads(
         } else {
             Vec::new()
         };
+        if !is_resident {
+            started_first_load = true;
+        }
         let texture_limit = billboard_texture_limit(&controls, *texture_encoding, point.is_video);
         let video_still_seconds = initial_video_still_seconds(&point, &video_still_times);
         start_image_load(
@@ -1322,6 +1358,10 @@ pub fn schedule_image_loads(
             video_still_seconds,
             reserved_victims,
         );
+    }
+    if first_load_slots > 0 {
+        state.pending_admissible =
+            (started_first_load || deferred_first_load) && !state.pending.is_empty();
     }
 }
 
@@ -2133,6 +2173,7 @@ fn evict_loaded_billboard(
     };
     state.coverage_revision += 1;
     state.revised_residents.remove(&image_id);
+    state.pending_admissible = true;
     commands.entity(record.entity).despawn();
     record.surface_assets.remove(images, materials);
     cloud.set_point_visible(record.point.image_id, true);
@@ -4899,6 +4940,49 @@ mod tests {
         assert_eq!(state.loaded[&1].point.source_size, None);
         assert_eq!(state.committed_texture_bytes(), 2048 * 1536);
         assert_eq!(state.decode_backlog(), 0);
+    }
+
+    #[test]
+    fn decode_backlog_settles_to_zero_when_catalog_exceeds_budget() {
+        let near_a = sized_point(1, Vec3::NEG_Z * 2.0, 512);
+        let near_b = sized_point(2, Vec3::NEG_Z * 2.0, 512);
+        let far_a = sized_point(3, Vec3::NEG_Z * 20.0, 512);
+        let far_b = sized_point(4, Vec3::NEG_Z * 20.0, 512);
+        let tile = near_a.texture_bytes(BillboardTextureFormat::Bc7);
+        // Budget fits two 512px tiles with slack smaller than a third tile.
+        let budget = tile * 2 + tile / 2;
+        let mut state = ImageLoadingState::new(vec![far_a, far_b], budget, 2, 1024);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        assert_eq!(state.decode_backlog(), 2);
+
+        state = receive_decoded(state, Vec::new(), near_a, Some(UVec2::splat(512)));
+        state = receive_decoded(state, Vec::new(), near_b, Some(UVec2::splat(512)));
+        assert!(state.committed_texture_bytes() < state.effective_texture_budget_bytes());
+
+        // Far pending candidates cannot fit in remaining slack and cannot beat
+        // the near residents' displacement bar, so a scheduling pass marks
+        // pending inadmissible and backlog settles to zero.
+        state.effective_budget_override = Some(budget);
+        let mut menu = PauseMenuState::default();
+        menu.resume();
+        let mut app = scheduler_app(state, 1, 2, menu);
+        app.update();
+        let state = app.world().resource::<ImageLoadingState>();
+        assert_eq!(state.in_flight.len(), 0);
+        assert_eq!(state.pending.len(), 2);
+        assert_eq!(state.decode_backlog(), 0);
+
+        // Exact-full budget also reports zero backlog without a scheduler pass.
+        let mut full =
+            ImageLoadingState::new(vec![sized_point(5, Vec3::NEG_Z * 20.0, 512)], tile, 1, 1024);
+        full.texture_format = BillboardTextureFormat::Bc7;
+        full = receive_decoded(
+            full,
+            Vec::new(),
+            sized_point(6, Vec3::NEG_Z * 2.0, 512),
+            Some(UVec2::splat(512)),
+        );
+        assert_eq!(full.decode_backlog(), 0);
     }
 
     #[test]

@@ -750,6 +750,9 @@ impl Daemon {
         }
         let status = wire.gpu_status()?;
         let explicit_gpu = self.config.device == "gpu";
+        if status.is_none() && !explicit_gpu {
+            return call(wire, "auto");
+        }
         let progress = match inference {
             Inference::Interactive => None,
             Inference::Background(progress) => progress,
@@ -1138,12 +1141,13 @@ impl Wire<'_, '_> {
         status.status()?;
         let value: Value = status.decode()?;
         let indexing = &value["indexing"];
-        if let Some(job) = indexing["requests"].as_array().and_then(|requests| {
+        let job = indexing["requests"].as_array().and_then(|requests| {
             requests
                 .iter()
                 .rev()
                 .find(|job| job["roots"] == json!([root]))
-        }) {
+        });
+        if let Some(job) = job {
             match job["state"].as_str() {
                 Some("paused") => return Ok(RootPending::Paused),
                 Some("waiting" | "running") => return Ok(RootPending::Running),
@@ -1153,16 +1157,17 @@ impl Wire<'_, '_> {
                 }
                 _ => {}
             }
-            if job["state"] == "idle" || job["state"] == "completed" {
-                if let Some(remaining) = estimated_remaining(job) {
-                    return Ok(RootPending::Remaining(remaining));
-                }
-            }
         }
         if indexing["state"] == "paused" {
             return Ok(RootPending::Paused);
         }
         let fallback = || {
+            if let Some(remaining) = job
+                .filter(|job| job["state"] == "idle" || job["state"] == "completed")
+                .and_then(estimated_remaining)
+            {
+                return RootPending::Remaining(remaining);
+            }
             let roots = indexing["roots"].as_array();
             let counts = roots
                 .and_then(|roots| {

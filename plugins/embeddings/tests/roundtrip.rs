@@ -2460,3 +2460,197 @@ fn mismatched_unchanged_is_retried_once_without_a_known_digest() {
     assert_eq!(requests[1].body["paths"], requests[2].body["paths"]);
     session.finish();
 }
+
+#[test]
+fn status_without_gpu_block_delegates_auto_device_to_daemon() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "one.png", b"a");
+    let indexed_flag = Arc::new(AtomicBool::new(false));
+    let daemon = Mock::start(&socket, {
+        let path = path.clone();
+        let indexed_flag = Arc::clone(&indexed_flag);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({
+                "ok": true,
+                "protocol_version": 2,
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "indexing": {"state": "idle", "roots": [], "requests": []},
+            })),
+            "estimate" => ndjson(json!({
+                "pending_files": usize::from(!indexed_flag.load(Ordering::Relaxed))
+            })),
+            "vectors" => {
+                if indexed_flag.load(Ordering::Relaxed) {
+                    indexed(vec![(
+                        path.to_string_lossy().into_owned(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([1.0, 0.0, 0.0, 0.0]),
+                    )])
+                } else {
+                    indexed(vec![])
+                }
+            }
+            "index_folders" => {
+                indexed_flag.store(true, Ordering::Relaxed);
+                ndjson(json!({"state": "completed", "indexed": 1, "remaining": 0, "errors": {}}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": folder.path()}));
+    let out = session.enrich(
+        3,
+        &[item(
+            1,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(out.results[0].state, Some(EnricherItemState::Done));
+    let calls = daemon.calls("index_folders");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["device"], json!("auto"));
+    session.finish();
+}
+
+#[test]
+fn completed_job_entry_does_not_skip_fresh_v2_estimate() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let path = file(folder.path(), "new.png", b"a");
+    let indexed_flag = Arc::new(AtomicBool::new(false));
+    let daemon = Mock::start(&socket, {
+        let root = folder.path().to_string_lossy().into_owned();
+        let path = path.clone();
+        let indexed_flag = Arc::clone(&indexed_flag);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({
+                "ok": true,
+                "protocol_version": 2,
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "gpu": {"supports_gpu": true, "gpu_resident": true, "driver_vram_free_bytes": 8_000_000_000u64, "peak_vram_mib": 4096, "active_gpu_rpcs": 0, "active_leases": []},
+                "indexing": {
+                    "state": "idle",
+                    "roots": [root],
+                    "requests": [{
+                        "roots": [root],
+                        "state": "completed",
+                        "indexed_files": 5,
+                        "total_estimated": 5,
+                    }],
+                },
+            })),
+            "estimate" => ndjson(json!({
+                "pending_files": usize::from(!indexed_flag.load(Ordering::Relaxed))
+            })),
+            "vectors" => {
+                if indexed_flag.load(Ordering::Relaxed) {
+                    indexed(vec![(
+                        path.to_string_lossy().into_owned(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([0.0, 1.0, 0.0, 0.0]),
+                    )])
+                } else {
+                    indexed(vec![])
+                }
+            }
+            "index_folders" => {
+                indexed_flag.store(true, Ordering::Relaxed);
+                ndjson(json!({"state": "completed", "indexed": 1, "remaining": 0, "errors": {}}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": folder.path()}));
+    let out = session.enrich(
+        3,
+        &[item(
+            1,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(out.results[0].state, Some(EnricherItemState::Done));
+    assert!(!daemon.calls("estimate").is_empty());
+    assert_eq!(daemon.calls("index_folders").len(), 1);
+    session.finish();
+}
+
+#[test]
+fn unknown_remaining_with_partial_vectors_indexes_new_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let first = file(folder.path(), "first.png", b"a");
+    let second = file(folder.path(), "second.png", b"b");
+    let indexed_second = Arc::new(AtomicBool::new(false));
+    let daemon = Mock::start(&socket, {
+        let first = first.clone();
+        let second = second.clone();
+        let indexed_second = Arc::clone(&indexed_second);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({
+                "ok": true,
+                "protocol_version": 2,
+                "backend": {"default_layout_space_id": "visual:custom"},
+                "gpu": {"supports_gpu": true, "gpu_resident": true, "driver_vram_free_bytes": 8_000_000_000u64, "peak_vram_mib": 4096, "active_gpu_rpcs": 0, "active_leases": []},
+                "indexing": {"state": "idle", "roots": [], "requests": []},
+            })),
+            "vectors" => {
+                let mut rows = vec![(
+                    first.to_string_lossy().into_owned(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                )];
+                if indexed_second.load(Ordering::Relaxed) {
+                    rows.push((
+                        second.to_string_lossy().into_owned(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([0.0, 1.0, 0.0, 0.0]),
+                    ));
+                }
+                indexed(rows)
+            }
+            "index_folders" => {
+                indexed_second.store(true, Ordering::Relaxed);
+                ndjson(json!({"state": "completed", "indexed": 1, "remaining": 0, "errors": {}}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": folder.path()}));
+    let out = session.enrich(
+        3,
+        &[item(
+            2,
+            &second,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(out.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(daemon.calls("index_folders").len(), 1);
+    session.finish();
+}

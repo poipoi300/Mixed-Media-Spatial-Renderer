@@ -62,6 +62,7 @@ struct Task {
     paused: bool,
     cancelled: bool,
     run_now: bool,
+    bypass_idle: bool,
     visible: bool,
     retired: bool,
 }
@@ -175,6 +176,7 @@ impl Scheduler {
             task.paused = false;
             task.cancelled = false;
             task.run_now = false;
+            task.bypass_idle = false;
             // In-process calls can outlive their session and still use the resource.
             !task.running.is_empty()
         });
@@ -189,6 +191,19 @@ impl Scheduler {
                 .viewers
                 .values()
                 .all(|viewer| viewer.backlog == 0)
+    }
+
+    pub(crate) fn set_bypass_idle(
+        &self,
+        session: u64,
+        id: &str,
+        label: &str,
+        lane: Lane,
+        bypass_idle: bool,
+    ) {
+        let mut state = self.inner.lock().unwrap();
+        let task = state.task((session, id.into()), label, lane);
+        task.bypass_idle = bypass_idle;
     }
 
     pub(crate) fn may_prepare(&self, session: u64, id: &str, label: &str, lane: Lane) -> bool {
@@ -321,7 +336,7 @@ impl Scheduler {
                     viewer.backlog == 0 && now.saturating_duration_since(since) >= GPU_QUIET
                 })
             });
-            if !(idle || lent || state.tasks[key].run_now) {
+            if !(idle || lent || state.tasks[key].run_now || state.tasks[key].bypass_idle) {
                 return Some("Viewer busy");
             }
         }
@@ -522,6 +537,7 @@ impl State {
             paused: false,
             cancelled: false,
             run_now: false,
+            bypass_idle: false,
             visible: true,
             retired: false,
         });

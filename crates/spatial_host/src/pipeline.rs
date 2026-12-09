@@ -459,22 +459,26 @@ impl Pipeline {
     }
 
     fn save_cache(&mut self, now: Instant, force: bool) {
+        self.save_cache_mode(now, force, false);
+    }
+
+    fn save_cache_sync(&mut self, now: Instant) {
+        self.save_cache_mode(now, true, true);
+    }
+
+    fn save_cache_mode(&mut self, now: Instant, force: bool, sync: bool) {
         let revision = (self.catalog.source_revision, self.cache_rev);
-        if let Some(warm) = self
-            .warm
-            .as_mut()
-            .filter(|warm| warm.due(revision, now, force))
-        {
-            let items = self.catalog.cache_items(&self.probed);
-            let mut identities = self.identities.snapshot();
-            for item in &items {
-                if let Some(live) = self.catalog.by_key(&item.key) {
-                    identities.insert(item.key.clone(), live.id);
+        if let Some(warm) = self.warm.as_mut() {
+            warm.poll_saved();
+            if sync || warm.due(revision, now, force) {
+                let items = self.catalog.cache_items(&self.probed);
+                let mut identities = self.identities.snapshot();
+                for item in &items {
+                    if let Some(live) = self.catalog.by_key(&item.key) {
+                        identities.insert(item.key.clone(), live.id);
+                    }
                 }
-            }
-            warm.save(
-                revision,
-                Envelope {
+                let envelope = Envelope {
                     version: 0,
                     origins: self
                         .source_specs
@@ -484,8 +488,13 @@ impl Pipeline {
                     identities,
                     items,
                     layouts: self.persisted_layouts.iter().cloned().collect(),
-                },
-            );
+                };
+                if sync {
+                    warm.save_sync(revision, envelope);
+                } else {
+                    warm.save_async(revision, envelope);
+                }
+            }
         }
     }
 
@@ -2472,9 +2481,19 @@ impl Pipeline {
         if self.scheduler.stopped(self.session, &task_id) {
             return;
         }
+        let always_gpu = lane == Lane::Gpu
+            && matches!(
+                plugin.settings.get("auto_index"),
+                Some(ControlValue::Text(mode)) if mode == "always"
+            );
+        if lane == Lane::Gpu {
+            self.scheduler
+                .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
+        }
         if submit.is_none() && !run_now && lane == Lane::Gpu {
             let auto_index = plugin.settings.get("auto_index");
-            let background = matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle" || mode == "always")
+            let background = always_gpu
+                || matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle")
                 || (key.0 == "builtin:embeddings" && auto_index.is_none());
             let prefix = format!("score:{}:", plugin.alias);
             let consumed = self
@@ -2831,7 +2850,7 @@ impl Pipeline {
                         if lane == Lane::Gpu {
                             self.gpu_waits
                                 .get(plugin_id)
-                                .map_or("Waiting for GPU memory", String::as_str)
+                                .map_or("Retrying", String::as_str)
                         } else {
                             "Retrying"
                         },
@@ -3357,7 +3376,7 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        self.save_cache(Instant::now(), true);
+        self.save_cache_sync(Instant::now());
         self.scheduler.remove_session(self.session);
         self.cancelled.store(true, Ordering::Release);
         self.source_read_roots
