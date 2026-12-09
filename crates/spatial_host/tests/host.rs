@@ -3030,3 +3030,153 @@ fn tcp_auth_requires_the_first_frame_to_be_the_correct_notification() {
     )))
     .is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_flushes_warm_catalog_cache_for_short_session() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let state = scratch.path().join("state");
+    let token_file = scratch.path().join("host.token");
+    let media = scratch.path().join("media");
+    fs::create_dir_all(&media).unwrap();
+    // Minimal PNG signature + IHDR chunk carrying dimensions 137x89 for core.probe.
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&137u32.to_be_bytes());
+    png.extend_from_slice(&89u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    let image = media.join("short-session.png");
+    fs::write(&image, &png).unwrap();
+
+    let spawn_host = |state: &Path, token_file: &Path| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_spatial_host"))
+            .args(["--host", "127.0.0.1", "--port", "0", "--state-dir"])
+            .arg(state)
+            .arg("--write-token-file")
+            .arg(token_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        let url = line
+            .trim()
+            .strip_prefix("Spatial host listening on ")
+            .unwrap_or_else(|| panic!("unexpected spatial_host banner: {line:?}"))
+            .to_owned();
+        let token = fs::read_to_string(token_file).unwrap().trim().to_owned();
+        (child, url, token, stderr)
+    };
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (child, url, token, _stderr) = spawn_host(&state, &token_file);
+    let mut child = ChildGuard(child);
+    let request = ProjectionRequest::new(100)
+        .with_roots(vec![media.to_string_lossy().into_owned()])
+        .with_client_capabilities(vec![CAPABILITY_PANEL_V2.to_owned()]);
+
+    // Keep the NDJSON stream open while SIGTERM arrives so we verify shutdown
+    // flushes sessions even while a handler thread still holds an Arc<Host>.
+    let (probed_tx, probed_rx) = std::sync::mpsc::channel();
+    let stream_url = url.clone();
+    let stream_token = token.clone();
+    let stream_req = request.clone();
+    let stream_thread = thread::spawn(move || {
+        let api = SpatialApiClient::new(&stream_url).with_token(&stream_token);
+        let mut sent = false;
+        let _ = api.stream_catalog(&stream_req, |event| {
+            if !sent {
+                let points = match event {
+                    CatalogStreamEvent::Snapshot { projection, .. } => projection.points,
+                    CatalogStreamEvent::Delta { upserts, .. } => upserts,
+                    _ => Vec::new(),
+                };
+                if points
+                    .iter()
+                    .any(|point| (point.width, point.height) == (Some(137), Some(89)))
+                {
+                    sent = true;
+                    let _ = probed_tx.send(());
+                }
+            }
+            true
+        });
+    });
+
+    probed_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("host probed PNG dimensions within 10s");
+
+    let cache_files = || -> Vec<std::path::PathBuf> {
+        fs::read_dir(state.join("cache"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("catalog-") && name.ends_with(".json"))
+            })
+            .collect()
+    };
+    assert!(
+        cache_files().is_empty(),
+        "warm cache should not yet have been written before the 30s save interval"
+    );
+
+    let rc = unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "send SIGTERM to spatial_host");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "spatial_host ignored SIGTERM");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "expected clean exit on SIGTERM: {status}");
+    let _ = stream_thread.join();
+
+    let saved = cache_files();
+    assert_eq!(saved.len(), 1, "SIGTERM must flush one warm catalog cache");
+    let raw = fs::read_to_string(&saved[0]).unwrap();
+    assert!(raw.contains("137") && raw.contains("89"), "{raw}");
+
+    // Relaunch and confirm the first snapshot restores the flushed dimensions.
+    let (child2, url2, token2, _stderr2) = spawn_host(&state, &token_file);
+    let _child2 = ChildGuard(child2);
+    let api2 = SpatialApiClient::new(&url2).with_token(&token2);
+    let mut restored_on_first = None;
+    let _ = api2.stream_catalog(&request, |event| {
+        if let CatalogStreamEvent::Snapshot { projection, .. } = event {
+            restored_on_first = projection
+                .points
+                .iter()
+                .find_map(|point| Some((point.width?, point.height?)));
+            return false;
+        }
+        true
+    });
+    assert_eq!(
+        restored_on_first,
+        Some((137, 89)),
+        "first snapshot should carry restored dimensions"
+    );
+}

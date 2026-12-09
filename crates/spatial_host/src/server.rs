@@ -189,6 +189,12 @@ impl Host {
         }
     }
 
+    /// Stops active catalog sessions and waits for their pipelines to flush
+    /// warm caches, even while streaming HTTP handler threads hold an `Arc<Host>`.
+    pub fn shutdown(&self) {
+        self.sessions.shutdown();
+    }
+
     pub fn handle(&self, mut request: Request, listen: SocketAddr) -> std::io::Result<()> {
         let method = request.method().clone();
         let path = request

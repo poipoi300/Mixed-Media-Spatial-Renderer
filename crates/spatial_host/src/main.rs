@@ -121,7 +121,8 @@ fn main() -> Result<()> {
         .to_socket_addrs()?
         .next()
         .context("Host did not resolve to a listen address")?;
-    let server = tiny_http::Server::http(listen).map_err(|error| anyhow::anyhow!(error))?;
+    let server = Arc::new(tiny_http::Server::http(listen).map_err(|error| anyhow::anyhow!(error))?);
+    let _shutdown_hook = install_shutdown_handler(Arc::clone(&server))?;
     let listen = server
         .server_addr()
         .to_ip()
@@ -133,7 +134,182 @@ fn main() -> Result<()> {
         write_token_file(&options.state_dir.join("host.token"), &token)?;
     }
     eprintln!("Spatial host listening on http://{listen}");
-    host.serve(&server, listen);
+    Arc::clone(&host).serve(&server, listen);
+    host.shutdown();
+    Ok(())
+}
+
+#[cfg(unix)]
+mod shutdown_signal {
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    use anyhow::{Context, Result};
+
+    static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_signal(_signal: libc::c_int) {
+        let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte = [1u8];
+            // POSIX async-signal-safe non-blocking write to unblock the watcher thread.
+            let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
+        }
+    }
+
+    pub(super) struct ShutdownGuard {
+        write_fd: libc::c_int,
+        previous: [(libc::c_int, libc::sigaction); 2],
+        watcher: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            for (signal, action) in &self.previous {
+                unsafe {
+                    libc::sigaction(*signal, action, std::ptr::null_mut());
+                }
+            }
+            WAKE_WRITE_FD.store(-1, Ordering::Release);
+            unsafe {
+                libc::close(self.write_fd);
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+
+    fn set_cloexec(fd: libc::c_int) -> Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error()).context("Read pipe fd flags");
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error()).context("Set FD_CLOEXEC on signal pipe");
+        }
+        Ok(())
+    }
+
+    fn set_nonblock(fd: libc::c_int) -> Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error()).context("Read pipe status flags");
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error()).context("Set O_NONBLOCK on signal pipe");
+        }
+        Ok(())
+    }
+
+    fn register(signal: libc::c_int) -> Result<libc::sigaction> {
+        let mut action: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
+        action.sa_sigaction = handle_signal as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut previous = MaybeUninit::<libc::sigaction>::uninit();
+        if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Install handler for signal {signal}"));
+        }
+        Ok(unsafe { previous.assume_init() })
+    }
+
+    pub(super) fn install(server: Arc<tiny_http::Server>) -> Result<ShutdownGuard> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error()).context("Create shutdown signal pipe");
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        if let Err(error) = set_cloexec(read_fd)
+            .and_then(|()| set_cloexec(write_fd))
+            .and_then(|()| set_nonblock(write_fd))
+        {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(error);
+        }
+        WAKE_WRITE_FD.store(write_fd, Ordering::Release);
+        let prev_term = match register(libc::SIGTERM) {
+            Ok(previous) => previous,
+            Err(error) => {
+                WAKE_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(error);
+            }
+        };
+        let prev_int = match register(libc::SIGINT) {
+            Ok(previous) => previous,
+            Err(error) => {
+                unsafe {
+                    libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
+                }
+                WAKE_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(error);
+            }
+        };
+        let watcher = thread::Builder::new()
+            .name("spatial-host-signal".into())
+            .spawn(move || {
+                let mut byte = [0u8];
+                loop {
+                    let read = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+                    if read < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                unsafe {
+                    libc::close(read_fd);
+                }
+                server.unblock();
+            });
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
+                    libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
+                }
+                WAKE_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(error).context("Spawn shutdown signal watcher");
+            }
+        };
+        Ok(ShutdownGuard {
+            write_fd,
+            previous: [(libc::SIGTERM, prev_term), (libc::SIGINT, prev_int)],
+            watcher: Some(watcher),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn install_shutdown_handler(
+    server: Arc<tiny_http::Server>,
+) -> Result<shutdown_signal::ShutdownGuard> {
+    shutdown_signal::install(server)
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_handler(_server: Arc<tiny_http::Server>) -> Result<()> {
     Ok(())
 }
 

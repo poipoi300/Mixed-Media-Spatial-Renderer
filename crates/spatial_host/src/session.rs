@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -43,6 +44,7 @@ struct Manager {
     cache: PathBuf,
     identities: Identities,
     scheduler: Scheduler,
+    shutting_down: AtomicBool,
     sessions: Mutex<BTreeMap<String, SessionHandle>>,
 }
 
@@ -63,21 +65,32 @@ enum Command {
     Stop,
 }
 
-impl Drop for Manager {
-    fn drop(&mut self) {
-        if let Ok(sessions) = self.sessions.get_mut() {
-            for session in sessions.values() {
-                let _ = session.tx.send(Command::Stop);
-            }
-            for session in sessions.values() {
-                if let Some(worker) = session.worker.lock().unwrap().take() {
-                    // A worker can temporarily hold the final manager reference during cleanup.
-                    if worker.thread().id() != thread::current().id() {
-                        let _ = worker.join();
-                    }
+impl Manager {
+    fn shutdown(&self) {
+        let handles: Vec<SessionHandle> = {
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return;
+            };
+            self.shutting_down.store(true, Ordering::Release);
+            std::mem::take(&mut *sessions).into_values().collect()
+        };
+        for session in &handles {
+            let _ = session.tx.send(Command::Stop);
+        }
+        for session in handles {
+            if let Some(worker) = session.worker.lock().unwrap().take() {
+                // A worker can temporarily hold the final manager reference during cleanup.
+                if worker.thread().id() != thread::current().id() {
+                    let _ = worker.join();
                 }
             }
         }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -232,9 +245,16 @@ impl Sessions {
                 cache,
                 identities: Identities::default(),
                 scheduler,
+                shutting_down: AtomicBool::new(false),
                 sessions: Mutex::new(BTreeMap::new()),
             }),
         }
+    }
+
+    /// Stops and joins every active session worker so each pipeline flushes its
+    /// warm catalog cache before the host exits.
+    pub fn shutdown(&self) {
+        self.manager.shutdown();
     }
 
     fn handle(&self, id: &str) -> Result<SessionHandle> {
@@ -297,6 +317,9 @@ impl Sessions {
             .sessions
             .lock()
             .map_err(|_| anyhow!("Session registry unavailable"))?;
+        if self.manager.shutting_down.load(Ordering::Acquire) {
+            bail!("Spatial host is shutting down");
+        }
         if sessions.len() >= MAX_SESSIONS {
             bail!("All catalog sessions are in use");
         }
