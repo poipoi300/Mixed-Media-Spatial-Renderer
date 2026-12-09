@@ -52,6 +52,7 @@ struct Manager {
 struct SessionHandle {
     tx: Sender<Command>,
     session: u64,
+    finite: bool,
     lookup: Arc<RwLock<LookupIndex>>,
     worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
@@ -310,7 +311,8 @@ impl Sessions {
         Ok(())
     }
 
-    fn start(&self, request: ProjectionRequest, startup: Startup) -> Result<()> {
+    fn start(&self, request: ProjectionRequest, startup: Startup) -> Result<SessionHandle> {
+        let finite = matches!(startup, Startup::Finite { .. });
         let id = crate::token()?;
         let mut sessions = self
             .manager
@@ -320,17 +322,18 @@ impl Sessions {
         if self.manager.shutting_down.load(Ordering::Acquire) {
             bail!("Spatial host is shutting down");
         }
-        if sessions.len() >= MAX_SESSIONS {
+        if !finite && sessions.values().filter(|handle| !handle.finite).count() >= MAX_SESSIONS {
             bail!("All catalog sessions are in use");
         }
-        let handle = self.start_handle(id.clone(), request, startup)?;
-        sessions.insert(id, handle);
-        Ok(())
+        let handle = self.start_handle(id.clone(), finite, request, startup)?;
+        sessions.insert(id, handle.clone());
+        Ok(handle)
     }
 
     fn start_handle(
         &self,
         id: String,
+        finite: bool,
         request: ProjectionRequest,
         startup: Startup,
     ) -> Result<SessionHandle> {
@@ -365,6 +368,7 @@ impl Sessions {
         Ok(SessionHandle {
             tx,
             session,
+            finite,
             lookup,
             worker: Arc::new(Mutex::new(Some(worker))),
         })
@@ -384,8 +388,7 @@ impl Sessions {
         }
         let deadline = Instant::now() + PROJECTION_DEADLINE;
         let (tx, rx) = mpsc::channel();
-        let handle =
-            self.start_handle(crate::token()?, request, Startup::Finite { tx, deadline })?;
+        let handle = self.start(request, Startup::Finite { tx, deadline })?;
         let mut last = None;
         while let Ok((scene, complete)) =
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -417,6 +420,7 @@ impl Sessions {
             .map(|sessions| {
                 sessions
                     .iter()
+                    .filter(|(_, handle)| !handle.finite)
                     .map(|(id, handle)| (id.clone(), handle.clone()))
                     .collect()
             })
@@ -1500,6 +1504,7 @@ mod tests {
                 SessionHandle {
                     tx,
                     session: 0,
+                    finite: false,
                     lookup: Arc::new(RwLock::new(index)),
                     worker: Arc::default(),
                 },

@@ -3054,19 +3054,41 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
     let image = media.join("short-session.png");
     fs::write(&image, &png).unwrap();
 
-    let spawn_host = |state: &Path, token_file: &Path| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_spatial_host"))
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let spawn_host = |state: &Path, token_file: &Path, plugins: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spatial_host"));
+        command
             .args(["--host", "127.0.0.1", "--port", "0", "--state-dir"])
             .arg(state)
             .arg("--write-token-file")
-            .arg(token_file)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        stderr.read_line(&mut line).unwrap();
+            .arg(token_file);
+        if let Some(plugins) = plugins {
+            command.arg("--plugins-dir").arg(plugins);
+        }
+        let mut child = ChildGuard(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+        let (banner_tx, banner_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let _ = stderr.read_line(&mut line);
+            let _ = banner_tx.send((line, stderr));
+        });
+        let (line, stderr) = banner_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("spatial_host printed listening banner within 10s");
         let url = line
             .trim()
             .strip_prefix("Spatial host listening on ")
@@ -3076,16 +3098,7 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
         (child, url, token, stderr)
     };
 
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let (child, url, token, _stderr) = spawn_host(&state, &token_file);
-    let mut child = ChildGuard(child);
+    let (mut child, url, token, _stderr) = spawn_host(&state, &token_file, None);
     let request = ProjectionRequest::new(100)
         .with_roots(vec![media.to_string_lossy().into_owned()])
         .with_client_capabilities(vec![CAPABILITY_PANEL_V2.to_owned()]);
@@ -3160,8 +3173,7 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
     assert!(raw.contains("137") && raw.contains("89"), "{raw}");
 
     // Relaunch and confirm the first snapshot restores the flushed dimensions.
-    let (child2, url2, token2, _stderr2) = spawn_host(&state, &token_file);
-    let _child2 = ChildGuard(child2);
+    let (_child2, url2, token2, _stderr2) = spawn_host(&state, &token_file, None);
     let api2 = SpatialApiClient::new(&url2).with_token(&token2);
     let mut restored_on_first = None;
     let _ = api2.stream_catalog(&request, |event| {
@@ -3178,5 +3190,103 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
         restored_on_first,
         Some((137, 89)),
         "first snapshot should carry restored dimensions"
+    );
+
+    // Also verify an in-flight finite POST /projection worker flushes on SIGTERM.
+    let finite_state = scratch.path().join("finite-state");
+    let finite_token_file = scratch.path().join("finite.token");
+    let plugins = scratch.path().join("plugins");
+    fs::create_dir_all(plugins.join("slow")).unwrap();
+    fs::write(
+        plugins.join("slow/spatial-plugin.toml"),
+        r#"schema_version = 1
+id = "slow"
+version = "1.0.0"
+host_api = "^1"
+runtime = "luau"
+entry = "init.luau"
+[[enrichers]]
+id = "hold"
+requires_facets = ["std.width", "std.height"]
+provides = ["slow.tag"]
+[[enrichers.accepts]]
+role = "primary"
+mime = ["image/png"]
+access = ["file_path"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugins.join("slow/init.luau"),
+        r#"local spatial = require("spatial")
+return spatial.enricher {
+    enrich = function(batch)
+        host.log("info", "enrich-started:" .. tostring(batch.items[1].facets["std.width"]))
+        while true do end
+    end,
+}
+"#,
+    )
+    .unwrap();
+    let (mut finite_child, finite_url, finite_token, _finite_stderr) =
+        spawn_host(&finite_state, &finite_token_file, Some(&plugins));
+    let poll_url = format!("{finite_url}/plugins/builtin%3Aslow/logs");
+    let poll_token = finite_token.clone();
+    let finite_req = request.clone();
+    let projection_thread = thread::spawn(move || {
+        let api = SpatialApiClient::new(&finite_url).with_token(&finite_token);
+        let _ = api.projection(&finite_req);
+    });
+    // `enrich.batch` starts only after `core.probe` has recorded image dimensions.
+    let http = Client::builder().no_proxy().build().unwrap();
+    let enrich_deadline = Instant::now() + Duration::from_secs(10);
+    let matched_log = loop {
+        let body = http
+            .get(&poll_url)
+            .header(spatial_api::AUTH_TOKEN_HEADER, &poll_token)
+            .send()
+            .and_then(|response| response.text())
+            .unwrap_or_default();
+        if body.contains("enrich-started:137") {
+            break body;
+        }
+        assert!(
+            Instant::now() < enrich_deadline,
+            "finite /projection worker never entered enrich.batch: {body}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let rc = unsafe { libc::kill(finite_child.0.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "send SIGTERM to spatial_host during /projection");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = finite_child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "spatial_host hung on SIGTERM");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "expected clean exit on SIGTERM: {status}");
+    let _ = projection_thread.join();
+    let finite_saved: Vec<_> = fs::read_dir(finite_state.join("cache"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("catalog-") && name.ends_with(".json"))
+        })
+        .collect();
+    assert_eq!(
+        finite_saved.len(),
+        1,
+        "SIGTERM must flush warm cache for active finite /projection workers"
+    );
+    let raw = fs::read_to_string(&finite_saved[0]).unwrap();
+    assert!(
+        raw.contains("137") && raw.contains("89"),
+        "logs={matched_log}\nraw={raw}"
     );
 }

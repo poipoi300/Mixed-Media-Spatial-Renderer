@@ -151,12 +151,33 @@ mod shutdown_signal {
 
     static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno_location()
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__error()
+    }
+
     extern "C" fn handle_signal(_signal: libc::c_int) {
+        let saved_errno = unsafe { *errno_ptr() };
         let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
         if fd >= 0 {
             let byte = [1u8];
             // POSIX async-signal-safe non-blocking write to unblock the watcher thread.
             let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
+        }
+        unsafe {
+            *errno_ptr() = saved_errno;
         }
     }
 
@@ -174,12 +195,13 @@ mod shutdown_signal {
                 }
             }
             WAKE_WRITE_FD.store(-1, Ordering::Release);
-            unsafe {
-                libc::close(self.write_fd);
-            }
+            let byte = [1u8];
+            let _ = unsafe { libc::write(self.write_fd, byte.as_ptr().cast(), byte.len()) };
             if let Some(watcher) = self.watcher.take() {
                 let _ = watcher.join();
             }
+            // Keep both FD_CLOEXEC pipe ends open until process exit so an
+            // in-flight signal handler cannot write to EPIPE or a reused fd.
         }
     }
 
@@ -236,7 +258,16 @@ mod shutdown_signal {
             }
             return Err(error);
         }
-        WAKE_WRITE_FD.store(write_fd, Ordering::Release);
+        if WAKE_WRITE_FD
+            .compare_exchange(-1, write_fd, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            anyhow::bail!("Shutdown signal handler already installed");
+        }
         let prev_term = match register(libc::SIGTERM) {
             Ok(previous) => previous,
             Err(error) => {
@@ -255,10 +286,6 @@ mod shutdown_signal {
                     libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
                 }
                 WAKE_WRITE_FD.store(-1, Ordering::Release);
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
-                }
                 return Err(error);
             }
         };
@@ -273,9 +300,7 @@ mod shutdown_signal {
                     }
                     break;
                 }
-                unsafe {
-                    libc::close(read_fd);
-                }
+                // Intentionally leave `read_fd` open until process exit (see ShutdownGuard::drop).
                 server.unblock();
             });
         let watcher = match watcher {
@@ -286,10 +311,6 @@ mod shutdown_signal {
                     libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
                 }
                 WAKE_WRITE_FD.store(-1, Ordering::Release);
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
-                }
                 return Err(error).context("Spawn shutdown signal watcher");
             }
         };
