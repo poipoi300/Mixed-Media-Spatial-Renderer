@@ -50,6 +50,8 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const BATCH_SIZE: usize = 16;
 const IMAGE_PROBE_BATCH: usize = 32;
 const MAX_PAGE: usize = 100_000;
+/// Items per layout slice when a first page reads every placed item.
+const LAYOUT_SLICE: usize = 4096;
 const DIMENSIONS_AXES: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
 pub struct Pipeline {
@@ -71,13 +73,15 @@ pub struct Pipeline {
     lookup_rev: u64,
     layouts_rev: u64,
     scene_cache: RefCell<Option<(String, Arc<Scene>)>>,
-    viewport: Option<[f32; 3]>,
-    pinned: Option<u64>,
-    positions: RefCell<BTreeMap<u64, [f32; 3]>>,
-    page: RefCell<ResidentPage>,
-    page_rev: u64,
+    camera: Option<Camera>,
     camera_requests: u64,
     camera_planned: BTreeMap<(String, Enricher), u64>,
+    /// Coordinate frame of the last built scene.
+    scene_frame: RefCell<String>,
+    positions: RefCell<BTreeMap<u64, [f32; 3]>>,
+    positions_rev: std::cell::Cell<u64>,
+    page: RefCell<ResidentPage>,
+    page_rev: u64,
     session: u64,
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
@@ -96,7 +100,7 @@ pub struct Pipeline {
     probes: Vec<Probe>,
     probe_media: VecDeque<u64>,
     probe_done: u64,
-    probe_order: Option<(u64, [f32; 3])>,
+    probe_order: Option<(u64, u64, [f32; 3])>,
     probed: BTreeMap<u64, u64>,
     unapproved_probes: BTreeSet<u64>,
     sources: BTreeMap<SourceKey, SourceWork>,
@@ -130,12 +134,22 @@ pub struct Pipeline {
 
 pub(crate) type SourceKey = (String, String, usize);
 
+/// A camera report, valid only in the coordinate frame it was made in.
+struct Camera {
+    frame: String,
+    position: [f32; 3],
+    /// The resident item the viewer is nearest to.
+    pinned: Option<u64>,
+    /// Pending around-camera request, as a `camera_requests` generation.
+    request: Option<u64>,
+}
+
 /// The items kept on a capped first page while the camera moves, and the
 /// placed candidates they were chosen from.
 #[derive(Default)]
 struct ResidentPage {
-    /// Layout and sources the residents belong to; a new scope starts over.
-    scope: String,
+    /// Coordinate frame the residents belong to; a new frame starts over.
+    frame: String,
     ids: BTreeSet<u64>,
     candidates: Vec<(u64, [f32; 3])>,
     capacity: usize,
@@ -223,6 +237,71 @@ struct LayoutWork {
     submit: Option<Submit>,
     permit: Option<Permit>,
     cache_key: String,
+    slices: Option<LayoutSlices>,
+}
+
+/// A first-page layout read in bounded slices, so every placed item can be
+/// paged in and no single response approaches the frame size limit.
+struct LayoutSlices {
+    plugin_id: String,
+    /// Parameters of the next slice; only the first carries `activated`.
+    params: LayoutProjectParams,
+    attachments: Attachments,
+    merged: Option<LayoutProjectResult>,
+    seen: BTreeSet<u64>,
+    restarted: bool,
+}
+
+impl LayoutSlices {
+    /// Takes the reply to `params` and returns the whole layout when the
+    /// slices end, or `None` after advancing `params` to the next slice.
+    ///
+    /// A short slice, or one without new items (a layout that ignores
+    /// `offset`), ends the read. Synthetic points count toward a slice, as
+    /// layouts that emit them do when they slice by `offset`.
+    fn accept(&mut self, result: LayoutProjectResult) -> Result<Option<LayoutProjectResult>> {
+        if result.error.is_some() {
+            return Ok(Some(result));
+        }
+        if self
+            .merged
+            .as_ref()
+            .is_some_and(|merged| merged.frame_id != result.frame_id)
+        {
+            // Slices of different frames cannot be combined; read the new one.
+            if self.restarted {
+                anyhow::bail!("The layout changed while it was being read");
+            }
+            self.restarted = true;
+            self.merged = None;
+            self.seen.clear();
+            self.params.offset = 0;
+            return Ok(None);
+        }
+        let returned = result.points.len() + result.synthetic_points.len();
+        if !self.merge(result) || returned < self.params.limit {
+            return Ok(self.merged.take());
+        }
+        self.params.offset += returned;
+        Ok(None)
+    }
+
+    /// Merges `slice` and reports whether it placed any new item.
+    fn merge(&mut self, mut slice: LayoutProjectResult) -> bool {
+        slice.points.retain(|point| self.seen.insert(point.item_id));
+        let added = !slice.points.is_empty();
+        let Some(merged) = &mut self.merged else {
+            self.merged = Some(slice);
+            return added;
+        };
+        merged.points.append(&mut slice.points);
+        merged.unmapped_reasons.extend(slice.unmapped_reasons);
+        merged.excluded_ids.extend(slice.excluded_ids);
+        if let (Some(scores), Some(slice)) = (&mut merged.scores, slice.scores) {
+            scores.values.extend(slice.values);
+        }
+        added
+    }
 }
 
 struct CachedLayout {
@@ -269,6 +348,9 @@ pub struct Scene {
     pub submit_seq: u64,
     pub roots: Vec<String>,
     pub complete: bool,
+    /// Identity of the coordinate frame: axis labels, paging, view key and
+    /// roots. Camera reports are valid only within one frame.
+    pub coordinate_frame: String,
 }
 
 impl Pipeline {
@@ -318,13 +400,14 @@ impl Pipeline {
             lookup_rev: 0,
             layouts_rev: 0,
             scene_cache: RefCell::default(),
-            viewport: None,
-            pinned: None,
-            positions: RefCell::default(),
-            page: RefCell::default(),
-            page_rev: 0,
+            camera: None,
             camera_requests: 0,
             camera_planned: BTreeMap::new(),
+            scene_frame: RefCell::default(),
+            positions: RefCell::default(),
+            positions_rev: std::cell::Cell::default(),
+            page: RefCell::default(),
+            page_rev: 0,
             session,
             entries: Vec::new(),
             source_specs: BTreeMap::new(),
@@ -1453,50 +1536,69 @@ impl Pipeline {
         }
     }
 
-    /// Applies a camera report in the published coordinate frame.
+    /// Applies a camera report made in the published coordinate `frame`.
     ///
     /// The camera ranks probe and enrichment work and, on a capped first page,
     /// chooses which placed items are resident; a resident `nearest_key` is
-    /// never evicted.
-    /// `around_camera` re-ranks queued work right away and lets enrichment
-    /// plan around the camera before split retries.
+    /// never evicted. `around_camera` re-ranks queued work right away and asks
+    /// each enricher to plan around the camera once. A report from an older
+    /// frame, or a frame change, discards the camera and its pending request.
     pub(crate) fn viewport(
         &mut self,
+        frame: Option<String>,
         position: [f32; 3],
         nearest_key: Option<&str>,
         around_camera: bool,
     ) {
-        self.viewport = position
-            .iter()
-            .all(|value| value.is_finite())
-            .then_some(position);
-        self.pinned = nearest_key
+        let previous = self.camera.take();
+        let Some(frame) = frame.filter(|_| position.iter().all(|value| value.is_finite())) else {
+            return;
+        };
+        let pinned = nearest_key
             .and_then(|key| ItemKey::parse(key).ok())
             .and_then(|key| self.catalog.by_key(&key))
             .map(|item| item.id);
-        if around_camera {
+        let request = if around_camera {
             self.probe_order = None;
             self.camera_requests += 1;
-        }
+            Some(self.camera_requests)
+        } else {
+            previous
+                .filter(|previous| previous.frame == frame)
+                .and_then(|previous| previous.request)
+        };
+        self.camera = Some(Camera {
+            frame,
+            position,
+            pinned,
+            request,
+        });
         let page = self.page.borrow();
         let changed = self
-            .viewport
+            .current_camera()
             .filter(|_| page.candidates.len() > page.capacity)
-            .is_some_and(|viewport| page.select(viewport, self.pinned) != page.ids);
+            .is_some_and(|camera| page.select(camera.position, camera.pinned) != page.ids);
         drop(page);
         if changed {
             self.page_rev += 1;
         }
     }
 
+    /// The camera, when it was reported in the frame of the last built scene.
+    fn current_camera(&self) -> Option<&Camera> {
+        self.camera
+            .as_ref()
+            .filter(|camera| camera.frame == *self.scene_frame.borrow())
+    }
+
     fn distance_to_view(&self, id: u64) -> u32 {
-        let Some(viewport) = self.viewport else {
+        let Some(camera) = self.current_camera() else {
             return 0;
         };
         let Some(point) = self.positions.borrow().get(&id).copied() else {
             return u32::MAX;
         };
-        (squared_distance(point, viewport) * 1024.0) as u32
+        (squared_distance(point, camera.position) * 1024.0) as u32
     }
 
     fn poll_probe(&mut self) {
@@ -1521,9 +1623,13 @@ impl Pipeline {
         if self.scheduler.stopped(self.session, "core:probe") {
             return;
         }
-        let order = self
-            .viewport
-            .map(|position| (self.catalog.source_revision, position));
+        let order = self.current_camera().map(|camera| {
+            (
+                self.catalog.source_revision,
+                self.positions_rev.get(),
+                camera.position,
+            )
+        });
         if order.is_some() && self.probe_order != order {
             self.probe_order = order;
             let mut queue = std::mem::take(&mut self.catalog.dirty_probes);
@@ -2153,9 +2259,9 @@ impl Pipeline {
             &self.values,
             submit.map(|submit| submit.activated.as_str()),
         );
-        // A first page asks for every placed item so the camera can page them.
-        let limit = if self.request.offset == 0 {
-            item_ids.len().min(MAX_PAGE).max(self.page_limit())
+        let first_page = self.request.offset == 0;
+        let limit = if first_page {
+            LAYOUT_SLICE
         } else {
             self.page_limit()
         };
@@ -2174,6 +2280,17 @@ impl Pipeline {
             place_score_channel,
         };
         let plugin_id = plugin.id.to_string();
+        let slices = first_page.then(|| LayoutSlices {
+            plugin_id: plugin_id.clone(),
+            params: LayoutProjectParams {
+                activated: None,
+                ..params.clone()
+            },
+            attachments: attachments.clone(),
+            merged: None,
+            seen: BTreeSet::new(),
+            restarted: false,
+        });
         let lane = if submit.is_some() {
             Lane::Interactive
         } else {
@@ -2229,6 +2346,7 @@ impl Pipeline {
                     submit,
                     permit: Some(permit),
                     cache_key,
+                    slices,
                 })
             }
             Err(error) => self.fail_layout(id, signature, submit, error.to_string(), false),
@@ -2240,7 +2358,17 @@ impl Pipeline {
             return;
         };
         match pending.call.try_result::<LayoutProjectResult>() {
-            Some(Ok(result)) => self.handle_layout_result(pending, result),
+            Some(Ok(result)) => match self.next_layout_slice(&mut pending, result) {
+                Ok(Some(result)) => self.handle_layout_result(pending, result),
+                Ok(None) => self.pending_layout = Some(pending),
+                Err(error) => self.fail_layout(
+                    pending.id,
+                    pending.signature,
+                    pending.submit,
+                    error.to_string(),
+                    false,
+                ),
+            },
             Some(Err(error)) => self.fail_layout(
                 pending.id,
                 pending.signature,
@@ -2250,6 +2378,32 @@ impl Pipeline {
             ),
             None => self.pending_layout = Some(pending),
         }
+    }
+
+    /// Merges a first-page slice and requests the next one, returning the
+    /// whole layout once the slices end.
+    fn next_layout_slice(
+        &self,
+        pending: &mut LayoutWork,
+        result: LayoutProjectResult,
+    ) -> Result<Option<LayoutProjectResult>> {
+        let Some(slices) = pending.slices.as_mut() else {
+            return Ok(Some(result));
+        };
+        if let Some(result) = slices.accept(result)? {
+            return Ok(Some(result));
+        }
+        pending.call = self.supervisor.call_with(
+            &slices.plugin_id,
+            LAYOUT_PROJECT,
+            &slices.params,
+            CallOptions {
+                timeout: JOB_TIMEOUT,
+                attachments: slices.attachments.clone(),
+                grants: Vec::new(),
+            },
+        )?;
+        Ok(None)
     }
 
     fn fail_layout(
@@ -2611,8 +2765,12 @@ impl Pipeline {
             }
         }
         let planning_rev = (self.catalog.revision, self.probe_done);
-        let around_camera = self.camera_requests != 0
-            && self.camera_planned.get(&key) != Some(&self.camera_requests);
+        // An around-camera request this enricher has not served yet.
+        let camera_request = self
+            .current_camera()
+            .and_then(|camera| camera.request)
+            .filter(|request| self.camera_planned.get(&key) != Some(request));
+        let around_camera = camera_request.is_some();
         if submit.is_none()
             && !run_now
             && !around_camera
@@ -2628,30 +2786,76 @@ impl Pipeline {
         {
             return;
         }
-        if around_camera {
-            self.camera_planned
-                .insert(key.clone(), self.camera_requests);
-        }
-        // Split retries wait while the camera asks for nearby work first.
-        let retry_batch = self
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let splits = self
             .retry_batches
             .get(&key)
-            .and_then(VecDeque::front)
-            .filter(|_| !around_camera);
-        let mut ids = retry_batch
-            .cloned()
-            .unwrap_or_else(|| self.catalog.items().map(|item| item.id).collect());
-        let retrying_split = retry_batch.is_some();
-        if self.viewport.is_some() {
-            ids.sort_by_cached_key(|id| self.distance_to_view(*id));
-        }
+            .filter(|splits| !splits.is_empty());
+        let ranked = |mut ids: Vec<u64>| {
+            if self.current_camera().is_some() {
+                ids.sort_by_cached_key(|id| self.distance_to_view(*id));
+            }
+            ids
+        };
+        // Split retry batches keep their boundaries so a crashing item is
+        // still isolated. A camera request ranks each intact split batch by
+        // its nearest item against the nearest fresh item that needs work.
+        let (retry_index, ids) = match splits {
+            Some(splits) if around_camera => {
+                let split: BTreeSet<_> = splits.iter().flatten().copied().collect();
+                let fresh = ranked(
+                    self.catalog
+                        .items()
+                        .map(|item| item.id)
+                        .filter(|id| !split.contains(id))
+                        .collect(),
+                );
+                let needs_work = |id: &&u64| {
+                    let Some(item) = self.catalog.item(**id) else {
+                        return false;
+                    };
+                    !(probing
+                        && item.primary_file().is_some()
+                        && self.probed.get(id) != Some(&item.primary_rev))
+                        && self
+                            .pending_retry
+                            .get(&(key.0.clone(), enricher.clone(), **id))
+                            .is_none_or(|retry| now >= retry.due)
+                        && !item.has_generation(
+                            &enricher,
+                            &input_gens(plugin, decl, &enricher, item, &controls).0,
+                        )
+                };
+                let nearest_fresh = fresh
+                    .iter()
+                    .find(needs_work)
+                    .map(|id| self.distance_to_view(*id));
+                let nearest_split = splits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, batch)| {
+                        let nearest = batch.iter().map(|id| self.distance_to_view(*id)).min()?;
+                        Some((nearest, index))
+                    })
+                    .min()
+                    .filter(|(nearest, _)| nearest_fresh.is_none_or(|fresh| *nearest <= fresh));
+                match nearest_split {
+                    Some((_, index)) => (Some(index), ranked(splits[index].clone())),
+                    None => (None, fresh),
+                }
+            }
+            Some(splits) => (Some(0), ranked(splits[0].clone())),
+            None => (
+                None,
+                ranked(self.catalog.items().map(|item| item.id).collect()),
+            ),
+        };
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
         let mut batch = Vec::new();
         let mut fetches = Vec::new();
         let mut unavailable = Vec::new();
         let mut retry_due = None;
-        let probing = !self.scheduler.stopped(self.session, "core:probe");
         for id in ids {
             if batch.len() >= BATCH_SIZE {
                 break;
@@ -2778,11 +2982,15 @@ impl Pipeline {
             && !run_now
             && self.announced.contains(&announcement)
         {
-            if retrying_split {
+            if let Some(index) = retry_index {
                 self.retry_batches
                     .get_mut(&key)
-                    .and_then(VecDeque::pop_front);
+                    .and_then(|splits| splits.remove(index));
                 return;
+            }
+            // Nothing near the camera, or anywhere else, needs this enricher.
+            if let Some(request) = camera_request {
+                self.camera_planned.insert(key.clone(), request);
             }
             self.enrich_idle.insert(
                 key,
@@ -2805,10 +3013,10 @@ impl Pipeline {
         else {
             return;
         };
-        if retrying_split {
+        if let Some(index) = retry_index {
             self.retry_batches
                 .get_mut(&key)
-                .and_then(VecDeque::pop_front);
+                .and_then(|splits| splits.remove(index));
         }
         let (settled, total) = enricher_progress(&self.catalog, plugin, decl, &enricher, &controls);
         self.scheduler
@@ -2842,6 +3050,9 @@ impl Pipeline {
         ) {
             Ok(call) => {
                 self.announced.insert(announcement);
+                if let Some(request) = camera_request {
+                    self.camera_planned.insert(key.clone(), request);
+                }
                 let submit = submit_index.and_then(|index| self.submits.remove(index));
                 self.enrichment.insert(
                     key,
@@ -3220,7 +3431,11 @@ impl Pipeline {
                 .iter()
                 .map(|point| (point.image_id as u64, point.position)),
         );
-        *self.positions.borrow_mut() = positions;
+        if *self.positions.borrow() != positions {
+            *self.positions.borrow_mut() = positions;
+            self.positions_rev.set(self.positions_rev.get() + 1);
+        }
+        self.scene_frame.replace(scene.coordinate_frame.clone());
         *self.scene_cache.borrow_mut() = Some((key, scene.clone()));
         Ok(scene)
     }
@@ -3302,6 +3517,58 @@ impl Pipeline {
             point
         };
         let layout_places = layout_scores.is_some_and(|scores| scores.places);
+        let panel = self.panel(&active, frame, score_policy)?;
+        let view_values = panel
+            .typed
+            .walk()
+            .into_iter()
+            .filter_map(|(widget, _)| {
+                let id = widget.id();
+                let include = widget.own_persist() == ControlPersist::View
+                    || (widget.own_persist() == ControlPersist::Auto
+                        && active
+                            .split_once("::")
+                            .is_some_and(|(alias, _)| id.starts_with(&format!("{alias}::"))));
+                include
+                    .then(|| {
+                        self.values
+                            .get(id)
+                            .cloned()
+                            .or_else(|| widget.value())
+                            .map(|value| (id.into(), value))
+                    })
+                    .flatten()
+            })
+            .collect();
+        let mut axis_labels = frame.axis_labels.clone();
+        let mut axis_pole_labels = frame.axis_pole_labels.clone();
+        if score_policy == ScoreAxisPolicy::ZOverride && !layout_places {
+            if let Some(channel) = &bindings.place {
+                axis_labels[2] = Some(channel.clone());
+                if let Some(labels) = &mut axis_pole_labels {
+                    labels[2] = None;
+                }
+            }
+        }
+        let view_key = ViewKeyInput {
+            sources: self.entries.clone(),
+            layout_id: active.clone(),
+            view_values,
+        };
+        let roots: Vec<String> = self
+            .catalog
+            .roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let coordinate_frame = signature(&(
+            &axis_labels,
+            &axis_pole_labels,
+            limit,
+            offset,
+            &view_key,
+            &roots,
+        ));
         let mut positions = frame.points.iter().filter(|position| {
             position.position.iter().all(|value| value.is_finite())
                 && !layout_excludes(&position.item_id)
@@ -3333,10 +3600,9 @@ impl Pipeline {
             })
         } else {
             let candidates = placed_items(positions.collect());
-            let scope = signature(&(&active, &self.entries, &self.catalog.roots));
-            if page.scope != scope {
+            if page.frame != coordinate_frame {
                 *page = ResidentPage {
-                    scope,
+                    frame: coordinate_frame.clone(),
                     ..ResidentPage::default()
                 };
             }
@@ -3345,8 +3611,12 @@ impl Pipeline {
                 .iter()
                 .map(|(_, position)| (position.item_id, position.position))
                 .collect();
-            page.ids = match self.viewport.filter(|_| candidates.len() > available) {
-                Some(viewport) => page.select(viewport, self.pinned),
+            let camera = self
+                .camera
+                .as_ref()
+                .filter(|camera| camera.frame == coordinate_frame && candidates.len() > available);
+            page.ids = match camera {
+                Some(camera) => page.select(camera.position, camera.pinned),
                 None => page
                     .candidates
                     .iter()
@@ -3411,39 +3681,6 @@ impl Pipeline {
             );
         }
         points.extend(synthetic);
-        let panel = self.panel(&active, frame, score_policy)?;
-        let view_values = panel
-            .typed
-            .walk()
-            .into_iter()
-            .filter_map(|(widget, _)| {
-                let id = widget.id();
-                let include = widget.own_persist() == ControlPersist::View
-                    || (widget.own_persist() == ControlPersist::Auto
-                        && active
-                            .split_once("::")
-                            .is_some_and(|(alias, _)| id.starts_with(&format!("{alias}::"))));
-                include
-                    .then(|| {
-                        self.values
-                            .get(id)
-                            .cloned()
-                            .or_else(|| widget.value())
-                            .map(|value| (id.into(), value))
-                    })
-                    .flatten()
-            })
-            .collect();
-        let mut axis_labels = frame.axis_labels.clone();
-        let mut axis_pole_labels = frame.axis_pole_labels.clone();
-        if score_policy == ScoreAxisPolicy::ZOverride && !layout_places {
-            if let Some(channel) = &bindings.place {
-                axis_labels[2] = Some(channel.clone());
-                if let Some(labels) = &mut axis_pole_labels {
-                    labels[2] = None;
-                }
-            }
-        }
         Ok(Scene {
             complete: self.initial_load_settled(),
             frame: format!("{active}:{}", frame.frame_id),
@@ -3460,18 +3697,10 @@ impl Pipeline {
                 points,
             },
             panel,
-            view_key: ViewKeyInput {
-                sources: self.entries.clone(),
-                layout_id: active,
-                view_values,
-            },
+            view_key,
             submit_seq: self.published_submit(),
-            roots: self
-                .catalog
-                .roots
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
+            roots,
+            coordinate_frame,
         })
     }
 
@@ -3822,21 +4051,56 @@ mod tests {
         pipeline.finish_probe(probe, result);
     }
 
-    #[test]
-    fn camera_requests_probe_off_page_items_nearest_the_camera_first() {
-        let scratch = tempfile::tempdir().unwrap();
-        let media = scratch.path().join("media");
-        std::fs::create_dir(&media).unwrap();
-        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
-        let mut pipeline = Pipeline::new(
+    const FIXTURE_LAYOUT: &str = "fixture::example";
+
+    /// A pipeline over `count` image files named in grid order, bundled with a
+    /// fixture plugin that declares a layout and an enricher.
+    fn camera_fixture(
+        scratch: &Path,
+        count: usize,
+        limit: usize,
+        controls: ControlValues,
+        workers: usize,
+    ) -> (Pipeline, Vec<u64>) {
+        let media = scratch.join("media");
+        let bundled = scratch.join("plugins");
+        std::fs::create_dir_all(bundled.join("fixture")).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(
+            bundled.join("fixture").join("spatial-plugin.toml"),
+            r#"
+schema_version = 1
+id = "fixture"
+version = "1.0.0"
+host_api = "^1"
+runtime = "rust"
+entry = "fixture"
+
+[[layouts]]
+id = "example"
+label = "Example"
+
+[[enrichers]]
+id = "near"
+[[enrichers.accepts]]
+mime = ["image/*"]
+role = "primary"
+"#,
+        )
+        .unwrap();
+        let supervisor = Supervisor::start(&scratch.join("state"), Some(&bundled), &[]).unwrap();
+        let mut pipeline = Pipeline::with_scheduler(
             supervisor,
             1,
-            scratch.path().join("cache"),
-            ProjectionRequest::new(4).with_roots(vec![media.to_string_lossy().into_owned()]),
+            scratch.join("cache"),
+            ProjectionRequest::new(limit)
+                .with_roots(vec![media.to_string_lossy().into_owned()])
+                .with_controls(controls, None),
             Identities::default(),
+            Scheduler::new(workers),
         );
         let origin = pipeline.source_specs.values().next().unwrap().0.clone();
-        let ids: Vec<_> = (0..40)
+        let ids = (0..count)
             .map(|index| {
                 let path = media.join(format!("{index:03}.png"));
                 std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
@@ -3846,14 +4110,86 @@ mod tests {
                 )
             })
             .collect();
+        (pipeline, ids)
+    }
+
+    /// Publishes a fixture layout that puts each item on a line at `x(index)`.
+    fn line_layout(pipeline: &mut Pipeline, ids: &[u64], x: impl Fn(usize) -> f32) {
+        let points = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| spatial_plugin_protocol::LayoutPointOutput {
+                item_id: *id,
+                position: [x(index), 0.0, 0.0],
+                group: None,
+                coordinate_labels: [None, None, None],
+                mutable_position: false,
+            })
+            .collect();
+        pipeline.layouts.insert(
+            FIXTURE_LAYOUT.into(),
+            CachedLayout {
+                catalog_id: signature(&pipeline.entries),
+                result: LayoutProjectResult {
+                    frame_id: "line".into(),
+                    points,
+                    ..Default::default()
+                },
+            },
+        );
+        pipeline.layouts_rev += 1;
+    }
+
+    fn fixture_layout() -> ControlValues {
+        ControlValues::from([(LAYOUT.into(), ControlValue::Text(FIXTURE_LAYOUT.into()))])
+    }
+
+    /// Reports the camera in the frame of the current scene.
+    fn report(pipeline: &mut Pipeline, position: [f32; 3], around_camera: bool) {
+        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+        pipeline.viewport(Some(frame), position, None, around_camera);
+    }
+
+    fn mark_probed(pipeline: &mut Pipeline, ids: &[u64]) {
+        for id in ids {
+            let rev = pipeline.catalog.item(*id).unwrap().primary_rev;
+            pipeline.probed.insert(*id, rev);
+        }
+        pipeline.catalog.dirty_probes.clear();
+    }
+
+    fn enricher_key(pipeline: &Pipeline) -> (Plugin, EnricherDecl, (String, Enricher)) {
+        let plugin = pipeline
+            .plugins
+            .values()
+            .find(|plugin| !plugin.manifest.enrichers.is_empty())
+            .unwrap()
+            .clone();
+        let decl = plugin.manifest.enrichers[0].clone();
+        let key = (plugin.id.to_string(), enricher(&plugin, &decl));
+        (plugin, decl, key)
+    }
+
+    fn dispatched(pipeline: &Pipeline, key: &(String, Enricher)) -> BTreeSet<u64> {
+        pipeline.enrichment[key].fences.keys().copied().collect()
+    }
+
+    #[test]
+    fn camera_requests_probe_off_page_items_nearest_the_camera_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, ControlValues::new(), 4);
         assert_eq!(pipeline.cached_scene().unwrap().page.points.len(), 4);
         let positions = pipeline.positions.borrow().clone();
         assert!(ids.iter().all(|id| positions.contains_key(id)));
         let camera = positions[&ids[39]];
+        report(&mut pipeline, camera, false);
         // The queue was ranked for this camera before the positions were known.
-        pipeline.viewport(camera, None, false);
-        pipeline.probe_order = Some((pipeline.catalog.source_revision, camera));
-        pipeline.viewport(camera, None, true);
+        pipeline.probe_order = Some((
+            pipeline.catalog.source_revision,
+            pipeline.positions_rev.get(),
+            camera,
+        ));
+        report(&mut pipeline, camera, true);
         pipeline.poll_probe();
 
         assert_eq!(pipeline.probes.first().map(|probe| probe.id), Some(ids[39]));
@@ -3862,6 +4198,235 @@ mod tests {
         let farthest_first = first.iter().map(reach).fold(0.0, f32::max);
         assert!(!rest.is_empty());
         assert!(rest.iter().all(|probe| reach(probe) >= farthest_first));
+    }
+
+    #[test]
+    fn probe_ranking_follows_new_positions_in_the_same_frame() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 10, 4, fixture_layout(), 1);
+        line_layout(&mut pipeline, &ids, |index| index as f32);
+        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+        report(&mut pipeline, [9.0, 0.0, 0.0], false);
+        // Hold the only CPU slot so ranking happens without starting probes.
+        let _busy = pipeline
+            .scheduler
+            .try_permit(1, "test:busy", "Busy", Lane::Cpu, 0)
+            .unwrap();
+        pipeline.poll_probe();
+        assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[9]));
+
+        line_layout(&mut pipeline, &ids, |index| 9.0 - index as f32);
+        assert_eq!(pipeline.cached_scene().unwrap().coordinate_frame, frame);
+        pipeline.poll_probe();
+        assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[0]));
+    }
+
+    #[test]
+    fn a_camera_request_waits_for_a_permit_before_it_is_served() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 1);
+        line_layout(&mut pipeline, &ids, |index| index as f32);
+        mark_probed(&mut pipeline, &ids);
+        let (plugin, decl, key) = enricher_key(&pipeline);
+        // Without the camera request, the queued split batch would go first.
+        let far = vec![ids[0], ids[1]];
+        pipeline
+            .retry_batches
+            .insert(key.clone(), VecDeque::from([far.clone()]));
+        report(&mut pipeline, [39.0, 0.0, 0.0], true);
+
+        // An older CPU request wins the permit after planning succeeds.
+        let busy = pipeline
+            .scheduler
+            .try_permit(1, "test:busy", "Busy", Lane::Cpu, 0)
+            .unwrap();
+        assert!(pipeline
+            .scheduler
+            .try_permit(1, "test:waiting", "Waiting", Lane::Cpu, 0)
+            .is_none());
+        drop(busy);
+        pipeline.start_enrichment(&plugin, &decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        assert!(!pipeline.camera_planned.contains_key(&key));
+
+        pipeline
+            .scheduler
+            .control(1, "test:waiting", spatial_api::TaskControlAction::Pause);
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(
+            dispatched(&pipeline, &key),
+            ids[40 - BATCH_SIZE..].iter().copied().collect()
+        );
+        assert!(pipeline.camera_planned.contains_key(&key));
+        assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far]));
+    }
+
+    #[test]
+    fn camera_requests_rank_split_retries_without_merging_them() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 4);
+        line_layout(&mut pipeline, &ids, |index| index as f32);
+        mark_probed(&mut pipeline, &ids);
+        let (plugin, decl, key) = enricher_key(&pipeline);
+        let far = vec![ids[0], ids[1]];
+        let near = vec![ids[30], ids[39]];
+        pipeline
+            .retry_batches
+            .insert(key.clone(), VecDeque::from([far.clone(), near.clone()]));
+
+        // The nearest split batch beats fresh items and is sent intact.
+        report(&mut pipeline, [39.0, 0.0, 0.0], true);
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(dispatched(&pipeline, &key), near.iter().copied().collect());
+        assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far.clone()]));
+        pipeline.enrichment.clear();
+
+        // A nearer fresh item goes first, and the fresh batch leaves every
+        // split item, however near, in its own batch.
+        let mixed = vec![ids[19], ids[2]];
+        pipeline
+            .retry_batches
+            .insert(key.clone(), VecDeque::from([far.clone(), mixed.clone()]));
+        report(&mut pipeline, [20.0, 0.0, 0.0], true);
+        pipeline.start_enrichment(&plugin, &decl);
+        let sent = dispatched(&pipeline, &key);
+        assert_eq!(sent.len(), BATCH_SIZE);
+        assert!(sent.contains(&ids[20]));
+        assert!(sent
+            .iter()
+            .all(|id| !far.contains(id) && !mixed.contains(id)));
+        assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far, mixed]));
+    }
+
+    fn slices(limit: usize) -> LayoutSlices {
+        LayoutSlices {
+            plugin_id: "fixture".into(),
+            params: LayoutProjectParams {
+                layout_id: "line".into(),
+                item_ids: Vec::new(),
+                catalog_id: String::new(),
+                session: 1,
+                catalog_complete: true,
+                source_warnings: BTreeMap::new(),
+                facet_columns: Vec::new(),
+                control_values: ControlValues::new(),
+                activated: None,
+                offset: 0,
+                limit,
+                place_score_channel: None,
+            },
+            attachments: Vec::new(),
+            merged: None,
+            seen: BTreeSet::new(),
+            restarted: false,
+        }
+    }
+
+    /// Reads every slice from `layout`, failing if the read does not end.
+    fn read_slices(
+        mut slices: LayoutSlices,
+        layout: impl Fn(&LayoutProjectParams) -> LayoutProjectResult,
+    ) -> Result<(LayoutProjectResult, usize)> {
+        for calls in 1..=64 {
+            if let Some(result) = slices.accept(layout(&slices.params))? {
+                return Ok((result, calls));
+            }
+        }
+        panic!("layout slices did not end");
+    }
+
+    fn line_points(
+        ids: impl Iterator<Item = u64>,
+    ) -> Vec<spatial_plugin_protocol::LayoutPointOutput> {
+        ids.map(|id| spatial_plugin_protocol::LayoutPointOutput {
+            item_id: id,
+            position: [id as f32, 0.0, 0.0],
+            group: None,
+            coordinate_labels: [None, None, None],
+            mutable_position: false,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn layout_slices_keep_every_item_behind_a_synthetic_marker() {
+        for count in [0_u64, 1, 3, 4, 7, 8, 9, 10] {
+            // Like a search layout: a marker leads the first slice and offsets
+            // count it, so each slice holds one fewer item than its limit.
+            let (result, _) = read_slices(slices(4), |params| {
+                let marker = usize::from(params.offset == 0 && params.limit > 0);
+                LayoutProjectResult {
+                    frame_id: "search".into(),
+                    synthetic_points: (marker == 1)
+                        .then(|| {
+                            serde_json::from_value(json!({
+                                "image_id": 0, "point_key": "__query", "path": "",
+                                "position": [0.0, 0.0, 0.0], "media_type": "image",
+                                "coordinate_labels": [null, null, null],
+                            }))
+                            .unwrap()
+                        })
+                        .into_iter()
+                        .collect(),
+                    points: line_points(
+                        (0..count)
+                            .skip(params.offset.saturating_sub(1))
+                            .take(params.limit - marker),
+                    ),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+            let placed: Vec<_> = result.points.iter().map(|point| point.item_id).collect();
+            assert_eq!(placed, (0..count).collect::<Vec<_>>(), "{count} items");
+            assert_eq!(result.synthetic_points.len(), 1);
+        }
+    }
+
+    #[test]
+    fn layout_slices_read_past_the_page_cap_and_stop_when_offset_is_ignored() {
+        let (result, calls) = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: "rows".into(),
+            points: line_points((0..10).skip(params.offset).take(params.limit)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(result.points.len(), 10);
+        assert_eq!(calls, 3);
+
+        let (result, calls) = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: "rows".into(),
+            points: line_points((0..10).take(params.limit)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(result.points.len(), 4);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn layout_slices_restart_once_when_the_frame_changes() {
+        let frames = RefCell::new(vec!["b", "b", "b", "a"]);
+        let (result, calls) = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: frames.borrow_mut().pop().unwrap().into(),
+            points: line_points((0..6).skip(params.offset).take(params.limit)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(result.frame_id, "b");
+        assert_eq!(result.points.len(), 6);
+        assert_eq!(calls, 4);
+
+        let frames = RefCell::new(vec!["c", "b", "b", "a"]);
+        let error = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: frames.borrow_mut().pop().unwrap().into(),
+            points: line_points((0..12).skip(params.offset).take(params.limit)),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("changed while it was being read"));
     }
 
     #[test]

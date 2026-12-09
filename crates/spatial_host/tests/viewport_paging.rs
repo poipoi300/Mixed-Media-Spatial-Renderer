@@ -10,9 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use spatial_api::{
-    CatalogStreamEvent, ProjectionPoint, ProjectionRequest, SpatialApiClient, ViewportRequest,
-    CAPABILITY_PANEL_V2, CAPABILITY_SESSION_VIEWPORT,
+    CatalogStreamEvent, ControlValue, ControlValues, ProjectionPoint, ProjectionRequest,
+    SpatialApiClient, ViewportRequest, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_VIEWPORT,
 };
+use spatial_host::core_builtin::COLUMNS;
 use spatial_host::server::Host;
 use tiny_http::Server;
 
@@ -190,12 +191,13 @@ impl View {
     fn names(&self) -> BTreeSet<String> {
         self.points
             .values()
-            .map(|point| {
-                Path::new(&point.path)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+            .filter_map(|point| {
+                Some(
+                    Path::new(&point.path)
+                        .file_name()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
             })
             .collect()
     }
@@ -366,6 +368,44 @@ fn stale_frames_do_not_page() {
 }
 
 #[test]
+fn a_new_coordinate_frame_waits_for_a_camera_report_in_that_frame() {
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = media(scratch.path(), 24);
+    let harness = Harness::new(&scratch.path().join("state"), None);
+    let request = request(&folder, 6);
+    let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let camera = grid(23);
+    harness.api.viewport(&view.report(camera)).unwrap();
+    let paged = nearest(grid, 24, camera, 6);
+    view.until("the page around the camera", |view| view.names() == paged);
+    let revision = view.coord_revision;
+
+    // Six columns move every item; the old pose must not choose the new page.
+    let columns = ControlValues::from([(COLUMNS.into(), ControlValue::Number(6.0))]);
+    let submit = request
+        .with_session(view.session.clone(), view.epoch)
+        .with_submit_seq(1)
+        .with_controls(columns, Some(COLUMNS.into()));
+    assert_eq!(
+        harness.api.session_projection_reply(&submit).unwrap(),
+        spatial_api::SessionSubmitReply::Accepted
+    );
+    view.until("the six-column frame", |view| {
+        view.coord_revision > revision && view.points.len() == 6
+    });
+    view.drain(SETTLE);
+    assert_eq!(view.names(), (0..6).map(name).collect());
+
+    let six = |index: usize| [(index % 6) as f32 * 1.2, (index / 6) as f32 * 1.2, 0.0];
+    let camera = six(23);
+    let expected = nearest(six, 24, camera, 6);
+    harness.api.viewport(&view.report(camera)).unwrap();
+    view.until("the page around the new camera", |view| {
+        view.names() == expected
+    });
+}
+
+#[test]
 fn the_nearest_reported_point_stays_on_the_page() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
@@ -394,7 +434,6 @@ mod live_plugin {
     use std::os::unix::net::UnixStream;
 
     use serde_json::{json, Value};
-    use spatial_api::{ControlValue, ControlValues};
     use spatial_host::composer::LAYOUT;
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
@@ -452,6 +491,9 @@ mod live_plugin {
         };
         let mut socket = unsafe { UnixStream::from_raw_fd(raw.parse().unwrap()) };
         let data = PathBuf::from(std::env::var_os("SPATIAL_DATA_DIR").unwrap());
+        // A "marked" layout leads its first slice with a query marker and
+        // counts it in `offset`, as search layouts do.
+        let marked = std::env::var("SPATIAL_PLUGIN_ALIAS").unwrap() == "marked";
         let budget = MemoryBudget::default_plugin();
         while let Ok(Some(frame)) = read_frame(&mut socket, Some(&budget)) {
             if frame.kind == FrameKind::BinaryAttachment {
@@ -471,18 +513,29 @@ mod live_plugin {
                     let params: LayoutProjectParams =
                         serde_json::from_value(request.params.clone()).unwrap();
                     fs::write(data.join("limit"), params.limit.to_string()).unwrap();
+                    let marker = usize::from(marked && params.offset == 0 && params.limit > 0);
                     let points: Vec<_> = params
                         .item_ids
                         .iter()
                         .enumerate()
-                        .skip(params.offset)
-                        .take(params.limit)
+                        .skip(params.offset.saturating_sub(usize::from(marked)))
+                        .take(params.limit - marker)
                         .map(|(index, id)| json!({"item_id":id,"position":[index as f32,0.0,0.0]}))
+                        .collect();
+                    let synthetic: Vec<_> = (marker == 1)
+                        .then(|| {
+                            json!({
+                                "image_id": 0, "point_key": "__query", "path": "",
+                                "position": [-5.0, 0.0, 0.0], "media_type": "image",
+                                "coordinate_labels": [null, null, null],
+                            })
+                        })
+                        .into_iter()
                         .collect();
                     reply(
                         &mut socket,
                         &request,
-                        json!({"frame_id":"line","points":points}),
+                        json!({"frame_id":"line","points":points,"synthetic_points":synthetic}),
                     );
                 }
                 ENRICH_BATCH => {
@@ -560,6 +613,39 @@ mod live_plugin {
         });
         assert_eq!(view.snapshots, snapshots);
         assert_eq!(view.coord_revision, revision);
+    }
+
+    #[test]
+    fn a_synthetic_marker_does_not_hide_the_last_placed_item() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = media(scratch.path(), 12);
+        let plugins = scratch.path().join("plugins");
+        let state = scratch.path().join("state");
+        plugin(
+            &plugins,
+            "marked",
+            "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
+        );
+        let harness = Harness::new(&state, Some(&plugins));
+        let request = request(&folder, 4).with_controls(
+            ControlValues::from([(LAYOUT.into(), ControlValue::Text("marked::line".into()))]),
+            None,
+        );
+        let mut view = View::open(&harness.api, request);
+        view.until("the marked line layout", |view| {
+            view.points.contains_key("__query") && view.names() == (0..3).map(name).collect()
+        });
+
+        // The marker keeps its page slot; the last item still pages in.
+        let line = |index: usize| [index as f32, 0.0, 0.0];
+        let camera = line(11);
+        let expected = nearest(line, 12, camera, 3);
+        assert!(expected.contains(&name(11)));
+        harness.api.viewport(&view.report(camera)).unwrap();
+        view.until("the page around the camera", |view| {
+            view.names() == expected
+        });
+        assert!(view.points.contains_key("__query"));
     }
 
     #[test]

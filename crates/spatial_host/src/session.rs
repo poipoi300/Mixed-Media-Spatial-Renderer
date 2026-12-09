@@ -861,7 +861,13 @@ impl Worker {
                         );
                         if viewport.coord_revision == self.stream.coord_revision {
                             self.viewport_pose = Some(pose);
+                            let frame = self
+                                .stream
+                                .previous
+                                .as_ref()
+                                .map(|scene| scene.coordinate_frame.clone());
                             self.pipeline.viewport(
+                                frame,
                                 viewport.position_cube,
                                 viewport.nearest_point_key.as_deref(),
                                 viewport.request_around_camera,
@@ -1223,14 +1229,10 @@ impl StreamState {
         {
             return Vec::new();
         }
-        let coordinate_change = self.previous.as_ref().is_some_and(|previous| {
-            previous.page.axis_labels != scene.page.axis_labels
-                || previous.page.axis_pole_labels != scene.page.axis_pole_labels
-                || previous.page.limit != scene.page.limit
-                || previous.page.offset != scene.page.offset
-                || previous.view_key != scene.view_key
-                || previous.roots != scene.roots
-        });
+        let coordinate_change = self
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.coordinate_frame != scene.coordinate_frame);
         if self.started && coordinate_change {
             self.coord_revision += 1;
         }

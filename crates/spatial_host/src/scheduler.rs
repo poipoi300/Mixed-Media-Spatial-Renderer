@@ -123,7 +123,7 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
-    fn new(cpu_workers: usize) -> Self {
+    pub(crate) fn new(cpu_workers: usize) -> Self {
         Self {
             inner: Arc::default(),
             cpu_workers,

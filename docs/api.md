@@ -238,10 +238,17 @@ an extension when both sides advertise it.
 | `theme_spec` | Send theme overrides in `panel.theme`; the client owns its themes and applies only what it recognizes |
 | `axis_pole_labels` | Send per-end axis labels in `projection.axis_pole_labels` |
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
+| `session_viewport` | Accept camera reports through `POST /viewport` and page the session around the camera |
 
-The bundled host reserves `session_viewport` for camera-driven paging
-([issue #22](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer/issues/22)).
-Its `POST /viewport` accepts yield and rejection acknowledgements today.
+With `session_viewport`, a first page (`offset` 0) whose catalog has more
+placed items than `limit` follows the camera. Items near the camera replace
+the farthest items on the page through `delta` events in the same
+`coord_revision`. A replacement must be clearly nearer than the item it
+evicts, so small camera movements at the page edge leave the page unchanged.
+The item named by `nearest_point_key` is never evicted. A report counts only
+in the coordinate frame named by its `coord_revision`; after a frame change
+the page starts again from the first items until a report in the new frame
+arrives. A page with a non-zero `offset` is not paged by the camera.
 
 A theme override in `panel.theme` can select a viewer preset with `preset`.
 Built-in choices are `basalt_tungsten` and `classic`. The viewer can also apply
@@ -390,8 +397,8 @@ session epoch. A layout change during delivery keeps them valid.
 | `forward` | Camera's unit direction vector in the same space |
 | `speed` | Camera speed in cubes per second |
 | `active` | Whether the viewer is active |
-| `request_around_camera` | Explicit request for work around the camera |
-| `nearest_point_key` | Optional key of the nearest point |
+| `request_around_camera` | Explicit request for work around the camera: queued file reads and enrichment move to the items nearest `position_cube` |
+| `nearest_point_key` | Optional key of the nearest point; with `session_viewport` that point stays on the page |
 | `rejection_ack` | Highest deferred rejection serial processed, or zero |
 | `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
 | `yielded` | Whether the viewer is currently yielding GPU resources |
@@ -407,8 +414,8 @@ poster decodes have drained and the resident cache fits. A disconnected
 stream keeps the last enforced ceiling while it reconnects.
 
 The viewer sends camera updates and shows **Request work around the camera**
-only with a server advertising `session_viewport`. With the bundled host it
-posts to `/viewport` when an acknowledgement is due. Session bindings also
+only with a server advertising `session_viewport`. Without it, the viewer
+posts to `/viewport` only when an acknowledgement is due. Session bindings also
 include manual GPU yield (`Y`), waypoint playback (`T`), next and previous
 waypoint (`.` and `,`), and waypoint recording (`B`) when the panel offers a
 `record_waypoint` control.
