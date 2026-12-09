@@ -1,10 +1,11 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -18,10 +19,11 @@ use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
 use spatial_plugin_protocol::{
     CanonicalPluginId, EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl,
-    EnricherItemState, FacetColumn, FacetSchema, FacetValue, ItemKey, LayoutFacetInputs,
-    LayoutProjectParams, LayoutProjectResult, MediaFetchParams, MediaFetchResult, Representation,
-    RepresentationAccess, ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
-    SourceValidateParams, SourceValidateResult,
+    EnricherItemState, EnricherResource, FacetColumn, FacetSchema, FacetValue, ItemKey,
+    LayoutFacetInputs, LayoutProjectParams, LayoutProjectResult, MediaFetchParams,
+    MediaFetchResult, PluginActivityNotice, Representation, RepresentationAccess, ScoreAxisPolicy,
+    SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
+    SourceValidateResult,
 };
 
 use crate::catalog::{
@@ -31,17 +33,21 @@ use crate::catalog::{
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
+use crate::scheduler::{Lane, Permit, Scheduler};
 use crate::supervisor::{
     CallOptions, Failure, PendingCall, Plugin, ReadGrant, SourceReadRoots, Supervisor,
 };
+use crate::warm_cache::{CachedProjection, Envelope, WarmCache, MAX_ITEMS, MAX_LAYOUTS};
 
-const LOCAL_RESCAN: Duration = Duration::from_secs(3);
+const LOCAL_RESCAN: Duration = Duration::from_secs(30);
+const ROOT_CHECK: Duration = Duration::from_secs(1);
 const PENDING_RETRY_DELAY: Duration = Duration::from_secs(2);
 const JOB_TIMEOUT: Duration = Duration::from_secs(25);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_CONCURRENCY: usize = 4;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const BATCH_SIZE: usize = 16;
+const IMAGE_PROBE_BATCH: usize = 32;
 const MAX_PAGE: usize = 100_000;
 const DIMENSIONS_AXES: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
@@ -55,6 +61,17 @@ pub struct Pipeline {
     pub plugins: BTreeMap<String, Plugin>,
     pub supervisor: Supervisor,
     cache: PathBuf,
+    pub(crate) scheduler: Scheduler,
+    plugins_rev: u64,
+    warm: Option<WarmCache>,
+    persisted_layouts: VecDeque<CachedProjection>,
+    identities: Identities,
+    cache_rev: u64,
+    lookup_rev: u64,
+    layouts_rev: u64,
+    scene_cache: RefCell<Option<(String, Arc<Scene>)>>,
+    viewport: Option<[f32; 3]>,
+    positions: RefCell<BTreeMap<u64, [f32; 3]>>,
     session: u64,
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
@@ -66,21 +83,33 @@ pub struct Pipeline {
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_due: Instant,
     scan_started: bool,
+    root_stamps: Vec<Option<SystemTime>>,
+    root_check_due: Instant,
+    roots_changed: bool,
     extensions: BTreeSet<String>,
-    probe: Option<Probe>,
+    probes: Vec<Probe>,
+    probe_media: VecDeque<u64>,
+    probe_done: u64,
+    probe_order: Option<(u64, [f32; 3])>,
     probed: BTreeMap<u64, u64>,
     unapproved_probes: BTreeSet<u64>,
     sources: BTreeMap<SourceKey, SourceWork>,
     pub source_notices: BTreeMap<(usize, &'static str), Value>,
     layouts: BTreeMap<String, CachedLayout>,
-    enrichment_layout_rev: BTreeMap<String, u64>,
+    enrichment_layout_rev: u64,
+    layout_changes: Option<LayoutChanges>,
+    enrich_idle: BTreeMap<(String, Enricher), EnrichIdle>,
+    retry_delay: BTreeMap<(String, Enricher), Duration>,
+    gpu_waits: BTreeMap<String, String>,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
+    last_layout_request: Option<(String, u64)>,
     failed_layout: Option<(String, String)>,
     layout_input_rev: Option<(String, String)>,
     submits: VecDeque<Submit>,
     last_submit: u64,
     sections: BTreeMap<(String, String), Vec<Value>>,
+    sections_rev: u64,
     schemas: BTreeMap<String, FacetSchema>,
     enrichment: BTreeMap<(String, Enricher), EnrichWork>,
     retry_batches: BTreeMap<(String, Enricher), VecDeque<Vec<u64>>>,
@@ -92,7 +121,7 @@ pub struct Pipeline {
     announced: BTreeSet<(String, String, u64, u64)>,
 }
 
-type SourceKey = (String, String, usize);
+pub(crate) type SourceKey = (String, String, usize);
 
 enum SourceValidation {
     Pending(PendingCall),
@@ -110,6 +139,7 @@ struct SourceWork {
     failed: bool,
     replied: Option<Instant>,
     call: Option<PendingCall>,
+    permit: Option<Permit>,
 }
 
 struct Scan {
@@ -134,7 +164,15 @@ type ProbeOutput = (BTreeMap<String, FacetValue>, Vec<Representation>);
 struct Probe {
     id: u64,
     primary_rev: u64,
-    rx: Receiver<ProbeOutput>,
+    rx: Receiver<Option<ProbeOutput>>,
+    cancellation: Arc<AtomicBool>,
+    media: bool,
+}
+
+struct ProbeJob {
+    repr: Representation,
+    roots: Vec<PathBuf>,
+    result: mpsc::Sender<Option<ProbeOutput>>,
 }
 
 #[derive(Clone)]
@@ -154,6 +192,8 @@ struct LayoutWork {
     request_key: String,
     call: PendingCall,
     submit: Option<Submit>,
+    permit: Option<Permit>,
+    cache_key: String,
 }
 
 struct CachedLayout {
@@ -161,16 +201,24 @@ struct CachedLayout {
     result: LayoutProjectResult,
 }
 
+struct LayoutChanges {
+    ids: BTreeSet<u64>,
+    due: Instant,
+    delay: Duration,
+}
+
 struct EnrichWork {
+    permit: Permit,
     call: PendingCall,
     fences: BTreeMap<u64, (Fence, String)>,
     generation: u64,
     submit: Option<Submit>,
 }
 
+type EnrichIdle = ((u64, u64), Instant);
+
 struct PendingRetry {
     due: Instant,
-    background: bool,
 }
 
 struct Fetch {
@@ -194,6 +242,7 @@ pub struct Scene {
 }
 
 impl Pipeline {
+    #[cfg(test)]
     pub fn new(
         supervisor: Supervisor,
         session: u64,
@@ -201,8 +250,26 @@ impl Pipeline {
         request: ProjectionRequest,
         identities: Identities,
     ) -> Self {
+        Self::with_scheduler(
+            supervisor,
+            session,
+            cache,
+            request,
+            identities,
+            Scheduler::default(),
+        )
+    }
+
+    pub(crate) fn with_scheduler(
+        supervisor: Supervisor,
+        session: u64,
+        cache: PathBuf,
+        request: ProjectionRequest,
+        identities: Identities,
+        scheduler: Scheduler,
+    ) -> Self {
         let mut pipeline = Self {
-            catalog: Catalog::with_identities(identities),
+            catalog: Catalog::with_identities(identities.clone()),
             values: request.control_values.clone(),
             rejection: None,
             deferred_rejections: VecDeque::new(),
@@ -211,6 +278,17 @@ impl Pipeline {
             plugins: BTreeMap::new(),
             supervisor,
             cache,
+            scheduler,
+            plugins_rev: 0,
+            warm: None,
+            persisted_layouts: VecDeque::new(),
+            identities,
+            cache_rev: 0,
+            lookup_rev: 0,
+            layouts_rev: 0,
+            scene_cache: RefCell::default(),
+            viewport: None,
+            positions: RefCell::default(),
             session,
             entries: Vec::new(),
             source_specs: BTreeMap::new(),
@@ -222,21 +300,33 @@ impl Pipeline {
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
+            root_stamps: Vec::new(),
+            root_check_due: Instant::now(),
+            roots_changed: false,
             extensions: BTreeSet::new(),
-            probe: None,
+            probes: Vec::new(),
+            probe_media: VecDeque::new(),
+            probe_done: 0,
+            probe_order: None,
             probed: BTreeMap::new(),
             unapproved_probes: BTreeSet::new(),
             sources: BTreeMap::new(),
             source_notices: BTreeMap::new(),
             layouts: BTreeMap::new(),
-            enrichment_layout_rev: BTreeMap::new(),
+            enrichment_layout_rev: 0,
+            layout_changes: None,
+            enrich_idle: BTreeMap::new(),
+            retry_delay: BTreeMap::new(),
+            gpu_waits: BTreeMap::new(),
             pending_layout: None,
             layout_attempt: None,
+            last_layout_request: None,
             failed_layout: None,
             layout_input_rev: None,
             submits: VecDeque::new(),
             last_submit: 0,
             sections: BTreeMap::new(),
+            sections_rev: 0,
             schemas: BTreeMap::new(),
             enrichment: BTreeMap::new(),
             retry_batches: BTreeMap::new(),
@@ -249,7 +339,154 @@ impl Pipeline {
         };
         pipeline.refresh_plugins();
         pipeline.configure_sources();
+        pipeline.restore_cache();
         pipeline
+    }
+
+    fn restore_cache(&mut self) {
+        let mut warm = WarmCache::new(&self.cache, &self.entries);
+        if let Some(saved) = warm.load() {
+            let remap = self.identities.restore(saved.identities);
+            for mut item in saved.items {
+                item.sources.retain_mut(|(origin, source)| {
+                    let Some((current, _)) = saved
+                        .origins
+                        .get(&origin.order)
+                        .and_then(|key| self.source_specs.get(key))
+                    else {
+                        return false;
+                    };
+                    if origin.alias != current.alias {
+                        return false;
+                    }
+                    *origin = current.clone();
+                    let roots = self.representation_roots(Some(origin));
+                    source.representations.retain(|repr| match &repr.access {
+                        RepresentationAccess::FilePath { path } => {
+                            roots.iter().any(|root| Path::new(path).starts_with(root))
+                        }
+                        _ => true,
+                    });
+                    true
+                });
+                if let Some((id, rev)) = self.catalog.restore_item(item) {
+                    self.probed.insert(id, rev);
+                }
+            }
+            self.persisted_layouts = saved
+                .layouts
+                .into_iter()
+                .map(|mut cached| {
+                    let result = &mut cached.result;
+                    result.points.retain_mut(|point| {
+                        let Some(id) = remap.get(&point.item_id) else {
+                            return false;
+                        };
+                        point.item_id = *id;
+                        true
+                    });
+                    result.excluded_ids = std::mem::take(&mut result.excluded_ids)
+                        .into_iter()
+                        .filter_map(|id| remap.get(&id).copied())
+                        .collect();
+                    result.unmapped_reasons =
+                        remap_values(&remap, std::mem::take(&mut result.unmapped_reasons));
+                    if let Some(scores) = &mut result.scores {
+                        scores.values = remap_values(&remap, std::mem::take(&mut scores.values));
+                    }
+                    cached
+                })
+                .collect();
+            warm.mark_saved((self.catalog.source_revision, self.cache_rev));
+        }
+        self.warm = Some(warm);
+        self.restore_layout();
+    }
+
+    fn restore_layout(&mut self) {
+        let id = self.active_layout();
+        if self.layouts.contains_key(&id) {
+            return;
+        }
+        let Some((plugin, decl)) = self.layout_plugin(&id) else {
+            return;
+        };
+        let bindings = self.bindings();
+        let key = self.layout_cache_key(plugin, &id, None, &bindings, decl.score_axis);
+        if let Some(cached) = self
+            .persisted_layouts
+            .iter()
+            .find(|entry| entry.id == id && entry.request_key == key)
+        {
+            self.sections.insert(
+                (plugin.id.to_string(), id.clone()),
+                cached.result.sections.clone(),
+            );
+            self.layouts.insert(
+                id,
+                CachedLayout {
+                    catalog_id: signature(&self.entries),
+                    result: cached.result.clone(),
+                },
+            );
+            self.layouts_rev += 1;
+        }
+    }
+
+    fn layout_cache_key(
+        &self,
+        plugin: &Plugin,
+        id: &str,
+        submit: Option<&Submit>,
+        bindings: &ScoreBindings,
+        policy: ScoreAxisPolicy,
+    ) -> String {
+        let mut values = std::borrow::Cow::Borrowed(&self.values);
+        if let Some(submit) = submit {
+            values.to_mut().extend(submit.changes.clone());
+        }
+        let (controls, _) = strip_plugin_controls(&plugin.alias, &values, None);
+        signature(&(
+            id,
+            &plugin.settings,
+            &plugin.manifest.version,
+            controls,
+            bindings.axis_channel(policy),
+            &bindings.filters,
+            self.request.offset,
+            self.page_limit(),
+        ))
+    }
+
+    fn save_cache(&mut self, now: Instant, force: bool) {
+        let revision = (self.catalog.source_revision, self.cache_rev);
+        if let Some(warm) = self
+            .warm
+            .as_mut()
+            .filter(|warm| warm.due(revision, now, force))
+        {
+            let items = self.catalog.cache_items(&self.probed);
+            let mut identities = self.identities.snapshot();
+            for item in &items {
+                if let Some(live) = self.catalog.by_key(&item.key) {
+                    identities.insert(item.key.clone(), live.id);
+                }
+            }
+            warm.save(
+                revision,
+                Envelope {
+                    version: 0,
+                    origins: self
+                        .source_specs
+                        .iter()
+                        .map(|(key, (origin, _))| (origin.order, key.clone()))
+                        .collect(),
+                    identities,
+                    items,
+                    layouts: self.persisted_layouts.iter().cloned().collect(),
+                },
+            );
+        }
     }
 
     pub fn update_request(&mut self, request: ProjectionRequest) -> Result<Option<Rejection>> {
@@ -327,12 +564,17 @@ impl Pipeline {
         self.rejection = None;
         self.request = request;
         if !unchanged_sources {
+            self.save_cache(Instant::now(), true);
             self.configure_sources();
+            self.warm = Some(WarmCache::new(&self.cache, &self.entries));
+            self.persisted_layouts.clear();
         }
+        self.restore_layout();
         Ok(None)
     }
 
     fn configure_sources(&mut self) {
+        self.lookup_rev += 1;
         self.entries = if self.request.sources.is_empty() {
             self.request
                 .url_catalogs
@@ -373,19 +615,25 @@ impl Pipeline {
         );
         if roots != self.catalog.roots {
             self.catalog.roots = roots;
+            self.root_stamps = self.root_stamps();
+            self.root_check_due = Instant::now() + ROOT_CHECK;
+            let catalog = &self.catalog;
+            let mut approved = Vec::new();
             self.unapproved_probes.retain(|id| {
-                self.catalog
-                    .item(*id)
-                    .and_then(Item::primary_file)
-                    .is_some_and(|(_, _, path)| {
-                        if approved_path(Path::new(path), &self.catalog.roots).is_some() {
-                            self.probed.remove(id);
-                            false
-                        } else {
-                            true
-                        }
-                    })
+                let Some((_, _, path)) = catalog.item(*id).and_then(Item::primary_file) else {
+                    return false;
+                };
+                if approved_path(Path::new(path), &catalog.roots).is_some() {
+                    approved.push(*id);
+                    false
+                } else {
+                    true
+                }
             });
+            for id in approved {
+                self.probed.remove(&id);
+                self.catalog.dirty_probes.push_back(id);
+            }
         }
         let mut previous = std::mem::take(&mut self.source_specs);
         let mut duplicates = BTreeMap::new();
@@ -453,6 +701,10 @@ impl Pipeline {
     }
 
     pub fn refresh_plugins(&mut self) {
+        let rev = self.supervisor.plugins_rev();
+        if rev == self.plugins_rev {
+            return;
+        }
         let Ok(plugins) = self.supervisor.plugins() else {
             return;
         };
@@ -522,11 +774,14 @@ impl Pipeline {
                         && new.worker_gen == old.worker_gen
                 })
         });
+        self.lookup_rev += 1;
+        self.plugins_rev = rev;
         self.plugins = updated;
         self.refresh_source_read_roots();
     }
 
     pub fn restart(&mut self, plugin_id: &str, generation: u64) {
+        self.lookup_rev += 1;
         if self
             .plugins
             .get(plugin_id)
@@ -550,6 +805,39 @@ impl Pipeline {
         self.fetch_attempted.clear();
         self.announced.retain(|(id, _, _, _)| id != plugin_id);
         self.pending_retry.retain(|(id, _, _), _| id != plugin_id);
+    }
+
+    pub(crate) fn lookup_revision(&self) -> u64 {
+        self.lookup_rev
+    }
+
+    pub(crate) fn plugin_activity(&mut self, id: &str, notice: &PluginActivityNotice) {
+        let wait = notice
+            .message
+            .as_deref()
+            .filter(|message| message.starts_with("Waiting for GPU memory"));
+        if let Some(reason) = wait {
+            self.gpu_waits.insert(id.into(), reason.into());
+        } else {
+            self.gpu_waits.remove(id);
+        }
+        if let Some(plugin) = self.plugins.get(id) {
+            for decl in &plugin.manifest.enrichers {
+                let task = enrich_task(plugin, decl);
+                if let Some((done, total)) = notice.progress {
+                    self.scheduler.progress(self.session, &task, done, total);
+                }
+                if let Some(reason) = wait {
+                    self.scheduler.waiting(
+                        self.session,
+                        &task,
+                        "Embedding media",
+                        Lane::Gpu,
+                        reason,
+                    );
+                }
+            }
+        }
     }
 
     pub fn session_id(&self) -> u64 {
@@ -608,6 +896,16 @@ impl Pipeline {
             self.catalog.reconcile(&work.origin, &work.seen);
             work.complete = true;
         }
+        self.scheduler.progress(
+            self.session,
+            &format!("{}:source", work.origin.alias),
+            work.seen.len() as u64,
+            if work.complete {
+                work.seen.len() as u64
+            } else {
+                0
+            },
+        );
         self.supervisor.credit(plugin, batch.ingest_id);
     }
 
@@ -645,8 +943,13 @@ impl Pipeline {
             else {
                 continue;
             };
+            let task = format!("{}:source", origin.alias);
+            let run_now = self.scheduler.run_requested(self.session, &task);
             if let Some(work) = self.sources.get(key) {
-                if work.generation == plugin.worker_gen && work.config_rev == plugin.config_rev {
+                if work.generation == plugin.worker_gen
+                    && work.config_rev == plugin.config_rev
+                    && !(run_now && work.call.is_none())
+                {
                     continue;
                 }
             }
@@ -689,6 +992,15 @@ impl Pipeline {
                     *validation = SourceValidation::Settled(roots);
                 }
             }
+            let Some(permit) = self.scheduler.try_permit(
+                self.session,
+                &task,
+                &format!("Loading {}", origin.alias),
+                Lane::Source,
+                0,
+            ) else {
+                continue;
+            };
             let ingest = self.supervisor.id();
             let result = self
                 .supervisor
@@ -729,6 +1041,7 @@ impl Pipeline {
                     (None, true)
                 }
             };
+            self.lookup_rev += 1;
             self.sources.insert(
                 key.clone(),
                 SourceWork {
@@ -741,18 +1054,31 @@ impl Pipeline {
                     complete: false,
                     failed,
                     replied: None,
+                    permit: call.as_ref().map(|_| permit),
                     call,
                 },
             );
         }
         self.refresh_source_read_roots();
         for work in self.sources.values_mut() {
+            let task = format!("{}:source", work.origin.alias);
+            if work.permit.as_ref().is_some_and(Permit::cancelled) {
+                work.call = None;
+                work.permit = None;
+                self.supervisor.unlisten_source(work.ingest);
+                work.failed = true;
+                // Allow a later Resume or Run now to create a new ingest.
+                work.generation = 0;
+                self.lookup_rev += 1;
+                continue;
+            }
             if let Some(result) = work
                 .call
                 .as_mut()
                 .and_then(PendingCall::try_result::<Value>)
             {
                 work.call = None;
+                work.permit = None;
                 match result {
                     Ok(_) => work.replied = Some(now),
                     Err(error) => {
@@ -763,8 +1089,13 @@ impl Pipeline {
                             format!("{}: {error}", work.origin.alias),
                         );
                         work.failed = true;
+                        self.scheduler
+                            .failed(self.session, &task, error.to_string());
                     }
                 }
+            }
+            if work.complete && work.call.is_none() {
+                self.scheduler.finished(self.session, &task);
             }
             if !work.complete
                 && !work.failed
@@ -784,8 +1115,32 @@ impl Pipeline {
         }
     }
 
+    fn root_stamps(&self) -> Vec<Option<SystemTime>> {
+        self.catalog
+            .roots
+            .iter()
+            .map(|root| {
+                std::fs::metadata(root)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+            })
+            .collect()
+    }
+
     fn poll_scan(&mut self, now: Instant) {
-        if self.scan.is_none() && now >= self.scan_due {
+        // A root's directory stamp detects top-level additions without walking
+        // it. The periodic scan still reconciles changes in nested directories.
+        if now >= self.root_check_due {
+            self.root_check_due = now + ROOT_CHECK;
+            let stamps = self.root_stamps();
+            self.roots_changed |= stamps != self.root_stamps;
+            self.root_stamps = stamps;
+        }
+        if self.scan.is_none()
+            && (now >= self.scan_due
+                || self.roots_changed
+                || self.scheduler.run_requested(self.session, "core:scan"))
+        {
             self.start_scan();
         }
         for _ in 0..64 {
@@ -793,7 +1148,11 @@ impl Pipeline {
                 Some(Ok(event)) => event,
                 Some(Err(TryRecvError::Disconnected)) => {
                     self.scan = None;
-                    self.scan_due = now + LOCAL_RESCAN;
+                    self.scan_due = if self.scheduler.stopped(self.session, "core:scan") {
+                        now
+                    } else {
+                        now + LOCAL_RESCAN
+                    };
                     break;
                 }
                 _ => break,
@@ -806,6 +1165,8 @@ impl Pipeline {
                         self.catalog.upsert(&origin, source);
                     }
                     let count = seen.len();
+                    self.scheduler
+                        .progress(self.session, "core:scan", count as u64, 0);
                     source_progress(
                         &mut self.source_notices,
                         &origin,
@@ -821,6 +1182,7 @@ impl Pipeline {
                     }
                 }
                 ScanEvent::Complete => {
+                    self.scheduler.finished(self.session, "core:scan");
                     let mut seen = std::mem::take(&mut self.scan_seen);
                     for origin in self
                         .catalog
@@ -841,7 +1203,23 @@ impl Pipeline {
     }
 
     fn start_scan(&mut self) {
+        if self.scheduler.stopped(self.session, "core:scan")
+            || !self
+                .source_specs
+                .values()
+                .any(|(_, entry)| entry.plugin_id == LOCAL_FS)
+        {
+            self.scan_started = true;
+            return;
+        }
+        let Some(permit) =
+            self.scheduler
+                .try_permit(self.session, "core:scan", "Scanning files", Lane::Scan, 0)
+        else {
+            return;
+        };
         self.scan_started = true;
+        self.roots_changed = false;
         self.scan_seen.clear();
         let mut roots = Vec::new();
         let initial_scan = self.probed.is_empty();
@@ -891,7 +1269,7 @@ impl Pipeline {
         });
         thread::spawn(move || {
             for (origin, root) in roots {
-                if cancelled.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::Acquire) || permit.cancelled() {
                     return;
                 }
                 let mut batch = Vec::new();
@@ -899,7 +1277,7 @@ impl Pipeline {
                     &root,
                     &extensions,
                     &excluded,
-                    || cancelled.load(Ordering::Acquire),
+                    || cancelled.load(Ordering::Acquire) || permit.cancelled(),
                     |item| {
                         batch.push(item);
                         batch.len() < 64
@@ -916,7 +1294,9 @@ impl Pipeline {
                     return;
                 }
             }
-            let _ = tx.send(ScanEvent::Complete);
+            if !permit.cancelled() {
+                let _ = tx.send(ScanEvent::Complete);
+            }
         });
     }
 
@@ -983,76 +1363,258 @@ impl Pipeline {
             .collect();
         for id in changed {
             self.probed.remove(&id);
-            if self.probe.as_ref().is_some_and(|probe| probe.id == id) {
-                self.probe = None;
+            self.catalog.dirty_probes.push_back(id);
+            for probe in self.probes.iter().filter(|probe| probe.id == id) {
+                probe.cancellation.store(true, Ordering::Release);
             }
             self.catalog.probe(id, BTreeMap::new(), Vec::new());
         }
     }
 
+    pub(crate) fn viewport_position(&mut self, position: [f32; 3]) {
+        self.viewport = position
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(position);
+    }
+
+    fn distance_to_view(&self, id: u64) -> u32 {
+        let Some(viewport) = self.viewport else {
+            return 0;
+        };
+        let Some(point) = self.positions.borrow().get(&id).copied() else {
+            return u32::MAX;
+        };
+        (point
+            .into_iter()
+            .zip(viewport)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            * 1024.0) as u32
+    }
+
     fn poll_probe(&mut self) {
         self.unapproved_probes
             .retain(|id| self.catalog.item(*id).is_some());
-        if let Some(probe) = &self.probe {
-            match probe.rx.try_recv() {
-                Ok((facets, reprs)) => {
-                    if self
-                        .catalog
-                        .item(probe.id)
-                        .is_some_and(|item| item.primary_rev == probe.primary_rev)
-                    {
-                        self.catalog.probe(probe.id, facets, reprs);
-                    }
-                    self.probe = None;
+        let mut index = 0;
+        let mut drained = 0;
+        while index < self.probes.len() && drained < 256 {
+            let probe = &self.probes[index];
+            let output = match probe.rx.try_recv() {
+                Ok(output) => output,
+                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.probe = None;
-                }
-                Err(TryRecvError::Empty) => return,
-            }
-        }
-        for _ in 0..64 {
-            let next = self.catalog.items().find_map(|item| {
-                if self.probed.get(&item.id) == Some(&item.primary_rev) {
-                    return None;
-                }
-                let file = item.primary_file();
-                let repr = file.and_then(|(owner, repr, path)| {
-                    self.approved_representation(Path::new(path), Some(owner))
-                        .then(|| repr.clone())
-                });
-                Some((item.id, item.primary_rev, file.is_some(), repr))
-            });
-            let Some((id, primary_rev, has_file, repr)) = next else {
-                return;
             };
-            self.probed.insert(id, primary_rev);
-            let Some(repr) = repr else {
-                if has_file {
-                    self.unapproved_probes.insert(id);
-                }
+            let probe = self.probes.swap_remove(index);
+            drained += 1;
+            self.finish_probe(probe, output);
+        }
+        if self.scheduler.stopped(self.session, "core:probe") {
+            return;
+        }
+        let order = self
+            .viewport
+            .map(|position| (self.catalog.source_revision, position));
+        if order.is_some() && self.probe_order != order {
+            self.probe_order = order;
+            let mut queue = std::mem::take(&mut self.catalog.dirty_probes);
+            queue
+                .make_contiguous()
+                .sort_by_cached_key(|id| self.distance_to_view(*id));
+            self.catalog.dirty_probes = queue;
+            let mut media = std::mem::take(&mut self.probe_media);
+            media
+                .make_contiguous()
+                .sort_by_cached_key(|id| self.distance_to_view(*id));
+            self.probe_media = media;
+        }
+        if self.scheduler.parallel_media() {
+            self.poll_media_probe();
+        }
+        for _ in 0..256 {
+            let Some(id) = self.catalog.dirty_probes.pop_front() else {
+                break;
+            };
+            if self.is_media_probe(id) {
+                self.probe_media.push_back(id);
                 continue;
-            };
-            self.unapproved_probes.remove(&id);
-            if repr.mime.starts_with("video/") || repr.mime.starts_with("audio/") {
-                let cache = self.cache.join("posters");
-                let cancelled = self.cancelled.clone();
-                let (tx, rx) = mpsc::channel();
-                thread::spawn(move || {
-                    let _ = tx.send(core_builtin::probe_file_cancellable(&repr, &cache, || {
-                        cancelled.load(Ordering::Acquire)
-                    }));
-                });
-                self.probe = Some(Probe {
-                    id,
-                    primary_rev,
-                    rx,
-                });
-                return;
             }
-            let (facets, reprs) = core_builtin::probe_file(&repr, &self.cache);
-            self.catalog.probe(id, facets, reprs);
+            if !self.start_probe(id, false) {
+                self.catalog.dirty_probes.push_front(id);
+                break;
+            }
         }
+        if self.catalog.dirty_probes.is_empty() {
+            self.poll_media_probe();
+        }
+        let pending = self.catalog.dirty_probes.len() + self.probe_media.len() + self.probes.len();
+        if pending == 0 {
+            self.scheduler.finished(self.session, "core:probe");
+        } else {
+            self.scheduler.progress(
+                self.session,
+                "core:probe",
+                self.probe_done,
+                self.probe_done + pending as u64,
+            );
+        }
+    }
+
+    fn is_media_probe(&self, id: u64) -> bool {
+        self.catalog
+            .item(id)
+            .and_then(Item::primary_file)
+            .is_some_and(|(_, repr, _)| {
+                repr.mime.starts_with("video/") || repr.mime.starts_with("audio/")
+            })
+    }
+
+    fn poll_media_probe(&mut self) {
+        while !self.probes.iter().any(|probe| probe.media) {
+            let Some(id) = self.probe_media.pop_front() else {
+                break;
+            };
+            if !self.start_probe(id, true) {
+                self.probe_media.push_front(id);
+                break;
+            }
+        }
+    }
+
+    fn finish_probe(&mut self, probe: Probe, output: Option<ProbeOutput>) {
+        if self
+            .catalog
+            .item(probe.id)
+            .is_none_or(|item| item.primary_rev != probe.primary_rev)
+        {
+            return;
+        }
+        if probe.cancellation.load(Ordering::Acquire) {
+            if !self.probes.iter().any(|active| active.id == probe.id) {
+                self.probed.remove(&probe.id);
+                self.catalog.dirty_probes.push_back(probe.id);
+            }
+            return;
+        }
+        self.probed.insert(probe.id, probe.primary_rev);
+        if let Some((facets, reprs)) = output {
+            self.catalog.probe(probe.id, facets, reprs);
+            self.cache_rev += 1;
+        } else {
+            self.unapproved_probes.insert(probe.id);
+        }
+        self.probe_done += 1;
+    }
+
+    fn start_probe(&mut self, id: u64, media: bool) -> bool {
+        if self.pending_probe_item(id).is_none() {
+            if self.catalog.item(id).is_none() {
+                self.probed.remove(&id);
+                self.unapproved_probes.remove(&id);
+            }
+            return true;
+        }
+        let lane = if media { Lane::MediaProbe } else { Lane::Cpu };
+        let Some(permit) = self.scheduler.try_permit(
+            self.session,
+            "core:probe",
+            "Reading file info",
+            lane,
+            self.distance_to_view(id),
+        ) else {
+            return false;
+        };
+        let cancellation = permit.cancellation();
+        let mut jobs = Vec::with_capacity(if media { 1 } else { IMAGE_PROBE_BATCH });
+        jobs.extend(self.probe_job(id, media, &cancellation));
+        if !media {
+            // Amortize thread creation and the session tick across short header reads.
+            for _ in 1..IMAGE_PROBE_BATCH {
+                let Some(id) = self.catalog.dirty_probes.pop_front() else {
+                    break;
+                };
+                if self.is_media_probe(id) {
+                    self.probe_media.push_back(id);
+                } else {
+                    jobs.extend(self.probe_job(id, false, &cancellation));
+                }
+            }
+        }
+        let cache = self.cache.join("posters");
+        let session_cancelled = self.cancelled.clone();
+        thread::spawn(move || {
+            let cancelled = || session_cancelled.load(Ordering::Acquire) || permit.cancelled();
+            for job in jobs {
+                if cancelled() {
+                    break;
+                }
+                let output = match &job.repr.access {
+                    RepresentationAccess::FilePath { path }
+                        if approved_path(Path::new(path), &job.roots).is_some() =>
+                    {
+                        Some(core_builtin::probe_file_cancellable(
+                            &job.repr, &cache, cancelled,
+                        ))
+                    }
+                    _ => None,
+                };
+                let _ = job.result.send(output);
+            }
+        });
+        true
+    }
+
+    fn pending_probe_item(&self, id: u64) -> Option<&Item> {
+        let item = self.catalog.item(id)?;
+        if self.probed.get(&id) == Some(&item.primary_rev)
+            || self.probes.iter().any(|probe| {
+                probe.id == id
+                    && probe.primary_rev == item.primary_rev
+                    && !probe.cancellation.load(Ordering::Acquire)
+            })
+        {
+            return None;
+        }
+        item.primary_file()?;
+        Some(item)
+    }
+
+    fn probe_job(
+        &mut self,
+        id: u64,
+        media: bool,
+        cancellation: &Arc<AtomicBool>,
+    ) -> Option<ProbeJob> {
+        let item = self.pending_probe_item(id)?;
+        let (owner, repr, _) = item.primary_file()?;
+        let mut roots = self.representation_roots(Some(owner));
+        if let Some(extra) = self
+            .source_read_roots
+            .read()
+            .expect("source roots")
+            .get(&owner.plugin_id)
+        {
+            roots.extend(extra.iter().cloned());
+        }
+        let repr = repr.clone();
+        let primary_rev = item.primary_rev;
+        let (result, rx) = mpsc::channel();
+        self.unapproved_probes.remove(&id);
+        self.probes.push(Probe {
+            id,
+            primary_rev,
+            rx,
+            cancellation: cancellation.clone(),
+            media,
+        });
+        Some(ProbeJob {
+            repr,
+            roots,
+            result,
+        })
     }
 
     fn representation_roots(&self, owner: Option<&Origin>) -> Vec<PathBuf> {
@@ -1086,16 +1648,12 @@ impl Pipeline {
         self.poll_fetches();
         self.poll_enrichers();
         self.poll_layout();
+        self.save_cache(now, false);
     }
 
     fn discovery_active(&self) -> bool {
         !self.scan_started
             || self.scan.is_some()
-            || self.probe.is_some()
-            || self
-                .catalog
-                .items()
-                .any(|item| self.probed.get(&item.id) != Some(&item.primary_rev))
             || self.source_specs.iter().any(|(key, (_, entry))| {
                 entry.plugin_id != LOCAL_FS
                     && self.plugins.get(&entry.plugin_id).is_some_and(|plugin| {
@@ -1107,6 +1665,10 @@ impl Pipeline {
                                     | spatial_api::PluginStatus::Unknown
                             )
                     })
+                    && !self.scheduler.stopped(
+                        self.session,
+                        &format!("{}:source", self.source_specs[key].0.alias),
+                    )
                     && self
                         .sources
                         .get(key)
@@ -1120,7 +1682,8 @@ impl Pipeline {
 
     pub fn layout_handoff_pending(&self, previous_layout: &str) -> bool {
         let active = self.active_layout();
-        if active == previous_layout {
+        if active == previous_layout || self.scheduler.stopped(self.session, &layout_task(&active))
+        {
             return false;
         }
         if self
@@ -1147,11 +1710,8 @@ impl Pipeline {
         let active = self.active_layout();
         !self.discovery_active()
             && self.fetches.is_empty()
-            && self.pending_layout.is_none()
-            && self
-                .layout_plugin(&active)
-                .is_none_or(|(plugin, _)| !self.layout_enrichment_active(plugin))
             && (active == GRID
+                || self.scheduler.stopped(self.session, &layout_task(&active))
                 || self.layouts.contains_key(&active)
                 || self
                     .failed_layout
@@ -1162,21 +1722,13 @@ impl Pipeline {
                     .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Error))
     }
 
-    fn layout_enrichment_active(&self, plugin: &Plugin) -> bool {
-        let owner = plugin.id.to_string();
-        plugin.status == spatial_api::PluginStatus::Running
-            && (self.enrichment.keys().any(|(id, _)| id == &owner)
-                || self.pending_retry.iter().any(|((id, _, item), retry)| {
-                    id == &owner && !retry.background && self.catalog.item(*item).is_some()
-                })
-                || self
-                    .retry_batches
-                    .iter()
-                    .any(|((id, _), batches)| id == &owner && !batches.is_empty()))
-    }
-
     pub fn ready(&self) -> bool {
-        self.initial_load_settled() && !self.ingest_active()
+        self.initial_load_settled()
+            && self.pending_layout.is_none()
+            && !self.ingest_active()
+            && self.probes.is_empty()
+            && self.catalog.dirty_probes.is_empty()
+            && self.probe_media.is_empty()
     }
 
     fn active_layout(&self) -> String {
@@ -1303,6 +1855,18 @@ impl Pipeline {
 
     fn poll_layout(&mut self) {
         let id = self.active_layout();
+        let task_id = layout_task(&id);
+        let run_now = self.scheduler.run_requested(self.session, &task_id);
+        if self
+            .pending_layout
+            .as_ref()
+            .is_some_and(|work| work.permit.as_ref().is_some_and(Permit::cancelled))
+        {
+            if let Some(submit) = self.pending_layout.take().and_then(|work| work.submit) {
+                self.reject(&submit, "Layout cancelled".into(), false);
+            }
+            self.layout_attempt = None;
+        }
         let available = self
             .layout_plugin(&id)
             .is_some_and(|(plugin, _)| plugin.status == spatial_api::PluginStatus::Running);
@@ -1355,10 +1919,8 @@ impl Pipeline {
         let superseded_by_submit = in_flight_submit.is_none() && queued_submit.is_some();
         let view_controls = self.current_plugin_controls(plugin, submit);
         let place_score_channel = bindings.axis_channel(decl.score_axis);
-        let owner = plugin.id.to_string();
-        let catalog_complete = !self.discovery_active()
-            && self.fetches.is_empty()
-            && !self.layout_enrichment_active(plugin);
+        let catalog_complete = !self.discovery_active() && self.fetches.is_empty();
+        let cache_key = self.layout_cache_key(plugin, &id, submit, &bindings, decl.score_axis);
         let catalog_id = signature(&self.entries);
         let request_key = signature(&(
             &catalog_id,
@@ -1389,12 +1951,38 @@ impl Pipeline {
             let count = self.sources.get(key).map_or(0, |work| work.warnings.len());
             *source_warnings.entry(origin.plugin_id.clone()).or_default() += count;
         }
+        if self.scheduler.stopped(self.session, &task_id) && submit.is_none() {
+            return;
+        }
+        if self.layouts.contains_key(&id)
+            && submit.is_none()
+            && !run_now
+            && self.layout_changes.as_ref().is_some_and(|changes| {
+                !changes.ids.is_empty()
+                    && changes.ids.len() < (self.catalog.len() / 20).max(256)
+                    && changes.due > Instant::now()
+            })
+            && self
+                .last_layout_request
+                .as_ref()
+                .is_some_and(|(key, source_rev)| {
+                    key == &request_key && *source_rev == self.catalog.source_revision
+                })
+            && catalog_complete
+        {
+            return;
+        }
+        let changes_pending = self
+            .layout_changes
+            .as_ref()
+            .is_some_and(|changes| !changes.ids.is_empty());
+        let enrichment_rev = self.enrichment_layout_rev + u64::from(changes_pending);
         let request_inputs = (
             &request_key,
             &catalog_id,
             catalog_complete,
             &source_warnings,
-            self.enrichment_layout_rev.get(&owner),
+            enrichment_rev,
         );
         let dirty_key = signature(&(
             self.catalog.revision,
@@ -1404,6 +1992,7 @@ impl Pipeline {
             &self.schemas,
         ));
         if !superseded_by_submit
+            && !run_now
             && self
                 .layout_input_rev
                 .as_ref()
@@ -1447,7 +2036,7 @@ impl Pipeline {
             facets_revision,
         ));
         let layout_input_rev = Some((dirty_key, signature.clone()));
-        if !superseded_by_submit && self.layout_attempt.as_ref() == Some(&signature) {
+        if !superseded_by_submit && !run_now && self.layout_attempt.as_ref() == Some(&signature) {
             self.layout_input_rev = layout_input_rev;
             self.complete_layout();
             return;
@@ -1472,11 +2061,36 @@ impl Pipeline {
             place_score_channel,
         };
         let plugin_id = plugin.id.to_string();
-        let submit = self
-            .pending_layout
-            .take()
-            .and_then(|pending| pending.submit)
-            .or_else(|| submit_index.and_then(|index| self.submits.remove(index)));
+        let lane = if submit.is_some() {
+            Lane::Interactive
+        } else {
+            Lane::Layout
+        };
+        // A submit bypasses foreground backpressure and can supersede its running layout.
+        let permit_id = if lane == Lane::Interactive {
+            "core:submit-layout"
+        } else {
+            &task_id
+        };
+        let old_submit = self.pending_layout.take().and_then(|work| work.submit);
+        let Some(permit) =
+            self.scheduler
+                .try_permit(self.session, permit_id, "Updating layout", lane, 0)
+        else {
+            if let Some(submit) = old_submit {
+                self.submits.push_front(submit);
+            }
+            return;
+        };
+        if let Some(changes) = &mut self.layout_changes {
+            if !changes.ids.is_empty() {
+                self.enrichment_layout_rev += 1;
+                changes.ids.clear();
+                changes.delay = (changes.delay * 2).min(Duration::from_secs(10));
+            }
+        }
+        let submit =
+            old_submit.or_else(|| submit_index.and_then(|index| self.submits.remove(index)));
         let call = self.supervisor.call_with(
             &plugin_id,
             LAYOUT_PROJECT,
@@ -1488,6 +2102,7 @@ impl Pipeline {
             },
         );
         self.layout_input_rev = layout_input_rev;
+        self.last_layout_request = Some((request_key.clone(), self.catalog.source_revision));
         self.layout_attempt = Some(signature.clone());
         self.failed_layout = None;
         match call {
@@ -1499,6 +2114,8 @@ impl Pipeline {
                     request_key,
                     call,
                     submit,
+                    permit: Some(permit),
+                    cache_key,
                 })
             }
             Err(error) => self.fail_layout(id, signature, submit, error.to_string(), false),
@@ -1530,6 +2147,9 @@ impl Pipeline {
         reason: String,
         clear_drafts: bool,
     ) {
+        self.layouts_rev += 1;
+        self.scheduler
+            .failed(self.session, &layout_task(&id), reason.clone());
         self.failed_layout = Some((id, signature));
         if let Some(submit) = submit {
             self.reject(&submit, reason, clear_drafts);
@@ -1581,6 +2201,8 @@ impl Pipeline {
     }
 
     fn handle_layout_result(&mut self, pending: LayoutWork, mut result: LayoutProjectResult) {
+        self.layouts_rev += 1;
+        let task_id = layout_task(&pending.id);
         if let Some(reason) = result.error.take() {
             self.record_layout_diagnostics(&pending.id, &pending.catalog_id, &mut result);
             self.fail_layout(
@@ -1592,6 +2214,7 @@ impl Pipeline {
             );
             return;
         }
+        self.scheduler.finished(self.session, &task_id);
         if let Some(submit) = &pending.submit {
             self.accept(submit);
         }
@@ -1630,6 +2253,24 @@ impl Pipeline {
         }
         self.layout_attempt = Some(pending.signature);
         self.failed_layout = None;
+        if result.points.len() <= MAX_ITEMS
+            && result.unmapped_reasons.len() <= MAX_ITEMS
+            && result.excluded_ids.len() <= MAX_ITEMS
+            && result
+                .scores
+                .as_ref()
+                .is_none_or(|scores| scores.values.len() <= MAX_ITEMS)
+        {
+            self.persisted_layouts
+                .retain(|entry| entry.id != pending.id || entry.request_key != pending.cache_key);
+            self.persisted_layouts.push_front(CachedProjection {
+                id: pending.id.clone(),
+                request_key: pending.cache_key,
+                result: result.clone(),
+            });
+            self.persisted_layouts.truncate(MAX_LAYOUTS);
+            self.cache_rev += 1;
+        }
         self.layouts.insert(
             pending.id,
             CachedLayout {
@@ -1750,6 +2391,9 @@ impl Pipeline {
             .enrichment
             .iter_mut()
             .filter_map(|(key, work)| {
+                if work.permit.cancelled() {
+                    return None;
+                }
                 work.call
                     .try_result::<EnrichBatchResult>()
                     .map(|result| (key.clone(), result))
@@ -1775,14 +2419,19 @@ impl Pipeline {
     fn start_enrichment(&mut self, plugin: &Plugin, decl: &EnricherDecl) {
         let enricher = enricher(plugin, decl);
         let key = (plugin.id.to_string(), enricher.clone());
-        if self.enrichment.contains_key(&key) {
+        let task_id = enrich_task(plugin, decl);
+        if let Some(work) = self.enrichment.get(&key) {
+            if work.permit.cancelled() {
+                let work = self.enrichment.remove(&key).expect("cancelled work");
+                for (id, (fence, _)) in &work.fences {
+                    self.catalog.requeue(*id, &enricher, fence);
+                }
+                if let Some(submit) = work.submit {
+                    self.reject(&submit, "Enrichment cancelled".into(), false);
+                }
+            }
             return;
         }
-        let ids = self
-            .retry_batches
-            .get_mut(&key)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| self.catalog.items().map(|item| item.id).collect());
         let request_id = self.supervisor.id();
         let accepts_submit = !self
             .enrichment
@@ -1809,18 +2458,76 @@ impl Pipeline {
         let submit = submit_index.and_then(|index| self.submits.get(index));
         let controls = self.enrich_controls(plugin, submit);
         let now = Instant::now();
+        let lane = if decl.resources == EnricherResource::Gpu {
+            Lane::Gpu
+        } else {
+            Lane::Cpu
+        };
+        let label = if key.0 == "builtin:embeddings" {
+            "Embedding media"
+        } else {
+            plugin.alias.as_str()
+        };
+        let run_now = self.scheduler.run_requested(self.session, &task_id);
+        if self.scheduler.stopped(self.session, &task_id) {
+            return;
+        }
+        if submit.is_none() && !run_now && lane == Lane::Gpu {
+            let auto_index = plugin.settings.get("auto_index");
+            let background = matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle" || mode == "always")
+                || (key.0 == "builtin:embeddings" && auto_index.is_none());
+            let prefix = format!("score:{}:", plugin.alias);
+            let consumed = self
+                .layout_plugin(&self.active_layout())
+                .is_some_and(|(owner, _)| owner.id == plugin.id)
+                || self.bindings().uses_prefix(&prefix);
+            if !(background || consumed) {
+                self.scheduler
+                    .waiting(self.session, &task_id, label, lane, "Idle");
+                return;
+            }
+        }
+        let planning_rev = (self.catalog.revision, self.probe_done);
+        if submit.is_none()
+            && !run_now
+            && self.enrich_idle.get(&key).is_some_and(|(rev, due)| {
+                now < *due && (*rev == planning_rev || self.retry_delay.contains_key(&key))
+            })
+        {
+            return;
+        }
+        if !self
+            .scheduler
+            .may_prepare(self.session, &task_id, label, lane)
+        {
+            return;
+        }
+        let retry_batch = self.retry_batches.get(&key).and_then(VecDeque::front);
+        let mut ids = retry_batch
+            .cloned()
+            .unwrap_or_else(|| self.catalog.items().map(|item| item.id).collect());
+        let retrying_split = retry_batch.is_some();
+        if self.viewport.is_some() {
+            ids.sort_by_cached_key(|id| self.distance_to_view(*id));
+        }
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
         let mut batch = Vec::new();
         let mut fetches = Vec::new();
         let mut unavailable = Vec::new();
+        let mut retry_due = None;
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let mut settled = 0u64;
+        let total = ids.len() as u64;
         for id in ids {
             if batch.len() >= BATCH_SIZE {
                 break;
             }
             let retry_key = (key.0.clone(), enricher.clone(), id);
             if let Some(retry) = self.pending_retry.get(&retry_key) {
-                if now < retry.due {
+                if now < retry.due && submit.is_none() && !run_now {
+                    retry_due =
+                        Some(retry_due.map_or(retry.due, |due: Instant| due.min(retry.due)));
                     continue;
                 }
                 self.pending_retry.remove(&retry_key);
@@ -1829,7 +2536,17 @@ impl Pipeline {
             let Some(item) = self.catalog.item(id) else {
                 continue;
             };
+            if probing
+                && item.primary_file().is_some()
+                && self.probed.get(&id) != Some(&item.primary_rev)
+            {
+                continue;
+            }
             let (gen, poison_gen) = input_gens(plugin, decl, &enricher, item, &controls);
+            if item.has_generation(&enricher, &gen) {
+                settled += 1;
+                continue;
+            }
             let pending = |index, stamp| Fence {
                 request_id,
                 gen: gen.clone(),
@@ -1904,10 +2621,8 @@ impl Pipeline {
                         .map(|origin| (self.source_read_roots.clone(), origin.plugin_id.clone())),
                 });
             }
-            if self.catalog.begin(id, &enricher, fence.clone()) {
-                fences.insert(id, (fence, poison_gen));
-                batch.push(input);
-            }
+            fences.insert(id, (fence, poison_gen));
+            batch.push(input);
         }
         for (id, index) in fetches {
             self.fetch(id, index);
@@ -1926,8 +2641,47 @@ impl Pipeline {
             plugin.worker_gen,
             plugin.config_rev,
         );
-        if batch.is_empty() && submit_index.is_none() && self.announced.contains(&announcement) {
+        if batch.is_empty()
+            && submit_index.is_none()
+            && !run_now
+            && self.announced.contains(&announcement)
+        {
+            if retrying_split {
+                self.retry_batches
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front);
+                return;
+            }
+            self.enrich_idle.insert(
+                key,
+                (
+                    (self.catalog.revision, self.probe_done),
+                    retry_due.unwrap_or(now + LOCAL_RESCAN),
+                ),
+            );
+            if retry_due.is_none() {
+                self.scheduler.finished(self.session, &task_id);
+            }
             return;
+        }
+        let distance = batch
+            .first()
+            .map_or(0, |item| self.distance_to_view(item.item_id));
+        let Some(permit) = self
+            .scheduler
+            .try_permit(self.session, &task_id, label, lane, distance)
+        else {
+            return;
+        };
+        if retrying_split {
+            self.retry_batches
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front);
+        }
+        self.scheduler
+            .progress(self.session, &task_id, settled, total);
+        for (id, (fence, _)) in &fences {
+            self.catalog.begin(*id, &enricher, fence.clone());
         }
         let params = EnrichBatchParams {
             enricher_id: decl.id.clone(),
@@ -1952,6 +2706,7 @@ impl Pipeline {
                 self.enrichment.insert(
                     key,
                     EnrichWork {
+                        permit,
                         call,
                         fences,
                         generation: plugin.worker_gen,
@@ -2041,6 +2796,51 @@ impl Pipeline {
                     return;
                 };
                 let controls = self.enrich_controls(plugin, work.submit.as_ref());
+                let task_id = enrich_task(plugin, decl);
+                let lane = if decl.resources == EnricherResource::Gpu {
+                    Lane::Gpu
+                } else {
+                    Lane::Cpu
+                };
+                let deferred = result
+                    .results
+                    .iter()
+                    .any(|output| output.background_pending);
+                let now = Instant::now();
+                let delay = if deferred {
+                    let delay = self
+                        .retry_delay
+                        .get(key)
+                        .map_or(PENDING_RETRY_DELAY, |delay| {
+                            (*delay * 2).min(Duration::from_secs(30))
+                        });
+                    self.retry_delay.insert(key.clone(), delay);
+                    self.enrich_idle.insert(
+                        key.clone(),
+                        ((self.catalog.revision, self.probe_done), now + delay),
+                    );
+                    self.scheduler.waiting(
+                        self.session,
+                        &task_id,
+                        if plugin_id == "builtin:embeddings" {
+                            "Embedding media"
+                        } else {
+                            plugin.alias.as_str()
+                        },
+                        lane,
+                        if lane == Lane::Gpu {
+                            self.gpu_waits
+                                .get(plugin_id)
+                                .map_or("Waiting for GPU memory", String::as_str)
+                        } else {
+                            "Retrying"
+                        },
+                    );
+                    delay
+                } else {
+                    self.retry_delay.remove(key);
+                    PENDING_RETRY_DELAY
+                };
                 let mut remaining = work.fences;
                 for output in result.results {
                     let id = output.item_id;
@@ -2061,8 +2861,12 @@ impl Pipeline {
                         self.pending_retry.insert(
                             (plugin_id.clone(), enricher.clone(), id),
                             PendingRetry {
-                                due: Instant::now() + PENDING_RETRY_DELAY,
-                                background: output.background_pending,
+                                due: now
+                                    + if output.background_pending {
+                                        delay
+                                    } else {
+                                        PENDING_RETRY_DELAY
+                                    },
                             },
                         );
                         continue;
@@ -2072,11 +2876,28 @@ impl Pipeline {
                         .keys()
                         .map(|name| format!("score:{}:{name}", enricher.alias))
                         .collect();
+                    let old_facet_rev = item.facet_rev;
+                    let placed_by_plugin = output.state == Some(EnricherItemState::Done)
+                        && !plugin.manifest.layouts.is_empty();
                     if self.catalog.settle(enricher, output) {
-                        *self
-                            .enrichment_layout_rev
-                            .entry(plugin_id.clone())
-                            .or_default() += 1;
+                        if self
+                            .catalog
+                            .item(id)
+                            .is_some_and(|item| item.facet_rev != old_facet_rev)
+                            || placed_by_plugin
+                            || !scores.is_empty()
+                        {
+                            let changes =
+                                self.layout_changes.get_or_insert_with(|| LayoutChanges {
+                                    ids: BTreeSet::new(),
+                                    due: now,
+                                    delay: PENDING_RETRY_DELAY,
+                                });
+                            if changes.ids.is_empty() {
+                                changes.due = now + changes.delay;
+                            }
+                            changes.ids.insert(id);
+                        }
                         remaining.remove(&id);
                         self.pending_retry
                             .remove(&(plugin_id.clone(), enricher.clone(), id));
@@ -2086,10 +2907,11 @@ impl Pipeline {
                 for (id, (fence, _)) in remaining {
                     self.catalog.requeue(id, enricher, &fence);
                 }
-                self.sections.insert(
-                    (plugin_id.clone(), format!("enrich:{}", enricher.id)),
-                    result.sections,
-                );
+                let section = (plugin_id.clone(), format!("enrich:{}", enricher.id));
+                if self.sections.get(&section) != Some(&result.sections) {
+                    self.sections.insert(section, result.sections);
+                    self.sections_rev += 1;
+                }
                 for mut schema in result.facet_schemas {
                     schema.key = qualify(&enricher.alias, &schema.key);
                     self.schemas.insert(schema.key.clone(), schema);
@@ -2123,6 +2945,21 @@ impl Pipeline {
                 }
             }
             Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason)) => {
+                if let Some(plugin) = self.plugins.get(plugin_id) {
+                    if let Some(decl) = plugin
+                        .manifest
+                        .enrichers
+                        .iter()
+                        .find(|decl| decl.id == enricher.id)
+                    {
+                        self.scheduler.failed(
+                            self.session,
+                            &enrich_task(plugin, decl),
+                            reason.clone(),
+                        );
+                    }
+                }
+
                 for (id, (fence, _)) in work.fences {
                     self.catalog.settle(
                         enricher,
@@ -2181,7 +3018,50 @@ impl Pipeline {
             .fold(self.applied_submit, u64::min)
     }
 
+    #[cfg(test)]
     pub fn scene(&self) -> Result<Scene> {
+        Ok((*self.cached_scene()?).clone())
+    }
+
+    pub(crate) fn cached_scene(&self) -> Result<Arc<Scene>> {
+        let rejection = self
+            .rejection
+            .as_ref()
+            .map(|r| (r.submit_seq, &r.section, &r.message));
+        let key = signature(&(
+            self.catalog.revision,
+            self.layouts_rev,
+            self.plugins_rev,
+            &self.values,
+            &self.entries,
+            self.request.offset,
+            self.page_limit(),
+            self.published_submit(),
+            self.initial_load_settled(),
+            self.sections_rev,
+            &self.known_scores,
+            rejection,
+        ));
+        if let Some((_, scene)) = self
+            .scene_cache
+            .borrow()
+            .as_ref()
+            .filter(|(last, _)| last == &key)
+        {
+            return Ok(scene.clone());
+        }
+        let scene = Arc::new(self.build_scene()?);
+        *self.positions.borrow_mut() = scene
+            .page
+            .points
+            .iter()
+            .map(|point| (point.image_id as u64, point.position))
+            .collect();
+        *self.scene_cache.borrow_mut() = Some((key, scene.clone()));
+        Ok(scene)
+    }
+
+    fn build_scene(&self) -> Result<Scene> {
         let requested = self.active_layout();
         let active = if self.layouts.contains_key(&requested) {
             requested
@@ -2198,11 +3078,13 @@ impl Pipeline {
             .collect();
         let offset = self.request.offset;
         let limit = self.page_limit();
-        let grid = core_builtin::grid(&eligible, &self.values, 0);
-        let frame = self
-            .layouts
-            .get(&active)
-            .map_or(&grid, |cached| &cached.result);
+        let grid;
+        let frame = if let Some(cached) = self.layouts.get(&active) {
+            &cached.result
+        } else {
+            grid = core_builtin::grid(&eligible, &self.values, 0);
+            &grid
+        };
         let using_grid = active == GRID;
         let score_policy = if using_grid {
             ScoreAxisPolicy::ZOverride
@@ -2475,6 +3357,8 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.save_cache(Instant::now(), true);
+        self.scheduler.remove_session(self.session);
         self.cancelled.store(true, Ordering::Release);
         self.source_read_roots
             .write()
@@ -2482,6 +3366,28 @@ impl Drop for Pipeline {
             .clear();
         self.scan = None;
         self.supervisor.unsubscribe(self.session);
+    }
+}
+
+fn remap_values<T>(remap: &BTreeMap<u64, u64>, values: BTreeMap<u64, T>) -> BTreeMap<u64, T> {
+    values
+        .into_iter()
+        .filter_map(|(id, value)| Some((*remap.get(&id)?, value)))
+        .collect()
+}
+
+fn layout_task(id: &str) -> String {
+    id.split_once("::").map_or_else(
+        || "core:layout".into(),
+        |(alias, _)| format!("{alias}:layout"),
+    )
+}
+
+fn enrich_task(plugin: &Plugin, decl: &EnricherDecl) -> String {
+    if plugin.manifest.enrichers.len() == 1 {
+        format!("{}:enricher", plugin.alias)
+    } else {
+        format!("{}:enricher:{}", plugin.alias, decl.id)
     }
 }
 
@@ -2678,6 +3584,186 @@ fn valid_value(widget: &ControlWidget, value: &ControlValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drain_probe(pipeline: &mut Pipeline) {
+        pipeline.poll_probe();
+        let probe = pipeline.probes.pop().expect("probe submitted");
+        let result = probe
+            .rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("probe returned");
+        pipeline.finish_probe(probe, result);
+    }
+
+    #[test]
+    fn warm_start_restores_layout_ids_and_probes_then_reconciles_changed_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let media = scratch.path().join("media");
+        let bundled = scratch.path().join("plugins");
+        let plugin = bundled.join("fixture");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::create_dir(&media).unwrap();
+        std::fs::write(
+            plugin.join("spatial-plugin.toml"),
+            r#"
+schema_version = 1
+id = "fixture"
+version = "1.0.0"
+host_api = "^1"
+runtime = "rust"
+entry = "fixture"
+
+[[layouts]]
+id = "example"
+label = "Example"
+"#,
+        )
+        .unwrap();
+        let cache = scratch.path().join("cache");
+        let state = scratch.path().join("state");
+        let layout = "fixture::example";
+        let request = ProjectionRequest::new(10)
+            .with_roots(vec![media.to_string_lossy().into_owned()])
+            .with_controls(
+                ControlValues::from([(LAYOUT.into(), ControlValue::Text(layout.into()))]),
+                None,
+            );
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+        let keep = media.join("keep.png");
+        let change = media.join("change.png");
+        let delete = media.join("delete.png");
+        for path in [&keep, &change, &delete] {
+            std::fs::write(path, png).unwrap();
+        }
+        let first_supervisor = Supervisor::start(&state, Some(&bundled), &[]).unwrap();
+        let mut first = Pipeline::new(
+            first_supervisor,
+            1,
+            cache.clone(),
+            request.clone(),
+            Identities::default(),
+        );
+        let origin = first.source_specs.values().next().unwrap().0.clone();
+        let before: Vec<_> = [&keep, &change, &delete]
+            .into_iter()
+            .map(|path| {
+                first.catalog.upsert(
+                    &origin,
+                    core_builtin::source_item(path, &BTreeSet::new()).unwrap(),
+                )
+            })
+            .collect();
+        first.poll_probe();
+        while let Some(probe) = first.probes.pop() {
+            let output = probe.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            first.finish_probe(probe, output);
+        }
+        let (plugin, decl) = first.layout_plugin(layout).unwrap();
+        let key = first.layout_cache_key(plugin, layout, None, &first.bindings(), decl.score_axis);
+        first.persisted_layouts.push_front(CachedProjection {
+            id: layout.into(),
+            request_key: key,
+            result: LayoutProjectResult {
+                frame_id: "cached".into(),
+                points: before
+                    .iter()
+                    .map(|id| spatial_plugin_protocol::LayoutPointOutput {
+                        item_id: *id,
+                        position: [41.0, 0.0, 0.0],
+                        group: None,
+                        coordinate_labels: [None, None, None],
+                        mutable_position: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        });
+        first.cache_rev += 1;
+        first.save_cache(Instant::now(), false);
+        assert!(
+            !cache.exists(),
+            "a dirty catalog is saved on the time budget"
+        );
+        drop(first);
+        std::fs::remove_file(&delete).unwrap();
+        std::fs::write(&change, b"changed").unwrap();
+
+        let supervisor = Supervisor::start(&state, Some(&bundled), &[]).unwrap();
+        let mut second = Pipeline::new(supervisor, 2, cache, request, Identities::default());
+        let scene = second.cached_scene().unwrap();
+        assert_eq!(scene.view_key.layout_id, layout);
+        assert_eq!(scene.page.points.len(), 3);
+        assert!(scene
+            .page
+            .points
+            .iter()
+            .all(|point| point.position[0] == 41.0));
+        assert_eq!(scene.page.points[0].image_id as u64, before[0]);
+        assert_eq!(scene.page.points[0].width, Some(2));
+        assert!(Arc::ptr_eq(&scene, &second.cached_scene().unwrap()));
+        let now = Instant::now();
+        second.start_scan();
+        let deadline = now + Duration::from_secs(2);
+        while second.scan.is_some() {
+            second.poll_scan(Instant::now());
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(second.scan_due >= now + Duration::from_secs(30));
+        assert!(second.catalog.item(before[2]).is_none());
+        assert_eq!(
+            second.catalog.item(before[0]).unwrap().facets()["std.width"],
+            FacetValue::Int(2)
+        );
+        assert!(!second
+            .catalog
+            .item(before[1])
+            .unwrap()
+            .facets()
+            .contains_key("std.width"));
+        assert_eq!(
+            second.probed[&before[0]],
+            second.catalog.item(before[0]).unwrap().primary_rev
+        );
+        assert_ne!(
+            second.probed[&before[1]],
+            second.catalog.item(before[1]).unwrap().primary_rev
+        );
+    }
+
+    #[test]
+    fn initial_scene_settles_while_a_file_probe_is_in_flight() {
+        let scratch = tempfile::tempdir().unwrap();
+        let video = scratch.path().join("clip.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            ProjectionRequest::new(10).with_roots(vec![video.to_string_lossy().into_owned()]),
+            Identities::default(),
+        );
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let id = pipeline.catalog.upsert(
+            &origin,
+            core_builtin::source_item(&video, &BTreeSet::new()).unwrap(),
+        );
+        let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
+        let (_tx, rx) = mpsc::channel();
+        pipeline.probes.push(Probe {
+            id,
+            primary_rev,
+            rx,
+            cancellation: Arc::default(),
+            media: true,
+        });
+        pipeline.scan_started = true;
+        assert!(pipeline.initial_load_settled());
+        let scene = pipeline.cached_scene().unwrap();
+        assert!(scene.complete);
+        assert_eq!(scene.page.points[0].width, None);
+    }
 
     #[test]
     fn layout_rpc_diagnostics_preserve_the_last_good_projection() {
@@ -2894,6 +3980,7 @@ label = "Example"
                     failed: false,
                     replied: None,
                     call: None,
+                    permit: None,
                 },
             );
         }
@@ -2930,7 +4017,7 @@ label = "Example"
         assert_eq!(imagesize::size(&image).unwrap().width, 2);
         let source = core_builtin::source_item(&image, &BTreeSet::new()).unwrap();
         let id = pipeline.catalog.upsert(origin, source);
-        pipeline.poll_probe();
+        drain_probe(&mut pipeline);
         assert_eq!(
             pipeline.catalog.item(id).unwrap().facets().get("std.width"),
             None
@@ -2943,7 +4030,7 @@ label = "Example"
                     .with_roots(vec![external.to_string_lossy().into_owned()]),
             )
             .unwrap();
-        pipeline.poll_probe();
+        drain_probe(&mut pipeline);
         assert_eq!(
             pipeline.catalog.item(id).unwrap().facets().get("std.width"),
             Some(&FacetValue::Int(2))
@@ -3013,6 +4100,13 @@ label = "Example"
         let key = source.item_key.clone();
         let id = pipeline.catalog.upsert(&origin, source);
         pipeline.poll_probe();
+        let probe = pipeline.probes.pop().unwrap();
+        assert!(probe
+            .rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        pipeline.unapproved_probes.insert(id);
         assert!(pipeline.unapproved_probes.contains(&id));
         pipeline.catalog.remove(&origin, &key);
         pipeline.poll_probe();
@@ -3043,10 +4137,12 @@ label = "Example"
         let id = pipeline.catalog.upsert(&origin, source.clone());
         let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
         let (tx, rx) = mpsc::channel();
-        pipeline.probe = Some(Probe {
+        pipeline.probes.push(Probe {
             id,
             primary_rev,
             rx,
+            media: true,
+            cancellation: Arc::default(),
         });
         pipeline.probed.insert(id, primary_rev);
 
@@ -3054,14 +4150,14 @@ label = "Example"
             .facets
             .insert("std.year".into(), FacetValue::Int(2026));
         pipeline.catalog.upsert(&origin, source);
-        tx.send((
+        tx.send(Some((
             BTreeMap::from([("std.duration_s".into(), FacetValue::Float(1.0))]),
             Vec::new(),
-        ))
+        )))
         .unwrap();
         pipeline.poll_probe();
 
-        assert!(pipeline.probe.is_none());
+        assert!(pipeline.probes.is_empty());
         assert_eq!(
             pipeline
                 .catalog

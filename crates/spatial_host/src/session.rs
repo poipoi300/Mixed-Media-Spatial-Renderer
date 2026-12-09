@@ -4,21 +4,23 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use spatial_api::{
-    ProjectionRequest, SubmitRejection, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
-    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT,
+    ProjectionRequest, SubmitRejection, TaskControlRequest, ViewportRequest,
+    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
+    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
 };
 use spatial_plugin_protocol::{ItemKey, PluginActivityNotice, RepresentationAccess};
 
 use crate::catalog::Identities;
 use crate::composer::Rejection;
 use crate::pipeline::{Pipeline, Scene};
+use crate::scheduler::{Lane, Scheduler};
 use crate::supervisor::{Event, Supervisor};
 
 pub const PROJECTION_DEADLINE: Duration = Duration::from_secs(25);
@@ -40,20 +42,22 @@ struct Manager {
     supervisor: Supervisor,
     cache: PathBuf,
     identities: Identities,
+    scheduler: Scheduler,
     sessions: Mutex<BTreeMap<String, SessionHandle>>,
 }
 
 #[derive(Clone)]
 struct SessionHandle {
     tx: Sender<Command>,
+    session: u64,
+    lookup: Arc<RwLock<LookupIndex>>,
+    worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 enum Command {
     Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
-    Media(Option<String>, String, Sender<Option<MediaTarget>>),
-    Item(String, Sender<Option<ItemTarget>>),
     Action(Value),
     Cancel(Sender<Result<()>>),
     Stop,
@@ -64,6 +68,14 @@ impl Drop for Manager {
         if let Ok(sessions) = self.sessions.get_mut() {
             for session in sessions.values() {
                 let _ = session.tx.send(Command::Stop);
+            }
+            for session in sessions.values() {
+                if let Some(worker) = session.worker.lock().unwrap().take() {
+                    // A worker can temporarily hold the final manager reference during cleanup.
+                    if worker.thread().id() != thread::current().id() {
+                        let _ = worker.join();
+                    }
+                }
             }
         }
     }
@@ -79,11 +91,90 @@ pub enum MediaTarget {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemTarget {
     pub origins: BTreeMap<String, (ItemKey, Option<u64>)>,
     pub caps: Vec<u16>,
     pub cap_table: Vec<String>,
+}
+
+#[derive(Default)]
+struct LookupIndex {
+    revision: Option<(u64, u64)>,
+    media: BTreeMap<ItemKey, MediaTarget>,
+    paths: BTreeMap<String, ItemKey>,
+    items: BTreeMap<ItemKey, ItemTarget>,
+    cap_table: Vec<String>,
+}
+
+impl LookupIndex {
+    fn build(pipeline: &Pipeline, revision: (u64, u64)) -> Self {
+        let catalog = &pipeline.catalog;
+        let mut index = Self {
+            revision: Some(revision),
+            cap_table: catalog.caps().to_vec(),
+            ..Self::default()
+        };
+        let caps: BTreeMap<_, _> = catalog
+            .caps()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| Some((name, u16::try_from(i).ok()?)))
+            .collect();
+        for item in catalog.items() {
+            let media = item
+                .primary_path()
+                .map(|path| MediaTarget::File(path.into()))
+                .or_else(|| {
+                    let (origin, local_key, handle) = item.stream()?;
+                    Some(MediaTarget::Stream {
+                        plugin_id: origin.plugin_id.clone(),
+                        local_key: local_key.clone(),
+                        handle: handle.into(),
+                    })
+                });
+            if let Some(media) = media {
+                index.media.insert(item.key.clone(), media);
+            }
+            index
+                .paths
+                .entry(item.key.as_str().into())
+                .or_insert_with(|| item.key.clone());
+            for (_, _, repr) in item.representations() {
+                if let RepresentationAccess::FilePath { path } = &repr.access {
+                    index
+                        .paths
+                        .entry(path.clone())
+                        .or_insert_with(|| item.key.clone());
+                }
+            }
+            if let Some(url) = item.facets().get("std.source_url") {
+                index
+                    .paths
+                    .entry(url.as_display_string())
+                    .or_insert_with(|| item.key.clone());
+            }
+            let mut origins = BTreeMap::new();
+            for (origin, key) in item.origins() {
+                origins
+                    .entry(origin.plugin_id.clone())
+                    .or_insert_with(|| (key.clone(), pipeline.ingest_for_origin(origin)));
+            }
+            index.items.insert(
+                item.key.clone(),
+                ItemTarget {
+                    origins,
+                    caps: item
+                        .capabilities()
+                        .iter()
+                        .filter_map(|cap| caps.get(cap).copied())
+                        .collect(),
+                    cap_table: Vec::new(),
+                },
+            );
+        }
+        index
+    }
 }
 
 #[derive(Debug)]
@@ -127,11 +218,20 @@ pub fn require_panel(request: &ProjectionRequest) -> Result<()> {
 
 impl Sessions {
     pub fn new(supervisor: Supervisor, cache: PathBuf) -> Self {
+        Self::with_scheduler(supervisor, cache, Scheduler::default())
+    }
+
+    pub(crate) fn with_scheduler(
+        supervisor: Supervisor,
+        cache: PathBuf,
+        scheduler: Scheduler,
+    ) -> Self {
         Self {
             manager: Arc::new(Manager {
                 supervisor,
                 cache,
                 identities: Identities::default(),
+                scheduler,
                 sessions: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -212,6 +312,8 @@ impl Sessions {
         startup: Startup,
     ) -> Result<SessionHandle> {
         let (tx, rx) = mpsc::channel();
+        let lookup = Arc::new(RwLock::new(LookupIndex::default()));
+        let session = self.manager.supervisor.id();
         let worker = WorkerStart {
             id: id.clone(),
             request,
@@ -219,10 +321,13 @@ impl Sessions {
             supervisor: self.manager.supervisor.clone(),
             cache: self.manager.cache.clone(),
             identities: self.manager.identities.clone(),
+            scheduler: self.manager.scheduler.clone(),
+            lookup: lookup.clone(),
+            session,
         };
         let manager = Arc::downgrade(&self.manager);
         let cleanup = id.clone();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name(format!("spatial-session-{}", &id[..8]))
             .spawn(move || {
                 if let Err(error) = worker.run(&rx) {
@@ -234,7 +339,12 @@ impl Sessions {
                     }
                 }
             })?;
-        Ok(SessionHandle { tx })
+        Ok(SessionHandle {
+            tx,
+            session,
+            lookup,
+            worker: Arc::new(Mutex::new(Some(worker))),
+        })
     }
 
     pub fn projection(&self, request: ProjectionRequest) -> Result<Value> {
@@ -293,38 +403,19 @@ impl Sessions {
     fn lookup<T: Eq>(
         &self,
         session: Option<&str>,
-        query: impl Fn(Sender<Option<T>>) -> Command,
+        query: impl Fn(&LookupIndex) -> Option<T>,
     ) -> Result<Option<T>> {
         let handles = match session {
             Some(id) => vec![(id.to_owned(), self.handle(id)?)],
             None => self.all(),
         };
-        let mut replies = Vec::with_capacity(handles.len());
-        for (id, handle) in handles {
-            let (reply, response) = mpsc::channel();
-            if handle.tx.send(query(reply)).is_ok() {
-                replies.push((id, response));
-            } else if session.is_some() {
-                return Err(SessionExpired(id).into());
-            }
-        }
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
         let mut found = None;
-        for (id, reply) in replies {
-            match reply.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Some(value)) => {
-                    if found.as_ref().is_some_and(|previous| previous != &value) {
-                        bail!("Catalog target belongs to multiple sessions");
-                    }
-                    found = Some(value);
+        for (_, handle) in handles {
+            if let Some(value) = query(&handle.lookup.read().expect("catalog lookup")) {
+                if found.as_ref().is_some_and(|previous| previous != &value) {
+                    bail!("Catalog target belongs to multiple sessions");
                 }
-                Err(RecvTimeoutError::Timeout) if session.is_some() => {
-                    return Err(SessionBusy(id).into());
-                }
-                Err(RecvTimeoutError::Disconnected) if session.is_some() => {
-                    return Err(SessionExpired(id).into());
-                }
-                Ok(None) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                found = Some(value);
             }
         }
         Ok(found)
@@ -336,13 +427,40 @@ impl Sessions {
         path: String,
         session: Option<&str>,
     ) -> Result<Option<MediaTarget>> {
-        self.lookup(session, |reply| {
-            Command::Media(key.clone(), path.clone(), reply)
+        let key = match key {
+            Some(key) => match ItemKey::parse(key) {
+                Ok(key) => Some(key),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        self.lookup(session, |index| {
+            let key = key.as_ref().or_else(|| index.paths.get(&path))?;
+            index.media.get(key).cloned()
         })
     }
 
     pub fn item(&self, key: &str, session: Option<&str>) -> Result<Option<ItemTarget>> {
-        self.lookup(session, |reply| Command::Item(key.into(), reply))
+        let Ok(key) = ItemKey::parse(key) else {
+            return Ok(None);
+        };
+        self.lookup(session, |index| {
+            let mut item = index.items.get(&key)?.clone();
+            item.cap_table.clone_from(&index.cap_table);
+            Some(item)
+        })
+    }
+
+    pub(crate) fn control_task(&self, request: TaskControlRequest) -> Result<()> {
+        let handle = self.handle(&request.session_id)?;
+        if !self
+            .manager
+            .scheduler
+            .control(handle.session, &request.task_id, request.action)
+        {
+            bail!("Unknown task {}", request.task_id);
+        }
+        Ok(())
     }
 
     pub(crate) fn follow_action(
@@ -410,6 +528,9 @@ struct WorkerStart {
     supervisor: Supervisor,
     cache: PathBuf,
     identities: Identities,
+    scheduler: Scheduler,
+    lookup: Arc<RwLock<LookupIndex>>,
+    session: u64,
 }
 
 struct YieldCover {
@@ -424,8 +545,13 @@ struct Worker {
     last_contact: Instant,
     activities: BTreeMap<String, (u64, PluginActivityNotice)>,
     activity_seq: u64,
-    activity_dirty: bool,
+    published_activities: BTreeMap<String, (u64, PluginActivityNotice)>,
     activity_events: bool,
+    task_events: bool,
+    task_rev: Option<u64>,
+    last_activity: Option<Instant>,
+    viewport_pose: Option<([f32; 3], [f32; 3])>,
+    lookup: Arc<RwLock<LookupIndex>>,
     gpu_yield_ack: bool,
     publication: Publication,
     initial_complete: bool,
@@ -480,22 +606,32 @@ impl WorkerStart {
             supervisor,
             cache,
             identities,
+            scheduler,
+            lookup,
+            session,
         } = self;
-        let session = supervisor.id();
         let events = supervisor.subscribe(session)?;
         let now = Instant::now();
         let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
         let activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
         let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
+        let task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
         let mut worker = Worker {
-            pipeline: Pipeline::new(supervisor, session, cache, request, identities),
+            pipeline: Pipeline::with_scheduler(
+                supervisor, session, cache, request, identities, scheduler,
+            ),
             stream: StreamState::new(id),
             target: None,
             last_contact: now,
             activities: BTreeMap::new(),
             activity_seq: 0,
-            activity_dirty: false,
+            published_activities: BTreeMap::new(),
             activity_events,
+            task_events,
+            task_rev: None,
+            last_activity: None,
+            viewport_pose: None,
+            lookup,
             gpu_yield_ack,
             publication: Publication::new(now),
             initial_complete: false,
@@ -504,6 +640,7 @@ impl WorkerStart {
             settlement,
             covers: VecDeque::new(),
         };
+        worker.refresh_lookup();
         let finite = match startup {
             Startup::Stream(target) => {
                 worker.attach(target);
@@ -511,7 +648,7 @@ impl WorkerStart {
                 None
             }
             Startup::Finite { tx, deadline } => {
-                let _ = tx.send((worker.pipeline.scene()?.projection_wire(), false));
+                let _ = tx.send((worker.pipeline.cached_scene()?.projection_wire(), false));
                 Some((tx, deadline))
             }
         };
@@ -523,10 +660,11 @@ impl WorkerStart {
                     worker.event(event);
                 }
                 worker.pipeline.tick(now);
+                worker.refresh_lookup();
                 if let Some((tx, deadline)) = &finite {
                     let complete = worker.pipeline.ready() || now + TICK >= *deadline;
                     if tx
-                        .send((worker.pipeline.scene()?.projection_wire(), complete))
+                        .send((worker.pipeline.cached_scene()?.projection_wire(), complete))
                         .is_err()
                         || complete
                     {
@@ -566,6 +704,7 @@ impl WorkerStart {
 impl Worker {
     fn attach(&mut self, target: StreamTarget) {
         self.target = Some(target);
+        self.pipeline.scheduler.attach(self.pipeline.session_id());
         self.pipeline
             .supervisor
             .viewer_presence(self.pipeline.session_id(), self.gpu_yield_ack);
@@ -573,6 +712,8 @@ impl Worker {
 
     fn detach(&mut self) {
         self.target = None;
+        self.pipeline.scheduler.detach(self.pipeline.session_id());
+        self.viewport_pose = None;
         self.pipeline
             .supervisor
             .viewer_presence(self.pipeline.session_id(), false);
@@ -589,11 +730,14 @@ impl Worker {
                 self.stream.resync(request.stream_epoch);
                 self.settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
                 self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
+                self.task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
+                self.task_rev = None;
+                self.last_activity = None;
                 self.gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
                 self.attach(target);
                 self.source_notices.clear();
                 self.covers.clear();
-                self.activity_dirty = !self.activities.is_empty();
+                self.published_activities.clear();
                 let result = self.publish(true);
                 let _ = reply.send(result);
             }
@@ -613,21 +757,45 @@ impl Worker {
                     // These acknowledgements concern the session epoch, so
                     // a layout change can race their delivery safely.
                     self.acknowledge(viewport.yield_ack_seq);
+                    if self.target.is_some() {
+                        let pose = (viewport.position_cube, viewport.forward);
+                        let moved = self.viewport_pose.is_some_and(|previous| {
+                            previous
+                                .0
+                                .into_iter()
+                                .zip(pose.0)
+                                .chain(previous.1.into_iter().zip(pose.1))
+                                .any(|(a, b)| (a - b).abs() > 0.001)
+                        });
+                        let moving = viewport.active && (viewport.speed.abs() > 0.001 || moved);
+                        self.pipeline.scheduler.viewer_load(
+                            self.pipeline.session_id(),
+                            viewport.decode_backlog,
+                            moving,
+                            viewport.lend_gpu,
+                            Instant::now(),
+                        );
+                        if viewport.coord_revision == self.stream.coord_revision {
+                            self.viewport_pose = Some(pose);
+                            self.pipeline.viewport_position(viewport.position_cube);
+                        }
+                    }
                     Ok(())
                 };
                 let _ = reply.send(result);
-            }
-            Command::Media(key, path, reply) => {
-                let _ = reply.send(self.media(key, &path));
-            }
-            Command::Item(key, reply) => {
-                let _ = reply.send(self.item(&key));
             }
             Command::Action(event) => self.send(event),
         }
     }
 
     fn submit(&mut self, request: ProjectionRequest) -> Result<Option<Value>> {
+        let _permit = self.pipeline.scheduler.try_permit(
+            self.pipeline.session_id(),
+            "core:submit",
+            "Applying controls",
+            Lane::Interactive,
+            0,
+        );
         let seq = request.submit_seq;
         if let Some(previous) = self.submit_replies.get(&seq) {
             return previous.clone().map_err(anyhow::Error::msg);
@@ -662,7 +830,7 @@ impl Worker {
     }
 
     fn rejection_wire(&self, rejection: &Rejection) -> Result<Value> {
-        let scene = self.pipeline.scene()?;
+        let scene = self.pipeline.cached_scene()?;
         let mut wire = scene.panel.wire();
         wire["clear_drafts"] = json!(rejection.clear_drafts);
         Ok(json!({"panel": wire}))
@@ -675,12 +843,12 @@ impl Worker {
                 generation,
                 notice,
             } => {
+                self.pipeline.plugin_activity(&plugin_id, &notice);
                 if notice == PluginActivityNotice::default() {
                     self.activities.remove(&plugin_id);
                 } else {
                     self.activities.insert(plugin_id, (generation, notice));
                 }
-                self.activity_dirty = true;
             }
             Event::Source {
                 plugin_id,
@@ -728,7 +896,7 @@ impl Worker {
             }
         }
         self.stream.rejections_dirty |= rejected;
-        let count = self.pipeline.catalog.items().count();
+        let count = self.pipeline.catalog.len();
         let previous = self.stream.previous.as_ref();
         let handoff_pending = previous.is_some_and(|scene| {
             self.pipeline
@@ -745,29 +913,47 @@ impl Worker {
                     .publication
                     .due(now, count, self.pipeline.ingest_active()))
         {
-            let mut scene = self.pipeline.scene()?;
+            let mut scene = self.pipeline.cached_scene()?;
             self.initial_complete |= settled;
-            scene.complete = self.initial_complete;
+            if scene.complete != self.initial_complete {
+                Arc::make_mut(&mut scene).complete = self.initial_complete;
+            }
             self.publication.record(now, count);
             self.publication.rejection = self.pipeline.rejection.clone();
-            if let Some(value) = self.stream.publish(scene) {
-                self.send(value);
-            }
+            self.send_scenes(scene);
         } else if force_baseline || rejected {
             if let Some(scene) = previous.cloned() {
-                if let Some(value) = self.stream.publish(scene) {
-                    self.send(value);
-                }
+                self.send_scenes(scene);
             }
         }
         if force_baseline {
             self.publish_source_notices(true);
         }
-        if self.activity_dirty {
-            self.activity_dirty = false;
-            self.publish_activity();
-        }
+        self.publish_activity(now);
         Ok(())
+    }
+
+    fn send_scenes(&mut self, scene: Arc<Scene>) {
+        let events = self.stream.publish(scene);
+        if !events.is_empty()
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| !target.send_batch(events, &self.stream))
+        {
+            self.detach();
+        }
+    }
+
+    fn refresh_lookup(&self) {
+        let revision = (
+            self.pipeline.catalog.revision,
+            self.pipeline.lookup_revision(),
+        );
+        if self.lookup.read().expect("catalog lookup").revision != Some(revision) {
+            let lookup = LookupIndex::build(&self.pipeline, revision);
+            *self.lookup.write().expect("catalog lookup") = lookup;
+        }
     }
 
     fn publish_source_notices(&mut self, include_progress: bool) {
@@ -788,16 +974,32 @@ impl Worker {
         }
     }
 
-    fn publish_activity(&mut self) {
-        if !self.activity_events && !self.gpu_yield_ack {
+    fn publish_activity(&mut self, now: Instant) {
+        if !(self.activity_events || self.gpu_yield_ack || self.task_events)
+            || self
+                .last_activity
+                .is_some_and(|last| now.duration_since(last) < TICK)
+        {
             return;
         }
+        let summary = self
+            .task_events
+            .then(|| self.pipeline.scheduler.summary(self.pipeline.session_id()));
+        let revision = summary.as_ref().map(|summary| summary.rev);
+        if self.published_activities == self.activities && revision == self.task_rev {
+            return;
+        }
+        self.published_activities.clone_from(&self.activities);
+        self.last_activity = Some(now);
+        self.task_rev = revision;
         self.activity_seq = self.pipeline.supervisor.id();
         let seq = self.activity_seq;
         let plus: Vec<_> = self
             .activities
             .iter()
-            .filter(|(_, (_, notice))| notice.busy_local_gpu && notice.local_gpu_shared)
+            .filter(|(_, (_, notice))| {
+                notice.busy_local_gpu && notice.local_gpu_shared && notice.yield_request.is_some()
+            })
             .collect();
         let active_jobs = self.activities.values().fold(0u32, |sum, (_, notice)| {
             sum.saturating_add(notice.active_jobs)
@@ -819,7 +1021,7 @@ impl Worker {
                             (*id).clone(),
                             YieldCover {
                                 generation: *generation,
-                                request: notice.yield_request.unwrap_or(seq),
+                                request: notice.yield_request.expect("explicit yield request"),
                             },
                         )
                     })
@@ -829,12 +1031,16 @@ impl Worker {
                 self.covers.pop_front();
             }
         }
-        self.send(json!({
+        let mut event = json!({
             "kind": "activity", "session_id": self.stream.id, "stream_epoch": self.stream.epoch,
             "seq": seq, "busy_local_gpu": self.activities.values().any(|(_, notice)| notice.busy_local_gpu),
             "local_gpu_shared": !plus.is_empty(), "evict_to_mib": evict_to_mib,
             "active_jobs": active_jobs, "message": message,
-        }));
+        });
+        if let Some(summary) = summary {
+            event["tasks"] = json!(summary);
+        }
+        self.send(event);
     }
 
     fn acknowledge(&mut self, seq: u64) {
@@ -860,62 +1066,6 @@ impl Worker {
             );
         }
     }
-
-    fn media(&self, key: Option<String>, path: &str) -> Option<MediaTarget> {
-        let catalog = &self.pipeline.catalog;
-        let item = match key {
-            Some(key) => catalog.by_key(&ItemKey::parse(key).ok()?)?,
-            None => {
-                let is_url = path.starts_with("https://") || path.starts_with("http://");
-                catalog.items().find(|item| {
-                    item.key.as_str() == path
-                        || item.representations().iter().any(|(_, _, repr)| {
-                            matches!(&repr.access, RepresentationAccess::FilePath { path: candidate } if candidate == path)
-                        })
-                        || (is_url && item.facets().get("std.source_url").is_some_and(|url| url.as_display_string() == path))
-                })?
-            }
-        };
-        if let Some(path) = item.primary_path() {
-            return Some(MediaTarget::File(path.to_owned()));
-        }
-        if let Some((origin, local_key, handle)) = item.stream() {
-            return Some(MediaTarget::Stream {
-                plugin_id: origin.plugin_id.clone(),
-                local_key: local_key.clone(),
-                handle: handle.into(),
-            });
-        }
-        None
-    }
-
-    fn item(&self, key: &str) -> Option<ItemTarget> {
-        let key = ItemKey::parse(key).ok()?;
-        let catalog = &self.pipeline.catalog;
-        let item = catalog.by_key(&key)?;
-        let mut origins = BTreeMap::new();
-        for (origin, key) in item.origins() {
-            origins
-                .entry(origin.plugin_id.clone())
-                .or_insert_with(|| (key.clone(), self.pipeline.ingest_for_origin(origin)));
-        }
-        let caps = item
-            .capabilities()
-            .iter()
-            .filter_map(|cap| {
-                catalog
-                    .caps()
-                    .iter()
-                    .position(|known| known == *cap)
-                    .and_then(|index| u16::try_from(index).ok())
-            })
-            .collect();
-        Some(ItemTarget {
-            origins,
-            caps,
-            cap_table: catalog.caps().to_vec(),
-        })
-    }
 }
 
 impl Scene {
@@ -929,7 +1079,7 @@ pub struct StreamState {
     pub epoch: u64,
     pub coord_revision: u64,
     started: bool,
-    previous: Option<Scene>,
+    previous: Option<Arc<Scene>>,
     baseline: bool,
     rejections: VecDeque<SubmitRejection>,
     rejections_dirty: bool,
@@ -968,43 +1118,44 @@ impl StreamState {
         self.baseline = true;
     }
 
-    pub fn publish(&mut self, scene: Scene) -> Option<Value> {
+    pub fn publish(&mut self, scene: Arc<Scene>) -> Vec<Value> {
+        if !self.baseline
+            && !self.rejections_dirty
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|previous| Arc::ptr_eq(previous, &scene))
+        {
+            return Vec::new();
+        }
         let coordinate_change = self.previous.as_ref().is_some_and(|previous| {
-            previous.frame != scene.frame
-                || previous.page.axis_labels != scene.page.axis_labels
+            previous.page.axis_labels != scene.page.axis_labels
                 || previous.page.axis_pole_labels != scene.page.axis_pole_labels
+                || previous.page.limit != scene.page.limit
+                || previous.page.offset != scene.page.offset
+                || previous.view_key != scene.view_key
+                || previous.roots != scene.roots
         });
         if self.started && coordinate_change {
             self.coord_revision += 1;
         }
-        let full = self.baseline
+        let events = if self.baseline
             || coordinate_change
-            || self.previous.as_ref().is_none_or(|previous| {
-                previous.page.cap_table != scene.page.cap_table
-                    || previous.page.limit != scene.page.limit
-                    || previous.page.offset != scene.page.offset
-                    || previous.view_key != scene.view_key
-                    || previous.roots != scene.roots
-            });
-        let event = if full {
-            Some(self.snapshot(&scene))
+            || self
+                .previous
+                .as_ref()
+                .is_none_or(|previous| previous.page.cap_table != scene.page.cap_table)
+        {
+            vec![self.snapshot(&scene)]
         } else {
             self.delta(self.previous.as_ref().expect("baseline"), &scene)
-                .map(|delta| {
-                    if serde_json::to_vec(&delta)
-                        .map_or(true, |bytes| bytes.len() > MAX_DELTA_BYTES)
-                    {
-                        self.snapshot(&scene)
-                    } else {
-                        delta
-                    }
-                })
+                .map_or_else(Vec::new, chunk_delta)
         };
         self.baseline = false;
         self.rejections_dirty = false;
         self.started = true;
         self.previous = Some(scene);
-        event
+        events
     }
 
     fn snapshot(&self, scene: &Scene) -> Value {
@@ -1035,7 +1186,19 @@ impl StreamState {
             .collect();
         let upserts: Vec<_> = after
             .iter()
-            .filter_map(|(key, point)| (before.get(key) != Some(point)).then_some(*point))
+            .filter_map(|(key, point)| {
+                let old_point = before.get(key);
+                (old_point != Some(point)).then(|| {
+                    let mut point = (*point).clone();
+                    if old.frame != new.frame
+                        && new.view_key.layout_id != crate::core_builtin::GRID
+                        && old_point.is_some_and(|old| old.position != point.position)
+                    {
+                        point.mutable_position = true;
+                    }
+                    point
+                })
+            })
             .collect();
         let removals: Vec<_> = before
             .keys()
@@ -1070,9 +1233,7 @@ impl StreamState {
         if completion_changed {
             event["complete"] = json!(new.complete);
         }
-        if total_changed {
-            event["total"] = json!(new.page.total);
-        }
+        event["total"] = json!(new.page.total);
         if panel_changed {
             event["panel"] = new.panel.wire();
         }
@@ -1083,10 +1244,65 @@ impl StreamState {
     }
 }
 
+fn chunk_delta(mut event: Value) -> Vec<Value> {
+    if serde_json::to_vec(&event).expect("delta").len() <= MAX_DELTA_BYTES {
+        return vec![event];
+    }
+    let upserts = std::mem::take(event["upserts"].as_array_mut().expect("delta upserts"));
+    let removals = std::mem::take(event["removals"].as_array_mut().expect("delta removals"));
+    let extras = [
+        "panel",
+        "complete",
+        "score_label",
+        "submit_rejections",
+        "applied_submit_seq",
+    ]
+    .map(|key| {
+        (
+            key,
+            event.as_object_mut().expect("delta object").remove(key),
+        )
+    });
+    let overhead = serde_json::to_vec(&event).expect("delta").len();
+    let mut size = overhead;
+    let mut chunks = Vec::new();
+    for (key, values) in [("removals", removals), ("upserts", upserts)] {
+        for value in values {
+            let bytes = serde_json::to_vec(&value).expect("delta entry").len() + 1;
+            if size != overhead && size + bytes > MAX_DELTA_BYTES {
+                let mut empty = event.clone();
+                empty["removals"] = json!([]);
+                empty["upserts"] = json!([]);
+                chunks.push(std::mem::replace(&mut event, empty));
+                size = overhead;
+            }
+            event[key]
+                .as_array_mut()
+                .expect("delta entries")
+                .push(value);
+            size += bytes;
+        }
+    }
+    let mut final_event = event.clone();
+    for (key, value) in extras {
+        if let Some(value) = value {
+            final_event[key] = value;
+        }
+    }
+    if size != overhead && serde_json::to_vec(&final_event).expect("delta").len() > MAX_DELTA_BYTES
+    {
+        chunks.push(event);
+        final_event["removals"] = json!([]);
+        final_event["upserts"] = json!([]);
+    }
+    chunks.push(final_event);
+    chunks
+}
+
 #[derive(Default)]
 struct StreamQueue {
     scenes: usize,
-    events: VecDeque<(bool, Value)>,
+    events: VecDeque<(bool, VecDeque<Value>)>,
     closed: bool,
 }
 
@@ -1097,7 +1313,13 @@ impl StreamTarget {
         !self.0 .0.lock().unwrap().closed
     }
 
-    fn send(&self, mut value: Value, state: &StreamState) -> bool {
+    fn send(&self, value: Value, state: &StreamState) -> bool {
+        self.send_batch(vec![value], state)
+    }
+
+    fn send_batch(&self, events: Vec<Value>, state: &StreamState) -> bool {
+        let mut events = VecDeque::from(events);
+        let value = events.front().expect("nonempty publication");
         let (queue, changed) = &*self.0;
         let mut queue = queue.lock().unwrap();
         if queue.closed {
@@ -1117,9 +1339,11 @@ impl StreamTarget {
                     .expect("queued scene");
                 queue.events.retain(|(is_scene, _)| !is_scene);
                 if kind != Some("snapshot") {
-                    value = state.snapshot(state.previous.as_ref().expect("published scene"));
+                    events = VecDeque::from([
+                        state.snapshot(state.previous.as_ref().expect("published scene"))
+                    ]);
                 }
-                queue.events.insert(first_scene, (true, value));
+                queue.events.insert(first_scene, (true, events));
                 queue.scenes = 1;
                 changed.notify_one();
                 return true;
@@ -1127,6 +1351,7 @@ impl StreamTarget {
             queue.scenes += 1;
         } else {
             if let Some(index) = queue.events.iter().position(|(is_scene, old)| {
+                let old = old.front().expect("queued notice");
                 !is_scene
                     && old["kind"] == value["kind"]
                     && match kind {
@@ -1147,7 +1372,7 @@ impl StreamTarget {
                 queue.events.remove(index);
             }
         }
-        queue.events.push_back((scene, value));
+        queue.events.push_back((scene, events));
         changed.notify_one();
         true
     }
@@ -1203,12 +1428,18 @@ impl Read for Stream {
                 !queue.closed && queue.events.is_empty()
             })
             .unwrap();
-        let value = match queue.events.pop_front() {
-            Some((scene, value)) => {
-                queue.scenes -= usize::from(scene);
+        let closed = queue.closed;
+        let value = match queue.events.front_mut() {
+            Some((scene, values)) => {
+                let value = values.pop_front().expect("queued event");
+                if values.is_empty() {
+                    let scene = *scene;
+                    queue.events.pop_front();
+                    queue.scenes -= usize::from(scene);
+                }
                 value
             }
-            None if queue.closed => return Ok(0),
+            None if closed => return Ok(0),
             None => json!({"kind": "heartbeat"}),
         };
         drop(queue);
@@ -1228,49 +1459,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unscoped_lookup_uses_responding_sessions_and_rejects_conflicts() {
+    fn lookup_uses_shared_indexes_without_a_worker_and_rejects_conflicts() {
         let scratch = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
-        let (busy, _commands) = mpsc::channel();
-        let (ready, ready_commands) = mpsc::channel();
-        sessions.manager.sessions.lock().unwrap().extend([
-            ("busy".into(), SessionHandle { tx: busy }),
-            ("ready".into(), SessionHandle { tx: ready }),
-        ]);
-        let reply_once = |commands: Receiver<Command>, path: &str| {
-            let path = path.to_owned();
-            thread::spawn(move || {
-                let Command::Media(_, _, reply) = commands.recv().unwrap() else {
-                    panic!("expected media lookup");
-                };
-                reply.send(Some(MediaTarget::File(path))).unwrap();
-            })
+        let mut receivers = Vec::new();
+        let key = ItemKey::parse("test:item").unwrap();
+        let add = |id: &str, path: &str| {
+            let (tx, rx) = mpsc::channel();
+            let index = LookupIndex {
+                media: BTreeMap::from([(key.clone(), MediaTarget::File(path.into()))]),
+                paths: BTreeMap::from([("media".into(), key.clone())]),
+                ..Default::default()
+            };
+            sessions.manager.sessions.lock().unwrap().insert(
+                id.into(),
+                SessionHandle {
+                    tx,
+                    session: 0,
+                    lookup: Arc::new(RwLock::new(index)),
+                    worker: Arc::default(),
+                },
+            );
+            rx
         };
-        let responder = reply_once(ready_commands, "/one");
+        receivers.push(add("one", "/one"));
         assert_eq!(
-            sessions.media(None, "media".into(), None).unwrap(),
+            sessions.media(None, "media".into(), Some("one")).unwrap(),
             Some(MediaTarget::File("/one".into()))
         );
-        responder.join().unwrap();
-
-        let mut responders = Vec::new();
-        {
-            let mut handles = sessions.manager.sessions.lock().unwrap();
-            for path in ["/one", "/two"] {
-                let (tx, commands) = mpsc::channel();
-                handles.insert(path.into(), SessionHandle { tx });
-                responders.push(reply_once(commands, path));
-            }
-        }
+        receivers.push(add("two", "/two"));
         let error = sessions.media(None, "media".into(), None).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Catalog target belongs to multiple sessions"
         );
-        for responder in responders {
-            responder.join().unwrap();
-        }
+        assert!(receivers.iter().all(|rx| rx.try_recv().is_err()));
     }
 
     #[test]
@@ -1337,7 +1561,7 @@ mod tests {
         let (target, stream) = Stream::channel();
         let mut reader = io::BufReader::new(stream);
         let mut initial = String::new();
-        assert!(target.send(state.publish(pipeline.scene().unwrap()).unwrap(), &state));
+        assert!(target.send_batch(state.publish(pipeline.cached_scene().unwrap()), &state));
         io::BufRead::read_line(&mut reader, &mut initial).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&initial).unwrap()["kind"],
@@ -1347,7 +1571,7 @@ mod tests {
         for seq in 1..=(MAX_PENDING_SCENES as u64 + 1) {
             let mut scene = pipeline.scene().unwrap();
             scene.submit_seq = seq;
-            assert!(target.send(state.publish(scene).unwrap(), &state));
+            assert!(target.send_batch(state.publish(scene.into()), &state));
         }
         let mut coalesced = String::new();
         io::BufRead::read_line(&mut reader, &mut coalesced).unwrap();
@@ -1358,6 +1582,70 @@ mod tests {
         assert!(target.connected());
         drop(reader);
         assert!(!target.send(json!({"kind": "heartbeat"}), &state));
+    }
+
+    #[test]
+    fn a_changed_frame_is_chunked_into_deltas_at_the_same_coordinate_revision() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().into(),
+            ProjectionRequest::new(600),
+            Identities::default(),
+        );
+        let mut state = StreamState::new("chunked".into());
+        let mut before = pipeline.scene().unwrap();
+        before.frame = "layout:first".into();
+        before.view_key.layout_id = "fixture::layout".into();
+        before.complete = false;
+        let fixture: spatial_api::ProjectionPoint = serde_json::from_value(json!({
+            "image_id": 1, "point_key": "first", "path": "first.png", "position": [0.0, 0.0, 0.0],
+            "media_type": "image", "coordinate_labels": [null, null, null],
+        }))
+        .unwrap();
+        before.page.points.push(fixture.clone());
+        before.page.total = 1;
+        assert_eq!(
+            state.publish(Arc::new(before.clone()))[0]["kind"],
+            "snapshot"
+        );
+        let mut after = before;
+        after.frame = "layout:second".into();
+        after.complete = true;
+        after.submit_seq = 4;
+        after.page.points[0].position[0] = 12.0;
+        after
+            .page
+            .points
+            .extend((1..300).map(|i| spatial_api::ProjectionPoint {
+                point_key: Some(format!("item-{i}")),
+                path: "x".repeat(4000),
+                ..fixture.clone()
+            }));
+        after.page.total = 300;
+        let deltas = state.publish(after.into());
+        assert!(deltas.len() > 1);
+        assert!(deltas.iter().all(|event| {
+            event["kind"] == "delta"
+                && event["coord_revision"] == 1
+                && line(event).len() <= MAX_DELTA_BYTES
+        }));
+        assert_eq!(
+            deltas
+                .iter()
+                .map(|delta| delta["upserts"].as_array().unwrap().len())
+                .sum::<usize>(),
+            300
+        );
+        assert_eq!(deltas[0]["upserts"][0]["mutable_position"], true);
+        assert!(deltas[..deltas.len() - 1]
+            .iter()
+            .all(|event| event.get("complete").is_none()
+                && event.get("applied_submit_seq").is_none()));
+        assert_eq!(deltas.last().unwrap()["complete"], true);
+        assert_eq!(deltas.last().unwrap()["applied_submit_seq"], 4);
     }
 
     #[test]

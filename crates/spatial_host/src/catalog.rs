@@ -1,11 +1,11 @@
 //! Stable item identities, per-origin contributions, and fenced enrichment.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spatial_api::{ControlValue, ControlValues, ProjectionPoint, WebMedia};
 use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
@@ -15,9 +15,11 @@ use spatial_plugin_protocol::{
     Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy, SourceItem,
 };
 
+use crate::warm_cache::{CachedItem, MAX_ITEMS};
+
 pub type Attachments = Vec<(u32, Vec<u8>)>;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct Origin {
     pub order: usize,
     pub plugin_id: String,
@@ -119,20 +121,67 @@ pub struct Catalog {
     cap_index: BTreeMap<String, u16>,
     identities: Identities,
     pub revision: u64,
+    pub(crate) dirty_probes: VecDeque<u64>,
+    pub(crate) source_revision: u64,
     // Indices into the live items in BTreeMap key order.
     ordered: RefCell<(u64, Vec<usize>)>,
     next_discovery_ordinal: usize,
+    live_count: usize,
     origin_order: BTreeMap<usize, usize>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Identities(Arc<Mutex<BTreeMap<ItemKey, u64>>>);
+pub(crate) struct Identities(Arc<Mutex<IdentityState>>);
+
+#[derive(Debug, Default)]
+struct IdentityState {
+    by_key: BTreeMap<ItemKey, u64>,
+    used: BTreeSet<u64>,
+    next: u64,
+}
 
 impl Identities {
     fn resolve(&self, key: &ItemKey) -> u64 {
-        let mut ids = self.0.lock().expect("item identities");
-        let next = ids.len() as u64 + 1;
-        *ids.entry(key.clone()).or_insert(next)
+        self.0.lock().expect("item identities").resolve(key)
+    }
+
+    pub(crate) fn snapshot(&self) -> BTreeMap<ItemKey, u64> {
+        self.0
+            .lock()
+            .expect("item identities")
+            .by_key
+            .iter()
+            .take(MAX_ITEMS)
+            .map(|(key, &id)| (key.clone(), id))
+            .collect()
+    }
+
+    pub(crate) fn restore(&self, saved: BTreeMap<ItemKey, u64>) -> BTreeMap<u64, u64> {
+        let mut state = self.0.lock().expect("item identities");
+        for (key, &id) in &saved {
+            if id != 0 && !state.by_key.contains_key(key) && state.used.insert(id) {
+                state.by_key.insert(key.clone(), id);
+            }
+        }
+        saved
+            .into_iter()
+            .map(|(key, id)| (id, state.resolve(&key)))
+            .collect()
+    }
+}
+
+impl IdentityState {
+    fn resolve(&mut self, key: &ItemKey) -> u64 {
+        if let Some(&id) = self.by_key.get(key) {
+            return id;
+        }
+        loop {
+            self.next += 1;
+            if self.used.insert(self.next) {
+                self.by_key.insert(key.clone(), self.next);
+                return self.next;
+            }
+        }
     }
 }
 
@@ -199,6 +248,10 @@ impl Catalog {
         self.items.values().filter(|item| !item.sources.is_empty())
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.live_count
+    }
+
     pub fn ordered_items(&self) -> Vec<&Item> {
         let items: Vec<_> = self.items().collect();
         let mut ordered = self.ordered.borrow_mut();
@@ -236,7 +289,10 @@ impl Catalog {
                 {
                     let old_facets = item.facets();
                     item.sources.sort_by(compare);
-                    item.invalidate_inputs(old_facets);
+                    if item.invalidate_inputs(old_facets) {
+                        self.dirty_probes.push_back(item.id);
+                    }
+                    self.source_revision += 1;
                 }
             }
             self.revision += 1;
@@ -321,12 +377,16 @@ impl Catalog {
             },
             |path| ItemKey::file(&path),
         );
+        self.upsert_key(contribution, source, key)
+    }
+
+    fn upsert_key(&mut self, contribution: Contribution, source: SourceItem, key: ItemKey) -> u64 {
         if self
             .contributions
             .get(&contribution)
             .is_some_and(|old| old != &key)
         {
-            self.remove(origin, &local_key);
+            self.remove(&contribution.0, &contribution.1);
         }
         self.contributions.insert(contribution.clone(), key.clone());
         for cap in &source.caps {
@@ -363,6 +423,9 @@ impl Catalog {
             .iter()
             .position(|(key, _)| *key == contribution);
         if existing.is_none_or(|index| item.sources[index].1 != source) {
+            if item.sources.is_empty() {
+                self.live_count += 1;
+            }
             let old_facets = item.facets();
             if let Some(index) = existing {
                 item.sources[index].1 = source;
@@ -373,7 +436,10 @@ impl Catalog {
                 });
                 item.sources.insert(index, (contribution, source));
             }
-            item.invalidate_inputs(old_facets);
+            if item.invalidate_inputs(old_facets) {
+                self.dirty_probes.push_back(item.id);
+            }
+            self.source_revision += 1;
             self.revision += 1;
         }
         item.id
@@ -385,7 +451,13 @@ impl Catalog {
             let old_facets = item.facets();
             item.sources
                 .retain(|((owner, local), _)| owner != origin || key != local);
-            item.invalidate_inputs(old_facets);
+            if item.sources.is_empty() {
+                self.live_count -= 1;
+            }
+            if item.invalidate_inputs(old_facets) {
+                self.dirty_probes.push_back(item.id);
+            }
+            self.source_revision += 1;
             self.revision += 1;
         }
     }
@@ -415,10 +487,57 @@ impl Catalog {
                 }
             }
             if changed {
-                item.invalidate_inputs(old_facets);
+                let probe_id = item.invalidate_inputs(old_facets).then_some(item.id);
+                self.dirty_probes.extend(probe_id);
+                self.source_revision += 1;
                 self.revision += 1;
             }
         }
+    }
+
+    pub(crate) fn cache_items(&self, probed: &BTreeMap<u64, u64>) -> Vec<CachedItem> {
+        let mut items: Vec<_> = self.items().collect();
+        items.sort_unstable_by_key(|item| item.discovery_ordinal);
+        items
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|item| CachedItem {
+                key: item.key.clone(),
+                sources: item
+                    .sources
+                    .iter()
+                    .map(|((origin, _), source)| {
+                        let mut source = source.clone();
+                        source.representations.retain(|repr| !is_stream(repr));
+                        (origin.clone(), source)
+                    })
+                    .collect(),
+                primary: item
+                    .primary_identity
+                    .as_ref()
+                    .and_then(|file| Some((file.raw_path.clone(), file.stamp.clone()?))),
+                probe: (probed.get(&item.id) == Some(&item.primary_rev))
+                    .then(|| (item.probe_facets.clone(), item.probe_reprs.clone())),
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_item(&mut self, cached: CachedItem) -> Option<(u64, u64)> {
+        let mut id = None;
+        for (origin, source) in cached.sources {
+            let contribution = (origin, source.item_key.clone());
+            id = Some(self.upsert_key(contribution, source, cached.key.clone()));
+        }
+        let id = id?;
+        let item = self.item(id)?;
+        let file = item.primary_identity.as_ref()?;
+        let (path, stamp) = cached.primary?;
+        if path != file.raw_path || Some(&stamp) != file.stamp.as_ref() {
+            return None;
+        }
+        let (facets, reprs) = cached.probe?;
+        self.probe(id, facets, reprs);
+        Some((id, self.item(id)?.primary_rev))
     }
 
     pub fn probe(
@@ -452,7 +571,10 @@ impl Catalog {
             .expect("indexed contribution");
         if !source.representations.contains(&repr) {
             source.representations.insert(0, repr);
-            item.invalidate_inputs(old_facets);
+            if item.invalidate_inputs(old_facets) {
+                self.dirty_probes.push_back(item.id);
+            }
+            self.source_revision += 1;
             self.revision += 1;
         }
     }
@@ -537,7 +659,9 @@ impl Catalog {
             };
             if current.as_ref() != Some(stamp) {
                 let old_facets = item.facets();
-                item.invalidate_inputs(old_facets);
+                let probe_id = item.invalidate_inputs(old_facets).then_some(item.id);
+                self.dirty_probes.extend(probe_id);
+                self.source_revision += 1;
                 self.revision += 1;
                 return false;
             }
@@ -682,7 +806,8 @@ impl Item {
             .collect()
     }
 
-    fn invalidate_inputs(&mut self, old_facets: BTreeMap<String, FacetValue>) {
+    fn invalidate_inputs(&mut self, old_facets: BTreeMap<String, FacetValue>) -> bool {
+        let previous = self.primary_rev;
         self.item_rev += 1;
         if self.sources.is_empty() {
             self.enrichment.clear();
@@ -692,6 +817,7 @@ impl Item {
             }
         }
         self.bump_output(old_facets);
+        self.primary_rev != previous
     }
 
     fn bump_output(&mut self, old_facets: BTreeMap<String, FacetValue>) {
@@ -1148,6 +1274,14 @@ pub enum ScoreFilter {
 }
 
 impl ScoreBindings {
+    pub(crate) fn uses_prefix(&self, prefix: &str) -> bool {
+        self.highlight
+            .iter()
+            .chain(self.place.iter())
+            .chain(self.filters.keys())
+            .any(|channel| channel.starts_with(prefix))
+    }
+
     pub fn filter(&self, items: &[&Item]) -> BTreeMap<u64, String> {
         let mut failures = BTreeMap::new();
         for item in items {

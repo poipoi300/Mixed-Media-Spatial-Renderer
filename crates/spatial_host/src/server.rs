@@ -18,12 +18,13 @@ use spatial_api::{
     MediaDownload, MediaDownloadRequest, MediaInput, MediaStream, MediaStreamRequest,
     PluginConfigRequest, PluginInstallEvent, PluginInstallRequest, PluginMutateRequest,
     PluginPreviewRequest, PluginResolveRequest, ProjectionRequest, SourceSchema,
-    SourceValidateRequest, SourcesSchemasResponse, TypedEffect, ViewportRequest, AUTH_TOKEN_HEADER,
-    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
-    CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
-    CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1, CAPABILITY_POINT_KEYS,
-    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
-    CAPABILITY_SUBMIT_SEQ, CAPABILITY_VIEW_KEY,
+    SourceValidateRequest, SourcesSchemasResponse, TaskControlRequest, TypedEffect,
+    ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
+    CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1,
+    CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL,
+    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_TASK_QUEUE,
+    CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
@@ -35,6 +36,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core_builtin::{self, LOCAL_FS};
 use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
+use crate::scheduler::{Lane, Scheduler};
 use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
 use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
@@ -61,6 +63,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV,
     CAPABILITY_VIEW_KEY,
+    CAPABILITY_TASK_QUEUE,
 ];
 
 #[derive(Deserialize)]
@@ -133,6 +136,7 @@ pub struct Host {
     token: String,
     supervisor: Supervisor,
     sessions: Sessions,
+    scheduler: Scheduler,
     packages: PackageManager,
 }
 
@@ -165,11 +169,13 @@ impl Host {
         pkgmgr::startup(&state);
         let supervisor = Supervisor::start(&state, plugins, paths)?;
         let packages = PackageManager::new(&state, supervisor.clone(), options);
-        let sessions = Sessions::new(supervisor.clone(), cache);
+        let scheduler = Scheduler::default();
+        let sessions = Sessions::with_scheduler(supervisor.clone(), cache, scheduler.clone());
         Ok(Self {
             token,
             supervisor,
             sessions,
+            scheduler,
             packages,
         })
     }
@@ -242,6 +248,17 @@ impl Host {
 
     fn route(&self, request: &mut Request, method: &Method, path: &str) -> Result<(u16, Value)> {
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+        let _interactive = match parts.as_slice() {
+            ["media", ..] => {
+                self.scheduler
+                    .try_permit(0, "core:media", "Opening media", Lane::Interactive, 0)
+            }
+            ["actions", ..] => {
+                self.scheduler
+                    .try_permit(0, "core:action", "Item actions", Lane::Interactive, 0)
+            }
+            _ => None,
+        };
         let value = match (method, parts.as_slice()) {
             (Method::Get, ["health"]) => json!(HealthResponse {
                 status: "ok".into(),
@@ -260,6 +277,11 @@ impl Host {
                 }
                 let cancel = read_body::<CancelCatalog>(request)?;
                 self.sessions.cancel(&cancel.session_id)?;
+                json!({})
+            }
+            (Method::Post, ["tasks", "control"]) => {
+                self.sessions
+                    .control_task(read_body::<TaskControlRequest>(request)?)?;
                 json!({})
             }
             (Method::Post, ["viewport"]) => {

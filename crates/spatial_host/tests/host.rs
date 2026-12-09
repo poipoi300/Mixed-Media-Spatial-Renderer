@@ -120,6 +120,7 @@ fn health_and_ndjson_report_current_session_contract() {
         spatial_api::CAPABILITY_DELTA_STREAM,
         spatial_api::CAPABILITY_GPU_YIELD_ACK,
         spatial_api::CAPABILITY_SESSION_SETTLEMENT,
+        spatial_api::CAPABILITY_TASK_QUEUE,
     ] {
         assert!(
             health.capabilities.iter().any(|name| name == expected),
@@ -284,6 +285,7 @@ fn every_viewer_route_requires_authentication_and_guards_requests() {
         (Method::POST, "/catalog/cancel"),
         (Method::POST, "/projection"),
         (Method::POST, "/viewport"),
+        (Method::POST, "/tasks/control"),
         (Method::POST, "/media/stream"),
         (Method::POST, "/media/download"),
         (Method::GET, "/plugins"),
@@ -540,6 +542,14 @@ fn off_page_growth_publishes_total_without_replacing_the_full_page() {
                     );
                     baseline = true;
                     fs::write(folder.join("000_early.png"), b"image").unwrap();
+                    harness
+                        .api
+                        .control_task(&spatial_api::TaskControlRequest {
+                            session_id: initial.0.clone(),
+                            task_id: "core:scan".into(),
+                            action: spatial_api::TaskControlAction::RunNow,
+                        })
+                        .unwrap();
                 }
                 CatalogStreamEvent::Delta {
                     total: Some(2),
@@ -839,6 +849,7 @@ mod live_plugin {
                             json!({
                                 "busy_local_gpu": true, "local_gpu_shared": true, "active_jobs": 1,
                                 "evict_to_mib": if alias == "alpha" { 500 } else { 300 },
+                                "yield_request": if alias == "alpha" { 42 } else { 43 },
                             }),
                         );
                     }
@@ -1675,7 +1686,7 @@ label = "Demo"
     }
 
     #[test]
-    fn active_embeddings_stream_waits_for_indexing_and_its_first_pca_frame() {
+    fn active_embeddings_stream_completes_before_indexing_finishes() {
         let scratch = tempfile::tempdir().unwrap();
         let socket = scratch.path().join("media.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -1743,36 +1754,22 @@ label = "Demo"
         harness
             .api
             .stream_catalog(&request, |event| {
-                let (done, panel) = match event {
-                    CatalogStreamEvent::Snapshot {
-                        complete, panel, ..
-                    } => (complete, Some(panel)),
-                    CatalogStreamEvent::Delta {
-                        complete, panel, ..
-                    } => (complete == Some(true), panel),
-                    _ => return Instant::now() < deadline,
-                };
+                let done = matches!(
+                    event,
+                    CatalogStreamEvent::Snapshot { complete: true, .. }
+                        | CatalogStreamEvent::Delta {
+                            complete: Some(true),
+                            ..
+                        }
+                );
                 if done {
-                    assert!(
-                        release.is_none(),
-                        "load completed before the cold root could finish indexing"
-                    );
                     complete = true;
-                    return false;
+                    release.take().unwrap().send(()).unwrap();
                 }
-                if panel.is_some_and(|panel| {
-                    serde_json::to_string(&panel)
-                        .unwrap()
-                        .contains("Indexing 0 / 2")
-                }) {
-                    if let Some(release) = release.take() {
-                        release.send(()).unwrap();
-                    }
-                }
-                Instant::now() < deadline
+                !done && Instant::now() < deadline
             })
             .unwrap();
-        assert!(complete, "load never completed after indexing");
+        assert!(complete, "load should complete while indexing is blocked");
         daemon.join().unwrap();
     }
 
@@ -2128,6 +2125,14 @@ label = "Rows"
                     }
                     if !settled && applied == 1 {
                         fs::write(media.join("second.png"), b"fixture").unwrap();
+                        harness
+                            .api
+                            .control_task(&spatial_api::TaskControlRequest {
+                                session_id: session.as_ref().unwrap().0.clone(),
+                                task_id: "core:scan".into(),
+                                action: spatial_api::TaskControlAction::RunNow,
+                            })
+                            .unwrap();
                         settled = true;
                     }
                     if points.iter().any(|p| p.path.ends_with("second.png")) {
@@ -2512,7 +2517,10 @@ role = "primary"
                 !refilled && Instant::now() < deadline
             })
             .unwrap();
-        assert!(filtered && refilled);
+        assert!(
+            filtered && refilled,
+            "filter submitted: {filtered}, page refilled: {refilled}"
+        );
     }
 
     fn yield_fixture(scratch: &Path) -> (Sessions, Supervisor, std::path::PathBuf) {
@@ -2574,6 +2582,39 @@ role = "primary"
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn task_activity_never_forwards_a_legacy_shared_notice_as_a_yield() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (sessions, supervisor, _) = yield_fixture(scratch.path());
+        supervisor
+            .call(
+                "builtin:yield-check",
+                "test.request_yield",
+                &json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .wait::<Value>(Duration::from_secs(2))
+            .unwrap();
+        let start = projection().with_client_capabilities(vec![
+            CAPABILITY_PANEL_V2.into(),
+            spatial_api::CAPABILITY_TASK_QUEUE.into(),
+        ]);
+        let mut stream = std::io::BufReader::new(sessions.stream(start).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["kind"] == "activity" && value["busy_local_gpu"] == true {
+                assert_eq!(value["local_gpu_shared"], false);
+                assert!(value["tasks"]["rev"].is_u64());
+                return;
+            }
+        }
+        panic!("expected the informational plugin activity");
     }
 
     #[test]
@@ -2691,7 +2732,7 @@ role = "primary"
                 })
                 .unwrap();
             let (id, epoch, seq) = activity.unwrap();
-            wait_for_yield_ack(&ack_path, seq);
+            wait_for_yield_ack(&ack_path, 42);
             (id, epoch, seq)
         };
         let request = projection().with_client_capabilities(vec![

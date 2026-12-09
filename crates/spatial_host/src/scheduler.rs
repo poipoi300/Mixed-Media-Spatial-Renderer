@@ -1,0 +1,656 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
+
+const GPU_QUIET: Duration = Duration::from_secs(2);
+const REQUEST_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Interactive,
+    // Source calls can stay open while discovery and layout need to advance.
+    Scan,
+    Source,
+    Layout,
+    Cpu,
+    MediaProbe,
+    Gpu,
+}
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Scan | Self::Source | Self::Layout => "foreground",
+            Self::Cpu | Self::MediaProbe => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    fn cpu(self) -> bool {
+        matches!(self, Self::Cpu | Self::MediaProbe)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Scheduler {
+    inner: Arc<Mutex<State>>,
+    cpu_workers: usize,
+}
+
+#[derive(Default)]
+struct State {
+    tasks: BTreeMap<(u64, String), Task>,
+    viewers: BTreeMap<u64, Viewer>,
+    summaries: BTreeMap<u64, TaskSummary>,
+}
+
+struct Viewer {
+    backlog: u32,
+    quiet_since: Option<Instant>,
+    lend: bool,
+}
+
+struct Task {
+    entry: TaskEntry,
+    lane: Lane,
+    pending: Option<Request>,
+    running: Vec<Active>,
+    paused: bool,
+    cancelled: bool,
+    run_now: bool,
+    visible: bool,
+    retired: bool,
+}
+
+struct Request {
+    since: Instant,
+    seen: Instant,
+    distance: u32,
+}
+
+struct Active {
+    lane: Lane,
+    cancelled: Arc<AtomicBool>,
+}
+
+pub(crate) struct Permit {
+    scheduler: Scheduler,
+    key: (u64, String),
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Permit {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.inner.lock().unwrap();
+        if let Some(task) = state.tasks.get_mut(&self.key) {
+            task.running
+                .retain(|active| !Arc::ptr_eq(&self.cancelled, &active.cancelled));
+            if (task.retired || task.lane == Lane::Interactive)
+                && task.running.is_empty()
+                && !task.paused
+                && !task.cancelled
+                && !task.run_now
+            {
+                state.tasks.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::new(cores.saturating_sub((cores / 4).max(2)).clamp(1, 8))
+    }
+}
+
+impl Scheduler {
+    fn new(cpu_workers: usize) -> Self {
+        Self {
+            inner: Arc::default(),
+            cpu_workers,
+        }
+    }
+
+    pub(crate) fn attach(&self, session: u64) {
+        self.viewer_load(session, 0, false, false, Instant::now());
+    }
+
+    pub(crate) fn viewer_load(
+        &self,
+        session: u64,
+        backlog: u32,
+        moving: bool,
+        lend: bool,
+        now: Instant,
+    ) {
+        let mut state = self.inner.lock().unwrap();
+        let viewer = state.viewers.entry(session).or_insert(Viewer {
+            backlog: 0,
+            quiet_since: None,
+            lend: false,
+        });
+        let was_decoding = viewer.backlog != 0;
+        viewer.backlog = backlog;
+        viewer.lend = lend;
+        if was_decoding || backlog > 0 || moving {
+            viewer.quiet_since = Some(now);
+        } else {
+            viewer.quiet_since.get_or_insert(now);
+        }
+    }
+
+    pub(crate) fn detach(&self, session: u64) {
+        self.inner.lock().unwrap().viewers.remove(&session);
+    }
+
+    pub(crate) fn remove_session(&self, session: u64) {
+        let mut state = self.inner.lock().unwrap();
+        state.viewers.remove(&session);
+        state.summaries.remove(&session);
+        state.tasks.retain(|(owner, _), task| {
+            if *owner != session {
+                return true;
+            }
+            for active in &task.running {
+                active.cancelled.store(true, Ordering::Release);
+            }
+            task.pending = None;
+            task.visible = false;
+            task.retired = true;
+            task.paused = false;
+            task.cancelled = false;
+            task.run_now = false;
+            // In-process calls can outlive their session and still use the resource.
+            !task.running.is_empty()
+        });
+    }
+
+    pub(crate) fn parallel_media(&self) -> bool {
+        self.cpu_workers > 1
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .viewers
+                .values()
+                .all(|viewer| viewer.backlog == 0)
+    }
+
+    pub(crate) fn may_prepare(&self, session: u64, id: &str, label: &str, lane: Lane) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        let key = (session, id.into());
+        let task = state.task(key.clone(), label, lane);
+        if task.paused || task.cancelled {
+            return false;
+        }
+        if let Some(reason) = self.wait_reason(&state, &key, lane, Instant::now()) {
+            let task = state.tasks.get_mut(&key).unwrap();
+            task.entry.state = TaskState::Waiting;
+            task.entry.reason = Some(reason.into());
+            // CPU contenders must register even while occupied to retain their age.
+            let now = Instant::now();
+            let request = task.pending.get_or_insert(Request {
+                since: now,
+                seen: now,
+                distance: u32::MAX,
+            });
+            request.seen = now;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn try_permit(
+        &self,
+        session: u64,
+        id: &str,
+        label: &str,
+        lane: Lane,
+        distance: u32,
+    ) -> Option<Permit> {
+        let now = Instant::now();
+        let key = (session, id.to_owned());
+        let mut state = self.inner.lock().unwrap();
+        let task = state.task(key.clone(), label, lane);
+        if lane != Lane::Interactive && (task.paused || task.cancelled) {
+            return None;
+        }
+        if lane != Lane::Interactive {
+            if task
+                .pending
+                .as_ref()
+                .is_some_and(|request| now.duration_since(request.seen) >= REQUEST_TTL)
+            {
+                task.pending = None;
+            }
+            let request = task.pending.get_or_insert(Request {
+                since: now,
+                seen: now,
+                distance,
+            });
+            request.seen = now;
+            request.distance = distance;
+
+            if let Some(reason) = self.wait_reason(&state, &key, lane, now) {
+                if lane == Lane::Cpu && id == "core:probe" {
+                    for media in state
+                        .tasks
+                        .values()
+                        .flat_map(|task| &task.running)
+                        .filter(|active| active.lane == Lane::MediaProbe)
+                    {
+                        media.cancelled.store(true, Ordering::Release);
+                    }
+                }
+                let task = state.tasks.get_mut(&key).unwrap();
+                task.entry.state = TaskState::Waiting;
+                task.entry.reason = Some(reason.into());
+                return None;
+            }
+            let oldest = state
+                .tasks
+                .iter()
+                .filter(|(key, task)| {
+                    same_pool(lane, task.lane)
+                        && self.wait_reason(&state, key, task.lane, now).is_none()
+                        && task
+                            .pending
+                            .as_ref()
+                            .is_some_and(|request| now.duration_since(request.seen) < REQUEST_TTL)
+                        && !task.paused
+                        && !task.cancelled
+                })
+                .min_by_key(|(_, task)| {
+                    let request = task.pending.as_ref().unwrap();
+                    let distance = if now.duration_since(request.since) >= REQUEST_TTL {
+                        0
+                    } else {
+                        request.distance
+                    };
+                    (!task.run_now, distance, request.since)
+                });
+            if oldest.is_some_and(|(first, _)| first != &key) {
+                return None;
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = state.tasks.get_mut(&key).unwrap();
+        task.pending = None;
+        task.run_now = false;
+        task.entry.state = TaskState::Queued;
+        task.entry.reason = None;
+        task.running.push(Active {
+            lane,
+            cancelled: Arc::clone(&cancelled),
+        });
+        Some(Permit {
+            scheduler: self.clone(),
+            key,
+            cancelled,
+        })
+    }
+
+    fn wait_reason(
+        &self,
+        state: &State,
+        key: &(u64, String),
+        lane: Lane,
+        now: Instant,
+    ) -> Option<&'static str> {
+        let active = || state.tasks.values().flat_map(|task| &task.running);
+        let backlog = state.viewers.values().any(|viewer| viewer.backlog != 0);
+        if lane == Lane::Gpu {
+            let lent = state.viewers.values().any(|viewer| viewer.lend);
+            let idle = state.viewers.values().all(|viewer| {
+                viewer.quiet_since.is_some_and(|since| {
+                    viewer.backlog == 0 && now.saturating_duration_since(since) >= GPU_QUIET
+                })
+            });
+            if !(idle || lent || state.tasks[key].run_now) {
+                return Some("Viewer busy");
+            }
+        }
+        if lane.cpu() {
+            let limit = if backlog { 1 } else { self.cpu_workers };
+            let cpu = active().filter(|active| active.lane.cpu()).count();
+            if lane == Lane::MediaProbe
+                && (active().any(|active| active.lane == Lane::MediaProbe)
+                    || (limit > 1 && cpu >= limit - 1))
+            {
+                return Some("CPU busy");
+            }
+            if cpu >= limit {
+                return Some(if backlog { "Viewer busy" } else { "CPU busy" });
+            }
+        } else if active().any(|active| active.lane == lane) {
+            return Some("Resource busy");
+        }
+        None
+    }
+
+    pub(crate) fn waiting(&self, session: u64, id: &str, label: &str, lane: Lane, reason: &str) {
+        let mut state = self.inner.lock().unwrap();
+        let task = state.task((session, id.into()), label, lane);
+        task.pending = None;
+        task.entry.state = if reason == "Idle" {
+            TaskState::Paused
+        } else {
+            TaskState::Waiting
+        };
+        task.entry.reason = Some(reason.into());
+    }
+
+    pub(crate) fn progress(&self, session: u64, id: &str, done: u64, total: u64) {
+        if let Some(task) = self
+            .inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&(session, id.into()))
+        {
+            task.entry.done = done;
+            task.entry.total = total;
+        }
+    }
+
+    pub(crate) fn finished(&self, session: u64, id: &str) {
+        if let Some(task) = self
+            .inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&(session, id.into()))
+        {
+            task.pending = None;
+            if task.entry.state != TaskState::Failed {
+                task.visible = false;
+            }
+        }
+    }
+
+    pub(crate) fn failed(&self, session: u64, id: &str, reason: String) {
+        if let Some(task) = self
+            .inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&(session, id.into()))
+        {
+            task.pending = None;
+            task.entry.state = TaskState::Failed;
+            task.entry.reason = Some(reason);
+        }
+    }
+
+    pub(crate) fn stopped(&self, session: u64, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&(session, id.into()))
+            .is_some_and(|task| task.cancelled)
+    }
+
+    pub(crate) fn run_requested(&self, session: u64, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&(session, id.into()))
+            .is_some_and(|task| task.run_now)
+    }
+
+    pub(crate) fn control(&self, session: u64, id: &str, action: TaskControlAction) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        let Some(task) = state.tasks.get_mut(&(session, id.into())) else {
+            return false;
+        };
+        if task.lane == Lane::Interactive {
+            return false;
+        }
+        match action {
+            TaskControlAction::Pause => task.paused = true,
+            TaskControlAction::Cancel => {
+                task.cancelled = true;
+                for active in &task.running {
+                    active.cancelled.store(true, Ordering::Release);
+                }
+            }
+            TaskControlAction::Resume | TaskControlAction::RunNow => {
+                task.paused = false;
+                task.cancelled = false;
+                task.run_now = action == TaskControlAction::RunNow;
+                task.entry.state = TaskState::Queued;
+                task.entry.reason = None;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn summary(&self, session: u64) -> TaskSummary {
+        let mut state = self.inner.lock().unwrap();
+        let mut next = TaskSummary::default();
+        let rows = std::iter::once(session)
+            .chain((session != 0).then_some(0))
+            .flat_map(|session| {
+                state
+                    .tasks
+                    .range((session, String::new())..)
+                    .take_while(move |((owner, _), _)| *owner == session)
+            });
+        for (_, task) in rows {
+            if !task.visible {
+                continue;
+            }
+            let mut entry = task.entry.clone();
+            if task.cancelled || task.paused {
+                entry.state = TaskState::Paused;
+                entry.reason = Some(
+                    if task.cancelled {
+                        "Cancelled"
+                    } else {
+                        "Paused"
+                    }
+                    .into(),
+                );
+            } else if !task.running.is_empty() {
+                entry.state = TaskState::Running;
+                entry.reason = None;
+            }
+            match entry.state {
+                TaskState::Running => next.running += 1,
+                TaskState::Queued | TaskState::Waiting => next.queued += 1,
+                TaskState::Paused => next.paused += 1,
+                TaskState::Failed => {}
+            }
+            next.done = next.done.saturating_add(entry.done);
+            next.total = next.total.saturating_add(entry.total);
+            next.tasks.push(entry);
+        }
+        next.tasks.sort_by_key(|entry| match entry.state {
+            TaskState::Running => 0,
+            TaskState::Queued => 1,
+            TaskState::Waiting => 2,
+            TaskState::Paused => 3,
+            TaskState::Failed => 4,
+        });
+        next.tasks.truncate(16);
+        let previous = state.summaries.entry(session).or_default();
+        next.rev = previous.rev;
+        if *previous != next {
+            next.rev += 1;
+            previous.clone_from(&next);
+        }
+        next
+    }
+}
+
+fn same_pool(a: Lane, b: Lane) -> bool {
+    a == b || (a.cpu() && b.cpu())
+}
+
+impl State {
+    fn task(&mut self, key: (u64, String), label: &str, lane: Lane) -> &mut Task {
+        let id = key.1.clone();
+        let task = self.tasks.entry(key).or_insert_with(|| Task {
+            entry: TaskEntry {
+                id,
+                label: label.into(),
+                lane: lane.name().into(),
+                can_pause: lane != Lane::Interactive,
+                can_cancel: lane != Lane::Interactive,
+                ..Default::default()
+            },
+            lane,
+            pending: None,
+            running: Vec::new(),
+            paused: false,
+            cancelled: false,
+            run_now: false,
+            visible: true,
+            retired: false,
+        });
+        task.lane = lane;
+        task.visible = true;
+        task
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_admission_requires_quiet_viewers_or_an_explicit_override() {
+        let scheduler = Scheduler::new(2);
+        let now = Instant::now();
+        let start = || scheduler.try_permit(1, "plugin:enricher", "Index media", Lane::Gpu, 0);
+
+        scheduler.viewer_load(1, 1, false, false, now - Duration::from_secs(3));
+        scheduler.viewer_load(2, 0, false, false, now - Duration::from_secs(3));
+        assert!(start().is_none());
+        assert_eq!(
+            scheduler.summary(1).tasks[0].reason.as_deref(),
+            Some("Viewer busy")
+        );
+        scheduler.viewer_load(1, 0, false, false, now);
+        assert!(
+            start().is_none(),
+            "clearing the backlog starts the quiet interval"
+        );
+        scheduler.viewer_load(2, 0, false, true, now);
+        let lent = start().unwrap();
+        assert!(scheduler
+            .try_permit(2, "other:enricher", "Index media", Lane::Gpu, 0)
+            .is_none());
+        drop(lent);
+        scheduler.viewer_load(2, 0, false, false, now);
+        assert!(scheduler.control(1, "plugin:enricher", TaskControlAction::RunNow));
+        drop(start().unwrap());
+        assert!(start().is_none(), "Run now admits a single slice");
+        scheduler.detach(1);
+        scheduler.viewer_load(2, 0, true, false, now);
+        assert!(start().is_none());
+        scheduler.viewer_load(2, 0, true, false, now - GPU_QUIET);
+        assert!(start().is_none(), "the older waiting GPU job has priority");
+        drop(
+            scheduler
+                .try_permit(2, "other:enricher", "Index media", Lane::Gpu, 0)
+                .unwrap(),
+        );
+        assert!(start().is_some());
+    }
+
+    #[test]
+    fn cpu_throttling_preserves_foreground_and_preempts_a_slow_media_probe() {
+        let scheduler = Scheduler::new(2);
+        let media = scheduler
+            .try_permit(1, "core:probe", "File info", Lane::MediaProbe, 0)
+            .unwrap();
+        let image = scheduler
+            .try_permit(2, "core:probe", "File info", Lane::Cpu, 0)
+            .unwrap();
+        assert!(!media.cancelled());
+        assert!(scheduler
+            .try_permit(3, "worker:enricher", "Work", Lane::Cpu, 500)
+            .is_none());
+        drop(image);
+
+        scheduler.viewer_load(3, 4, false, false, Instant::now());
+        assert!(scheduler
+            .try_permit(2, "core:probe", "File info", Lane::Cpu, 0)
+            .is_none());
+        assert!(media.cancelled());
+        assert!(scheduler
+            .try_permit(3, "core:scan", "Scan", Lane::Scan, 0)
+            .is_some());
+        assert!(scheduler
+            .try_permit(3, "core:action", "Action", Lane::Interactive, 0)
+            .is_some());
+        drop(media);
+        let image = scheduler
+            .try_permit(2, "core:probe", "File info", Lane::Cpu, 0)
+            .unwrap();
+        assert!(scheduler
+            .try_permit(2, "other:enricher", "Work", Lane::Cpu, 0)
+            .is_none());
+        drop(image);
+    }
+
+    #[test]
+    fn older_jobs_age_past_viewport_priority_and_queue_revisions_are_visible_only() {
+        let scheduler = Scheduler::new(1);
+        let permit = |id, distance| scheduler.try_permit(1, id, "Work", Lane::Cpu, distance);
+        let running = permit("running", 0).unwrap();
+        assert!(permit("far", 500).is_none());
+        assert!(permit("near", 1).is_none());
+        let before = scheduler.summary(1);
+        assert_eq!(before.tasks[0].id, "running");
+        assert_eq!(before, scheduler.summary(1));
+        drop(running);
+        assert!(permit("far", 500).is_none());
+        let near = permit("near", 1).unwrap();
+        {
+            let mut guard = scheduler.inner.lock().unwrap();
+            guard
+                .tasks
+                .get_mut(&(1, "far".into()))
+                .unwrap()
+                .pending
+                .as_mut()
+                .unwrap()
+                .since -= REQUEST_TTL;
+        }
+        assert!(permit("new", 1).is_none());
+        drop(near);
+        assert!(permit("new", 1).is_none());
+        let far = permit("far", 500).unwrap();
+        assert!(scheduler.control(1, "far", TaskControlAction::Pause));
+        assert!(!far.cancelled());
+        assert!(permit("far", 500).is_none());
+        assert!(scheduler.control(1, "far", TaskControlAction::Cancel));
+        assert!(far.cancelled());
+        drop(far);
+        assert!(scheduler.control(1, "far", TaskControlAction::Resume));
+        assert!(scheduler.summary(1).rev > before.rev);
+        for i in 0..20 {
+            scheduler.waiting(1, &format!("worker-{i}"), "Work", Lane::Gpu, "Viewer busy");
+        }
+        assert_eq!(scheduler.summary(1).tasks.len(), 16);
+    }
+}

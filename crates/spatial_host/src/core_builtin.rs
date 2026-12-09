@@ -527,6 +527,10 @@ fn video_poster(
                 "-y",
                 "-protocol_whitelist",
                 "file",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
                 "-i",
             ])
             .arg(path)

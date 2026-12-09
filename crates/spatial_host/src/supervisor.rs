@@ -199,6 +199,7 @@ pub struct Supervisor {
 struct Handle {
     tx: SyncSender<Command>,
     ids: AtomicU64,
+    plugins_rev: Arc<AtomicU64>,
 }
 
 impl Drop for Handle {
@@ -374,6 +375,7 @@ struct Actor {
     yield_waits: BTreeMap<String, YieldWait>,
     tx: SyncSender<Command>,
     next_id: u64,
+    plugins_rev: Arc<AtomicU64>,
 }
 
 impl Supervisor {
@@ -381,6 +383,7 @@ impl Supervisor {
         let registry = Registry::load(state_dir, bundled, paths)?;
         let (tx, rx) = mpsc::sync_channel(256);
         let mut actor = Actor::new(registry, tx.clone());
+        let plugins_rev = actor.plugins_rev.clone();
         thread::Builder::new()
             .name("spatial-plugin-supervisor".into())
             .spawn(move || actor.run(&rx))?;
@@ -388,6 +391,7 @@ impl Supervisor {
             handle: Arc::new(Handle {
                 tx,
                 ids: AtomicU64::new(1),
+                plugins_rev,
             }),
         })
     }
@@ -401,6 +405,10 @@ impl Supervisor {
             .tx
             .send(command)
             .map_err(|_| Failure::Unavailable("Supervisor stopped".into()).into())
+    }
+
+    pub(crate) fn plugins_rev(&self) -> u64 {
+        self.handle.plugins_rev.load(Ordering::Acquire)
     }
 
     pub fn plugins(&self) -> Result<Vec<Plugin>> {
@@ -631,6 +639,7 @@ impl Actor {
             yield_waits: BTreeMap::new(),
             tx,
             next_id: u64::MAX,
+            plugins_rev: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -948,6 +957,7 @@ impl Actor {
                 })?);
             }
         }
+        self.plugins_rev.fetch_add(1, Ordering::Release);
         Ok(serde_json::to_value(self.registry.list())?)
     }
 
@@ -1015,6 +1025,7 @@ impl Actor {
             }
         }
         self.registry.apply(&mut change, current)?;
+        self.plugins_rev.fetch_add(1, Ordering::Release);
         for id in &change.removes {
             self.workers.remove(id);
             self.activities.remove(id);
@@ -1131,6 +1142,7 @@ impl Actor {
         plugin.worker_gen += 1;
         let generation = plugin.worker_gen;
         plugin.status = PluginStatus::Starting;
+        self.plugins_rev.fetch_add(1, Ordering::Release);
         plugin.message = None;
         let tx = self.tx.clone();
         let key = id.to_owned();
@@ -1159,6 +1171,7 @@ impl Actor {
     fn set_error(&mut self, id: &str, reason: &str) {
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         plugin.status = PluginStatus::Error;
+        self.plugins_rev.fetch_add(1, Ordering::Release);
         plugin.message = Some(reason.into());
         let worker = self.workers.get_mut(id).expect("known worker");
         worker.next_start = Instant::now() + Duration::from_secs(2);
@@ -1251,6 +1264,7 @@ impl Actor {
                 report(call.reply, Err(Failure::Unavailable(reason.into())));
             }
         }
+        self.plugins_rev.fetch_add(1, Ordering::Release);
         self.broadcast(Event::Restarted {
             plugin_id: id.into(),
             generation,
@@ -1557,17 +1571,22 @@ impl Actor {
                             let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
                             plugin.status = PluginStatus::Running;
                             plugin.message = None;
+                            self.plugins_rev.fetch_add(1, Ordering::Release);
                         }
                     }
                     Reply::Health => match result.and_then(decode::<PluginHealthResult>) {
                         Ok(health) if self.active(id).is_some_and(|active| active.ready) => {
                             let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
-                            plugin.status = if health.ok {
+                            let status = if health.ok {
                                 PluginStatus::Running
                             } else {
                                 PluginStatus::Error
                             };
-                            plugin.message = health.message;
+                            if plugin.status != status || plugin.message != health.message {
+                                plugin.status = status;
+                                plugin.message = health.message;
+                                self.plugins_rev.fetch_add(1, Ordering::Release);
+                            }
                         }
                         Ok(_) => {}
                         Err(error) => self.log(id, error.to_string()),

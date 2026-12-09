@@ -6,10 +6,12 @@ pub mod core_builtin;
 mod pipeline;
 pub mod pkgmgr;
 mod registry;
+mod scheduler;
 pub mod server;
 pub mod session;
 pub mod supervisor;
 mod transport;
+mod warm_cache;
 
 use anyhow::{anyhow, Result};
 
