@@ -263,7 +263,7 @@ impl InstallJob {
         {
             bail!("{id} no longer matches the approved plan");
         }
-        let entry = &build::executable_entry(manifest.runtime, &manifest.entry)?;
+        let entry = &build::executable_entry(id, &manifest)?;
         contained_path(&dir, entry, true)?;
         if !reused {
             if let Some(asset) = &node.asset {

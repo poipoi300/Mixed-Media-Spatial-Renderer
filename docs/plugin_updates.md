@@ -51,10 +51,10 @@ moved or deleted, and history is never rewritten.
    draft release.
 3. Copy the `[[assets]]` entries from `assets.toml` into the manifest, commit,
    tag that commit with the same tag and push the tag.
-4. The tag run checks that the tagged commit descends from `BUILD_COMMIT` and
-   differs from it only by the new `[[assets]]` pins, checks every pinned
-   digest against the draft's files, publishes the release and checks that each
-   pinned address resolves.
+4. The tag run checks the draft's files against `SHA256SUMS.txt`, checks that
+   the tagged commit descends from `BUILD_COMMIT` and differs from it only by
+   pinning exactly the `[[assets]]` of `assets.toml`, publishes the release and
+   checks that each pinned address resolves.
 
 A tag whose manifest pins no assets is refused: the official plugins share
 crates with the rest of the workspace, so hosts cannot build them from

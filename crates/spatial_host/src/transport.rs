@@ -123,8 +123,7 @@ fn resolve_builtin_sibling(plugin: &Plugin) -> Option<std::path::PathBuf> {
 }
 
 fn command(plugin: &Plugin, origin: Origin) -> Result<Command> {
-    let relative =
-        crate::pkgmgr::build::executable_entry(plugin.manifest.runtime, &plugin.manifest.entry)?;
+    let relative = crate::pkgmgr::build::executable_entry(&plugin.id, &plugin.manifest)?;
     let entry = match plugin.dir.join(relative).canonicalize() {
         Ok(entry) if entry.starts_with(&plugin.dir) && entry.is_file() => entry,
         Ok(_) => bail!("Plugin entry must be a file inside its directory"),

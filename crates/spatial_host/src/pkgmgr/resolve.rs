@@ -194,9 +194,27 @@ pub fn resolve(request: &Request<'_>) -> Result<Resolution, ResolveError> {
         state.pending.insert(spec.id.clone());
         roots.insert(spec.id.clone());
     }
+    // A bundled copy that stays as it is keeps requiring what it declares of
+    // the built-ins this change resolves.
+    for (id, bundled) in request.bundled {
+        if state.pending.contains(id) {
+            continue;
+        }
+        for (key, spec) in &bundled.manifest.dependencies {
+            let Ok(dependency) = Id::parse(key) else {
+                continue;
+            };
+            if dependency.is_builtin() && state.pending.contains(&dependency) {
+                state.reqs.entry(dependency).or_default().push(Req {
+                    req: spec.version.clone(),
+                    by: vec![format!("bundled {}", label(id, &bundled.manifest.version))],
+                });
+            }
+        }
+    }
     match resolver.solve(state) {
         Ok(done) => {
-            check_builtin_requirements(&done.selected, request.builtins)?;
+            check_builtin_requirements(&done.selected, request.builtins, request.bundled)?;
             Ok(Resolution {
                 nodes: done.selected,
                 roots,
@@ -211,26 +229,36 @@ pub fn resolve(request: &Request<'_>) -> Result<Resolution, ResolveError> {
 
 /// Checks every requirement on a built-in against the version that will run:
 /// the selected one, or the running one when it is not part of the change.
+/// Bundled copies that are not part of the change are checked against the
+/// built-ins that are.
 fn check_builtin_requirements(
     selected: &BTreeMap<Id, Node>,
     builtins: &BTreeMap<Id, Version>,
+    bundled: &BTreeMap<Id, Bundled>,
 ) -> Result<(), ResolveError> {
-    for node in selected.values() {
-        for (key, spec) in &node.manifest.dependencies {
+    let changed = selected
+        .values()
+        .map(|node| (&node.id, &node.version, &node.manifest, false));
+    let unchanged = bundled
+        .iter()
+        .filter(|(id, _)| !selected.contains_key(id))
+        .map(|(id, bundled)| (id, &bundled.manifest.version, &bundled.manifest, true));
+    for (id, version, manifest, only_changed) in changed.chain(unchanged) {
+        for (key, spec) in &manifest.dependencies {
             let Ok(dependency) = Id::parse(key) else {
                 continue;
             };
-            if !dependency.is_builtin() {
+            if !dependency.is_builtin() || (only_changed && !selected.contains_key(&dependency)) {
                 continue;
             }
-            let version = selected
+            let running = selected
                 .get(&dependency)
                 .map(|chosen| &chosen.version)
                 .or_else(|| builtins.get(&dependency));
-            if !version.is_some_and(|version| spec.version.matches(version)) {
+            if !running.is_some_and(|running| spec.version.matches(running)) {
                 return Err(ResolveError::Conflict(format!(
                     "Cannot resolve plugin dependencies: {} requires {dependency} {}",
-                    label(&node.id, &node.version),
+                    label(id, version),
                     spec.version
                 )));
             }
@@ -370,8 +398,12 @@ impl Resolver<'_> {
         if !reqs.iter().all(|req| req.req.matches(version)) {
             return None;
         }
+        // The bundled copy installs nothing, but what it requires of other
+        // built-ins still has to hold.
         let mut manifest = bundled.manifest.clone();
-        manifest.dependencies.clear();
+        manifest
+            .dependencies
+            .retain(|key, _| Id::parse(key).is_ok_and(|dependency| dependency.is_builtin()));
         Some(Node {
             id: id.clone(),
             version: version.clone(),
@@ -1143,7 +1175,7 @@ mod tests {
         assert_eq!(resolved.nodes[&dimensions].version, Version::new(2, 0, 0));
         assert!(resolved.nodes[&shapes].bundled);
         assert_eq!(resolved.nodes[&shapes].version, Version::new(1, 0, 0));
-        check_builtin_requirements(&resolved.nodes, &builtins).unwrap();
+        check_builtin_requirements(&resolved.nodes, &builtins, &BTreeMap::new()).unwrap();
 
         let mut both = resolved.nodes.clone();
         let mut upgraded = both[&dimensions].clone();
@@ -1151,8 +1183,102 @@ mod tests {
         upgraded.version = Version::new(2, 0, 0);
         upgraded.manifest.dependencies.clear();
         both.insert(shapes.clone(), upgraded);
-        let error = check_builtin_requirements(&both, &builtins).unwrap_err();
+        let error = check_builtin_requirements(&both, &builtins, &BTreeMap::new()).unwrap_err();
         assert!(error.to_string().contains("builtin:shapes ^1"), "{error}");
+    }
+
+    #[test]
+    fn an_unchanged_bundled_builtin_keeps_constraining_the_builtins_it_requires() {
+        let shapes = Id::builtin("shapes").unwrap();
+        let dimensions = Id::builtin("dimensions").unwrap();
+        let mut fake = Fake::default();
+        let mut bundled = BTreeMap::new();
+        for (name, id, deps) in [
+            ("shapes", &shapes, ""),
+            (
+                "dimensions",
+                &dimensions,
+                "[dependencies]\n\"builtin:shapes\" = { version = \"^1\" }\n",
+            ),
+        ] {
+            let source = Id::github("o", "mono", Some(&format!("plugins/{name}"))).unwrap();
+            let raw = format!(
+                "id = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"luau\"\n\
+                 entry = \"main.lua\"\nhost_api = \"^1\"\nupdate_source = \"{source}\"\n{deps}"
+            );
+            bundled.insert(
+                id.clone(),
+                Bundled {
+                    manifest: PluginManifest::parse_toml(&raw).unwrap(),
+                    source: Some(source.clone()),
+                },
+            );
+            fake.tags.insert(source, Vec::new());
+        }
+        let source = bundled[&shapes].source.clone().unwrap();
+        let sha = sha_of(&source, "2.0.0");
+        fake.manifests.insert(
+            sha.clone(),
+            "id = \"shapes\"\nversion = \"2.0.0\"\nruntime = \"luau\"\n\
+             entry = \"main.lua\"\nhost_api = \"^1\"\n"
+                .into(),
+        );
+        fake.tags.insert(
+            source,
+            vec![RemoteTag {
+                tag: "plugins/shapes/v2.0.0".into(),
+                sha,
+            }],
+        );
+        let builtins: BTreeMap<Id, Version> = bundled
+            .keys()
+            .map(|id| (id.clone(), Version::new(1, 0, 0)))
+            .collect();
+        for (requested, update_all) in [(Some("builtin:shapes"), false), (None, true)] {
+            let resolved = resolve(&Request {
+                source: &fake,
+                requested: requested.map(|raw| super::super::fetch::parse_spec(raw).unwrap()),
+                locked: &[],
+                update_all,
+                builtins: &builtins,
+                bundled: &bundled,
+                host_api: &Version::parse("1.0.0").unwrap(),
+                os: "linux",
+            })
+            .unwrap();
+            // The bundled Dimensions 1.0.0 needs Shapes ^1, so Shapes stays bundled.
+            let node = &resolved.nodes[&shapes];
+            assert!(node.bundled, "{requested:?}: {}", node.version);
+            assert_eq!(node.version, Version::new(1, 0, 0));
+        }
+
+        // An upgrade selected around it is still caught by the final check.
+        let mut upgraded = BTreeMap::new();
+        let mut node = Resolver {
+            request: &Request {
+                source: &fake,
+                requested: None,
+                locked: &[],
+                update_all: false,
+                builtins: &builtins,
+                bundled: &bundled,
+                host_api: &Version::parse("1.0.0").unwrap(),
+                os: "linux",
+            },
+            locked: BTreeMap::new(),
+            tags: RefCell::new(BTreeMap::new()),
+        }
+        .baseline(&shapes, &[], false)
+        .unwrap();
+        node.version = Version::new(2, 0, 0);
+        upgraded.insert(shapes.clone(), node);
+        let error = check_builtin_requirements(&upgraded, &builtins, &bundled).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("builtin:dimensions@1.0.0 requires builtin:shapes ^1"),
+            "{error}"
+        );
     }
 
     #[test]

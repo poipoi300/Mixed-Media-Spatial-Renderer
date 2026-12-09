@@ -183,7 +183,6 @@ jobs:
           set -euo pipefail
           cd dist
           echo "$GITHUB_SHA" > BUILD_COMMIT
-          sha256sum -- * > SHA256SUMS.txt
           for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
             for file in "$ENTRY-$VERSION-$target" "$ENTRY-$VERSION-$target.exe"; do
               [ -f "$file" ] || continue
@@ -191,7 +190,9 @@ jobs:
                 "$target" "$GH_REPO" "$TAG" "$file" "$(sha256sum -- "$file" | cut -d' ' -f1)"
             done
           done > assets.toml
-          cat assets.toml
+          # Covers the binaries, archives, BUILD_COMMIT and assets.toml.
+          sha256sum -- * > SHA256SUMS.txt
+          cat assets.toml SHA256SUMS.txt
       - name: Prepare a draft release
         if: github.event_name == 'workflow_dispatch'
         shell: bash
@@ -217,8 +218,31 @@ jobs:
           def git(*args):
               return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
+          def same(left, right):
+              """Equal values of the same TOML types (so 1 is not true)."""
+              if type(left) is not type(right):
+                  return False
+              if isinstance(left, dict):
+                  return left.keys() == right.keys() and all(same(left[k], right[k]) for k in left)
+              if isinstance(left, list):
+                  return len(left) == len(right) and all(map(same, left, right))
+              return left == right
+
+          draft = Path("pinned")
+          sums = {}
+          for line in (draft / "SHA256SUMS.txt").read_text().splitlines():
+              digest, name = line.split(maxsplit=1)
+              sums[name.lstrip("*")] = digest
+          for name in ("BUILD_COMMIT", "assets.toml"):
+              if name not in sums:
+                  sys.exit(f"SHA256SUMS.txt does not cover {name}")
+          for name, digest in sums.items():
+              file = draft / name
+              if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+                  sys.exit(f"The draft's {name} does not match SHA256SUMS.txt")
+
           path = f"plugins/{os.environ['SLUG']}/spatial-plugin.toml"
-          built = Path("pinned/BUILD_COMMIT").read_text().strip()
+          built = (draft / "BUILD_COMMIT").read_text().strip()
           if not re.fullmatch(r"[0-9a-f]{40}", built):
               sys.exit("The draft release has no valid BUILD_COMMIT")
           tagged = git("rev-parse", "HEAD").strip()
@@ -230,17 +254,18 @@ jobs:
           before = tomllib.loads(git("show", f"{built}:{path}"))
           with open(path, "rb") as file:
               after = tomllib.load(file)
-          assets = after.pop("assets", [])
-          if before.get("assets") or before != after or not assets:
+          pins = tomllib.loads((draft / "assets.toml").read_text()).get("assets")
+          if "assets" in before or not pins:
+              sys.exit("The built manifest already pinned assets, or the draft pins none")
+          assets = after.pop("assets", None)
+          if not same(before, after):
               sys.exit(f"{path} may only gain its [[assets]] pins after the build")
+          if not same(assets, pins):
+              sys.exit(f"{path} must pin exactly the [[assets]] of the draft's assets.toml")
           for asset in assets:
               name = asset["url"].rsplit("/", 1)[-1]
-              path = Path("pinned") / name
-              if not path.is_file():
-                  sys.exit(f"The draft release has no {name}")
-              digest = hashlib.sha256(path.read_bytes()).hexdigest()
-              if digest != asset["sha256"].lower():
-                  sys.exit(f"{name} is {digest}, but the manifest pins {asset['sha256']}")
+              if hashlib.sha256((draft / name).read_bytes()).hexdigest() != asset["sha256"]:
+                  sys.exit(f"{name} does not match its pinned digest")
               print(asset["url"])
           EOF
           gh release edit "$TAG" --draft=false --tag "$TAG"

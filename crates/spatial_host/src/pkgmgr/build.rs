@@ -135,17 +135,29 @@ fn is_executable(_path: &Path) -> bool {
     true
 }
 
-/// The file a plugin's `entry` names inside its directory. A native (Rust or
-/// Go) executable on Windows always ends in `.exe`, so installing, checking
-/// and starting it all use one exact path and Windows never picks a different
-/// file by appending the suffix itself.
-pub fn executable_entry(runtime: PluginRuntimeKind, entry: &str) -> Result<PathBuf> {
-    native_entry(runtime, entry, cfg!(windows))
+/// The file a plugin's `entry` names inside its directory. A built-in's
+/// native (Rust or Go) executable on Windows always ends in `.exe`, so
+/// installing, checking and starting an update all use one exact path and
+/// Windows never picks a different file by appending the suffix itself. Other
+/// plugins keep `entry` exactly as written, as their installs always have.
+pub fn executable_entry(id: &CanonicalPluginId, manifest: &PluginManifest) -> Result<PathBuf> {
+    native_entry(
+        id.is_builtin(),
+        manifest.runtime,
+        &manifest.entry,
+        cfg!(windows),
+    )
 }
 
-fn native_entry(runtime: PluginRuntimeKind, entry: &str, windows: bool) -> Result<PathBuf> {
+fn native_entry(
+    builtin: bool,
+    runtime: PluginRuntimeKind,
+    entry: &str,
+    windows: bool,
+) -> Result<PathBuf> {
     let path = PathBuf::from(entry);
-    if !windows || !matches!(runtime, PluginRuntimeKind::Rust | PluginRuntimeKind::Go) {
+    let native = matches!(runtime, PluginRuntimeKind::Rust | PluginRuntimeKind::Go);
+    if !builtin || !windows || !native {
         return Ok(path);
     }
     match path.extension() {
@@ -240,7 +252,7 @@ impl Builder for CommandBuilder {
                     .to_vec(),
             ),
             PluginRuntimeKind::Go => {
-                let output = executable_entry(job.manifest.runtime, &job.manifest.entry)?;
+                let output = executable_entry(job.id, job.manifest)?;
                 if let Some(parent) = job.dir.join(&output).parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -525,7 +537,7 @@ mod tests {
     #[test]
     fn native_entries_name_one_exact_windows_executable() {
         let rust = PluginRuntimeKind::Rust;
-        let entry = |raw: &str, windows: bool| native_entry(rust, raw, windows);
+        let entry = |raw: &str, windows: bool| native_entry(true, rust, raw, windows);
         assert_eq!(
             entry("bin/worker", true).unwrap(),
             PathBuf::from("bin/worker.exe")
@@ -537,12 +549,38 @@ mod tests {
         assert!(entry("worker.sh", true).is_err());
         assert_eq!(entry("worker", false).unwrap(), PathBuf::from("worker"));
         assert_eq!(
-            native_entry(PluginRuntimeKind::Go, "plugin", true).unwrap(),
+            native_entry(true, PluginRuntimeKind::Go, "plugin", true).unwrap(),
             PathBuf::from("plugin.exe")
         );
         assert_eq!(
-            native_entry(PluginRuntimeKind::Python, "main.py", true).unwrap(),
+            native_entry(true, PluginRuntimeKind::Python, "main.py", true).unwrap(),
             PathBuf::from("main.py")
+        );
+        // Other plugins keep the exact paths they were installed and started at.
+        for raw in ["bin/worker", "worker.sh", "worker.exe"] {
+            assert_eq!(
+                native_entry(false, rust, raw, true).unwrap(),
+                PathBuf::from(raw)
+            );
+        }
+
+        let manifest = |entry: &str| {
+            PluginManifest::parse_toml(&format!(
+                "id = \"demo\"\nversion = \"0.1.0\"\nruntime = \"rust\"\n\
+                 entry = \"{entry}\"\nhost_api = \"^1\"\n"
+            ))
+            .unwrap()
+        };
+        let builtin = CanonicalPluginId::builtin("demo").unwrap();
+        let third_party = CanonicalPluginId::github("o", "demo", None).unwrap();
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        assert_eq!(
+            executable_entry(&builtin, &manifest("worker")).unwrap(),
+            PathBuf::from(format!("worker{suffix}"))
+        );
+        assert_eq!(
+            executable_entry(&third_party, &manifest("worker")).unwrap(),
+            PathBuf::from("worker")
         );
     }
 
