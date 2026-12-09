@@ -46,6 +46,8 @@ struct State {
     tasks: BTreeMap<(u64, String), Task>,
     viewers: BTreeMap<u64, Viewer>,
     summaries: BTreeMap<u64, TaskSummary>,
+    next_order: u64,
+    lend_epoch: u64,
 }
 
 struct Viewer {
@@ -57,6 +59,7 @@ struct Viewer {
 struct Task {
     entry: TaskEntry,
     lane: Lane,
+    order: u64,
     pending: Option<Request>,
     running: Vec<Active>,
     paused: bool,
@@ -140,6 +143,7 @@ impl Scheduler {
         now: Instant,
     ) {
         let mut state = self.inner.lock().unwrap();
+        let was_lent = state.viewers.values().any(|viewer| viewer.lend);
         let viewer = state.viewers.entry(session).or_insert(Viewer {
             backlog: 0,
             quiet_since: None,
@@ -153,6 +157,20 @@ impl Scheduler {
         } else {
             viewer.quiet_since.get_or_insert(now);
         }
+        let now_lent = state.viewers.values().any(|viewer| viewer.lend);
+        if !was_lent && now_lent {
+            state.lend_epoch = state.lend_epoch.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn lend_epoch(&self) -> u64 {
+        self.inner.lock().unwrap().lend_epoch
+    }
+
+    pub(crate) fn gpu_lending(&self) -> (bool, u64) {
+        let state = self.inner.lock().unwrap();
+        let lent = state.viewers.values().any(|viewer| viewer.lend);
+        (lent, if lent { state.lend_epoch } else { 0 })
     }
 
     pub(crate) fn detach(&self, session: u64) {
@@ -468,6 +486,7 @@ impl Scheduler {
                     .range((session, String::new())..)
                     .take_while(move |((owner, _), _)| *owner == session)
             });
+        let mut ordered = Vec::new();
         for (_, task) in rows {
             if !task.visible {
                 continue;
@@ -495,16 +514,39 @@ impl Scheduler {
             }
             next.done = next.done.saturating_add(entry.done);
             next.total = next.total.saturating_add(entry.total);
-            next.tasks.push(entry);
+            ordered.push((task.order, entry));
         }
-        next.tasks.sort_by_key(|entry| match entry.state {
-            TaskState::Running => 0,
-            TaskState::Queued => 1,
-            TaskState::Waiting => 2,
-            TaskState::Paused => 3,
-            TaskState::Failed => 4,
+        // Keep rows in insertion order so brief slice transitions between
+        // Running, Queued, Waiting, and Paused never shuffle rows under the pointer.
+        ordered.sort_by(|(left_order, left), (right_order, right)| {
+            left_order
+                .cmp(right_order)
+                .then_with(|| left.id.cmp(&right.id))
         });
-        next.tasks.truncate(16);
+        if ordered.len() > 16 {
+            // When trimming beyond 16 entries, keep running tasks visible while
+            // preserving insertion order among the kept rows.
+            let mut running = Vec::new();
+            let mut rest = Vec::new();
+            for item in ordered {
+                if item.1.state == TaskState::Running {
+                    running.push(item);
+                } else {
+                    rest.push(item);
+                }
+            }
+            let keep_rest = 16usize.saturating_sub(running.len());
+            running.truncate(16);
+            rest.truncate(keep_rest);
+            ordered = running;
+            ordered.extend(rest);
+            ordered.sort_by(|(left_order, left), (right_order, right)| {
+                left_order
+                    .cmp(right_order)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+        }
+        next.tasks = ordered.into_iter().map(|(_, entry)| entry).collect();
         let previous = state.summaries.entry(session).or_default();
         next.rev = previous.rev;
         if *previous != next {
@@ -522,25 +564,35 @@ fn same_pool(a: Lane, b: Lane) -> bool {
 impl State {
     fn task(&mut self, key: (u64, String), label: &str, lane: Lane) -> &mut Task {
         let id = key.1.clone();
-        let task = self.tasks.entry(key).or_insert_with(|| Task {
-            entry: TaskEntry {
-                id,
-                label: label.into(),
-                lane: lane.name().into(),
-                can_pause: lane != Lane::Interactive,
-                can_cancel: lane != Lane::Interactive,
-                ..Default::default()
-            },
-            lane,
-            pending: None,
-            running: Vec::new(),
-            paused: false,
-            cancelled: false,
-            run_now: false,
-            bypass_idle: false,
-            visible: true,
-            retired: false,
+        let next_order = &mut self.next_order;
+        let task = self.tasks.entry(key).or_insert_with(|| {
+            let order = *next_order;
+            *next_order = next_order.saturating_add(1);
+            Task {
+                entry: TaskEntry {
+                    id,
+                    label: label.into(),
+                    lane: lane.name().into(),
+                    can_pause: lane != Lane::Interactive,
+                    can_cancel: lane != Lane::Interactive,
+                    ..Default::default()
+                },
+                lane,
+                order,
+                pending: None,
+                running: Vec::new(),
+                paused: false,
+                cancelled: false,
+                run_now: false,
+                bypass_idle: false,
+                visible: true,
+                retired: false,
+            }
         });
+        if !task.visible {
+            task.order = *next_order;
+            *next_order = next_order.saturating_add(1);
+        }
         task.lane = lane;
         task.visible = true;
         task
@@ -668,5 +720,63 @@ mod tests {
             scheduler.waiting(1, &format!("worker-{i}"), "Work", Lane::Gpu, "Viewer busy");
         }
         assert_eq!(scheduler.summary(1).tasks.len(), 16);
+    }
+
+    #[test]
+    fn task_order_stays_stable_across_slice_and_pause_transitions() {
+        let scheduler = Scheduler::new(2);
+        let now = Instant::now();
+        assert_eq!(scheduler.gpu_lending(), (false, 0));
+        scheduler.viewer_load(1, 0, false, true, now);
+        assert_eq!(scheduler.gpu_lending(), (true, 1));
+        scheduler.viewer_load(1, 0, false, true, now);
+        assert_eq!(scheduler.gpu_lending(), (true, 1));
+
+        let p1 = scheduler
+            .try_permit(1, "alpha", "Alpha", Lane::Cpu, 0)
+            .unwrap();
+        let p2 = scheduler
+            .try_permit(1, "beta", "Beta", Lane::Cpu, 0)
+            .unwrap();
+        assert!(scheduler
+            .try_permit(1, "gamma", "Gamma", Lane::Cpu, 0)
+            .is_none());
+        let ids = |s: &Scheduler| -> Vec<String> {
+            s.summary(1).tasks.into_iter().map(|t| t.id).collect()
+        };
+        assert_eq!(ids(&scheduler), vec!["alpha", "beta", "gamma"]);
+
+        // Dropping alpha's permit flips it from Running to Queued while beta stays Running;
+        // gamma taking the permit flips it from Waiting to Running. Order must not jump.
+        drop(p1);
+        assert_eq!(ids(&scheduler), vec!["alpha", "beta", "gamma"]);
+        let p3 = scheduler
+            .try_permit(1, "gamma", "Gamma", Lane::Cpu, 0)
+            .unwrap();
+        assert_eq!(ids(&scheduler), vec!["alpha", "beta", "gamma"]);
+
+        // Pausing alpha keeps it under the user's cursor rather than sinking it to the bottom.
+        assert!(scheduler.control(1, "alpha", TaskControlAction::Pause));
+        assert_eq!(ids(&scheduler), vec!["alpha", "beta", "gamma"]);
+        drop((p2, p3));
+
+        // Toggling off then back on increments lend_epoch so blocked roots wake again.
+        scheduler.viewer_load(1, 0, false, false, now);
+        assert_eq!(scheduler.gpu_lending(), (false, 0));
+        assert_eq!(scheduler.lend_epoch(), 1);
+        scheduler.viewer_load(2, 0, false, true, now);
+        assert_eq!(scheduler.gpu_lending(), (true, 2));
+
+        // A late running task stays visible even behind 18 older waiting tasks.
+        for i in 0..18 {
+            scheduler.waiting(1, &format!("idle-{i}"), "Idle", Lane::Gpu, "Waiting");
+        }
+        let late = scheduler
+            .try_permit(1, "late-runner", "Late", Lane::Cpu, 0)
+            .unwrap();
+        let summary_ids = ids(&scheduler);
+        assert_eq!(summary_ids.len(), 16);
+        assert_eq!(summary_ids.last().map(String::as_str), Some("late-runner"));
+        drop(late);
     }
 }

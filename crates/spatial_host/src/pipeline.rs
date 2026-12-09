@@ -101,6 +101,7 @@ pub struct Pipeline {
     enrich_idle: BTreeMap<(String, Enricher), EnrichIdle>,
     retry_delay: BTreeMap<(String, Enricher), Duration>,
     gpu_waits: BTreeMap<String, String>,
+    seen_lend_epoch: u64,
     pending_layout: Option<LayoutWork>,
     layout_attempt: Option<String>,
     last_layout_request: Option<(String, u64)>,
@@ -213,6 +214,7 @@ struct EnrichWork {
     fences: BTreeMap<u64, (Fence, String)>,
     generation: u64,
     submit: Option<Submit>,
+    lend_gpu_epoch: u64,
 }
 
 type EnrichIdle = ((u64, u64), Instant);
@@ -268,6 +270,7 @@ impl Pipeline {
         identities: Identities,
         scheduler: Scheduler,
     ) -> Self {
+        let seen_lend_epoch = scheduler.lend_epoch();
         let mut pipeline = Self {
             catalog: Catalog::with_identities(identities.clone()),
             values: request.control_values.clone(),
@@ -318,6 +321,7 @@ impl Pipeline {
             enrich_idle: BTreeMap::new(),
             retry_delay: BTreeMap::new(),
             gpu_waits: BTreeMap::new(),
+            seen_lend_epoch,
             pending_layout: None,
             layout_attempt: None,
             last_layout_request: None,
@@ -833,9 +837,6 @@ impl Pipeline {
         if let Some(plugin) = self.plugins.get(id) {
             for decl in &plugin.manifest.enrichers {
                 let task = enrich_task(plugin, decl);
-                if let Some((done, total)) = notice.progress {
-                    self.scheduler.progress(self.session, &task, done, total);
-                }
                 if let Some(reason) = wait {
                     self.scheduler.waiting(
                         self.session,
@@ -846,6 +847,45 @@ impl Pipeline {
                     );
                 }
             }
+        }
+    }
+
+    /// Makes GPU-lane enricher retries due immediately so opting into GPU
+    /// lending clears pending fences via the normal retry path on the next tick.
+    pub(crate) fn wake_gpu_enrichers(&mut self, now: Instant) {
+        let gpu_keys: Vec<(String, String)> = self
+            .plugins
+            .iter()
+            .flat_map(|(plugin_id, plugin)| {
+                plugin
+                    .manifest
+                    .enrichers
+                    .iter()
+                    .filter(|decl| decl.resources == EnricherResource::Gpu)
+                    .map(move |decl| (plugin_id.clone(), decl.id.clone()))
+            })
+            .collect();
+        let matches_gpu = |plugin_id: &str, enricher: &Enricher| {
+            gpu_keys
+                .iter()
+                .any(|(gpu_plugin, gpu_id)| gpu_plugin == plugin_id && gpu_id == &enricher.id)
+        };
+        self.retry_delay
+            .retain(|(plugin_id, enricher), _| !matches_gpu(plugin_id, enricher));
+        self.enrich_idle
+            .retain(|(plugin_id, enricher), _| !matches_gpu(plugin_id, enricher));
+        for ((plugin_id, enricher, _), retry) in &mut self.pending_retry {
+            if matches_gpu(plugin_id, enricher) {
+                retry.due = retry.due.min(now);
+            }
+        }
+    }
+
+    fn sync_lend_epoch(&mut self, now: Instant) {
+        let epoch = self.scheduler.lend_epoch();
+        if epoch != self.seen_lend_epoch {
+            self.seen_lend_epoch = epoch;
+            self.wake_gpu_enrichers(now);
         }
     }
 
@@ -1655,6 +1695,7 @@ impl Pipeline {
         self.start_sources(now);
         self.poll_probe();
         self.poll_fetches();
+        self.sync_lend_epoch(now);
         self.poll_enrichers();
         self.poll_layout();
         self.save_cache(now, false);
@@ -2536,8 +2577,6 @@ impl Pipeline {
         let mut unavailable = Vec::new();
         let mut retry_due = None;
         let probing = !self.scheduler.stopped(self.session, "core:probe");
-        let mut settled = 0u64;
-        let total = ids.len() as u64;
         for id in ids {
             if batch.len() >= BATCH_SIZE {
                 break;
@@ -2563,7 +2602,6 @@ impl Pipeline {
             }
             let (gen, poison_gen) = input_gens(plugin, decl, &enricher, item, &controls);
             if item.has_generation(&enricher, &gen) {
-                settled += 1;
                 continue;
             }
             let pending = |index, stamp| Fence {
@@ -2697,17 +2735,25 @@ impl Pipeline {
                 .get_mut(&key)
                 .and_then(VecDeque::pop_front);
         }
+        let (settled, total) = enricher_progress(&self.catalog, plugin, decl, &enricher, &controls);
         self.scheduler
             .progress(self.session, &task_id, settled, total);
         for (id, (fence, _)) in &fences {
             self.catalog.begin(*id, &enricher, fence.clone());
         }
+        let (lend_gpu, lend_gpu_epoch) = if lane == Lane::Gpu {
+            self.scheduler.gpu_lending()
+        } else {
+            (false, 0)
+        };
         let params = EnrichBatchParams {
             enricher_id: decl.id.clone(),
             request_id,
             session: self.session,
             items: batch,
             control_values: controls,
+            lend_gpu,
+            lend_gpu_epoch,
         };
         match self.supervisor.call_with(
             &key.0,
@@ -2730,6 +2776,7 @@ impl Pipeline {
                         fences,
                         generation: plugin.worker_gen,
                         submit,
+                        lend_gpu_epoch,
                     },
                 );
             }
@@ -2826,7 +2873,15 @@ impl Pipeline {
                     .iter()
                     .any(|output| output.background_pending);
                 let now = Instant::now();
-                let delay = if deferred {
+                let newly_lent = lane == Lane::Gpu
+                    && matches!(self.scheduler.gpu_lending(), (true, epoch) if epoch != work.lend_gpu_epoch);
+                let delay = if deferred && newly_lent {
+                    // Lending became active (or toggled to a new epoch) while this batch
+                    // was in flight; retry immediately instead of sleeping through backoff.
+                    self.retry_delay.remove(key);
+                    self.enrich_idle.remove(key);
+                    Duration::ZERO
+                } else if deferred {
                     let delay = self
                         .retry_delay
                         .get(key)
@@ -2926,6 +2981,10 @@ impl Pipeline {
                 for (id, (fence, _)) in remaining {
                     self.catalog.requeue(id, enricher, &fence);
                 }
+                let (settled, total) =
+                    enricher_progress(&self.catalog, plugin, decl, enricher, &controls);
+                self.scheduler
+                    .progress(self.session, &task_id, settled, total);
                 let section = (plugin_id.clone(), format!("enrich:{}", enricher.id));
                 if self.sections.get(&section) != Some(&result.sections) {
                     self.sections.insert(section, result.sections);
@@ -3439,6 +3498,32 @@ fn enricher(plugin: &Plugin, decl: &EnricherDecl) -> Enricher {
         id: decl.id.clone(),
         priority: decl.priority,
     }
+}
+
+/// Counts settled and total catalog items for an enricher independent of batch
+/// caps, split retries, and viewport distance ordering.
+fn enricher_progress(
+    catalog: &Catalog,
+    plugin: &Plugin,
+    decl: &EnricherDecl,
+    enricher: &Enricher,
+    controls: &ControlValues,
+) -> (u64, u64) {
+    let mut settled = 0u64;
+    let mut total = 0u64;
+    for item in catalog.items() {
+        total += 1;
+        let (gen, _) = input_gens(plugin, decl, enricher, item, controls);
+        if item.has_generation(enricher, &gen)
+            && !matches!(
+                item.output_state(enricher),
+                Some(EnricherItemState::Pending)
+            )
+        {
+            settled += 1;
+        }
+    }
+    (settled, total)
 }
 
 fn input_gens(
@@ -4219,5 +4304,190 @@ label = "Example"
             ControlValue::Text("std.media_length_bucket".into()),
         )]);
         assert_ne!(revision(2.0, &selected), revision(5.0, &selected));
+    }
+
+    #[test]
+    fn enricher_progress_counts_past_batch_size_and_ignores_plugin_progress() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins_dir = scratch.path().join("plugins");
+        let gpu_dir = plugins_dir.join("gpu_mock");
+        let cpu_dir = plugins_dir.join("cpu_mock");
+        std::fs::create_dir_all(&gpu_dir).unwrap();
+        std::fs::create_dir_all(&cpu_dir).unwrap();
+        let manifest_toml = |name: &str, id: &str, res: &str| {
+            format!(
+                "id = \"{name}\"\nname = \"{name}\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+                 runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+                 [[enrichers]]\nid = \"{id}\"\nresources = \"{res}\"\n\
+                 [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n"
+            )
+        };
+        std::fs::write(
+            gpu_dir.join("spatial-plugin.toml"),
+            manifest_toml("gpu_mock", "embed", "gpu"),
+        )
+        .unwrap();
+        std::fs::write(
+            cpu_dir.join("spatial-plugin.toml"),
+            manifest_toml("cpu_mock", "dims", "cpu"),
+        )
+        .unwrap();
+        let media = scratch.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let supervisor = Supervisor::start(&scratch.path().join("state"), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            ProjectionRequest::new(200).with_roots(vec![media.to_string_lossy().into_owned()]),
+            Identities::default(),
+        );
+        let load_plugin = |dir: &Path, name: &str, alias: &str| {
+            let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(
+                &std::fs::read_to_string(dir.join("spatial-plugin.toml")).unwrap(),
+            )
+            .unwrap();
+            let cid = CanonicalPluginId::builtin(name).unwrap();
+            let plugin_alias = spatial_plugin_protocol::PluginAlias::assign(alias, &cid, |_| false);
+            Plugin {
+                id: cid,
+                alias: plugin_alias,
+                dir: dir.to_path_buf(),
+                data_dir: dir.to_path_buf(),
+                manifest,
+                enabled: true,
+                settings: ControlValues::new(),
+                config_rev: 1,
+                worker_gen: 1,
+                status: spatial_api::PluginStatus::Running,
+                message: None,
+            }
+        };
+        let gpu_plugin = load_plugin(&gpu_dir, "gpu_mock", "gpu_mock");
+        let cpu_plugin = load_plugin(&cpu_dir, "cpu_mock", "cpu_mock");
+        let decl = gpu_plugin.manifest.enrichers[0].clone();
+        let gpu_enricher = Enricher {
+            alias: "gpu_mock".into(),
+            id: "embed".into(),
+            priority: decl.priority,
+        };
+        let cpu_enricher = Enricher {
+            alias: "cpu_mock".into(),
+            id: "dims".into(),
+            priority: cpu_plugin.manifest.enrichers[0].priority,
+        };
+        let task_id = enrich_task(&gpu_plugin, &decl);
+        pipeline
+            .plugins
+            .insert("builtin:gpu_mock".into(), gpu_plugin.clone());
+        pipeline
+            .plugins
+            .insert("builtin:cpu_mock".into(), cpu_plugin);
+
+        let origin = Origin {
+            order: 0,
+            plugin_id: LOCAL_FS.into(),
+            alias: LOCAL_FS.into(),
+        };
+        let total_items = BATCH_SIZE + 12;
+        let controls = ControlValues::new();
+        for i in 0..total_items {
+            let p = media.join(format!("img_{i:03}.png"));
+            std::fs::write(&p, b"png").unwrap();
+            let src = core_builtin::source_item(&p, &BTreeSet::new()).unwrap();
+            let id = pipeline.catalog.upsert(&origin, src);
+            let item = pipeline.catalog.item(id).unwrap();
+            let (gen, _) = input_gens(&gpu_plugin, &decl, &gpu_enricher, item, &controls);
+            let fence = Fence {
+                request_id: 1,
+                gen: gen.clone(),
+                repr_index: 0,
+                stamp: None,
+            };
+            if i < 4 {
+                // In-flight / deferred Pending fences share `gen` but are NOT settled.
+                assert!(pipeline.catalog.begin(id, &gpu_enricher, fence));
+            } else if i >= BATCH_SIZE {
+                // Settle only items *past* BATCH_SIZE so an early break would report 0.
+                assert!(pipeline.catalog.begin(id, &gpu_enricher, fence));
+                assert!(pipeline.catalog.settle(
+                    &gpu_enricher,
+                    EnrichItemOutput {
+                        item_id: id,
+                        request_id: 1,
+                        gen,
+                        attributes: BTreeMap::new(),
+                        scores: BTreeMap::new(),
+                        representations: Vec::new(),
+                        state: Some(EnricherItemState::Done),
+                        background_pending: false,
+                    },
+                ));
+            }
+        }
+
+        let (settled, total) = enricher_progress(
+            &pipeline.catalog,
+            &gpu_plugin,
+            &decl,
+            &gpu_enricher,
+            &controls,
+        );
+        assert_eq!((settled, total), (12, total_items as u64));
+
+        // PluginActivityNotice.progress must not overwrite host catalog progress.
+        let _permit = pipeline
+            .scheduler
+            .try_permit(1, &task_id, "Embedding media", Lane::Gpu, 0);
+        pipeline.scheduler.progress(1, &task_id, settled, total);
+        pipeline.plugin_activity(
+            "builtin:gpu_mock",
+            &PluginActivityNotice {
+                busy_local_gpu: true,
+                progress: Some((999, 1500)),
+                ..Default::default()
+            },
+        );
+        let summary = pipeline.scheduler.summary(1);
+        let row = summary.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!((row.done, row.total), (12, total_items as u64));
+
+        // Global lend_epoch activation from another session wakes GPU retries by making
+        // their deadlines due immediately (preserving entries so poll_enricher clears fences),
+        // while leaving CPU backoff untouched.
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(30);
+        let gpu_key = ("builtin:gpu_mock".to_owned(), gpu_enricher.clone());
+        let cpu_key = ("builtin:cpu_mock".to_owned(), cpu_enricher.clone());
+        pipeline
+            .retry_delay
+            .insert(gpu_key.clone(), Duration::from_secs(16));
+        pipeline
+            .retry_delay
+            .insert(cpu_key.clone(), Duration::from_secs(16));
+        pipeline.enrich_idle.insert(gpu_key.clone(), ((0, 0), soon));
+        pipeline.enrich_idle.insert(cpu_key.clone(), ((0, 0), soon));
+        let gpu_retry_key = ("builtin:gpu_mock".to_owned(), gpu_enricher, 1);
+        let cpu_retry_key = ("builtin:cpu_mock".to_owned(), cpu_enricher, 1);
+        pipeline
+            .pending_retry
+            .insert(gpu_retry_key.clone(), PendingRetry { due: soon });
+        pipeline
+            .pending_retry
+            .insert(cpu_retry_key.clone(), PendingRetry { due: soon });
+        pipeline.scheduler.viewer_load(2, 0, false, true, now);
+        pipeline.sync_lend_epoch(now);
+        assert!(!pipeline.retry_delay.contains_key(&gpu_key));
+        assert!(!pipeline.enrich_idle.contains_key(&gpu_key));
+        assert!(pipeline.retry_delay.contains_key(&cpu_key));
+        assert!(pipeline.enrich_idle.contains_key(&cpu_key));
+        assert_eq!(
+            pipeline.pending_retry.get(&gpu_retry_key).map(|r| r.due),
+            Some(now)
+        );
+        assert_eq!(
+            pipeline.pending_retry.get(&cpu_retry_key).map(|r| r.due),
+            Some(soon)
+        );
     }
 }
