@@ -261,7 +261,10 @@ struct LayoutSlices {
     params: LayoutProjectParams,
     attachments: Attachments,
     merged: Option<LayoutProjectResult>,
+    /// Raw point item IDs observed so far, used to detect paging progress.
     seen: BTreeSet<u64>,
+    /// Item IDs that already have a placement, dock, or exclusion decision.
+    decided: BTreeSet<u64>,
     restarted: bool,
     timeouts: u32,
 }
@@ -318,6 +321,7 @@ impl LayoutSlices {
             self.restarted = true;
             self.merged = None;
             self.seen.clear();
+            self.decided.clear();
             self.params.offset = 0;
             return Ok(None);
         }
@@ -329,28 +333,36 @@ impl LayoutSlices {
         Ok(None)
     }
 
-    /// Merges `slice` and reports whether it placed any new item. Each item
-    /// keeps the placement, dock, or exclusion decision from the first slice
-    /// that mentioned it.
+    /// Merges `slice` and reports whether its raw `points` contained any item
+    /// ID not seen in an earlier slice's `points`. Each item keeps the
+    /// placement, dock, or exclusion decision from the first slice that
+    /// mentioned it.
     fn merge(&mut self, mut slice: LayoutProjectResult) -> Result<bool> {
-        let mut seen_points = BTreeSet::new();
+        let new_raw_points: Vec<u64> = slice
+            .points
+            .iter()
+            .map(|point| point.item_id)
+            .filter(|id| !self.seen.contains(id))
+            .collect();
+        let progressed = !new_raw_points.is_empty();
+        let mut seen_in_slice = BTreeSet::new();
         slice.points.retain(|point| {
-            !self.seen.contains(&point.item_id) && seen_points.insert(point.item_id)
+            !self.decided.contains(&point.item_id) && seen_in_slice.insert(point.item_id)
         });
         slice
             .unmapped_reasons
-            .retain(|id, _| !self.seen.contains(id));
-        slice.excluded_ids.retain(|id| !self.seen.contains(id));
-        let added = !slice.points.is_empty();
-        let record_decided = |seen: &mut BTreeSet<u64>, part: &LayoutProjectResult| {
-            seen.extend(part.points.iter().map(|point| point.item_id));
-            seen.extend(part.unmapped_reasons.keys().copied());
-            seen.extend(part.excluded_ids.iter().copied());
+            .retain(|id, _| !self.decided.contains(id));
+        slice.excluded_ids.retain(|id| !self.decided.contains(id));
+        let record_decided = |decided: &mut BTreeSet<u64>, part: &LayoutProjectResult| {
+            decided.extend(part.points.iter().map(|point| point.item_id));
+            decided.extend(part.unmapped_reasons.keys().copied());
+            decided.extend(part.excluded_ids.iter().copied());
         };
         let Some(merged) = &mut self.merged else {
-            record_decided(&mut self.seen, &slice);
+            self.seen.extend(new_raw_points);
+            record_decided(&mut self.decided, &slice);
             self.merged = Some(slice);
-            return Ok(added);
+            return Ok(progressed);
         };
         match (&mut merged.scores, slice.scores.take()) {
             (Some(scores), Some(slice)) => {
@@ -366,13 +378,14 @@ impl LayoutSlices {
             (scores @ None, slice) => *scores = slice,
             (Some(_), None) => {}
         }
-        record_decided(&mut self.seen, &slice);
+        self.seen.extend(new_raw_points);
+        record_decided(&mut self.decided, &slice);
         merged.points.append(&mut slice.points);
         for (id, reason) in slice.unmapped_reasons {
             merged.unmapped_reasons.entry(id).or_insert(reason);
         }
         merged.excluded_ids.extend(slice.excluded_ids);
-        Ok(added)
+        Ok(progressed)
     }
 }
 
@@ -2410,6 +2423,7 @@ impl Pipeline {
             attachments: attachments.clone(),
             merged: None,
             seen: BTreeSet::new(),
+            decided: BTreeSet::new(),
             restarted: false,
             timeouts: 0,
         });
@@ -4465,6 +4479,39 @@ role = "primary"
     }
 
     #[test]
+    fn full_slice_of_previously_excluded_points_continues_paging() {
+        let (result, offsets) = read_slices(slices(4), |params| match params.offset {
+            0 => LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points([0, 1, 2, 3].into_iter()),
+                unmapped_reasons: BTreeMap::from([(4, "docked".into()), (5, "docked".into())]),
+                excluded_ids: BTreeSet::from([6, 7]),
+                ..Default::default()
+            },
+            4 => LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points([4, 5, 6, 7].into_iter()),
+                ..Default::default()
+            },
+            8 => LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points([8].into_iter()),
+                ..Default::default()
+            },
+            other => panic!("unexpected offset {other}"),
+        })
+        .unwrap();
+        let placed: Vec<u64> = result.points.iter().map(|point| point.item_id).collect();
+        assert_eq!(offsets, 3);
+        assert_eq!(placed, [0, 1, 2, 3, 8]);
+        assert_eq!(
+            result.unmapped_reasons,
+            BTreeMap::from([(4, "docked".into()), (5, "docked".into())])
+        );
+        assert_eq!(result.excluded_ids, BTreeSet::from([6, 7]));
+    }
+
+    #[test]
     fn camera_requests_probe_off_page_items_nearest_the_camera_first() {
         let scratch = tempfile::tempdir().unwrap();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, ControlValues::new(), 4);
@@ -4638,6 +4685,7 @@ role = "primary"
             attachments: Vec::new(),
             merged: None,
             seen: BTreeSet::new(),
+            decided: BTreeSet::new(),
             restarted: false,
             timeouts: 0,
         }
