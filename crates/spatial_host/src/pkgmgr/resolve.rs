@@ -614,7 +614,7 @@ impl Resolver<'_> {
                 next.pending.insert(dependency);
             }
         }
-        if let Some(cycle) = find_cycle(&next, &id) {
+        if let Some(cycle) = find_cycle(&next, self.request.bundled, &id) {
             return Ok(Err(format!("dependency cycle: {}", cycle.join(" -> "))));
         }
         match self.solve(next) {
@@ -633,16 +633,33 @@ fn supports(manifest: &PluginManifest, os: &str) -> bool {
             .any(|platform| platform.eq_ignore_ascii_case(os))
 }
 
-fn find_cycle(state: &State, start: &Id) -> Option<Vec<String>> {
+fn effective_node<'a>(
+    state: &'a State,
+    bundled: &'a BTreeMap<Id, Bundled>,
+    id: &Id,
+) -> Option<(&'a Version, &'a PluginManifest)> {
+    if let Some(node) = state.selected.get(id) {
+        return Some((&node.version, &node.manifest));
+    }
+    if state.pending.contains(id) {
+        return None;
+    }
+    bundled
+        .get(id)
+        .map(|entry| (&entry.manifest.version, &entry.manifest))
+}
+
+fn find_cycle(state: &State, bundled: &BTreeMap<Id, Bundled>, start: &Id) -> Option<Vec<String>> {
     fn visit(
         state: &State,
+        bundled: &BTreeMap<Id, Bundled>,
         current: &Id,
         start: &Id,
         path: &mut Vec<Id>,
         seen: &mut BTreeSet<Id>,
     ) -> Option<Vec<Id>> {
-        let node = state.selected.get(current)?;
-        for key in node.manifest.dependencies.keys() {
+        let (_, manifest) = effective_node(state, bundled, current)?;
+        for key in manifest.dependencies.keys() {
             let Ok(dependency) = Id::parse(key) else {
                 continue;
             };
@@ -651,9 +668,11 @@ fn find_cycle(state: &State, start: &Id) -> Option<Vec<String>> {
                 cycle.push(start.clone());
                 return Some(cycle);
             }
-            if state.selected.contains_key(&dependency) && seen.insert(dependency.clone()) {
+            if effective_node(state, bundled, &dependency).is_some()
+                && seen.insert(dependency.clone())
+            {
                 path.push(dependency.clone());
-                if let Some(cycle) = visit(state, &dependency, start, path, seen) {
+                if let Some(cycle) = visit(state, bundled, &dependency, start, path, seen) {
                     return Some(cycle);
                 }
                 path.pop();
@@ -663,10 +682,12 @@ fn find_cycle(state: &State, start: &Id) -> Option<Vec<String>> {
     }
     let mut path = vec![start.clone()];
     let mut seen = BTreeSet::from([start.clone()]);
-    visit(state, start, start, &mut path, &mut seen).map(|cycle| {
+    visit(state, bundled, start, start, &mut path, &mut seen).map(|cycle| {
         cycle
             .iter()
-            .map(|id| label(id, &state.selected[id].version))
+            .filter_map(|id| {
+                effective_node(state, bundled, id).map(|(version, _)| label(id, version))
+            })
             .collect()
     })
 }
@@ -1400,5 +1421,104 @@ mod tests {
         );
         let resolved = solve(&fake, Some("o/mono//tools/one"), &[], false).unwrap();
         assert_eq!(resolved.nodes[&id].version.to_string(), "1.0.0");
+    }
+
+    #[test]
+    fn single_builtin_update_rejects_cycle_through_unchanged_bundled_plugins() {
+        let a = Id::builtin("alpha").unwrap();
+        let b = Id::builtin("beta").unwrap();
+        let c = Id::builtin("gamma").unwrap();
+        let mut fake = Fake::default();
+        let mut bundled = BTreeMap::new();
+        for (name, id, deps) in [
+            ("alpha", &a, ""),
+            (
+                "beta",
+                &b,
+                "[dependencies]\n\"builtin:gamma\" = { version = \"*\" }\n",
+            ),
+            (
+                "gamma",
+                &c,
+                "[dependencies]\n\"builtin:alpha\" = { version = \"*\" }\n",
+            ),
+        ] {
+            let source = Id::github("o", "mono", Some(&format!("plugins/{name}"))).unwrap();
+            let raw = format!(
+                "id = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"luau\"\n\
+                 entry = \"main.lua\"\nhost_api = \"^1\"\nupdate_source = \"{source}\"\n{deps}"
+            );
+            bundled.insert(
+                id.clone(),
+                Bundled {
+                    manifest: PluginManifest::parse_toml(&raw).unwrap(),
+                    source: Some(source.clone()),
+                },
+            );
+            fake.tags.insert(source, Vec::new());
+        }
+        let a_source = bundled[&a].source.clone().unwrap();
+        let a_sha = sha_of(&a_source, "2.0.0");
+        fake.manifests.insert(
+            a_sha.clone(),
+            "id = \"alpha\"\nversion = \"2.0.0\"\nruntime = \"luau\"\n\
+             entry = \"main.lua\"\nhost_api = \"^1\"\n\
+             [dependencies]\n\"builtin:beta\" = { version = \"*\" }\n"
+                .into(),
+        );
+        fake.tags.insert(
+            a_source,
+            vec![RemoteTag {
+                tag: "plugins/alpha/v2.0.0".into(),
+                sha: a_sha,
+            }],
+        );
+        let builtins: BTreeMap<Id, Version> = bundled
+            .keys()
+            .map(|id| (id.clone(), Version::new(1, 0, 0)))
+            .collect();
+        let single = resolve(&Request {
+            source: &fake,
+            requested: Some(super::super::fetch::parse_spec("builtin:alpha").unwrap()),
+            locked: &[],
+            update_all: false,
+            builtins: &builtins,
+            bundled: &bundled,
+            host_api: &Version::parse("1.0.0").unwrap(),
+            os: "linux",
+        })
+        .unwrap();
+        assert!(single.nodes[&a].bundled);
+        assert_eq!(single.nodes[&a].version, Version::new(1, 0, 0));
+
+        // When beta 2.0.0 drops its edge to gamma, update_all can advance both.
+        let b_source = bundled[&b].source.clone().unwrap();
+        let b_sha = sha_of(&b_source, "2.0.0");
+        fake.manifests.insert(
+            b_sha.clone(),
+            "id = \"beta\"\nversion = \"2.0.0\"\nruntime = \"luau\"\n\
+             entry = \"main.lua\"\nhost_api = \"^1\"\n"
+                .into(),
+        );
+        fake.tags.insert(
+            b_source,
+            vec![RemoteTag {
+                tag: "plugins/beta/v2.0.0".into(),
+                sha: b_sha,
+            }],
+        );
+        let both = resolve(&Request {
+            source: &fake,
+            requested: None,
+            locked: &[],
+            update_all: true,
+            builtins: &builtins,
+            bundled: &bundled,
+            host_api: &Version::parse("1.0.0").unwrap(),
+            os: "linux",
+        })
+        .unwrap();
+        assert_eq!(both.nodes[&a].version, Version::new(2, 0, 0));
+        assert_eq!(both.nodes[&b].version, Version::new(2, 0, 0));
     }
 }

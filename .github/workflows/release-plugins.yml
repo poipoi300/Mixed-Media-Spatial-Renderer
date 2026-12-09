@@ -212,7 +212,7 @@ jobs:
           set -euo pipefail
           gh release download "$TAG" --dir pinned
           python3 - > pinned-urls.txt <<'EOF'
-          import hashlib, os, re, subprocess, sys, tomllib
+          import datetime, hashlib, math, os, re, subprocess, sys, tomllib
           from pathlib import Path
 
           def git(*args):
@@ -222,23 +222,57 @@ jobs:
               """Equal values of the same TOML types (so 1 is not true)."""
               if type(left) is not type(right):
                   return False
+              if isinstance(left, float):
+                  if math.isnan(left) and math.isnan(right):
+                      return True
+                  return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+              if isinstance(left, datetime.datetime):
+                  return (
+                      (left.tzinfo is None) == (right.tzinfo is None)
+                      and left == right
+                      and left.utcoffset() == right.utcoffset()
+                  )
               if isinstance(left, dict):
                   return left.keys() == right.keys() and all(same(left[k], right[k]) for k in left)
               if isinstance(left, list):
                   return len(left) == len(right) and all(map(same, left, right))
               return left == right
 
+          entry = os.environ["ENTRY"]
+          version = os.environ["VERSION"]
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          expected_bins = {
+              f"{entry}-{version}-x86_64-unknown-linux-gnu",
+              f"{entry}-{version}-x86_64-pc-windows-msvc.exe",
+          }
+          expected = expected_bins | {
+              "BUILD_COMMIT",
+              "assets.toml",
+              f"{entry}-{version}-x86_64-unknown-linux-gnu.tar.gz",
+              f"{entry}-{version}-x86_64-pc-windows-msvc.zip",
+          }
           draft = Path("pinned")
           sums = {}
-          for line in (draft / "SHA256SUMS.txt").read_text().splitlines():
-              digest, name = line.split(maxsplit=1)
-              sums[name.lstrip("*")] = digest
-          for name in ("BUILD_COMMIT", "assets.toml"):
-              if name not in sums:
-                  sys.exit(f"SHA256SUMS.txt does not cover {name}")
-          for name, digest in sums.items():
+          for line in (draft / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+              if not match:
+                  sys.exit(f"Malformed SHA256SUMS.txt line: {line!r}")
+              digest, name = match.groups()
+              if "/" in name or "\\" in name or Path(name).name != name or name in {".", ".."}:
+                  sys.exit(f"Invalid filename in SHA256SUMS.txt: {name!r}")
+              if name in sums:
+                  sys.exit(f"Duplicate SHA256SUMS.txt entry for {name}")
+              sums[name] = digest
+          if sums.keys() != expected:
+              missing = sorted(expected - sums.keys())
+              extra = sorted(sums.keys() - expected)
+              sys.exit(f"SHA256SUMS.txt entries mismatch (missing={missing}, extra={extra})")
+          for name in sorted(expected):
               file = draft / name
-              if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+              if file.is_symlink() or not file.is_file():
+                  sys.exit(f"The draft is missing regular file {name}")
+              if hashlib.sha256(file.read_bytes()).hexdigest() != sums[name]:
                   sys.exit(f"The draft's {name} does not match SHA256SUMS.txt")
 
           path = f"plugins/{os.environ['SLUG']}/spatial-plugin.toml"
@@ -262,11 +296,17 @@ jobs:
               sys.exit(f"{path} may only gain its [[assets]] pins after the build")
           if not same(assets, pins):
               sys.exit(f"{path} must pin exactly the [[assets]] of the draft's assets.toml")
+          url_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
           for asset in assets:
-              name = asset["url"].rsplit("/", 1)[-1]
-              if hashlib.sha256((draft / name).read_bytes()).hexdigest() != asset["sha256"]:
+              url = asset["url"]
+              if not url.startswith(url_prefix):
+                  sys.exit(f"Unexpected asset URL: {url}")
+              name = url.removeprefix(url_prefix)
+              if name not in expected_bins:
+                  sys.exit(f"Unexpected pinned asset filename: {name}")
+              if sums[name] != asset["sha256"]:
                   sys.exit(f"{name} does not match its pinned digest")
-              print(asset["url"])
+              print(url)
           EOF
           gh release edit "$TAG" --draft=false --tag "$TAG"
           while read -r url; do
