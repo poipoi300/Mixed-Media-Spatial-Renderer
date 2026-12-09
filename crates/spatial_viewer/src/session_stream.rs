@@ -383,7 +383,7 @@ impl SessionStreamTask {
         let normal = self
             .safe_ceiling
             .map_or(slider_budget, |ceiling| slider_budget.min(ceiling));
-        let budget = if self.server_yield() {
+        let budget = if self.yielding() {
             self.server_budget
                 .map_or(normal, |target| target.min(normal))
         } else {
@@ -1815,6 +1815,7 @@ pub(crate) fn report_session_viewport(
     let (Some(frame), Some(viewport)) = (&session.frame, &session.viewport) else {
         return;
     };
+    let lending_gpu = session.lend_gpu_to_plugins || session.manual_yield;
     let transitioned = session.cadence.last_state.as_ref().is_none_or(|last| {
         &last.frame != frame
             || last.ack != session.yield_ack_seq
@@ -1823,7 +1824,7 @@ pub(crate) fn report_session_viewport(
             || last.budget != budget
             || last.active != active
             || (last.decode_backlog == 0) != (decode_backlog == 0)
-            || last.lend_gpu != session.lend_gpu_to_plugins
+            || last.lend_gpu != lending_gpu
     });
     let ack_due = |serial, previous: fn(&ReportedState) -> u64| {
         serial != 0
@@ -1838,13 +1839,13 @@ pub(crate) fn report_session_viewport(
     } else {
         (session.capabilities.contains(CAPABILITY_GPU_YIELD_ACK)
             && (ack_due(session.yield_ack_seq, |last| last.ack)
-                || session.cadence.last_state.as_ref().map_or(
-                    session.yielded || session.lend_gpu_to_plugins,
-                    |last| {
-                        last.yielded != session.yielded
-                            || last.lend_gpu != session.lend_gpu_to_plugins
-                    },
-                )))
+                || session
+                    .cadence
+                    .last_state
+                    .as_ref()
+                    .map_or(session.yielded || lending_gpu, |last| {
+                        last.yielded != session.yielded || last.lend_gpu != lending_gpu
+                    })))
             || (session.capabilities.contains(CAPABILITY_TASK_QUEUE) && transitioned)
             || (session.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT)
                 && ack_due(session.rejection_ack, |last| last.rejection_ack))
@@ -1860,7 +1861,7 @@ pub(crate) fn report_session_viewport(
         budget,
         active,
         decode_backlog,
-        lend_gpu: session.lend_gpu_to_plugins,
+        lend_gpu: lending_gpu,
     };
     viewport.send(viewport_request(
         report.clone(),

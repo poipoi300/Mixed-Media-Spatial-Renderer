@@ -586,6 +586,119 @@ fn the_combobox_scrim_takes_a_click_meant_for_a_menu_key_under_it() {
     assert_eq!(key, Interaction::None, "the key under the scrim stays idle");
 }
 
+#[test]
+fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
+    use crate::session_hud::{
+        fit_session_popover, spawn_session_hud, SessionPart, SessionPillLane,
+    };
+    use crate::{update_session_hud, SessionHudState};
+    use bevy::ui::UiSystems;
+    use bevy::window::PrimaryWindow;
+    use spatial_api::{TaskEntry, TaskState, TaskSummary};
+
+    let size = UVec2::new(1280, 720);
+    let mut app = layout_app(size);
+    app.world_mut().spawn((
+        Window {
+            resolution: (size.x, size.y).into(),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    app.insert_resource(SessionHudState {
+        tasks: Some(TaskSummary {
+            rev: 1,
+            running: 1,
+            queued: 0,
+            paused: 0,
+            done: 10,
+            total: 100,
+            tasks: vec![TaskEntry {
+                id: "a".into(),
+                label: "Scan".into(),
+                state: TaskState::Running,
+                reason: None,
+                done: 10,
+                total: 100,
+                lane: "cpu".into(),
+                can_pause: true,
+                can_cancel: true,
+            }],
+        }),
+        popover_open: true,
+        ..default()
+    })
+    .add_systems(Update, update_session_hud)
+    .add_systems(PostUpdate, fit_session_popover.before(UiSystems::Prepare));
+    app.world_mut()
+        .commands()
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        })
+        .with_children(spawn_session_hud);
+    app.world_mut().flush();
+    {
+        let world = app.world_mut();
+        let mut lanes = world.query_filtered::<&mut Node, With<SessionPillLane>>();
+        let mut lane = lanes.single_mut(world).unwrap();
+        lane.left = Val::Px(340.0);
+        lane.width = Val::Px(600.0);
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+    let popover_rect = |world: &mut World| {
+        let entity = world
+            .query::<(Entity, &SessionPart)>()
+            .iter(world)
+            .find(|(_, part)| **part == SessionPart::Popover)
+            .map(|(entity, _)| entity)
+            .unwrap();
+        rect(world, entity)
+    };
+    let short = popover_rect(app.world_mut());
+
+    // Switch to much longer pill summary and a long unspaced reason string.
+    app.world_mut().resource_mut::<SessionHudState>().tasks = Some(TaskSummary {
+        rev: 2,
+        running: 2,
+        queued: 3,
+        paused: 1,
+        done: 1234,
+        total: 9121,
+        tasks: vec![TaskEntry {
+            id: "embed".into(),
+            label: "Embedding media across multiple folders".into(),
+            state: TaskState::Waiting,
+            reason: Some("Waiting_for_GPU_memory_very_long_unbroken_token_1234567890".into()),
+            done: 1234,
+            total: 9121,
+            lane: "gpu".into(),
+            can_pause: true,
+            can_cancel: true,
+        }],
+    });
+    // Even on the very first layout pass after the pill text grows, width and x must hold.
+    app.update();
+    let immediate = popover_rect(app.world_mut());
+    for _ in 0..3 {
+        app.update();
+    }
+    let settled = popover_rect(app.world_mut());
+    for sample in [immediate, settled] {
+        assert!(
+            (sample.width() - short.width()).abs() < 0.01,
+            "width drifted: short={short:?}, sample={sample:?}"
+        );
+        assert!(
+            (sample.min.x - short.min.x).abs() < 0.01,
+            "left drifted: short={short:?}, sample={sample:?}"
+        );
+    }
+}
+
 fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Node>>) {
     for (visibility, mut inherited) in &mut nodes {
         let next = if *visibility == Visibility::Hidden {

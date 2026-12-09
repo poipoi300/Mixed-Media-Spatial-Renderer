@@ -237,9 +237,11 @@ pub struct BillboardPoint {
     pub tile: Option<crate::kind_tile::TileFace>,
 }
 
-/// Reserve some VRAM for unprobed media. The actual upload size replaces
-/// this estimate when the worker returns.
-const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 1024;
+/// Provisional VRAM side for unprobed media before dimensions arrive.
+/// Sized close enough to typical images to prevent unprobed far billboards from
+/// oversubscribing tight free gaps while still fitting small catalogs inside a
+/// modest budget.
+const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 2048;
 
 impl BillboardPoint {
     pub(crate) fn update_projection_metadata(&mut self, point: &ProjectionPoint) {
@@ -805,10 +807,12 @@ impl ImageLoadingState {
             }
             record.point = next.clone();
         } else if next.is_decodable() {
-            if let Some(pending) = self.pending.get_mut(id) {
-                *pending = next.clone();
-            } else {
-                self.return_to_pending(next.clone());
+            if !self.in_flight.contains_key(&id) && !self.failed.contains_key(&id) {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    *pending = next.clone();
+                } else {
+                    self.return_to_pending(next.clone());
+                }
             }
         } else if self.pending.remove(id).is_some() {
             self.coverage_revision += 1;
@@ -3777,11 +3781,17 @@ mod tests {
         assert_eq!(unknown.source_size, None);
         assert_eq!(
             unknown.texture_bytes(BillboardTextureFormat::Bc7),
-            1024 * 1024
+            billboard_surface_bytes(
+                UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE),
+                BillboardTextureFormat::Bc7,
+            )
         );
         assert_eq!(
             unknown.texture_bytes(BillboardTextureFormat::Rgba8),
-            4 * 1024 * 1024
+            billboard_surface_bytes(
+                UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE),
+                BillboardTextureFormat::Rgba8,
+            )
         );
     }
 
@@ -4954,7 +4964,14 @@ mod tests {
 
         let state = receive_decoded(state, Vec::new(), point, Some(decoded_size));
 
-        assert_eq!(reservation, 1024 * 1024);
+        assert_eq!(
+            reservation,
+            billboard_surface_bytes(
+                UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE),
+                BillboardTextureFormat::Bc7,
+            )
+        );
+        assert_ne!(reservation, 2048 * 1536);
         assert_eq!(state.loaded[&1].point.source_size, None);
         assert_eq!(state.committed_texture_bytes(), 2048 * 1536);
         assert_eq!(state.decode_backlog(), 0);
@@ -5253,5 +5270,46 @@ mod tests {
         let portrait = billboard(Some(UVec2::new(500, 1000))).content_half_extents(2.0);
         assert!((portrait - Vec2::new(0.5, 1.0)).length() < 1e-5);
         assert_eq!(billboard(None).content_half_extents(2.0), Vec2::ONE);
+    }
+
+    #[test]
+    fn patch_point_metadata_does_not_requeue_in_flight_or_failed_points() {
+        let mut state = ImageLoadingState::new(Vec::new(), 64 * 1024 * 1024, 4, 0);
+        let inflight_before = test_point(1, Vec3::Z * 10.0);
+        let mut inflight_after = inflight_before.clone();
+        inflight_after.source_size = Some(UVec2::new(2048, 2048));
+        state.in_flight.insert(
+            1,
+            InFlightLoad {
+                point: inflight_before.clone(),
+                texture_limit: 0,
+                cancel: CancelToken::new(),
+                reserved_victims: Vec::new(),
+            },
+        );
+
+        let failed_before = test_point(2, Vec3::Z * 20.0);
+        let mut failed_after = failed_before.clone();
+        failed_after.source_size = Some(UVec2::new(1024, 1024));
+        state.failed.insert(2, failed_before.visual());
+
+        assert!(state
+            .patch_point_metadata(&inflight_before, &inflight_after)
+            .is_none());
+        assert!(state
+            .patch_point_metadata(&failed_before, &failed_after)
+            .is_none());
+        assert!(
+            !state.pending.slots.contains_key(&1),
+            "in-flight point must not be duplicated into pending on a probe update"
+        );
+        assert_eq!(
+            state.in_flight[&1].point.source_size,
+            Some(UVec2::new(2048, 2048))
+        );
+        assert!(
+            !state.pending.slots.contains_key(&2),
+            "failed point with unchanged visual must stay out of pending"
+        );
     }
 }

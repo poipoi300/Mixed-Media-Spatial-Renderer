@@ -23,14 +23,17 @@ use crate::hud_style::{
 };
 use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
-/// Task rows the popover holds; more are counted under them.
-pub const MAX_POPOVER_ROWS: usize = 8;
+/// Task rows the popover holds inside its scrollable list; matches the host's
+/// 16-entry summary cap so every reported task stays reachable by scrolling.
+pub const MAX_POPOVER_ROWS: usize = 16;
 /// Height of the bar along the pill's bottom edge.
 const BAR_HEIGHT: f32 = 3.0;
 /// Height of a task row's bar.
 const ROW_BAR_HEIGHT: f32 = 2.0;
 /// Width of the popover, when the frame has room for it.
-const POPOVER_WIDTH: f32 = 380.0;
+const POPOVER_WIDTH: f32 = 400.0;
+/// Minimum width of the bottom status pill so brief task changes don't jitter it.
+const PILL_MIN_WIDTH: f32 = 220.0;
 /// Width of the sliding segment of a bar with no known total.
 const PULSE_WIDTH_PERCENT: f32 = 30.0;
 /// Seconds the sliding segment takes to cross and come back.
@@ -78,6 +81,21 @@ impl SessionHudState {
         if let Some(action) = task_action(entry, key) {
             let id = entry.id.clone();
             self.pending_task_controls.push((id, action));
+        }
+    }
+
+    /// A press bound to the rendered task id `id`: ignores stale presses if the
+    /// task disappeared or moved out before input ran.
+    pub fn press_task_id(&mut self, id: &str, key: TaskKey) {
+        let Some(entry) = self
+            .tasks
+            .as_ref()
+            .and_then(|tasks| tasks.tasks.iter().find(|task| task.id == id))
+        else {
+            return;
+        };
+        if let Some(action) = task_action(entry, key) {
+            self.pending_task_controls.push((entry.id.clone(), action));
         }
     }
 }
@@ -251,6 +269,12 @@ pub enum SessionHudButton {
     Close,
 }
 
+/// The task id last rendered onto a row's control key, so a press never hits
+/// a neighbour if the list shifts in the same frame.
+#[derive(Component, Default)]
+#[doc(hidden)]
+pub struct RenderedTaskId(Option<String>);
+
 /// A node the session HUD shows, hides or sizes.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -302,16 +326,16 @@ pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
             },
         ))
         .with_children(|center| {
+            // Anchor the popover to the fixed pill lane rather than the pill
+            // itself so changing pill summary text never shifts the task list.
+            spawn_popover(center);
             center
                 .spawn(Node {
                     max_width: Val::Percent(100.0),
                     max_height: Val::Percent(100.0),
                     ..default()
                 })
-                .with_children(|anchor| {
-                    spawn_popover(anchor);
-                    spawn_pill(anchor);
-                });
+                .with_children(spawn_pill);
         });
 }
 
@@ -322,8 +346,10 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
             Button,
             Node {
                 display: Display::None,
+                min_width: Val::Px(PILL_MIN_WIDTH),
                 max_width: Val::Percent(100.0),
                 max_height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
                 overflow: Overflow::clip(),
                 ..default()
@@ -380,6 +406,8 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                 display: Display::None,
                 position_type: PositionType::Absolute,
                 width: Val::Px(POPOVER_WIDTH),
+                min_width: Val::Px(POPOVER_WIDTH),
+                max_width: Val::Px(POPOVER_WIDTH),
                 padding: UiRect::all(Val::Px(10.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(6.0),
@@ -482,10 +510,12 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
             Node {
                 display: Display::None,
                 width: Val::Percent(100.0),
+                min_width: Val::Px(0.0),
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
                 flex_shrink: 0.0,
+                overflow: Overflow::clip(),
                 ..default()
             },
             Chassis::well(),
@@ -538,6 +568,9 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 hud_text(TextRole::Body, LabelInk::Muted),
                 Node {
                     display: Display::None,
+                    width: Val::Percent(100.0),
+                    min_width: Val::Px(0.0),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
                 SessionPart::Reason(row),
@@ -579,6 +612,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                         },
                         HudKey::raised(),
                         SessionHudButton::Task { row, key },
+                        RenderedTaskId::default(),
                         SessionPart::Key(row, key),
                     ))
                     .with_child((
@@ -650,7 +684,7 @@ pub fn update_session_hud(
     mut parts: PartQuery,
     mut labels: PillTextQuery,
     mut texts: PartTextQuery,
-    mut keys: Query<(&SessionHudButton, &mut HudKey)>,
+    mut keys: Query<(&SessionHudButton, &mut HudKey, Option<&mut RenderedTaskId>)>,
     fresh: Query<(), Added<SessionPill>>,
 ) {
     let fill = bar_fill(state.tasks.as_ref());
@@ -813,10 +847,21 @@ pub fn update_session_hud(
             text.0 = value;
         }
     }
-    for (button, mut key) in &mut keys {
-        if *button == SessionHudButton::LendGpu {
-            let next = key.with_selected(state.lend_gpu_to_plugins);
-            key.set_if_neq(next);
+    for (button, mut key, rendered) in &mut keys {
+        match *button {
+            SessionHudButton::LendGpu => {
+                let next = key.with_selected(state.lend_gpu_to_plugins);
+                key.set_if_neq(next);
+            }
+            SessionHudButton::Task { row, .. } => {
+                if let Some(mut rendered) = rendered {
+                    let next = tasks.get(row).map(|task| task.id.as_str());
+                    if rendered.0.as_deref() != next {
+                        rendered.0 = next.map(str::to_owned);
+                    }
+                }
+            }
+            SessionHudButton::Pill | SessionHudButton::Close => {}
         }
     }
 }
@@ -824,7 +869,11 @@ pub fn update_session_hud(
 type SessionButtonQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static Interaction, &'static SessionHudButton),
+    (
+        &'static Interaction,
+        &'static SessionHudButton,
+        Option<&'static RenderedTaskId>,
+    ),
     (Changed<Interaction>, With<Button>),
 >;
 
@@ -844,13 +893,20 @@ pub fn handle_session_hud_buttons(
         }
         return;
     }
-    for (interaction, button) in &buttons {
+    for (interaction, button, rendered) in &buttons {
         if *interaction != Interaction::Pressed {
             continue;
         }
         match *button {
             SessionHudButton::Pill => state.toggle_popover(),
-            SessionHudButton::Task { row, key } => state.press_task(row, key),
+            SessionHudButton::Task { row, key } => match rendered {
+                Some(rendered) => {
+                    if let Some(id) = rendered.0.as_deref() {
+                        state.press_task_id(id, key);
+                    }
+                }
+                None => state.press_task(row, key),
+            },
             SessionHudButton::LendGpu => {
                 state.lend_gpu_to_plugins = !state.lend_gpu_to_plugins;
             }
@@ -886,10 +942,18 @@ pub(crate) fn scroll_session_tasks(
     }
 }
 
-/// Holds the popover right above the pill, centered on it and inside the
-/// HUD frame.
+type LaneRectQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ComputedNode, &'static UiGlobalTransform),
+    (With<SessionPillLane>, Without<SessionPill>),
+>;
+
+/// Holds the popover right above the pill, centered on its fixed lane and
+/// locked to a stable width inside the HUD frame.
 pub(crate) fn fit_session_popover(
     windows: Query<&Window, With<PrimaryWindow>>,
+    lanes: LaneRectQuery,
     pills: Query<(&ComputedNode, &UiGlobalTransform), With<SessionPill>>,
     mut popovers: Query<(&SessionPart, &mut Node)>,
 ) {
@@ -901,21 +965,32 @@ pub(crate) fn fit_session_popover(
     };
     let frame = hud_safe_frame(window.resolution.size());
     let pill = crate::choice_control::logical_rect(pill, transform);
+    let anchor = lanes
+        .single()
+        .ok()
+        .map(|(lane, lane_transform)| crate::choice_control::logical_rect(lane, lane_transform))
+        .unwrap_or(pill);
     for (part, mut node) in &mut popovers {
         if *part != SessionPart::Popover || node.display == Display::None {
             continue;
         }
         let room = (frame.width() - 2.0 * HUD_INSET).max(0.0);
         let width = POPOVER_WIDTH.min(room);
-        let left = (pill.center().x - width * 0.5)
+        let left = (anchor.center().x - width * 0.5)
             .min(frame.max.x - HUD_INSET - width)
             .max(frame.min.x + HUD_INSET);
         set_field(&mut node, |node| &mut node.width, Val::Px(width));
-        set_field(&mut node, |node| &mut node.left, Val::Px(left - pill.min.x));
+        set_field(&mut node, |node| &mut node.min_width, Val::Px(width));
+        set_field(&mut node, |node| &mut node.max_width, Val::Px(width));
+        set_field(
+            &mut node,
+            |node| &mut node.left,
+            Val::Px(left - anchor.min.x),
+        );
         set_field(
             &mut node,
             |node| &mut node.bottom,
-            Val::Px(pill.height() + HUD_GAP),
+            Val::Px((anchor.max.y - pill.min.y + HUD_GAP).max(0.0)),
         );
         set_field(
             &mut node,
@@ -1266,7 +1341,7 @@ mod tests {
     #[test]
     fn the_popover_lists_tasks_and_queues_their_controls() {
         let mut app = hud_app();
-        let mut tasks: Vec<_> = (0..10)
+        let mut tasks: Vec<_> = (0..MAX_POPOVER_ROWS + 2)
             .map(|index| entry(&format!("t{index}"), TaskState::Queued, 0, 0, "cpu"))
             .collect();
         tasks[0] = TaskEntry {
@@ -1604,5 +1679,61 @@ mod tests {
                 .left
         };
         assert_eq!(after_left, initial_left);
+    }
+
+    #[test]
+    fn task_key_press_targets_rendered_task_id_after_list_shifts() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(SessionHudState {
+                tasks: Some(TaskSummary {
+                    rev: 1,
+                    running: 2,
+                    tasks: vec![
+                        entry("first", TaskState::Running, 1, 10, "cpu"),
+                        entry("second", TaskState::Running, 2, 10, "gpu"),
+                    ],
+                    ..default()
+                }),
+                popover_open: true,
+                ..default()
+            })
+            .add_systems(
+                Update,
+                (handle_session_hud_buttons, update_session_hud).chain(),
+            );
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_session_hud);
+        app.update();
+
+        // First task disappears and second shifts into row 0 before row 0's click runs.
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(TaskSummary {
+            rev: 2,
+            running: 1,
+            tasks: vec![entry("second", TaskState::Running, 3, 10, "gpu")],
+            ..default()
+        });
+        let world = app.world_mut();
+        let mut buttons = world.query::<(&SessionHudButton, &mut Interaction)>();
+        for (button, mut interaction) in buttons.iter_mut(world) {
+            if *button
+                == (SessionHudButton::Task {
+                    row: 0,
+                    key: TaskKey::PauseResume,
+                })
+            {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<SessionHudState>()
+                .drain_task_controls()
+                .is_empty(),
+            "stale press on vanished row 0 must not pause the neighbor task"
+        );
     }
 }
