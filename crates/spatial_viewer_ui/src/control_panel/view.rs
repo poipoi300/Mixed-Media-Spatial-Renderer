@@ -8,8 +8,8 @@
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiTransform};
 use spatial_api::{
-    ButtonVariant, ControlSection, ControlWidget, GridColumns, GroupStyle, MeterSegment, MeterTone,
-    WidgetAccent,
+    ButtonVariant, ControlOption, ControlSection, ControlWidget, GridColumns, GroupStyle,
+    MeterSegment, MeterTone, WidgetAccent,
 };
 use spatial_theme::{Rgba, Theme};
 
@@ -18,12 +18,15 @@ use super::{
     ControlWidgetPanelRole, ControlWidgetRoot, CONTROL_DROPDOWN_VISIBLE_OPTIONS,
     CONTROL_STAT_LINES,
 };
+use crate::choice_control::{
+    choice_form, option_measure, spawn_combo_row, ChoiceForm, ComboPopup, ComboRow, ComboSource,
+    DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
+};
 use crate::hud_chrome::{spawn_expand_arrow, spawn_hud_icon, ExpandArrowTarget};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, ColumnLevel, DotMatrix,
     EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
-    HudKeyPip, HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS,
-    NEEDLE_OVERHANG_PX,
+    HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
 use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
@@ -51,15 +54,6 @@ const WELL_PADDING: f32 = 10.0;
 /// Uniform width share given to select header widgets inside a group header
 /// so every axis dropdown trigger has identical length.
 const HEADER_SELECT_WIDTH_PERCENT: f32 = 64.0;
-/// Maximum width share of the right-aligned detail column in option dropdowns,
-/// keeping option names visible even beside long prose descriptions.
-const DROPDOWN_DETAIL_MAX_WIDTH_PERCENT: f32 = 45.0;
-/// Narrowest the floating dropdown gets.
-pub(super) const DROPDOWN_MIN_WIDTH: f32 = 268.0;
-/// Gap between the opening control and the dropdown below it.
-pub(super) const DROPDOWN_GAP: f32 = 6.0;
-/// Above the HUD's pills, below the context menu and prompts.
-const DROPDOWN_Z_INDEX: i32 = 20;
 /// Vertical padding inside the panel chassis.
 pub(super) const PILL_PADDING_Y: f32 = 10.0;
 /// Gap between the panel's header and its body.
@@ -158,6 +152,12 @@ pub enum PanelFill {
     ErrorWash,
     /// A card group's left edge, in its accent.
     AccentBar(WidgetAccent),
+    /// The muted dot marking a combobox row that has a tooltip.
+    InfoDot,
+    /// The groove a progress bar runs in.
+    Track,
+    /// A progress bar's fill.
+    Progress,
 }
 
 impl PanelFill {
@@ -175,6 +175,9 @@ impl PanelFill {
                 ui_color(theme.section.error.with_alpha(0.30)),
             ),
             Self::AccentBar(accent) => (clear, ui_color(accent_color(theme, accent))),
+            Self::InfoDot => (ui_color(theme.ink.muted), clear),
+            Self::Track => (ui_color(theme.border.subtle), clear),
+            Self::Progress => (ui_color(theme.hardware.domain.accent), clear),
         }
     }
 }
@@ -187,13 +190,9 @@ pub struct ControlPanelBody;
 #[derive(Component, Debug, Clone)]
 pub struct SectionHeading(pub String);
 
-/// Clipped label viewport for one pooled dropdown option row.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DropdownOptionMarqueeViewport(pub usize);
-
-/// Scrolling single-line text inside a dropdown option's marquee viewport.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DropdownOptionMarqueeText(pub usize);
+/// A compact select key that sizes itself to its widest option.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct FitToOptions;
 
 fn text(value: &str, ink: PanelInk) -> impl Bundle {
     (
@@ -323,6 +322,7 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
                 ViewerUiPanel::ControlPanelExpanded,
             ))
             .with_children(|expanded| {
+                spawn_sources_key(expanded);
                 expanded.spawn((
                     Node {
                         width: Val::Percent(100.0),
@@ -335,6 +335,37 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
                 spawn_status_strip(expanded);
             });
             spawn_control_dropdown_menu(pill);
+        });
+}
+
+/// The key that opens the catalog's sources, at the top of the open panel
+/// whatever the server's widgets are.
+fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
+    expanded
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                key_node(false),
+                HudKey::raised(),
+                ViewerUiButton::OpenCatalogSources,
+            ))
+            .with_children(|key| {
+                key.spawn((
+                    ImageNode::new(HudIcon::Folders.handle()),
+                    Node {
+                        width: Val::Px(14.0),
+                        height: Val::Px(14.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    HudKeyLabel,
+                ));
+                key.spawn((Text::new("Sources"), HudKeyLabel));
+            });
         });
 }
 
@@ -514,6 +545,7 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
             padding: UiRect::all(Val::Px(8.0)),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(3.0),
+            overflow: Overflow::clip(),
             ..default()
         },
         // Opaque, unlike the translucent floating chips: Bevy UI cannot blur
@@ -522,6 +554,7 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
         floating_drop_shadow(),
         GlobalZIndex(DROPDOWN_Z_INDEX),
         ViewerUiPanel::ControlDropdown,
+        ComboPopup(ComboSource::Control),
         Interaction::default(),
         FocusPolicy::Block,
     ))
@@ -535,84 +568,26 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
             ViewerUiText::ControlDropdownTitle,
         ));
         for row_index in 0..CONTROL_DROPDOWN_VISIBLE_OPTIONS {
-            spawn_control_option_button(dropdown, row_index);
+            // The full label: a description shows in the row's tooltip, so
+            // nothing crowds the name.
+            spawn_combo_row(
+                dropdown,
+                ComboRow {
+                    source: ComboSource::Control,
+                    row: row_index,
+                },
+                (
+                    ViewerUiButton::SelectControlDropdownOption(row_index),
+                    ViewerUiPanel::ControlDropdownOption(row_index),
+                ),
+                (
+                    UiTransform::default(),
+                    ViewerUiText::ControlDropdownOption(row_index),
+                ),
+                ViewerUiPanel::ControlDropdownOptionInfo(row_index),
+            );
         }
     });
-}
-
-fn spawn_control_option_button(dropdown: &mut ChildSpawnerCommands, row_index: usize) {
-    dropdown
-        .spawn((
-            Node {
-                display: Display::None,
-                width: Val::Percent(100.0),
-                justify_content: JustifyContent::FlexStart,
-                column_gap: Val::Px(10.0),
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                ..key_node(false)
-            },
-            HudKey::flat(),
-            ViewerUiButton::SelectControlDropdownOption(row_index),
-            ViewerUiPanel::ControlDropdownOption(row_index),
-        ))
-        .with_children(|row| {
-            row.spawn((
-                Node {
-                    width: Val::Px(4.0),
-                    height: Val::Px(4.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudKeyPip,
-            ));
-            row.spawn((
-                Node {
-                    flex_grow: 1.0,
-                    flex_basis: Val::Px(0.0),
-                    min_width: Val::Px(0.0),
-                    height: Val::Percent(100.0),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                DropdownOptionMarqueeViewport(row_index),
-            ))
-            .with_child((
-                Node {
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                Text::new(""),
-                TextLayout::new_with_no_wrap(),
-                HudKeyLabel,
-                UiTransform::default(),
-                DropdownOptionMarqueeText(row_index),
-                ViewerUiText::ControlDropdownOption(row_index),
-            ));
-            row.spawn((
-                Node {
-                    display: Display::None,
-                    min_width: Val::Px(0.0),
-                    max_width: Val::Percent(DROPDOWN_DETAIL_MAX_WIDTH_PERCENT),
-                    height: Val::Percent(100.0),
-                    flex_shrink: 1.0,
-                    justify_content: JustifyContent::FlexStart,
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                ViewerUiPanel::ControlDropdownOptionDetail(row_index),
-            ))
-            .with_child((
-                Node {
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                text("", PanelInk::new(TextRole::Mono, PanelTone::Secondary)),
-                TextLayout::new_with_no_wrap(),
-                ViewerUiText::ControlDropdownOptionDetail(row_index),
-            ));
-        });
 }
 
 // ---------------------------------------------------------------------------
@@ -673,9 +648,26 @@ fn spawn_widget_in(
         ControlWidget::Grid {
             columns, children, ..
         } => spawn_grid(parent, *columns, children, depth, accent),
-        ControlWidget::Select { id, compact, .. } => {
+        ControlWidget::Select {
+            id,
+            value,
+            options,
+            disabled,
+            compact,
+            placeholder,
+            ..
+        } => {
             let compact = *compact || inline;
-            spawn_select_row(parent, id, compact, !compact, depth);
+            let choice = Choice {
+                id,
+                labelled: !compact,
+                value,
+                options,
+                disabled: *disabled,
+                clearable: value.is_empty() || placeholder.is_some(),
+                accent,
+            };
+            spawn_choice(parent, choice, depth);
         }
         ControlWidget::Segmented {
             id,
@@ -691,17 +683,16 @@ fn spawn_widget_in(
             } else {
                 *own
             };
-            let selected = options
-                .iter()
-                .position(|option| option.value == *value)
-                .unwrap_or(0);
-            let group = HudSegmented {
-                selected,
-                accent: hud_accent(accent),
+            let choice = Choice {
+                id,
+                labelled: !label.is_empty() && !inline,
+                value,
+                options,
                 disabled: *disabled,
+                clearable: value.is_empty(),
+                accent,
             };
-            let labelled = !label.is_empty() && !inline;
-            spawn_segmented_row(parent, id, labelled, group, options.len(), depth);
+            spawn_choice(parent, choice, depth);
         }
         ControlWidget::Text { id, .. } => spawn_text_row(parent, id, !inline, depth),
         ControlWidget::Button {
@@ -980,7 +971,7 @@ fn spawn_group_header(column: &mut ChildSpawnerCommands, group: &GroupSpec, card
         }
         if let Some(header) = group.header {
             match header {
-                ControlWidget::Select { id, .. } => {
+                ControlWidget::Select { id, options, .. } if options.len() >= 3 => {
                     // Uniform width across sibling groups (e.g. X/Y/Z axis cards)
                     // so every dropdown trigger aligns vertically.
                     row.spawn(Node {
@@ -1065,6 +1056,122 @@ fn spawn_grid(
         });
 }
 
+/// A server choice (select or segmented), drawn by how many options it has.
+struct Choice<'a> {
+    id: &'a str,
+    labelled: bool,
+    value: &'a str,
+    options: &'a [ControlOption],
+    disabled: bool,
+    /// The choice may be left empty: a single option can be unchecked.
+    clearable: bool,
+    accent: WidgetAccent,
+}
+
+/// A choice as [`choice_form`] picks: a muted well with nothing to pick, a
+/// checkbox for one option, a two-segment switch for two, and a combobox
+/// past that. The server's kind is only a hint.
+fn spawn_choice(parent: &mut ChildSpawnerCommands, choice: Choice, depth: usize) {
+    match choice_form(choice.options.len(), choice.clearable) {
+        ChoiceForm::Unavailable => spawn_unavailable_row(parent, choice.id, choice.labelled, depth),
+        ChoiceForm::Checkbox { clearable } => {
+            spawn_choice_checkbox_row(parent, choice.id, choice.labelled, clearable, depth);
+        }
+        ChoiceForm::Toggle => {
+            let selected = choice
+                .options
+                .iter()
+                .position(|option| option.value == choice.value)
+                .unwrap_or(0);
+            let group = HudSegmented {
+                selected,
+                accent: hud_accent(choice.accent),
+                disabled: choice.disabled,
+            };
+            spawn_segmented_row(parent, choice.id, choice.labelled, group, 2, depth);
+        }
+        ChoiceForm::Combobox => {
+            spawn_select_row(parent, choice.id, !choice.labelled, choice.labelled, depth);
+        }
+    }
+}
+
+/// A choice with nothing to pick: a muted, disabled well that says so.
+fn spawn_unavailable_row(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    labelled: bool,
+    depth: usize,
+) {
+    parent
+        .spawn(indented_column(depth))
+        .with_children(|column| {
+            column
+                .spawn(control_row(CONTROL_HEIGHT))
+                .with_children(|row| {
+                    if labelled {
+                        row.spawn(label_column(control_id));
+                    }
+                    row.spawn((
+                        Node {
+                            justify_content: JustifyContent::FlexStart,
+                            padding: UiRect::horizontal(Val::Px(WELL_PADDING)),
+                            ..key_node(true)
+                        },
+                        Chassis::well(),
+                    ))
+                    .with_child((
+                        text(NO_OPTIONS, PanelInk::new(TextRole::Body, PanelTone::Muted)),
+                        TextLayout::new_with_no_wrap(),
+                    ));
+                });
+            spawn_widget_detail(column, control_id);
+        });
+}
+
+/// A choice of one option: a checkbox labelled with it. A required option
+/// shows checked and disabled.
+fn spawn_choice_checkbox_row(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    labelled: bool,
+    clearable: bool,
+    depth: usize,
+) {
+    parent
+        .spawn(indented_column(depth))
+        .with_children(|column| {
+            column.spawn(control_row(26.0)).with_children(|row| {
+                if labelled {
+                    row.spawn(label_column(control_id));
+                }
+                row.spawn((
+                    Node {
+                        width: Val::Px(38.0),
+                        height: Val::Px(20.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    HudToggle::default(),
+                    widget_button(control_id, ControlAction::ToggleChoice { clearable }),
+                ));
+                row.spawn((
+                    widget_text(
+                        control_id,
+                        ControlTextRole::OptionLabel(0),
+                        PanelInk::new(TextRole::Control, PanelTone::Primary),
+                    ),
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: Val::Px(0.0),
+                        ..default()
+                    },
+                ));
+            });
+            spawn_widget_detail(column, control_id);
+        });
+}
+
 /// A label beside a raised key showing the selected option; the key opens
 /// the floating dropdown. A compact select is the key alone.
 pub(super) fn spawn_select_row(
@@ -1085,17 +1192,30 @@ pub(super) fn spawn_select_row(
                     }
                     let mut button_node = Node {
                         justify_content: JustifyContent::SpaceBetween,
+                        max_width: Val::Percent(100.0),
                         ..key_node(fill_width)
                     };
                     if fill_width && compact {
                         button_node.width = Val::Percent(100.0);
                     }
-                    row.spawn((
+                    let mut key = row.spawn((
                         button_node,
                         HudKey::raised(),
                         widget_button(control_id, ControlAction::ToggleDropdown),
-                    ))
-                    .with_children(|key| {
+                    ));
+                    // A key that is not stretched to its row grows to its
+                    // widest option, so the value it shows is never cut.
+                    if !fill_width {
+                        key.insert(FitToOptions);
+                    }
+                    key.with_children(|key| {
+                        key.spawn(option_measure((
+                            HudKeyLabel,
+                            super::ControlWidgetText {
+                                control_id: control_id.to_owned(),
+                                role: ControlTextRole::OptionMeasure,
+                            },
+                        )));
                         key.spawn(Node {
                             flex_grow: 1.0,
                             min_width: Val::Px(0.0),

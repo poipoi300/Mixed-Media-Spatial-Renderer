@@ -183,11 +183,11 @@ pub fn handle_window_picker_buttons(
                 picker.list_requested = true;
             }
             ViewerUiButton::RefreshWindowList => picker.list_requested = true,
-            ViewerUiButton::PlaceWindow(row_index, placement) => {
-                if row_index < picker.entries.len() {
-                    picker.placement_requested = Some((row_index, placement));
-                    pause_menu.resume();
-                }
+            ViewerUiButton::PlaceWindow(row_index, placement)
+                if row_index < picker.entries.len() =>
+            {
+                picker.placement_requested = Some((row_index, placement));
+                pause_menu.resume();
             }
             _ => {}
         }

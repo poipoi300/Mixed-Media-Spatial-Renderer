@@ -1,9 +1,47 @@
-use bevy::{prelude::*, ui::FocusPolicy};
+//! The session pill between the dock and the axis gizmo: the host's status
+//! and its background task queue, with a slim progress bar along the pill's
+//! bottom edge and, on a click, a popover listing the tasks with their
+//! controls.
+//!
+//! Every node is spawned once. Updates show, hide and fill the pooled rows
+//! in place, and do nothing at all while the queue's revision, the status
+//! and the popover's state are unchanged, apart from sliding the bar of a
+//! queue that runs without a known total.
 
+use bevy::ui::UiGlobalTransform;
+use bevy::window::PrimaryWindow;
+use bevy::{prelude::*, ui::FocusPolicy};
+use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
+
+use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
-use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_INSET};
-use crate::hud_style::{floating_drop_shadow, Chassis, LabelInk, TextRole};
-use crate::ViewerUiPanel;
+use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
+use crate::hud_style::{
+    floating_drop_shadow, Chassis, EngravedLabel, HudKey, HudKeyLabel, HudKeyPip, LabelInk,
+    TextRole,
+};
+use crate::{display_if, ViewerUiPanel};
+
+/// Task rows the popover holds; more are counted under them.
+pub const MAX_POPOVER_ROWS: usize = 8;
+/// Height of the bar along the pill's bottom edge.
+const BAR_HEIGHT: f32 = 3.0;
+/// Height of a task row's bar.
+const ROW_BAR_HEIGHT: f32 = 2.0;
+/// Width of the popover, when the frame has room for it.
+const POPOVER_WIDTH: f32 = 380.0;
+/// Width of the sliding segment of a bar with no known total.
+const PULSE_WIDTH_PERCENT: f32 = 30.0;
+/// Seconds the sliding segment takes to cross and come back.
+const PULSE_PERIOD_SECS: f32 = 1.6;
+/// Above the HUD's pills, below the comboboxes.
+const POPOVER_Z_INDEX: i32 = 10;
+/// Height of a task row's keys.
+const TASK_KEY_HEIGHT: f32 = 20.0;
+/// Longest task label shown whole.
+const TASK_LABEL_CHARS: usize = 40;
+/// Longest reason shown whole.
+const TASK_REASON_CHARS: usize = 60;
 
 #[derive(Resource, Default)]
 pub struct SessionHudState {
@@ -20,13 +58,167 @@ impl SessionHudState {
     }
 
     pub fn has_visible_tasks(&self) -> bool {
-        self.tasks.as_ref().is_some_and(|summary| {
-            summary.running > 0
-                || summary.queued > 0
-                || summary.paused > 0
-                || !summary.tasks.is_empty()
-        })
+        self.tasks.as_ref().is_some_and(summary_visible)
     }
+
+    /// The pill's click: opens or closes the task list, when there is one.
+    pub fn toggle_popover(&mut self) {
+        if self.has_visible_tasks() {
+            self.popover_open = !self.popover_open;
+        }
+    }
+
+    /// A press on `key` of task row `row`: queues its action for the viewer
+    /// to send, when the task offers it.
+    pub fn press_task(&mut self, row: usize, key: TaskKey) {
+        let Some(entry) = self.tasks.as_ref().and_then(|tasks| tasks.tasks.get(row)) else {
+            return;
+        };
+        if let Some(action) = task_action(entry, key) {
+            let id = entry.id.clone();
+            self.pending_task_controls.push((id, action));
+        }
+    }
+}
+
+/// Whether a summary has anything to show.
+fn summary_visible(summary: &TaskSummary) -> bool {
+    summary.running > 0 || summary.queued > 0 || summary.paused > 0 || !summary.tasks.is_empty()
+}
+
+/// A task row's keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskKey {
+    /// Pauses a task, or resumes a paused one.
+    PauseResume,
+    /// Runs a waiting task, or a paused GPU task, now.
+    Run,
+    /// Cancels the task.
+    Cancel,
+}
+
+const TASK_KEYS: [TaskKey; 3] = [TaskKey::PauseResume, TaskKey::Run, TaskKey::Cancel];
+
+/// What `key` asks of the host for `entry`, or `None` when the task does
+/// not offer it.
+pub fn task_action(entry: &TaskEntry, key: TaskKey) -> Option<TaskControlAction> {
+    match key {
+        TaskKey::PauseResume if entry.can_pause => Some(if entry.state == TaskState::Paused {
+            TaskControlAction::Resume
+        } else {
+            TaskControlAction::Pause
+        }),
+        TaskKey::Run
+            if entry.state == TaskState::Waiting
+                || (entry.state == TaskState::Paused && entry.lane.eq_ignore_ascii_case("gpu")) =>
+        {
+            Some(TaskControlAction::RunNow)
+        }
+        TaskKey::Cancel if entry.can_cancel => Some(TaskControlAction::Cancel),
+        _ => None,
+    }
+}
+
+/// The caption of `key` for `entry`.
+pub fn task_key_label(entry: &TaskEntry, key: TaskKey) -> &'static str {
+    match key {
+        TaskKey::PauseResume if entry.state == TaskState::Paused => "Resume",
+        TaskKey::PauseResume => "Pause",
+        TaskKey::Run => "Run",
+        TaskKey::Cancel => "\u{00d7}",
+    }
+}
+
+fn state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Running => "Running",
+        TaskState::Paused => "Paused",
+        TaskState::Waiting => "Waiting",
+        TaskState::Failed => "Failed",
+        TaskState::Queued => "Queued",
+    }
+}
+
+/// A task's progress as "done / total", or its state when the total is not
+/// known.
+pub fn task_count_text(entry: &TaskEntry) -> String {
+    if entry.total > 0 {
+        format!("{} / {}", entry.done.min(entry.total), entry.total)
+    } else {
+        state_label(entry.state).to_owned()
+    }
+}
+
+/// The lane badge: the lane's name in capitals, such as GPU, CPU or SCAN.
+pub fn lane_badge(lane: &str) -> String {
+    lane.trim()
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// How much of a task is done, when it has a known total.
+pub fn task_fraction(entry: &TaskEntry) -> Option<f32> {
+    (entry.total > 0).then(|| (entry.done.min(entry.total) as f64 / entry.total as f64) as f32)
+}
+
+/// What the pill says: the status (or the active task), then how many
+/// tasks run, wait in the queue and are paused.
+pub fn pill_summary(status: Option<&str>, tasks: Option<&TaskSummary>) -> String {
+    let status = status.map(str::trim).filter(|status| !status.is_empty());
+    let Some(summary) = tasks.filter(|summary| summary_visible(summary)) else {
+        return status.unwrap_or_default().to_owned();
+    };
+    let lead = status.map(str::to_owned).or_else(|| {
+        summary
+            .tasks
+            .iter()
+            .find(|task| task.state == TaskState::Running)
+            .or(summary.tasks.first())
+            .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
+    });
+    let mut parts: Vec<String> = lead.into_iter().filter(|lead| !lead.is_empty()).collect();
+    for (count, what) in [
+        (summary.running, "running"),
+        (summary.queued, "queued"),
+        (summary.paused, "paused"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {what}"));
+        }
+    }
+    parts.join(" \u{00b7} ")
+}
+
+/// How the pill's bar shows the queue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarFill {
+    /// No queue, or nothing to measure.
+    Hidden,
+    /// This fraction of the known total is done.
+    Fraction(f32),
+    /// Work runs with no known total: a segment slides back and forth.
+    Pulse,
+}
+
+/// The pill's bar for `tasks`.
+pub fn bar_fill(tasks: Option<&TaskSummary>) -> BarFill {
+    match tasks.filter(|summary| summary_visible(summary)) {
+        Some(summary) if summary.total > 0 => BarFill::Fraction(
+            (summary.done.min(summary.total) as f64 / summary.total as f64) as f32,
+        ),
+        Some(summary) if summary.running > 0 => BarFill::Pulse,
+        _ => BarFill::Hidden,
+    }
+}
+
+/// Where the sliding segment starts, in percent of the bar, `elapsed`
+/// seconds in: across and back once per period.
+pub fn pulse_left_percent(elapsed: f32) -> f32 {
+    let phase = (elapsed / PULSE_PERIOD_SECS).rem_euclid(1.0);
+    let there_and_back = 1.0 - (2.0 * phase - 1.0).abs();
+    there_and_back * (100.0 - PULSE_WIDTH_PERCENT)
 }
 
 #[derive(Component)]
@@ -38,6 +230,56 @@ pub struct SessionPillText;
 /// Space between the dock and gizmo, sized by the HUD frame.
 #[derive(Component)]
 pub(crate) struct SessionPillLane;
+
+/// A press target of the session HUD.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionHudButton {
+    /// The pill: opens and closes the task list.
+    Pill,
+    /// A key of a task row.
+    Task { row: usize, key: TaskKey },
+    /// Lends the GPU to plugins, or takes it back.
+    LendGpu,
+    /// Closes the task list.
+    Close,
+}
+
+/// A node the session HUD shows, hides or sizes.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SessionPart {
+    Bar,
+    BarFill,
+    Popover,
+    Row(usize),
+    Reason(usize),
+    RowBar(usize),
+    RowBarFill(usize),
+    Badge(usize),
+    Key(usize, TaskKey),
+    More,
+}
+
+/// A text the session HUD writes.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SessionText {
+    Label(usize),
+    Count(usize),
+    Reason(usize),
+    Badge(usize),
+    Key(usize, TaskKey),
+    More,
+}
+
+fn hud_text(role: TextRole, ink: LabelInk) -> impl Bundle {
+    (
+        Text::default(),
+        TextFont::default(),
+        TextColor::default(),
+        HudInk::new(role, ink),
+    )
+}
 
 pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
     parent
@@ -54,48 +296,505 @@ pub(crate) fn spawn_session_hud(parent: &mut ChildSpawnerCommands) {
         ))
         .with_children(|center| {
             center
-                .spawn((
-                    SessionPill,
-                    Node {
-                        display: Display::None,
-                        max_width: Val::Percent(100.0),
-                        max_height: Val::Percent(100.0),
-                        padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },
-                    FocusPolicy::Pass,
-                    Chassis::floating(),
-                    floating_drop_shadow(),
-                ))
-                .with_child((
-                    SessionPillText,
-                    Text::default(),
-                    TextFont::default(),
-                    TextColor::default(),
-                    HudInk::new(TextRole::Body, LabelInk::Secondary),
-                ));
+                .spawn(Node {
+                    max_width: Val::Percent(100.0),
+                    max_height: Val::Percent(100.0),
+                    ..default()
+                })
+                .with_children(|anchor| {
+                    spawn_popover(anchor);
+                    spawn_pill(anchor);
+                });
         });
 }
 
+fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
+    anchor
+        .spawn((
+            SessionPill,
+            Button,
+            Node {
+                display: Display::None,
+                max_width: Val::Percent(100.0),
+                max_height: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            Interaction::default(),
+            FocusPolicy::Block,
+            SessionHudButton::Pill,
+            Chassis::floating(),
+            floating_drop_shadow(),
+        ))
+        .with_children(|pill| {
+            pill.spawn((
+                SessionPillText,
+                TextLayout::new_with_no_wrap(),
+                hud_text(TextRole::Body, LabelInk::Secondary),
+            ));
+            pill.spawn((
+                Node {
+                    display: Display::None,
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(10.0),
+                    right: Val::Px(10.0),
+                    bottom: Val::Px(1.0),
+                    height: Val::Px(BAR_HEIGHT),
+                    overflow: Overflow::clip(),
+                    border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+                PanelFill::Track,
+                SessionPart::Bar,
+            ))
+            .with_child((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(0.0),
+                    bottom: Val::Px(0.0),
+                    left: Val::Percent(0.0),
+                    width: Val::Percent(0.0),
+                    border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+                PanelFill::Progress,
+                SessionPart::BarFill,
+            ));
+        });
+}
+
+fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
+    anchor
+        .spawn((
+            Node {
+                display: Display::None,
+                position_type: PositionType::Absolute,
+                width: Val::Px(POPOVER_WIDTH),
+                padding: UiRect::all(Val::Px(10.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            Chassis::floating(),
+            floating_drop_shadow(),
+            GlobalZIndex(POPOVER_Z_INDEX),
+            Interaction::default(),
+            FocusPolicy::Block,
+            SessionPart::Popover,
+        ))
+        .with_children(|popover| {
+            popover.spawn(EngravedLabel::new("Tasks").with_ink(LabelInk::Header));
+            for row in 0..MAX_POPOVER_ROWS {
+                spawn_task_row(popover, row);
+            }
+            popover.spawn((
+                hud_text(TextRole::Label, LabelInk::Muted),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                SessionPart::More,
+                SessionText::More,
+            ));
+            popover
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|footer| {
+                    footer
+                        .spawn((task_key_node(), HudKey::flat(), SessionHudButton::LendGpu))
+                        .with_children(|key| {
+                            key.spawn((
+                                Node {
+                                    width: Val::Px(4.0),
+                                    height: Val::Px(4.0),
+                                    flex_shrink: 0.0,
+                                    ..default()
+                                },
+                                HudKeyPip,
+                            ));
+                            key.spawn((Text::new("Lend GPU to plugins"), HudKeyLabel));
+                        });
+                    footer
+                        .spawn((task_key_node(), HudKey::raised(), SessionHudButton::Close))
+                        .with_child((Text::new("\u{00d7}"), HudKeyLabel));
+                });
+        });
+}
+
+fn task_key_node() -> Node {
+    Node {
+        height: Val::Px(TASK_KEY_HEIGHT),
+        padding: UiRect::horizontal(Val::Px(8.0)),
+        column_gap: Val::Px(6.0),
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        flex_shrink: 0.0,
+        ..default()
+    }
+}
+
+/// One pooled task row: label, lane and count; the reason it waits; its bar
+/// and keys.
+fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
+    popover
+        .spawn((
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+            Chassis::well(),
+            SessionPart::Row(row),
+        ))
+        .with_children(|task| {
+            task.spawn(Node {
+                width: Val::Percent(100.0),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|line| {
+                line.spawn((
+                    hud_text(TextRole::Body, LabelInk::Primary),
+                    TextLayout::new_with_no_wrap(),
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: Val::Px(0.0),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    SessionText::Label(row),
+                ));
+                line.spawn((
+                    Node {
+                        display: Display::None,
+                        padding: UiRect::horizontal(Val::Px(6.0)),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    Chassis::raised().with_radius(6.0),
+                    SessionPart::Badge(row),
+                ))
+                .with_child((
+                    hud_text(TextRole::Mono, LabelInk::Muted),
+                    SessionText::Badge(row),
+                ));
+                line.spawn((
+                    hud_text(TextRole::Mono, LabelInk::Secondary),
+                    TextLayout::new_with_no_wrap(),
+                    Node {
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    SessionText::Count(row),
+                ));
+            });
+            task.spawn((
+                hud_text(TextRole::Body, LabelInk::Muted),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                SessionPart::Reason(row),
+                SessionText::Reason(row),
+            ));
+            task.spawn(Node {
+                width: Val::Percent(100.0),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|line| {
+                line.spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        height: Val::Px(ROW_BAR_HEIGHT),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    PanelFill::Track,
+                    SessionPart::RowBar(row),
+                ))
+                .with_child((
+                    Node {
+                        width: Val::Percent(0.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    PanelFill::Progress,
+                    SessionPart::RowBarFill(row),
+                ));
+                for key in TASK_KEYS {
+                    line.spawn((
+                        Node {
+                            display: Display::None,
+                            ..task_key_node()
+                        },
+                        HudKey::raised(),
+                        SessionHudButton::Task { row, key },
+                        SessionPart::Key(row, key),
+                    ))
+                    .with_child((
+                        Text::default(),
+                        HudKeyLabel,
+                        SessionText::Key(row, key),
+                    ));
+                }
+            });
+        });
+}
+
+/// What the HUD last drew: while it matches the state, nothing is redrawn.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct SessionHudSeen {
+    primed: bool,
+    rev: Option<u64>,
+    status: Option<String>,
+    popover_open: bool,
+    lend_gpu: bool,
+}
+
+impl SessionHudSeen {
+    fn matches(&self, state: &SessionHudState) -> bool {
+        self.primed
+            && self.rev == state.tasks.as_ref().map(|tasks| tasks.rev)
+            && self.status == state.status
+            && self.popover_open == state.popover_open
+            && self.lend_gpu == state.lend_gpu_to_plugins
+    }
+
+    fn remember(&mut self, state: &SessionHudState) {
+        self.primed = true;
+        self.rev = state.tasks.as_ref().map(|tasks| tasks.rev);
+        self.status.clone_from(&state.status);
+        self.popover_open = state.popover_open;
+        self.lend_gpu = state.lend_gpu_to_plugins;
+    }
+}
+
+fn set_if_differs<T: PartialEq>(field: &mut T, value: T) {
+    if *field != value {
+        *field = value;
+    }
+}
+
+type PillQuery<'w, 's> = Query<'w, 's, &'static mut Node, With<SessionPill>>;
+type PartQuery<'w, 's> =
+    Query<'w, 's, (&'static SessionPart, &'static mut Node), Without<SessionPill>>;
+type PillTextQuery<'w, 's> = Query<'w, 's, &'static mut Text, With<SessionPillText>>;
+type PartTextQuery<'w, 's> =
+    Query<'w, 's, (&'static SessionText, &'static mut Text), Without<SessionPillText>>;
+
+/// Brings the pill, its bar and the popover in step with the state, and
+/// only when the queue's revision, the status or the popover changed.
+#[allow(clippy::too_many_arguments)]
 pub fn update_session_hud(
     state: Res<SessionHudState>,
-    mut pills: Query<&mut Node, With<SessionPill>>,
-    mut labels: Query<&mut Text, With<SessionPillText>>,
+    time: Option<Res<Time<Real>>>,
+    mut seen: Local<SessionHudSeen>,
+    mut pills: PillQuery,
+    mut parts: PartQuery,
+    mut labels: PillTextQuery,
+    mut texts: PartTextQuery,
+    mut keys: Query<(&SessionHudButton, &mut HudKey)>,
+    fresh: Query<(), Added<SessionPill>>,
 ) {
-    if !state.is_changed() {
+    let fill = bar_fill(state.tasks.as_ref());
+    // Nodes spawned since the last draw have never been filled in.
+    if seen.matches(&state) && fresh.is_empty() {
+        // The one thing that moves with nothing new: a bar sliding while
+        // work runs with no known total.
+        if fill == BarFill::Pulse {
+            let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
+            for (part, mut node) in &mut parts {
+                if *part == SessionPart::BarFill {
+                    set_if_differs(&mut node.left, Val::Percent(pulse_left_percent(elapsed)));
+                }
+            }
+        }
         return;
     }
-    let status = state.status.as_deref().unwrap_or_default();
+    seen.remember(&state);
+
+    let summary = pill_summary(state.status.as_deref(), state.tasks.as_ref());
     for mut pill in &mut pills {
-        pill.display = if status.is_empty() {
-            Display::None
-        } else {
-            Display::Flex
-        };
+        set_if_differs(&mut pill.display, display_if(!summary.is_empty()));
     }
     for mut label in &mut labels {
-        status.clone_into(&mut label.0);
+        if label.0 != summary {
+            label.0.clone_from(&summary);
+        }
+    }
+    let tasks: &[TaskEntry] = state
+        .tasks
+        .as_ref()
+        .map_or(&[], |summary| summary.tasks.as_slice());
+    let popover = state.popover_open && state.has_visible_tasks();
+    let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
+    for (part, mut node) in &mut parts {
+        match *part {
+            SessionPart::Bar => {
+                set_if_differs(&mut node.display, display_if(fill != BarFill::Hidden));
+            }
+            SessionPart::BarFill => {
+                let (left, width) = match fill {
+                    BarFill::Fraction(fraction) => (0.0, fraction * 100.0),
+                    BarFill::Pulse => (pulse_left_percent(elapsed), PULSE_WIDTH_PERCENT),
+                    BarFill::Hidden => (0.0, 0.0),
+                };
+                set_if_differs(&mut node.left, Val::Percent(left));
+                set_if_differs(&mut node.width, Val::Percent(width));
+            }
+            SessionPart::Popover => set_if_differs(&mut node.display, display_if(popover)),
+            SessionPart::Row(row) => {
+                set_if_differs(&mut node.display, display_if(row < tasks.len()));
+            }
+            SessionPart::Reason(row) => {
+                let shown = tasks
+                    .get(row)
+                    .and_then(|task| task.reason.as_deref())
+                    .is_some_and(|reason| !reason.trim().is_empty());
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            SessionPart::RowBar(row) => {
+                let shown = tasks.get(row).and_then(task_fraction).is_some();
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            SessionPart::RowBarFill(row) => {
+                let fraction = tasks.get(row).and_then(task_fraction).unwrap_or(0.0);
+                set_if_differs(&mut node.width, Val::Percent(fraction * 100.0));
+            }
+            SessionPart::Badge(row) => {
+                let shown = tasks
+                    .get(row)
+                    .is_some_and(|task| !task.lane.trim().is_empty());
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            SessionPart::Key(row, key) => {
+                let shown = tasks
+                    .get(row)
+                    .is_some_and(|task| task_action(task, key).is_some());
+                set_if_differs(&mut node.display, display_if(shown));
+            }
+            SessionPart::More => {
+                set_if_differs(
+                    &mut node.display,
+                    display_if(tasks.len() > MAX_POPOVER_ROWS),
+                );
+            }
+        }
+    }
+    for (kind, mut text) in &mut texts {
+        let value = match *kind {
+            SessionText::Label(row) => tasks
+                .get(row)
+                .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
+                .unwrap_or_default(),
+            SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
+            SessionText::Reason(row) => tasks
+                .get(row)
+                .and_then(|task| task.reason.as_deref())
+                .map(|reason| crate::truncate_ui_label(reason.trim(), TASK_REASON_CHARS))
+                .unwrap_or_default(),
+            SessionText::Badge(row) => tasks
+                .get(row)
+                .map(|task| lane_badge(&task.lane))
+                .unwrap_or_default(),
+            SessionText::Key(row, key) => tasks
+                .get(row)
+                .map(|task| task_key_label(task, key).to_owned())
+                .unwrap_or_default(),
+            SessionText::More => tasks
+                .len()
+                .checked_sub(MAX_POPOVER_ROWS)
+                .filter(|more| *more > 0)
+                .map(|more| format!("+{more} more"))
+                .unwrap_or_default(),
+        };
+        if text.0 != value {
+            text.0 = value;
+        }
+    }
+    for (button, mut key) in &mut keys {
+        if *button == SessionHudButton::LendGpu {
+            let next = key.with_selected(state.lend_gpu_to_plugins);
+            key.set_if_neq(next);
+        }
+    }
+}
+
+type SessionButtonQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Interaction, &'static SessionHudButton),
+    (Changed<Interaction>, With<Button>),
+>;
+
+/// Carries presses on the pill, the task keys, the GPU lending key and the
+/// close key into the state; task actions wait in
+/// [`SessionHudState::pending_task_controls`] for the viewer to send.
+pub fn handle_session_hud_buttons(mut state: ResMut<SessionHudState>, buttons: SessionButtonQuery) {
+    for (interaction, button) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *button {
+            SessionHudButton::Pill => state.toggle_popover(),
+            SessionHudButton::Task { row, key } => state.press_task(row, key),
+            SessionHudButton::LendGpu => {
+                state.lend_gpu_to_plugins = !state.lend_gpu_to_plugins;
+            }
+            SessionHudButton::Close => state.popover_open = false,
+        }
+    }
+}
+
+/// Holds the popover right above the pill, centered on it and inside the
+/// HUD frame.
+pub(crate) fn fit_session_popover(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    pills: Query<(&ComputedNode, &UiGlobalTransform), With<SessionPill>>,
+    mut popovers: Query<(&SessionPart, &mut Node)>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Ok((pill, transform)) = pills.single() else {
+        return;
+    };
+    let frame = hud_safe_frame(window.resolution.size());
+    let pill = crate::choice_control::logical_rect(pill, transform);
+    for (part, mut node) in &mut popovers {
+        if *part != SessionPart::Popover || node.display == Display::None {
+            continue;
+        }
+        let room = (frame.width() - 2.0 * HUD_INSET).max(0.0);
+        let width = POPOVER_WIDTH.min(room);
+        let left = (pill.center().x - width * 0.5)
+            .min(frame.max.x - HUD_INSET - width)
+            .max(frame.min.x + HUD_INSET);
+        set_if_differs(&mut node.width, Val::Px(width));
+        set_if_differs(&mut node.left, Val::Px(left - pill.min.x));
+        set_if_differs(&mut node.bottom, Val::Px(pill.height() + HUD_GAP));
+        set_if_differs(
+            &mut node.max_height,
+            Val::Px((pill.min.y - HUD_GAP - HUD_INSET).max(0.0)),
+        );
     }
 }
 
@@ -120,5 +819,466 @@ pub(crate) fn style_viewer_notices(
                 .entity(child)
                 .insert(HudInk::new(TextRole::Body, LabelInk::Primary));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::time::TimeUpdateStrategy;
+    use std::time::Duration;
+
+    fn entry(id: &str, state: TaskState, done: u64, total: u64, lane: &str) -> TaskEntry {
+        TaskEntry {
+            id: id.to_owned(),
+            label: format!("Task {id}"),
+            state,
+            reason: None,
+            done,
+            total,
+            lane: lane.to_owned(),
+            can_pause: true,
+            can_cancel: true,
+        }
+    }
+
+    fn summary(rev: u64, tasks: Vec<TaskEntry>) -> TaskSummary {
+        let count = |state| tasks.iter().filter(|task| task.state == state).count() as u32;
+        TaskSummary {
+            rev,
+            running: count(TaskState::Running),
+            queued: count(TaskState::Queued),
+            paused: count(TaskState::Paused),
+            done: tasks.iter().map(|task| task.done).sum(),
+            total: tasks.iter().map(|task| task.total).sum(),
+            tasks,
+        }
+    }
+
+    /// How many session HUD texts and nodes changed in the last update.
+    #[derive(Resource, Default)]
+    struct Churn {
+        texts: usize,
+        nodes: Vec<SessionPart>,
+        pill: usize,
+    }
+
+    type ChurnTextQuery<'w, 's> =
+        Query<'w, 's, Ref<'static, Text>, Or<(With<SessionText>, With<SessionPillText>)>>;
+
+    fn count_churn(
+        mut churn: ResMut<Churn>,
+        texts: ChurnTextQuery,
+        parts: Query<(&SessionPart, Ref<Node>)>,
+        pills: Query<Ref<Node>, With<SessionPill>>,
+    ) {
+        churn.texts = texts.iter().filter(|text| text.is_changed()).count();
+        churn.nodes = parts
+            .iter()
+            .filter(|(_, node)| node.is_changed())
+            .map(|(part, _)| *part)
+            .collect();
+        churn.pill = pills.iter().filter(|node| node.is_changed()).count();
+    }
+
+    fn hud_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                100,
+            )))
+            .init_resource::<SessionHudState>()
+            .init_resource::<Churn>()
+            .add_systems(
+                Update,
+                (handle_session_hud_buttons, update_session_hud, count_churn).chain(),
+            );
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_session_hud);
+        app.world_mut().flush();
+        app.update();
+        app
+    }
+
+    fn part_node(app: &mut App, wanted: SessionPart) -> Node {
+        let world = app.world_mut();
+        let mut parts = world.query::<(&SessionPart, &Node)>();
+        parts
+            .iter(world)
+            .find(|(part, _)| **part == wanted)
+            .map(|(_, node)| node.clone())
+            .expect("part spawned")
+    }
+
+    fn text_of(app: &mut App, wanted: SessionText) -> String {
+        let world = app.world_mut();
+        let mut texts = world.query::<(&SessionText, &Text)>();
+        texts
+            .iter(world)
+            .find(|(text, _)| **text == wanted)
+            .map(|(_, text)| text.0.clone())
+            .expect("text spawned")
+    }
+
+    fn pill(app: &mut App) -> (Display, String) {
+        let world = app.world_mut();
+        let display = world
+            .query_filtered::<&Node, With<SessionPill>>()
+            .single(world)
+            .unwrap()
+            .display;
+        let text = world
+            .query_filtered::<&Text, With<SessionPillText>>()
+            .single(world)
+            .unwrap()
+            .0
+            .clone();
+        (display, text)
+    }
+
+    fn assert_percent(value: Val, expected: f32) {
+        let Val::Percent(percent) = value else {
+            panic!("expected a percentage, got {value:?}");
+        };
+        assert!((percent - expected).abs() < 1e-3, "{percent} != {expected}");
+    }
+
+    fn press(app: &mut App, wanted: SessionHudButton) {
+        let world = app.world_mut();
+        let mut buttons = world.query::<(&SessionHudButton, &mut Interaction)>();
+        for (button, mut interaction) in buttons.iter_mut(world) {
+            if *button == wanted {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        let world = app.world_mut();
+        let mut buttons = world.query::<&mut Interaction>();
+        for mut interaction in buttons.iter_mut(world) {
+            *interaction = Interaction::None;
+        }
+    }
+
+    #[test]
+    fn the_pill_hides_with_nothing_to_say_and_summarizes_the_queue() {
+        let mut app = hud_app();
+        assert_eq!(pill(&mut app).0, Display::None);
+
+        app.world_mut().resource_mut::<SessionHudState>().status = Some("Loading".to_owned());
+        app.update();
+        assert_eq!(pill(&mut app), (Display::Flex, "Loading".to_owned()));
+        assert_eq!(part_node(&mut app, SessionPart::Bar).display, Display::None);
+
+        {
+            let mut state = app.world_mut().resource_mut::<SessionHudState>();
+            state.status = None;
+            state.tasks = Some(summary(
+                1,
+                vec![
+                    entry("a", TaskState::Running, 120, 400, "gpu"),
+                    entry("b", TaskState::Queued, 0, 0, "cpu"),
+                    entry("c", TaskState::Queued, 0, 0, "scan"),
+                ],
+            ));
+        }
+        app.update();
+        assert_eq!(
+            pill(&mut app),
+            (
+                Display::Flex,
+                "Task a \u{00b7} 1 running \u{00b7} 2 queued".to_owned()
+            )
+        );
+        assert_eq!(part_node(&mut app, SessionPart::Bar).display, Display::Flex);
+        assert_percent(part_node(&mut app, SessionPart::BarFill).width, 30.0);
+    }
+
+    #[test]
+    fn an_unchanged_revision_touches_no_text_or_node() {
+        let mut app = hud_app();
+        {
+            let mut state = app.world_mut().resource_mut::<SessionHudState>();
+            state.status = Some("Scanning".to_owned());
+            state.tasks = Some(summary(
+                7,
+                vec![entry("a", TaskState::Running, 1, 4, "gpu")],
+            ));
+        }
+        app.update();
+        assert!(
+            app.world().resource::<Churn>().texts > 0,
+            "the first draw writes"
+        );
+
+        // The state is touched but says the same: nothing is redrawn.
+        for _ in 0..3 {
+            let mut state = app.world_mut().resource_mut::<SessionHudState>();
+            state.status = Some("Scanning".to_owned());
+            if let Some(tasks) = state.tasks.as_mut() {
+                tasks.tasks[0].label = "renamed without a new revision".to_owned();
+            }
+            app.update();
+            let churn = app.world().resource::<Churn>();
+            assert_eq!(churn.texts, 0);
+            assert!(churn.nodes.is_empty(), "{:?}", churn.nodes);
+            assert_eq!(churn.pill, 0);
+        }
+
+        // A new revision redraws.
+        app.world_mut()
+            .resource_mut::<SessionHudState>()
+            .tasks
+            .as_mut()
+            .unwrap()
+            .rev = 8;
+        app.update();
+        assert!(app.world().resource::<Churn>().texts > 0);
+        assert_eq!(
+            text_of(&mut app, SessionText::Label(0)),
+            "renamed without a new revision"
+        );
+    }
+
+    #[test]
+    fn work_without_a_total_slides_only_the_bar() {
+        let mut app = hud_app();
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(
+            1,
+            vec![entry("a", TaskState::Running, 0, 0, "cpu")],
+        ));
+        app.update();
+        assert_eq!(
+            part_node(&mut app, SessionPart::BarFill).width,
+            Val::Percent(PULSE_WIDTH_PERCENT)
+        );
+        let before = part_node(&mut app, SessionPart::BarFill).left;
+        app.update();
+        let churn = app.world().resource::<Churn>();
+        assert_eq!(churn.texts, 0);
+        assert_eq!(churn.nodes, [SessionPart::BarFill]);
+        assert_ne!(part_node(&mut app, SessionPart::BarFill).left, before);
+    }
+
+    #[test]
+    fn progress_math_and_labels() {
+        assert_eq!(bar_fill(None), BarFill::Hidden);
+        assert_eq!(bar_fill(Some(&summary(1, Vec::new()))), BarFill::Hidden);
+        let half = summary(1, vec![entry("a", TaskState::Running, 50, 100, "gpu")]);
+        assert_eq!(bar_fill(Some(&half)), BarFill::Fraction(0.5));
+        let over = summary(1, vec![entry("a", TaskState::Running, 500, 100, "gpu")]);
+        assert_eq!(bar_fill(Some(&over)), BarFill::Fraction(1.0));
+        let open = summary(1, vec![entry("a", TaskState::Running, 3, 0, "gpu")]);
+        assert_eq!(bar_fill(Some(&open)), BarFill::Pulse);
+        let waiting = summary(1, vec![entry("a", TaskState::Queued, 0, 0, "gpu")]);
+        assert_eq!(bar_fill(Some(&waiting)), BarFill::Hidden);
+
+        assert_eq!(pulse_left_percent(0.0), 0.0);
+        let far = 100.0 - PULSE_WIDTH_PERCENT;
+        assert!((pulse_left_percent(PULSE_PERIOD_SECS * 0.5) - far).abs() < 1e-3);
+        for step in 0..40 {
+            let left = pulse_left_percent(step as f32 * 0.13);
+            assert!((0.0..=far).contains(&left));
+        }
+
+        let task = entry("a", TaskState::Running, 120, 400, "gpu");
+        assert_eq!(task_count_text(&task), "120 / 400");
+        assert_eq!(task_fraction(&task), Some(0.3));
+        let queued = entry("b", TaskState::Queued, 0, 0, "scan");
+        assert_eq!(task_count_text(&queued), "Queued");
+        assert_eq!(task_fraction(&queued), None);
+        assert_eq!(lane_badge(" scan "), "SCAN");
+        assert_eq!(pill_summary(Some("  "), None), "");
+        let paused = summary(1, vec![entry("a", TaskState::Paused, 0, 0, "gpu")]);
+        assert_eq!(
+            pill_summary(Some("Busy"), Some(&paused)),
+            "Busy \u{00b7} 1 paused"
+        );
+    }
+
+    #[test]
+    fn task_keys_follow_what_each_task_allows() {
+        let running = entry("a", TaskState::Running, 0, 0, "gpu");
+        assert_eq!(
+            task_action(&running, TaskKey::PauseResume),
+            Some(TaskControlAction::Pause)
+        );
+        assert_eq!(task_key_label(&running, TaskKey::PauseResume), "Pause");
+        assert_eq!(task_action(&running, TaskKey::Run), None);
+        assert_eq!(
+            task_action(&running, TaskKey::Cancel),
+            Some(TaskControlAction::Cancel)
+        );
+        let paused_gpu = entry("b", TaskState::Paused, 0, 0, "GPU");
+        assert_eq!(
+            task_action(&paused_gpu, TaskKey::PauseResume),
+            Some(TaskControlAction::Resume)
+        );
+        assert_eq!(task_key_label(&paused_gpu, TaskKey::PauseResume), "Resume");
+        assert_eq!(
+            task_action(&paused_gpu, TaskKey::Run),
+            Some(TaskControlAction::RunNow)
+        );
+        let paused_cpu = entry("c", TaskState::Paused, 0, 0, "cpu");
+        assert_eq!(task_action(&paused_cpu, TaskKey::Run), None);
+        let waiting = entry("d", TaskState::Waiting, 0, 0, "cpu");
+        assert_eq!(
+            task_action(&waiting, TaskKey::Run),
+            Some(TaskControlAction::RunNow)
+        );
+        let fixed = TaskEntry {
+            can_pause: false,
+            can_cancel: false,
+            ..entry("e", TaskState::Running, 0, 0, "cpu")
+        };
+        assert_eq!(task_action(&fixed, TaskKey::PauseResume), None);
+        assert_eq!(task_action(&fixed, TaskKey::Cancel), None);
+    }
+
+    #[test]
+    fn the_popover_lists_tasks_and_queues_their_controls() {
+        let mut app = hud_app();
+        let mut tasks: Vec<_> = (0..10)
+            .map(|index| entry(&format!("t{index}"), TaskState::Queued, 0, 0, "cpu"))
+            .collect();
+        tasks[0] = TaskEntry {
+            reason: Some("Waiting for GPU memory".to_owned()),
+            ..entry("t0", TaskState::Waiting, 120, 400, "gpu")
+        };
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(1, tasks));
+        app.update();
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::None
+        );
+
+        press(&mut app, SessionHudButton::Pill);
+        assert!(app.world().resource::<SessionHudState>().popover_open);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::Flex
+        );
+        for row in 0..MAX_POPOVER_ROWS {
+            assert_eq!(
+                part_node(&mut app, SessionPart::Row(row)).display,
+                Display::Flex
+            );
+        }
+        assert_eq!(text_of(&mut app, SessionText::More), "+2 more");
+        assert_eq!(text_of(&mut app, SessionText::Count(0)), "120 / 400");
+        assert_eq!(text_of(&mut app, SessionText::Badge(0)), "GPU");
+        assert_eq!(
+            text_of(&mut app, SessionText::Reason(0)),
+            "Waiting for GPU memory"
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Reason(0)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Reason(1)).display,
+            Display::None
+        );
+        assert_percent(part_node(&mut app, SessionPart::RowBarFill(0)).width, 30.0);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(0, TaskKey::Run)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(1, TaskKey::Run)).display,
+            Display::None
+        );
+
+        press(
+            &mut app,
+            SessionHudButton::Task {
+                row: 0,
+                key: TaskKey::Run,
+            },
+        );
+        press(
+            &mut app,
+            SessionHudButton::Task {
+                row: 1,
+                key: TaskKey::Cancel,
+            },
+        );
+        // A key the task does not offer queues nothing.
+        press(
+            &mut app,
+            SessionHudButton::Task {
+                row: 1,
+                key: TaskKey::Run,
+            },
+        );
+        let controls = app
+            .world_mut()
+            .resource_mut::<SessionHudState>()
+            .drain_task_controls();
+        assert_eq!(
+            controls,
+            [
+                ("t0".to_owned(), TaskControlAction::RunNow),
+                ("t1".to_owned(), TaskControlAction::Cancel),
+            ]
+        );
+        assert!(app
+            .world()
+            .resource::<SessionHudState>()
+            .pending_task_controls
+            .is_empty());
+
+        press(&mut app, SessionHudButton::Close);
+        assert!(!app.world().resource::<SessionHudState>().popover_open);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::None
+        );
+    }
+
+    #[test]
+    fn lending_the_gpu_is_off_by_default_and_toggles() {
+        let mut app = hud_app();
+        assert!(
+            !app.world()
+                .resource::<SessionHudState>()
+                .lend_gpu_to_plugins
+        );
+        let lend_key = |app: &mut App| {
+            let world = app.world_mut();
+            let mut keys = world.query::<(&SessionHudButton, &HudKey)>();
+            keys.iter(world)
+                .find(|(button, _)| **button == SessionHudButton::LendGpu)
+                .map(|(_, key)| key.selected)
+                .unwrap()
+        };
+        assert!(!lend_key(&mut app));
+        press(&mut app, SessionHudButton::LendGpu);
+        assert!(
+            app.world()
+                .resource::<SessionHudState>()
+                .lend_gpu_to_plugins
+        );
+        assert!(lend_key(&mut app), "the key glows while lending");
+        press(&mut app, SessionHudButton::LendGpu);
+        assert!(
+            !app.world()
+                .resource::<SessionHudState>()
+                .lend_gpu_to_plugins
+        );
+        assert!(!lend_key(&mut app));
+    }
+
+    #[test]
+    fn the_pill_opens_nothing_without_tasks() {
+        let mut state = SessionHudState {
+            status: Some("Idle".to_owned()),
+            ..default()
+        };
+        state.toggle_popover();
+        assert!(!state.popover_open);
+        state.press_task(0, TaskKey::Cancel);
+        assert!(state.drain_task_controls().is_empty());
     }
 }

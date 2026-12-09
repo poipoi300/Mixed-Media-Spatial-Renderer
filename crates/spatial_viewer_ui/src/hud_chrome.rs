@@ -38,6 +38,7 @@ impl Plugin for HudFramePlugin {
                 sync_readout,
                 (sync_expand_arrows, animate_expand_arrows).chain(),
                 crate::control_panel::animate_dropdown_option_marquee,
+                crate::session_hud::fit_session_popover,
                 (crate::session_hud::style_viewer_notices, style_ink).chain(),
             )
                 .before(HudLayoutSystems)
@@ -829,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_indicators_only_exist_in_selectmenus_and_pause_screens() {
+    fn dot_indicators_only_exist_in_selectmenus_popovers_and_pause_screens() {
         let mut world = World::new();
         world
             .commands()
@@ -852,6 +853,7 @@ mod tests {
                         panel,
                         ViewerUiPanel::ControlDropdown
                             | ViewerUiPanel::ControlDropdownOption(_)
+                            | ViewerUiPanel::MenuCombobox
                             | ViewerUiPanel::PauseOverlay
                             | ViewerUiPanel::StartOverlay
                     ) {
@@ -859,10 +861,17 @@ mod tests {
                         break;
                     }
                 }
+                // The task list's popover marks its lending key with a pip.
+                if world.get::<crate::session_hud::SessionPart>(ancestor)
+                    == Some(&crate::session_hud::SessionPart::Popover)
+                {
+                    allowed = true;
+                    break;
+                }
             }
             assert!(
                 allowed,
-                "unexpected StatusLamp outside selectmenus and pause screens"
+                "unexpected StatusLamp outside selectmenus, popovers and pause screens"
             );
         }
     }

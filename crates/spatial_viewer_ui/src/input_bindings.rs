@@ -63,10 +63,14 @@ pub fn update_typing_focus(
     text_entry: Res<TextEntry>,
     editor: Res<BindingEditor>,
     window_focus: Res<WindowKeyboardFocus>,
+    combo: Option<Res<crate::choice_control::MenuCombobox>>,
     mut focus: ResMut<TypingFocus>,
 ) {
     let window_keyboard = window_focus.holder.is_some();
-    let typing = control_panel.input_focused() || text_entry.is_active() || window_keyboard;
+    // An open menu combobox takes typing as its filter.
+    let filtering = combo.is_some_and(|combo| combo.is_open());
+    let typing =
+        control_panel.input_focused() || text_entry.is_active() || window_keyboard || filtering;
     let capturing = editor.holds_input();
     if focus.typing != typing
         || focus.capturing != capturing

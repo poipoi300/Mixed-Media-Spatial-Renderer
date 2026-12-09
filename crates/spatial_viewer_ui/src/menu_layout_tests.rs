@@ -52,10 +52,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         name: "settings",
         panel: ViewerUiPanel::PauseSettings,
-        footer: &[
-            Footer::Viewer(ViewerUiButton::PauseBack),
-            Footer::Viewer(ViewerUiButton::PauseCatalogOptions),
-        ],
+        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
     },
     Screen {
         name: "animations",

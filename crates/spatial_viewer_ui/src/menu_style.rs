@@ -16,10 +16,10 @@ use spatial_theme::Theme;
 use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel, GrilleSlot, HudFonts,
-    HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme, HudToggle,
-    LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
+    HudIcon, HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme,
+    HudToggle, LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
-use crate::{PauseMenuState, PauseScreen, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Opacity of the scrim over the scene behind an open menu.
 const SCRIM_ALPHA: f32 = 0.6;
@@ -352,6 +352,7 @@ type MenuScrollBarQuery<'w, 's> = Query<
 fn scroll_menu_bodies(
     mut wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
+    combo: Option<Res<crate::choice_control::MenuCombobox>>,
     mut bodies: MenuBodyQuery,
     contents: Query<&ComputedNode, With<MenuScrollContent>>,
     frames: Query<&Children>,
@@ -364,6 +365,12 @@ fn scroll_menu_bodies(
             MouseScrollUnit::Pixel => event.y,
         })
         .sum();
+    // An open combobox owns the wheel, so its key stays put under it.
+    let pixels = if combo.is_some_and(|combo| combo.is_open()) {
+        0.0
+    } else {
+        pixels
+    };
     for (body, viewport, mut scroll, children, frame) in &mut bodies {
         let shown = pause_menu.paused && pause_menu.screen == body.0;
         let Some(content) = children.iter().find_map(|child| contents.get(child).ok()) else {
@@ -602,6 +609,23 @@ pub(crate) fn well_row(marker: impl Bundle) -> impl Bundle {
         },
         Chassis::well(),
         marker,
+    )
+}
+
+/// A 16-pixel chevron icon for a pager key: left to go back a page, right
+/// to go forward.
+pub(crate) fn chevron(step: Step) -> (ImageNode, Node) {
+    let icon = match step {
+        Step::Lower => HudIcon::ChevronLeft,
+        Step::Higher => HudIcon::ChevronRight,
+    };
+    (
+        ImageNode::new(icon.handle()),
+        Node {
+            width: Val::Px(16.0),
+            height: Val::Px(16.0),
+            ..default()
+        },
     )
 }
 

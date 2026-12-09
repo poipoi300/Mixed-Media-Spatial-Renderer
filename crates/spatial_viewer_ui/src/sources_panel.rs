@@ -17,13 +17,19 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
 use spatial_api::{
-    ControlPanel, ControlValue, ControlValues, SourceEntry, SourceSchema, SourceValidateResponse,
+    ControlOption, ControlPanel, ControlValue, ControlValues, SourceEntry, SourceSchema,
+    SourceValidateResponse,
 };
 
-use crate::hud_style::{Chassis, HudIcon, HudKeyLabel, TextRole};
+use crate::choice_control::{
+    choice_active, choice_form, choice_key_enabled, choice_option_label, choice_press, field_form,
+    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboOwner, FieldForm, FieldPart, KeyState,
+    MenuCombobox, NO_OPTIONS,
+};
+use crate::hud_style::{Chassis, TextRole};
 use crate::menu_style::{
-    spawn_key_row, spawn_menu_text, spawn_small_key, spawn_small_key_content, well_row, KeyRow,
-    MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    spawn_key_row, spawn_menu_text, spawn_small_key, well_row, KeyRow, MenuInk, MenuText,
+    SMALL_KEY_HEIGHT,
 };
 use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -42,6 +48,10 @@ pub const SOURCE_ROWS: usize = 8;
 pub const SOURCE_FIELD_ROWS: usize = 12;
 const ROW_CHARS: usize = 60;
 const VALUE_CHARS: usize = 36;
+/// Longest choice a combobox key shows before it is cut short.
+const CHOICE_CHARS: usize = 48;
+/// What the type picker shows with no type to pick.
+const NO_SOURCE_TYPES: &str = "No source types";
 
 /// The entry for the local folder `path`.
 pub fn local_folder_entry(path: impl Into<String>) -> SourceEntry {
@@ -217,17 +227,88 @@ impl SourcesForm {
         self.editing_field = None;
     }
 
-    /// Picks the schema `step` away.
-    pub fn step_type(&mut self, step: Step) {
-        if self.schemas.is_empty() || self.validating.is_some() {
+    /// Picks schema `index`, unless a check is out or it is already picked.
+    pub fn pick_type(&mut self, index: usize) {
+        if index >= self.schemas.len() || self.validating.is_some() || index == self.selected {
             return;
         }
-        self.selected = match step {
-            Step::Higher => (self.selected + 1).min(self.schemas.len() - 1),
-            Step::Lower => self.selected.saturating_sub(1),
-        };
+        self.selected = index;
         self.status.clear();
         self.refresh_fields();
+    }
+
+    /// Picks the schema of `plugin_id`.
+    fn pick_type_value(&mut self, plugin_id: &str) {
+        if let Some(index) = self
+            .schemas
+            .iter()
+            .position(|schema| schema.plugin_id == plugin_id)
+        {
+            self.pick_type(index);
+        }
+    }
+
+    /// The control the type picker is drawn as: a type is always required.
+    pub fn type_form(&self) -> ChoiceForm {
+        choice_form(self.schemas.len(), false)
+    }
+
+    /// The types as options: each plugin's label, with its description as
+    /// the tooltip.
+    pub fn type_options(&self) -> Vec<ControlOption> {
+        self.schemas
+            .iter()
+            .map(|schema| ControlOption {
+                value: schema.plugin_id.clone(),
+                label: schema.label.clone(),
+                detail: Some(schema.description.clone()).filter(|detail| !detail.is_empty()),
+            })
+            .collect()
+    }
+
+    /// The form visible field `index` is drawn as.
+    pub fn field_form_at(&self, index: usize) -> Option<FieldForm> {
+        self.visible_fields().get(index).map(field_form)
+    }
+
+    /// A press on choice key `key` of visible field `index`.
+    pub fn press_field_choice(&mut self, index: usize, key: usize) {
+        let visible = self.visible_fields();
+        let Some(field) = visible.get(index).filter(|field| !field.disabled) else {
+            return;
+        };
+        if let Some(next) = choice_press(field, &self.effective(field), key) {
+            self.set_draft(field, next);
+        }
+    }
+
+    /// Sets the choice field `index` to the option valued `value`.
+    pub fn pick_field_value(&mut self, index: usize, value: String) {
+        let visible = self.visible_fields();
+        let Some(field) = visible.get(index).filter(|field| !field.disabled) else {
+            return;
+        };
+        let FieldKind::Choice(options) = &field.kind else {
+            return;
+        };
+        if options.iter().any(|option| option.value == value) {
+            self.set_draft(field, ControlValue::Text(value));
+        }
+    }
+
+    /// The name, options and value of choice field `index`, for its
+    /// combobox.
+    pub fn field_choices(&self, index: usize) -> Option<(String, Vec<ControlOption>, String)> {
+        let visible = self.visible_fields();
+        let field = visible.get(index).filter(|field| !field.disabled)?;
+        let FieldKind::Choice(options) = &field.kind else {
+            return None;
+        };
+        Some((
+            field.label.clone(),
+            options.clone(),
+            self.effective(field).as_text(),
+        ))
     }
 
     /// The draft's values: each field's saved value under its edit.
@@ -432,13 +513,8 @@ impl SourcesForm {
 
     fn type_label(&self) -> String {
         match self.selected_schema() {
-            Some(schema) => format!(
-                "{} ({}/{})",
-                schema.label,
-                self.selected + 1,
-                self.schemas.len()
-            ),
-            None => "No source types".to_owned(),
+            Some(schema) => crate::truncate_ui_label(&schema.label, CHOICE_CHARS),
+            None => NO_SOURCE_TYPES.to_owned(),
         }
     }
 
@@ -512,28 +588,6 @@ fn preset_step(presets: &[f64], current: f64, step: Step) -> Option<f64> {
     .copied()
 }
 
-pub(crate) fn chevron(step: Step) -> (ImageNode, Node) {
-    let icon = match step {
-        Step::Lower => HudIcon::ChevronLeft,
-        Step::Higher => HudIcon::ChevronRight,
-    };
-    (
-        ImageNode::new(icon.handle()),
-        Node {
-            width: Val::Px(16.0),
-            height: Val::Px(16.0),
-            ..default()
-        },
-    )
-}
-
-#[derive(Component)]
-#[doc(hidden)]
-pub struct SourceStepGlyph {
-    index: usize,
-    choice: bool,
-}
-
 /// The sources tray: the list, and the keys that add a folder or clear.
 pub(crate) fn spawn_source_list(parent: &mut ChildSpawnerCommands) {
     for row_index in 0..SOURCE_ROWS {
@@ -587,19 +641,49 @@ pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
             ..default()
         })
         .with_children(|row| {
-            spawn_menu_text(row, ViewerUiText::SourceTypeLabel, MenuInk::PRIMARY);
+            row.spawn((
+                Text::new("Source type"),
+                MenuText::body(MenuInk::PRIMARY),
+                Node {
+                    flex_shrink: 1.0,
+                    ..default()
+                },
+            ));
             row.spawn(Node {
+                align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
                 ..default()
             })
-            .with_children(|keys| {
-                for step in [Step::Lower, Step::Higher] {
-                    spawn_small_key_content(
-                        keys,
-                        ViewerUiButton::SourceTypeStep(step),
-                        chevron(step),
-                    );
-                }
+            .with_children(|controls| {
+                controls
+                    .spawn((
+                        Node {
+                            display: Display::None,
+                            min_width: Val::Px(180.0),
+                            min_height: Val::Px(SMALL_KEY_HEIGHT),
+                            padding: UiRect::horizontal(Val::Px(10.0)),
+                            align_items: AlignItems::Center,
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        Chassis::well(),
+                        ViewerUiPanel::SourceTypePart(FieldPart::Well),
+                    ))
+                    .with_child((
+                        Text::default(),
+                        MenuText::new(TextRole::Mono, MenuInk::MUTED),
+                        ViewerUiText::SourceTypeLabel,
+                    ));
+                spawn_choice_parts(
+                    controls,
+                    &ChoiceKeys {
+                        pick: &ViewerUiButton::SourceTypePick,
+                        open: ViewerUiButton::SourceTypeOpen,
+                        part: &ViewerUiPanel::SourceTypePart,
+                        option_text: &ViewerUiText::SourceTypeOption,
+                        choice_text: ViewerUiText::SourceTypeLabel,
+                    },
+                );
             });
         });
     spawn_menu_text(parent, ViewerUiText::SourceTypeDetail, MenuInk::MUTED);
@@ -647,6 +731,7 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                     .spawn((
                         Button,
                         Node {
+                            display: Display::None,
                             min_width: Val::Px(180.0),
                             min_height: Val::Px(SMALL_KEY_HEIGHT),
                             padding: UiRect::horizontal(Val::Px(10.0)),
@@ -657,6 +742,7 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         Chassis::well(),
                         ViewerUiButton::SourceFieldEdit(field_index),
                         TextEntryBox(TextEntryTarget::SourceField),
+                        ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Well),
                     ))
                     .with_child((
                         Text::default(),
@@ -670,35 +756,27 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                             column_gap: Val::Px(4.0),
                             ..default()
                         },
-                        ViewerUiPanel::SourceFieldSteps(field_index),
+                        ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Steps),
                     ))
                     .with_children(|steppers| {
-                        for (step, label) in [(Step::Lower, "−"), (Step::Higher, "+")] {
-                            spawn_small_key_content(
+                        for (step, label) in [(Step::Lower, "\u{2212}"), (Step::Higher, "+")] {
+                            spawn_small_key(
                                 steppers,
                                 ViewerUiButton::SourceFieldStep(field_index, step),
-                                Children::spawn((
-                                    Spawn((
-                                        chevron(step),
-                                        HudKeyLabel,
-                                        SourceStepGlyph {
-                                            index: field_index,
-                                            choice: true,
-                                        },
-                                    )),
-                                    Spawn((
-                                        Text::new(label),
-                                        Node::default(),
-                                        HudKeyLabel,
-                                        SourceStepGlyph {
-                                            index: field_index,
-                                            choice: false,
-                                        },
-                                    )),
-                                )),
+                                label,
                             );
                         }
                     });
+                spawn_choice_parts(
+                    controls,
+                    &ChoiceKeys {
+                        pick: &|key| ViewerUiButton::SourceFieldPick(field_index, key),
+                        open: ViewerUiButton::SourceFieldOpen(field_index),
+                        part: &|part| ViewerUiPanel::SourceFieldPart(field_index, part),
+                        option_text: &|key| ViewerUiText::SourceFieldOption(field_index, key),
+                        choice_text: ViewerUiText::SourceFieldChoice(field_index),
+                    },
+                );
             });
         });
 }
@@ -709,11 +787,46 @@ pub(crate) fn handle_source_press(
     start_menu: &mut StartMenuState,
     form: &mut SourcesForm,
     text_entry: &mut TextEntry,
+    combo: &mut MenuCombobox,
 ) {
     match *button {
         ViewerUiButton::SourceRemove(index) => start_menu.remove_source(index),
         ViewerUiButton::SourceMoveUp(index) => start_menu.move_source_up(index),
-        ViewerUiButton::SourceTypeStep(step) => form.step_type(step),
+        ViewerUiButton::SourceTypePick(index) => form.pick_type(index),
+        ViewerUiButton::SourceTypeOpen => {
+            if form.type_form() == ChoiceForm::Combobox && !form.validating() {
+                text_entry.cancel();
+                let selected = form.selected_plugin().unwrap_or_default().to_owned();
+                combo.toggle(
+                    ComboOwner::SourceType,
+                    "Source type",
+                    form.type_options(),
+                    selected,
+                );
+            }
+        }
+        ViewerUiButton::SourceFieldPick(index, key) => form.press_field_choice(index, key),
+        ViewerUiButton::SourceFieldOpen(index) => {
+            if let Some((title, options, current)) = form.field_choices(index) {
+                text_entry.cancel();
+                combo.toggle(ComboOwner::SourceField(index), title, options, current);
+            }
+        }
+        ViewerUiButton::MenuComboOption(row) => {
+            if !matches!(
+                combo.owner(),
+                Some(ComboOwner::SourceType | ComboOwner::SourceField(_))
+            ) {
+                return;
+            }
+            match combo.pick(row) {
+                Some((ComboOwner::SourceType, value)) => form.pick_type_value(&value),
+                Some((ComboOwner::SourceField(index), value)) => {
+                    form.pick_field_value(index, value);
+                }
+                _ => {}
+            }
+        }
         ViewerUiButton::SourceFieldStep(index, step) => {
             let is_text = form
                 .visible_fields()
@@ -751,7 +864,6 @@ pub fn apply_source_typing(
     text_entry: Res<TextEntry>,
     mut form: ResMut<SourcesForm>,
     mut start_menu: ResMut<StartMenuState>,
-    mut glyphs: Query<(&SourceStepGlyph, &mut Node)>,
 ) {
     if let (Some(index), Some(typed)) = (
         form.editing_field,
@@ -759,16 +871,6 @@ pub fn apply_source_typing(
     ) {
         if form.typing_preview(index).as_deref() != Some(typed) {
             form.set_text_field(index, typed.to_owned());
-        }
-    }
-    let visible = form.visible_fields();
-    for (glyph, mut node) in &mut glyphs {
-        let choice = visible
-            .get(glyph.index)
-            .is_some_and(|field| matches!(field.kind, FieldKind::Choice(_)));
-        let display = display_if(choice == glyph.choice);
-        if node.display != display {
-            node.display = display;
         }
     }
     for entry in form.take_accepted() {
@@ -811,6 +913,30 @@ pub(crate) fn source_form_text(
             .map(|entry| describe_source(entry, form.schema_of(&entry.plugin_id)))
             .unwrap_or_default(),
         ViewerUiText::SourceTypeLabel => form.type_label(),
+        ViewerUiText::SourceTypeOption(index) => form
+            .schemas
+            .get(index)
+            .map(|schema| crate::truncate_ui_label(&schema.label, VALUE_CHARS))
+            .unwrap_or_default(),
+        ViewerUiText::SourceFieldChoice(index) => {
+            let visible = form.visible_fields();
+            match visible.get(index) {
+                Some(field) => match field_form(field) {
+                    FieldForm::Choice(ChoiceForm::Checkbox { .. }) => choice_option_label(field, 0),
+                    FieldForm::Choice(ChoiceForm::Combobox) => crate::truncate_ui_label(
+                        &field_text(field, &form.effective(field)),
+                        CHOICE_CHARS,
+                    ),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            }
+        }
+        ViewerUiText::SourceFieldOption(index, key) => form
+            .visible_fields()
+            .get(index)
+            .map(|field| crate::truncate_ui_label(&choice_option_label(field, key), VALUE_CHARS))
+            .unwrap_or_default(),
         ViewerUiText::SourceTypeDetail => form.type_detail(),
         ViewerUiText::SourceFormStatus => form.status_line(),
         ViewerUiText::SourceFieldLabel(index) => form
@@ -831,6 +957,9 @@ pub(crate) fn source_form_text(
                             VALUE_CHARS,
                         ),
                     }
+                }
+                Some(field) if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) => {
+                    NO_OPTIONS.to_owned()
                 }
                 Some(field) => {
                     let text = field_text(field, &form.effective(field));
@@ -856,36 +985,59 @@ pub(crate) fn source_form_panel_display(
     match panel {
         ViewerUiPanel::SourceRow(index) => Some(display_if(index < start_menu.sources.len())),
         ViewerUiPanel::SourceField(index) => Some(display_if(index < form.field_count())),
-        ViewerUiPanel::SourceFieldSteps(index) => Some(display_if(
-            form.visible_fields()
-                .get(index)
-                .is_some_and(|field| field.kind != FieldKind::Text),
+        ViewerUiPanel::SourceTypePart(part) => {
+            Some(display_if(FieldForm::Choice(form.type_form()).shows(part)))
+        }
+        ViewerUiPanel::SourceFieldPart(index, part) => Some(display_if(
+            form.field_form_at(index)
+                .is_some_and(|field_form| field_form.shows(part)),
         )),
         _ => None,
     }
 }
 
-/// Whether a source key takes presses now.
-pub(crate) fn source_key_enabled(
+/// Whether a source key takes presses now, and whether it shows as
+/// selected.
+pub(crate) fn source_key_state(
     button: &ViewerUiButton,
     start_menu: &StartMenuState,
     form: &SourcesForm,
-) -> Option<bool> {
+) -> Option<KeyState> {
+    let field = |index: usize| form.visible_fields().get(index).cloned();
     Some(match *button {
         ViewerUiButton::SourceRemove(_) | ViewerUiButton::SourceMoveUp(_) => {
-            !start_menu.picking_folder
+            KeyState::enabled(!start_menu.picking_folder)
         }
-        ViewerUiButton::SourceTypeStep(_) => form.schemas.len() > 1 && !form.validating(),
-        ViewerUiButton::SourceFieldStep(index, _) => form
-            .visible_fields()
-            .get(index)
-            .is_some_and(|field| field.kind != FieldKind::Text && !field.disabled),
-        ViewerUiButton::SourceFieldEdit(index) => form
-            .visible_fields()
-            .get(index)
-            .is_some_and(|field| !field.disabled),
+        ViewerUiButton::SourceTypePick(index) => match form.type_form() {
+            // A single type is required: shown checked, taking no press.
+            ChoiceForm::Checkbox { .. } => KeyState {
+                enabled: false,
+                active: true,
+            },
+            _ => KeyState {
+                enabled: index < form.schemas.len() && !form.validating(),
+                active: index == form.selected,
+            },
+        },
+        ViewerUiButton::SourceTypeOpen => {
+            KeyState::enabled(form.type_form() == ChoiceForm::Combobox && !form.validating())
+        }
+        ViewerUiButton::SourceFieldStep(index, _) => KeyState::enabled(
+            field(index)
+                .is_some_and(|field| field_form(&field) == FieldForm::Number && !field.disabled),
+        ),
+        ViewerUiButton::SourceFieldPick(index, key) => match field(index) {
+            Some(field) => KeyState {
+                enabled: choice_key_enabled(&field, key),
+                active: choice_active(&field, &form.effective(&field), key),
+            },
+            None => KeyState::enabled(false),
+        },
+        ViewerUiButton::SourceFieldOpen(index) | ViewerUiButton::SourceFieldEdit(index) => {
+            KeyState::enabled(field(index).is_some_and(|field| !field.disabled))
+        }
         ViewerUiButton::SourceAdd => {
-            form.connected && !form.schemas.is_empty() && !form.validating()
+            KeyState::enabled(form.connected && !form.schemas.is_empty() && !form.validating())
         }
         _ => return None,
     })
@@ -973,8 +1125,57 @@ mod tests {
             .collect()
     }
 
+    fn choice_widget(id: &str, label: &str, value: &str, count: usize) -> ControlWidget {
+        let options: Vec<_> = (0..count)
+            .map(|index| serde_json::json!({"value": format!("v{index}"), "label": format!("Option {index}")}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "kind": "select", "id": id, "label": label, "value": value, "options": options
+        }))
+        .expect("select widget")
+    }
+
+    fn schema_named(plugin_id: &str, label: &str) -> SourceSchema {
+        SourceSchema {
+            plugin_id: plugin_id.to_owned(),
+            label: label.to_owned(),
+            ..url_schema()
+        }
+    }
+
+    fn spawned_form() -> App {
+        let mut app = App::new();
+        app.add_systems(Startup, |mut commands: Commands| {
+            commands
+                .spawn(Node::default())
+                .with_children(spawn_source_form);
+        });
+        app.update();
+        app
+    }
+
+    /// The parts of the type picker the form shows.
+    fn type_parts(app: &mut App, form: &SourcesForm) -> Vec<FieldPart> {
+        let start = StartMenuState::default();
+        let world = app.world_mut();
+        let mut panels = world.query::<&ViewerUiPanel>();
+        let mut parts: Vec<_> = panels
+            .iter(world)
+            .filter_map(|&panel| match panel {
+                ViewerUiPanel::SourceTypePart(part)
+                    if source_form_panel_display(panel, &start, form) == Some(Display::Flex) =>
+                {
+                    Some(part)
+                }
+                _ => None,
+            })
+            .collect();
+        parts.dedup();
+        parts
+    }
+
     #[test]
-    fn numbered_url_form_renders_all_fields_and_uses_embedded_type_arrows() {
+    fn numbered_url_form_renders_all_fields_with_steppers_only_on_numbers() {
         let mut schema = url_schema();
         schema.description = "Collect images, videos, and streams from a web page, with options for paging and following links.".into();
         let description = schema.description.clone();
@@ -991,13 +1192,7 @@ mod tests {
         form.set_text_field(0, "example.com/*".into());
         assert_eq!(form.visible_fields().len(), 10);
 
-        let mut app = App::new();
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands
-                .spawn(Node::default())
-                .with_children(spawn_source_form);
-        });
-        app.update();
+        let mut app = spawned_form();
         let world = app.world_mut();
         let start = StartMenuState::default();
         let mut rows = world.query::<&ViewerUiPanel>();
@@ -1009,9 +1204,15 @@ mod tests {
             })
             .count();
         assert_eq!(visible, 10);
-        for (index, expected) in [(0, Display::None), (1, Display::Flex)] {
+        for (index, part, expected) in [
+            (0, FieldPart::Well, Display::Flex),
+            (0, FieldPart::Steps, Display::None),
+            (1, FieldPart::Well, Display::Flex),
+            (1, FieldPart::Steps, Display::Flex),
+            (1, FieldPart::Combo, Display::None),
+        ] {
             assert!(rows.iter(world).any(|&panel| {
-                matches!(panel, ViewerUiPanel::SourceFieldSteps(row) if row == index)
+                matches!(panel, ViewerUiPanel::SourceFieldPart(row, shown) if row == index && shown == part)
                     && source_form_panel_display(panel, &start, &form) == Some(expected)
             }));
         }
@@ -1024,22 +1225,190 @@ mod tests {
             ),
             Some(description)
         );
-
-        let mut buttons = world.query::<(&ViewerUiButton, &Children)>();
-        let icons: Vec<_> = buttons
-            .iter(world)
-            .filter_map(|(button, children)| {
-                let ViewerUiButton::SourceTypeStep(step) = button else {
-                    return None;
-                };
-                assert!(world.get::<HudKeyLabel>(children[0]).is_some());
-                let image = world.get::<ImageNode>(children[0]).unwrap();
-                Some((*step, image.image.clone()))
+        assert_eq!(
+            source_form_text(
+                ViewerUiText::SourceTypeLabel,
+                &start,
+                &form,
+                &TextEntry::default()
+            ),
+            Some("Web page".to_owned()),
+            "no counter after the type"
+        );
+        // No arrow keys step through choices any more.
+        let mut images = world.query::<&ImageNode>();
+        assert!(!images.iter(world).any(|image| {
+            image.image == crate::hud_style::HudIcon::ChevronLeft.handle()
+                || image.image == crate::hud_style::HudIcon::ChevronRight.handle()
+        }));
+        assert_eq!(type_parts(&mut app, &form), [FieldPart::Check]);
+        assert_eq!(
+            source_key_state(&ViewerUiButton::SourceTypePick(0), &start, &form),
+            Some(KeyState {
+                enabled: false,
+                active: true
             })
+        );
+    }
+
+    #[test]
+    fn the_type_picker_adapts_to_the_number_of_types() {
+        let mut app = spawned_form();
+        let start = StartMenuState::default();
+        let mut form = ready_form();
+
+        form.show_schemas(Vec::new());
+        assert_eq!(type_parts(&mut app, &form), [FieldPart::Well]);
+        assert_eq!(form.type_label(), "No source types");
+
+        form.show_schemas(vec![schema_named("a", "Alpha"), schema_named("b", "Beta")]);
+        assert_eq!(type_parts(&mut app, &form), [FieldPart::Segments]);
+        assert_eq!(
+            source_form_text(
+                ViewerUiText::SourceTypeOption(1),
+                &start,
+                &form,
+                &TextEntry::default()
+            ),
+            Some("Beta".to_owned())
+        );
+        let mut combo = MenuCombobox::default();
+        let mut entry = TextEntry::default();
+        let mut start_menu = StartMenuState::default();
+        handle_source_press(
+            &ViewerUiButton::SourceTypePick(1),
+            &mut start_menu,
+            &mut form,
+            &mut entry,
+            &mut combo,
+        );
+        assert_eq!(form.selected_plugin(), Some("b"));
+        assert_eq!(
+            source_key_state(&ViewerUiButton::SourceTypePick(1), &start, &form),
+            Some(KeyState {
+                enabled: true,
+                active: true
+            })
+        );
+
+        form.show_schemas(vec![
+            schema_named("a", "Alpha"),
+            schema_named("b", "Beta"),
+            schema_named("c", "Gamma"),
+        ]);
+        assert_eq!(type_parts(&mut app, &form), [FieldPart::Combo]);
+        handle_source_press(
+            &ViewerUiButton::SourceTypeOpen,
+            &mut start_menu,
+            &mut form,
+            &mut entry,
+            &mut combo,
+        );
+        assert_eq!(combo.owner(), Some(ComboOwner::SourceType));
+        assert_eq!(combo.options().len(), 3);
+        assert_eq!(combo.selected(), "b", "the open list holds the picked type");
+        let row = (0..3)
+            .find(|&row| {
+                combo
+                    .row_option(row)
+                    .is_some_and(|option| option.value == "c")
+            })
+            .unwrap();
+        handle_source_press(
+            &ViewerUiButton::MenuComboOption(row),
+            &mut start_menu,
+            &mut form,
+            &mut entry,
+            &mut combo,
+        );
+        assert_eq!(form.selected_plugin(), Some("c"));
+        assert!(!combo.is_open());
+    }
+
+    #[test]
+    fn choice_fields_pick_by_checkbox_segment_or_combobox() {
+        let mut schema = url_schema();
+        schema.widgets = vec![
+            choice_widget("none", "Nothing", "", 0),
+            choice_widget("one", "Optional", "", 1),
+            choice_widget("required", "Required", "v0", 1),
+            choice_widget("two", "Mode", "v0", 2),
+            choice_widget("many", "Shape", "v0", 5),
+        ];
+        schema.visible_when.clear();
+        let mut form = ready_form();
+        form.show_schemas(vec![schema]);
+        let start = StartMenuState::default();
+        let forms: Vec<_> = (0..5)
+            .map(|index| form.field_form_at(index).unwrap())
             .collect();
-        assert_eq!(icons.len(), 2);
-        assert!(icons.contains(&(Step::Lower, HudIcon::ChevronLeft.handle())));
-        assert!(icons.contains(&(Step::Higher, HudIcon::ChevronRight.handle())));
+        assert_eq!(
+            forms,
+            [
+                FieldForm::Choice(ChoiceForm::Unavailable),
+                FieldForm::Choice(ChoiceForm::Checkbox { clearable: true }),
+                FieldForm::Choice(ChoiceForm::Checkbox { clearable: false }),
+                FieldForm::Choice(ChoiceForm::Toggle),
+                FieldForm::Choice(ChoiceForm::Combobox),
+            ]
+        );
+        let text = |form: &SourcesForm, kind| {
+            source_form_text(kind, &start, form, &TextEntry::default()).unwrap()
+        };
+        assert_eq!(text(&form, ViewerUiText::SourceFieldValue(0)), "No options");
+        assert_eq!(text(&form, ViewerUiText::SourceFieldChoice(1)), "Option 0");
+
+        form.press_field_choice(1, 0);
+        assert_eq!(form.values()["one"].as_text(), "v0");
+        form.press_field_choice(1, 0);
+        assert_eq!(
+            form.values()["one"].as_text(),
+            "",
+            "a clearable box unchecks"
+        );
+        form.press_field_choice(2, 0);
+        assert_eq!(
+            form.values()["required"].as_text(),
+            "v0",
+            "a required one stays"
+        );
+        assert_eq!(
+            source_key_state(&ViewerUiButton::SourceFieldPick(2, 0), &start, &form),
+            Some(KeyState {
+                enabled: false,
+                active: true
+            })
+        );
+
+        form.press_field_choice(3, 1);
+        assert_eq!(form.values()["two"].as_text(), "v1");
+        assert_eq!(
+            text(&form, ViewerUiText::SourceFieldOption(3, 1)),
+            "Option 1"
+        );
+
+        let mut combo = MenuCombobox::default();
+        let mut entry = TextEntry::default();
+        let mut start_menu = StartMenuState::default();
+        handle_source_press(
+            &ViewerUiButton::SourceFieldOpen(4),
+            &mut start_menu,
+            &mut form,
+            &mut entry,
+            &mut combo,
+        );
+        assert_eq!(combo.owner(), Some(ComboOwner::SourceField(4)));
+        handle_source_press(
+            &ViewerUiButton::MenuComboOption(3),
+            &mut start_menu,
+            &mut form,
+            &mut entry,
+            &mut combo,
+        );
+        assert_eq!(form.values()["many"].as_text(), "v3");
+        assert_eq!(text(&form, ViewerUiText::SourceFieldChoice(4)), "Option 3");
+        form.pick_field_value(4, "not an option".to_owned());
+        assert_eq!(form.values()["many"].as_text(), "v3");
     }
 
     #[test]

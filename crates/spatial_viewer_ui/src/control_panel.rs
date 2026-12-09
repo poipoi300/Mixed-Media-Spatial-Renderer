@@ -32,6 +32,9 @@ use spatial_api::{
     PanelLayoutHint, WidgetAccent,
 };
 
+use crate::choice_control::{
+    combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, COMBO_VISIBLE_ROWS,
+};
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HudRightColumn, HUD_GAP, HUD_INSET,
     WHEEL_LINE_PIXELS,
@@ -44,13 +47,13 @@ use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, Viewer
 
 mod view;
 
+use crate::choice_control::{ComboRowLabel, ComboRowViewport, ComboSource};
 pub(crate) use view::spawn_control_panel_pill;
+use view::FitToOptions;
 pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
-use view::{DropdownOptionMarqueeText, DropdownOptionMarqueeViewport};
 
 /// Option rows the dropdown menu can show at once.
-pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = 9;
-const CONTROL_FILTER_MAX_CHARS: usize = 24;
+pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = COMBO_VISIBLE_ROWS;
 const CONTROL_TEXT_MAX_CHARS: usize = 64;
 /// Slice depth granularity and cap, in coordinate cells (multiples of the
 /// projection's coordinate spacing).
@@ -88,9 +91,14 @@ pub enum ControlAction {
     ToggleGroup,
     /// A client-side draft action executed without hitting the server.
     LocalAction,
-    /// A segment of a segmented widget: pick the option at this index in
+    /// A segment of a two-option choice: pick the option at this index in
     /// the current panel, which may have renamed it since the key spawned.
     SelectOption(usize),
+    /// The checkbox of a single-option choice: sets the option, or clears
+    /// the choice when it may be left empty.
+    ToggleChoice {
+        clearable: bool,
+    },
     /// Drop the unapplied edits of the submit scope named by the button's
     /// control id.
     DiscardScope,
@@ -125,8 +133,11 @@ pub enum ControlTextRole {
     MeterValue,
     /// A meter's segment labels.
     MeterLegend,
-    /// The label of a segmented widget's option, by index.
+    /// The label of a choice widget's option, by index.
     OptionLabel(usize),
+    /// Every option label of a choice, one per line, in a hidden text whose
+    /// width sizes the combobox.
+    OptionMeasure,
     /// A local action's key caption: its icon glyph or label.
     ActionCaption,
     /// A section's badge; the id is the section's.
@@ -237,8 +248,8 @@ pub struct ControlPanelState {
     values: ControlValues,
     pending_submit: Option<PendingSubmit>,
     focus: FocusOwner,
-    dropdown_start: usize,
-    filter: String,
+    /// The open dropdown's filter and scroll.
+    combo: ComboList,
     text_buffer: String,
     /// Slider being dragged, submitted when the drag ends rather than on
     /// every cursor sample, so one drag is one request.
@@ -278,8 +289,7 @@ impl ControlPanelState {
             values: ControlValues::new(),
             pending_submit: None,
             focus: FocusOwner::None,
-            dropdown_start: 0,
-            filter: String::new(),
+            combo: ComboList::default(),
             text_buffer: String::new(),
             dragging_slider: None,
             collapsed_groups: HashSet::new(),
@@ -823,9 +833,13 @@ impl ControlPanelState {
 
     pub fn clear_focus(&mut self) {
         self.focus = FocusOwner::None;
-        self.filter.clear();
+        self.combo.reset();
         self.text_buffer.clear();
-        self.dropdown_start = 0;
+    }
+
+    /// The open dropdown's filter and scroll.
+    pub(crate) fn combo_list(&self) -> &ComboList {
+        &self.combo
     }
 
     pub fn dropdown_active(&self) -> bool {
@@ -1006,12 +1020,7 @@ impl ControlPanelState {
 
     pub(crate) fn push_filter_char(&mut self, character: char) {
         match &self.focus {
-            FocusOwner::Dropdown(_) => {
-                if self.filter.chars().count() < CONTROL_FILTER_MAX_CHARS {
-                    self.filter.push(character);
-                    self.dropdown_start = 0;
-                }
-            }
+            FocusOwner::Dropdown(_) => self.combo.push_char(character),
             FocusOwner::TextField(_) => {
                 if self.text_buffer.chars().count() < CONTROL_TEXT_MAX_CHARS {
                     self.text_buffer.push(character);
@@ -1023,10 +1032,7 @@ impl ControlPanelState {
 
     pub(crate) fn pop_filter_char(&mut self) {
         match &self.focus {
-            FocusOwner::Dropdown(_) => {
-                self.filter.pop();
-                self.dropdown_start = 0;
-            }
+            FocusOwner::Dropdown(_) => self.combo.pop_char(),
             FocusOwner::TextField(_) => {
                 self.text_buffer.pop();
             }
@@ -1035,44 +1041,29 @@ impl ControlPanelState {
     }
 
     pub(crate) fn scroll_dropdown(&mut self, rows: i32) {
-        if rows < 0 {
-            self.dropdown_start = self
-                .dropdown_start
-                .saturating_sub(rows.unsigned_abs() as usize);
-        } else {
-            self.dropdown_start =
-                (self.dropdown_start + rows as usize).min(self.maximum_dropdown_start());
+        let mut combo = std::mem::take(&mut self.combo);
+        combo.scroll(rows, self.open_options());
+        self.combo = combo;
+    }
+
+    /// Every option of the open select or segmented dropdown.
+    fn open_options(&self) -> &[spatial_api::ControlOption] {
+        match self.open_dropdown_id().and_then(|id| self.panel.find(id)) {
+            Some(
+                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
+            ) => options,
+            _ => &[],
         }
     }
 
     /// Options of the open select or segmented dropdown, narrowed by the live filter.
+    #[cfg(test)]
     fn filtered_options(&self) -> Vec<&spatial_api::ControlOption> {
-        let options = match self.open_dropdown_id().and_then(|id| self.panel.find(id)) {
-            Some(
-                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
-            ) => options,
-            _ => return Vec::new(),
-        };
-        if self.filter.is_empty() {
-            return options.iter().collect();
-        }
-        let needle = self.filter.to_lowercase();
-        options
-            .iter()
-            .filter(|option| {
-                option.label.to_lowercase().contains(&needle)
-                    || option.value.to_lowercase().contains(&needle)
-            })
-            .collect()
+        self.combo.filtered(self.open_options())
     }
 
     pub(crate) fn dropdown_option(&self, row_index: usize) -> Option<&spatial_api::ControlOption> {
-        if row_index >= CONTROL_DROPDOWN_VISIBLE_OPTIONS {
-            return None;
-        }
-        self.filtered_options()
-            .get(self.dropdown_start + row_index)
-            .copied()
+        self.combo.row(self.open_options(), row_index)
     }
 
     pub(crate) fn select_dropdown_option(&mut self, row_index: usize) {
@@ -1094,35 +1085,9 @@ impl ControlPanelState {
             .open_dropdown_id()
             .and_then(|id| self.values.get(id))
             .map(ControlValue::as_text);
-        let position = selected
-            .and_then(|selected| {
-                self.filtered_options()
-                    .iter()
-                    .position(|option| option.value == selected)
-            })
-            .unwrap_or(0);
-        self.dropdown_start = position.saturating_sub(CONTROL_DROPDOWN_VISIBLE_OPTIONS / 2);
-        self.clamp_dropdown_start();
-    }
-
-    fn clamp_dropdown_start(&mut self) {
-        self.dropdown_start = self.dropdown_start.min(self.maximum_dropdown_start());
-    }
-
-    fn maximum_dropdown_start(&self) -> usize {
-        self.filtered_options()
-            .len()
-            .saturating_sub(CONTROL_DROPDOWN_VISIBLE_OPTIONS)
-    }
-
-    fn dropdown_range_label(&self) -> String {
-        let filtered = self.filtered_options().len();
-        if filtered == 0 {
-            return "0 of 0".to_owned();
-        }
-        let first = self.dropdown_start + 1;
-        let last = (self.dropdown_start + CONTROL_DROPDOWN_VISIBLE_OPTIONS).min(filtered);
-        format!("{first}-{last} of {filtered}")
+        let mut combo = std::mem::take(&mut self.combo);
+        combo.center_on(self.open_options(), selected.as_deref());
+        self.combo = combo;
     }
 
     /// Text shown on a widget's value button.
@@ -1134,8 +1099,8 @@ impl ControlPanelState {
             return String::new();
         };
         match self.panel.find(control_id) {
-            // A select or segmented control shows the option's label, not the
-            // raw value a server keys it by.
+            // A choice shows the option's label, not the raw value a server
+            // keys it by.
             Some(
                 ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
             ) => {
@@ -1181,10 +1146,10 @@ fn find_ancestors(widgets: &[ControlWidget], control_id: &str, path: &mut Vec<St
                 }
                 path.pop();
             }
-            ControlWidget::Row { children, .. } | ControlWidget::Grid { children, .. } => {
-                if find_ancestors(children, control_id, path) {
-                    return true;
-                }
+            ControlWidget::Row { children, .. } | ControlWidget::Grid { children, .. }
+                if find_ancestors(children, control_id, path) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -1253,17 +1218,7 @@ pub(crate) fn control_dropdown_title(state: &ControlPanelState) -> String {
         .find(control_id)
         .map(|widget| widget.label().to_owned())
         .unwrap_or_else(|| control_id.to_owned());
-    let filter_line = if state.filter.is_empty() {
-        "type to filter, scroll to browse".to_owned()
-    } else {
-        format!("filter: {}_", state.filter)
-    };
-    format!(
-        "{}  {}\n{}",
-        truncate_ui_label(&label, 14),
-        state.dropdown_range_label(),
-        filter_line
-    )
+    state.combo.title(&label, state.open_options())
 }
 
 pub(crate) fn control_dropdown_option_label(state: &ControlPanelState, row_index: usize) -> String {
@@ -1271,24 +1226,6 @@ pub(crate) fn control_dropdown_option_label(state: &ControlPanelState, row_index
         return String::new();
     };
     option.label.clone()
-}
-
-pub(crate) fn control_dropdown_option_detail(
-    state: &ControlPanelState,
-    row_index: usize,
-) -> String {
-    state
-        .dropdown_option(row_index)
-        .and_then(|option| option.detail.as_deref())
-        .unwrap_or_default()
-        .to_owned()
-}
-
-pub(crate) fn dropdown_has_details(state: &ControlPanelState) -> bool {
-    state
-        .filtered_options()
-        .iter()
-        .any(|option| option.detail.as_deref().is_some_and(|d| !d.is_empty()))
 }
 
 /// Horizontal marquee offset (logical pixels to shift left) for an overflowing
@@ -1326,8 +1263,8 @@ pub(crate) fn animate_dropdown_option_marquee(
     state: Option<Res<ControlPanelState>>,
     time: Option<Res<Time>>,
     mut clock: Local<DropdownMarqueeClock>,
-    viewports: Query<(&DropdownOptionMarqueeViewport, &ComputedNode)>,
-    mut texts: Query<(&DropdownOptionMarqueeText, &ComputedNode, &mut UiTransform)>,
+    viewports: Query<(&ComboRowViewport, &ComputedNode)>,
+    mut texts: Query<(&ComboRowLabel, &ComputedNode, &mut UiTransform)>,
 ) {
     let active = state
         .as_deref()
@@ -1346,12 +1283,12 @@ pub(crate) fn animate_dropdown_option_marquee(
     };
     let open_id = state.open_dropdown_id().map(str::to_owned);
     if clock.open_id != open_id
-        || clock.filter != state.filter
-        || clock.start != state.dropdown_start
+        || clock.filter != state.combo.filter()
+        || clock.start != state.combo.start()
     {
         clock.open_id = open_id;
-        clock.filter.clone_from(&state.filter);
-        clock.start = state.dropdown_start;
+        state.combo.filter().clone_into(&mut clock.filter);
+        clock.start = state.combo.start();
         clock.elapsed = 0.0;
     } else if let Some(time) = time.as_deref() {
         clock.elapsed += time.delta_secs();
@@ -1359,12 +1296,16 @@ pub(crate) fn animate_dropdown_option_marquee(
 
     let mut viewport_widths = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
     for (viewport, computed) in &viewports {
-        if viewport.0 < viewport_widths.len() {
-            viewport_widths[viewport.0] = computed.size().x * computed.inverse_scale_factor();
+        let row = viewport.0;
+        if row.source == ComboSource::Control && row.row < viewport_widths.len() {
+            viewport_widths[row.row] = computed.size().x * computed.inverse_scale_factor();
         }
     }
     for (text, computed, mut transform) in &mut texts {
-        let Some(&view_width) = viewport_widths.get(text.0) else {
+        if text.0.source != ComboSource::Control {
+            continue;
+        }
+        let Some(&view_width) = viewport_widths.get(text.0.row) else {
             continue;
         };
         let text_width = computed.size().x * computed.inverse_scale_factor();
@@ -1402,8 +1343,12 @@ pub(crate) fn control_widget_label(state: &ControlPanelState, control_id: &str) 
     )
 }
 
+/// Longest value a widget's key shows before it is cut short; a combobox
+/// key also sizes itself to its widest option, so this is a backstop.
+const CONTROL_VALUE_MAX_CHARS: usize = 48;
+
 pub(crate) fn control_widget_value(state: &ControlPanelState, control_id: &str) -> String {
-    truncate_ui_label(&state.display_value(control_id), 24)
+    truncate_ui_label(&state.display_value(control_id), CONTROL_VALUE_MAX_CHARS)
 }
 
 pub(crate) fn control_widget_detail(state: &ControlPanelState, control_id: &str) -> String {
@@ -1508,10 +1453,18 @@ pub(crate) fn control_widget_text(
             _ => String::new(),
         },
         ControlTextRole::OptionLabel(index) => match widget() {
-            Some(ControlWidget::Segmented { options, .. }) => options
+            Some(
+                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
+            ) => options
                 .get(index)
-                .map(|option| truncate_ui_label(&option.label, 16))
+                .map(|option| truncate_ui_label(&option.label, 24))
                 .unwrap_or_default(),
+            _ => String::new(),
+        },
+        ControlTextRole::OptionMeasure => match widget() {
+            Some(
+                ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. },
+            ) => crate::choice_control::measure_text(options),
             _ => String::new(),
         },
         ControlTextRole::ActionCaption => match widget() {
@@ -1642,14 +1595,25 @@ pub fn handle_control_buttons(
             }
             ControlAction::LocalAction => state.apply_local_action(&control_id),
             ControlAction::SelectOption(index) => {
-                let value = match state.panel().find(&control_id) {
-                    Some(ControlWidget::Segmented { options, .. }) => {
-                        options.get(*index).map(|option| option.value.clone())
-                    }
-                    _ => None,
-                };
+                let value = choice_options(state.panel(), &control_id)
+                    .get(*index)
+                    .map(|option| option.value.clone());
                 if let Some(value) = value {
                     state.set_value(&control_id, ControlValue::Text(value));
+                }
+            }
+            ControlAction::ToggleChoice { clearable } => {
+                let Some(option) = choice_options(state.panel(), &control_id).first() else {
+                    continue;
+                };
+                let value = option.value.clone();
+                let checked = state
+                    .value(&control_id)
+                    .is_some_and(|current| current.as_text() == value);
+                if !checked {
+                    state.set_value(&control_id, ControlValue::Text(value));
+                } else if *clearable {
+                    state.set_value(&control_id, ControlValue::Text(String::new()));
                 }
             }
             ControlAction::DiscardScope => state.discard_scope(Some(&control_id)),
@@ -1791,9 +1755,6 @@ pub fn update_control_text(
             ViewerUiText::ControlDropdownOption(row_index) => {
                 control_dropdown_option_label(&state, *row_index)
             }
-            ViewerUiText::ControlDropdownOptionDetail(row_index) => {
-                control_dropdown_option_detail(&state, *row_index)
-            }
             _ => continue,
         };
         set_text(&mut text, value);
@@ -1823,10 +1784,19 @@ pub fn update_control_text(
     }
 }
 
-/// A node's laid-out rectangle in logical pixels.
-fn logical_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
-    let scale = node.inverse_scale_factor();
-    Rect::from_center_size(transform.translation * scale, node.size() * scale)
+use crate::choice_control::logical_rect;
+
+/// The options of a select or segmented widget, or none.
+pub(crate) fn choice_options<'a>(
+    panel: &'a ControlPanel,
+    control_id: &str,
+) -> &'a [spatial_api::ControlOption] {
+    match panel.find(control_id) {
+        Some(ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. }) => {
+            options
+        }
+        _ => &[],
+    }
 }
 
 /// Assign `value` only when it differs, so an unchanged node is not marked
@@ -1846,11 +1816,9 @@ fn panel_is_wide(panel: &ControlPanel) -> bool {
             .any(|widget| matches!(widget, ControlWidget::Sections { .. }))
 }
 
-/// Index of the selected option of a segmented widget.
+/// Index of the selected option of a select or segmented widget.
 fn selected_option(state: &ControlPanelState, control_id: &str) -> Option<usize> {
-    let Some(ControlWidget::Segmented { options, .. }) = state.panel.find(control_id) else {
-        return None;
-    };
+    let options = choice_options(&state.panel, control_id);
     let value = state.values.get(control_id).map(ControlValue::as_text)?;
     options.iter().position(|option| option.value == value)
 }
@@ -1876,14 +1844,27 @@ type WidgetPanelQuery<'w, 's> = Query<
         Option<&'static mut HudSegmented>,
     ),
 >;
+/// Widget buttons that are neither shell panels nor widget panels: the
+/// select keys a dropdown anchors to and sizes.
 type AnchorQuery<'w, 's> = Query<
     'w,
     's,
     (
         &'static ControlWidgetButton,
+        &'static mut Node,
         &'static ComputedNode,
         &'static UiGlobalTransform,
+        Has<FitToOptions>,
+        Option<&'static ChildOf>,
     ),
+    (Without<ControlWidgetPanel>, Without<ViewerUiPanel>),
+>;
+/// The hidden texts holding each choice's option labels.
+type MeasureQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ControlWidgetText, &'static ComputedNode),
+    With<crate::choice_control::OptionMeasure>,
 >;
 type FillQuery<'w, 's> = Query<
     'w,
@@ -1950,6 +1931,11 @@ pub struct PanelFit<'w, 's> {
 }
 
 impl PanelFit<'_, '_> {
+    /// The window's size in logical pixels.
+    fn window_size(&self) -> Option<Vec2> {
+        Some(self.windows.single().ok()?.resolution.size())
+    }
+
     /// The room a panel at `pill` has, once the window is known.
     fn room(&self, pill: Rect, trailing: f32) -> Option<PanelRoom> {
         let window = self.windows.single().ok()?.resolution.size();
@@ -1993,12 +1979,15 @@ impl PanelFit<'_, '_> {
 
 /// Shows, hides and sizes the panel's parts, and brings displays and
 /// segmented tracks in step with the panel state.
+#[allow(clippy::too_many_arguments)]
 pub fn update_control_panels(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
     mut shell_panels: ShellPanelQuery,
     mut widget_panels: WidgetPanelQuery,
-    anchors: AnchorQuery,
+    mut anchors: AnchorQuery,
+    measures: MeasureQuery,
+    containers: Query<&ComputedNode>,
     mut fills: FillQuery,
     mut fit: PanelFit,
 ) {
@@ -2022,11 +2011,19 @@ pub fn update_control_panels(
             .find(|(button, ..)| {
                 button.control_id == open && button.action == ControlAction::ToggleDropdown
             })
-            .map(|(_, node, transform)| logical_rect(node, transform))
+            .map(|(_, _, node, transform, ..)| logical_rect(node, transform))
     });
-    let show_dropdown_details =
-        state.pill_expanded && state.dropdown_active() && dropdown_has_details(&state);
-    for (mut node, panel, ..) in &mut shell_panels {
+    // The widest option label of each choice, from its hidden measure.
+    let widest = |control_id: &str| {
+        measures
+            .iter()
+            .find(|(text, _)| text.control_id == control_id)
+            .map(|(_, node)| node.size().x * node.inverse_scale_factor())
+            .filter(|width| *width > 0.0)
+    };
+    let bounds = fit.window_size().map(combo_bounds);
+    let dropdown_open = state.pill_expanded && state.dropdown_active();
+    for (mut node, panel, computed, _) in &mut shell_panels {
         match panel {
             ViewerUiPanel::ControlPanelPill => {
                 let wanted = if !state.pill_expanded {
@@ -2054,19 +2051,20 @@ pub fn update_control_panels(
                 set_if_differs(&mut node.display, display_if(state.error().is_some()));
             }
             ViewerUiPanel::ControlDropdown => {
-                let open = state.pill_expanded && state.dropdown_active();
-                set_if_differs(&mut node.display, display_if(open));
-                // Float under the control that opened it.
-                if let (true, Some(pill), Some(anchor)) = (open, pill_rect, anchor_rect) {
-                    set_if_differs(&mut node.left, Val::Px(anchor.min.x - pill.min.x));
-                    set_if_differs(
-                        &mut node.top,
-                        Val::Px(anchor.max.y - pill.min.y + view::DROPDOWN_GAP),
-                    );
-                    set_if_differs(
-                        &mut node.width,
-                        Val::Px(anchor.width().max(view::DROPDOWN_MIN_WIDTH)),
-                    );
+                set_if_differs(&mut node.display, display_if(dropdown_open));
+                // Float under the control that opened it, as wide as its
+                // widest option and inside the HUD frame above the dock.
+                if let (true, Some(pill), Some(anchor), Some(bounds)) =
+                    (dropdown_open, pill_rect, anchor_rect, bounds)
+                {
+                    let widest = state.open_dropdown_id().and_then(widest).unwrap_or(0.0);
+                    let width = popup_width(anchor.width(), widest, bounds.width());
+                    let height = computed.size().y * computed.inverse_scale_factor();
+                    let rect = popup_rect(anchor, Vec2::new(width, height), bounds);
+                    set_if_differs(&mut node.left, Val::Px(rect.min.x - pill.min.x));
+                    set_if_differs(&mut node.top, Val::Px(rect.min.y - pill.min.y));
+                    set_if_differs(&mut node.width, Val::Px(rect.width()));
+                    set_if_differs(&mut node.max_height, Val::Px(bounds.height()));
                 }
             }
             ViewerUiPanel::ControlDropdownOption(row_index) => {
@@ -2079,12 +2077,11 @@ pub fn update_control_panels(
                     ),
                 );
             }
-            ViewerUiPanel::ControlDropdownOptionDetail(row_index) => {
-                let has_detail = show_dropdown_details
+            ViewerUiPanel::ControlDropdownOptionInfo(row_index) => {
+                let has_detail = dropdown_open
                     && state
                         .dropdown_option(*row_index)
-                        .and_then(|option| option.detail.as_deref())
-                        .is_some_and(|detail| !detail.is_empty());
+                        .is_some_and(crate::choice_control::has_detail);
                 set_if_differs(&mut node.display, display_if(has_detail));
             }
             _ => {}
@@ -2145,6 +2142,22 @@ pub fn update_control_panels(
             }
         }
     }
+    // A compact select key grows to its widest option, within its row.
+    for (button, mut node, _, _, fits, parent) in &mut anchors {
+        if !fits || button.action != ControlAction::ToggleDropdown {
+            continue;
+        }
+        let Some(widest) = widest(&button.control_id) else {
+            continue;
+        };
+        let container = parent
+            .and_then(|parent| containers.get(parent.parent()).ok())
+            .map_or(f32::MAX, |node| node.size().x * node.inverse_scale_factor());
+        set_if_differs(
+            &mut node.min_width,
+            Val::Px(trigger_min_width(widest, container)),
+        );
+    }
     // The dropdown owns the wheel while it is open.
     fit.scroll(state.pill_expanded && !state.dropdown_active());
     if let Some(theme) = theme {
@@ -2177,7 +2190,6 @@ pub fn update_control_button_colors(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
     mut shell_keys: Query<(&ViewerUiButton, &mut HudKey), Without<ControlWidgetButton>>,
-    mut dropdown_details: Query<(&ViewerUiText, &mut PanelInk)>,
     mut widget_keys: WidgetKeyQuery,
 ) {
     let selected_value = state.open_dropdown_id().and_then(|id| state.values.get(id));
@@ -2191,18 +2203,6 @@ pub fn update_control_button_colors(
         if let ViewerUiButton::SelectControlDropdownOption(row_index) = button {
             let next = key.with_selected(is_row_selected(*row_index));
             key.set_if_neq(next);
-        }
-    }
-    for (text_kind, mut ink) in &mut dropdown_details {
-        if let ViewerUiText::ControlDropdownOptionDetail(row_index) = text_kind {
-            let tone = if is_row_selected(*row_index) {
-                view::PanelTone::Primary
-            } else {
-                view::PanelTone::Secondary
-            };
-            if ink.tone != tone {
-                ink.tone = tone;
-            }
         }
     }
     for (button, key, toggle, outline) in &mut widget_keys {
@@ -2220,10 +2220,25 @@ pub fn update_control_button_colors(
             key.set_if_neq(next);
         }
         if let Some(mut toggle) = toggle {
-            let next = HudToggle {
-                on: state.value(id).is_some_and(ControlValue::as_bool),
-                disabled,
-                ..*toggle
+            let next = match button.action {
+                // A single option's checkbox shows whether it is picked; a
+                // required one cannot be cleared, so it shows disabled.
+                ControlAction::ToggleChoice { clearable } => HudToggle {
+                    on: choice_options(&state.panel, id)
+                        .first()
+                        .is_some_and(|option| {
+                            state
+                                .value(id)
+                                .is_some_and(|value| value.as_text() == option.value)
+                        }),
+                    disabled: disabled || !clearable,
+                    ..*toggle
+                },
+                _ => HudToggle {
+                    on: state.value(id).is_some_and(ControlValue::as_bool),
+                    disabled,
+                    ..*toggle
+                },
             };
             toggle.set_if_neq(next);
         }
@@ -2512,9 +2527,15 @@ mod tests {
         assert_eq!(state.filtered_options().len(), 3);
 
         state.scroll_dropdown(100);
-        assert_eq!(state.dropdown_start, state.maximum_dropdown_start());
+        assert_eq!(
+            state.combo_list().start(),
+            state
+                .filtered_options()
+                .len()
+                .saturating_sub(CONTROL_DROPDOWN_VISIBLE_OPTIONS)
+        );
         state.scroll_dropdown(-100);
-        assert_eq!(state.dropdown_start, 0);
+        assert_eq!(state.combo_list().start(), 0);
 
         state.select_dropdown_option(1);
         assert_eq!(
@@ -4068,7 +4089,7 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_options_split_label_and_detail_without_selected_suffix() {
+    fn dropdown_rows_show_the_full_label_and_mark_described_options() {
         let mut state = ControlPanelState::default();
         let options = vec![
             ControlOption {
@@ -4129,9 +4150,13 @@ mod tests {
             "selected suffix must not appear: {label}"
         );
         assert!(!label.contains("14 coords"));
-        assert_eq!(control_dropdown_option_detail(&state, 0), "14 coords");
-        assert_eq!(control_dropdown_option_detail(&state, 1), "");
-        assert!(dropdown_has_details(&state));
+        // The description moves to the row's tooltip; the row only marks it.
+        assert!(crate::choice_control::has_detail(
+            state.dropdown_option(0).unwrap()
+        ));
+        assert!(!crate::choice_control::has_detail(
+            state.dropdown_option(1).unwrap()
+        ));
     }
 
     #[test]
@@ -4160,11 +4185,24 @@ mod tests {
                 id: id.to_owned(),
                 label: id.to_uppercase(),
                 value: "v".to_owned(),
-                options: vec![ControlOption {
-                    value: "v".to_owned(),
-                    label: selected_label.to_owned(),
-                    detail: Some("14 coords".to_owned()),
-                }],
+                // Three options, so each header is a combobox.
+                options: vec![
+                    ControlOption {
+                        value: "v".to_owned(),
+                        label: selected_label.to_owned(),
+                        detail: Some("14 coords".to_owned()),
+                    },
+                    ControlOption {
+                        value: "w".to_owned(),
+                        label: "Other".to_owned(),
+                        detail: None,
+                    },
+                    ControlOption {
+                        value: "none".to_owned(),
+                        label: "None".to_owned(),
+                        detail: None,
+                    },
+                ],
                 submits: true,
                 detail: None,
                 placeholder: None,
@@ -4232,36 +4270,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dropdown_long_option_details_do_not_squeeze_option_names() {
-        let shape_options = vec![
-            ControlOption {
-                value: "sphere".to_owned(),
-                label: "Sphere".to_owned(),
-                detail: Some("Fibonacci lattice, shell or solid".to_owned()),
-            },
-            ControlOption {
-                value: "cube".to_owned(),
-                label: "Cube".to_owned(),
-                detail: Some("cubic lattice, faces or solid".to_owned()),
-            },
-            ControlOption {
-                value: "ring".to_owned(),
-                label: "Ring".to_owned(),
-                detail: Some("single flat circle".to_owned()),
-            },
-            ControlOption {
-                value: "spiral".to_owned(),
-                label: "Spiral".to_owned(),
-                detail: Some("rising helix".to_owned()),
-            },
-            ControlOption {
-                value: "folders".to_owned(),
-                label: "Folders".to_owned(),
-                detail: Some("nested by source, page and linked page".to_owned()),
-            },
-        ];
-        let panel = ControlPanel {
+    /// Laid-out rects and widths of the open dropdown's rows, by row.
+    struct DropdownLayout {
+        popup: Rect,
+        viewports: [f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+        labels: [f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+        info_shown: [bool; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+        texts: Vec<String>,
+    }
+
+    fn dropdown_layout(world: &mut World) -> DropdownLayout {
+        let mut layout = DropdownLayout {
+            popup: Rect::default(),
+            viewports: [0.0; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+            labels: [0.0; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+            info_shown: [false; CONTROL_DROPDOWN_VISIBLE_OPTIONS],
+            texts: Vec::new(),
+        };
+        for (viewport, node) in world
+            .query::<(&ComboRowViewport, &ComputedNode)>()
+            .iter(world)
+        {
+            if viewport.0.source == ComboSource::Control {
+                layout.viewports[viewport.0.row] = node.size().x;
+            }
+        }
+        for (label, node) in world.query::<(&ComboRowLabel, &ComputedNode)>().iter(world) {
+            if label.0.source == ComboSource::Control {
+                layout.labels[label.0.row] = node.size().x;
+            }
+        }
+        let mut popup = None;
+        for (entity, panel, node) in world.query::<(Entity, &ViewerUiPanel, &Node)>().iter(world) {
+            match *panel {
+                ViewerUiPanel::ControlDropdown => popup = Some(entity),
+                ViewerUiPanel::ControlDropdownOptionInfo(row) => {
+                    layout.info_shown[row] = node.display != Display::None;
+                }
+                _ => {}
+            }
+        }
+        layout.popup = outer_rect(world, popup.expect("dropdown"));
+        let popup = popup.unwrap();
+        let mut stack = vec![popup];
+        while let Some(entity) = stack.pop() {
+            if let Some(text) = world.get::<Text>(entity) {
+                layout.texts.push(text.0.clone());
+            }
+            if let Some(children) = world.get::<Children>(entity) {
+                stack.extend(children.iter());
+            }
+        }
+        layout
+    }
+
+    fn shape_panel(options: Vec<ControlOption>) -> ControlPanel {
+        ControlPanel {
             revision: 1,
             title: "Shapes".to_owned(),
             summary: String::new(),
@@ -4273,8 +4337,8 @@ mod tests {
             widgets: vec![ControlWidget::Select {
                 id: "shape".to_owned(),
                 label: "Shape".to_owned(),
-                value: "sphere".to_owned(),
-                options: shape_options.clone(),
+                value: options[0].value.clone(),
+                options,
                 submits: true,
                 detail: None,
                 placeholder: None,
@@ -4284,8 +4348,84 @@ mod tests {
                 submit_action: None,
                 persist: Default::default(),
             }],
-        };
-        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), panel);
+        }
+    }
+
+    fn described(value: &str, label: &str, detail: Option<&str>) -> ControlOption {
+        ControlOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn dropdown_rows_drop_the_cut_description_for_a_tooltip_marker() {
+        let shape_options = vec![
+            described(
+                "sphere",
+                "Sphere",
+                Some("Fibonacci lattice, shell or solid"),
+            ),
+            described("cube", "Cube", Some("cubic lattice, faces or solid")),
+            described("ring", "Ring", Some("single flat circle")),
+            described("spiral", "Spiral", Some("rising helix")),
+            described(
+                "folders",
+                "Folders",
+                Some("nested by source, page and linked page"),
+            ),
+        ];
+        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), shape_panel(shape_options.clone()));
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_dropdown("shape");
+        for _ in 0..6 {
+            app.update();
+        }
+        let layout = dropdown_layout(app.world_mut());
+        for (index, option) in shape_options.iter().enumerate() {
+            assert!(
+                layout.labels[index] > 0.0,
+                "{} text measured empty",
+                option.label
+            );
+            assert!(
+                layout.viewports[index] >= layout.labels[index],
+                "{} viewport ({}) narrower than label ({})",
+                option.label,
+                layout.viewports[index],
+                layout.labels[index]
+            );
+            assert!(
+                layout.info_shown[index],
+                "{} has a tooltip marker",
+                option.label
+            );
+            let detail = option.detail.as_deref().unwrap();
+            assert!(
+                !layout.texts.iter().any(|text| text.contains(detail)),
+                "no row prints the description inline: {detail}"
+            );
+        }
+        let bounds = crate::choice_control::combo_bounds(Vec2::new(1440.0, 900.0));
+        assert!(
+            layout.popup.min.x >= bounds.min.x - 0.5 && layout.popup.max.x <= bounds.max.x + 0.5,
+            "popup {:?} inside {bounds:?}",
+            layout.popup
+        );
+        assert!(layout.popup.width() >= crate::choice_control::DROPDOWN_MIN_WIDTH - 0.5);
+    }
+
+    #[test]
+    fn a_long_option_label_widens_the_dropdown_and_its_trigger_within_the_frame() {
+        let long = "extremely_long_dimension_name_that_needs_room";
+        let options = vec![
+            described("0", long, Some("14 coords")),
+            described("1", "Seed", Some("8 coords")),
+            described("none", "None", None),
+        ];
+        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), shape_panel(options));
         app.world_mut()
             .resource_mut::<ControlPanelState>()
             .toggle_dropdown("shape");
@@ -4293,130 +4433,189 @@ mod tests {
             app.update();
         }
         let world = app.world_mut();
-        let mut viewports = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
-        for (vp, node) in world
-            .query::<(&DropdownOptionMarqueeViewport, &ComputedNode)>()
+        let layout = dropdown_layout(world);
+        assert!(
+            layout.labels[0] > 200.0 && layout.viewports[0] + 0.5 >= layout.labels[0],
+            "the long label fits whole: viewport {} label {}",
+            layout.viewports[0],
+            layout.labels[0]
+        );
+        assert!(
+            layout.popup.width() > crate::choice_control::DROPDOWN_MIN_WIDTH,
+            "the popup grew past its minimum: {}",
+            layout.popup.width()
+        );
+        assert_eq!(layout.info_shown[..3], [true, true, false]);
+        let bounds = crate::choice_control::combo_bounds(Vec2::new(1440.0, 900.0));
+        assert!(layout.popup.max.x <= bounds.max.x + 0.5);
+
+        // The compact trigger grows to show the widest option too.
+        let mut triggers = world.query::<(&ControlWidgetButton, &Node, &ComputedNode)>();
+        let (_, node, computed) = triggers
             .iter(world)
-        {
-            viewports[vp.0] = node.size().x;
-        }
-        let mut labels = [0.0f32; CONTROL_DROPDOWN_VISIBLE_OPTIONS];
-        for (txt, node) in world
-            .query::<(&DropdownOptionMarqueeText, &ComputedNode)>()
-            .iter(world)
-        {
-            labels[txt.0] = node.size().x;
-        }
-        for (index, option) in shape_options.iter().enumerate() {
-            assert!(
-                labels[index] > 0.0,
-                "{} text measured empty: {}",
-                option.label,
-                labels[index]
-            );
-            assert!(
-                viewports[index] >= labels[index],
-                "{} viewport ({}) narrower than label ({})",
-                option.label,
-                viewports[index],
-                labels[index]
-            );
-        }
+            .find(|(button, ..)| {
+                button.control_id == "shape" && button.action == ControlAction::ToggleDropdown
+            })
+            .expect("trigger");
+        let Val::Px(min_width) = node.min_width else {
+            panic!("a fitted trigger has a pixel minimum: {:?}", node.min_width);
+        };
+        assert!(
+            min_width >= layout.labels[0],
+            "trigger {min_width} fits the label"
+        );
+        assert!(computed.size().x + 0.5 >= min_width);
     }
 
     #[test]
-    fn dropdown_long_option_name_keeps_short_detail_unclipped() {
+    fn choices_take_their_form_from_the_option_count() {
+        use bevy::ecs::system::RunSystemOnce;
+        let choice = |id: &str, count: usize, value: &str, segmented: bool| {
+            let options: Vec<_> = (0..count)
+                .map(|index| described(&format!("v{index}"), &format!("Option {index}"), None))
+                .collect();
+            if segmented {
+                ControlWidget::Segmented {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    detail: None,
+                    value: value.to_owned(),
+                    options,
+                    disabled: false,
+                    submits: false,
+                    accent: WidgetAccent::None,
+                    submit_action: None,
+                    persist: Default::default(),
+                }
+            } else {
+                ControlWidget::Select {
+                    id: id.to_owned(),
+                    label: id.to_owned(),
+                    value: value.to_owned(),
+                    options,
+                    submits: false,
+                    detail: None,
+                    placeholder: None,
+                    searchable: false,
+                    compact: false,
+                    disabled: false,
+                    submit_action: None,
+                    persist: Default::default(),
+                }
+            }
+        };
         let panel = ControlPanel {
             revision: 1,
-            title: "Dimensions".to_owned(),
-            summary: String::new(),
-            layout_hint: PanelLayoutHint::Compact,
-            stats: vec![],
-            error: None,
-            clear_drafts: false,
-            theme: None,
-            widgets: vec![ControlWidget::Select {
-                id: "x".to_owned(),
-                label: "X Axis".to_owned(),
-                value: "0".to_owned(),
-                options: vec![
-                    ControlOption {
-                        value: "0".to_owned(),
-                        label: "extremely_long_dimension_name_that_must_marquee_cleanly".to_owned(),
-                        detail: Some("14 coords".to_owned()),
-                    },
-                    ControlOption {
-                        value: "1".to_owned(),
-                        label: "Seed".to_owned(),
-                        detail: Some("8 coords".to_owned()),
-                    },
-                    ControlOption {
-                        value: "none".to_owned(),
-                        label: "None".to_owned(),
-                        detail: None,
-                    },
-                ],
-                submits: true,
-                detail: None,
-                placeholder: None,
-                searchable: true,
-                compact: true,
-                disabled: false,
-                submit_action: None,
-                persist: Default::default(),
-            }],
+            widgets: vec![
+                choice("none", 0, "", false),
+                choice("optional", 1, "", false),
+                choice("required", 1, "v0", false),
+                choice("pair", 2, "v0", false),
+                choice("many_segments", 4, "v0", true),
+            ],
+            ..ControlPanel::default()
         };
-        let mut app = laid_out_viewer_ui(UVec2::new(1440, 900), panel);
-        app.world_mut()
-            .resource_mut::<ControlPanelState>()
-            .toggle_dropdown("x");
-        for _ in 0..6 {
-            app.update();
-        }
-        let world = app.world_mut();
-        let mut viewport_0 = 0.0f32;
-        for (vp, node) in world
-            .query::<(&DropdownOptionMarqueeViewport, &ComputedNode)>()
-            .iter(world)
-        {
-            if vp.0 == 0 {
-                viewport_0 = node.size().x;
-            }
-        }
-        assert!(
-            viewport_0 > 100.0,
-            "overflowing option viewport too narrow for marquee: {viewport_0}"
+        let mut world = World::new();
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        world.insert_resource(state);
+        world.spawn(ControlWidgetRoot);
+        world.run_system_once(rebuild_control_widgets).unwrap();
+        let mut buttons = world.query::<&ControlWidgetButton>();
+        let mut actions = |id: &str, world: &mut World| -> Vec<ControlAction> {
+            buttons
+                .iter(world)
+                .filter(|button| button.control_id == id)
+                .map(|button| button.action.clone())
+                .collect()
+        };
+        assert!(actions("none", &mut world).is_empty(), "nothing to press");
+        assert_eq!(
+            actions("optional", &mut world),
+            [ControlAction::ToggleChoice { clearable: true }]
         );
-        let mut detail_box = [None::<Rect>; 3];
-        for (entity, panel_kind) in world.query::<(Entity, &ViewerUiPanel)>().iter(world) {
-            if let ViewerUiPanel::ControlDropdownOptionDetail(i) = *panel_kind {
-                if let Some(slot) = detail_box.get_mut(i) {
-                    *slot = Some(outer_rect(world, entity));
-                }
+        assert_eq!(
+            actions("required", &mut world),
+            [ControlAction::ToggleChoice { clearable: false }]
+        );
+        let mut pair = actions("pair", &mut world);
+        pair.sort_by_key(|action| format!("{action:?}"));
+        assert_eq!(
+            pair,
+            [
+                ControlAction::SelectOption(0),
+                ControlAction::SelectOption(1)
+            ]
+        );
+        assert_eq!(
+            actions("many_segments", &mut world),
+            [ControlAction::ToggleDropdown]
+        );
+        let mut texts = world.query::<&Text>();
+        assert!(texts
+            .iter(&world)
+            .any(|text| text.0 == crate::choice_control::NO_OPTIONS));
+    }
+
+    #[test]
+    fn a_single_option_checkbox_sets_and_clears_only_when_clearable() {
+        let single = |id: &str, value: &str| ControlWidget::Select {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            value: value.to_owned(),
+            options: vec![described("on", "Only", None)],
+            submits: false,
+            detail: None,
+            placeholder: None,
+            searchable: false,
+            compact: false,
+            disabled: false,
+            submit_action: None,
+            persist: Default::default(),
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_control_buttons);
+        let mut state = ControlPanelState::default();
+        state.apply_panel(
+            ControlPanel {
+                revision: 1,
+                widgets: vec![single("free", ""), single("fixed", "on")],
+                ..ControlPanel::default()
+            },
+            0,
+            0,
+        );
+        app.insert_resource(state);
+        let press = |app: &mut App, id: &str, clearable: bool| {
+            app.world_mut().spawn((
+                Button,
+                Interaction::Pressed,
+                ControlWidgetButton {
+                    control_id: id.to_owned(),
+                    action: ControlAction::ToggleChoice { clearable },
+                },
+            ));
+            app.update();
+            let world = app.world_mut();
+            let mut pressed = world.query_filtered::<Entity, With<ControlWidgetButton>>();
+            let spawned: Vec<_> = pressed.iter(world).collect();
+            for entity in spawned {
+                world.despawn(entity);
             }
-        }
-        let mut detail_text = [0.0f32; 3];
-        for (text_kind, node) in world.query::<(&ViewerUiText, &ComputedNode)>().iter(world) {
-            if let ViewerUiText::ControlDropdownOptionDetail(i) = *text_kind {
-                if let Some(slot) = detail_text.get_mut(i) {
-                    *slot = node.size().x;
-                }
-            }
-        }
-        for i in [0, 1] {
-            let rect = detail_box[i].expect("detail container");
-            assert!(
-                rect.width() + 0.5 >= detail_text[i] && detail_text[i] > 0.0,
-                "row {i} short detail clipped: box={} text={}",
-                rect.width(),
-                detail_text[i]
-            );
-        }
-        let right_0 = detail_box[0].unwrap().max.x;
-        let right_1 = detail_box[1].unwrap().max.x;
-        assert!(
-            (right_0 - right_1).abs() < 0.5,
-            "detail right edges misaligned: {right_0} vs {right_1}"
+            app.world()
+                .resource::<ControlPanelState>()
+                .value(id)
+                .map(ControlValue::as_text)
+        };
+        assert_eq!(press(&mut app, "free", true).as_deref(), Some("on"));
+        assert_eq!(press(&mut app, "free", true).as_deref(), Some(""));
+        assert_eq!(press(&mut app, "fixed", false).as_deref(), Some("on"));
+        assert_eq!(
+            press(&mut app, "fixed", false).as_deref(),
+            Some("on"),
+            "a required option stays checked"
         );
     }
 }

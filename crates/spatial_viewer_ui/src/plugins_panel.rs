@@ -18,19 +18,23 @@ use spatial_api::{
     PluginStatus, PluginSummary, PluginsListResponse,
 };
 
+use crate::choice_control::{
+    choice_active, choice_key_enabled, choice_option_label, choice_press, field_form,
+    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboOwner, FieldForm, FieldPart, MenuCombobox,
+    NO_OPTIONS,
+};
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
 use crate::menu_style::menu_chassis;
 use crate::menu_style::{
-    key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head, spawn_menu_text,
+    chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head, spawn_menu_text,
     spawn_small_key, spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
-use crate::sources_panel::chevron;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::{
-    display_if, set_button_color, set_disabled_button_color, ButtonInteractionQuery,
-    PauseMenuState, PauseScreen, Step, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, set_button_color, set_disabled_button_color, set_disabled_switch,
+    ButtonInteractionQuery, PauseMenuState, PauseScreen, Step, UiButtonColorQuery, UiPanelQuery,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Plugins shown on each page.
@@ -44,6 +48,8 @@ const LOG_LINE_CHARS: usize = 96;
 /// How often an open log asks the host for new lines.
 const LOG_REFRESH_SECONDS: f64 = 2.0;
 const DETAIL_VALUE_CHARS: usize = 36;
+/// Longest choice a combobox key shows before it is cut short.
+const CHOICE_CHARS: usize = 48;
 /// Plan nodes one page of the approval view holds; the pager reaches the rest.
 pub const PLAN_ROWS: usize = 6;
 /// Install log lines shown, newest last.
@@ -576,29 +582,15 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
         .collect()
 }
 
-/// `value` moved one `step` through `field`, or `None` when the field has no
-/// step to take (text) or `value` is not one it understands.
+/// `value` moved one `step` through a number `field`, or `None` when the
+/// field is not a number or `value` is not one. Choices and switches are
+/// picked by their own keys, never stepped.
 pub(crate) fn stepped(
     field: &ConfigField,
     value: &ControlValue,
     step: Step,
 ) -> Option<ControlValue> {
     match (&field.kind, value) {
-        (FieldKind::Toggle, ControlValue::Bool(on)) => Some(ControlValue::Bool(!on)),
-        (FieldKind::Choice(options), ControlValue::Text(current)) => {
-            if options.is_empty() {
-                return None;
-            }
-            let at = options
-                .iter()
-                .position(|option| &option.value == current)
-                .unwrap_or(0);
-            let next = match step {
-                Step::Higher => (at + 1).min(options.len() - 1),
-                Step::Lower => at.saturating_sub(1),
-            };
-            Some(ControlValue::Text(options[next].value.clone()))
-        }
         (
             FieldKind::Number {
                 minimum,
@@ -1295,6 +1287,57 @@ impl PluginsPanel {
         }
     }
 
+    /// A press on choice key `key` of field `field_index` of the open form.
+    pub fn press_field_choice(&mut self, field_index: usize, key: usize) {
+        let Some((plugin, fields)) = self.open_config() else {
+            return;
+        };
+        let Some(field) = fields.get(field_index).filter(|field| !field.disabled) else {
+            return;
+        };
+        let plugin_id = plugin.id.clone();
+        if let Some(next) = choice_press(field, &self.effective(&plugin_id, field), key) {
+            let field = field.clone();
+            self.set_draft(&plugin_id, &field, next);
+        }
+    }
+
+    /// Sets choice field `field_index` of the open form to the option valued
+    /// `value`.
+    pub fn pick_field_value(&mut self, field_index: usize, value: String) {
+        let Some((plugin, fields)) = self.open_config() else {
+            return;
+        };
+        let Some(field) = fields.get(field_index).filter(|field| !field.disabled) else {
+            return;
+        };
+        let FieldKind::Choice(options) = &field.kind else {
+            return;
+        };
+        if options.iter().any(|option| option.value == value) {
+            let (plugin_id, field) = (plugin.id.clone(), field.clone());
+            self.set_draft(&plugin_id, &field, ControlValue::Text(value));
+        }
+    }
+
+    /// The name, options and value of choice field `field_index` of the
+    /// open form, for its combobox.
+    pub fn field_choices(
+        &self,
+        field_index: usize,
+    ) -> Option<(String, Vec<ControlOption>, String)> {
+        let (plugin, fields) = self.open_config()?;
+        let field = fields.get(field_index).filter(|field| !field.disabled)?;
+        let FieldKind::Choice(options) = &field.kind else {
+            return None;
+        };
+        Some((
+            field.label.clone(),
+            options.clone(),
+            self.effective(&plugin.id, field).as_text(),
+        ))
+    }
+
     /// Sets a text field of the open form, from what was typed.
     pub fn set_text_field(&mut self, field_index: usize, text: String) {
         let Some((plugin, fields)) = self.open_config() else {
@@ -1936,6 +1979,7 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                     .spawn((
                         Button,
                         Node {
+                            display: Display::None,
                             min_width: Val::Px(200.0),
                             min_height: Val::Px(SMALL_KEY_HEIGHT),
                             padding: UiRect::horizontal(Val::Px(10.0)),
@@ -1946,21 +1990,43 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         Chassis::well(),
                         ViewerUiButton::PluginFieldEdit(field_index),
                         TextEntryBox(TextEntryTarget::PluginField),
+                        ViewerUiPanel::PluginFieldPart(field_index, FieldPart::Well),
                     ))
                     .with_child((
                         Text::default(),
                         MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
                         ViewerUiText::PluginFieldValue(field_index),
                     ));
-                spawn_small_key(
+                controls
+                    .spawn((
+                        Node {
+                            display: Display::None,
+                            column_gap: Val::Px(4.0),
+                            ..default()
+                        },
+                        ViewerUiPanel::PluginFieldPart(field_index, FieldPart::Steps),
+                    ))
+                    .with_children(|steppers| {
+                        spawn_small_key(
+                            steppers,
+                            ViewerUiButton::PluginFieldStep(field_index, Step::Lower),
+                            "\u{2212}",
+                        );
+                        spawn_small_key(
+                            steppers,
+                            ViewerUiButton::PluginFieldStep(field_index, Step::Higher),
+                            "+",
+                        );
+                    });
+                spawn_choice_parts(
                     controls,
-                    ViewerUiButton::PluginFieldStep(field_index, Step::Lower),
-                    "\u{2212}",
-                );
-                spawn_small_key(
-                    controls,
-                    ViewerUiButton::PluginFieldStep(field_index, Step::Higher),
-                    "+",
+                    &ChoiceKeys {
+                        pick: &|key| ViewerUiButton::PluginFieldPick(field_index, key),
+                        open: ViewerUiButton::PluginFieldOpen(field_index),
+                        part: &|part| ViewerUiPanel::PluginFieldPart(field_index, part),
+                        option_text: &|key| ViewerUiText::PluginFieldOption(field_index, key),
+                        choice_text: ViewerUiText::PluginFieldChoice(field_index),
+                    },
                 );
             });
         });
@@ -1971,6 +2037,7 @@ pub fn handle_plugins_buttons(
     mut pause_menu: ResMut<PauseMenuState>,
     mut panel: ResMut<PluginsPanel>,
     mut text_entry: ResMut<TextEntry>,
+    mut combo: ResMut<MenuCombobox>,
     interaction_query: ButtonInteractionQuery,
 ) {
     if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginField) {
@@ -2004,14 +2071,27 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginConfirm(_) => panel.confirm_pending(),
             ViewerUiButton::PluginCancel(_) => panel.cancel_pending(),
             ViewerUiButton::PluginFieldStep(field_index, step) => {
-                let is_text = panel
-                    .open_config()
-                    .and_then(|(_, fields)| fields.get(field_index).map(|f| f.kind.clone()))
-                    == Some(FieldKind::Text);
-                if is_text {
-                    begin_text_edit(&mut panel, &mut text_entry, field_index);
-                } else {
-                    panel.step_field(field_index, step);
+                panel.step_field(field_index, step);
+            }
+            ViewerUiButton::PluginFieldPick(field_index, key) => {
+                panel.press_field_choice(field_index, key);
+            }
+            ViewerUiButton::PluginFieldOpen(field_index) => {
+                if let Some((title, options, current)) = panel.field_choices(field_index) {
+                    text_entry.cancel();
+                    combo.toggle(
+                        ComboOwner::PluginField(field_index),
+                        title,
+                        options,
+                        current,
+                    );
+                }
+            }
+            ViewerUiButton::MenuComboOption(row) => {
+                if matches!(combo.owner(), Some(ComboOwner::PluginField(_))) {
+                    if let Some((ComboOwner::PluginField(field_index), value)) = combo.pick(row) {
+                        panel.pick_field_value(field_index, value);
+                    }
                 }
             }
             ViewerUiButton::PluginFieldEdit(field_index) => {
@@ -2243,6 +2323,11 @@ pub fn update_plugins_text(
                                 .unwrap_or_default();
                             format!("{}|", crate::truncate_path_label(typed, DETAIL_VALUE_CHARS))
                         }
+                        Some(field)
+                            if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) =>
+                        {
+                            NO_OPTIONS.to_owned()
+                        }
                         Some(field) => truncated(
                             &field_text(field, &panel.effective(&plugin.id, field)),
                             DETAIL_VALUE_CHARS,
@@ -2251,6 +2336,31 @@ pub fn update_plugins_text(
                     },
                     None => String::new(),
                 };
+            }
+            ViewerUiText::PluginFieldChoice(index) => {
+                **text = match &config {
+                    Some((plugin, fields)) => match fields.get(index) {
+                        Some(field) => match field_form(field) {
+                            FieldForm::Choice(ChoiceForm::Checkbox { .. }) => {
+                                choice_option_label(field, 0)
+                            }
+                            FieldForm::Choice(ChoiceForm::Combobox) => truncated(
+                                &field_text(field, &panel.effective(&plugin.id, field)),
+                                CHOICE_CHARS,
+                            ),
+                            _ => String::new(),
+                        },
+                        None => String::new(),
+                    },
+                    None => String::new(),
+                };
+            }
+            ViewerUiText::PluginFieldOption(index, key) => {
+                **text = config
+                    .as_ref()
+                    .and_then(|(_, fields)| fields.get(index))
+                    .map(|field| truncated(&choice_option_label(field, key), DETAIL_VALUE_CHARS))
+                    .unwrap_or_default();
             }
             ViewerUiText::PluginLogText => {
                 **text = log_text(&panel);
@@ -2355,6 +2465,13 @@ pub fn update_plugins_panels(
             ViewerUiPanel::PluginDetail => node.display = display_if(detail.is_some()),
             ViewerUiPanel::PluginField(index) => {
                 node.display = display_if(index < field_count);
+            }
+            ViewerUiPanel::PluginFieldPart(index, part) => {
+                let shown = config
+                    .as_ref()
+                    .and_then(|(_, fields)| fields.get(index).map(field_form))
+                    .is_some_and(|form| form.shows(part));
+                node.display = display_if(shown);
             }
             ViewerUiPanel::PluginConfigActions => {
                 node.display = display_if(detail == Some(PluginDetail::Config));
@@ -2515,7 +2632,7 @@ pub fn update_plugins_button_colors(
                     set_disabled_button_color(color);
                 }
             }
-            ViewerUiButton::PluginFieldStep(index, _) | ViewerUiButton::PluginFieldEdit(index) => {
+            ViewerUiButton::PluginFieldEdit(index) | ViewerUiButton::PluginFieldOpen(index) => {
                 let editable = config_open
                     .as_ref()
                     .and_then(|(_, fields)| fields.get(index))
@@ -2524,6 +2641,31 @@ pub fn update_plugins_button_colors(
                     set_button_color(color, false, interaction);
                 } else {
                     set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginFieldStep(index, _) => {
+                let editable = config_open
+                    .as_ref()
+                    .and_then(|(_, fields)| fields.get(index))
+                    .is_some_and(|field| !field.disabled && field_form(field) == FieldForm::Number);
+                if editable {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginFieldPick(index, key) => {
+                let Some((plugin, fields)) = config_open.as_ref() else {
+                    continue;
+                };
+                let Some(field) = fields.get(index) else {
+                    continue;
+                };
+                let active = choice_active(field, &panel.effective(&plugin.id, field), key);
+                if choice_key_enabled(field, key) {
+                    set_button_color(color, active, interaction);
+                } else {
+                    set_disabled_switch(color, active);
                 }
             }
             ViewerUiButton::PluginSaveConfig => {
@@ -2551,20 +2693,22 @@ pub struct PluginsPanelPlugin;
 
 impl Plugin for PluginsPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PluginsPanel>().add_systems(
-            Update,
-            (
-                handle_plugins_buttons,
-                tick_plugins_panel,
+        app.init_resource::<PluginsPanel>()
+            .init_resource::<MenuCombobox>()
+            .add_systems(
+                Update,
                 (
-                    update_plugins_text,
-                    update_plugins_panels,
-                    update_plugins_button_colors,
-                    style_plugin_status,
-                )
-                    .after(handle_plugins_buttons),
-            ),
-        );
+                    handle_plugins_buttons,
+                    tick_plugins_panel,
+                    (
+                        update_plugins_text,
+                        update_plugins_panels,
+                        update_plugins_button_colors,
+                        style_plugin_status,
+                    )
+                        .after(handle_plugins_buttons),
+                ),
+            );
     }
 }
 
@@ -2850,20 +2994,20 @@ mod tests {
             ["verbose", "depth", "mode", "name"]
         );
         assert!(!panel.config_edited());
-        panel.step_field(0, Step::Higher);
+        panel.press_field_choice(0, 0);
         panel.step_field(1, Step::Higher);
         panel.step_field(1, Step::Higher);
-        panel.step_field(2, Step::Higher);
+        panel.press_field_choice(2, 1);
         panel.set_text_field(3, "two".to_owned());
         assert!(panel.config_edited());
         // The depth stops at its maximum.
         let field = &panel.open_config().unwrap().1[1];
         assert_eq!(panel.effective("a", field), ControlValue::Number(3.0));
-        panel.step_field(0, Step::Lower);
+        panel.press_field_choice(0, 0);
         panel.reset_config();
         assert!(!panel.config_edited());
 
-        panel.step_field(0, Step::Higher);
+        panel.press_field_choice(0, 0);
         panel.set_text_field(3, "two".to_owned());
         panel.save_config();
         assert_eq!(
@@ -2890,7 +3034,7 @@ mod tests {
             with_config(plugin("b", true)),
         ]);
         panel.toggle_detail(0, PluginDetail::Config);
-        panel.step_field(0, Step::Higher);
+        panel.press_field_choice(0, 0);
         panel.toggle_detail(1, PluginDetail::Config);
         assert!(!panel.config_edited(), "b has no edits");
         panel.toggle_detail(0, PluginDetail::Config);
@@ -2950,12 +3094,13 @@ mod tests {
     }
 
     #[test]
-    fn field_steps_follow_each_kind() {
+    fn only_numbers_step_and_choices_are_picked() {
         let panel = with_config(plugin("a", true)).config_panel.unwrap();
         let fields = config_fields(&panel);
         assert_eq!(
             stepped(&fields[0], &ControlValue::Bool(false), Step::Lower),
-            Some(ControlValue::Bool(true))
+            None,
+            "a switch is flipped by its own key"
         );
         assert_eq!(
             stepped(
@@ -2963,15 +3108,12 @@ mod tests {
                 &ControlValue::Text("slow".to_owned()),
                 Step::Higher
             ),
-            Some(ControlValue::Text("slow".to_owned()))
+            None,
+            "a choice is picked, not stepped"
         );
         assert_eq!(
-            stepped(
-                &fields[2],
-                &ControlValue::Text("slow".to_owned()),
-                Step::Lower
-            ),
-            Some(ControlValue::Text("fast".to_owned()))
+            stepped(&fields[1], &ControlValue::Number(2.0), Step::Higher),
+            Some(ControlValue::Number(3.0))
         );
         assert_eq!(
             stepped(
@@ -2989,6 +3131,54 @@ mod tests {
             field_text(&fields[2], &ControlValue::Text("fast".to_owned())),
             "Fast"
         );
+        assert_eq!(field_form(&fields[0]), FieldForm::Switch);
+        assert_eq!(field_form(&fields[1]), FieldForm::Number);
+        assert_eq!(field_form(&fields[3]), FieldForm::Text);
+    }
+
+    #[test]
+    fn settings_choices_pick_through_their_keys_and_the_shared_combobox() {
+        let mut panel = ready(vec![with_config(plugin("a", true))]);
+        panel.toggle_detail(0, PluginDetail::Config);
+        let fields = panel.open_config().unwrap().1;
+        let choice = fields
+            .iter()
+            .position(|field| matches!(field.kind, FieldKind::Choice(_)))
+            .unwrap();
+        let FieldKind::Choice(options) = &fields[choice].kind else {
+            unreachable!()
+        };
+        let options = options.clone();
+        panel.press_field_choice(0, 0);
+        assert!(panel.config_edited(), "the switch flips");
+        panel.reset_config();
+        let (title, listed, current) = panel.field_choices(choice).unwrap();
+        assert_eq!(title, fields[choice].label);
+        assert_eq!(listed, options);
+        let other = options
+            .iter()
+            .find(|option| option.value != current)
+            .unwrap()
+            .value
+            .clone();
+        panel.pick_field_value(choice, other.clone());
+        assert!(panel.config_edited());
+        let held = panel
+            .open_config()
+            .map(|(plugin, fields)| panel.effective(&plugin.id, &fields[choice]))
+            .unwrap();
+        assert_eq!(held.as_text(), other);
+        panel.pick_field_value(choice, "missing".to_owned());
+        assert_eq!(
+            panel
+                .open_config()
+                .map(|(plugin, fields)| panel.effective(&plugin.id, &fields[choice]))
+                .unwrap()
+                .as_text(),
+            other,
+            "a value the field does not offer is ignored"
+        );
+        assert!(panel.field_choices(0).is_none(), "a switch has no list");
     }
 
     #[test]

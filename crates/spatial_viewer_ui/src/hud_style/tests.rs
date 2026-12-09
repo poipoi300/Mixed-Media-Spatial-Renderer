@@ -1,5 +1,4 @@
 use bevy::input::InputPlugin;
-use bevy::prelude::*;
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use spatial_theme::{Theme, ThemeRegistry, CLASSIC_PRESET_ID};
 

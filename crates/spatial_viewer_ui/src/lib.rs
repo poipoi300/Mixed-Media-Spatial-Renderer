@@ -1,4 +1,9 @@
 mod animations_panel;
+mod choice_control;
+pub use choice_control::{
+    choice_form, ChoiceForm, ComboList, ComboOwner, ComboboxPlugin, FieldForm, FieldPart,
+    MenuCombobox,
+};
 mod context_menu;
 mod control_panel;
 mod controls_sheet;
@@ -23,7 +28,7 @@ mod notices;
 mod plugins_panel;
 mod score_hud;
 mod session_hud;
-pub use session_hud::{update_session_hud, SessionHudState};
+pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};
 mod search_panel;
 mod selection_box;
 mod sources_panel;
@@ -610,8 +615,8 @@ pub fn update_ui_input_capture(
     capture.pointer_over_ui = interactions
         .iter()
         .any(|interaction| *interaction != Interaction::None);
-    // The catalog options screen only opens as a child of the pause menu, so
-    // `paused` alone covers every menu level.
+    // The catalog options screen only opens with the pause menu, so `paused`
+    // alone covers every menu level.
     capture.menu_open = pause_menu.paused;
     // Each open right-click menu sets this again after this system runs.
     capture.context_menu_open = false;
@@ -817,7 +822,9 @@ pub enum ViewerUiButton {
     PauseResume,
     PauseSettings,
     PauseBack,
-    PauseCatalogOptions,
+    /// The Sources key of the open catalog panel: opens the catalog's
+    /// sources screen.
+    OpenCatalogSources,
     PauseControls,
     PauseAnimations,
     PauseWindows,
@@ -853,10 +860,18 @@ pub enum ViewerUiButton {
     StartResetLayout,
     SourceRemove(usize),
     SourceMoveUp(usize),
-    /// Picks the source type the form edits.
-    SourceTypeStep(Step),
-    /// A step key of a field of the source form.
+    /// Picks the source type the form edits, by index: a segment of the
+    /// two-type switch, or the single type's checkbox.
+    SourceTypePick(usize),
+    /// Opens the source type combobox.
+    SourceTypeOpen,
+    /// A `−` or `+` key of a number field of the source form.
     SourceFieldStep(usize, Step),
+    /// A choice key of a field of the source form: a switch, a checkbox or
+    /// a segment, by option index.
+    SourceFieldPick(usize, usize),
+    /// Opens a field's combobox.
+    SourceFieldOpen(usize),
     /// A form field's value box: a click on a text field starts typing.
     SourceFieldEdit(usize),
     SourceAdd,
@@ -871,8 +886,13 @@ pub enum ViewerUiButton {
     PluginToggleLogs(usize),
     PluginConfirm(usize),
     PluginCancel(usize),
-    /// A step key of a settings field of the open plugin form.
+    /// A `−` or `+` key of a number field of the open plugin form.
     PluginFieldStep(usize, Step),
+    /// A choice key of a settings field: a switch, a checkbox or a segment,
+    /// by option index.
+    PluginFieldPick(usize, usize),
+    /// Opens a settings field's combobox.
+    PluginFieldOpen(usize),
     /// A settings field's value box: a click on a text field starts typing.
     PluginFieldEdit(usize),
     PluginSaveConfig,
@@ -891,6 +911,8 @@ pub enum ViewerUiButton {
     PluginPlanPage(Step),
     PluginInstallDismiss,
     PluginUninstall(usize),
+    /// A row of the menus' combobox, by visible row.
+    MenuComboOption(usize),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -905,7 +927,6 @@ pub enum ViewerUiText {
     ControlStatError,
     ControlDropdownTitle,
     ControlDropdownOption(usize),
-    ControlDropdownOptionDetail(usize),
     BillboardsSummary,
     BillboardsDetails,
     BillboardCoordinatesMark,
@@ -949,6 +970,12 @@ pub enum ViewerUiText {
     SourceTypeDetail,
     SourceFieldLabel(usize),
     SourceFieldValue(usize),
+    /// A segment's label of the two-type switch.
+    SourceTypeOption(usize),
+    /// A field's checkbox label or combobox value.
+    SourceFieldChoice(usize),
+    /// A segment's label of a field's two-option switch.
+    SourceFieldOption(usize, usize),
     SourceFormStatus,
     WindowListStatus,
     WindowRowTitle(usize),
@@ -964,6 +991,10 @@ pub enum ViewerUiText {
     PluginDetailTitle,
     PluginFieldLabel(usize),
     PluginFieldValue(usize),
+    /// A settings field's checkbox label or combobox value.
+    PluginFieldChoice(usize),
+    /// A segment's label of a settings field's two-option switch.
+    PluginFieldOption(usize, usize),
     PluginLogText,
     PluginSpecValue,
     PluginRollbackText,
@@ -977,6 +1008,10 @@ pub enum ViewerUiText {
     PluginPlanNodeAdded(usize),
     PluginPlanMore,
     PluginInstallText,
+    /// The menus' combobox title and filter lines.
+    MenuComboTitle,
+    /// A row's label of the menus' combobox.
+    MenuComboOption(usize),
     Notices,
 }
 
@@ -990,7 +1025,8 @@ pub enum ViewerUiPanel {
     ControlStatErrorRow,
     ControlDropdown,
     ControlDropdownOption(usize),
-    ControlDropdownOptionDetail(usize),
+    /// The muted dot of a dropdown row whose option has a tooltip.
+    ControlDropdownOptionInfo(usize),
     BillboardsPill,
     BillboardsExpanded,
     BillboardTextureBudgetFill,
@@ -1014,8 +1050,11 @@ pub enum ViewerUiPanel {
     AnimationScaleFill,
     StartOverlay,
     SourceRow(usize),
+    /// A part of the source type picker.
+    SourceTypePart(FieldPart),
     SourceField(usize),
-    SourceFieldSteps(usize),
+    /// A part of a source field's controls.
+    SourceFieldPart(usize, FieldPart),
     PauseWindows,
     WindowRow(usize),
     WindowKeyboardHint,
@@ -1025,6 +1064,8 @@ pub enum ViewerUiPanel {
     PluginConfirm(usize),
     PluginDetail,
     PluginField(usize),
+    /// A part of a settings field's controls.
+    PluginFieldPart(usize, FieldPart),
     PluginConfigActions,
     PluginLogs,
     PluginInstallBar,
@@ -1033,6 +1074,12 @@ pub enum ViewerUiPanel {
     PluginPlanNode(usize),
     PluginPlanPager,
     PluginInstallProgress,
+    /// The menus' shared combobox popup.
+    MenuCombobox,
+    /// A row of the menus' combobox.
+    MenuComboOption(usize),
+    /// The muted dot of a menu combobox row whose option has a tooltip.
+    MenuComboOptionInfo(usize),
     Notices,
 }
 
@@ -1557,7 +1604,9 @@ impl PauseMenuState {
             | PauseScreen::Windows
             | PauseScreen::Plugins
             | PauseScreen::Experimental => self.screen = PauseScreen::Main,
-            PauseScreen::CatalogOptions => self.screen = PauseScreen::Settings,
+            // Opened from the catalog panel's Sources key, not from a menu,
+            // so leaving it returns straight to the scene.
+            PauseScreen::CatalogOptions => self.resume(),
         }
     }
 
@@ -1589,19 +1638,16 @@ impl PauseMenuState {
         self.screen = PauseScreen::Plugins;
     }
 
-    fn open_catalog_options(&mut self) {
-        self.screen = PauseScreen::CatalogOptions;
-    }
-
-    /// Opens the menu directly on the catalog screen, e.g. while the last
-    /// session's catalog is being restored at startup.
+    /// Opens the menu on the catalog's sources screen: from the catalog
+    /// panel's Sources key, or while the last session's catalog is being
+    /// restored at startup.
     pub fn open_catalog_options_screen(&mut self) {
         self.paused = true;
         self.screen = PauseScreen::CatalogOptions;
     }
 
-    /// True while the catalog options screen (nested under Settings) is on
-    /// screen; only reachable while paused.
+    /// True while the catalog's sources screen is on screen; only reachable
+    /// while paused.
     pub fn catalog_options_open(&self) -> bool {
         self.paused && self.screen == PauseScreen::CatalogOptions
     }
@@ -1989,6 +2035,10 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
             spawn_viewer_notices(parent);
             spawn_pause_overlay(parent);
             spawn_start_overlay(parent);
+            // Last, above the menus: the menus' combobox and the tooltip
+            // every combobox shares.
+            choice_control::spawn_menu_combobox(parent);
+            choice_control::spawn_combo_tip(parent);
         });
 }
 
@@ -2108,6 +2158,7 @@ pub fn handle_performance_buttons(
 
 pub fn handle_pause_menu_buttons(
     mut pause_menu: ResMut<PauseMenuState>,
+    mut controls: ResMut<ControlPanelState>,
     mut playback_settings: ResMut<PlaybackSettings>,
     mut view_settings: ResMut<ViewSettings>,
     mut download_settings: ResMut<DownloadSettings>,
@@ -2121,11 +2172,15 @@ pub fn handle_pause_menu_buttons(
         match button {
             ViewerUiButton::PauseResume => pause_menu.resume(),
             ViewerUiButton::PauseSettings => pause_menu.open_settings(),
-            // Shared by the Settings panel's "Back" button and the catalog
-            // options screen's back arrow: both just step back one level.
-            // The catalog options screen's close button is `PauseResume`.
+            // Every screen's "Back" key steps back one level. The sources
+            // screen has only its close key, `PauseResume`.
             ViewerUiButton::PauseBack => pause_menu.back(),
-            ViewerUiButton::PauseCatalogOptions => pause_menu.open_catalog_options(),
+            ViewerUiButton::OpenCatalogSources => {
+                pause_menu.open_catalog_options_screen();
+                // An open dropdown floats above every menu, so it closes
+                // rather than draw over the sources screen.
+                controls.clear_focus();
+            }
             ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
             ViewerUiButton::PauseAnimations => pause_menu.screen = PauseScreen::Animations,
             ViewerUiButton::PauseExperimental => pause_menu.screen = PauseScreen::Experimental,
@@ -2224,6 +2279,7 @@ pub fn handle_start_menu_buttons(
     mut start_menu: ResMut<StartMenuState>,
     mut form: ResMut<SourcesForm>,
     mut text_entry: ResMut<TextEntry>,
+    mut combo: ResMut<MenuCombobox>,
     interaction_query: ButtonInteractionQuery,
 ) {
     sources_panel::finish_source_edit(&mut form, &mut text_entry);
@@ -2250,6 +2306,7 @@ pub fn handle_start_menu_buttons(
                 &mut start_menu,
                 &mut form,
                 &mut text_entry,
+                &mut combo,
             ),
         }
     }
@@ -2705,7 +2762,7 @@ pub fn update_pause_button_colors(
             ViewerUiButton::ToggleRememberCamera => view_settings.remember_camera,
             ViewerUiButton::PauseResume
             | ViewerUiButton::PauseBack
-            | ViewerUiButton::PauseCatalogOptions
+            | ViewerUiButton::OpenCatalogSources
             | ViewerUiButton::PauseControls
             | ViewerUiButton::PauseAnimations
             | ViewerUiButton::PauseExperimental
@@ -2755,12 +2812,11 @@ pub fn update_start_button_colors(
                 }
             }
             other => {
-                if let Some(enabled) = sources_panel::source_key_enabled(other, &start_menu, &form)
-                {
-                    if enabled && !start_menu.picking_folder {
-                        set_button_color(color, false, interaction);
+                if let Some(state) = sources_panel::source_key_state(other, &start_menu, &form) {
+                    if state.enabled && !start_menu.picking_folder {
+                        set_button_color(color, state.active, interaction);
                     } else {
-                        set_disabled_button_color(color);
+                        set_disabled_switch(color, state.active);
                     }
                 }
             }
@@ -2984,10 +3040,7 @@ fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
                     spawn_menu_body(settings, PauseScreen::Settings, spawn_settings_trays);
                     spawn_key_row(
                         settings,
-                        &[
-                            (ViewerUiButton::PauseBack, "Back"),
-                            (ViewerUiButton::PauseCatalogOptions, "Catalog options"),
-                        ],
+                        &[(ViewerUiButton::PauseBack, "Back")],
                         KeyRow::Raised,
                     );
                 });
@@ -3082,13 +3135,12 @@ fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
             overlay
                 .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
                 .with_children(|menu| {
+                    // Only a close key: the screen opens from the catalog
+                    // panel, so closing returns to the scene.
                     spawn_menu_head(
                         menu,
                         "Mixed Media Spatial Renderer",
-                        &[
-                            (ViewerUiButton::PauseBack, "\u{2190}"),
-                            (ViewerUiButton::PauseResume, "\u{00d7}"),
-                        ],
+                        &[(ViewerUiButton::PauseResume, "\u{00d7}")],
                     );
                     spawn_menu_body(menu, PauseScreen::CatalogOptions, spawn_catalog_sources);
                     spawn_key_row(
@@ -4089,11 +4141,6 @@ mod tests {
         assert_eq!(pause.screen, PauseScreen::Main);
 
         pause.open_settings();
-        pause.open_catalog_options();
-        assert_eq!(pause.screen, PauseScreen::CatalogOptions);
-
-        pause.escape_pressed();
-        assert!(pause.paused);
         assert_eq!(pause.screen, PauseScreen::Settings);
 
         pause.escape_pressed();
@@ -4105,16 +4152,87 @@ mod tests {
     }
 
     #[test]
-    fn back_from_catalog_options_returns_to_settings_not_closed() {
+    fn escape_and_close_leave_the_sources_screen_for_the_scene() {
         let mut pause = PauseMenuState::default();
+        pause.open_catalog_options_screen();
+        assert!(pause.catalog_options_open());
         pause.escape_pressed();
-        pause.open_settings();
-        pause.open_catalog_options();
+        assert!(!pause.paused, "Escape returns straight to the scene");
+        assert_eq!(pause.screen, PauseScreen::Main);
 
-        pause.back();
+        let mut app = App::new();
+        app.init_resource::<PlaybackSettings>()
+            .init_resource::<ViewSettings>()
+            .init_resource::<DownloadSettings>()
+            .init_resource::<ControlPanelState>()
+            .add_message::<AppExit>()
+            .insert_resource(PauseMenuState::default())
+            .add_systems(Update, handle_pause_menu_buttons);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_catalog_options_screen();
+        let close = app
+            .world_mut()
+            .spawn((Button, Interaction::Pressed, ViewerUiButton::PauseResume))
+            .id();
+        app.update();
+        assert!(!app.world().resource::<PauseMenuState>().paused);
+        app.world_mut().despawn(close);
+    }
 
-        assert!(pause.paused);
-        assert_eq!(pause.screen, PauseScreen::Settings);
+    #[test]
+    fn the_sources_key_opens_the_sources_screen_and_closes_any_dropdown() {
+        let mut app = App::new();
+        let mut controls = ControlPanelState::default();
+        controls.apply_panel(
+            spatial_api::ControlPanel {
+                revision: 1,
+                widgets: vec![spatial_api::ControlWidget::Select {
+                    id: "shape".to_owned(),
+                    label: "Shape".to_owned(),
+                    detail: None,
+                    value: "a".to_owned(),
+                    options: ["a", "b", "c"]
+                        .map(|value| spatial_api::ControlOption {
+                            value: value.to_owned(),
+                            label: value.to_owned(),
+                            detail: None,
+                        })
+                        .to_vec(),
+                    disabled: false,
+                    submits: true,
+                    searchable: false,
+                    compact: true,
+                    placeholder: None,
+                    submit_action: None,
+                    persist: Default::default(),
+                }],
+                ..Default::default()
+            },
+            0,
+            0,
+        );
+        controls.pill_expanded = true;
+        controls.toggle_dropdown("shape");
+        assert!(controls.dropdown_active());
+        app.init_resource::<PlaybackSettings>()
+            .init_resource::<ViewSettings>()
+            .init_resource::<DownloadSettings>()
+            .init_resource::<PauseMenuState>()
+            .insert_resource(controls)
+            .add_message::<AppExit>()
+            .add_systems(Update, handle_pause_menu_buttons);
+        app.world_mut().spawn((
+            Button,
+            Interaction::Pressed,
+            ViewerUiButton::OpenCatalogSources,
+        ));
+        app.update();
+        let pause = app.world().resource::<PauseMenuState>();
+        assert!(pause.catalog_options_open());
+        let controls = app.world().resource::<ControlPanelState>();
+        assert!(!controls.input_focused(), "the dropdown closed");
+        assert!(controls.pill_expanded, "the panel stays as it was");
     }
 
     #[test]
