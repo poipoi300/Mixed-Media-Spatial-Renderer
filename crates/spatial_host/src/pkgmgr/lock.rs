@@ -8,11 +8,20 @@ use std::path::Path;
 pub const LOCK_FILE: &str = "install.lock";
 pub const CONFIG_LOCK_FILE: &str = "config.lock";
 
-/// An exclusive lock on `<state>/install.lock`, released when dropped (or
-/// when the process dies, whichever comes first).
+/// An exclusive lock on `<state>/install.lock`, explicitly unlocked and
+/// released when dropped (or when the process dies, whichever comes first).
 #[derive(Debug)]
 pub struct InstallLock {
     _file: File,
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description instead of waiting for
+        // close so a concurrent fork-before-exec duplicate of the O_CLOEXEC
+        // descriptor cannot keep `try_acquire` failing briefly after drop.
+        let _ = self._file.unlock();
+    }
 }
 
 impl InstallLock {
@@ -116,5 +125,16 @@ mod tests {
         assert!(InstallLock::try_acquire(state.path()).unwrap().is_none());
         drop(first);
         assert!(InstallLock::try_acquire(state.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_install_lock_unlocks_even_with_duplicated_descriptor() {
+        let state = tempfile::tempdir().unwrap();
+        let first = InstallLock::try_acquire(state.path()).unwrap().unwrap();
+        let duplicate = first._file.try_clone().unwrap();
+        drop(first);
+        assert!(InstallLock::try_acquire(state.path()).unwrap().is_some());
+        drop(duplicate);
     }
 }
