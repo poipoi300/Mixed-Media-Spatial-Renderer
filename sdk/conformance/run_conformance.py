@@ -644,7 +644,7 @@ def _build_rust_example(example_dir: Path, plugin_dir: Path, entry: Path, target
     shutil.copy2(target_dir / "debug" / f"rust-conformance{EXE_SUFFIX}", entry)
 
 
-def _resolve_host_bin(host_bin: Path | None, target_dir: Path) -> Path:
+def _resolve_host_bin(host_bin: Path | None) -> Path:
     if host_bin is None and (env_host := os.environ.get("SPATIAL_HOST_BIN")):
         host_bin = Path(env_host)
     if host_bin is not None:
@@ -653,10 +653,6 @@ def _resolve_host_bin(host_bin: Path | None, target_dir: Path) -> Path:
             raise FileNotFoundError(f"spatial_host binary does not exist: {host_bin}")
         return host_bin
 
-    name = f"spatial_host{EXE_SUFFIX}"
-    prebuilt = VIEWER_DIR / "target" / "debug" / name
-    if prebuilt.is_file():
-        return prebuilt
     subprocess.run(
         [
             "cargo",
@@ -666,12 +662,12 @@ def _resolve_host_bin(host_bin: Path | None, target_dir: Path) -> Path:
             str(VIEWER_DIR / "Cargo.toml"),
             "--bin",
             "spatial_host",
-            "--target-dir",
-            str(target_dir),
         ],
         check=True,
     )
-    return target_dir / "debug" / name
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    target_dir = Path(env_target).resolve() if env_target else VIEWER_DIR / "target"
+    return target_dir / "debug" / f"spatial_host{EXE_SUFFIX}"
 
 
 def _check_host_catalog(port: int, token: str, plugins: dict[Path, str]) -> None:
@@ -749,6 +745,7 @@ def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> 
     log_path = scratch / "spatial_host.log"
     with log_path.open("wb") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    failed = False
     try:
         deadline = time.monotonic() + 15
         prefix = "Spatial host listening on http://127.0.0.1:"
@@ -762,6 +759,7 @@ def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> 
         else:
             raise AssertionError(f"spatial_host failed to listen (exit status: {proc.poll()})")
     except Exception as exc:
+        failed = True
         exc.add_note(log_path.read_text(encoding="utf-8", errors="replace"))
         raise
     finally:
@@ -772,7 +770,8 @@ def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> 
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            raise
+            if not failed:
+                raise
     if os.name != "nt":
         assert proc.returncode == 0, f"spatial_host exited with status {proc.returncode}"
 
@@ -850,7 +849,7 @@ def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> No
             run_poison=True,
         )
 
-        host = _resolve_host_bin(host_bin, scratch / "host-target")
+        host = _resolve_host_bin(host_bin)
         luau_dir = EXAMPLES_DIR / "luau-warm-score"
         luau_package, luau_entry = _stage_plugin(luau_dir, scratch)
         shutil.copy2(luau_dir / luau_entry.name, luau_entry)
@@ -895,7 +894,7 @@ def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> No
             scratch,
             {rust_package: "rust", luau_package: "luau", exif_package: "python", go_aspect_package: "go"},
         )
-        print("PASS  spatial_host           plugins=4 catalog=complete")
+        print("PASS  spatial_host           plugins=4 status=running snapshot=complete")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

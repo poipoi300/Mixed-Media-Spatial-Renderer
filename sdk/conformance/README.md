@@ -35,9 +35,10 @@ python3 sdk/conformance/run_conformance.py
 ```
 
 Pass `--host-bin /path/to/spatial_host` or set `SPATIAL_HOST_BIN` to reuse a host
-binary. Otherwise the runner uses `target/debug/spatial_host` if present,
-or builds the host in the temporary directory. Use `--transport tcp` on systems
-without Unix file descriptor passing.
+binary without rebuilding. Otherwise the runner runs
+`cargo build --locked --bin spatial_host` into the workspace target directory
+(honoring `CARGO_TARGET_DIR`) so the binary stays current. Use `--transport tcp`
+on systems without Unix file descriptor passing.
 
 Run against any external plugin binary (Rust, Python, Go, or Luau worker):
 
