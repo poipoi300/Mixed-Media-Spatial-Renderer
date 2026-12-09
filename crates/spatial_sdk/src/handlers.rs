@@ -33,6 +33,10 @@ pub trait PluginLifecycle: Send + Sync + 'static {
     fn on_yield_ack(&self, _seq: u64) {}
 }
 
+pub trait HttpHandler: Send + Sync + 'static {
+    fn handle(&self, ctx: &PluginContext, request: HttpRequest) -> Result<HttpResponse>;
+}
+
 pub trait SourceHandler: Send + Sync + 'static {
     fn schema(&self, _ctx: &PluginContext) -> Result<SourceSchema> {
         unsupported("source.schema")

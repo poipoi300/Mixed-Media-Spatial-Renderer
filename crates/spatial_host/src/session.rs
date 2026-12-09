@@ -5,7 +5,7 @@ use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,9 @@ use spatial_api::{
     CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
     CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
 };
-use spatial_plugin_protocol::{ItemKey, PluginActivityNotice, RepresentationAccess};
+use spatial_plugin_protocol::{
+    CatalogSnapshot, ItemKey, PluginActivityNotice, RepresentationAccess,
+};
 
 use crate::catalog::Identities;
 use crate::composer::Rejection;
@@ -57,11 +59,47 @@ struct SessionHandle {
     worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
+/// A weak reference keeps the supervisor from owning its sessions.
+#[derive(Clone)]
+pub(crate) struct CatalogReader(Weak<Manager>);
+
+impl CatalogReader {
+    pub(crate) fn snapshot(&self, session_id: Option<&str>) -> Result<Option<CatalogSnapshot>> {
+        let Some(manager) = self.0.upgrade() else {
+            return Ok(None);
+        };
+        let selected = {
+            let sessions = manager
+                .sessions
+                .lock()
+                .map_err(|_| anyhow!("Session registry unavailable"))?;
+            match session_id {
+                Some(id) => sessions.get_key_value(id),
+                None => sessions.iter().max_by_key(|(_, handle)| handle.session),
+            }
+            .map(|(id, handle)| (id.clone(), handle.tx.clone()))
+        };
+        let Some((id, session)) = selected else {
+            return Ok(None);
+        };
+        let (reply, response) = mpsc::channel();
+        if session.send(Command::Inspect(reply)).is_err() {
+            return Ok(None);
+        }
+        match wait_for_command(response, &id, COMMAND_TIMEOUT) {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(error) if error.is::<SessionExpired>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 enum Command {
     Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
     Action(Value),
+    Inspect(Sender<Result<CatalogSnapshot>>),
     Cancel(Sender<Result<()>>),
     Stop,
 }
@@ -250,6 +288,10 @@ impl Sessions {
                 sessions: Mutex::new(BTreeMap::new()),
             }),
         }
+    }
+
+    pub(crate) fn catalog_reader(&self) -> CatalogReader {
+        CatalogReader(Arc::downgrade(&self.manager))
     }
 
     /// Stops and joins every active session worker so each pipeline flushes its
@@ -812,6 +854,18 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::Action(event) => self.send(event),
+            Command::Inspect(reply) => {
+                let _ = reply.send(Ok(CatalogSnapshot {
+                    session_id: self.stream.id.clone(),
+                    total: self.pipeline.catalog.len(),
+                    items: self
+                        .pipeline
+                        .catalog
+                        .items()
+                        .map(|item| item.inspection_record())
+                        .collect(),
+                }));
+            }
         }
     }
 

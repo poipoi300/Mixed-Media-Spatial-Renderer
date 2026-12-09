@@ -10,14 +10,15 @@ pub mod panel_ast;
 
 pub use content::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
-    ActionStateParams, ContentStamp, EnrichBatchItem, EnrichBatchParams, EnrichBatchResult,
-    EnrichItemOutput, EnricherItemState, FacetColumn, FacetColumnHeader, FacetSchema, FacetValue,
-    FacetValueKind, LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore,
-    LayoutScores, MediaDownloadParams, MediaFetchParams, MediaFetchResult,
-    MediaResolveStreamParams, PluginActivityNotice, PluginConfigureParams, PluginHealthResult,
-    PluginHelloParams, PluginHelloResult, Representation, RepresentationAccess, RepresentationRole,
-    ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
-    SourceValidateResult, PROTOCOL_VERSION,
+    ActionStateParams, CatalogOrigin, CatalogRecord, CatalogSnapshot, CatalogSnapshotParams,
+    ContentStamp, EnrichBatchItem, EnrichBatchParams, EnrichBatchResult, EnrichItemOutput,
+    EnricherItemState, FacetColumn, FacetColumnHeader, FacetSchema, FacetValue, FacetValueKind,
+    HttpBody, HttpRequest, HttpResponse, LayoutPointOutput, LayoutProjectParams,
+    LayoutProjectResult, LayoutScore, LayoutScores, MediaDownloadParams, MediaFetchParams,
+    MediaFetchResult, MediaResolveStreamParams, PluginActivityNotice, PluginConfigureParams,
+    PluginHealthResult, PluginHelloParams, PluginHelloResult, Representation, RepresentationAccess,
+    RepresentationRole, ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
+    SourceValidateParams, SourceValidateResult, PROTOCOL_VERSION,
 };
 pub use framing::{
     read_frame, write_binary_attachment, write_frame, write_json_rpc, BinaryAttachmentHeader,
@@ -30,9 +31,10 @@ pub use identity::{
     WIDGET_NAMESPACE_SEP,
 };
 pub use manifest::{
-    AcceptSelector, ActionDecl, DependencySpec, EnricherDecl, EnricherResource, LayoutDecl,
-    LayoutFacetInputs, LockedPlugin, ManifestError, PluginManifest, PluginPermissions,
-    PluginUserConfig, PluginsConfig, PluginsLockfile, ReleaseAssetDecl, SourceDecl,
+    http_prefix_matches, valid_http_prefix, AcceptSelector, ActionDecl, DependencySpec,
+    EnricherDecl, EnricherResource, HttpMethod, HttpRouteDecl, LayoutDecl, LayoutFacetInputs,
+    LockedPlugin, ManifestError, PluginManifest, PluginPermissions, PluginUserConfig,
+    PluginsConfig, PluginsLockfile, ReleaseAssetDecl, SourceDecl,
 };
 pub use panel_ast::{
     compose_plugin_sections, namespace_section_json, strip_plugin_controls, ComposedPanelResult,

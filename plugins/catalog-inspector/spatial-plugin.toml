@@ -1,0 +1,19 @@
+id = "catalog-inspector"
+name = "Catalog Inspector"
+description = "Read-only catalog records, summaries, and search"
+version = "0.1.0"
+runtime = "rust"
+entry = "spatial-plugin-catalog-inspector"
+host_api = "^1"
+default_enabled = false
+
+http_routes = [
+    { prefix = "/records", methods = ["GET"] },
+    { prefix = "/catalog/summary", methods = ["GET"] },
+    { prefix = "/search", methods = ["GET", "POST"] },
+    { prefix = "/proxy", methods = ["GET", "POST"] },
+]
+
+[permissions]
+catalog_read = true
+network = ["*"]

@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use spatial_api::{ControlValue, ControlValues, ProjectionPoint, WebMedia};
 use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
 use spatial_plugin_protocol::{
-    AcceptSelector, ContentStamp, EnrichBatchItem, EnrichItemOutput, EnricherItemState,
-    FacetColumn, FacetSchema, FacetValue, FacetValueKind, ItemKey, LayoutPointOutput,
-    Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy, SourceItem,
+    AcceptSelector, CatalogOrigin, CatalogRecord, ContentStamp, EnrichBatchItem, EnrichItemOutput,
+    EnricherItemState, FacetColumn, FacetSchema, FacetValue, FacetValueKind, ItemKey,
+    LayoutPointOutput, Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy,
+    SourceItem,
 };
 
 use crate::warm_cache::{CachedItem, MAX_ITEMS};
@@ -705,7 +706,6 @@ impl Catalog {
         highlight: Option<&str>,
     ) -> ProjectionPoint {
         let face = item.face();
-        let primary = item.primary();
         let path = item.primary_path().unwrap_or_default().to_owned();
         let face_path = face
             .and_then(file_path)
@@ -722,20 +722,7 @@ impl Catalog {
                 .get("std.links_to")
                 .map(FacetValue::as_display_string),
         });
-        let dimension = |key| match facets.get(key) {
-            Some(FacetValue::Int(size)) => u32::try_from(*size).ok(),
-            _ => None,
-        };
-        let duration = ["std.duration_s", "std.duration_seconds"]
-            .into_iter()
-            .find_map(|key| {
-                let seconds = match facets.get(key)? {
-                    FacetValue::Float(value) => *value as f32,
-                    FacetValue::Int(value) => *value as f32,
-                    _ => return None,
-                };
-                (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
-            });
+        let (width, height, duration_seconds) = item.dimensions(&facets, face);
         let caps = item
             .sources
             .iter()
@@ -750,16 +737,10 @@ impl Catalog {
             face_path,
             position: layout.position,
             group: layout.group.clone(),
-            width: primary
-                .and_then(|r| r.width)
-                .or_else(|| dimension("std.width"))
-                .or_else(|| face.and_then(|r| r.width)),
-            height: primary
-                .and_then(|r| r.height)
-                .or_else(|| dimension("std.height"))
-                .or_else(|| face.and_then(|r| r.height)),
+            width,
+            height,
             media_type: source.primary_kind.clone(),
-            duration_seconds: primary.and_then(|r| r.duration_seconds).or(duration),
+            duration_seconds,
             coordinate_labels: layout.coordinate_labels.clone(),
             web,
             score: highlight.and_then(|channel| item.score(channel)),
@@ -794,6 +775,72 @@ fn file_path(repr: &Representation) -> Option<&str> {
 }
 
 impl Item {
+    fn dimensions(
+        &self,
+        facets: &BTreeMap<String, FacetValue>,
+        face: Option<&Representation>,
+    ) -> (Option<u32>, Option<u32>, Option<f32>) {
+        let primary = self.primary();
+        let dimension = |key| match facets.get(key) {
+            Some(FacetValue::Int(size)) => u32::try_from(*size).ok(),
+            _ => None,
+        };
+        let duration = ["std.duration_s", "std.duration_seconds"]
+            .into_iter()
+            .find_map(|key| {
+                let seconds = match facets.get(key)? {
+                    FacetValue::Float(value) => *value as f32,
+                    FacetValue::Int(value) => *value as f32,
+                    _ => return None,
+                };
+                (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+            });
+        (
+            primary
+                .and_then(|r| r.width)
+                .or_else(|| dimension("std.width"))
+                .or_else(|| face.and_then(|r| r.width)),
+            primary
+                .and_then(|r| r.height)
+                .or_else(|| dimension("std.height"))
+                .or_else(|| face.and_then(|r| r.height)),
+            primary.and_then(|r| r.duration_seconds).or(duration),
+        )
+    }
+
+    pub(crate) fn inspection_record(&self) -> CatalogRecord {
+        let attributes = self.facets();
+        let (width, height, duration_seconds) = self.dimensions(&attributes, self.face());
+        CatalogRecord {
+            item_id: self.id,
+            item_key: self.key.clone(),
+            path: self.primary_path().unwrap_or_default().to_owned(),
+            media_type: self.sources[0].1.primary_kind.clone(),
+            width,
+            height,
+            duration_seconds,
+            origins: self
+                .origins()
+                .map(|(origin, key)| CatalogOrigin {
+                    plugin_id: origin.plugin_id.clone(),
+                    local_key: key.clone(),
+                })
+                .collect(),
+            attributes,
+            enricher_states: self
+                .enrichment
+                .iter()
+                .map(|(enricher, output)| {
+                    (
+                        format!("{}::{}", enricher.alias, enricher.id),
+                        output.state.clone(),
+                    )
+                })
+                .collect(),
+            scores: self.scores().collect(),
+        }
+    }
+
     pub fn origins(&self) -> impl Iterator<Item = (&Origin, &ItemKey)> {
         self.sources.iter().map(|((origin, key), _)| (origin, key))
     }

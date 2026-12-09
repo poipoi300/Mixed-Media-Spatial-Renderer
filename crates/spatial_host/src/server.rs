@@ -29,8 +29,8 @@ use spatial_api::{
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
-    ActionStateParams, ItemKey, MediaDownloadParams, MediaResolveStreamParams,
-    SourceValidateParams, SourceValidateResult,
+    ActionStateParams, HttpBody, HttpMethod, HttpRequest, HttpResponse, ItemKey,
+    MediaDownloadParams, MediaResolveStreamParams, SourceValidateParams, SourceValidateResult,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -40,6 +40,7 @@ use crate::scheduler::{Lane, Scheduler};
 use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
 use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
 
+const MAX_PLUGIN_HTTP_BODY: usize = 1024 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(20);
 const STREAM_RESOLVE_DEADLINE: Duration = Duration::from_secs(120);
@@ -171,6 +172,7 @@ impl Host {
         let packages = PackageManager::new(&state, supervisor.clone(), options);
         let scheduler = Scheduler::default();
         let sessions = Sessions::with_scheduler(supervisor.clone(), cache, scheduler.clone());
+        supervisor.attach_catalog(sessions.catalog_reader())?;
         Ok(Self {
             token,
             supervisor,
@@ -244,7 +246,7 @@ impl Host {
             return self.install_stream(request);
         }
         match self.route(&mut request, &method, &path) {
-            Ok((status, value)) => respond(request, status, value),
+            Ok(response) => respond_body(request, response.status, response.body),
             Err(failure) => {
                 let (status, body) = session_error(&failure);
                 respond(request, status, body)
@@ -252,7 +254,7 @@ impl Host {
         }
     }
 
-    fn route(&self, request: &mut Request, method: &Method, path: &str) -> Result<(u16, Value)> {
+    fn route(&self, request: &mut Request, method: &Method, path: &str) -> Result<HttpResponse> {
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
         let _interactive = match parts.as_slice() {
             ["media", ..] => {
@@ -305,7 +307,7 @@ impl Host {
                 match self.packages.preview(&body) {
                     Ok(Some(preview)) => json!(preview),
                     Ok(None) => json!(self.supervisor.preview(body)?),
-                    Err(failure) => return Ok(refused(&failure)),
+                    Err(failure) => return Ok(refused(&failure).into()),
                 }
             }
             (Method::Post, ["plugins", "resolve"]) => {
@@ -314,14 +316,14 @@ impl Host {
                     .resolve(read_body::<PluginResolveRequest>(request)?)
                 {
                     Ok(plan) => json!(plan),
-                    Err(failure) => return Ok(refused(&failure)),
+                    Err(failure) => return Ok(refused(&failure).into()),
                 }
             }
             (Method::Post, ["plugins", "rollback"]) => {
                 let _: PluginMutateRequest = read_body(request)?;
                 match self.packages.rollback() {
                     Ok(list) => json!(list),
-                    Err(failure) => return Ok(refused(&failure)),
+                    Err(failure) => return Ok(refused(&failure).into()),
                 }
             }
             (Method::Post, ["plugins", id, "legacy-axes"]) => {
@@ -341,7 +343,7 @@ impl Host {
                             Some(Failure::TimedOut | Failure::Cancelled) => 504,
                             _ => return Err(failure),
                         };
-                        return Ok((status, error(&failure.to_string())));
+                        return Ok((status, error(&failure.to_string())).into());
                     }
                 }
             }
@@ -349,7 +351,7 @@ impl Host {
                 let body: PluginMutateRequest = read_body(request)?;
                 match self.packages.uninstall(&decode_segment(id)?, body.cascade) {
                     Ok(list) => json!(list),
-                    Err(failure) => return Ok(refused(&failure)),
+                    Err(failure) => return Ok(refused(&failure).into()),
                 }
             }
             (Method::Post, ["plugins", id, "enable"]) => {
@@ -400,9 +402,66 @@ impl Host {
                 self.action_cancel(&decode_segment(job)?)?;
                 json!({})
             }
-            _ => return Ok((404, error("Unknown viewer API route"))),
+            _ => return self.plugin_http(request, method, path),
         };
-        Ok((200, value))
+        Ok((200, value).into())
+    }
+
+    fn plugin_http(
+        &self,
+        request: &mut Request,
+        method: &Method,
+        path: &str,
+    ) -> Result<HttpResponse> {
+        let unknown = || (404, error("Unknown viewer API route")).into();
+        let method = match method {
+            Method::Get => HttpMethod::Get,
+            Method::Post => HttpMethod::Post,
+            _ => return Ok(unknown()),
+        };
+        let Some(plugin) = self.supervisor.http_route(method, path)? else {
+            return Ok(unknown());
+        };
+        if !path.is_ascii()
+            || path
+                .bytes()
+                .any(|byte| !byte.is_ascii_graphic() || matches!(byte, b'#' | b'\\'))
+            || path[1..].split('/').any(|segment| {
+                let decoded = percent_decode_str(segment).decode_utf8();
+                segment.is_empty()
+                    || decoded.is_err()
+                    || decoded.is_ok_and(|segment| {
+                        matches!(segment.as_ref(), "." | "..")
+                            || segment.chars().any(char::is_control)
+                    })
+            })
+        {
+            bail!("Invalid plugin HTTP path");
+        }
+        let query = request.url().split_once('?').map_or("", |(_, query)| query);
+        let params = HttpRequest {
+            method,
+            path: path.to_owned(),
+            query: form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect(),
+            body: read_plugin_http_body(request)?,
+        };
+        let result = self
+            .supervisor
+            .call(&plugin, HTTP_HANDLE, &params, RPC_DEADLINE)
+            .and_then(|call| call.wait::<HttpResponse>(RPC_DEADLINE));
+        Ok(match result {
+            Ok(response) if (200..=599).contains(&response.status) => response,
+            Ok(_) => (502, error("Invalid plugin HTTP status")).into(),
+            Err(failure) => match failure.downcast_ref::<Failure>() {
+                Some(Failure::NotEnabled(_)) => unknown(),
+                Some(Failure::TimedOut | Failure::Cancelled) => {
+                    (504, error(&failure.to_string())).into()
+                }
+                _ => (502, error(&failure.to_string())).into(),
+            },
+        })
     }
 
     /// Spends the plan and streams the install's progress as NDJSON. Refusals
@@ -976,18 +1035,42 @@ fn read_projection(request: &mut Request) -> Result<ProjectionRequest> {
 }
 
 fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
-    if request.body_length().is_some_and(|size| size > MAX_BODY) {
-        bail!("Request body is too large")
+    let bytes = read_body_bytes(request, MAX_BODY)?;
+    serde_json::from_slice(&bytes).context("Invalid JSON request body")
+}
+
+fn read_body_bytes(request: &mut Request, limit: usize) -> Result<Vec<u8>> {
+    if request.body_length().is_some_and(|size| size > limit) {
+        bail!("Request body is too large");
     }
     let mut bytes = Vec::new();
     request
         .as_reader()
-        .take(MAX_BODY as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BODY {
-        bail!("Request body is too large")
+    if bytes.len() > limit {
+        bail!("Request body is too large");
     }
-    serde_json::from_slice(&bytes).context("Invalid JSON request body")
+    Ok(bytes)
+}
+
+fn read_plugin_http_body(request: &mut Request) -> Result<Option<HttpBody>> {
+    let json_body = single_header(request, "Content-Type")
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            let mime = value.trim().to_ascii_lowercase();
+            mime == "application/json" || mime.ends_with("+json")
+        });
+    let bytes = read_body_bytes(request, MAX_PLUGIN_HTTP_BODY)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let body = if json_body {
+        HttpBody::Json(serde_json::from_slice(&bytes).context("Invalid JSON request body")?)
+    } else {
+        HttpBody::Text(String::from_utf8(bytes).context("Request body must be UTF-8 text or JSON")?)
+    };
+    Ok(Some(body))
 }
 
 fn single_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -1125,11 +1208,21 @@ fn respond_stream(request: Request, mut stream: impl Read) -> std::io::Result<()
 }
 
 fn respond(request: Request, status: u16, value: Value) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(&value).expect("serializable HTTP response");
+    respond_body(request, status, HttpBody::Json(value))
+}
+
+fn respond_body(request: Request, status: u16, body: HttpBody) -> std::io::Result<()> {
+    let (mime, bytes) = match body {
+        HttpBody::Json(value) => (
+            "application/json",
+            serde_json::to_vec(&value).expect("serializable HTTP response"),
+        ),
+        HttpBody::Text(value) => ("text/plain; charset=utf-8", value.into_bytes()),
+    };
     let length = bytes.len();
     request.respond(Response::new(
         status.into(),
-        vec![content_type("application/json")],
+        vec![content_type(mime)],
         Cursor::new(bytes),
         Some(length),
         None,

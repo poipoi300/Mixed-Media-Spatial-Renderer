@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context};
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::protocol::content::methods;
 use crate::protocol::{
-    MemoryBudget, MemoryReservation, PluginActivityNotice, PluginHelloParams, RpcId, RpcMessage,
-    RpcNotification, RpcRequest, RpcResponse, SourceItemsBatchParams, MAX_FRAME_BYTES,
+    CatalogSnapshot, CatalogSnapshotParams, MemoryBudget, MemoryReservation, PluginActivityNotice,
+    PluginHelloParams, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+    SourceItemsBatchParams, MAX_FRAME_BYTES,
 };
 use crate::{rpc_failure, AttachmentMap, CancelToken, Result};
 
@@ -296,44 +297,18 @@ impl PluginContext {
         max_bytes: Option<usize>,
         deadline: Option<Instant>,
     ) -> Result<ReadItemData> {
-        self.cancel.check()?;
-        let id = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
-        let rpc_id = RpcId::Number(id);
-        let (sender, receiver) = mpsc::channel();
-        {
-            let mut state = self.connection.state.lock().unwrap();
-            ensure!(!state.closed, "plugin connection closed");
-            state.callbacks.insert(rpc_id.clone(), sender);
-        }
-        let _pending = PendingCallback {
-            connection: &self.connection,
-            id: rpc_id,
-        };
-        self.connection.send(RpcMessage::Request(RpcRequest::new(
-            id,
+        let (result, mut attachments) = self.callback(
             "host.read_item",
             json!({ "item_id": item_id, "repr_index": repr_index, "max_bytes": max_bytes }),
-        )))?;
-        let (response, mut attachments) = loop {
-            let interval = wait_interval(&self.cancel, deadline)?;
-            match receiver.recv_timeout(interval) {
-                Ok(reply) => break reply,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(error) => return Err(error).context("plugin connection closed"),
-            }
-        };
-        self.cancel.check()?;
-        if let Some(error) = response.error {
-            return Err(rpc_failure(error.code, error.message));
-        }
+            deadline,
+        )?;
         #[derive(Deserialize)]
         struct Metadata {
             mime: String,
             size: usize,
             attachment_id: u32,
         }
-        let metadata: Metadata =
-            serde_json::from_value(response.result.context("missing item metadata")?)?;
+        let metadata: Metadata = serde_json::from_value(result.context("missing item metadata")?)?;
         ensure!(metadata.attachment_id == 0, "unexpected item attachment ID");
         let bytes = attachments.remove(0).context("missing item attachment")?;
         ensure!(
@@ -348,6 +323,52 @@ impl PluginContext {
             mime: metadata.mime,
             bytes,
         })
+    }
+
+    /// Reads metadata for the requested session, or the latest live session.
+    /// A missing session returns `None`. The manifest must declare `catalog_read`.
+    pub fn catalog_snapshot(
+        &self,
+        params: CatalogSnapshotParams,
+    ) -> Result<Option<CatalogSnapshot>> {
+        let (result, _) = self.callback(methods::HOST_CATALOG_SNAPSHOT, json!(params), None)?;
+        Ok(serde_json::from_value(result.unwrap_or(Value::Null))?)
+    }
+
+    fn callback(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<Value>, AttachmentMap)> {
+        self.cancel.check()?;
+        let id = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
+        let rpc_id = RpcId::Number(id);
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut state = self.connection.state.lock().unwrap();
+            ensure!(!state.closed, "plugin connection closed");
+            state.callbacks.insert(rpc_id.clone(), sender);
+        }
+        let _pending = PendingCallback {
+            connection: &self.connection,
+            id: rpc_id,
+        };
+        self.connection
+            .send(RpcMessage::Request(RpcRequest::new(id, method, params)))?;
+        let (response, attachments) = loop {
+            let interval = wait_interval(&self.cancel, deadline)?;
+            match receiver.recv_timeout(interval) {
+                Ok(reply) => break reply,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => return Err(error).context("plugin connection closed"),
+            }
+        };
+        self.cancel.check()?;
+        if let Some(error) = response.error {
+            return Err(rpc_failure(error.code, error.message));
+        }
+        Ok((response.result, attachments))
     }
 
     fn notify(&self, method: &str, params: impl Serialize) -> Result<()> {

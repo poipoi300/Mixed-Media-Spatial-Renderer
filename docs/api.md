@@ -31,6 +31,52 @@ JSON request bodies are capped at 16 MiB. Successful NDJSON responses from
 `/catalog/stream` and `/plugins/install` send `Cache-Control: no-store` and
 `X-Content-Type-Options: nosniff`.
 
+### Optional catalog inspection
+
+Build the bundled inspector with `cargo build --release -p spatial-plugin-catalog-inspector`
+alongside the host. With `--plugins-dir plugins`, enable `builtin:catalog-inspector`
+in Plugins or send an authenticated `POST /plugins/builtin%3Acatalog-inspector/enable`
+with an empty JSON object. The inspector starts disabled. All its routes require
+`X-Spatial-Token` and the host's usual request checks.
+
+| Endpoint | Result |
+|---|---|
+| `GET /records` | A page of records in item-key order |
+| `GET /records/<key>` | One record by percent-encoded item key, including raw facet values, scores, enricher states, and source provenance |
+| `GET /catalog/summary` | Total records, counts by media type and source plugin, distinct value counts by facet key, and score channel names |
+| `GET /search`, `POST /search` | A page of matching records with optional score ranking |
+
+Pass `session_id` to select a live streaming catalog. With no session specified,
+the inspector uses the most recently created active session. A missing session
+or keyed item returns `404`. Each request gets a fresh snapshot, so a probe or
+enricher completing between requests can change results.
+
+Lists take `offset` (default 0) and `limit` (default 100, maximum 500).
+The page's `total` counts matches before pagination. Filter with `media_type`,
+`origin` (canonical plugin ID), `facet=key:value` (exact value or list member),
+and `q` (case-insensitive substring of a key, path, or facet value).
+Search also accepts `score_channel` and `min_score`. A channel sorts highest
+scores first, with unscored records last and ties broken by item key.
+`min_score` requires a channel and excludes unscored records.
+For `POST /search`, a JSON object can supply these same fields and overrides
+matching URL query parameters.
+
+Set `upstreams` in the inspector's plugin configuration to enable
+`GET` and `POST /proxy/<name>/...`. Enter one `prefix=base_url` rule per
+line. For example, `/proxy/demo=https://example.com/api` sends
+`/proxy/demo/results?q=tree` to `https://example.com/api/results?q=tree`.
+The first matching prefix wins. Upstream URLs must use HTTP(S) and be covered
+by the plugin's network permission. Forwarding sends the method, path suffix,
+query, and POST body. It omits the original headers and disables redirects.
+An empty configuration or unmatched proxy path returns `404`.
+
+Plugin manifests declare `http_routes` with a literal prefix and a list of
+methods (`GET` and/or `POST`). Prefixes match whole path segments, with
+the longest match winning and equal lengths ordered by canonical plugin ID.
+Core routes and their namespaces are reserved. Plugin HTTP bodies are capped
+at 1 MiB. Hosts send no HTTP headers to plugins. The `catalog_read`
+permission enables the read-only `host.catalog_snapshot` callback.
+
 **URL catalogs.** The bundled URL Catalog plugin ingests web pages through
 `sources`. The legacy `url_catalogs` array describes the same kind of source.
 Every field but `url` may be left out:

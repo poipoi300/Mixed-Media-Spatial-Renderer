@@ -142,6 +142,7 @@ pub struct PluginPermissions {
     pub network: Vec<String>,
     pub browser_cookies: bool,
     pub gpu: bool,
+    pub catalog_read: bool,
     pub subprocesses: Vec<String>,
 }
 
@@ -157,6 +158,9 @@ impl PluginPermissions {
         }
         if self.browser_cookies {
             out.push("browser_cookies".to_owned());
+        }
+        if self.catalog_read {
+            out.push("catalog_read".to_owned());
         }
         if self.gpu {
             out.push("gpu".to_owned());
@@ -197,6 +201,60 @@ pub struct ReleaseAssetDecl {
     pub binary_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+/// Segment-boundary prefix for requests handled by a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRouteDecl {
+    pub prefix: String,
+    pub methods: Vec<HttpMethod>,
+}
+
+impl HttpRouteDecl {
+    pub fn matches(&self, method: HttpMethod, path: &str) -> bool {
+        self.methods.contains(&method) && http_prefix_matches(&self.prefix, path)
+    }
+}
+
+pub fn http_prefix_matches(prefix: &str, path: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+/// Literal, normalized prefixes used in manifests and upstream configuration.
+pub fn valid_http_prefix(prefix: &str) -> bool {
+    prefix.strip_prefix('/').is_some_and(|tail| {
+        tail.split('/').all(|segment| {
+            !segment.is_empty()
+                && !matches!(segment, "." | "..")
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                })
+        })
+    })
+}
+
+const CORE_HTTP_PREFIXES: &[&str] = &[
+    "/health",
+    "/projection",
+    "/catalog/stream",
+    "/catalog/cancel",
+    "/tasks",
+    "/viewport",
+    "/media",
+    "/plugins",
+    "/sources",
+    "/actions",
+    "/items",
+];
+
 /// Parsed and validated `spatial-plugin.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -213,6 +271,10 @@ pub struct PluginManifest {
     pub license: Option<String>,
     pub runtime: PluginRuntimeKind,
     pub entry: String,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+    #[serde(default)]
+    pub http_routes: Vec<HttpRouteDecl>,
     #[serde(default)]
     pub yanked: bool,
     /// Supported target platforms (`linux`, `macos`, `windows`); empty means all.
@@ -277,6 +339,25 @@ impl PluginManifest {
                 "runtime",
                 "expected rust, python, go, or luau".to_owned(),
             ));
+        }
+        for route in &self.http_routes {
+            if route.methods.is_empty() || !valid_http_prefix(&route.prefix) {
+                return Err(ManifestError::InvalidField(
+                    "http_routes",
+                    format!(
+                        "expected a normalized prefix and at least one method: {:?}",
+                        route.prefix
+                    ),
+                ));
+            }
+            if CORE_HTTP_PREFIXES.iter().any(|core| {
+                http_prefix_matches(core, &route.prefix) || http_prefix_matches(&route.prefix, core)
+            }) {
+                return Err(ManifestError::InvalidField(
+                    "http_routes",
+                    format!("prefix {:?} overlaps a core route", route.prefix),
+                ));
+            }
         }
         for dep_key in self.dependencies.keys() {
             let parsed = CanonicalPluginId::parse(dep_key)
@@ -396,8 +477,8 @@ impl PluginsLockfile {
 /// User-level plugin preferences & tombstones stored in `plugins.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginUserConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub settings: ControlValues,
 }
@@ -417,14 +498,15 @@ pub struct PluginsConfig {
 }
 
 impl PluginsConfig {
-    pub fn is_enabled(&self, id: &CanonicalPluginId) -> bool {
+    pub fn is_enabled(&self, id: &CanonicalPluginId, manifest: &PluginManifest) -> bool {
         self.plugins
             .get(&id.to_string())
-            .is_none_or(|cfg| cfg.enabled)
+            .and_then(|cfg| cfg.enabled)
+            .unwrap_or(manifest.default_enabled)
     }
 
     pub fn set_enabled(&mut self, id: &CanonicalPluginId, enabled: bool) {
-        self.plugins.entry(id.to_string()).or_default().enabled = enabled;
+        self.plugins.entry(id.to_string()).or_default().enabled = Some(enabled);
     }
 
     pub fn settings_for(&self, id: &CanonicalPluginId) -> ControlValues {

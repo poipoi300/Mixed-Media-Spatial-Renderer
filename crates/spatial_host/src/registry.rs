@@ -9,7 +9,7 @@ use spatial_api::{
     PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
 };
 use spatial_plugin_protocol::{
-    CanonicalPluginId, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
+    CanonicalPluginId, HttpMethod, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
 };
 
 use crate::core_builtin::{COLUMNS, GRID, LOCAL_FS, PROBE, SPACING};
@@ -139,7 +139,7 @@ impl Registry {
             registry.config.aliases.insert(key.clone(), alias.clone());
             let data_dir = state_dir.join("plugins").join(id.short_hash());
             fs::create_dir_all(data_dir.join("cache"))?;
-            let enabled = registry.config.is_enabled(&id);
+            let enabled = registry.config.is_enabled(&id, &manifest);
             let settings = registry.config.settings_for(&id);
             registry.plugins.insert(
                 key,
@@ -181,17 +181,14 @@ impl Registry {
             if self.plugins.contains_key(&key) {
                 bail!("Duplicate plugin {}", entry.id)
             }
-            let enabled = self.config.is_enabled(&entry.id);
-            let settings = self.config.settings_for(&entry.id);
-            let plugin = match crate::pkgmgr::lockfile::plugin_from_lock(
-                state_dir, entry, enabled, settings,
-            ) {
-                Ok(plugin) => plugin,
-                Err(error) => {
-                    eprintln!("Skipping installed plugin {}: {error:#}", entry.id);
-                    continue;
-                }
-            };
+            let plugin =
+                match crate::pkgmgr::lockfile::plugin_from_lock(state_dir, entry, &self.config) {
+                    Ok(plugin) => plugin,
+                    Err(error) => {
+                        eprintln!("Skipping installed plugin {}: {error:#}", entry.id);
+                        continue;
+                    }
+                };
             if self
                 .plugins
                 .values()
@@ -265,12 +262,7 @@ impl Registry {
         let config = crate::pkgmgr::read_config(state);
         let mut upserts = Vec::new();
         for entry in &lock.plugins {
-            let plugin = crate::pkgmgr::lockfile::plugin_from_lock(
-                state,
-                entry,
-                config.is_enabled(&entry.id),
-                config.settings_for(&entry.id),
-            )?;
+            let plugin = crate::pkgmgr::lockfile::plugin_from_lock(state, entry, &config)?;
             let unchanged = self.plugins.get(&entry.id.to_string()).is_some_and(|old| {
                 old.dir == plugin.dir
                     && old.data_dir == plugin.data_dir
@@ -334,7 +326,7 @@ impl Registry {
     pub fn apply(&mut self, change: &mut PluginChange, current: PluginsConfig) -> Result<()> {
         let mut config = current.clone();
         for plugin in &mut change.upserts {
-            plugin.enabled = current.is_enabled(&plugin.id);
+            plugin.enabled = current.is_enabled(&plugin.id, &plugin.manifest);
             plugin.settings = current.settings_for(&plugin.id);
             plugin.status = if plugin.enabled {
                 PluginStatus::Starting
@@ -480,17 +472,12 @@ impl Registry {
     }
 
     pub fn set_config(&mut self, id: &str, values: ControlValues) -> Result<()> {
-        let canonical = self
-            .plugins
-            .get(id)
-            .with_context(|| format!("Unknown plugin {id}"))?
-            .id
-            .clone();
+        if !self.plugins.contains_key(id) {
+            bail!("Unknown plugin {id}");
+        }
         let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
         let mut config = self.read_live_config()?;
-        let live_enabled = config.is_enabled(&canonical);
         let entry = config.plugins.entry(id.to_owned()).or_default();
-        entry.enabled = live_enabled;
         entry.settings = values.clone();
         self.save(&config)?;
         self.config = config;
@@ -498,6 +485,22 @@ impl Registry {
         plugin.config_rev += 1;
         plugin.settings = values;
         Ok(())
+    }
+
+    pub fn http_route(&self, method: HttpMethod, path: &str) -> Option<String> {
+        self.plugins
+            .iter()
+            .filter(|(_, plugin)| plugin.enabled)
+            .flat_map(|(id, plugin)| {
+                plugin
+                    .manifest
+                    .http_routes
+                    .iter()
+                    .map(move |route| (id, route))
+            })
+            .filter(|(_, route)| route.matches(method, path))
+            .min_by(|(a_id, a), (b_id, b)| b.prefix.len().cmp(&a.prefix.len()).then(a_id.cmp(b_id)))
+            .map(|(id, _)| id.clone())
     }
 
     pub fn list(&self) -> PluginsListResponse {

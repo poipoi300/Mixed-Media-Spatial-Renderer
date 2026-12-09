@@ -215,10 +215,10 @@ pub fn load_manifest(state: &Path, entry: &LockedPlugin) -> Result<PluginManifes
 pub fn plugin_from_lock(
     state: &Path,
     entry: &LockedPlugin,
-    enabled: bool,
-    settings: spatial_api::ControlValues,
+    config: &spatial_plugin_protocol::PluginsConfig,
 ) -> Result<Plugin> {
     let manifest = load_manifest(state, entry)?;
+    let enabled = config.is_enabled(&entry.id, &manifest);
     Ok(Plugin {
         id: entry.id.clone(),
         alias: entry.alias.clone(),
@@ -227,7 +227,7 @@ pub fn plugin_from_lock(
         data_dir: data_path(state, entry)?,
         manifest,
         enabled,
-        settings,
+        settings: config.settings_for(&entry.id),
         config_rev: 1,
         worker_gen: 0,
         status: if enabled {

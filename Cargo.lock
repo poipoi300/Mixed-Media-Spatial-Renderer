@@ -6418,6 +6418,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial-plugin-catalog-inspector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "spatial_sdk",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "spatial-plugin-dimensions"
 version = "0.1.0"
 dependencies = [
@@ -6505,6 +6518,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "errno",
+ "form_urlencoded",
  "getrandom 0.4.3",
  "gif",
  "hex",

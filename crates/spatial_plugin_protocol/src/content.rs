@@ -10,13 +10,83 @@ use spatial_api::{
 };
 
 use crate::identity::ItemKey;
-use crate::manifest::AcceptSelector;
+use crate::manifest::{AcceptSelector, HttpMethod};
+use serde_json::Value;
+
+/// HTTP RPC bodies carry their format separately so JSON strings and plain text
+/// remain distinct. No HTTP headers cross the plugin boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "format", content = "value", rename_all = "snake_case")]
+pub enum HttpBody {
+    Json(Value),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    /// Origin-relative URL path, with escape sequences preserved.
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Option<HttpBody>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: HttpBody,
+}
+
+impl From<(u16, Value)> for HttpResponse {
+    fn from((status, value): (u16, Value)) -> Self {
+        Self {
+            status,
+            body: HttpBody::Json(value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSnapshotParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub session_id: String,
+    pub total: usize,
+    pub items: Vec<CatalogRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecord {
+    pub item_id: u64,
+    pub item_key: ItemKey,
+    pub path: String,
+    pub media_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_seconds: Option<f32>,
+    pub origins: Vec<CatalogOrigin>,
+    pub attributes: BTreeMap<String, FacetValue>,
+    pub enricher_states: BTreeMap<String, EnricherItemState>,
+    pub scores: BTreeMap<String, f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogOrigin {
+    pub plugin_id: String,
+    pub local_key: ItemKey,
+}
 
 /// Current host↔plugin protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Standard JSON-RPC method names.
 pub mod methods {
+    pub const HTTP_HANDLE: &str = "http.handle";
+    pub const HOST_CATALOG_SNAPSHOT: &str = "host.catalog_snapshot";
     pub const PLUGIN_HELLO: &str = "plugin.hello";
     pub const PLUGIN_CONFIGURE: &str = "plugin.configure";
     pub const PLUGIN_HEALTH: &str = "plugin.health";

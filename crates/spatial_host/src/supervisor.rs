@@ -19,14 +19,16 @@ use spatial_api::{
 };
 use spatial_plugin_protocol::content::{methods::*, ActionUpdate};
 use spatial_plugin_protocol::{
-    CancelParams, ContentStamp, FrameKind, MemoryReservation, PluginActivityNotice,
-    PluginConfigureParams, PluginHealthResult, PluginHelloParams, PluginHelloResult, PluginsConfig,
-    PluginsLockfile, RpcError, RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
-    SourceIngestParams, SourceItemsBatchParams, PROTOCOL_VERSION,
+    CancelParams, CatalogSnapshotParams, ContentStamp, FrameKind, HttpMethod, MemoryReservation,
+    PluginActivityNotice, PluginConfigureParams, PluginHealthResult, PluginHelloParams,
+    PluginHelloResult, PluginsConfig, PluginsLockfile, RpcError, RpcId, RpcMessage,
+    RpcNotification, RpcRequest, RpcResponse, SourceIngestParams, SourceItemsBatchParams,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
+use crate::session::CatalogReader;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
 
 pub use crate::registry::{Plugin, PluginChange};
@@ -236,6 +238,8 @@ type CommitLock = Box<
 enum Command {
     Stop,
     Plugins(mpsc::Sender<Vec<Plugin>>),
+    HttpRoute(HttpMethod, String, mpsc::Sender<Option<String>>),
+    AttachCatalog(CatalogReader),
     Subscribe(u64, SyncSender<Event>),
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
@@ -256,6 +260,7 @@ enum Command {
     Credit(String, u64),
     Io(String, u64, TransportEvent),
     ReadReady(String, u64, u64, RpcId, String, Result<Vec<u8>>),
+    CatalogReady(String, u64, RpcResponse),
 }
 
 pub(crate) struct ActionWatch {
@@ -337,6 +342,7 @@ struct Active {
     next_check: Instant,
     in_flight: BTreeMap<u64, InFlight>,
     reads: usize,
+    catalog_reads: usize,
 }
 
 struct SourceListener {
@@ -364,6 +370,7 @@ impl YieldWait {
 
 struct Actor {
     registry: Registry,
+    catalog: Option<CatalogReader>,
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, SyncSender<Event>>,
     sources: BTreeMap<u64, SourceListener>,
@@ -415,6 +422,16 @@ impl Supervisor {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Plugins(tx))?;
         rx.recv().context("Supervisor stopped")
+    }
+
+    pub(crate) fn http_route(&self, method: HttpMethod, path: &str) -> Result<Option<String>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::HttpRoute(method, path.to_owned(), tx))?;
+        rx.recv().context("Supervisor stopped")
+    }
+
+    pub(crate) fn attach_catalog(&self, catalog: CatalogReader) -> Result<()> {
+        self.send(Command::AttachCatalog(catalog))
     }
 
     fn admin<T: DeserializeOwned>(&self, op: Admin) -> Result<T> {
@@ -629,6 +646,7 @@ impl Actor {
                 })
                 .collect(),
             registry,
+            catalog: None,
             listeners: BTreeMap::new(),
             sources: BTreeMap::new(),
             action_listeners: BTreeMap::new(),
@@ -781,6 +799,10 @@ impl Actor {
             Command::Plugins(reply) => {
                 let _ = reply.send(self.registry.plugins.values().cloned().collect());
             }
+            Command::HttpRoute(method, path, reply) => {
+                let _ = reply.send(self.registry.http_route(method, &path));
+            }
+            Command::AttachCatalog(catalog) => self.catalog = Some(catalog),
             Command::Subscribe(id, target) => {
                 self.listeners.insert(id, target);
                 for (plugin_id, notice) in &self.activities {
@@ -881,6 +903,19 @@ impl Actor {
                     .is_some_and(|plugin| plugin.worker_gen == generation)
                 {
                     self.io(&id, event);
+                }
+            }
+            Command::CatalogReady(id, generation, response) => {
+                if self
+                    .registry
+                    .plugins
+                    .get(&id)
+                    .is_some_and(|plugin| plugin.worker_gen == generation)
+                {
+                    if let Some(active) = self.active(&id) {
+                        active.catalog_reads = active.catalog_reads.saturating_sub(1);
+                        let _ = self.packet(&id, RpcMessage::Response(response), 0, Vec::new());
+                    }
                 }
             }
             Command::ReadReady(id, generation, call, request, mime, bytes) => {
@@ -1162,6 +1197,7 @@ impl Actor {
                     next_check: now + HEALTH_INTERVAL,
                     in_flight: BTreeMap::new(),
                     reads: 0,
+                    catalog_reads: 0,
                 });
             }
             Err(error) => self.reset(id, &error.to_string(), true),
@@ -1603,6 +1639,11 @@ impl Actor {
             {
                 self.read_item(id, request);
             }
+            RpcMessage::Request(request)
+                if request.jsonrpc == "2.0" && request.method == HOST_CATALOG_SNAPSHOT =>
+            {
+                self.catalog_snapshot(id, request);
+            }
             RpcMessage::Request(request) if request.jsonrpc == "2.0" => {
                 let response = RpcResponse::err(
                     request.id,
@@ -1719,6 +1760,92 @@ impl Actor {
                     }
                 }
             }
+        }
+    }
+
+    fn catalog_snapshot(&mut self, id: &str, request: RpcRequest) {
+        let reply = |this: &mut Self, response| {
+            let _ = this.packet(id, RpcMessage::Response(response), 0, Vec::new());
+        };
+        let plugin = &self.registry.plugins[id];
+        if !(plugin.enabled && plugin.manifest.permissions.catalog_read) {
+            reply(
+                self,
+                RpcResponse::err(request.id, RpcError::new(-32001, "access denied")),
+            );
+            return;
+        }
+        let generation = plugin.worker_gen;
+        let params = if request.params.is_null() {
+            Ok(CatalogSnapshotParams::default())
+        } else {
+            serde_json::from_value::<CatalogSnapshotParams>(request.params)
+        };
+        let Ok(params) = params else {
+            reply(
+                self,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid catalog snapshot parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(catalog) = self.catalog.clone() else {
+            reply(self, RpcResponse::ok(request.id, Value::Null));
+            return;
+        };
+        let Some(active) = self.active(id) else {
+            return;
+        };
+        if active.catalog_reads >= 8 {
+            reply(
+                self,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Too many catalog reads"),
+                ),
+            );
+            return;
+        }
+        active.catalog_reads += 1;
+        let tx = self.tx.clone();
+        let plugin_id = id.to_owned();
+        let request_id = request.id;
+        let failure_id = request_id.clone();
+        let started = thread::Builder::new()
+            .name("spatial-catalog-read".into())
+            .spawn(move || {
+                let result = catalog
+                    .snapshot(params.session_id.as_deref())
+                    .and_then(|snapshot| {
+                        let payload = serde_json::to_vec(&snapshot)?;
+                        if payload.len() > MAX_FRAME_BYTES - 1024 {
+                            bail!("Catalog snapshot exceeds the plugin frame limit");
+                        }
+                        Ok(serde_json::from_slice(&payload)?)
+                    });
+                let response = match result {
+                    Ok(snapshot) => RpcResponse::ok(request_id, snapshot),
+                    Err(error) => RpcResponse::err(
+                        request_id,
+                        RpcError::new(RpcError::INTERNAL_ERROR, error.to_string()),
+                    ),
+                };
+                let _ = tx.send(Command::CatalogReady(plugin_id, generation, response));
+            });
+        if started.is_err() {
+            self.active(id).expect("active worker").catalog_reads -= 1;
+            reply(
+                self,
+                RpcResponse::err(
+                    failure_id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Cannot start catalog read"),
+                ),
+            );
         }
     }
 

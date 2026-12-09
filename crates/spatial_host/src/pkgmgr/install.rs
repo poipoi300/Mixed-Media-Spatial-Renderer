@@ -206,12 +206,7 @@ impl InstallJob {
             out.progress(Some(id), format!("Installing {id} {}", node.locked.version))?;
             self.fetch_and_build(node, out, deadline, created)?;
             let config = read_config(&self.inner.state);
-            let plugin = lockfile::plugin_from_lock(
-                &self.inner.state,
-                &node.locked,
-                config.is_enabled(id),
-                config.settings_for(id),
-            )?;
+            let plugin = lockfile::plugin_from_lock(&self.inner.state, &node.locked, &config)?;
             out.progress(
                 Some(id),
                 format!(
@@ -445,13 +440,7 @@ pub(super) fn rollback(
             continue;
         }
         let config = read_config(&inner.state);
-        let plugin = lockfile::plugin_from_lock(
-            &inner.state,
-            entry,
-            config.is_enabled(&entry.id),
-            config.settings_for(&entry.id),
-        )
-        .map_err(|error| {
+        let plugin = lockfile::plugin_from_lock(&inner.state, entry, &config).map_err(|error| {
             PkgError::Conflict(format!(
                 "The earlier state of {} is no longer complete: {error:#}",
                 entry.id
@@ -554,7 +543,7 @@ fn publish_probed(
                     let live = current.settings_for(&plugin.id);
                     if live != plugin.settings {
                         plugin.settings = live;
-                        plugin.enabled = current.is_enabled(&plugin.id);
+                        plugin.enabled = current.is_enabled(&plugin.id, &plugin.manifest);
                         on_reprobe(plugin).map_err(PublishError::Internal)?;
                         probe::probe(plugin)
                             .with_context(|| {
@@ -634,7 +623,7 @@ pub(super) fn preview_change(
             None => lockfile::load_manifest(&inner.state, entry)
                 .map_err(|error| PkgError::Conflict(error.to_string()))?,
         };
-        if config.is_enabled(&entry.id) {
+        if config.is_enabled(&entry.id, &manifest) {
             for layout in &manifest.layouts {
                 let id = format!("{}::{}", entry.alias, layout.id);
                 response.changed_layout_ids.push(id.clone());

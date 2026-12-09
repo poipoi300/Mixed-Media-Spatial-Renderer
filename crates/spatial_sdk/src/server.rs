@@ -16,8 +16,8 @@ use crate::protocol::content::methods::*;
 use crate::protocol::*;
 use crate::{
     connect_from_env, rpc_failure, unsupported, ActionHandler, AttachmentMap, CancelToken,
-    EnricherHandler, LayoutHandler, PluginContext, PluginIdentity, PluginLifecycle, Result,
-    RpcFailure, SourceHandler,
+    EnricherHandler, HttpHandler, LayoutHandler, PluginContext, PluginIdentity, PluginLifecycle,
+    Result, RpcFailure, SourceHandler,
 };
 
 const MAX_ACTIVE_REQUESTS: usize = 64;
@@ -29,6 +29,7 @@ pub struct PluginServer {
     enricher: Option<Arc<dyn EnricherHandler>>,
     layout: Option<Arc<dyn LayoutHandler>>,
     action: Option<Arc<dyn ActionHandler>>,
+    http: Option<Arc<dyn HttpHandler>>,
 }
 
 impl PluginServer {
@@ -40,6 +41,7 @@ impl PluginServer {
             enricher: None,
             layout: None,
             action: None,
+            http: None,
         }
     }
 
@@ -65,6 +67,11 @@ impl PluginServer {
 
     pub fn with_action(mut self, handler: impl ActionHandler) -> Self {
         self.action = Some(Arc::new(handler));
+        self
+    }
+
+    pub fn with_http(mut self, handler: impl HttpHandler) -> Self {
+        self.http = Some(Arc::new(handler));
         self
     }
 
@@ -401,6 +408,7 @@ impl PluginServer {
                 value(())
             }
             PLUGIN_HEALTH => value(self.lifecycle.health(ctx)?),
+            HTTP_HANDLE => value(handler(&self.http, method)?.handle(ctx, params(input)?)?),
             SOURCE_SCHEMA => value(handler(&self.source, method)?.schema(ctx)?),
             SOURCE_VALIDATE => value(handler(&self.source, method)?.validate(ctx, params(input)?)?),
             SOURCE_INGEST => {
