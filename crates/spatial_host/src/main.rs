@@ -151,34 +151,15 @@ mod shutdown_signal {
 
     static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn errno_ptr() -> *mut libc::c_int {
-        libc::__errno_location()
-    }
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    unsafe fn errno_ptr() -> *mut libc::c_int {
-        libc::__error()
-    }
-
     extern "C" fn handle_signal(_signal: libc::c_int) {
-        let saved_errno = unsafe { *errno_ptr() };
+        let saved_errno = errno::errno();
         let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
         if fd >= 0 {
             let byte = [1u8];
             // POSIX async-signal-safe non-blocking write to unblock the watcher thread.
             let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
         }
-        unsafe {
-            *errno_ptr() = saved_errno;
-        }
+        errno::set_errno(saved_errno);
     }
 
     pub(super) struct ShutdownGuard {
