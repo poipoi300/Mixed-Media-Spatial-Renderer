@@ -863,6 +863,8 @@ class EnrichBatch:
     items: list[EnrichBatchItem] = field(default_factory=list)
     control_values: dict[str, Any] = field(default_factory=dict)
     attachments: MessageAttachments = field(default_factory=MessageAttachments)
+    lend_gpu: bool = field(default=False, kw_only=True)
+    lend_gpu_epoch: int = field(default=0, kw_only=True)
 
     @classmethod
     def from_dict(
@@ -880,6 +882,8 @@ class EnrichBatch:
             request_id=request_id,
             items=items,
             control_values=dict(raw.get("control_values", {})),
+            lend_gpu=bool(raw.get("lend_gpu", False)),
+            lend_gpu_epoch=int(raw.get("lend_gpu_epoch", 0)),
             attachments=attachments if attachments is not None else MessageAttachments(),
         )
 

@@ -508,6 +508,8 @@ type EnrichBatchParams struct {
 	RequestID     uint64              `json:"request_id"`
 	Items         []EnrichBatchItem   `json:"items"`
 	ControlValues map[string]any      `json:"control_values"`
+	LendGPU       bool                `json:"lend_gpu,omitempty"`
+	LendGPUEpoch  uint64              `json:"lend_gpu_epoch,omitempty"`
 	Attachments   *MessageAttachments `json:"-"`
 }
 

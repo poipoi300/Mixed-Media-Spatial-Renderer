@@ -472,6 +472,14 @@ pub struct EnrichBatchParams {
     pub items: Vec<EnrichBatchItem>,
     #[serde(default)]
     pub control_values: ControlValues,
+    /// True while a connected viewer explicitly opted in to lending its GPU.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lend_gpu: bool,
+    /// Monotonic host-assigned ID incremented each time GPU lending transitions
+    /// from off to on, so plugins can detect a fresh opt-in even if no batch
+    /// ran while lending was off.
+    #[serde(default, skip_serializing_if = "session_is_unset")]
+    pub lend_gpu_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
