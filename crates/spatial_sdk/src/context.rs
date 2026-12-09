@@ -325,7 +325,8 @@ impl PluginContext {
         })
     }
 
-    /// Reads metadata for the requested session, or the latest live session.
+    /// Reads one page or keyed record from the requested session, or the latest live session.
+    /// Use the returned session ID and cursor to continue reading the same session.
     /// A missing session returns `None`. The manifest must declare `catalog_read`.
     pub fn catalog_snapshot(
         &self,

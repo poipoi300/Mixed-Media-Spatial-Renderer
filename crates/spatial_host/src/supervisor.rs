@@ -23,7 +23,7 @@ use spatial_plugin_protocol::{
     PluginActivityNotice, PluginConfigureParams, PluginHealthResult, PluginHelloParams,
     PluginHelloResult, PluginsConfig, PluginsLockfile, RpcError, RpcId, RpcMessage,
     RpcNotification, RpcRequest, RpcResponse, SourceIngestParams, SourceItemsBatchParams,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 
 use crate::catalog::{approved_path, Attachments};
@@ -1820,14 +1820,8 @@ impl Actor {
             .name("spatial-catalog-read".into())
             .spawn(move || {
                 let result = catalog
-                    .snapshot(params.session_id.as_deref())
-                    .and_then(|snapshot| {
-                        let payload = serde_json::to_vec(&snapshot)?;
-                        if payload.len() > MAX_FRAME_BYTES - 1024 {
-                            bail!("Catalog snapshot exceeds the plugin frame limit");
-                        }
-                        Ok(serde_json::from_slice(&payload)?)
-                    });
+                    .snapshot(params)
+                    .and_then(|snapshot| Ok(serde_json::to_value(snapshot)?));
                 let response = match result {
                     Ok(snapshot) => RpcResponse::ok(request_id, snapshot),
                     Err(error) => RpcResponse::err(

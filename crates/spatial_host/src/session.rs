@@ -17,7 +17,7 @@ use spatial_api::{
     CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
 };
 use spatial_plugin_protocol::{
-    CatalogSnapshot, ItemKey, PluginActivityNotice, RepresentationAccess,
+    CatalogSnapshot, CatalogSnapshotParams, ItemKey, PluginActivityNotice, RepresentationAccess,
 };
 
 use crate::catalog::Identities;
@@ -64,7 +64,10 @@ struct SessionHandle {
 pub(crate) struct CatalogReader(Weak<Manager>);
 
 impl CatalogReader {
-    pub(crate) fn snapshot(&self, session_id: Option<&str>) -> Result<Option<CatalogSnapshot>> {
+    pub(crate) fn snapshot(
+        &self,
+        params: CatalogSnapshotParams,
+    ) -> Result<Option<CatalogSnapshot>> {
         let Some(manager) = self.0.upgrade() else {
             return Ok(None);
         };
@@ -73,7 +76,7 @@ impl CatalogReader {
                 .sessions
                 .lock()
                 .map_err(|_| anyhow!("Session registry unavailable"))?;
-            match session_id {
+            match params.session_id.as_deref() {
                 Some(id) => sessions.get_key_value(id),
                 None => sessions.iter().max_by_key(|(_, handle)| handle.session),
             }
@@ -83,7 +86,7 @@ impl CatalogReader {
             return Ok(None);
         };
         let (reply, response) = mpsc::channel();
-        if session.send(Command::Inspect(reply)).is_err() {
+        if session.send(Command::Inspect(params, reply)).is_err() {
             return Ok(None);
         }
         match wait_for_command(response, &id, COMMAND_TIMEOUT) {
@@ -99,7 +102,7 @@ enum Command {
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
     Action(Value),
-    Inspect(Sender<Result<CatalogSnapshot>>),
+    Inspect(CatalogSnapshotParams, Sender<Result<CatalogSnapshot>>),
     Cancel(Sender<Result<()>>),
     Stop,
 }
@@ -667,7 +670,7 @@ impl Publication {
 }
 
 impl WorkerStart {
-    fn run(self, rx: &Receiver<Command>) -> Result<()> {
+    fn into_worker(self, now: Instant) -> (Worker, Startup) {
         let Self {
             id,
             request,
@@ -679,13 +682,11 @@ impl WorkerStart {
             lookup,
             session,
         } = self;
-        let events = supervisor.subscribe(session)?;
-        let now = Instant::now();
         let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
         let activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
         let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
         let task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
-        let mut worker = Worker {
+        let worker = Worker {
             pipeline: Pipeline::with_scheduler(
                 supervisor, session, cache, request, identities, scheduler,
             ),
@@ -709,6 +710,13 @@ impl WorkerStart {
             settlement,
             covers: VecDeque::new(),
         };
+        (worker, startup)
+    }
+
+    fn run(self, rx: &Receiver<Command>) -> Result<()> {
+        let events = self.supervisor.subscribe(self.session)?;
+        let now = Instant::now();
+        let (mut worker, startup) = self.into_worker(now);
         worker.refresh_lookup();
         let finite = match startup {
             Startup::Stream(target) => {
@@ -789,7 +797,9 @@ impl Worker {
     }
 
     fn command(&mut self, command: Command) {
-        self.last_contact = Instant::now();
+        if !matches!(command, Command::Inspect(..)) {
+            self.last_contact = Instant::now();
+        }
         match command {
             Command::Stop | Command::Cancel(_) => unreachable!(),
             Command::Attach(request, target, reply) => {
@@ -854,17 +864,12 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::Action(event) => self.send(event),
-            Command::Inspect(reply) => {
-                let _ = reply.send(Ok(CatalogSnapshot {
-                    session_id: self.stream.id.clone(),
-                    total: self.pipeline.catalog.len(),
-                    items: self
-                        .pipeline
+            Command::Inspect(params, reply) => {
+                let _ = reply.send(
+                    self.pipeline
                         .catalog
-                        .items()
-                        .map(|item| item.inspection_record())
-                        .collect(),
-                }));
+                        .inspection_page(&self.stream.id, &params),
+                );
             }
         }
     }
@@ -1538,6 +1543,30 @@ pub fn line(value: &Value) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspecting_a_detached_worker_does_not_refresh_last_contact() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let (target, _stream) = Stream::channel();
+        let start = WorkerStart {
+            id: "fixture".into(),
+            request: ProjectionRequest::new(10),
+            startup: Startup::Stream(target),
+            session: supervisor.id(),
+            supervisor,
+            cache: scratch.path().join("cache"),
+            identities: Identities::default(),
+            scheduler: Scheduler::default(),
+            lookup: Arc::default(),
+        };
+        let previous_contact = Instant::now() - IDLE_TIMEOUT;
+        let (mut worker, _) = start.into_worker(previous_contact);
+        let (reply, response) = mpsc::channel();
+        worker.command(Command::Inspect(CatalogSnapshotParams::default(), reply));
+        assert_eq!(response.try_recv().unwrap().unwrap().session_id, "fixture");
+        assert_eq!(worker.last_contact, previous_contact);
+    }
 
     #[test]
     fn lookup_uses_shared_indexes_without_a_worker_and_rejects_conflicts() {

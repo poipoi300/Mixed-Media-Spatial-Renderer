@@ -48,8 +48,9 @@ with an empty JSON object. The inspector starts disabled. All its routes require
 
 Pass `session_id` to select a live streaming catalog. With no session specified,
 the inspector uses the most recently created active session. A missing session
-or keyed item returns `404`. Each request gets a fresh snapshot, so a probe or
-enricher completing between requests can change results.
+or keyed item returns `404`. The inspector reads fresh pages from the selected
+session, so concurrent probes, enrichment, or source updates can change results.
+Inspection requests leave detached sessions on their normal expiration schedule.
 
 Lists take `offset` (default 0) and `limit` (default 100, maximum 500).
 The page's `total` counts matches before pagination. Filter with `media_type`,
@@ -68,14 +69,17 @@ line. For example, `/proxy/demo=https://example.com/api` sends
 The first matching prefix wins. Upstream URLs must use HTTP(S) and be covered
 by the plugin's network permission. Forwarding sends the method, path suffix,
 query, and POST body. It omits the original headers and disables redirects.
-An empty configuration or unmatched proxy path returns `404`.
+An empty configuration or unmatched proxy path returns `404`. An invalid
+configuration clears forwarding rules and writes a warning to the plugin log.
 
 Plugin manifests declare `http_routes` with a literal prefix and a list of
 methods (`GET` and/or `POST`). Prefixes match whole path segments, with
 the longest match winning and equal lengths ordered by canonical plugin ID.
 Core routes and their namespaces are reserved. Plugin HTTP bodies are capped
 at 1 MiB. Hosts send no HTTP headers to plugins. The `catalog_read`
-permission enables the read-only `host.catalog_snapshot` callback.
+permission enables the read-only `host.catalog_snapshot` callback. Its pages
+include `session_id`, `total`, and `next_cursor`. Continue with the returned
+session ID and cursor as `after`, or pass `item_key` to fetch one record.
 
 **URL catalogs.** The bundled URL Catalog plugin ingests web pages through
 `sources`. The legacy `url_catalogs` array describes the same kind of source.

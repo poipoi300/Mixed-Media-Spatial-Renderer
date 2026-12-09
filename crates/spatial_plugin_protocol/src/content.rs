@@ -46,16 +46,31 @@ impl From<(u16, Value)> for HttpResponse {
     }
 }
 
+pub const MAX_CATALOG_SNAPSHOT_ITEMS: usize = 1_000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSnapshotParams {
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Exclusive cursor in catalog item-key order.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Page size, clamped by the host to 1..=MAX_CATALOG_SNAPSHOT_ITEMS.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Return only this record, overriding the cursor and limit.
+    #[serde(default)]
+    pub item_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
     pub session_id: String,
+    /// Number of live records in this session at the time of the read.
     pub total: usize,
+    /// Last returned key when additional records remain.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub items: Vec<CatalogRecord>,
 }
 

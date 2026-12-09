@@ -14,7 +14,9 @@ use spatial_api::{
     CatalogStreamEvent, ControlValue, ProjectionRequest, SpatialApiClient, AUTH_TOKEN_HEADER,
     CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT,
 };
-use spatial_plugin_protocol::{CanonicalPluginId, PluginManifest, PluginsConfig};
+use spatial_plugin_protocol::{
+    CanonicalPluginId, PluginManifest, PluginsConfig, MAX_CATALOG_SNAPSHOT_ITEMS,
+};
 use tiny_http::Server;
 
 const INSPECTOR: &str = "builtin:catalog-inspector";
@@ -439,6 +441,97 @@ fn proxy_uses_first_configured_prefix_and_only_forwards_body_and_query() {
 }
 
 #[test]
+fn inspector_collects_filtered_results_and_summary_across_snapshot_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let media = root.path().join("media");
+    fs::create_dir(&media).unwrap();
+    let count = MAX_CATALOG_SNAPSHOT_ITEMS + 2;
+    for index in 0..count {
+        fs::write(media.join(format!("item-{index:04}.gif")), b"GIF89a").unwrap();
+    }
+    let host = Harness::start(root.path());
+    host.enable();
+    let session_id = host.session(&media, count);
+    let expected_name = format!("item-{MAX_CATALOG_SNAPSHOT_ITEMS:04}.gif");
+    for (route, filter) in [
+        ("records", ""),
+        ("records", "&q=item-"),
+        ("search", "&media_type=image"),
+    ] {
+        let page = host.get(&format!(
+            "/{route}?offset={MAX_CATALOG_SNAPSHOT_ITEMS}&limit=1{filter}"
+        ));
+        assert_eq!(page["session_id"], session_id);
+        assert_eq!(page["total"], count);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert!(page["items"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&expected_name));
+    }
+    let summary = host.get("/catalog/summary");
+    assert_eq!(summary["total"], count);
+    assert_eq!(summary["media_types"]["image"], count);
+    assert_eq!(summary["facet_cardinalities"]["std.path"], count);
+}
+
+#[test]
+fn invalid_upstream_configuration_clears_rules_and_allows_reconfiguration() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Harness::start(root.path());
+    host.enable();
+    let stub = Server::http("127.0.0.1:0").unwrap();
+    let address = stub.server_addr().to_ip().unwrap();
+    let upstream = thread::spawn(move || {
+        for _ in 0..2 {
+            let request = stub
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("upstream request");
+            assert_eq!(request.url(), "/test");
+            request
+                .respond(tiny_http::Response::from_string("ok"))
+                .unwrap();
+        }
+    });
+    let configure = |value: String| {
+        host.api
+            .configure_plugin(
+                INSPECTOR,
+                [("upstreams".into(), ControlValue::Text(value))].into(),
+            )
+            .unwrap();
+    };
+    let path = "/proxy/demo/test";
+    let valid = format!("/proxy/demo=http://{address}");
+    configure(valid.clone());
+    assert_eq!(
+        host.authorized(Method::GET, path).send().unwrap().status(),
+        StatusCode::OK
+    );
+    configure("/proxy/demo=invalid".into());
+    assert_eq!(
+        host.authorized(Method::GET, path).send().unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let plugins = host.api.list_plugins().unwrap();
+    assert!(plugins.plugins.iter().any(|plugin| plugin.id == INSPECTOR
+        && plugin.enabled
+        && plugin.status == spatial_api::PluginStatus::Running));
+    let logs = host.api.plugin_logs(INSPECTOR).unwrap();
+    assert!(logs
+        .lines
+        .iter()
+        .any(|line| line.contains("Invalid upstream configuration")));
+    configure(valid);
+    assert_eq!(
+        host.authorized(Method::GET, path).send().unwrap().status(),
+        StatusCode::OK
+    );
+    upstream.join().unwrap();
+}
+
+#[test]
 fn manifest_validation_reserves_core_routes_and_preserves_enable_overrides() {
     for prefix in [
         "",
@@ -590,6 +683,48 @@ provides = ["score:rank"]
         );
     }
 
+    #[test]
+    fn catalog_callback_pages_by_exclusive_cursor_and_reads_by_key() {
+        let root = tempfile::tempdir().unwrap();
+        install(
+            root.path(),
+            "snapshot",
+            "/snapshot",
+            "[permissions]\ncatalog_read = true",
+        );
+        let host = Harness::start(root.path());
+        let session_id = host.session(&media(root.path()), 3);
+        let first = host.get("/snapshot?limit=2");
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(first["session_id"], session_id);
+        assert_eq!(first["total"], 3);
+        assert_eq!(items.len(), 2);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor, items[1]["item_key"].as_str().unwrap());
+        assert!(items[0]["item_key"].as_str().unwrap() < cursor);
+        let second = host.get(&format!(
+            "/snapshot?session_id={session_id}&after={}&limit=2",
+            utf8_percent_encode(cursor, NON_ALPHANUMERIC)
+        ));
+        assert_eq!(second["total"], 3);
+        assert_eq!(second["next_cursor"], Value::Null);
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert!(second["items"][0]["item_key"].as_str().unwrap() > cursor);
+
+        let direct = host.get(&format!(
+            "/snapshot?after=ignored&item_key={}",
+            utf8_percent_encode(cursor, NON_ALPHANUMERIC)
+        ));
+        assert_eq!(direct["total"], 3);
+        assert_eq!(direct["next_cursor"], Value::Null);
+        assert_eq!(direct["items"].as_array().unwrap().len(), 1);
+        assert_eq!(direct["items"][0]["item_key"], items[1]["item_key"]);
+        assert_eq!(
+            host.get("/snapshot?item_key=file%3Amissing")["items"],
+            json!([])
+        );
+    }
+
     // The host starts this test executable as a stand-alone worker on its IPC socket.
     #[test]
     fn worker() {
@@ -609,9 +744,25 @@ provides = ["score:rank"]
                 }
                 PLUGIN_HEALTH => json!({"ok": true}),
                 HTTP_HANDLE => {
+                    let input: spatial_plugin_protocol::HttpRequest =
+                        serde_json::from_value(request.params).unwrap();
+                    let params = Value::Object(
+                        input
+                            .query
+                            .into_iter()
+                            .map(|(key, value)| {
+                                let value = if key == "limit" {
+                                    json!(value.parse::<usize>().unwrap())
+                                } else {
+                                    json!(value)
+                                };
+                                (key, value)
+                            })
+                            .collect(),
+                    );
                     write_json_rpc(
                         &mut socket,
-                        &RpcMessage::Request(RpcRequest::new(1, HOST_CATALOG_SNAPSHOT, json!({}))),
+                        &RpcMessage::Request(RpcRequest::new(1, HOST_CATALOG_SNAPSHOT, params)),
                     )
                     .unwrap();
                     let reply = read_frame(&mut socket, Some(&budget))
@@ -622,7 +773,12 @@ provides = ["score:rank"]
                     let RpcMessage::Response(response) = reply else {
                         panic!("expected callback response: {reply:?}")
                     };
-                    json!({"status":200,"body":{"format":"json","value":{"plugin":alias,"code":response.error.unwrap().code}}})
+                    let value = if let Some(error) = response.error {
+                        json!({"plugin":alias,"code":error.code})
+                    } else {
+                        response.result.unwrap_or(Value::Null)
+                    };
+                    json!({"status":200,"body":{"format":"json","value":value}})
                 }
                 ENRICH_BATCH => {
                     let batch: EnrichBatchParams = serde_json::from_value(request.params).unwrap();

@@ -2,21 +2,28 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spatial_api::{ControlValue, ControlValues, ProjectionPoint, WebMedia};
 use spatial_plugin_protocol::content::{match_representations, SelectorMatch};
 use spatial_plugin_protocol::{
-    AcceptSelector, CatalogOrigin, CatalogRecord, ContentStamp, EnrichBatchItem, EnrichItemOutput,
-    EnricherItemState, FacetColumn, FacetSchema, FacetValue, FacetValueKind, ItemKey,
-    LayoutPointOutput, Representation, RepresentationAccess, RepresentationRole, ScoreAxisPolicy,
-    SourceItem,
+    AcceptSelector, CatalogOrigin, CatalogRecord, CatalogSnapshot, CatalogSnapshotParams,
+    ContentStamp, EnrichBatchItem, EnrichItemOutput, EnricherItemState, FacetColumn, FacetSchema,
+    FacetValue, FacetValueKind, ItemKey, LayoutPointOutput, Representation, RepresentationAccess,
+    RepresentationRole, ScoreAxisPolicy, SourceItem, MAX_CATALOG_SNAPSHOT_ITEMS, MAX_FRAME_BYTES,
 };
 
 use crate::warm_cache::{CachedItem, MAX_ITEMS};
+
+const CATALOG_PAGE_BYTES: usize = 8 * 1024 * 1024;
+// Reserve space for the JSON-RPC response envelope.
+const CATALOG_FRAME_BYTES: usize = MAX_FRAME_BYTES - 1024;
 
 pub type Attachments = Vec<(u32, Vec<u8>)>;
 
@@ -247,6 +254,76 @@ impl Catalog {
 
     pub fn items(&self) -> impl Iterator<Item = &Item> {
         self.items.values().filter(|item| !item.sources.is_empty())
+    }
+
+    pub(crate) fn inspection_page(
+        &self,
+        session_id: &str,
+        params: &CatalogSnapshotParams,
+    ) -> Result<CatalogSnapshot> {
+        if let Some(key) = &params.item_key {
+            let item = ItemKey::parse(key.as_str())
+                .ok()
+                .and_then(|key| self.by_key(&key));
+            return self.inspection_page_from(session_id, item.into_iter(), 1, CATALOG_PAGE_BYTES);
+        }
+
+        let after = params.after.as_deref().map(ItemKey::parse).transpose()?;
+        let start = after.as_ref().map_or(Unbounded, Excluded);
+        let items = self
+            .items
+            .range((start, Unbounded))
+            .map(|(_, item)| item)
+            .filter(|item| !item.sources.is_empty());
+        let limit = params
+            .limit
+            .unwrap_or(MAX_CATALOG_SNAPSHOT_ITEMS)
+            .clamp(1, MAX_CATALOG_SNAPSHOT_ITEMS);
+        self.inspection_page_from(session_id, items, limit, CATALOG_PAGE_BYTES)
+    }
+
+    fn inspection_page_from<'a>(
+        &self,
+        session_id: &str,
+        items: impl Iterator<Item = &'a Item>,
+        limit: usize,
+        byte_budget: usize,
+    ) -> Result<CatalogSnapshot> {
+        let mut page = CatalogSnapshot {
+            session_id: session_id.to_owned(),
+            total: self.len(),
+            next_cursor: None,
+            items: Vec::new(),
+        };
+        let mut size = json_size(&page)?;
+        let mut candidates = items.peekable();
+        while let Some(item) = candidates.next() {
+            if page.items.len() < limit {
+                let record = item.inspection_record();
+                let next_size = size
+                    + json_size(&serde_json::to_value(&record)?)?
+                    + usize::from(!page.items.is_empty());
+                // When another record follows, the cursor replaces the null in the page header.
+                let cursor_size = if candidates.peek().is_some() {
+                    json_size(&item.key)?.saturating_sub(4)
+                } else {
+                    0
+                };
+                let with_cursor = next_size + cursor_size;
+                if page.items.is_empty() || with_cursor <= byte_budget {
+                    ensure!(
+                        with_cursor <= CATALOG_FRAME_BYTES,
+                        "Catalog record exceeds the plugin frame limit"
+                    );
+                    size = next_size;
+                    page.items.push(record);
+                    continue;
+                }
+            }
+            page.next_cursor = page.items.last().map(|item| item.item_key.to_string());
+            break;
+        }
+        Ok(page)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -761,6 +838,26 @@ impl Catalog {
             }),
         }
     }
+}
+
+fn json_size(value: &impl Serialize) -> serde_json::Result<usize> {
+    #[derive(Default)]
+    struct Size(usize);
+
+    impl Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size::default();
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
 }
 
 fn is_stream(repr: &Representation) -> bool {
@@ -1402,5 +1499,69 @@ pub fn dock_point(id: u64, reason: &str, index: u32) -> LayoutPointOutput {
         }),
         coordinate_labels: [Some(reason.to_owned()), None, None],
         mutable_position: false,
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    #[test]
+    fn byte_budget_splits_the_page_and_the_cursor_preserves_deferred_records() {
+        let mut catalog = Catalog::default();
+        let origin = Origin {
+            order: 0,
+            plugin_id: "fixture".into(),
+            alias: "fixture".into(),
+        };
+        for key in ["fixture:c", "fixture:a", "fixture:b"] {
+            catalog.upsert(
+                &origin,
+                SourceItem {
+                    item_key: ItemKey::parse(key).unwrap(),
+                    primary_kind: "image".into(),
+                    status: spatial_api::PointStatus::Ready,
+                    local_file: None,
+                    face_label: None,
+                    representations: Vec::new(),
+                    facets: BTreeMap::from([(
+                        "std.label".into(),
+                        FacetValue::Text("\"é".repeat(120)),
+                    )]),
+                    caps: Vec::new(),
+                },
+            );
+        }
+        let budget = 1024;
+        let first = catalog
+            .inspection_page_from("test", catalog.items(), 10, budget)
+            .unwrap();
+        assert!(json_size(&serde_json::to_value(&first).unwrap()).unwrap() <= budget);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].item_key.as_str(), "fixture:a");
+        assert_eq!(first.total, 3);
+        assert_eq!(first.next_cursor.as_deref(), Some("fixture:a"));
+        let rest = catalog
+            .inspection_page(
+                "test",
+                &CatalogSnapshotParams {
+                    after: first.next_cursor,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rest.items
+                .iter()
+                .map(|item| item.item_key.as_str())
+                .collect::<Vec<_>>(),
+            ["fixture:b", "fixture:c"]
+        );
+        assert_eq!(rest.next_cursor, None);
+        let oversize = catalog
+            .inspection_page_from("test", catalog.items(), 10, 1)
+            .unwrap();
+        assert_eq!(oversize.items.len(), 1);
+        assert_eq!(oversize.next_cursor.as_deref(), Some("fixture:a"));
     }
 }
