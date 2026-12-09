@@ -112,14 +112,11 @@ fn health_and_ndjson_report_current_session_contract() {
     fs::create_dir(&plugins).unwrap();
     let harness = Harness::new(scratch.path(), Some(&plugins));
     let health = harness.api.health().unwrap();
-    assert!(!health
-        .capabilities
-        .iter()
-        .any(|name| name == spatial_api::CAPABILITY_SESSION_VIEWPORT));
     for expected in [
         spatial_api::CAPABILITY_DELTA_STREAM,
         spatial_api::CAPABILITY_GPU_YIELD_ACK,
         spatial_api::CAPABILITY_SESSION_SETTLEMENT,
+        spatial_api::CAPABILITY_SESSION_VIEWPORT,
         spatial_api::CAPABILITY_TASK_QUEUE,
     ] {
         assert!(
