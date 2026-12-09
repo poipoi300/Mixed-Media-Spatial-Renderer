@@ -23,8 +23,8 @@ use spatial_api::{
 
 use crate::choice_control::{
     choice_active, choice_form, choice_key_enabled, choice_option_label, choice_press, field_form,
-    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboOwner, FieldForm, FieldPart, KeyState,
-    MenuCombobox, NO_OPTIONS,
+    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
+    KeyState, MenuCombobox, NO_OPTIONS,
 };
 use crate::hud_style::{Chassis, TextRole};
 use crate::menu_style::{
@@ -298,17 +298,32 @@ impl SourcesForm {
 
     /// The name, options and value of choice field `index`, for its
     /// combobox.
-    pub fn field_choices(&self, index: usize) -> Option<(String, Vec<ControlOption>, String)> {
+    pub fn field_choices(&self, index: usize) -> Option<ComboChoices> {
         let visible = self.visible_fields();
         let field = visible.get(index).filter(|field| !field.disabled)?;
         let FieldKind::Choice(options) = &field.kind else {
             return None;
         };
-        Some((
-            field.label.clone(),
-            options.clone(),
-            self.effective(field).as_text(),
-        ))
+        Some(ComboChoices {
+            identity: format!(
+                "source:{}:{}",
+                self.selected_plugin().unwrap_or_default(),
+                field.id
+            ),
+            title: field.label.clone(),
+            options: options.clone(),
+            selected: self.effective(field).as_text(),
+        })
+    }
+
+    /// The type picker's list, for its combobox.
+    pub fn type_choices(&self) -> ComboChoices {
+        ComboChoices {
+            identity: "source-type".to_owned(),
+            title: "Source type".to_owned(),
+            options: self.type_options(),
+            selected: self.selected_plugin().unwrap_or_default().to_owned(),
+        }
     }
 
     /// The draft's values: each field's saved value under its edit.
@@ -796,20 +811,14 @@ pub(crate) fn handle_source_press(
         ViewerUiButton::SourceTypeOpen => {
             if form.type_form() == ChoiceForm::Combobox && !form.validating() {
                 text_entry.cancel();
-                let selected = form.selected_plugin().unwrap_or_default().to_owned();
-                combo.toggle(
-                    ComboOwner::SourceType,
-                    "Source type",
-                    form.type_options(),
-                    selected,
-                );
+                combo.toggle(ComboOwner::SourceType, form.type_choices());
             }
         }
         ViewerUiButton::SourceFieldPick(index, key) => form.press_field_choice(index, key),
         ViewerUiButton::SourceFieldOpen(index) => {
-            if let Some((title, options, current)) = form.field_choices(index) {
+            if let Some(choices) = form.field_choices(index) {
                 text_entry.cancel();
-                combo.toggle(ComboOwner::SourceField(index), title, options, current);
+                combo.toggle(ComboOwner::SourceField(index), choices);
             }
         }
         ViewerUiButton::MenuComboOption(row) => {

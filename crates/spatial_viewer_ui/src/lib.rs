@@ -3775,6 +3775,23 @@ pub(crate) fn display_if(value: bool) -> Display {
     }
 }
 
+/// Sets the part of `target` that `field` picks to `value`, and marks
+/// `target` changed only when the value differs. Writing through `&mut
+/// node.field` marks a node changed even when the value is the same, which
+/// lays the UI out again every frame.
+pub(crate) fn set_field<T, V: PartialEq>(
+    target: &mut Mut<T>,
+    field: impl FnOnce(&mut T) -> &mut V,
+    value: V,
+) {
+    let slot = field(target.bypass_change_detection());
+    if *slot == value {
+        return;
+    }
+    *slot = value;
+    target.set_changed();
+}
+
 pub(crate) fn button_color(active: bool, hovered: bool) -> Color {
     match (active, hovered) {
         (true, true) => Color::srgb(0.18, 0.50, 0.42),

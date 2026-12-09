@@ -20,8 +20,8 @@ use spatial_api::{
 
 use crate::choice_control::{
     choice_active, choice_key_enabled, choice_option_label, choice_press, field_form,
-    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboOwner, FieldForm, FieldPart, MenuCombobox,
-    NO_OPTIONS,
+    spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
+    MenuCombobox, NO_OPTIONS,
 };
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
@@ -1322,20 +1322,18 @@ impl PluginsPanel {
 
     /// The name, options and value of choice field `field_index` of the
     /// open form, for its combobox.
-    pub fn field_choices(
-        &self,
-        field_index: usize,
-    ) -> Option<(String, Vec<ControlOption>, String)> {
+    pub fn field_choices(&self, field_index: usize) -> Option<ComboChoices> {
         let (plugin, fields) = self.open_config()?;
         let field = fields.get(field_index).filter(|field| !field.disabled)?;
         let FieldKind::Choice(options) = &field.kind else {
             return None;
         };
-        Some((
-            field.label.clone(),
-            options.clone(),
-            self.effective(&plugin.id, field).as_text(),
-        ))
+        Some(ComboChoices {
+            identity: format!("plugin:{}:{}", plugin.id, field.id),
+            title: field.label.clone(),
+            options: options.clone(),
+            selected: self.effective(&plugin.id, field).as_text(),
+        })
     }
 
     /// Sets a text field of the open form, from what was typed.
@@ -2077,14 +2075,9 @@ pub fn handle_plugins_buttons(
                 panel.press_field_choice(field_index, key);
             }
             ViewerUiButton::PluginFieldOpen(field_index) => {
-                if let Some((title, options, current)) = panel.field_choices(field_index) {
+                if let Some(choices) = panel.field_choices(field_index) {
                     text_entry.cancel();
-                    combo.toggle(
-                        ComboOwner::PluginField(field_index),
-                        title,
-                        options,
-                        current,
-                    );
+                    combo.toggle(ComboOwner::PluginField(field_index), choices);
                 }
             }
             ViewerUiButton::MenuComboOption(row) => {
@@ -3152,7 +3145,12 @@ mod tests {
         panel.press_field_choice(0, 0);
         assert!(panel.config_edited(), "the switch flips");
         panel.reset_config();
-        let (title, listed, current) = panel.field_choices(choice).unwrap();
+        let ComboChoices {
+            title,
+            options: listed,
+            selected: current,
+            ..
+        } = panel.field_choices(choice).unwrap();
         assert_eq!(title, fields[choice].label);
         assert_eq!(listed, options);
         let other = options

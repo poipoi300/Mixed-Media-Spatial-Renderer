@@ -29,10 +29,10 @@ use crate::hud_style::{
     HudToggle, TextRole,
 };
 use crate::menu_style::{MenuInk, MenuText, SMALL_KEY_HEIGHT};
-use crate::plugins_panel::{ConfigField, FieldKind};
+use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
 use crate::{
-    display_if, HudVisibility, PauseMenuState, PauseScreen, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 /// Option rows a combobox list shows at once.
@@ -45,6 +45,9 @@ pub const DROPDOWN_MIN_WIDTH: f32 = 268.0;
 pub const DROPDOWN_GAP: f32 = 6.0;
 /// Above the HUD's pills and the menus, below the context menu and prompts.
 pub const DROPDOWN_Z_INDEX: i32 = 20;
+/// The menus' combobox scrim: above the menus, right under the popup, so a
+/// click beside the popup lands on it and nothing under it.
+pub const SCRIM_Z_INDEX: i32 = DROPDOWN_Z_INDEX - 1;
 /// Room a popup row needs around its label: the popup's padding, the row's
 /// padding, the selection pip, the info dot and their gaps, and some air.
 pub const COMBO_ROW_CHROME: f32 = 16.0 + 20.0 + 4.0 + 10.0 + 10.0 + 4.0 + 16.0;
@@ -436,6 +439,7 @@ pub fn popup_rect(anchor: Rect, size: Vec2, bounds: Rect) -> Rect {
 /// the popup at the row's height, flipped to its left when the right has no
 /// room, and kept inside `bounds`.
 pub fn tip_rect(popup: Rect, row: Rect, tip: Vec2, bounds: Rect) -> Rect {
+    let tip = tip.min(bounds.size().max(Vec2::ZERO));
     let right = popup.max.x + TIP_GAP;
     let left_side = popup.min.x - TIP_GAP - tip.x;
     let x = if right + tip.x <= bounds.max.x || left_side < bounds.min.x {
@@ -456,12 +460,6 @@ pub(crate) fn logical_rect(node: &ComputedNode, transform: &UiGlobalTransform) -
 
 fn logical_width(node: &ComputedNode) -> f32 {
     node.size().x * node.inverse_scale_factor()
-}
-
-fn set_if_differs<T: PartialEq>(field: &mut T, value: T) {
-    if *field != value {
-        *field = value;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,12 +618,18 @@ pub(crate) fn spawn_combo_tip(parent: &mut ChildSpawnerCommands) {
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(3.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
+            // Placed once laid out, so it never shows where it was last.
+            Visibility::Hidden,
             Chassis::floating(),
             floating_drop_shadow(),
             GlobalZIndex(DROPDOWN_Z_INDEX + 1),
-            FocusPolicy::Pass,
+            // Takes the pointer over its pixels, as the popup does, so the
+            // wheel and clicks there never reach the scene.
+            Interaction::default(),
+            FocusPolicy::Block,
             ComboTip,
         ))
         .with_children(|tip| {
@@ -680,7 +684,11 @@ pub fn tip_content(option: &ControlOption, clamped: bool) -> Option<(String, Str
 type TipQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static mut Node, &'static ComputedNode),
+    (
+        &'static mut Node,
+        &'static mut Visibility,
+        &'static ComputedNode,
+    ),
     (With<ComboTip>, Without<ComboTipText>),
 >;
 type TipTextQuery<'w, 's> =
@@ -754,8 +762,9 @@ pub fn update_combo_tip(
     let Some((row, row_rect, title, body, list)) = content else {
         dwell.key = None;
         dwell.elapsed = 0.0;
-        for (mut node, _) in &mut tips {
-            set_if_differs(&mut node.display, Display::None);
+        for (mut node, mut visibility, _) in &mut tips {
+            set_field(&mut node, |node| &mut node.display, Display::None);
+            set_field(&mut visibility, |visibility| visibility, Visibility::Hidden);
         }
         return;
     };
@@ -767,6 +776,26 @@ pub fn update_combo_tip(
         dwell.elapsed += time.delta_secs();
     }
     let shown = dwell.elapsed >= TIP_DWELL_SECS;
+    // The lines go in first: a tip whose text changes now is laid out
+    // with it only at the end of this frame.
+    let mut retexted = false;
+    if shown {
+        for (part, mut text, mut node) in &mut texts {
+            let value = match part {
+                ComboTipText::Title => &title,
+                ComboTipText::Body => &body,
+            };
+            set_field(
+                &mut node,
+                |node| &mut node.display,
+                display_if(!value.is_empty()),
+            );
+            if text.0 != *value {
+                text.0.clone_from(value);
+                retexted = true;
+            }
+        }
+    }
     let popup = popups
         .iter()
         .find(|(popup, ..)| popup.0 == row.source)
@@ -775,38 +804,48 @@ pub fn update_combo_tip(
         .single()
         .ok()
         .map(|window| combo_bounds(window.resolution.size()));
-    for (mut node, computed) in &mut tips {
-        set_if_differs(&mut node.display, display_if(shown));
-        if !shown {
-            continue;
-        }
-        if let (Some(popup), Some(bounds)) = (popup, bounds) {
-            let size = computed.size() * computed.inverse_scale_factor();
-            let rect = tip_rect(popup, row_rect, size, bounds);
-            set_if_differs(&mut node.left, Val::Px(rect.min.x));
-            set_if_differs(&mut node.top, Val::Px(rect.min.y));
-        }
-    }
-    if !shown {
-        return;
-    }
-    for (part, mut text, mut node) in &mut texts {
-        let value = match part {
-            ComboTipText::Title => &title,
-            ComboTipText::Body => &body,
+    for (mut node, mut visibility, computed) in &mut tips {
+        // Laid out as it is now: shown in the last layout, with these lines.
+        let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
+        set_field(&mut node, |node| &mut node.display, display_if(shown));
+        let placed = match (shown && laid_out, popup, bounds) {
+            (true, Some(popup), Some(bounds)) => {
+                let size = computed.size() * computed.inverse_scale_factor();
+                let rect = tip_rect(popup, row_rect, size, bounds);
+                set_field(&mut node, |node| &mut node.left, Val::Px(rect.min.x));
+                set_field(&mut node, |node| &mut node.top, Val::Px(rect.min.y));
+                true
+            }
+            _ => false,
         };
-        set_if_differs(&mut node.display, display_if(!value.is_empty()));
-        if text.0 != *value {
-            text.0.clone_from(value);
+        if let Some(bounds) = bounds {
+            let (width, height) = tip_limits(bounds);
+            set_field(&mut node, |node| &mut node.max_width, Val::Px(width));
+            set_field(&mut node, |node| &mut node.max_height, Val::Px(height));
         }
+        let next = if placed {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        set_field(&mut visibility, |visibility| visibility, next);
     }
+}
+
+/// The widest and tallest a tooltip gets inside `bounds`: never past the
+/// frame's edges or down over the dock, however long its description.
+pub fn tip_limits(bounds: Rect) -> (f32, f32) {
+    (
+        TIP_MAX_WIDTH.min(bounds.width()).max(0.0),
+        bounds.height().max(0.0),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // The menus' combobox
 // ---------------------------------------------------------------------------
 
-/// Which menu control opened the shared combobox.
+/// Which menu control opened the shared combobox: where its key is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComboOwner {
     /// The source form's type picker.
@@ -837,15 +876,34 @@ impl ComboOwner {
     }
 }
 
-/// The one combobox popup the menus share: which control opened it, its
-/// options, the value it holds and the list's filter and scroll.
+/// What a menu choice offers its combobox.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ComboChoices {
+    /// Names the field apart from its place in the form: the form it belongs
+    /// to (the source type or plugin) and the field's id. A form refreshed
+    /// under an open list can put another field in the same place.
+    pub identity: String,
+    /// The choice's name.
+    pub title: String,
+    /// The options, in order.
+    pub options: Vec<ControlOption>,
+    /// The value the field holds.
+    pub selected: String,
+}
+
+/// The one combobox popup the menus share: which control opened it, what
+/// that control offered, and the list's filter and scroll.
 #[derive(Resource, Default, Debug)]
 pub struct MenuCombobox {
     owner: Option<ComboOwner>,
-    title: String,
-    options: Vec<ControlOption>,
-    selected: String,
+    choices: ComboChoices,
     list: ComboList,
+    /// The value each row shows, as last drawn: a press on a row picks what
+    /// it showed, even when the wheel or the filter moved the list since.
+    shown: Vec<Option<String>>,
+    /// Counts openings, so a list opened again is laid out again before it
+    /// shows.
+    opened: u64,
 }
 
 impl MenuCombobox {
@@ -862,38 +920,43 @@ impl MenuCombobox {
     /// Closes the popup. `Escape` calls this before anything else.
     pub fn close(&mut self) {
         self.owner = None;
-        self.options.clear();
+        self.choices = ComboChoices::default();
         self.list.reset();
+        self.shown.clear();
     }
 
-    /// Opens the popup for `owner`, or closes it when `owner` has it open.
-    pub fn toggle(
-        &mut self,
-        owner: ComboOwner,
-        title: impl Into<String>,
-        options: Vec<ControlOption>,
-        selected: impl Into<String>,
-    ) {
+    /// Opens the popup for `owner` with what it offers, or closes it when
+    /// `owner` has it open.
+    pub fn toggle(&mut self, owner: ComboOwner, choices: ComboChoices) {
         if self.owner == Some(owner) {
             self.close();
             return;
         }
         self.owner = Some(owner);
-        self.title = title.into();
-        self.options = options;
-        self.selected = selected.into();
+        self.choices = choices;
+        self.opened += 1;
         self.list.reset();
-        self.list.center_on(&self.options, Some(&self.selected));
+        self.list
+            .center_on(&self.choices.options, Some(&self.choices.selected));
+        self.mark_shown();
+    }
+
+    /// Whether `current`, what the owner offers now, is still what the open
+    /// list was opened with: the same field with the same options.
+    pub fn still_offered(&self, current: Option<&ComboChoices>) -> bool {
+        current.is_some_and(|current| {
+            current.identity == self.choices.identity && current.options == self.choices.options
+        })
     }
 
     /// The options.
     pub fn options(&self) -> &[ControlOption] {
-        &self.options
+        &self.choices.options
     }
 
     /// The value the control holds.
     pub fn selected(&self) -> &str {
-        &self.selected
+        &self.choices.selected
     }
 
     /// The filter and scroll.
@@ -901,16 +964,26 @@ impl MenuCombobox {
         &self.list
     }
 
-    /// The option on visible row `row`.
+    /// The option on visible row `row`, as the list stands now.
     pub fn row_option(&self, row: usize) -> Option<&ControlOption> {
-        self.list.row(&self.options, row)
+        self.list.row(&self.choices.options, row)
     }
 
-    /// Picks the option on visible row `row` and closes: the owner and the
-    /// picked value, for the owner's screen to apply.
+    /// Records what each row shows, when the rows are drawn.
+    fn mark_shown(&mut self) {
+        let shown: Vec<Option<String>> = (0..COMBO_VISIBLE_ROWS)
+            .map(|row| self.row_option(row).map(|option| option.value.clone()))
+            .collect();
+        if self.shown != shown {
+            self.shown = shown;
+        }
+    }
+
+    /// Picks the option visible row `row` showed and closes: the owner and
+    /// the picked value, for the owner's screen to apply.
     pub fn pick(&mut self, row: usize) -> Option<(ComboOwner, String)> {
         let owner = self.owner?;
-        let value = self.row_option(row)?.value.clone();
+        let value = self.shown.get(row).cloned().flatten()?;
         self.close();
         Some((owner, value))
     }
@@ -931,20 +1004,39 @@ impl MenuCombobox {
 
     /// Scrolls the list.
     pub fn scroll(&mut self, rows: i32) {
-        let options = std::mem::take(&mut self.options);
-        self.list.scroll(rows, &options);
-        self.options = options;
+        self.list.scroll(rows, &self.choices.options);
     }
 
     /// The popup's two title lines.
     pub fn title_text(&self) -> String {
-        self.list.title(&self.title, &self.options)
+        self.list.title(&self.choices.title, &self.choices.options)
     }
 }
 
+/// The full-window layer under the menus' open combobox: a click beside the
+/// popup lands here, closes the list, and reaches no key or scene under it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct ComboScrim;
+
 /// The shared popup the menus' comboboxes open, spawned once at the window
-/// root above the menus.
+/// root above the menus, with the scrim under it.
 pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
+    parent.spawn((
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        GlobalZIndex(SCRIM_Z_INDEX),
+        Button,
+        Interaction::default(),
+        FocusPolicy::Block,
+        ComboScrim,
+    ));
     parent
         .spawn((
             Node {
@@ -957,6 +1049,8 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
                 overflow: Overflow::clip(),
                 ..default()
             },
+            // Shown once laid out at its real size, so it opens in place.
+            Visibility::Hidden,
             // Opaque, like the control panel's: Bevy UI cannot blur what is
             // behind it, so the menu would show through the options.
             Chassis::panel().with_chamfer(None).with_glow(false),
@@ -1001,7 +1095,8 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
 }
 
 /// While the menus' combobox is open, typing filters it, the wheel
-/// scrolls it, and a click anywhere but on it or its key closes it.
+/// scrolls it, and a click anywhere but on it closes it: on the scrim, or
+/// on anything drawn above the scrim but beside the popup.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_menu_combobox_input(
     mut combo: ResMut<MenuCombobox>,
@@ -1011,6 +1106,7 @@ pub fn handle_menu_combobox_input(
     windows: Query<&Window, With<PrimaryWindow>>,
     popups: Query<(&ComboPopup, &ComputedNode, &UiGlobalTransform)>,
     anchors: Query<(&ViewerUiButton, &ComputedNode, &UiGlobalTransform)>,
+    scrims: Query<&Interaction, With<ComboScrim>>,
     mut accumulated: Local<f32>,
 ) {
     if !combo.is_open() {
@@ -1022,21 +1118,31 @@ pub fn handle_menu_combobox_input(
     let clicked = mouse
         .as_deref()
         .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
+    // The scrim lies over the key that opened the list too, so a click on
+    // that key closes it here: the key itself never sees the press.
+    let on_scrim = scrims
+        .iter()
+        .any(|interaction| *interaction == Interaction::Pressed);
     let cursor = windows.single().ok().and_then(Window::cursor_position);
-    if let (true, Some(cursor), Some(owner)) = (clicked, cursor, combo.owner()) {
-        let on_popup = popups.iter().any(|(popup, node, transform)| {
-            popup.0 == ComboSource::Menu && logical_rect(node, transform).contains(cursor)
-        });
-        let on_key = anchors.iter().any(|(button, node, transform)| {
-            owner.opened_by(button) && logical_rect(node, transform).contains(cursor)
-        });
-        if !on_popup && !on_key {
-            combo.close();
-            keyboard.clear();
-            wheel.clear();
-            *accumulated = 0.0;
-            return;
+    let beside = match (cursor, combo.owner()) {
+        (Some(cursor), Some(owner)) => {
+            let on_popup = popups.iter().any(|(popup, node, transform)| {
+                popup.0 == ComboSource::Menu && logical_rect(node, transform).contains(cursor)
+            });
+            // The press that opened the list is on its key, this frame.
+            let on_key = anchors.iter().any(|(button, node, transform)| {
+                owner.opened_by(button) && logical_rect(node, transform).contains(cursor)
+            });
+            !on_popup && !on_key
         }
+        _ => false,
+    };
+    if clicked && (on_scrim || beside) {
+        combo.close();
+        keyboard.clear();
+        wheel.clear();
+        *accumulated = 0.0;
+        return;
     }
     for event in keyboard.read() {
         if !event.state.is_pressed() {
@@ -1066,6 +1172,31 @@ pub fn handle_menu_combobox_input(
     }
 }
 
+/// Closes the menus' combobox when the field that opened it is gone, is
+/// now another field, or offers other options: a schema or plugin refresh
+/// under the open list. A form not in the app is not judged.
+pub fn close_stale_menu_combobox(
+    mut combo: ResMut<MenuCombobox>,
+    sources: Option<Res<SourcesForm>>,
+    plugins: Option<Res<PluginsPanel>>,
+) {
+    let Some(owner) = combo.owner() else {
+        return;
+    };
+    let current = match owner {
+        ComboOwner::SourceType => sources.as_deref().map(|form| Some(form.type_choices())),
+        ComboOwner::SourceField(index) => sources.as_deref().map(|form| form.field_choices(index)),
+        ComboOwner::PluginField(index) => {
+            plugins.as_deref().map(|panel| panel.field_choices(index))
+        }
+    };
+    if let Some(current) = current {
+        if !combo.still_offered(current.as_ref()) {
+            combo.close();
+        }
+    }
+}
+
 type MeasureTextQuery<'w, 's> = Query<
     'w,
     's,
@@ -1077,15 +1208,26 @@ type MenuPopupQuery<'w, 's> = Query<
     's,
     (
         &'static mut Node,
+        &'static mut Visibility,
         &'static ViewerUiPanel,
         &'static ComputedNode,
     ),
-    Without<OptionMeasure>,
+    (Without<OptionMeasure>, Without<ComboScrim>),
 >;
+type ScrimQuery<'w, 's> =
+    Query<'w, 's, &'static mut Node, (With<ComboScrim>, Without<ViewerUiPanel>)>;
+
+/// Which opening of the menus' combobox the last layout saw.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct PopupReveal {
+    opening: Option<u64>,
+}
 
 /// Shows the menus' combobox under the key that opened it, sized to its
 /// widest option, and fills in its rows; closes it when that key's screen
-/// or the key itself is gone.
+/// or the key itself is gone. A list just opened is laid out once, hidden,
+/// so it first shows at its real size and place.
 #[allow(clippy::too_many_arguments)]
 pub fn update_menu_combobox(
     mut combo: ResMut<MenuCombobox>,
@@ -1095,8 +1237,10 @@ pub fn update_menu_combobox(
     measures: Query<(&ComboSource, &ComputedNode), With<OptionMeasure>>,
     mut measure_texts: MeasureTextQuery,
     mut panels: MenuPopupQuery,
+    mut scrims: ScrimQuery,
     mut texts: Query<(&ViewerUiText, &mut Text), Without<OptionMeasure>>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey), With<ComboRow>>,
+    mut reveal: Local<PopupReveal>,
 ) {
     if let Some(owner) = combo.owner() {
         let on_screen = pause_menu
@@ -1110,6 +1254,14 @@ pub fn update_menu_combobox(
         }
     }
     let open = combo.is_open();
+    // Laid out since it opened: shown, with its options measured, in the
+    // last layout.
+    let opening = open.then_some(combo.opened);
+    let laid_out = opening.is_some() && reveal.opening == opening;
+    reveal.opening = opening;
+    for mut node in &mut scrims {
+        set_field(&mut node, |node| &mut node.display, display_if(open));
+    }
     let anchor = combo.owner().and_then(|owner| {
         anchors
             .iter()
@@ -1120,33 +1272,48 @@ pub fn update_menu_combobox(
         .iter()
         .find(|(source, _)| **source == ComboSource::Menu)
         .map_or(0.0, |(_, node)| logical_width(node));
+    let measured = widest > 0.0 || combo.options().iter().all(|o| o.label.is_empty());
     let bounds = windows
         .single()
         .ok()
         .map(|window| combo_bounds(window.resolution.size()));
-    for (mut node, panel, computed) in &mut panels {
+    for (mut node, mut visibility, panel, computed) in &mut panels {
         match *panel {
             ViewerUiPanel::MenuCombobox => {
-                set_if_differs(&mut node.display, display_if(open));
+                set_field(&mut node, |node| &mut node.display, display_if(open));
+                let height = computed.size().y * computed.inverse_scale_factor();
+                let mut placed = false;
                 if let (true, Some(anchor), Some(bounds)) = (open, anchor, bounds) {
                     let width = popup_width(anchor.width(), widest, bounds.width());
-                    let height = computed.size().y * computed.inverse_scale_factor();
                     let rect = popup_rect(anchor, Vec2::new(width, height), bounds);
-                    set_if_differs(&mut node.width, Val::Px(rect.width()));
-                    set_if_differs(&mut node.left, Val::Px(rect.min.x));
-                    set_if_differs(&mut node.top, Val::Px(rect.min.y));
-                    set_if_differs(&mut node.max_height, Val::Px(bounds.height()));
+                    set_field(&mut node, |node| &mut node.width, Val::Px(rect.width()));
+                    set_field(&mut node, |node| &mut node.left, Val::Px(rect.min.x));
+                    set_field(&mut node, |node| &mut node.top, Val::Px(rect.min.y));
+                    set_field(
+                        &mut node,
+                        |node| &mut node.max_height,
+                        Val::Px(bounds.height()),
+                    );
+                    placed = laid_out && measured && height > 0.0;
                 }
+                let next = if placed {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+                set_field(&mut visibility, |visibility| visibility, next);
             }
             ViewerUiPanel::MenuComboOption(row) => {
-                set_if_differs(
-                    &mut node.display,
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
                     display_if(open && combo.row_option(row).is_some()),
                 );
             }
             ViewerUiPanel::MenuComboOptionInfo(row) => {
-                set_if_differs(
-                    &mut node.display,
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
                     display_if(open && combo.row_option(row).is_some_and(has_detail)),
                 );
             }
@@ -1177,6 +1344,14 @@ pub fn update_menu_combobox(
             text.0 = value;
         }
     }
+    // Read through a plain borrow first: an unchanged list stays unchanged.
+    let stale = (0..COMBO_VISIBLE_ROWS).any(|row| {
+        combo.shown.get(row).cloned().flatten()
+            != combo.row_option(row).map(|option| option.value.clone())
+    });
+    if stale {
+        combo.mark_shown();
+    }
     for (button, mut key) in &mut keys {
         if let ViewerUiButton::MenuComboOption(row) = *button {
             let selected = combo
@@ -1197,10 +1372,15 @@ impl Plugin for ComboboxPlugin {
             Update,
             (
                 handle_menu_combobox_input,
+                close_stale_menu_combobox,
                 update_menu_combobox,
                 update_combo_tip,
             )
-                .chain(),
+                .chain()
+                // Presses on rows resolve first, against the rows as drawn,
+                // before the wheel or typing moves the list this frame.
+                .after(crate::handle_start_menu_buttons)
+                .after(crate::plugins_panel::handle_plugins_buttons),
         );
     }
 }
@@ -1372,6 +1552,15 @@ mod tests {
         (0..count)
             .map(|index| option(&format!("v{index}"), &format!("Option {index}"), None))
             .collect()
+    }
+
+    fn choices(title: &str, options: Vec<ControlOption>, selected: &str) -> ComboChoices {
+        ComboChoices {
+            identity: format!("test:{title}"),
+            title: title.to_owned(),
+            options,
+            selected: selected.to_owned(),
+        }
     }
 
     fn choice_field(count: usize, saved: &str) -> ConfigField {
@@ -1662,12 +1851,17 @@ mod tests {
     fn the_menu_combobox_opens_picks_and_closes() {
         let mut combo = MenuCombobox::default();
         assert!(!combo.is_open());
-        combo.toggle(ComboOwner::SourceField(2), "Shape", options(12), "v10");
+        combo.toggle(
+            ComboOwner::SourceField(2),
+            choices("Shape", options(12), "v10"),
+        );
         assert!(combo.is_open());
         assert_eq!(combo.owner(), Some(ComboOwner::SourceField(2)));
         assert_eq!(combo.list().start(), 12 - COMBO_VISIBLE_ROWS);
         combo.push_char('1');
         assert_eq!(combo.row_option(0).unwrap().value, "v1");
+        // The rows are drawn with the filter before they can be pressed.
+        combo.mark_shown();
         assert_eq!(
             combo.pick(1),
             Some((ComboOwner::SourceField(2), "v10".to_owned()))
@@ -1675,11 +1869,17 @@ mod tests {
         assert!(!combo.is_open());
         assert_eq!(combo.list().filter(), "", "closing resets the filter");
 
-        combo.toggle(ComboOwner::SourceType, "Type", options(3), "v0");
-        combo.toggle(ComboOwner::SourceType, "Type", options(3), "v0");
+        combo.toggle(ComboOwner::SourceType, choices("Type", options(3), "v0"));
+        combo.toggle(ComboOwner::SourceType, choices("Type", options(3), "v0"));
         assert!(!combo.is_open(), "the same key closes it again");
-        combo.toggle(ComboOwner::PluginField(0), "Mode", options(3), "v0");
-        combo.toggle(ComboOwner::PluginField(1), "Mode", options(3), "v0");
+        combo.toggle(
+            ComboOwner::PluginField(0),
+            choices("Mode", options(3), "v0"),
+        );
+        combo.toggle(
+            ComboOwner::PluginField(1),
+            choices("Mode", options(3), "v0"),
+        );
         assert_eq!(combo.owner(), Some(ComboOwner::PluginField(1)));
         combo.close();
         assert_eq!(combo.pick(0), None);
@@ -1731,25 +1931,28 @@ mod tip_tests {
         world.flush();
         world.resource_mut::<MenuCombobox>().toggle(
             ComboOwner::SourceType,
-            "Type",
-            vec![
-                ControlOption {
-                    value: "a".to_owned(),
-                    label: "Alpha".to_owned(),
-                    detail: Some("The first type".to_owned()),
-                },
-                ControlOption {
-                    value: "b".to_owned(),
-                    label: "Beta".to_owned(),
-                    detail: None,
-                },
-                ControlOption {
-                    value: "c".to_owned(),
-                    label: "Gamma".to_owned(),
-                    detail: None,
-                },
-            ],
-            "a",
+            ComboChoices {
+                identity: "source-type".to_owned(),
+                title: "Type".to_owned(),
+                options: vec![
+                    ControlOption {
+                        value: "a".to_owned(),
+                        label: "Alpha".to_owned(),
+                        detail: Some("The first type".to_owned()),
+                    },
+                    ControlOption {
+                        value: "b".to_owned(),
+                        label: "Beta".to_owned(),
+                        detail: None,
+                    },
+                    ControlOption {
+                        value: "c".to_owned(),
+                        label: "Gamma".to_owned(),
+                        detail: None,
+                    },
+                ],
+                selected: "a".to_owned(),
+            },
         );
         app.update();
         app
@@ -1815,5 +2018,459 @@ mod tip_tests {
         app.world_mut().resource_mut::<MenuCombobox>().close();
         app.update();
         assert_eq!(tip(&mut app).0, Display::None, "hides when the list closes");
+    }
+}
+
+#[cfg(test)]
+mod menu_combo_tests {
+    use super::*;
+
+    fn options(count: usize) -> Vec<ControlOption> {
+        (0..count)
+            .map(|index| ControlOption {
+                value: format!("v{index}"),
+                label: format!("Option {index}"),
+                detail: None,
+            })
+            .collect()
+    }
+
+    fn choices(identity: &str, options: Vec<ControlOption>) -> ComboChoices {
+        ComboChoices {
+            identity: identity.to_owned(),
+            title: "Pick".to_owned(),
+            options,
+            selected: String::new(),
+        }
+    }
+
+    /// Picked by [`press_first_row`], the stand-in for a screen's press
+    /// handler.
+    #[derive(Resource, Default)]
+    struct Picked(Option<(ComboOwner, String)>);
+
+    /// Presses row 0 when asked, after the wheel and typing of this frame:
+    /// the order the press must survive.
+    fn press_first_row(mut combo: ResMut<MenuCombobox>, mut picked: ResMut<Picked>) {
+        if picked.0.is_none() && combo.is_open() {
+            picked.0 = combo.pick(0);
+        }
+    }
+
+    /// The menus' combobox and its scrim at the window root, a key that
+    /// opens it, and the combobox's systems.
+    fn combo_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<KeyboardInput>()
+            .add_message::<MouseWheel>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<MenuCombobox>()
+            .add_systems(
+                Update,
+                (
+                    handle_menu_combobox_input,
+                    close_stale_menu_combobox,
+                    update_menu_combobox,
+                    update_combo_tip,
+                )
+                    .chain(),
+            );
+        let world = app.world_mut();
+        world.spawn((
+            Window {
+                resolution: (1280, 720).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        world.spawn((
+            ViewerUiButton::SourceTypeOpen,
+            Node::default(),
+            ComputedNode {
+                size: Vec2::new(200.0, 28.0),
+                ..default()
+            },
+            UiGlobalTransform::from_translation(Vec2::new(300.0, 214.0)),
+        ));
+        world
+            .commands()
+            .spawn(Node::default())
+            .with_children(|root| {
+                spawn_menu_combobox(root);
+                spawn_combo_tip(root);
+            });
+        world.flush();
+        app
+    }
+
+    fn open(app: &mut App, count: usize) {
+        app.world_mut().resource_mut::<MenuCombobox>().toggle(
+            ComboOwner::SourceType,
+            choices("source-type", options(count)),
+        );
+    }
+
+    fn scrim(app: &mut App) -> (Entity, Node) {
+        let world = app.world_mut();
+        world
+            .query_filtered::<(Entity, &Node), With<ComboScrim>>()
+            .single(world)
+            .map(|(entity, node)| (entity, node.clone()))
+            .unwrap()
+    }
+
+    fn row_text(app: &mut App, wanted: usize) -> String {
+        let world = app.world_mut();
+        world
+            .query::<(&ViewerUiText, &Text)>()
+            .iter(world)
+            .find(|(kind, _)| matches!(kind, ViewerUiText::MenuComboOption(row) if *row == wanted))
+            .map(|(_, text)| text.0.clone())
+            .unwrap()
+    }
+
+    fn popup(app: &mut App) -> (Entity, Node, Visibility) {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &ViewerUiPanel, &Node, &Visibility)>()
+            .iter(world)
+            .find(|(_, panel, ..)| matches!(panel, ViewerUiPanel::MenuCombobox))
+            .map(|(entity, _, node, visibility)| (entity, node.clone(), *visibility))
+            .unwrap()
+    }
+
+    fn click(app: &mut App, at: Vec2) {
+        let world = app.world_mut();
+        let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        windows
+            .single_mut(world)
+            .unwrap()
+            .set_cursor_position(Some(at));
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+    }
+
+    fn release(app: &mut App) {
+        let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        mouse.release(MouseButton::Left);
+        mouse.clear();
+    }
+
+    #[test]
+    fn the_scrim_lies_over_the_whole_window_between_the_menus_and_the_popup() {
+        let mut app = combo_app();
+        app.update();
+        let (entity, node) = scrim(&mut app);
+        assert_eq!(node.display, Display::None, "no scrim with the list shut");
+        let world = app.world();
+        assert_eq!(node.position_type, PositionType::Absolute);
+        assert_eq!(
+            (node.width, node.height),
+            (Val::Percent(100.0), Val::Percent(100.0))
+        );
+        assert_eq!(world.get::<FocusPolicy>(entity), Some(&FocusPolicy::Block));
+        assert!(world.get::<Interaction>(entity).is_some());
+        let z = world.get::<GlobalZIndex>(entity).unwrap().0;
+        assert!(z < DROPDOWN_Z_INDEX, "under the popup");
+        assert!(z > 0, "over the menus, which sit at the root's own level");
+
+        open(&mut app, 5);
+        app.update();
+        assert_eq!(scrim(&mut app).1.display, Display::Flex);
+    }
+
+    #[test]
+    fn a_click_on_the_scrim_closes_the_list_even_over_its_key() {
+        let mut app = combo_app();
+        open(&mut app, 5);
+        app.update();
+        app.update();
+        assert!(app.world().resource::<MenuCombobox>().is_open());
+
+        // The key's rect is under the scrim: the press goes to the scrim.
+        let (scrim, _) = scrim(&mut app);
+        *app.world_mut().get_mut::<Interaction>(scrim).unwrap() = Interaction::Pressed;
+        click(&mut app, Vec2::new(300.0, 214.0));
+        app.update();
+        assert!(!app.world().resource::<MenuCombobox>().is_open());
+        release(&mut app);
+        *app.world_mut().get_mut::<Interaction>(scrim).unwrap() = Interaction::None;
+        app.update();
+        assert_eq!(self::scrim(&mut app).1.display, Display::None);
+    }
+
+    #[test]
+    fn the_press_that_opens_the_list_does_not_close_it() {
+        let mut app = combo_app();
+        click(&mut app, Vec2::new(300.0, 214.0));
+        open(&mut app, 5);
+        app.update();
+        assert!(app.world().resource::<MenuCombobox>().is_open());
+    }
+
+    #[test]
+    fn a_row_press_picks_what_the_row_showed_when_the_wheel_moved_the_list() {
+        let mut app = combo_app();
+        app.init_resource::<Picked>()
+            .add_systems(Update, press_first_row.after(handle_menu_combobox_input));
+        // Hold the press until the rows are drawn.
+        app.world_mut().resource_mut::<Picked>().0 = Some((ComboOwner::SourceType, String::new()));
+        open(&mut app, 30);
+        app.update();
+        let shown = row_text(&mut app, 0);
+        assert_eq!(shown, "Option 0");
+
+        // The same frame: the wheel scrolls the list, then the row is
+        // pressed. The press picks what the row showed.
+        app.world_mut().resource_mut::<Picked>().0 = None;
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: -5.0,
+            window,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<Picked>().0,
+            Some((ComboOwner::SourceType, "v0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_combobox_runs_after_the_screens_that_press_its_rows() {
+        let mut app = App::new();
+        app.add_plugins(ComboboxPlugin).add_systems(
+            Update,
+            (
+                crate::handle_start_menu_buttons,
+                crate::plugins_panel::handle_plugins_buttons,
+            ),
+        );
+        let mut schedule = app
+            .world_mut()
+            .resource_mut::<Schedules>()
+            .remove(Update)
+            .unwrap();
+        schedule
+            .initialize(app.world_mut())
+            .expect("the order builds");
+    }
+
+    #[test]
+    fn typing_then_pressing_picks_the_row_as_drawn() {
+        let mut combo = MenuCombobox::default();
+        combo.toggle(ComboOwner::SourceType, choices("source-type", options(20)));
+        let drawn = combo.row_option(1).unwrap().value.clone();
+        combo.push_char('1');
+        combo.scroll(4);
+        assert_ne!(combo.row_option(1).unwrap().value, drawn);
+        assert_eq!(combo.pick(1), Some((ComboOwner::SourceType, drawn)));
+
+        combo.toggle(ComboOwner::SourceType, choices("source-type", options(20)));
+        combo.push_char('1');
+        combo.mark_shown();
+        assert_eq!(
+            combo.pick(1).map(|(_, value)| value),
+            Some("v10".to_owned()),
+            "once drawn, the filtered rows are what a press picks"
+        );
+    }
+
+    #[test]
+    fn a_list_closes_when_its_field_moves_changes_or_goes() {
+        let open = || {
+            let mut combo = MenuCombobox::default();
+            combo.toggle(
+                ComboOwner::PluginField(1),
+                choices("plugin:p:mode", options(4)),
+            );
+            combo
+        };
+        let combo = open();
+        assert!(combo.still_offered(Some(&choices("plugin:p:mode", options(4)))));
+        assert!(
+            !combo.still_offered(Some(&choices("plugin:p:size", options(4)))),
+            "another field in the same place"
+        );
+        assert!(
+            !combo.still_offered(Some(&choices("plugin:q:mode", options(4)))),
+            "the same field of another plugin"
+        );
+        assert!(
+            !combo.still_offered(Some(&choices("plugin:p:mode", options(5)))),
+            "other options"
+        );
+        assert!(!combo.still_offered(None), "the field is gone");
+    }
+
+    #[test]
+    fn a_refreshed_plugin_form_closes_the_open_list() {
+        use crate::plugins_panel::PluginDetail;
+        use spatial_api::{
+            ControlPanel, ControlWidget, PluginRuntimeKind, PluginStatus, PluginSummary,
+            PluginsListResponse,
+        };
+
+        let select = |id: &str, count: usize| ControlWidget::Select {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            value: "v0".to_owned(),
+            options: options(count),
+            submits: false,
+            detail: None,
+            placeholder: None,
+            searchable: false,
+            compact: false,
+            disabled: false,
+            submit_action: None,
+            persist: Default::default(),
+        };
+        let list = |widgets: Vec<ControlWidget>| PluginsListResponse {
+            plugins: vec![PluginSummary {
+                id: "p".to_owned(),
+                alias: "p".to_owned(),
+                name: "p".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: String::new(),
+                runtime: PluginRuntimeKind::Rust,
+                roles: Vec::new(),
+                enabled: true,
+                builtin: false,
+                status: PluginStatus::Running,
+                status_message: None,
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                permissions: Vec::new(),
+                os_trusted: false,
+                config_panel: Some(ControlPanel {
+                    revision: 1,
+                    widgets,
+                    ..ControlPanel::default()
+                }),
+                can_rollback: false,
+            }],
+            rollback_available: false,
+        };
+        let mut panel = PluginsPanel::default();
+        panel.show_list(list(vec![select("mode", 4), select("size", 4)]));
+        panel.toggle_detail(0, PluginDetail::Config);
+        let choices = panel.field_choices(0).unwrap();
+        assert_eq!(choices.identity, "plugin:p:mode");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<MenuCombobox>()
+            .insert_resource(panel)
+            .add_systems(Update, close_stale_menu_combobox);
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .toggle(ComboOwner::PluginField(0), choices);
+        app.update();
+        assert!(
+            app.world().resource::<MenuCombobox>().is_open(),
+            "unchanged"
+        );
+
+        // The refresh drops "mode": "size" now sits in field 0.
+        app.world_mut()
+            .resource_mut::<PluginsPanel>()
+            .show_list(list(vec![select("size", 4)]));
+        app.update();
+        assert!(!app.world().resource::<MenuCombobox>().is_open());
+    }
+
+    #[test]
+    fn a_list_opens_hidden_and_shows_once_laid_out() {
+        let mut app = combo_app();
+        open(&mut app, 5);
+        app.update();
+        let (entity, node, visibility) = popup(&mut app);
+        assert_eq!(node.display, Display::Flex, "laid out from the first frame");
+        assert_eq!(visibility, Visibility::Hidden, "but not drawn at a guess");
+
+        // What the layout gives it: a real height and a measured label.
+        let world = app.world_mut();
+        world.get_mut::<ComputedNode>(entity).unwrap().size = Vec2::new(268.0, 200.0);
+        let mut measures = world.query_filtered::<&mut ComputedNode, With<OptionMeasure>>();
+        measures.single_mut(world).unwrap().size = Vec2::new(90.0, 18.0);
+        app.update();
+        assert_eq!(popup(&mut app).2, Visibility::Inherited);
+
+        // Closed and opened again: hidden again until laid out again.
+        app.world_mut().resource_mut::<MenuCombobox>().close();
+        app.update();
+        open(&mut app, 5);
+        app.update();
+        assert_eq!(popup(&mut app).2, Visibility::Hidden);
+        app.update();
+        assert_eq!(popup(&mut app).2, Visibility::Inherited);
+    }
+
+    #[test]
+    fn an_unchanged_list_leaves_its_nodes_unchanged() {
+        /// Nodes of the combobox marked changed in the last frame.
+        #[derive(Resource, Default)]
+        struct Changed(usize);
+
+        type ComboNodes<'w, 's> = Query<
+            'w,
+            's,
+            Ref<'static, Node>,
+            Or<(
+                With<ComboScrim>,
+                With<ComboPopup>,
+                With<ComboRow>,
+                With<ComboTip>,
+            )>,
+        >;
+
+        fn count(mut changed: ResMut<Changed>, nodes: ComboNodes) {
+            changed.0 = nodes.iter().filter(|node| node.is_changed()).count();
+        }
+
+        let mut app = combo_app();
+        app.init_resource::<Changed>().add_systems(Last, count);
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Changed>().0, 0, "shut and idle");
+        open(&mut app, 5);
+        app.update();
+        assert!(app.world().resource::<Changed>().0 > 0, "opening shows it");
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<Changed>().0,
+            0,
+            "an open list with nothing new is not laid out again"
+        );
+    }
+
+    #[test]
+    fn the_tip_blocks_the_pointer_and_stays_inside_the_frame() {
+        let mut app = combo_app();
+        let world = app.world_mut();
+        let (entity, node) = world
+            .query_filtered::<(Entity, &Node), With<ComboTip>>()
+            .single(world)
+            .map(|(entity, node)| (entity, node.clone()))
+            .unwrap();
+        assert_eq!(world.get::<FocusPolicy>(entity), Some(&FocusPolicy::Block));
+        assert!(world.get::<Interaction>(entity).is_some());
+        assert_eq!(node.overflow, Overflow::clip());
+
+        let bounds = combo_bounds(Vec2::new(1280.0, 540.0));
+        let (width, height) = tip_limits(bounds);
+        assert!(width <= TIP_MAX_WIDTH && height <= bounds.height());
+        let popup = Rect::new(100.0, 100.0, 400.0, 400.0);
+        let row = Rect::new(108.0, 300.0, 392.0, 328.0);
+        let tall = tip_rect(popup, row, Vec2::new(300.0, 5000.0), bounds);
+        assert!(tall.min.y >= bounds.min.y, "{tall:?}");
+        assert!(tall.max.y <= bounds.max.y, "never over the dock: {tall:?}");
     }
 }

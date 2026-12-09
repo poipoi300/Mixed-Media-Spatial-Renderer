@@ -8,19 +8,20 @@
 //! and the popover's state are unchanged, apart from sliding the bar of a
 //! queue that runs without a known total.
 
-use bevy::ui::UiGlobalTransform;
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use bevy::{prelude::*, ui::FocusPolicy};
 use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
 
 use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
-use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
+use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET, WHEEL_LINE_PIXELS};
 use crate::hud_style::{
     floating_drop_shadow, Chassis, EngravedLabel, HudKey, HudKeyLabel, HudKeyPip, LabelInk,
     TextRole,
 };
-use crate::{display_if, ViewerUiPanel};
+use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
 /// Task rows the popover holds; more are counted under them.
 pub const MAX_POPOVER_ROWS: usize = 8;
@@ -227,6 +228,12 @@ pub struct SessionPill;
 #[derive(Component)]
 pub struct SessionPillText;
 
+/// The popover's task rows: they scroll when the window is too short for
+/// them, so the footer below them stays in reach.
+#[derive(Component)]
+#[doc(hidden)]
+pub struct SessionTaskList;
+
 /// Space between the dock and gizmo, sized by the HUD frame.
 #[derive(Component)]
 pub(crate) struct SessionPillLane;
@@ -387,25 +394,50 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
             SessionPart::Popover,
         ))
         .with_children(|popover| {
-            popover.spawn(EngravedLabel::new("Tasks").with_ink(LabelInk::Header));
-            for row in 0..MAX_POPOVER_ROWS {
-                spawn_task_row(popover, row);
-            }
             popover.spawn((
-                hud_text(TextRole::Label, LabelInk::Muted),
+                EngravedLabel::new("Tasks").with_ink(LabelInk::Header),
                 Node {
-                    display: Display::None,
+                    flex_shrink: 0.0,
                     ..default()
                 },
-                SessionPart::More,
-                SessionText::More,
             ));
+            popover
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(6.0),
+                        flex_shrink: 1.0,
+                        min_height: Val::Px(0.0),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                    RelativeCursorPosition::default(),
+                    SessionTaskList,
+                ))
+                .with_children(|list| {
+                    for row in 0..MAX_POPOVER_ROWS {
+                        spawn_task_row(list, row);
+                    }
+                    list.spawn((
+                        hud_text(TextRole::Label, LabelInk::Muted),
+                        Node {
+                            display: Display::None,
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        SessionPart::More,
+                        SessionText::More,
+                    ));
+                });
             popover
                 .spawn(Node {
                     width: Val::Percent(100.0),
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::SpaceBetween,
                     column_gap: Val::Px(8.0),
+                    flex_shrink: 0.0,
                     ..default()
                 })
                 .with_children(|footer| {
@@ -453,6 +485,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
+                flex_shrink: 0.0,
                 ..default()
             },
             Chassis::well(),
@@ -567,30 +600,33 @@ pub struct SessionHudSeen {
     status: Option<String>,
     popover_open: bool,
     lend_gpu: bool,
+    paused: bool,
 }
 
 impl SessionHudSeen {
-    fn matches(&self, state: &SessionHudState) -> bool {
+    fn matches(&self, state: &SessionHudState, paused: bool) -> bool {
         self.primed
             && self.rev == state.tasks.as_ref().map(|tasks| tasks.rev)
             && self.status == state.status
             && self.popover_open == state.popover_open
             && self.lend_gpu == state.lend_gpu_to_plugins
+            && self.paused == paused
     }
 
-    fn remember(&mut self, state: &SessionHudState) {
+    fn remember(&mut self, state: &SessionHudState, paused: bool) {
         self.primed = true;
         self.rev = state.tasks.as_ref().map(|tasks| tasks.rev);
         self.status.clone_from(&state.status);
         self.popover_open = state.popover_open;
         self.lend_gpu = state.lend_gpu_to_plugins;
+        self.paused = paused;
     }
 }
 
-fn set_if_differs<T: PartialEq>(field: &mut T, value: T) {
-    if *field != value {
-        *field = value;
-    }
+/// Whether a menu covers the HUD: the task list then neither shows nor
+/// takes clicks meant for the menu.
+fn menu_open(pause_menu: Option<&PauseMenuState>) -> bool {
+    pause_menu.is_some_and(|pause_menu| pause_menu.paused)
 }
 
 type PillQuery<'w, 's> = Query<'w, 's, &'static mut Node, With<SessionPill>>;
@@ -601,11 +637,14 @@ type PartTextQuery<'w, 's> =
     Query<'w, 's, (&'static SessionText, &'static mut Text), Without<SessionPillText>>;
 
 /// Brings the pill, its bar and the popover in step with the state, and
-/// only when the queue's revision, the status or the popover changed.
+/// only when the queue's revision, the status, the popover or the menu
+/// changed. The bar slides only while the pill can be seen.
 #[allow(clippy::too_many_arguments)]
 pub fn update_session_hud(
     state: Res<SessionHudState>,
     time: Option<Res<Time<Real>>>,
+    hud: Option<Res<HudVisibility>>,
+    pause_menu: Option<Res<PauseMenuState>>,
     mut seen: Local<SessionHudSeen>,
     mut pills: PillQuery,
     mut parts: PartQuery,
@@ -615,25 +654,34 @@ pub fn update_session_hud(
     fresh: Query<(), Added<SessionPill>>,
 ) {
     let fill = bar_fill(state.tasks.as_ref());
+    let paused = menu_open(pause_menu.as_deref());
     // Nodes spawned since the last draw have never been filled in.
-    if seen.matches(&state) && fresh.is_empty() {
+    if seen.matches(&state, paused) && fresh.is_empty() {
         // The one thing that moves with nothing new: a bar sliding while
-        // work runs with no known total.
-        if fill == BarFill::Pulse {
+        // work runs with no known total, and only where it can be seen.
+        let pill_seen = !paused
+            && !hud.as_deref().is_some_and(|hud| hud.hidden)
+            && pills.iter().any(|pill| pill.display != Display::None);
+        if fill == BarFill::Pulse && pill_seen {
             let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
             for (part, mut node) in &mut parts {
                 if *part == SessionPart::BarFill {
-                    set_if_differs(&mut node.left, Val::Percent(pulse_left_percent(elapsed)));
+                    let left = Val::Percent(pulse_left_percent(elapsed));
+                    set_field(&mut node, |node| &mut node.left, left);
                 }
             }
         }
         return;
     }
-    seen.remember(&state);
+    seen.remember(&state, paused);
 
     let summary = pill_summary(state.status.as_deref(), state.tasks.as_ref());
     for mut pill in &mut pills {
-        set_if_differs(&mut pill.display, display_if(!summary.is_empty()));
+        set_field(
+            &mut pill,
+            |pill| &mut pill.display,
+            display_if(!summary.is_empty()),
+        );
     }
     for mut label in &mut labels {
         if label.0 != summary {
@@ -644,12 +692,16 @@ pub fn update_session_hud(
         .tasks
         .as_ref()
         .map_or(&[], |summary| summary.tasks.as_slice());
-    let popover = state.popover_open && state.has_visible_tasks();
+    let popover = state.popover_open && state.has_visible_tasks() && !paused;
     let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
     for (part, mut node) in &mut parts {
         match *part {
             SessionPart::Bar => {
-                set_if_differs(&mut node.display, display_if(fill != BarFill::Hidden));
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(fill != BarFill::Hidden),
+                );
             }
             SessionPart::BarFill => {
                 let (left, width) = match fill {
@@ -657,43 +709,54 @@ pub fn update_session_hud(
                     BarFill::Pulse => (pulse_left_percent(elapsed), PULSE_WIDTH_PERCENT),
                     BarFill::Hidden => (0.0, 0.0),
                 };
-                set_if_differs(&mut node.left, Val::Percent(left));
-                set_if_differs(&mut node.width, Val::Percent(width));
+                set_field(&mut node, |node| &mut node.left, Val::Percent(left));
+                set_field(&mut node, |node| &mut node.width, Val::Percent(width));
             }
-            SessionPart::Popover => set_if_differs(&mut node.display, display_if(popover)),
+            SessionPart::Popover => {
+                set_field(&mut node, |node| &mut node.display, display_if(popover))
+            }
             SessionPart::Row(row) => {
-                set_if_differs(&mut node.display, display_if(row < tasks.len()));
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(row < tasks.len()),
+                );
             }
             SessionPart::Reason(row) => {
                 let shown = tasks
                     .get(row)
                     .and_then(|task| task.reason.as_deref())
                     .is_some_and(|reason| !reason.trim().is_empty());
-                set_if_differs(&mut node.display, display_if(shown));
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::RowBar(row) => {
                 let shown = tasks.get(row).and_then(task_fraction).is_some();
-                set_if_differs(&mut node.display, display_if(shown));
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::RowBarFill(row) => {
                 let fraction = tasks.get(row).and_then(task_fraction).unwrap_or(0.0);
-                set_if_differs(&mut node.width, Val::Percent(fraction * 100.0));
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(fraction * 100.0),
+                );
             }
             SessionPart::Badge(row) => {
                 let shown = tasks
                     .get(row)
                     .is_some_and(|task| !task.lane.trim().is_empty());
-                set_if_differs(&mut node.display, display_if(shown));
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::Key(row, key) => {
                 let shown = tasks
                     .get(row)
                     .is_some_and(|task| task_action(task, key).is_some());
-                set_if_differs(&mut node.display, display_if(shown));
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::More => {
-                set_if_differs(
-                    &mut node.display,
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
                     display_if(tasks.len() > MAX_POPOVER_ROWS),
                 );
             }
@@ -748,7 +811,19 @@ type SessionButtonQuery<'w, 's> = Query<
 /// Carries presses on the pill, the task keys, the GPU lending key and the
 /// close key into the state; task actions wait in
 /// [`SessionHudState::pending_task_controls`] for the viewer to send.
-pub fn handle_session_hud_buttons(mut state: ResMut<SessionHudState>, buttons: SessionButtonQuery) {
+pub fn handle_session_hud_buttons(
+    mut state: ResMut<SessionHudState>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    buttons: SessionButtonQuery,
+) {
+    // A menu over the HUD closes the task list, so it is shut when the
+    // menu goes rather than back over the scene.
+    if menu_open(pause_menu.as_deref()) {
+        if state.popover_open {
+            state.popover_open = false;
+        }
+        return;
+    }
     for (interaction, button) in &buttons {
         if *interaction != Interaction::Pressed {
             continue;
@@ -760,6 +835,33 @@ pub fn handle_session_hud_buttons(mut state: ResMut<SessionHudState>, buttons: S
                 state.lend_gpu_to_plugins = !state.lend_gpu_to_plugins;
             }
             SessionHudButton::Close => state.popover_open = false,
+        }
+    }
+}
+
+/// Scrolls the task list with the wheel while the pointer is over it, and
+/// keeps it within its rows.
+pub(crate) fn scroll_session_tasks(
+    mut wheel: MessageReader<MouseWheel>,
+    mut lists: Query<
+        (&mut ScrollPosition, &RelativeCursorPosition, &ComputedNode),
+        With<SessionTaskList>,
+    >,
+) {
+    let pixels: f32 = wheel
+        .read()
+        .map(|event| match event.unit {
+            MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
+            MouseScrollUnit::Pixel => event.y,
+        })
+        .sum();
+    for (mut scroll, cursor, computed) in &mut lists {
+        let scale = computed.inverse_scale_factor();
+        let max_scroll = ((computed.content_size.y - computed.size().y) * scale).max(0.0);
+        let delta = if cursor.cursor_over() { pixels } else { 0.0 };
+        let y = (scroll.y - delta).clamp(0.0, max_scroll);
+        if scroll.y != y {
+            scroll.y = y;
         }
     }
 }
@@ -788,11 +890,16 @@ pub(crate) fn fit_session_popover(
         let left = (pill.center().x - width * 0.5)
             .min(frame.max.x - HUD_INSET - width)
             .max(frame.min.x + HUD_INSET);
-        set_if_differs(&mut node.width, Val::Px(width));
-        set_if_differs(&mut node.left, Val::Px(left - pill.min.x));
-        set_if_differs(&mut node.bottom, Val::Px(pill.height() + HUD_GAP));
-        set_if_differs(
-            &mut node.max_height,
+        set_field(&mut node, |node| &mut node.width, Val::Px(width));
+        set_field(&mut node, |node| &mut node.left, Val::Px(left - pill.min.x));
+        set_field(
+            &mut node,
+            |node| &mut node.bottom,
+            Val::Px(pill.height() + HUD_GAP),
+        );
+        set_field(
+            &mut node,
+            |node| &mut node.max_height,
             Val::Px((pill.min.y - HUD_GAP - HUD_INSET).max(0.0)),
         );
     }
@@ -1268,6 +1375,153 @@ mod tests {
                 .lend_gpu_to_plugins
         );
         assert!(!lend_key(&mut app));
+    }
+
+    fn open_with_tasks(app: &mut App, tasks: Vec<TaskEntry>) {
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(1, tasks));
+        app.update();
+        press(app, SessionHudButton::Pill);
+    }
+
+    #[test]
+    fn a_menu_closes_the_task_list_and_keeps_it_shut() {
+        let mut app = hud_app();
+        app.init_resource::<PauseMenuState>();
+        open_with_tasks(&mut app, vec![entry("a", TaskState::Queued, 0, 0, "cpu")]);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::Flex
+        );
+
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        app.update();
+        assert!(!app.world().resource::<SessionHudState>().popover_open);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::None,
+            "never drawn over the menu"
+        );
+        // The pill under the menu opens nothing, and a list opened another
+        // way is not drawn while the menu is up.
+        press(&mut app, SessionHudButton::Pill);
+        assert!(!app.world().resource::<SessionHudState>().popover_open);
+        app.world_mut()
+            .resource_mut::<SessionHudState>()
+            .popover_open = true;
+        app.world_mut()
+            .run_system_cached(update_session_hud)
+            .unwrap();
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::None
+        );
+
+        app.world_mut()
+            .resource_mut::<SessionHudState>()
+            .popover_open = false;
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.update();
+        press(&mut app, SessionHudButton::Pill);
+        assert_eq!(
+            part_node(&mut app, SessionPart::Popover).display,
+            Display::Flex,
+            "opens again once the menu is gone"
+        );
+    }
+
+    #[test]
+    fn the_bar_slides_only_while_the_pill_can_be_seen() {
+        let mut app = hud_app();
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(
+            1,
+            vec![entry("a", TaskState::Running, 0, 0, "cpu")],
+        ));
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<Churn>().nodes,
+            [SessionPart::BarFill]
+        );
+
+        app.insert_resource(HudVisibility { hidden: true });
+        for _ in 0..3 {
+            app.update();
+            assert!(
+                app.world().resource::<Churn>().nodes.is_empty(),
+                "hidden with the HUD"
+            );
+        }
+        app.insert_resource(HudVisibility { hidden: false });
+        app.update();
+        assert_eq!(
+            app.world().resource::<Churn>().nodes,
+            [SessionPart::BarFill]
+        );
+
+        app.insert_resource(PauseMenuState {
+            paused: true,
+            ..default()
+        });
+        app.update();
+        app.update();
+        assert!(
+            app.world().resource::<Churn>().nodes.is_empty(),
+            "under the menu"
+        );
+    }
+
+    #[test]
+    fn fitting_an_open_popover_marks_it_changed_only_when_it_moves() {
+        #[derive(Resource, Default)]
+        struct PopoverChanged(bool);
+
+        fn watch(mut changed: ResMut<PopoverChanged>, parts: Query<(&SessionPart, Ref<Node>)>) {
+            changed.0 = parts
+                .iter()
+                .any(|(part, node)| *part == SessionPart::Popover && node.is_changed());
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<PopoverChanged>()
+            .add_systems(Update, (fit_session_popover, watch).chain());
+        let world = app.world_mut();
+        let window = world
+            .spawn((
+                Window {
+                    resolution: (1280, 720).into(),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let pill = world
+            .spawn((
+                SessionPill,
+                Node::default(),
+                ComputedNode {
+                    size: Vec2::new(200.0, 28.0),
+                    ..default()
+                },
+                UiGlobalTransform::from_translation(Vec2::new(640.0, 680.0)),
+            ))
+            .id();
+        world.spawn((SessionPart::Popover, Node::default()));
+        app.update();
+        assert!(app.world().resource::<PopoverChanged>().0, "placed once");
+        for _ in 0..3 {
+            app.update();
+            assert!(
+                !app.world().resource::<PopoverChanged>().0,
+                "held in place, it is not laid out again"
+            );
+        }
+        // The pill rises: the popover has less room above it.
+        *app.world_mut().get_mut::<UiGlobalTransform>(pill).unwrap() =
+            UiGlobalTransform::from_translation(Vec2::new(640.0, 600.0));
+        app.update();
+        assert!(app.world().resource::<PopoverChanged>().0);
+        let _ = window;
     }
 
     #[test]

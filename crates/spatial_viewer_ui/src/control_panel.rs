@@ -1602,7 +1602,10 @@ pub fn handle_control_buttons(
                     state.set_value(&control_id, ControlValue::Text(value));
                 }
             }
-            ControlAction::ToggleChoice { clearable } => {
+            // A required single option is checked and disabled: its box
+            // takes no press, whatever value is held.
+            ControlAction::ToggleChoice { clearable: false } => {}
+            ControlAction::ToggleChoice { clearable: true } => {
                 let Some(option) = choice_options(state.panel(), &control_id).first() else {
                     continue;
                 };
@@ -1610,11 +1613,8 @@ pub fn handle_control_buttons(
                 let checked = state
                     .value(&control_id)
                     .is_some_and(|current| current.as_text() == value);
-                if !checked {
-                    state.set_value(&control_id, ControlValue::Text(value));
-                } else if *clearable {
-                    state.set_value(&control_id, ControlValue::Text(String::new()));
-                }
+                let next = if checked { String::new() } else { value };
+                state.set_value(&control_id, ControlValue::Text(next));
             }
             ControlAction::DiscardScope => state.discard_scope(Some(&control_id)),
             // Handled above, against the held cursor rather than a press.
@@ -2224,13 +2224,14 @@ pub fn update_control_button_colors(
                 // A single option's checkbox shows whether it is picked; a
                 // required one cannot be cleared, so it shows disabled.
                 ControlAction::ToggleChoice { clearable } => HudToggle {
-                    on: choice_options(&state.panel, id)
-                        .first()
-                        .is_some_and(|option| {
-                            state
-                                .value(id)
-                                .is_some_and(|value| value.as_text() == option.value)
-                        }),
+                    on: !clearable
+                        || choice_options(&state.panel, id)
+                            .first()
+                            .is_some_and(|option| {
+                                state
+                                    .value(id)
+                                    .is_some_and(|value| value.as_text() == option.value)
+                            }),
                     disabled: disabled || !clearable,
                     ..*toggle
                 },
@@ -4616,6 +4617,89 @@ mod tests {
             press(&mut app, "fixed", false).as_deref(),
             Some("on"),
             "a required option stays checked"
+        );
+    }
+
+    #[test]
+    fn a_required_single_option_shows_checked_and_disabled_and_takes_no_press() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let single = |id: &str, value: &str| ControlWidget::Select {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            value: value.to_owned(),
+            options: vec![described("on", "Only", None)],
+            submits: false,
+            detail: None,
+            // A placeholder says what an empty well shows; it does not
+            // make a required choice clearable.
+            placeholder: Some("Pick one".to_owned()),
+            searchable: false,
+            compact: false,
+            disabled: false,
+            submit_action: None,
+            persist: Default::default(),
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_control_buttons);
+        let mut state = ControlPanelState::default();
+        state.apply_panel(
+            ControlPanel {
+                revision: 1,
+                widgets: vec![single("required", "on"), single("optional", "")],
+                ..ControlPanel::default()
+            },
+            0,
+            0,
+        );
+        // A value held from before, which the only option is not.
+        state.set_value("required", ControlValue::Text("stale".to_owned()));
+        app.insert_resource(state);
+        app.world_mut().spawn(ControlWidgetRoot);
+        app.world_mut()
+            .run_system_once(rebuild_control_widgets)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(update_control_button_colors)
+            .unwrap();
+        let world = app.world_mut();
+        let toggles: Vec<(String, ControlAction, HudToggle)> = world
+            .query::<(&ControlWidgetButton, &HudToggle)>()
+            .iter(world)
+            .map(|(button, toggle)| (button.control_id.clone(), button.action.clone(), *toggle))
+            .collect();
+        let toggle = |id: &str| {
+            toggles
+                .iter()
+                .find(|(control, ..)| control == id)
+                .cloned()
+                .unwrap()
+        };
+        let (_, action, required) = toggle("required");
+        assert_eq!(action, ControlAction::ToggleChoice { clearable: false });
+        assert!(required.on && required.disabled, "checked and disabled");
+        let (_, action, optional) = toggle("optional");
+        assert_eq!(action, ControlAction::ToggleChoice { clearable: true });
+        assert!(!optional.on && !optional.disabled);
+
+        // A press on the required box changes nothing, stale value or not.
+        let world = app.world_mut();
+        let mut buttons = world.query::<(&ControlWidgetButton, &mut Interaction)>();
+        for (button, mut interaction) in buttons.iter_mut(world) {
+            if button.control_id == "required" {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<ControlPanelState>()
+                .value("required")
+                .map(ControlValue::as_text)
+                .as_deref(),
+            Some("stale")
         );
     }
 }

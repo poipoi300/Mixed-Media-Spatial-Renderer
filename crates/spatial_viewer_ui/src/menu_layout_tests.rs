@@ -381,3 +381,218 @@ fn is_approval_text(kind: &ViewerUiText) -> bool {
             | ViewerUiText::PluginPlanNodeAdded(_)
     )
 }
+
+#[test]
+fn the_task_list_scrolls_and_keeps_its_footer_in_reach_at_the_smallest_window() {
+    use crate::session_hud::{
+        fit_session_popover, spawn_session_hud, SessionHudButton, SessionPill, SessionPillLane,
+        SessionTaskList, MAX_POPOVER_ROWS,
+    };
+    use crate::{update_session_hud, SessionHudState};
+    use bevy::ui::UiSystems;
+    use bevy::window::PrimaryWindow;
+    use spatial_api::{TaskEntry, TaskState, TaskSummary};
+
+    // The viewer's smallest window.
+    let size = UVec2::new(960, 540);
+    let mut app = layout_app(size);
+    app.world_mut().spawn((
+        Window {
+            resolution: (size.x, size.y).into(),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    let tasks: Vec<TaskEntry> = (0..MAX_POPOVER_ROWS + 3)
+        .map(|index| TaskEntry {
+            id: format!("t{index}"),
+            label: format!("Embedding batch {index}"),
+            state: TaskState::Waiting,
+            reason: Some("Waiting for GPU memory to free up".to_owned()),
+            done: 1,
+            total: 4,
+            lane: "gpu".to_owned(),
+            can_pause: true,
+            can_cancel: true,
+        })
+        .collect();
+    app.insert_resource(SessionHudState {
+        tasks: Some(TaskSummary {
+            rev: 1,
+            running: 0,
+            queued: tasks.len() as u32,
+            paused: 0,
+            done: tasks.len() as u64,
+            total: 4 * tasks.len() as u64,
+            tasks,
+        }),
+        popover_open: true,
+        ..default()
+    })
+    .add_systems(Update, update_session_hud)
+    .add_systems(PostUpdate, fit_session_popover.before(UiSystems::Prepare));
+    app.world_mut()
+        .commands()
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        })
+        .with_children(spawn_session_hud);
+    app.world_mut().flush();
+    // Where the dock fitting puts the lane in the real HUD.
+    let world = app.world_mut();
+    let mut lanes = world.query_filtered::<&mut Node, With<SessionPillLane>>();
+    let mut lane = lanes.single_mut(world).unwrap();
+    lane.left = Val::Px(330.0);
+    lane.width = Val::Px(300.0);
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let world = app.world_mut();
+    let popover = world
+        .query::<(Entity, &crate::session_hud::SessionPart)>()
+        .iter(world)
+        .find(|(_, part)| **part == crate::session_hud::SessionPart::Popover)
+        .map(|(entity, _)| entity)
+        .unwrap();
+    let popover = rect(world, popover);
+    let pill = world
+        .query_filtered::<Entity, With<SessionPill>>()
+        .single(world)
+        .unwrap();
+    let pill = rect(world, pill);
+    assert!(popover.height() > 0.0, "the list is open: {popover:?}");
+    assert!(popover.min.y >= 0.0, "inside the window: {popover:?}");
+    assert!(popover.max.y <= pill.min.y, "above the pill: {popover:?}");
+
+    let (list, list_node) = world
+        .query_filtered::<(Entity, &ComputedNode), With<SessionTaskList>>()
+        .single(world)
+        .map(|(entity, node)| (entity, *node))
+        .unwrap();
+    assert!(
+        list_node.content_size.y > list_node.size().y + 1.0,
+        "the rows outgrow this window, so the list scrolls: content {} in {}",
+        list_node.content_size.y,
+        list_node.size().y
+    );
+    let list = rect(world, list);
+    assert!(list.max.y <= popover.max.y + 0.5);
+
+    let keys: Vec<(SessionHudButton, Entity)> = world
+        .query::<(Entity, &SessionHudButton)>()
+        .iter(world)
+        .filter(|(_, button)| matches!(button, SessionHudButton::LendGpu | SessionHudButton::Close))
+        .map(|(entity, button)| (*button, entity))
+        .collect();
+    assert_eq!(keys.len(), 2);
+    for (button, entity) in keys {
+        let key = rect(world, entity);
+        assert!(key.height() >= 20.0 - 0.5, "{button:?} squashed: {key:?}");
+        assert!(
+            key.min.x >= popover.min.x - 0.5
+                && key.max.x <= popover.max.x + 0.5
+                && key.min.y >= list.max.y - 0.5
+                && key.max.y <= popover.max.y + 0.5,
+            "{button:?} at {key:?} is cut off by the popover {popover:?}"
+        );
+    }
+}
+
+#[test]
+fn the_combobox_scrim_takes_a_click_meant_for_a_menu_key_under_it() {
+    use crate::choice_control::{spawn_menu_combobox, ComboScrim};
+    use bevy::input::mouse::MouseButtonInput;
+    use bevy::input::ButtonState;
+    use bevy::window::PrimaryWindow;
+
+    let size = UVec2::new(960, 540);
+    let mut app = layout_app(size);
+    // Focus skips nodes that are not drawn. With no renderer to work that
+    // out, a node is drawn unless it is hidden itself.
+    app.add_systems(PostUpdate, mark_drawn);
+    let window = app
+        .world_mut()
+        .spawn((
+            Window {
+                resolution: (size.x, size.y).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ))
+        .id();
+    app.world_mut()
+        .commands()
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        })
+        .with_children(spawn_menu_combobox);
+    app.world_mut().flush();
+    show(&mut app, ViewerUiPanel::StartOverlay);
+
+    let world = app.world_mut();
+    let load = world
+        .query::<(Entity, &ViewerUiButton)>()
+        .iter(world)
+        .find(|(_, button)| matches!(button, ViewerUiButton::StartLoadFolders))
+        .map(|(entity, _)| entity)
+        .unwrap();
+    let scrim = world
+        .query_filtered::<Entity, With<ComboScrim>>()
+        .single(world)
+        .unwrap();
+    let target = rect(world, load).center();
+    world
+        .get_mut::<Window>(window)
+        .unwrap()
+        .set_cursor_position(Some(target));
+
+    let press = |app: &mut App| {
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window,
+        });
+        app.update();
+        let world = app.world();
+        (
+            *world.get::<Interaction>(load).unwrap(),
+            *world.get::<Interaction>(scrim).unwrap(),
+        )
+    };
+    let release = |app: &mut App| {
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window,
+        });
+        app.update();
+    };
+
+    // The list shut: the key takes the press.
+    assert_eq!(press(&mut app).0, Interaction::Pressed, "the key is live");
+    release(&mut app);
+
+    // The list open: the scrim over the window takes it instead.
+    app.world_mut().get_mut::<Node>(scrim).unwrap().display = Display::Flex;
+    app.update();
+    let (key, on_scrim) = press(&mut app);
+    assert_eq!(on_scrim, Interaction::Pressed);
+    assert_eq!(key, Interaction::None, "the key under the scrim stays idle");
+}
+
+fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Node>>) {
+    for (visibility, mut inherited) in &mut nodes {
+        let next = if *visibility == Visibility::Hidden {
+            InheritedVisibility::HIDDEN
+        } else {
+            InheritedVisibility::VISIBLE
+        };
+        inherited.set_if_neq(next);
+    }
+}

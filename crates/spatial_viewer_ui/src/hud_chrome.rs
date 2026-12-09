@@ -43,7 +43,8 @@ impl Plugin for HudFramePlugin {
             )
                 .before(HudLayoutSystems)
                 .before(UiSystems::Prepare),
-        );
+        )
+        .add_systems(Update, crate::session_hud::scroll_session_tasks);
     }
 }
 

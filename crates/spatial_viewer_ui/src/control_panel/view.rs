@@ -654,7 +654,6 @@ fn spawn_widget_in(
             options,
             disabled,
             compact,
-            placeholder,
             ..
         } => {
             let compact = *compact || inline;
@@ -664,7 +663,9 @@ fn spawn_widget_in(
                 value,
                 options,
                 disabled: *disabled,
-                clearable: value.is_empty() || placeholder.is_some(),
+                // Only a choice whose default is empty may be left empty; a
+                // placeholder is what an empty well says, not leave to clear.
+                clearable: value.is_empty(),
                 accent,
             };
             spawn_choice(parent, choice, depth);
