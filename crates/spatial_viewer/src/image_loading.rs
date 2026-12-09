@@ -377,9 +377,10 @@ pub struct ImageLoadingState {
     gpu_yield: bool,
     budget_draining: bool,
     /// True while unscheduled `pending` points may still fit or be admitted;
-    /// cleared once a scheduling pass finds no admissible pending candidate so
-    /// large catalogs settle `decode_backlog()` to zero when parked.
+    /// cleared once consecutive scheduling passes find no admissible pending
+    /// candidate so large catalogs settle `decode_backlog()` to zero when parked.
     pending_admissible: bool,
+    inadmissible_passes: u8,
     /// VRAM ceiling for resident billboard textures, from the Billboards
     /// panel slider. Replaces a count cap: images differ ~100x in size, so a
     /// count cannot bound the memory that actually runs out.
@@ -627,6 +628,7 @@ impl ImageLoadingState {
             gpu_yield: false,
             budget_draining: false,
             pending_admissible,
+            inadmissible_passes: 0,
             texture_budget_bytes,
             max_in_flight: max_in_flight.max(1),
             sample_seed: 0,
@@ -666,6 +668,7 @@ impl ImageLoadingState {
         self.evicted_ids.clear();
         self.completed = CompletedWork::default();
         self.pending_admissible = !self.pending.is_empty();
+        self.inadmissible_passes = 0;
         self.texture_budget_bytes = self
             .effective_budget_override
             .unwrap_or(texture_budget_bytes);
@@ -757,6 +760,7 @@ impl ImageLoadingState {
                 .collect(),
         );
         self.pending_admissible = !self.pending.is_empty();
+        self.inadmissible_passes = 0;
         Some(retired)
     }
 
@@ -1034,6 +1038,7 @@ impl ImageLoadingState {
         });
         if budget > self.texture_budget_bytes && !self.pending.is_empty() {
             self.pending_admissible = true;
+            self.inadmissible_passes = 0;
         }
         self.effective_budget_override = Some(budget);
         self.texture_budget_bytes = budget;
@@ -1254,6 +1259,7 @@ pub fn schedule_image_loads(
         .unwrap_or_else(|| controls.texture_budget_bytes());
     if next_budget > state.texture_budget_bytes && !state.pending.is_empty() {
         state.pending_admissible = true;
+        state.inadmissible_passes = 0;
     }
     state.texture_budget_bytes = next_budget;
     if paused
@@ -1360,8 +1366,19 @@ pub fn schedule_image_loads(
         );
     }
     if first_load_slots > 0 {
-        state.pending_admissible =
-            (started_first_load || deferred_first_load) && !state.pending.is_empty();
+        const INADMISSIBLE_BACKLOG_PASSES: u8 = 3;
+        if state.pending.is_empty() {
+            state.pending_admissible = false;
+            state.inadmissible_passes = 0;
+        } else if started_first_load || deferred_first_load {
+            state.pending_admissible = true;
+            state.inadmissible_passes = 0;
+        } else {
+            state.inadmissible_passes = state.inadmissible_passes.saturating_add(1);
+            if state.inadmissible_passes >= INADMISSIBLE_BACKLOG_PASSES {
+                state.pending_admissible = false;
+            }
+        }
     }
 }
 
@@ -2174,6 +2191,7 @@ fn evict_loaded_billboard(
     state.coverage_revision += 1;
     state.revised_residents.remove(&image_id);
     state.pending_admissible = true;
+    state.inadmissible_passes = 0;
     commands.entity(record.entity).despawn();
     record.surface_assets.remove(images, materials);
     cloud.set_point_visible(record.point.image_id, true);
@@ -4960,13 +4978,16 @@ mod tests {
         assert!(state.committed_texture_bytes() < state.effective_texture_budget_bytes());
 
         // Far pending candidates cannot fit in remaining slack and cannot beat
-        // the near residents' displacement bar, so a scheduling pass marks
-        // pending inadmissible and backlog settles to zero.
+        // the near residents' displacement bar, so three consecutive rejected
+        // scheduling passes mark pending inadmissible without flickering on a
+        // single unlucky weighted sample.
         state.effective_budget_override = Some(budget);
         let mut menu = PauseMenuState::default();
         menu.resume();
         let mut app = scheduler_app(state, 1, 2, menu);
-        app.update();
+        for _ in 0..3 {
+            app.update();
+        }
         let state = app.world().resource::<ImageLoadingState>();
         assert_eq!(state.in_flight.len(), 0);
         assert_eq!(state.pending.len(), 2);

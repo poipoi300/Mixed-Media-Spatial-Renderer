@@ -690,7 +690,9 @@ mod unix {
                     };
                     // Unknown counts require a vector refresh before deciding whether
                     // the daemon needs an indexing slice.
-                    if self.last_refresh.is_none() || (remaining.is_none() && self.refresh_needed) {
+                    if self.last_refresh.is_none()
+                        || (self.refresh_needed && matches!(remaining, None | Some(0)))
+                    {
                         self.rows = wire.vectors(root)?;
                         self.last_refresh = Some(Instant::now());
                         self.refresh_needed = false;

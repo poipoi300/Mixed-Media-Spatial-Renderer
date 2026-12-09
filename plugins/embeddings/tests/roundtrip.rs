@@ -2654,3 +2654,80 @@ fn unknown_remaining_with_partial_vectors_indexes_new_files() {
     assert_eq!(daemon.calls("index_folders").len(), 1);
     session.finish();
 }
+
+#[test]
+fn estimate_zero_after_invalidation_reloads_externally_indexed_vector() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let first = file(folder.path(), "first.png", b"a");
+    let second = file(folder.path(), "second.png", b"b");
+    let expose_second = Arc::new(AtomicBool::new(false));
+    let daemon = Mock::start(&socket, {
+        let first = first.clone();
+        let second = second.clone();
+        let expose_second = Arc::clone(&expose_second);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({
+                "ok": true,
+                "protocol_version": 2,
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "gpu": {"supports_gpu": true, "gpu_resident": true, "driver_vram_free_bytes": 8_000_000_000u64, "peak_vram_mib": 4096, "active_gpu_rpcs": 0, "active_leases": []},
+                "indexing": {"state": "idle", "roots": [], "requests": []},
+            })),
+            "estimate" => ndjson(json!({"pending_files": 0})),
+            "vectors" => {
+                let mut rows = vec![(
+                    first.to_string_lossy().into_owned(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                )];
+                if expose_second.load(Ordering::Relaxed) {
+                    rows.push((
+                        second.to_string_lossy().into_owned(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([0.0, 1.0, 0.0, 0.0]),
+                    ));
+                }
+                indexed(rows)
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": folder.path()}));
+    let first_out = session.enrich(
+        3,
+        &[item(
+            1,
+            &first,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(first_out.results[0].state, Some(EnricherItemState::Done));
+
+    // Another client indexes `second.png`, so v2 estimate stays 0 while the
+    // snapshot invalidates because `second.png` is missing from cached rows.
+    expose_second.store(true, Ordering::Relaxed);
+    let second_out = session.enrich(
+        4,
+        &[item(
+            2,
+            &second,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )],
+        json!({}),
+    );
+    assert_eq!(second_out.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(daemon.calls("vectors").len(), 2);
+    session.finish();
+}

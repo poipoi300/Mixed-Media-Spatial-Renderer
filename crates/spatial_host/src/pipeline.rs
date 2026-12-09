@@ -573,7 +573,7 @@ impl Pipeline {
         self.rejection = None;
         self.request = request;
         if !unchanged_sources {
-            self.save_cache(Instant::now(), true);
+            self.save_cache_sync(Instant::now());
             self.configure_sources();
             self.warm = Some(WarmCache::new(&self.cache, &self.entries));
             self.persisted_layouts.clear();
