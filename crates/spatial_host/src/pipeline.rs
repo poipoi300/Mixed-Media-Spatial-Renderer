@@ -52,6 +52,9 @@ const IMAGE_PROBE_BATCH: usize = 32;
 const MAX_PAGE: usize = 100_000;
 /// Items per layout slice when a first page reads every placed item.
 const LAYOUT_SLICE: usize = 4096;
+/// Smallest slice, and the number of halvings, after timed-out slices.
+const MIN_LAYOUT_SLICE: usize = 256;
+const LAYOUT_SLICE_RETRIES: u32 = 4;
 const DIMENSIONS_AXES: [&str; 3] = ["x_axis", "y_axis", "z_axis"];
 
 pub struct Pipeline {
@@ -76,8 +79,9 @@ pub struct Pipeline {
     camera: Option<Camera>,
     camera_requests: u64,
     camera_planned: BTreeMap<(String, Enricher), u64>,
-    /// Coordinate frame of the last built scene.
-    scene_frame: RefCell<String>,
+    /// Coordinate frame of the last built scene and its revision, which
+    /// advances on every frame change, even back to an earlier frame.
+    built_frame: RefCell<(String, u64)>,
     positions: RefCell<BTreeMap<u64, [f32; 3]>>,
     positions_rev: std::cell::Cell<u64>,
     page: RefCell<ResidentPage>,
@@ -134,9 +138,9 @@ pub struct Pipeline {
 
 pub(crate) type SourceKey = (String, String, usize);
 
-/// A camera report, valid only in the coordinate frame it was made in.
+/// A camera report, valid only in the coordinate frame revision it was made in.
 struct Camera {
-    frame: String,
+    frame_rev: u64,
     position: [f32; 3],
     /// The resident item the viewer is nearest to.
     pinned: Option<u64>,
@@ -148,8 +152,8 @@ struct Camera {
 /// placed candidates they were chosen from.
 #[derive(Default)]
 struct ResidentPage {
-    /// Coordinate frame the residents belong to; a new frame starts over.
-    frame: String,
+    /// Coordinate frame revision the residents belong to; a new one starts over.
+    frame_rev: u64,
     ids: BTreeSet<u64>,
     candidates: Vec<(u64, [f32; 3])>,
     capacity: usize,
@@ -250,9 +254,31 @@ struct LayoutSlices {
     merged: Option<LayoutProjectResult>,
     seen: BTreeSet<u64>,
     restarted: bool,
+    retries: u32,
 }
 
 impl LayoutSlices {
+    /// Takes a slice reply, as [`Self::accept`] does. A timed-out slice is
+    /// asked for again at half the size, a bounded number of times, because
+    /// the transport drops a reply over the frame size limit and the call
+    /// then times out; the smaller size stays for the rest of the read.
+    fn reply(
+        &mut self,
+        reply: std::result::Result<LayoutProjectResult, Failure>,
+    ) -> Result<Option<LayoutProjectResult>> {
+        match reply {
+            Ok(result) => self.accept(result),
+            Err(Failure::TimedOut)
+                if self.retries < LAYOUT_SLICE_RETRIES && self.params.limit > MIN_LAYOUT_SLICE =>
+            {
+                self.retries += 1;
+                self.params.limit = (self.params.limit / 2).max(MIN_LAYOUT_SLICE);
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into()),
+        }
+    }
+
     /// Takes the reply to `params` and returns the whole layout when the
     /// slices end, or `None` after advancing `params` to the next slice.
     ///
@@ -297,8 +323,10 @@ impl LayoutSlices {
         merged.points.append(&mut slice.points);
         merged.unmapped_reasons.extend(slice.unmapped_reasons);
         merged.excluded_ids.extend(slice.excluded_ids);
-        if let (Some(scores), Some(slice)) = (&mut merged.scores, slice.scores) {
-            scores.values.extend(slice.values);
+        match (&mut merged.scores, slice.scores) {
+            (Some(scores), Some(slice)) => scores.values.extend(slice.values),
+            (scores @ None, slice) => *scores = slice,
+            (Some(_), None) => {}
         }
         added
     }
@@ -326,6 +354,29 @@ struct EnrichWork {
 
 type EnrichIdle = ((u64, u64), Instant);
 
+/// The inputs an enricher's batch planning shares across items.
+#[derive(Clone, Copy)]
+struct EnrichPlan<'a> {
+    plugin: &'a Plugin,
+    decl: &'a EnricherDecl,
+    enricher: &'a Enricher,
+    controls: &'a ControlValues,
+    request_id: u64,
+    probing: bool,
+}
+
+/// What an enricher's next batch does with one item.
+enum EnrichStep {
+    /// Nothing to send: missing, unprobed, current, or its file changed.
+    Skip,
+    /// Settles without a call.
+    Settle(Fence, EnricherItemState),
+    /// Fetches this representation first.
+    Fetch(usize, Fence),
+    /// Goes into the batch with its poison generation.
+    Dispatch(Fence, String),
+}
+
 struct PendingRetry {
     due: Instant,
 }
@@ -349,8 +400,11 @@ pub struct Scene {
     pub roots: Vec<String>,
     pub complete: bool,
     /// Identity of the coordinate frame: axis labels, paging, view key and
-    /// roots. Camera reports are valid only within one frame.
+    /// roots.
     pub coordinate_frame: String,
+    /// Advances whenever a built scene's coordinate frame differs from the
+    /// previous one. Camera reports are valid only within one revision.
+    pub frame_rev: u64,
 }
 
 impl Pipeline {
@@ -403,7 +457,7 @@ impl Pipeline {
             camera: None,
             camera_requests: 0,
             camera_planned: BTreeMap::new(),
-            scene_frame: RefCell::default(),
+            built_frame: RefCell::default(),
             positions: RefCell::default(),
             positions_rev: std::cell::Cell::default(),
             page: RefCell::default(),
@@ -1536,22 +1590,24 @@ impl Pipeline {
         }
     }
 
-    /// Applies a camera report made in the published coordinate `frame`.
+    /// Applies a camera report made in the published frame revision `frame_rev`.
     ///
     /// The camera ranks probe and enrichment work and, on a capped first page,
     /// chooses which placed items are resident; a resident `nearest_key` is
     /// never evicted. `around_camera` re-ranks queued work right away and asks
     /// each enricher to plan around the camera once. A report from an older
-    /// frame, or a frame change, discards the camera and its pending request.
+    /// frame revision, or any frame change, discards the camera and its
+    /// pending request.
     pub(crate) fn viewport(
         &mut self,
-        frame: Option<String>,
+        frame_rev: Option<u64>,
         position: [f32; 3],
         nearest_key: Option<&str>,
         around_camera: bool,
     ) {
         let previous = self.camera.take();
-        let Some(frame) = frame.filter(|_| position.iter().all(|value| value.is_finite())) else {
+        let Some(frame_rev) = frame_rev.filter(|_| position.iter().all(|value| value.is_finite()))
+        else {
             return;
         };
         let pinned = nearest_key
@@ -1564,11 +1620,11 @@ impl Pipeline {
             Some(self.camera_requests)
         } else {
             previous
-                .filter(|previous| previous.frame == frame)
+                .filter(|previous| previous.frame_rev == frame_rev)
                 .and_then(|previous| previous.request)
         };
         self.camera = Some(Camera {
-            frame,
+            frame_rev,
             position,
             pinned,
             request,
@@ -1584,11 +1640,12 @@ impl Pipeline {
         }
     }
 
-    /// The camera, when it was reported in the frame of the last built scene.
+    /// The camera, when it was reported in the frame revision of the last
+    /// built scene.
     fn current_camera(&self) -> Option<&Camera> {
         self.camera
             .as_ref()
-            .filter(|camera| camera.frame == *self.scene_frame.borrow())
+            .filter(|camera| camera.frame_rev == self.built_frame.borrow().1)
     }
 
     fn distance_to_view(&self, id: u64) -> u32 {
@@ -2290,6 +2347,7 @@ impl Pipeline {
             merged: None,
             seen: BTreeSet::new(),
             restarted: false,
+            retries: 0,
         });
         let lane = if submit.is_some() {
             Lane::Interactive
@@ -2358,7 +2416,7 @@ impl Pipeline {
             return;
         };
         match pending.call.try_result::<LayoutProjectResult>() {
-            Some(Ok(result)) => match self.next_layout_slice(&mut pending, result) {
+            Some(reply) => match self.next_layout_slice(&mut pending, reply) {
                 Ok(Some(result)) => self.handle_layout_result(pending, result),
                 Ok(None) => self.pending_layout = Some(pending),
                 Err(error) => self.fail_layout(
@@ -2369,13 +2427,6 @@ impl Pipeline {
                     false,
                 ),
             },
-            Some(Err(error)) => self.fail_layout(
-                pending.id,
-                pending.signature,
-                pending.submit,
-                error.to_string(),
-                false,
-            ),
             None => self.pending_layout = Some(pending),
         }
     }
@@ -2385,12 +2436,12 @@ impl Pipeline {
     fn next_layout_slice(
         &self,
         pending: &mut LayoutWork,
-        result: LayoutProjectResult,
+        reply: std::result::Result<LayoutProjectResult, Failure>,
     ) -> Result<Option<LayoutProjectResult>> {
         let Some(slices) = pending.slices.as_mut() else {
-            return Ok(Some(result));
+            return Ok(Some(reply?));
         };
-        if let Some(result) = slices.accept(result)? {
+        if let Some(result) = slices.reply(reply)? {
             return Ok(Some(result));
         }
         pending.call = self.supervisor.call_with(
@@ -2786,7 +2837,14 @@ impl Pipeline {
         {
             return;
         }
-        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let plan = EnrichPlan {
+            plugin,
+            decl,
+            enricher: &enricher,
+            controls: &controls,
+            request_id,
+            probing: !self.scheduler.stopped(self.session, "core:probe"),
+        };
         let splits = self
             .retry_batches
             .get(&key)
@@ -2810,31 +2868,30 @@ impl Pipeline {
                         .filter(|id| !split.contains(id))
                         .collect(),
                 );
-                let needs_work = |id: &&u64| {
-                    let Some(item) = self.catalog.item(**id) else {
+                // Rank by exactly what the batch below would send.
+                let dispatchable = |id: &u64| {
+                    let retry = self
+                        .pending_retry
+                        .get(&(key.0.clone(), enricher.clone(), *id));
+                    if retry.is_some_and(|retry| now < retry.due && submit.is_none() && !run_now) {
                         return false;
-                    };
-                    !(probing
-                        && item.primary_file().is_some()
-                        && self.probed.get(id) != Some(&item.primary_rev))
-                        && self
-                            .pending_retry
-                            .get(&(key.0.clone(), enricher.clone(), **id))
-                            .is_none_or(|retry| now >= retry.due)
-                        && !item.has_generation(
-                            &enricher,
-                            &input_gens(plugin, decl, &enricher, item, &controls).0,
-                        )
+                    }
+                    let step = self.enrich_step(&plan, *id, retry.is_some());
+                    matches!(step, EnrichStep::Dispatch(..))
                 };
                 let nearest_fresh = fresh
                     .iter()
-                    .find(needs_work)
+                    .find(|id| dispatchable(id))
                     .map(|id| self.distance_to_view(*id));
                 let nearest_split = splits
                     .iter()
                     .enumerate()
                     .filter_map(|(index, batch)| {
-                        let nearest = batch.iter().map(|id| self.distance_to_view(*id)).min()?;
+                        let nearest = batch
+                            .iter()
+                            .filter(|id| dispatchable(id))
+                            .map(|id| self.distance_to_view(*id))
+                            .min()?;
                         Some((nearest, index))
                     })
                     .min()
@@ -2870,77 +2927,25 @@ impl Pipeline {
                 self.pending_retry.remove(&retry_key);
                 self.catalog.clear_pending(id, &enricher);
             }
-            let Some(item) = self.catalog.item(id) else {
-                continue;
-            };
-            if probing
-                && item.primary_file().is_some()
-                && self.probed.get(&id) != Some(&item.primary_rev)
-            {
-                continue;
-            }
-            let (gen, poison_gen) = input_gens(plugin, decl, &enricher, item, &controls);
-            if item.has_generation(&enricher, &gen) {
-                continue;
-            }
-            let pending = |index, stamp| Fence {
-                request_id,
-                gen: gen.clone(),
-                repr_index: index,
-                stamp,
-            };
-            let facets = item.facets_without(Some(&enricher));
-            if self.poisoned.get(&(enricher.clone(), id)) == Some(&poison_gen) {
-                unavailable.push((id, pending(usize::MAX, None), poison_state()));
-                continue;
-            }
-            if decl
-                .requires_facets
-                .iter()
-                .any(|key| !facets.contains_key(key))
-            {
-                unavailable.push((
-                    id,
-                    pending(usize::MAX, None),
-                    EnricherItemState::NotApplicable {
-                        reason: "Missing prerequisite facets".into(),
-                    },
-                ));
-                continue;
-            }
-            let index = match item.select(&decl.accepts, &enricher) {
-                SelectorMatch::Direct(index) => index,
-                SelectorMatch::NeedsFetch(index) => {
+            let (fence, poison_gen) = match self.enrich_step(&plan, id, false) {
+                EnrichStep::Skip => continue,
+                EnrichStep::Settle(fence, state) => {
+                    unavailable.push((id, fence, state));
+                    continue;
+                }
+                EnrichStep::Fetch(index, fence) => {
                     fetches.push((id, index));
-                    unavailable.push((id, pending(usize::MAX, None), EnricherItemState::Pending));
+                    unavailable.push((id, fence, EnricherItemState::Pending));
                     continue;
                 }
-                SelectorMatch::None => {
-                    unavailable.push((
-                        id,
-                        pending(usize::MAX, None),
-                        EnricherItemState::NotApplicable {
-                            reason: "No supported representation".into(),
-                        },
-                    ));
-                    continue;
-                }
+                EnrichStep::Dispatch(fence, poison_gen) => (fence, poison_gen),
             };
-            let Some((owner, _, repr)) = item.representations().get(index).copied() else {
-                continue;
-            };
-            let Some(fence) = self.enrich_fence(id, &enricher, pending(index, repr.stamp.clone()))
-            else {
-                continue;
-            };
-            let read_path = match &repr.access {
-                RepresentationAccess::FilePath { path } => Some(PathBuf::from(path)),
-                _ => None,
-            };
-            let Some(input) = item.enrich_input(&fence, &enricher) else {
-                continue;
-            };
-            if let Some(path) = read_path {
+            let item = self.catalog.item(id).expect("dispatchable item");
+            let (owner, _, repr) = item.representations()[fence.repr_index];
+            let input = item
+                .enrich_input(&fence, &enricher)
+                .expect("dispatchable input");
+            if let RepresentationAccess::FilePath { path } = &repr.access {
                 let mut roots = self.representation_roots(owner);
                 if owner.is_none() {
                     roots.push(plugin.data_dir.clone());
@@ -2949,7 +2954,7 @@ impl Pipeline {
                 grants.push(ReadGrant {
                     item_id: id,
                     repr_index: 0,
-                    path,
+                    path: PathBuf::from(path),
                     mime: input.repr.mime.clone(),
                     stamp: fence.stamp.clone(),
                     roots: Arc::new(roots),
@@ -3098,7 +3103,80 @@ impl Pipeline {
         controls
     }
 
-    fn enrich_fence(&self, id: u64, enricher: &Enricher, mut fence: Fence) -> Option<Fence> {
+    /// Classifies one item for an enricher's next batch, without side
+    /// effects, so planning ranks work by exactly what it would send.
+    /// `retry_due` treats a due soft retry as cleared, as planning clears it
+    /// before classifying.
+    fn enrich_step(&self, plan: &EnrichPlan, id: u64, retry_due: bool) -> EnrichStep {
+        let EnrichPlan {
+            plugin,
+            decl,
+            enricher,
+            controls,
+            request_id,
+            probing,
+        } = *plan;
+        let Some(item) = self.catalog.item(id) else {
+            return EnrichStep::Skip;
+        };
+        if probing
+            && item.primary_file().is_some()
+            && self.probed.get(&id) != Some(&item.primary_rev)
+        {
+            return EnrichStep::Skip;
+        }
+        let (gen, poison_gen) = input_gens(plugin, decl, enricher, item, controls);
+        let cleared = retry_due && item.output_state(enricher) == Some(&EnricherItemState::Pending);
+        if item.has_generation(enricher, &gen) && !cleared {
+            return EnrichStep::Skip;
+        }
+        let pending = |index, stamp| Fence {
+            request_id,
+            gen: gen.clone(),
+            repr_index: index,
+            stamp,
+        };
+        let not_applicable = |reason: &str| {
+            EnrichStep::Settle(
+                pending(usize::MAX, None),
+                EnricherItemState::NotApplicable {
+                    reason: reason.into(),
+                },
+            )
+        };
+        if self.poisoned.get(&(enricher.clone(), id)) == Some(&poison_gen) {
+            return EnrichStep::Settle(pending(usize::MAX, None), poison_state());
+        }
+        let facets = item.facets_without(Some(enricher));
+        if decl
+            .requires_facets
+            .iter()
+            .any(|key| !facets.contains_key(key))
+        {
+            return not_applicable("Missing prerequisite facets");
+        }
+        let index = match item.select(&decl.accepts, enricher) {
+            SelectorMatch::Direct(index) => index,
+            SelectorMatch::NeedsFetch(index) => {
+                return EnrichStep::Fetch(index, pending(usize::MAX, None))
+            }
+            SelectorMatch::None => return not_applicable("No supported representation"),
+        };
+        let Some((_, _, repr)) = item.representations().get(index).copied() else {
+            return EnrichStep::Skip;
+        };
+        let Some(fence) = self.enrich_fence(id, pending(index, repr.stamp.clone())) else {
+            return EnrichStep::Skip;
+        };
+        if item.enrich_input(&fence, enricher).is_none() {
+            return EnrichStep::Skip;
+        }
+        EnrichStep::Dispatch(fence, poison_gen)
+    }
+
+    /// Stamps `fence` with its file's current stamp, or `None` when the file
+    /// changed since it was cataloged.
+    fn enrich_fence(&self, id: u64, mut fence: Fence) -> Option<Fence> {
         let item = self.catalog.item(id)?;
         let (_, _, repr) = *item.representations().get(fence.repr_index)?;
         if let RepresentationAccess::FilePath { path } = &repr.access {
@@ -3111,9 +3189,6 @@ impl Pipeline {
                 return None;
             }
             fence.stamp = Some(current);
-        }
-        if item.has_generation(enricher, &fence.gen) {
-            return None;
         }
         Some(fence)
     }
@@ -3435,7 +3510,6 @@ impl Pipeline {
             *self.positions.borrow_mut() = positions;
             self.positions_rev.set(self.positions_rev.get() + 1);
         }
-        self.scene_frame.replace(scene.coordinate_frame.clone());
         *self.scene_cache.borrow_mut() = Some((key, scene.clone()));
         Ok(scene)
     }
@@ -3569,6 +3643,14 @@ impl Pipeline {
             &view_key,
             &roots,
         ));
+        let frame_rev = {
+            let mut built = self.built_frame.borrow_mut();
+            if built.0 != coordinate_frame {
+                built.0.clone_from(&coordinate_frame);
+                built.1 += 1;
+            }
+            built.1
+        };
         let mut positions = frame.points.iter().filter(|position| {
             position.position.iter().all(|value| value.is_finite())
                 && !layout_excludes(&position.item_id)
@@ -3600,9 +3682,9 @@ impl Pipeline {
             })
         } else {
             let candidates = placed_items(positions.collect());
-            if page.frame != coordinate_frame {
+            if page.frame_rev != frame_rev {
                 *page = ResidentPage {
-                    frame: coordinate_frame.clone(),
+                    frame_rev,
                     ..ResidentPage::default()
                 };
             }
@@ -3614,7 +3696,7 @@ impl Pipeline {
             let camera = self
                 .camera
                 .as_ref()
-                .filter(|camera| camera.frame == coordinate_frame && candidates.len() > available);
+                .filter(|camera| camera.frame_rev == frame_rev && candidates.len() > available);
             page.ids = match camera {
                 Some(camera) => page.select(camera.position, camera.pinned),
                 None => page
@@ -3701,6 +3783,7 @@ impl Pipeline {
             submit_seq: self.published_submit(),
             roots,
             coordinate_frame,
+            frame_rev,
         })
     }
 
@@ -4113,14 +4196,13 @@ role = "primary"
         (pipeline, ids)
     }
 
-    /// Publishes a fixture layout that puts each item on a line at `x(index)`.
-    fn line_layout(pipeline: &mut Pipeline, ids: &[u64], x: impl Fn(usize) -> f32) {
-        let points = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| spatial_plugin_protocol::LayoutPointOutput {
-                item_id: *id,
-                position: [x(index), 0.0, 0.0],
+    /// Publishes a fixture layout that puts each item on a line at its `x`.
+    fn line_layout(pipeline: &mut Pipeline, points: impl IntoIterator<Item = (u64, f32)>) {
+        let points = points
+            .into_iter()
+            .map(|(id, x)| spatial_plugin_protocol::LayoutPointOutput {
+                item_id: id,
+                position: [x, 0.0, 0.0],
                 group: None,
                 coordinate_labels: [None, None, None],
                 mutable_position: false,
@@ -4140,14 +4222,21 @@ role = "primary"
         pipeline.layouts_rev += 1;
     }
 
+    fn on_line(ids: &[u64], x: impl Fn(usize) -> f32) -> Vec<(u64, f32)> {
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| (*id, x(index)))
+            .collect()
+    }
+
     fn fixture_layout() -> ControlValues {
         ControlValues::from([(LAYOUT.into(), ControlValue::Text(FIXTURE_LAYOUT.into()))])
     }
 
     /// Reports the camera in the frame of the current scene.
     fn report(pipeline: &mut Pipeline, position: [f32; 3], around_camera: bool) {
-        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
-        pipeline.viewport(Some(frame), position, None, around_camera);
+        let frame_rev = pipeline.cached_scene().unwrap().frame_rev;
+        pipeline.viewport(Some(frame_rev), position, None, around_camera);
     }
 
     fn mark_probed(pipeline: &mut Pipeline, ids: &[u64]) {
@@ -4204,8 +4293,8 @@ role = "primary"
     fn probe_ranking_follows_new_positions_in_the_same_frame() {
         let scratch = tempfile::tempdir().unwrap();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 10, 4, fixture_layout(), 1);
-        line_layout(&mut pipeline, &ids, |index| index as f32);
-        let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
+        line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
+        let frame = pipeline.cached_scene().unwrap().frame_rev;
         report(&mut pipeline, [9.0, 0.0, 0.0], false);
         // Hold the only CPU slot so ranking happens without starting probes.
         let _busy = pipeline
@@ -4215,8 +4304,8 @@ role = "primary"
         pipeline.poll_probe();
         assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[9]));
 
-        line_layout(&mut pipeline, &ids, |index| 9.0 - index as f32);
-        assert_eq!(pipeline.cached_scene().unwrap().coordinate_frame, frame);
+        line_layout(&mut pipeline, on_line(&ids, |index| 9.0 - index as f32));
+        assert_eq!(pipeline.cached_scene().unwrap().frame_rev, frame);
         pipeline.poll_probe();
         assert_eq!(pipeline.catalog.dirty_probes.front(), Some(&ids[0]));
     }
@@ -4225,7 +4314,7 @@ role = "primary"
     fn a_camera_request_waits_for_a_permit_before_it_is_served() {
         let scratch = tempfile::tempdir().unwrap();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 1);
-        line_layout(&mut pipeline, &ids, |index| index as f32);
+        line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         mark_probed(&mut pipeline, &ids);
         let (plugin, decl, key) = enricher_key(&pipeline);
         // Without the camera request, the queued split batch would go first.
@@ -4265,7 +4354,7 @@ role = "primary"
     fn camera_requests_rank_split_retries_without_merging_them() {
         let scratch = tempfile::tempdir().unwrap();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 4);
-        line_layout(&mut pipeline, &ids, |index| index as f32);
+        line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         mark_probed(&mut pipeline, &ids);
         let (plugin, decl, key) = enricher_key(&pipeline);
         let far = vec![ids[0], ids[1]];
@@ -4298,6 +4387,36 @@ role = "primary"
         assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far, mixed]));
     }
 
+    #[test]
+    fn camera_ranking_skips_items_the_batch_would_not_send() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 4);
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let video = scratch.path().join("media").join("clip.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let clip = pipeline.catalog.upsert(
+            &origin,
+            core_builtin::source_item(&video, &BTreeSet::new()).unwrap(),
+        );
+        let mut points = on_line(&ids, |index| index as f32);
+        points.push((clip, 20.4));
+        line_layout(&mut pipeline, points);
+        mark_probed(&mut pipeline, &ids);
+        mark_probed(&mut pipeline, &[clip]);
+        let (plugin, decl, key) = enricher_key(&pipeline);
+        let split = vec![ids[20]];
+        pipeline
+            .retry_batches
+            .insert(key.clone(), VecDeque::from([split.clone()]));
+
+        // The image-only enricher cannot take the video under the camera, so
+        // the split item one step away goes before farther fresh images.
+        report(&mut pipeline, [20.4, 0.0, 0.0], true);
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(dispatched(&pipeline, &key), split.iter().copied().collect());
+        assert!(pipeline.retry_batches[&key].is_empty());
+    }
+
     fn slices(limit: usize) -> LayoutSlices {
         LayoutSlices {
             plugin_id: "fixture".into(),
@@ -4319,16 +4438,24 @@ role = "primary"
             merged: None,
             seen: BTreeSet::new(),
             restarted: false,
+            retries: 0,
         }
     }
 
     /// Reads every slice from `layout`, failing if the read does not end.
     fn read_slices(
-        mut slices: LayoutSlices,
+        slices: LayoutSlices,
         layout: impl Fn(&LayoutProjectParams) -> LayoutProjectResult,
     ) -> Result<(LayoutProjectResult, usize)> {
+        try_read_slices(slices, |params| Ok(layout(params)))
+    }
+
+    fn try_read_slices(
+        mut slices: LayoutSlices,
+        layout: impl Fn(&LayoutProjectParams) -> std::result::Result<LayoutProjectResult, Failure>,
+    ) -> Result<(LayoutProjectResult, usize)> {
         for calls in 1..=64 {
-            if let Some(result) = slices.accept(layout(&slices.params))? {
+            if let Some(result) = slices.reply(layout(&slices.params))? {
                 return Ok((result, calls));
             }
         }
@@ -4402,6 +4529,86 @@ role = "primary"
         .unwrap();
         assert_eq!(result.points.len(), 4);
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn timed_out_slices_halve_and_keep_the_smaller_size() {
+        // Replies above 512 points exceed the frame limit and time out.
+        let limits = RefCell::new(Vec::new());
+        let (result, calls) = try_read_slices(slices(2048), |params| {
+            limits.borrow_mut().push(params.limit);
+            if params.limit > 512 {
+                return Err(Failure::TimedOut);
+            }
+            Ok(LayoutProjectResult {
+                frame_id: "rows".into(),
+                points: line_points((0..2000).skip(params.offset).take(params.limit)),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let placed: Vec<_> = result.points.iter().map(|point| point.item_id).collect();
+        assert_eq!(placed, (0..2000).collect::<Vec<_>>());
+        assert_eq!(*limits.borrow(), [2048, 1024, 512, 512, 512, 512]);
+        assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn timed_out_slices_fail_once_the_retries_run_out() {
+        let limits = RefCell::new(Vec::new());
+        let error = try_read_slices(slices(LAYOUT_SLICE), |params| {
+            limits.borrow_mut().push(params.limit);
+            Err(Failure::TimedOut)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Failure>(),
+            Some(Failure::TimedOut)
+        ));
+        assert_eq!(*limits.borrow(), [4096, 2048, 1024, 512, MIN_LAYOUT_SLICE]);
+
+        // Other failures are not retried.
+        let error = try_read_slices(slices(LAYOUT_SLICE), |_| {
+            Err(Failure::Rejected("Layout rejected".into()))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Layout rejected");
+    }
+
+    #[test]
+    fn a_score_channel_first_sent_on_a_later_slice_is_kept() {
+        let scores = |ids: std::ops::Range<u64>| spatial_plugin_protocol::LayoutScores {
+            label: "Priority".into(),
+            values: ids
+                .map(|id| {
+                    let score = spatial_plugin_protocol::LayoutScore {
+                        score: id as f32,
+                        detail: None,
+                    };
+                    (id, score)
+                })
+                .collect(),
+            places: false,
+            filters: false,
+        };
+        let (result, calls) = read_slices(slices(4), |params| LayoutProjectResult {
+            frame_id: "rows".into(),
+            points: line_points((0..10).skip(params.offset).take(params.limit)),
+            scores: match params.offset {
+                0 => None,
+                4 => Some(scores(4..8)),
+                _ => Some(scores(8..10)),
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        let scores = result.scores.unwrap();
+        assert_eq!(scores.label, "Priority");
+        assert_eq!(
+            scores.values.keys().copied().collect::<Vec<_>>(),
+            (4..10).collect::<Vec<_>>()
+        );
     }
 
     #[test]

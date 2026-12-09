@@ -368,41 +368,43 @@ fn stale_frames_do_not_page() {
 }
 
 #[test]
-fn a_new_coordinate_frame_waits_for_a_camera_report_in_that_frame() {
+fn a_new_coordinate_revision_waits_for_a_camera_report_in_that_revision() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
     let harness = Harness::new(&scratch.path().join("state"), None);
     let request = request(&folder, 6);
     let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let first_six: BTreeSet<_> = (0..6).map(name).collect();
     let camera = grid(23);
     harness.api.viewport(&view.report(camera)).unwrap();
     let paged = nearest(grid, 24, camera, 6);
     view.until("the page around the camera", |view| view.names() == paged);
-    let revision = view.coord_revision;
 
-    // Six columns move every item; the old pose must not choose the new page.
-    let columns = ControlValues::from([(COLUMNS.into(), ControlValue::Number(6.0))]);
-    let submit = request
-        .with_session(view.session.clone(), view.epoch)
-        .with_submit_seq(1)
-        .with_controls(columns, Some(COLUMNS.into()));
-    assert_eq!(
-        harness.api.session_projection_reply(&submit).unwrap(),
-        spatial_api::SessionSubmitReply::Accepted
-    );
-    view.until("the six-column frame", |view| {
-        view.coord_revision > revision && view.points.len() == 6
-    });
-    view.drain(SETTLE);
-    assert_eq!(view.names(), (0..6).map(name).collect());
+    // Six columns and back to twelve: the last frame matches the first one,
+    // but it is a new revision and must not reuse the first one's camera.
+    for (seq, columns) in [(1, 6.0), (2, 12.0)] {
+        let revision = view.coord_revision;
+        let submit = request
+            .clone()
+            .with_session(view.session.clone(), view.epoch)
+            .with_submit_seq(seq)
+            .with_controls(
+                ControlValues::from([(COLUMNS.into(), ControlValue::Number(columns))]),
+                Some(COLUMNS.into()),
+            );
+        assert_eq!(
+            harness.api.session_projection_reply(&submit).unwrap(),
+            spatial_api::SessionSubmitReply::Accepted
+        );
+        view.until("the next coordinate revision", |view| {
+            view.coord_revision > revision && view.points.len() == 6
+        });
+        view.drain(SETTLE);
+        assert_eq!(view.names(), first_six, "{columns} columns");
+    }
 
-    let six = |index: usize| [(index % 6) as f32 * 1.2, (index / 6) as f32 * 1.2, 0.0];
-    let camera = six(23);
-    let expected = nearest(six, 24, camera, 6);
     harness.api.viewport(&view.report(camera)).unwrap();
-    view.until("the page around the new camera", |view| {
-        view.names() == expected
-    });
+    view.until("the page around the camera", |view| view.names() == paged);
 }
 
 #[test]

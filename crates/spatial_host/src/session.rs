@@ -861,13 +861,10 @@ impl Worker {
                         );
                         if viewport.coord_revision == self.stream.coord_revision {
                             self.viewport_pose = Some(pose);
-                            let frame = self
-                                .stream
-                                .previous
-                                .as_ref()
-                                .map(|scene| scene.coordinate_frame.clone());
+                            let frame_rev =
+                                self.stream.previous.as_ref().map(|scene| scene.frame_rev);
                             self.pipeline.viewport(
-                                frame,
+                                frame_rev,
                                 viewport.position_cube,
                                 viewport.nearest_point_key.as_deref(),
                                 viewport.request_around_camera,

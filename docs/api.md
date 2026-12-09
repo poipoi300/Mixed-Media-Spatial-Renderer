@@ -240,15 +240,18 @@ an extension when both sides advertise it.
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
 | `session_viewport` | Accept camera reports through `POST /viewport` and page the session around the camera |
 
-With `session_viewport`, a first page (`offset` 0) whose catalog has more
-placed items than `limit` follows the camera. Items near the camera replace
-the farthest items on the page through `delta` events in the same
-`coord_revision`. A replacement must be clearly nearer than the item it
-evicts, so small camera movements at the page edge leave the page unchanged.
-The item named by `nearest_point_key` is never evicted. A report counts only
-in the coordinate frame named by its `coord_revision`; after a frame change
-the page starts again from the first items until a report in the new frame
-arrives. A page with a non-zero `offset` is not paged by the camera.
+With `session_viewport`, a first page (`offset` 0) follows the camera when
+its placed items do not fit. Synthetic points, such as a search marker, take
+page slots first, so paging starts once the placed items exceed `limit` minus
+the synthetic points. Items near the camera replace the farthest items on the
+page through `delta` events in the same `coord_revision`. A replacement must
+be clearly nearer than the item it evicts, so small camera movements at the
+page edge leave the page unchanged. `nearest_point_key` keeps its item only
+when that item is already on the page; a key the page no longer holds is
+ignored rather than added back. A report counts only for the `coord_revision`
+it names. Each new revision, including a return to an earlier arrangement,
+starts again from the first items until a report for that revision arrives.
+A page with a non-zero `offset` is not paged by the camera.
 
 A theme override in `panel.theme` can select a viewer preset with `preset`.
 Built-in choices are `basalt_tungsten` and `classic`. The viewer can also apply
