@@ -404,7 +404,7 @@ impl Registry {
                 .is_some_and(|plugin| plugin.dir == bundled.dir);
             if !running && !upserts.iter().any(|plugin| plugin.id == bundled.id) {
                 let mut plugin = bundled.clone();
-                plugin.enabled = self.config.is_enabled(&plugin.id);
+                plugin.enabled = self.config.is_enabled(&plugin.id, &plugin.manifest);
                 plugin.settings = self.config.settings_for(&plugin.id);
                 plugin.status = if plugin.enabled {
                     PluginStatus::Starting
