@@ -77,8 +77,13 @@ impl CatalogReader {
                 .lock()
                 .map_err(|_| anyhow!("Session registry unavailable"))?;
             match params.session_id.as_deref() {
-                Some(id) => sessions.get_key_value(id),
-                None => sessions.iter().max_by_key(|(_, handle)| handle.session),
+                Some(id) => sessions
+                    .get_key_value(id)
+                    .filter(|(_, handle)| !handle.finite),
+                None => sessions
+                    .iter()
+                    .filter(|(_, handle)| !handle.finite)
+                    .max_by_key(|(_, handle)| handle.session),
             }
             .map(|(id, handle)| (id.clone(), handle.tx.clone()))
         };
@@ -1566,6 +1571,63 @@ mod tests {
         worker.command(Command::Inspect(CatalogSnapshotParams::default(), reply));
         assert_eq!(response.try_recv().unwrap().unwrap().session_id, "fixture");
         assert_eq!(worker.last_contact, previous_contact);
+    }
+
+    #[test]
+    fn catalog_reader_skips_finite_sessions() {
+        let scratch = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
+        let (stream_tx, stream_rx) = mpsc::channel();
+        let (finite_tx, finite_rx) = mpsc::channel();
+        {
+            let mut map = sessions.manager.sessions.lock().unwrap();
+            map.insert(
+                "stream".into(),
+                SessionHandle {
+                    tx: stream_tx,
+                    session: 1,
+                    finite: false,
+                    lookup: Arc::default(),
+                    worker: Arc::default(),
+                },
+            );
+            map.insert(
+                "finite".into(),
+                SessionHandle {
+                    tx: finite_tx,
+                    session: 2,
+                    finite: true,
+                    lookup: Arc::default(),
+                    worker: Arc::default(),
+                },
+            );
+        }
+        let responder = thread::spawn(move || {
+            if let Ok(Command::Inspect(_, reply)) = stream_rx.recv() {
+                let _ = reply.send(Ok(CatalogSnapshot {
+                    session_id: "stream".into(),
+                    total: 0,
+                    next_cursor: None,
+                    items: Vec::new(),
+                }));
+            }
+        });
+        let reader = CatalogReader(Arc::downgrade(&sessions.manager));
+        assert!(reader
+            .snapshot(CatalogSnapshotParams {
+                session_id: Some("finite".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_none());
+        let latest = reader
+            .snapshot(CatalogSnapshotParams::default())
+            .unwrap()
+            .expect("streaming session selected");
+        assert_eq!(latest.session_id, "stream");
+        assert!(finite_rx.try_recv().is_err());
+        responder.join().unwrap();
     }
 
     #[test]
