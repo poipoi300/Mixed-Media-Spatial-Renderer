@@ -253,8 +253,17 @@ jobs:
               f"{entry}-{version}-x86_64-pc-windows-msvc.zip",
           }
           draft = Path("pinned")
+          actual = {item.name for item in draft.iterdir()}
+          allowed = expected | {"SHA256SUMS.txt"}
+          if actual != allowed:
+              missing = sorted(allowed - actual)
+              extra = sorted(actual - allowed)
+              sys.exit(f"Draft release assets mismatch (missing={missing}, extra={extra})")
+          sums_file = draft / "SHA256SUMS.txt"
+          if sums_file.is_symlink() or not sums_file.is_file():
+              sys.exit("The draft is missing regular file SHA256SUMS.txt")
           sums = {}
-          for line in (draft / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+          for line in sums_file.read_text(encoding="utf-8").splitlines():
               match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
               if not match:
                   sys.exit(f"Malformed SHA256SUMS.txt line: {line!r}")
