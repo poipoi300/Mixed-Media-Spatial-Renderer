@@ -861,7 +861,11 @@ impl Worker {
                         );
                         if viewport.coord_revision == self.stream.coord_revision {
                             self.viewport_pose = Some(pose);
-                            self.pipeline.viewport_position(viewport.position_cube);
+                            self.pipeline.viewport(
+                                viewport.position_cube,
+                                viewport.nearest_point_key.as_deref(),
+                                viewport.request_around_camera,
+                            );
                         }
                     }
                     Ok(())

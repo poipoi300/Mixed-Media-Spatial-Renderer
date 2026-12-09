@@ -37,6 +37,7 @@ use crate::scheduler::{Lane, Permit, Scheduler};
 use crate::supervisor::{
     CallOptions, Failure, PendingCall, Plugin, ReadGrant, SourceReadRoots, Supervisor,
 };
+use crate::viewport_page::{select_resident, squared_distance};
 use crate::warm_cache::{CachedProjection, Envelope, WarmCache, MAX_ITEMS, MAX_LAYOUTS};
 
 const LOCAL_RESCAN: Duration = Duration::from_secs(30);
@@ -71,7 +72,12 @@ pub struct Pipeline {
     layouts_rev: u64,
     scene_cache: RefCell<Option<(String, Arc<Scene>)>>,
     viewport: Option<[f32; 3]>,
+    pinned: Option<u64>,
     positions: RefCell<BTreeMap<u64, [f32; 3]>>,
+    page: RefCell<ResidentPage>,
+    page_rev: u64,
+    camera_requests: u64,
+    camera_planned: BTreeMap<(String, Enricher), u64>,
     session: u64,
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
@@ -123,6 +129,28 @@ pub struct Pipeline {
 }
 
 pub(crate) type SourceKey = (String, String, usize);
+
+/// The items kept on a capped first page while the camera moves, and the
+/// placed candidates they were chosen from.
+#[derive(Default)]
+struct ResidentPage {
+    /// Layout and sources the residents belong to; a new scope starts over.
+    scope: String,
+    ids: BTreeSet<u64>,
+    candidates: Vec<(u64, [f32; 3])>,
+    capacity: usize,
+}
+
+impl ResidentPage {
+    fn select(&self, viewport: [f32; 3], pinned: Option<u64>) -> BTreeSet<u64> {
+        let distances: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|(id, position)| (*id, squared_distance(*position, viewport)))
+            .collect();
+        select_resident(&self.ids, &distances, self.capacity, pinned)
+    }
+}
 
 enum SourceValidation {
     Pending(PendingCall),
@@ -291,7 +319,12 @@ impl Pipeline {
             layouts_rev: 0,
             scene_cache: RefCell::default(),
             viewport: None,
+            pinned: None,
             positions: RefCell::default(),
+            page: RefCell::default(),
+            page_rev: 0,
+            camera_requests: 0,
+            camera_planned: BTreeMap::new(),
             session,
             entries: Vec::new(),
             source_specs: BTreeMap::new(),
@@ -1420,11 +1453,40 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn viewport_position(&mut self, position: [f32; 3]) {
+    /// Applies a camera report in the published coordinate frame.
+    ///
+    /// The camera ranks probe and enrichment work and, on a capped first page,
+    /// chooses which placed items are resident; a resident `nearest_key` is
+    /// never evicted.
+    /// `around_camera` re-ranks queued work right away and lets enrichment
+    /// plan around the camera before split retries.
+    pub(crate) fn viewport(
+        &mut self,
+        position: [f32; 3],
+        nearest_key: Option<&str>,
+        around_camera: bool,
+    ) {
         self.viewport = position
             .iter()
             .all(|value| value.is_finite())
             .then_some(position);
+        self.pinned = nearest_key
+            .and_then(|key| ItemKey::parse(key).ok())
+            .and_then(|key| self.catalog.by_key(&key))
+            .map(|item| item.id);
+        if around_camera {
+            self.probe_order = None;
+            self.camera_requests += 1;
+        }
+        let page = self.page.borrow();
+        let changed = self
+            .viewport
+            .filter(|_| page.candidates.len() > page.capacity)
+            .is_some_and(|viewport| page.select(viewport, self.pinned) != page.ids);
+        drop(page);
+        if changed {
+            self.page_rev += 1;
+        }
     }
 
     fn distance_to_view(&self, id: u64) -> u32 {
@@ -1434,12 +1496,7 @@ impl Pipeline {
         let Some(point) = self.positions.borrow().get(&id).copied() else {
             return u32::MAX;
         };
-        (point
-            .into_iter()
-            .zip(viewport)
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f32>()
-            * 1024.0) as u32
+        (squared_distance(point, viewport) * 1024.0) as u32
     }
 
     fn poll_probe(&mut self) {
@@ -2096,6 +2153,12 @@ impl Pipeline {
             &self.values,
             submit.map(|submit| submit.activated.as_str()),
         );
+        // A first page asks for every placed item so the camera can page them.
+        let limit = if self.request.offset == 0 {
+            item_ids.len().min(MAX_PAGE).max(self.page_limit())
+        } else {
+            self.page_limit()
+        };
         let params = LayoutProjectParams {
             layout_id: decl.id.clone(),
             item_ids,
@@ -2107,7 +2170,7 @@ impl Pipeline {
             control_values: view_controls,
             activated,
             offset: self.request.offset,
-            limit: self.page_limit(),
+            limit,
             place_score_channel,
         };
         let plugin_id = plugin.id.to_string();
@@ -2548,8 +2611,11 @@ impl Pipeline {
             }
         }
         let planning_rev = (self.catalog.revision, self.probe_done);
+        let around_camera = self.camera_requests != 0
+            && self.camera_planned.get(&key) != Some(&self.camera_requests);
         if submit.is_none()
             && !run_now
+            && !around_camera
             && self.enrich_idle.get(&key).is_some_and(|(rev, due)| {
                 now < *due && (*rev == planning_rev || self.retry_delay.contains_key(&key))
             })
@@ -2562,7 +2628,16 @@ impl Pipeline {
         {
             return;
         }
-        let retry_batch = self.retry_batches.get(&key).and_then(VecDeque::front);
+        if around_camera {
+            self.camera_planned
+                .insert(key.clone(), self.camera_requests);
+        }
+        // Split retries wait while the camera asks for nearby work first.
+        let retry_batch = self
+            .retry_batches
+            .get(&key)
+            .and_then(VecDeque::front)
+            .filter(|_| !around_camera);
         let mut ids = retry_batch
             .cloned()
             .unwrap_or_else(|| self.catalog.items().map(|item| item.id).collect());
@@ -3119,6 +3194,7 @@ impl Pipeline {
             self.sections_rev,
             &self.known_scores,
             rejection,
+            self.page_rev,
         ));
         if let Some((_, scene)) = self
             .scene_cache
@@ -3129,12 +3205,22 @@ impl Pipeline {
             return Ok(scene.clone());
         }
         let scene = Arc::new(self.build_scene()?);
-        *self.positions.borrow_mut() = scene
+        let mut positions: BTreeMap<_, _> = self
             .page
-            .points
+            .borrow()
+            .candidates
             .iter()
-            .map(|point| (point.image_id as u64, point.position))
+            .filter(|(_, position)| position.iter().all(|value| value.is_finite()))
+            .copied()
             .collect();
+        positions.extend(
+            scene
+                .page
+                .points
+                .iter()
+                .map(|point| (point.image_id as u64, point.position)),
+        );
+        *self.positions.borrow_mut() = positions;
         *self.scene_cache.borrow_mut() = Some((key, scene.clone()));
         Ok(scene)
     }
@@ -3173,7 +3259,6 @@ impl Pipeline {
         let mut dock = BTreeMap::<String, Vec<&Item>>::new();
         let mut points = Vec::new();
         let placed: BTreeSet<_> = frame.points.iter().map(|point| point.item_id).collect();
-        let mut represented = BTreeSet::new();
         let layout_scores = frame.scores.as_ref();
         let layout_excludes = |id: &u64| {
             frame.excluded_ids.contains(id)
@@ -3223,22 +3308,60 @@ impl Pipeline {
                 && !reasons.contains_key(&position.item_id)
                 && self.catalog.item(position.item_id).is_some()
         });
-        let visible: Vec<_> = if using_grid {
-            positions.by_ref().skip(offset).take(available).collect()
-        } else {
-            positions.take(available).collect()
+        let mut represented = BTreeSet::new();
+        let mut placed_items = |positions: Vec<&spatial_plugin_protocol::LayoutPointOutput>| {
+            positions
+                .into_iter()
+                .filter(|position| represented.insert(position.item_id))
+                .filter_map(|position| {
+                    let item = self.catalog.item(position.item_id)?;
+                    let mut position = position.clone();
+                    if !layout_places {
+                        bindings.place(item, &mut position, score_policy);
+                    }
+                    Some((item, position))
+                })
+                .collect::<Vec<_>>()
         };
-        for position in visible {
-            if !represented.insert(position.item_id) {
-                continue;
+        let mut page = self.page.borrow_mut();
+        let visible = if offset > 0 {
+            *page = ResidentPage::default();
+            placed_items(if using_grid {
+                positions.by_ref().skip(offset).take(available).collect()
+            } else {
+                positions.take(available).collect()
+            })
+        } else {
+            let candidates = placed_items(positions.collect());
+            let scope = signature(&(&active, &self.entries, &self.catalog.roots));
+            if page.scope != scope {
+                *page = ResidentPage {
+                    scope,
+                    ..ResidentPage::default()
+                };
             }
-            if let Some(item) = self.catalog.item(position.item_id) {
-                let mut position = position.clone();
-                if !layout_places {
-                    bindings.place(item, &mut position, score_policy);
-                }
-                points.push(project_point(item, &position));
-            }
+            page.capacity = available;
+            page.candidates = candidates
+                .iter()
+                .map(|(_, position)| (position.item_id, position.position))
+                .collect();
+            page.ids = match self.viewport.filter(|_| candidates.len() > available) {
+                Some(viewport) => page.select(viewport, self.pinned),
+                None => page
+                    .candidates
+                    .iter()
+                    .take(available)
+                    .map(|(id, _)| *id)
+                    .collect(),
+            };
+            candidates
+                .into_iter()
+                .filter(|(_, position)| page.ids.contains(&position.item_id))
+                .collect()
+        };
+        drop(page);
+        for (item, position) in visible {
+            points.push(project_point(item, &position));
         }
         for item in items {
             if layout_excludes(&item.id) {
@@ -3697,6 +3820,48 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("probe returned");
         pipeline.finish_probe(probe, result);
+    }
+
+    #[test]
+    fn camera_requests_probe_off_page_items_nearest_the_camera_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let media = scratch.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let mut pipeline = Pipeline::new(
+            supervisor,
+            1,
+            scratch.path().join("cache"),
+            ProjectionRequest::new(4).with_roots(vec![media.to_string_lossy().into_owned()]),
+            Identities::default(),
+        );
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let ids: Vec<_> = (0..40)
+            .map(|index| {
+                let path = media.join(format!("{index:03}.png"));
+                std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+                pipeline.catalog.upsert(
+                    &origin,
+                    core_builtin::source_item(&path, &BTreeSet::new()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(pipeline.cached_scene().unwrap().page.points.len(), 4);
+        let positions = pipeline.positions.borrow().clone();
+        assert!(ids.iter().all(|id| positions.contains_key(id)));
+        let camera = positions[&ids[39]];
+        // The queue was ranked for this camera before the positions were known.
+        pipeline.viewport(camera, None, false);
+        pipeline.probe_order = Some((pipeline.catalog.source_revision, camera));
+        pipeline.viewport(camera, None, true);
+        pipeline.poll_probe();
+
+        assert_eq!(pipeline.probes.first().map(|probe| probe.id), Some(ids[39]));
+        let reach = |probe: &Probe| squared_distance(positions[&probe.id], camera);
+        let (first, rest) = pipeline.probes.split_at(IMAGE_PROBE_BATCH);
+        let farthest_first = first.iter().map(reach).fold(0.0, f32::max);
+        assert!(!rest.is_empty());
+        assert!(rest.iter().all(|probe| reach(probe) >= farthest_first));
     }
 
     #[test]
