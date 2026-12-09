@@ -30,13 +30,13 @@ use spatial_viewer_ui::{
     handle_edit_buttons, handle_experimental_buttons, handle_folder_buttons,
     handle_navigation_buttons, handle_pause_menu_buttons, handle_performance_buttons,
     handle_resolution_buttons, handle_score_buttons, handle_search_buttons,
-    handle_start_menu_buttons, handle_text_entry_keyboard, handle_window_picker_buttons,
-    local_folder_entry, navigation_status, rebuild_control_widgets, scroll_controls_sheet,
-    scroll_experimental_screen, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui,
-    toggle_hud, update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
+    handle_session_hud_buttons, handle_start_menu_buttons, handle_text_entry_keyboard,
+    handle_window_picker_buttons, local_folder_entry, navigation_status, rebuild_control_widgets,
+    scroll_controls_sheet, scroll_experimental_screen, spawn_look_crosshair, spawn_selection_box,
+    spawn_viewer_ui, toggle_hud, update_animation_button_colors, update_animation_panels,
+    update_animation_text, update_audio_text, update_billboard_button_colors,
+    update_billboard_panels, update_billboard_text, update_control_button_colors,
+    update_control_input_state, update_control_panels, update_control_text, update_controls_sheet,
     update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
     update_debug_text, update_edit_button_colors, update_experimental_button_colors,
     update_experimental_text, update_folder_button_colors, update_folder_panels,
@@ -53,11 +53,11 @@ use spatial_viewer_ui::{
     BillboardFacingAxis, BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin,
     ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
     DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, FolderControls, HudVisibility, LookCrosshair, NavigationRequest,
-    NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
-    RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox, SessionHudState,
-    SourcesForm, StartMenuState, TextEntry, TypingFocus, UiInputCapture, ViewSettings,
-    ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    ExperimentalTonemapping, FolderControls, HudVisibility, LookCrosshair, MenuCombobox,
+    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
+    PlaybackSettings, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
+    SessionHudState, SourcesForm, StartMenuState, TextEntry, TypingFocus, UiInputCapture,
+    ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 mod arrangement_history;
@@ -439,7 +439,7 @@ fn main() -> Result<()> {
     if rootless && restored_catalog.sources.is_empty() {
         println!("Opening a catalog session.");
     } else if restored_catalog.sources.is_empty() {
-        println!("No previous catalog to restore; open Catalog options to load one.");
+        println!("No previous catalog to restore; open Sources on the catalog panel to load one.");
     } else {
         println!(
             "Restoring last catalog from {} source(s):",
@@ -705,6 +705,7 @@ fn main() -> Result<()> {
         })
         .add_plugins(spatial_viewer_ui::HudFramePlugin)
         .add_plugins(spatial_viewer_ui::MenuStylePlugin)
+        .add_plugins(spatial_viewer_ui::ComboboxPlugin)
         .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
         .init_resource::<plugins_client::PluginsClientTask>()
         .add_systems(Update, plugins_client::drive_plugins)
@@ -788,7 +789,11 @@ fn main() -> Result<()> {
                     apply_search_typing,
                     handle_debug_buttons,
                     handle_performance_buttons,
-                    (handle_pause_menu_buttons, handle_window_picker_buttons),
+                    (
+                        handle_pause_menu_buttons,
+                        handle_window_picker_buttons,
+                        handle_session_hud_buttons,
+                    ),
                     handle_resolution_buttons,
                     handle_audio_buttons,
                     (
@@ -2112,6 +2117,7 @@ fn toggle_pause_menu(
     ui_capture: Res<UiInputCapture>,
     mut pause_menu: ResMut<PauseMenuState>,
     mut controls: ResMut<ControlPanelState>,
+    mut menu_combobox: ResMut<MenuCombobox>,
     mut text_entry: ResMut<TextEntry>,
     mut selection: ResMut<SelectionState>,
     mut query: Query<&mut FlyCamera>,
@@ -2126,6 +2132,7 @@ fn toggle_pause_menu(
             && matches!(button, spatial_viewer_ui::ViewerUiButton::PauseMenu)
     }) {
         controls.clear_focus();
+        menu_combobox.close();
         text_entry.cancel();
         if pause_menu.paused {
             pause_menu.resume();
@@ -2141,6 +2148,10 @@ fn toggle_pause_menu(
         return;
     }
     if ui_capture.context_menu_open || !input.just_pressed(Action::PauseMenu) {
+        return;
+    }
+    if menu_combobox.is_open() {
+        menu_combobox.close();
         return;
     }
     if controls.input_focused() {
@@ -3100,6 +3111,7 @@ mod tests {
             .init_resource::<UiInputCapture>()
             .init_resource::<PauseMenuState>()
             .init_resource::<ControlPanelState>()
+            .init_resource::<MenuCombobox>()
             .init_resource::<TextEntry>()
             .init_resource::<SelectionState>()
             .add_systems(Update, toggle_pause_menu);

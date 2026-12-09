@@ -51,7 +51,7 @@ cargo run --release -p spatial_host -- --port 8766 --plugins-dir plugins --write
 cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766 --api-token-file /tmp/spatial.token
 ```
 
-Press `Escape` and open **Settings** → **Catalog options**. Choose
+Open the **Catalog** dropdown and choose **Sources**. Choose
 **Add folder** for local media, or pick a plugin source type and choose
 **Add source**. Choose **Load selected sources** to open the catalog.
 **Stop loading** cancels an active load. **Use current catalog** returns to
@@ -73,7 +73,7 @@ filter, or place semantic search results across compatible layouts.
 
 ### URL catalogs
 
-Enable **URL Catalog** in **Plugins**. In **Catalog options**, select
+Enable **URL Catalog** in **Plugins**. Open **Catalog** → **Sources**, select
 **Web URL**, enter a page address in **URL**, and press `Enter` or
 **Add source**. Choose **Load selected sources** to start the crawl. Each
 source keeps its own options.
