@@ -263,7 +263,7 @@ impl InstallJob {
         {
             bail!("{id} no longer matches the approved plan");
         }
-        let entry = Path::new(&manifest.entry);
+        let entry = &build::executable_entry(manifest.runtime, &manifest.entry)?;
         contained_path(&dir, entry, true)?;
         if !reused {
             if let Some(asset) = &node.asset {
@@ -289,7 +289,7 @@ impl InstallJob {
         if !contained_path(&dir, entry, true)?.is_file() {
             bail!(
                 "{id} has no runnable entry `{}` after {}",
-                manifest.entry,
+                entry.display(),
                 node.locked.build_recipe
             );
         }
@@ -454,7 +454,7 @@ fn builtin_revert_blockers(
 }
 
 /// Whether `entry` runs: every installed plugin does, except an update of a
-/// built-in that is no newer than the copy bundled with this host.
+/// built-in that does not override the copy bundled with this host.
 fn runs(entry: &LockedPlugin, bundled: &[Plugin]) -> bool {
     !entry.id.is_builtin()
         || bundled.iter().any(|plugin| {
@@ -636,37 +636,38 @@ pub(super) fn preview_change(
         },
         current,
     )?;
-    let replaced: Vec<_> = current
+    // Compare what runs before and after: an update of a built-in runs only
+    // while it overrides the bundled copy, which runs on the other side.
+    let bundled = inner.supervisor.bundled_plugins()?;
+    let copy_of = |id: &CanonicalPluginId| bundled.iter().find(|plugin| &plugin.id == id);
+    let before: Vec<&LockedPlugin> = current
         .plugins
         .iter()
-        .filter(|entry| {
-            !next
-                .iter()
-                .any(|new| new.id == entry.id && same_install(entry, new))
-        })
+        .filter(|entry| runs(entry, &bundled))
         .collect();
-    let incoming = next.iter().filter(|entry| {
-        !current
-            .find(&entry.id)
-            .is_some_and(|old| same_install(old, entry))
-    });
-    let config = read_config(&inner.state);
-    for entry in &replaced {
-        let prefix = format!("{}::", entry.alias);
-        response
-            .proposed_layout_ids
-            .retain(|layout| !layout.starts_with(&prefix));
-        response
-            .proposed_view_controls
-            .retain(|layout, _| !layout.starts_with(&prefix));
-        if !lockfile::load_manifest(&inner.state, entry)?
-            .sources
-            .is_empty()
-        {
-            response.item_key_scheme_changes.push(entry.id.to_string());
+    let after: Vec<&LockedPlugin> = next.iter().filter(|entry| runs(entry, &bundled)).collect();
+    let kept = |entry: &LockedPlugin, side: &[&LockedPlugin]| {
+        side.iter()
+            .any(|other| other.id == entry.id && same_install(other, entry))
+    };
+    let on = |id: &CanonicalPluginId, side: &[&LockedPlugin]| side.iter().any(|e| &e.id == id);
+    let registration = |plugin: &Plugin| {
+        (
+            plugin.id.clone(),
+            plugin.alias.clone(),
+            plugin.manifest.clone(),
+        )
+    };
+    let mut leaving = Vec::new();
+    let mut arriving = Vec::new();
+    for entry in before.iter().filter(|entry| !kept(entry, &after)) {
+        let manifest = lockfile::load_manifest(&inner.state, entry)?;
+        leaving.push((entry.id.clone(), entry.alias.clone(), manifest));
+        if let Some(copy) = copy_of(&entry.id).filter(|_| !on(&entry.id, &after)) {
+            arriving.push(registration(copy));
         }
     }
-    for entry in incoming {
+    for entry in after.iter().filter(|entry| !kept(entry, &before)) {
         let manifest = match planned
             .iter()
             .find(|node| node.locked.id == entry.id && node.fetch)
@@ -675,24 +676,46 @@ pub(super) fn preview_change(
             None => lockfile::load_manifest(&inner.state, entry)
                 .map_err(|error| PkgError::Conflict(error.to_string()))?,
         };
-        if config.is_enabled(&entry.id, &manifest) {
+        arriving.push((entry.id.clone(), entry.alias.clone(), manifest));
+        if let Some(copy) = copy_of(&entry.id).filter(|_| !on(&entry.id, &before)) {
+            leaving.push(registration(copy));
+        }
+    }
+    let config = read_config(&inner.state);
+    for (id, alias, manifest) in &leaving {
+        let prefix = format!("{alias}::");
+        response
+            .proposed_layout_ids
+            .retain(|layout| !layout.starts_with(&prefix));
+        response
+            .proposed_view_controls
+            .retain(|layout, _| !layout.starts_with(&prefix));
+        if !manifest.sources.is_empty() {
+            response.item_key_scheme_changes.push(id.to_string());
+        }
+    }
+    for (id, alias, manifest) in &arriving {
+        if config.is_enabled(id, manifest) {
             for layout in &manifest.layouts {
-                let id = format!("{}::{}", entry.alias, layout.id);
-                response.changed_layout_ids.push(id.clone());
-                response.proposed_layout_ids.push(id);
+                let layout = format!("{alias}::{}", layout.id);
+                response.changed_layout_ids.push(layout.clone());
+                response.proposed_layout_ids.push(layout);
             }
         }
         if !manifest.sources.is_empty() {
-            response.item_key_scheme_changes.push(entry.id.to_string());
+            response.item_key_scheme_changes.push(id.to_string());
         }
     }
-    if !replaced.is_empty() {
+    if !leaving.is_empty() {
+        let mut ids: Vec<String> = leaving.iter().map(|(id, ..)| id.to_string()).collect();
+        ids.sort();
+        ids.dedup();
         response.affected_dependents = inner
             .supervisor
             .preview_locked(
                 PluginPreviewRequest {
                     op: PluginPreviewOp::Disable,
-                    plugin_ids: replaced.iter().map(|entry| entry.id.to_string()).collect(),
+                    plugin_ids: ids,
                     plan_id: None,
                 },
                 current,

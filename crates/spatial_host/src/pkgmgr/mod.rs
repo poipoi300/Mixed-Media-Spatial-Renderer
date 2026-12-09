@@ -233,11 +233,13 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 /// The digest the user's consent is bound to: the lockfile generation and,
-/// for every node in canonical order, exactly what will be fetched and run.
+/// for every node in canonical order, exactly what will be fetched (from
+/// which repository) and run.
 pub(crate) fn plan_digest(
     generation: u64,
     nodes: &[PluginInstallPlanNode],
     permissions: &BTreeMap<String, String>,
+    sources: &BTreeMap<String, String>,
 ) -> String {
     let mut sorted: Vec<_> = nodes.iter().collect();
     sorted.sort_by(|left, right| left.id.cmp(&right.id));
@@ -264,6 +266,10 @@ pub(crate) fn plan_digest(
                 .as_bytes(),
         );
         field(&mut hasher, node.build_recipe.as_bytes());
+        field(
+            &mut hasher,
+            sources.get(&node.id).map_or("", String::as_str).as_bytes(),
+        );
     }
     hex::encode(hasher.finalize())
 }
@@ -351,8 +357,9 @@ impl PackageManager {
                 (id.clone(), bundled)
             })
             .collect();
-        // A stale update of a built-in (no newer than its bundled copy) is not
-        // running, so it is resolved as if it were not installed.
+        // An update of a built-in that does not override its bundled copy (no
+        // newer, or not from its declared source) is not running, so it is
+        // resolved as if it were not installed.
         let locked = current
             .plugins
             .iter()
@@ -466,11 +473,11 @@ impl PackageManager {
                     alias
                 }
             };
+            // Only the bundled manifest names where a built-in updates from.
             let source = if id.is_builtin() {
                 let source = bundled
                     .get(id)
                     .and_then(|bundled| bundled.source.clone())
-                    .or_else(|| previous.as_ref().and_then(|entry| entry.source.clone()))
                     .ok_or_else(|| {
                         PkgError::Internal(format!("{id} has no repository to update from"))
                     })?;
@@ -530,6 +537,7 @@ impl PackageManager {
 
         let mut plan_nodes = Vec::new();
         let mut permission_digests = BTreeMap::new();
+        let mut sources = BTreeMap::new();
         for node in &nodes {
             let lines = node.manifest.permissions.display_lines();
             let added = match &node.prior {
@@ -540,6 +548,10 @@ impl PackageManager {
                     .collect(),
                 None => Vec::new(),
             };
+            sources.insert(
+                node.locked.id.to_string(),
+                node.locked.fetched_from().to_string(),
+            );
             permission_digests.insert(
                 node.locked.id.to_string(),
                 node.locked.permissions_digest.clone(),
@@ -564,7 +576,12 @@ impl PackageManager {
             });
         }
         plan_nodes.sort_by(|left, right| left.id.cmp(&right.id));
-        let content_digest = plan_digest(current.generation, &plan_nodes, &permission_digests);
+        let content_digest = plan_digest(
+            current.generation,
+            &plan_nodes,
+            &permission_digests,
+            &sources,
+        );
         let plan_id = format!("{content_digest}.{}", crate::token()?);
         let disclosure = if plan_nodes.iter().any(|node| node.os_trusted) {
             DISCLOSURE.to_owned()
@@ -702,5 +719,48 @@ impl Inner {
         self.supervisor
             .reconcile(current, rollback_available, rollback_ids)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_consent_digest_binds_the_repository_a_node_is_fetched_from() {
+        let node = PluginInstallPlanNode {
+            id: "builtin:shapes".into(),
+            alias: "shapes".into(),
+            name: "Shapes".into(),
+            version: "0.2.0".into(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Rust,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "prebuilt-asset".into(),
+            permissions: Vec::new(),
+            added_permissions: Vec::new(),
+            os_trusted: true,
+            digest_verified: true,
+            is_update: true,
+            previous_version: Some("0.1.0".into()),
+        };
+        let digest = |source: &str| {
+            plan_digest(
+                3,
+                std::slice::from_ref(&node),
+                &BTreeMap::new(),
+                &BTreeMap::from([(node.id.clone(), source.to_owned())]),
+            )
+        };
+        assert_eq!(
+            digest("github.com/o/mono//plugins/shapes"),
+            digest("github.com/o/mono//plugins/shapes")
+        );
+        assert_ne!(
+            digest("github.com/o/mono//plugins/shapes"),
+            digest("github.com/o/fork//plugins/shapes")
+        );
     }
 }

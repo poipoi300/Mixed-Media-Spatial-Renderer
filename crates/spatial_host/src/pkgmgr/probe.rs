@@ -34,7 +34,7 @@ pub fn probe(plugin: &Plugin) -> Result<()> {
             .map(|send| send.send(event).is_ok())
             .unwrap_or(false)
     });
-    let mut process = transport::spawn(plugin, emit)?;
+    let mut process = transport::spawn(plugin, transport::Origin::Installed, emit)?;
     let mut logs: VecDeque<String> = VecDeque::new();
     let result = exchange(plugin, &events, &mut logs);
     if let Ok(writer) = &result {

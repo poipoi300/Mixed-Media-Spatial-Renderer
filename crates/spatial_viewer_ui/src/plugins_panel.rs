@@ -191,10 +191,14 @@ impl PendingUninstall {
             );
         }
         if self.bundled_override {
-            return format!(
+            let mut text = format!(
                 "Uninstall the update of {}? It returns to the version bundled with the viewer.",
                 self.name
             );
+            if let Some(loss) = &self.arrangement_loss {
+                text.push_str(&format!(" {}.", capitalized(loss)));
+            }
+            return text;
         }
         let mut text = format!("Uninstall {}? Its files are removed.", self.name);
         if let Some(loss) = &self.arrangement_loss {
@@ -3581,6 +3585,22 @@ mod tests {
             pending.text().contains("returns to the version bundled"),
             "{}",
             pending.text()
+        );
+    }
+
+    #[test]
+    fn reverting_an_updated_builtin_still_warns_about_arrangements() {
+        let pending = PendingUninstall {
+            plugin_id: "builtin:shapes".into(),
+            name: "Shapes".into(),
+            blocked_by: Vec::new(),
+            arrangement_loss: Some("2 saved arrangements lose the Shapes layout".into()),
+            bundled_override: true,
+        };
+        assert_eq!(
+            pending.text(),
+            "Uninstall the update of Shapes? It returns to the version bundled with the \
+             viewer. 2 saved arrangements lose the Shapes layout."
         );
     }
 

@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -135,6 +135,30 @@ fn is_executable(_path: &Path) -> bool {
     true
 }
 
+/// The file a plugin's `entry` names inside its directory. A native (Rust or
+/// Go) executable on Windows always ends in `.exe`, so installing, checking
+/// and starting it all use one exact path and Windows never picks a different
+/// file by appending the suffix itself.
+pub fn executable_entry(runtime: PluginRuntimeKind, entry: &str) -> Result<PathBuf> {
+    native_entry(runtime, entry, cfg!(windows))
+}
+
+fn native_entry(runtime: PluginRuntimeKind, entry: &str, windows: bool) -> Result<PathBuf> {
+    let path = PathBuf::from(entry);
+    if !windows || !matches!(runtime, PluginRuntimeKind::Rust | PluginRuntimeKind::Go) {
+        return Ok(path);
+    }
+    match path.extension() {
+        None => {
+            let mut name = path.into_os_string();
+            name.push(".exe");
+            Ok(PathBuf::from(name))
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("exe") => Ok(path),
+        Some(_) => bail!("The Windows executable `{entry}` must end in .exe or have no extension"),
+    }
+}
+
 /// The build recipe recorded in the lockfile for a runtime.
 pub fn recipe(runtime: PluginRuntimeKind, entry: &str, prebuilt: bool) -> String {
     if prebuilt {
@@ -216,7 +240,8 @@ impl Builder for CommandBuilder {
                     .to_vec(),
             ),
             PluginRuntimeKind::Go => {
-                if let Some(parent) = job.dir.join(&job.manifest.entry).parent() {
+                let output = executable_entry(job.manifest.runtime, &job.manifest.entry)?;
+                if let Some(parent) = job.dir.join(&output).parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 (
@@ -225,7 +250,7 @@ impl Builder for CommandBuilder {
                         "build".into(),
                         "-mod=readonly".into(),
                         "-o".into(),
-                        job.manifest.entry.clone(),
+                        output.to_string_lossy().into_owned(),
                         ".".into(),
                     ],
                 )
@@ -496,6 +521,30 @@ pub fn validate_packaging(runtime: PluginRuntimeKind, dir: &Path) -> Result<()> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn native_entries_name_one_exact_windows_executable() {
+        let rust = PluginRuntimeKind::Rust;
+        let entry = |raw: &str, windows: bool| native_entry(rust, raw, windows);
+        assert_eq!(
+            entry("bin/worker", true).unwrap(),
+            PathBuf::from("bin/worker.exe")
+        );
+        assert_eq!(
+            entry("worker.EXE", true).unwrap(),
+            PathBuf::from("worker.EXE")
+        );
+        assert!(entry("worker.sh", true).is_err());
+        assert_eq!(entry("worker", false).unwrap(), PathBuf::from("worker"));
+        assert_eq!(
+            native_entry(PluginRuntimeKind::Go, "plugin", true).unwrap(),
+            PathBuf::from("plugin.exe")
+        );
+        assert_eq!(
+            native_entry(PluginRuntimeKind::Python, "main.py", true).unwrap(),
+            PathBuf::from("main.py")
+        );
+    }
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs

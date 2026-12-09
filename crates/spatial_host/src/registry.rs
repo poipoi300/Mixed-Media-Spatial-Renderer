@@ -50,10 +50,15 @@ pub struct PluginChange {
 }
 
 /// Whether an installed update of a built-in plugin runs instead of its
-/// bundled copy: only while it is newer, so a host upgrade that bundles a newer
-/// version is never downgraded by an older installed update.
+/// bundled copy: only when it came from the repository the bundled copy
+/// declares as its `update_source`, and only while it is newer, so a host
+/// upgrade that bundles a newer version is never downgraded by an older
+/// installed update.
 pub(crate) fn overrides_bundled(entry: &LockedPlugin, bundled: &PluginManifest) -> bool {
     entry.version > bundled.version
+        && bundled
+            .update_source_id()
+            .is_some_and(|source| entry.source.as_ref() == Some(&source))
 }
 
 #[derive(Clone)]
@@ -186,13 +191,27 @@ impl Registry {
     }
 
     /// Whether `entry` runs: every installed plugin does, except an update of
-    /// a built-in this host does not bundle or bundles at a newer version.
+    /// a built-in that does not override its bundled copy.
     fn runs(&self, entry: &LockedPlugin) -> bool {
         !entry.id.is_builtin()
             || self
                 .bundled
                 .get(&entry.id.to_string())
                 .is_some_and(|bundled| overrides_bundled(entry, &bundled.manifest))
+    }
+
+    /// Whether `id` runs as the copy bundled with the host.
+    pub fn origin(&self, id: &str) -> crate::transport::Origin {
+        let bundled = self.bundled.get(id).is_some_and(|bundled| {
+            self.plugins
+                .get(id)
+                .is_some_and(|plugin| plugin.dir == bundled.dir)
+        });
+        if bundled {
+            crate::transport::Origin::Bundled
+        } else {
+            crate::transport::Origin::Installed
+        }
     }
 
     /// Whether an installed update runs in place of the bundled copy of `id`.

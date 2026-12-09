@@ -695,3 +695,95 @@ fn a_newer_bundled_copy_wins_over_a_stale_installed_update() {
         "bundled 0.3.0"
     );
 }
+
+#[test]
+fn an_update_runs_and_updates_only_from_the_bundled_update_source() {
+    let fixture = Fixture::new();
+    fixture.publish(&Release::new("0.2.0"));
+    {
+        let host = fixture.start();
+        host.update(SHAPES);
+        host.running(SHAPES, "0.2.0");
+    }
+
+    // The bundled copy now names another repository: the installed update
+    // came from elsewhere, so it neither runs nor steers where updates come from.
+    let other = "github.com/o/other//plugins/shapes";
+    fixture.bundle("shapes", "0.1.0", Some(other));
+    {
+        let host = fixture.start();
+        assert!(!host.running(SHAPES, "0.1.0").bundled_override);
+        assert_eq!(host.dir(SHAPES), fixture.bundled.join("shapes"));
+        for (spec, update_all) in [("", true), (SHAPES, false)] {
+            let error = host
+                .packages
+                .resolve(PluginResolveRequest {
+                    spec: spec.into(),
+                    update_all,
+                })
+                .unwrap_err();
+            assert!(error.message().contains(other), "{error}");
+        }
+    }
+
+    // Without an update source, the update is ignored and nothing is offered.
+    fixture.bundle("shapes", "0.1.0", None);
+    {
+        let host = fixture.start();
+        assert!(!host.running(SHAPES, "0.1.0").bundled_override);
+        assert!(host.resolve("", true).nodes.is_empty());
+        let error = host
+            .packages
+            .resolve(PluginResolveRequest {
+                spec: SHAPES.into(),
+                update_all: false,
+            })
+            .unwrap_err();
+        assert!(
+            error.message().contains("declares no update_source"),
+            "{error}"
+        );
+    }
+
+    // With its source declared again, the same lockfile entry runs.
+    fixture.bundle("shapes", "0.1.0", Some(SOURCE));
+    let host = fixture.start();
+    assert!(host.running(SHAPES, "0.2.0").bundled_override);
+}
+
+#[test]
+fn previews_compare_the_bundled_copy_with_the_update_that_replaces_it() {
+    let fixture = Fixture::new();
+    fixture.publish(&Release::new("0.2.0"));
+    let host = fixture.start();
+    host.running(SHAPES, "0.1.0");
+    let layout = "shapes::shapes".to_owned();
+    let count = |layouts: &[String]| layouts.iter().filter(|id| **id == layout).count();
+
+    let plan = host.resolve(SHAPES, false);
+    let update = host
+        .packages
+        .preview(&PluginPreviewRequest {
+            op: PluginPreviewOp::Update,
+            plugin_ids: vec![SHAPES.to_owned()],
+            plan_id: Some(plan.plan_id.clone()),
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(count(&update.proposed_layout_ids), 1, "{update:?}");
+    host.install(&plan);
+    host.running(SHAPES, "0.2.0");
+
+    // Rolling the first update back restores the bundled copy's layout.
+    let rollback = host
+        .packages
+        .preview(&PluginPreviewRequest {
+            op: PluginPreviewOp::Rollback,
+            plugin_ids: Vec::new(),
+            plan_id: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(count(&rollback.proposed_layout_ids), 1, "{rollback:?}");
+    assert!(rollback.changed_layout_ids.contains(&layout));
+}

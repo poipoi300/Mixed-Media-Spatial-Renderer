@@ -1,13 +1,14 @@
 # Releases one bundled plugin from a `plugins/<slug>/v<semver>` tag.
 #
 # 1. Run this workflow by hand with the tag you are about to create. It builds
-#    the plugin for every target, attaches the binaries, archives and
-#    SHA256SUMS.txt to a draft release for that tag, and attaches assets.toml:
-#    the `[[assets]]` pins to commit into plugins/<slug>/spatial-plugin.toml.
+#    the plugin for every target and attaches the binaries, archives,
+#    SHA256SUMS.txt, BUILD_COMMIT (the commit it built) and assets.toml (the
+#    `[[assets]]` pins for plugins/<slug>/spatial-plugin.toml) to a draft
+#    release for that tag.
 # 2. Commit those pins, tag that commit `plugins/<slug>/v<semver>` and push the
-#    tag. The tag run checks the pins against the draft's files and publishes
-#    the release. A tag whose manifest pins nothing is built and published
-#    directly.
+#    tag. The tag run checks that the tagged commit differs from the built one
+#    only by those pins and that every pin matches the draft's files, then
+#    publishes the release. A tag whose manifest pins nothing is refused.
 #
 # The workflow only creates and edits releases; it never pushes commits or
 # moves tags.
@@ -77,6 +78,8 @@ jobs:
           for asset in assets:
               if asset.get("binary_path") or not re.fullmatch(r"[0-9a-f]{64}", asset.get("sha256", "")):
                   sys.exit(f"{path}: every [[assets]] entry needs a raw binary and a sha256")
+          if os.environ["EVENT"] == "push" and not assets:
+              sys.exit(f"{path} pins no [[assets]]; prepare the release by running this workflow first")
           if os.environ["EVENT"] == "workflow_dispatch":
               tagged = subprocess.run(
                   ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
@@ -94,7 +97,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: meta
-    if: needs.meta.outputs.pinned != 'true'
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: true
       matrix:
@@ -165,6 +168,8 @@ jobs:
       ENTRY: ${{ needs.meta.outputs.entry }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - if: needs.build.result == 'success'
         uses: actions/download-artifact@v4
         with:
@@ -177,6 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          echo "$GITHUB_SHA" > BUILD_COMMIT
           sha256sum -- * > SHA256SUMS.txt
           for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
             for file in "$ENTRY-$VERSION-$target" "$ENTRY-$VERSION-$target.exe"; do
@@ -198,17 +204,6 @@ jobs:
               --title "$SLUG $VERSION" \
               --notes "Commit assets.toml into plugins/$SLUG/spatial-plugin.toml, then push the tag $TAG."
           fi
-      - name: Publish a release built from the tag
-        if: github.event_name == 'push' && needs.meta.outputs.pinned != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --draft=false
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "$SLUG $VERSION" --notes "$SLUG $VERSION"
-          fi
       - name: Check the pinned assets and publish the prepared release
         if: github.event_name == 'push' && needs.meta.outputs.pinned == 'true'
         shell: bash
@@ -216,11 +211,28 @@ jobs:
           set -euo pipefail
           gh release download "$TAG" --dir pinned
           python3 - > pinned-urls.txt <<'EOF'
-          import hashlib, os, sys, tomllib
+          import hashlib, os, re, subprocess, sys, tomllib
           from pathlib import Path
 
-          with open(f"plugins/{os.environ['SLUG']}/spatial-plugin.toml", "rb") as file:
-              assets = tomllib.load(file)["assets"]
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+          path = f"plugins/{os.environ['SLUG']}/spatial-plugin.toml"
+          built = Path("pinned/BUILD_COMMIT").read_text().strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", built):
+              sys.exit("The draft release has no valid BUILD_COMMIT")
+          tagged = git("rev-parse", "HEAD").strip()
+          if subprocess.run(["git", "merge-base", "--is-ancestor", built, tagged]).returncode != 0:
+              sys.exit(f"The tagged commit {tagged} does not descend from the built commit {built}")
+          changed = [line for line in git("diff", "--name-only", built, tagged).splitlines() if line]
+          if any(name != path for name in changed):
+              sys.exit(f"Only {path} may change after the build; changed: {', '.join(changed)}")
+          before = tomllib.loads(git("show", f"{built}:{path}"))
+          with open(path, "rb") as file:
+              after = tomllib.load(file)
+          assets = after.pop("assets", [])
+          if before.get("assets") or before != after or not assets:
+              sys.exit(f"{path} may only gain its [[assets]] pins after the build")
           for asset in assets:
               name = asset["url"].rsplit("/", 1)[-1]
               path = Path("pinned") / name

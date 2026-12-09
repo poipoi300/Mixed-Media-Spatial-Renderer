@@ -1186,6 +1186,7 @@ impl Actor {
             self.set_error(id, &reason);
             return;
         }
+        let origin = self.registry.origin(id);
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         plugin.worker_gen += 1;
         let generation = plugin.worker_gen;
@@ -1196,7 +1197,7 @@ impl Actor {
         let key = id.to_owned();
         let emit =
             Arc::new(move |event| tx.send(Command::Io(key.clone(), generation, event)).is_ok());
-        match transport::spawn(plugin, emit) {
+        match transport::spawn(plugin, origin, emit) {
             Ok(process) => {
                 let worker = self.workers.get_mut(id).expect("known worker");
                 let now = Instant::now();

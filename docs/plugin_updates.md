@@ -47,14 +47,17 @@ moved or deleted, and history is never rewritten.
    as `plugins/shapes/v0.2.0`. It checks that the tag matches the manifest,
    builds the plugin for Linux (`x86_64-unknown-linux-gnu`) and Windows
    (`x86_64-pc-windows-msvc`), records build provenance, and attaches the
-   binaries, archives, `SHA256SUMS.txt` and `assets.toml` to a draft release.
+   binaries, archives, `SHA256SUMS.txt`, `BUILD_COMMIT` and `assets.toml` to a
+   draft release.
 3. Copy the `[[assets]]` entries from `assets.toml` into the manifest, commit,
    tag that commit with the same tag and push the tag.
-4. The tag run checks every pinned digest against the draft's files, publishes
-   the release and checks that each pinned address resolves.
+4. The tag run checks that the tagged commit descends from `BUILD_COMMIT` and
+   differs from it only by the new `[[assets]]` pins, checks every pinned
+   digest against the draft's files, publishes the release and checks that each
+   pinned address resolves.
 
-Hosts download the pinned binary for their platform and verify its digest, so
-installing an official update needs no compiler. A tag whose manifest pins no
-assets is built and published directly, but hosts must then build it from
-source, which the official plugins do not support because they share crates
-with the rest of the workspace.
+A tag whose manifest pins no assets is refused: the official plugins share
+crates with the rest of the workspace, so hosts cannot build them from
+source. Hosts download the pinned binary for their platform and verify its
+digest, so installing an official update needs no compiler. On Windows the
+binary is saved and started as `<entry>.exe`.

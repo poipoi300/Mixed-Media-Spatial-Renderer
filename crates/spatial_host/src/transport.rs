@@ -77,6 +77,17 @@ impl Drop for Process {
     }
 }
 
+/// Where a registration's executable may come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The copy of a `builtin:` plugin bundled with the host, whose native
+    /// executable may sit next to the host's own.
+    Bundled,
+    /// Anything else, including an installed update of a built-in: only its
+    /// own directory.
+    Installed,
+}
+
 fn resolve_builtin_sibling(plugin: &Plugin) -> Option<std::path::PathBuf> {
     if !plugin.id.is_builtin()
         || !matches!(
@@ -111,12 +122,15 @@ fn resolve_builtin_sibling(plugin: &Plugin) -> Option<std::path::PathBuf> {
     None
 }
 
-fn command(plugin: &Plugin) -> Result<Command> {
-    let entry = match plugin.dir.join(&plugin.manifest.entry).canonicalize() {
+fn command(plugin: &Plugin, origin: Origin) -> Result<Command> {
+    let relative =
+        crate::pkgmgr::build::executable_entry(plugin.manifest.runtime, &plugin.manifest.entry)?;
+    let entry = match plugin.dir.join(relative).canonicalize() {
         Ok(entry) if entry.starts_with(&plugin.dir) && entry.is_file() => entry,
         Ok(_) => bail!("Plugin entry must be a file inside its directory"),
-        Err(err) => resolve_builtin_sibling(plugin)
+        Err(err) if origin == Origin::Bundled => resolve_builtin_sibling(plugin)
             .with_context(|| format!("Resolve entry for {}: {err}", plugin.id))?,
+        Err(err) => bail!("Resolve entry for {}: {err}", plugin.id),
     };
     let mut command = match plugin.manifest.runtime {
         PluginRuntimeKind::Rust | PluginRuntimeKind::Go => Command::new(&entry),
@@ -175,8 +189,8 @@ fn command(plugin: &Plugin) -> Result<Command> {
 
 pub type Emit = std::sync::Arc<dyn Fn(Event) -> bool + Send + Sync>;
 
-pub fn spawn(plugin: &Plugin, emit: Emit) -> Result<Process> {
-    let mut command = command(plugin)?;
+pub fn spawn(plugin: &Plugin, origin: Origin, emit: Emit) -> Result<Process> {
+    let mut command = command(plugin, origin)?;
     let mut process = start(&mut command, emit.clone())?;
     if let Some(stdout) = process.child.stdout.take() {
         logs(stdout, "stdout", emit.clone());
@@ -491,5 +505,36 @@ mod tests {
         for name in EMBEDDINGS_ENV_ALLOWLIST {
             assert!(worker_environment("builtin:embeddings").any(|key| key == *name));
         }
+    }
+
+    #[test]
+    fn only_the_bundled_copy_may_run_an_executable_next_to_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = std::env::current_exe().unwrap();
+        let name = host.file_name().unwrap().to_str().unwrap();
+        let entry = name
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .unwrap_or(name);
+        let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(&format!(
+            "id = \"shapes\"\nversion = \"0.2.0\"\nruntime = \"rust\"\n\
+             entry = \"{entry}\"\nhost_api = \"^1\"\n"
+        ))
+        .unwrap();
+        let plugin = Plugin {
+            id: spatial_plugin_protocol::CanonicalPluginId::builtin("shapes").unwrap(),
+            alias: spatial_plugin_protocol::PluginAlias::new("shapes").unwrap(),
+            dir: dir.path().canonicalize().unwrap(),
+            data_dir: dir.path().to_path_buf(),
+            manifest,
+            enabled: true,
+            settings: Default::default(),
+            config_rev: 1,
+            worker_gen: 0,
+            status: spatial_api::PluginStatus::Starting,
+            message: None,
+        };
+        assert!(command(&plugin, Origin::Bundled).is_ok());
+        let error = command(&plugin, Origin::Installed).unwrap_err();
+        assert!(format!("{error:#}").contains("Resolve entry"), "{error:#}");
     }
 }
