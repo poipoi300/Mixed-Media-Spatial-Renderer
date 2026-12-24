@@ -116,21 +116,26 @@ jobs:
           components: clippy
       - name: Install cargo-nextest (fast parallel test runner)
         uses: taiki-e/install-action@nextest
-      - name: cargo clippy (core crates)
+      - id: clippy
+        name: cargo clippy (core crates)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
       - name: Pre-build sibling plugin helper binaries for spatial_host tests
         if: needs.changes.outputs.need_host_helper_bins == 'true'
         run: cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
       - name: cargo nextest + doctests (core crates)
         run: |
-          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
-            export TMPDIR
-            trap 'rm -rf "$TMPDIR"' EXIT
+          if command -v sudo >/dev/null 2>&1; then
+            TMPDIR=/tmp/ci-tmp
+            sudo mkdir -p "$TMPDIR"
+            if sudo mount -t tmpfs -o size=2G,mode=1777 tmpfs "$TMPDIR"; then
+              export TMPDIR
+              trap 'sudo umount "$TMPDIR" 2>/dev/null || true' EXIT
+            fi
           fi
           cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast --test-threads 8 --status-level slow --final-status-level slow
           cargo test --locked ${{ needs.changes.outputs.core_flags }} --doc --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
+        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
@@ -151,17 +156,22 @@ jobs:
           components: clippy
           need-apt: "true"
           need-sdks: ${{ needs.changes.outputs.needs_sdks }}
-      - name: cargo clippy (viewer crates)
+      - id: clippy
+        name: cargo clippy (viewer crates)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
       - name: cargo test (viewer crates)
         run: |
-          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
-            export TMPDIR
-            trap 'rm -rf "$TMPDIR"' EXIT
+          if command -v sudo >/dev/null 2>&1; then
+            TMPDIR=/tmp/ci-tmp
+            sudo mkdir -p "$TMPDIR"
+            if sudo mount -t tmpfs -o size=2G,mode=1777 tmpfs "$TMPDIR"; then
+              export TMPDIR
+              trap 'sudo umount "$TMPDIR" 2>/dev/null || true' EXIT
+            fi
           fi
           cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
+        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
@@ -203,7 +213,8 @@ jobs:
           need-msvc: "true"
       - name: Install cargo-nextest (fast parallel test runner)
         uses: taiki-e/install-action@nextest
-      - name: cargo clippy (core crates, Windows)
+      - id: clippy
+        name: cargo clippy (core crates, Windows)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
       - name: Build tests and helper binaries (core crates, Windows)
         run: |
@@ -219,6 +230,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.core_flags }} --doc --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
+        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
@@ -239,7 +251,8 @@ jobs:
           components: clippy
           need-msvc: "true"
           need-sdks: ${{ needs.changes.outputs.needs_sdks }}
-      - name: cargo clippy (viewer crates, Windows)
+      - id: clippy
+        name: cargo clippy (viewer crates, Windows)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
       - name: Build tests (viewer crates, Windows)
         run: cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-run
@@ -247,6 +260,7 @@ jobs:
         timeout-minutes: 20
         run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
+        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
@@ -329,10 +343,13 @@ jobs:
         run: cargo build --locked --bin spatial_host
       - name: Run cross-language conformance suite
         run: |
-          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
-            export TMPDIR
-            trap 'rm -rf "$TMPDIR"' EXIT
+          if command -v sudo >/dev/null 2>&1; then
+            TMPDIR=/tmp/ci-tmp
+            sudo mkdir -p "$TMPDIR"
+            if sudo mount -t tmpfs -o size=2G,mode=1777 tmpfs "$TMPDIR"; then
+              export TMPDIR
+              trap 'sudo umount "$TMPDIR" 2>/dev/null || true' EXIT
+            fi
           fi
           python3 sdk/conformance/run_conformance.py \
             --host-bin target/debug/spatial_host \

@@ -42,7 +42,7 @@ GLOBAL_FILES = frozenset(
         "scripts/ci_memory_cap.py",
     }
 )
-GLOBAL_PREFIXES = (".cargo/", ".github/actions/", "vendor/")
+GLOBAL_PREFIXES = (".cargo/", ".config/", ".github/actions/", "vendor/")
 
 # Explicit cross-directory inputs read via include_str!/include_bytes!/CARGO_MANIFEST_DIR.
 IMPLICIT_PREFIX_PACKAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
