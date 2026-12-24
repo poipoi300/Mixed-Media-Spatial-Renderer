@@ -18,7 +18,9 @@ permissions:
   contents: read
 
 env:
-  FORGE_REF: 9d2f74623e71274c4047b53cbe32b8d3a0621895
+  # Includes poipoi300/forge#25 (cap desk logs via pipe writer instead of ulimit -f,
+  # avoiding SIGXFSZ on Mesa lavapipe memfd_create/ftruncate allocations).
+  FORGE_REF: 381a80bace4933d2d67f170341b4e2fe6a4e5c96
 
 jobs:
   screenshots:
@@ -113,17 +115,6 @@ jobs:
           if [ -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          # Mesa lavapipe backs Vulkan device memory with memfd_create + ftruncate, which
-          # triggers SIGXFSZ (-25) under forge desk.py's dash `ulimit -f 1048576` (512 MiB).
-          # Verify CPU rendering with RLIMIT_FSIZE uncapped (upstream fix tracked for forge).
-          python3 -c '
-          from pathlib import Path
-          p = Path("forge/src/forge/screenshots/desk.py")
-          txt = p.read_text(encoding="utf-8")
-          old = "f\x27ulimit -f {FILE_SIZE_LIMIT_BLOCKS}; exec \"$@\"\x27"
-          assert old in txt, "unexpected desk.py spawn wrapper"
-          p.write_text(txt.replace(old, "\x27exec \"$@\"\x27", 1), encoding="utf-8")
-          '
           LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
           if [ -n "$LVP_ICD" ]; then
             export VK_DRIVER_FILES="$LVP_ICD"
