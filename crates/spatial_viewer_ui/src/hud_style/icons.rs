@@ -196,20 +196,24 @@ pub(crate) fn rasterize_svg_icon(svg: &str, size_px: u32) -> Result<Image, Strin
     Ok(image)
 }
 
+struct CachedEmbeddedIcon {
+    icon: HudIcon,
+    handle: Handle<Image>,
+    result: Result<Image, String>,
+}
+
 /// Pre-rasterized embedded HUD icons, computed once per process from the
 /// compile-time SVG sources so repeated headless `App` setups in tests do not
 /// re-parse and re-rasterize all 18 SVGs on every test case.
-fn cached_embedded_icons() -> &'static [(HudIcon, Handle<Image>, Result<Image, String>)] {
-    static ICONS: OnceLock<Vec<(HudIcon, Handle<Image>, Result<Image, String>)>> = OnceLock::new();
+fn cached_embedded_icons() -> &'static [CachedEmbeddedIcon] {
+    static ICONS: OnceLock<Vec<CachedEmbeddedIcon>> = OnceLock::new();
     ICONS.get_or_init(|| {
         EMBEDDED_ICONS
             .iter()
-            .map(|&(icon, ref handle, svg)| {
-                (
-                    icon,
-                    handle.clone(),
-                    rasterize_svg_icon(svg, ICON_RASTER_SIZE_PX),
-                )
+            .map(|&(icon, ref handle, svg)| CachedEmbeddedIcon {
+                icon,
+                handle: handle.clone(),
+                result: rasterize_svg_icon(svg, ICON_RASTER_SIZE_PX),
             })
             .collect()
     })
@@ -221,14 +225,17 @@ pub(super) fn add_embedded_icons(app: &mut App) {
     let Some(mut images) = app.world_mut().get_resource_mut::<Assets<Image>>() else {
         return;
     };
-    for (icon, handle, result) in cached_embedded_icons() {
-        match result {
+    for entry in cached_embedded_icons() {
+        match &entry.result {
             Ok(image) => {
-                if let Err(error) = images.insert(handle.id(), image.clone()) {
-                    error!("Could not add the {icon:?} icon: {error}");
+                if let Err(error) = images.insert(entry.handle.id(), image.clone()) {
+                    error!("Could not add the {:?} icon: {error}", entry.icon);
                 }
             }
-            Err(error) => error!("Could not rasterize the embedded {icon:?} SVG icon: {error}"),
+            Err(error) => error!(
+                "Could not rasterize the embedded {:?} SVG icon: {error}",
+                entry.icon
+            ),
         }
     }
 }

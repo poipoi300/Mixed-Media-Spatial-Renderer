@@ -37,6 +37,7 @@ GLOBAL_FILES = frozenset(
         "scripts/check.py",
         "scripts/ci_affected.py",
         "scripts/ci_cache_mtimes.py",
+        "scripts/ci_prune_cache.py",
         "scripts/setup_sdks.py",
         "scripts/ci_memory_cap.py",
     }

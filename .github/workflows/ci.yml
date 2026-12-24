@@ -89,6 +89,7 @@ jobs:
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+          keep-incremental: "false"
 
   rust-core-linux:
     needs: changes
@@ -102,13 +103,17 @@ jobs:
         with:
           cache-scope: core-linux
           components: clippy
+      - name: Install cargo-nextest (fast parallel test runner)
+        uses: taiki-e/install-action@nextest
       - name: cargo clippy (core crates)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
       - name: Pre-build sibling plugin helper binaries for spatial_host tests
         if: needs.changes.outputs.need_host_helper_bins == 'true'
         run: cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
-      - name: cargo test (core crates)
-        run: cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast
+      - name: cargo nextest + doctests (core crates)
+        run: |
+          cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast --status-level fail
+          cargo test --locked ${{ needs.changes.outputs.core_flags }} --doc --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
@@ -299,10 +304,11 @@ jobs:
         run: >
           python3 sdk/conformance/run_conformance.py
           --host-bin target/debug/spatial_host
-          --rust-target-dir target/conformance-rust
+          --rust-target-dir target
       - uses: ./.github/actions/save-rust-ci
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+          keep-incremental: "false"

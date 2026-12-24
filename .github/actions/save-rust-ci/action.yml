@@ -13,6 +13,9 @@ inputs:
   save-target:
     required: false
     default: "true"
+  keep-incremental:
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -27,13 +30,19 @@ runs:
           ~/.cargo/git/db
         key: ${{ inputs.reg-cache-key }}
 
-    - name: Record source mtimes before saving target cache
+    - name: Prune bulky artifacts and record source mtimes before saving target cache
       if: inputs.save-target == 'true' && (github.ref == 'refs/heads/main' || inputs.target-cache-matched == '')
       shell: bash
       run: |
+        EXTRA_PRUNE=""
+        if [ "${{ inputs.keep-incremental }}" != "true" ]; then
+          EXTRA_PRUNE="--no-incremental"
+        fi
         if [ "${{ runner.os }}" = "Windows" ]; then
+          python scripts/ci_prune_cache.py --target-dir target $EXTRA_PRUNE
           python scripts/ci_cache_mtimes.py record --target-dir target
         else
+          python3 scripts/ci_prune_cache.py --target-dir target $EXTRA_PRUNE
           python3 scripts/ci_cache_mtimes.py record --target-dir target
         fi
 

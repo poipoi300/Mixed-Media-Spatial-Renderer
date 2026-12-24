@@ -60,14 +60,13 @@ jobs:
           mkdir -p "$HOME/.cargo"
           printf '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n' > "$HOME/.cargo/config.toml"
 
-      - name: Cache forge screenshots build, fixtures, and model
-        uses: actions/cache@v4
+      - name: Restore forge screenshots build and fixtures cache
+        id: shots-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/forge-screenshots/project/target
             ~/.cache/forge-screenshots/project/fixtures
-            ~/.cache/forge-screenshots/project/huggingface
-            ~/.cache/forge-screenshots/project/media-index
           key: screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
           restore-keys: |
             screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-
@@ -85,6 +84,15 @@ jobs:
           uv run --locked --no-dev --extra screenshots --project forge \
             forge screenshots run --repo project --config "$CONFIG" \
             --run-dir "$RUNNER_TEMP" --changed-list "$RUNNER_TEMP/changed-screenshots"
+
+      - name: Save forge screenshots build and fixtures cache
+        if: always() && steps.shots-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/forge-screenshots/project/target
+            ~/.cache/forge-screenshots/project/fixtures
+          key: screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() || github.event_name == 'workflow_dispatch'
