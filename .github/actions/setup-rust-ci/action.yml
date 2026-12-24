@@ -1,0 +1,235 @@
+name: Set up Rust CI environment
+description: Configure Rust 1.89, fast linkers, cached SDKs/apt deps, and cached target/ with deterministic mtimes.
+
+inputs:
+  cache-scope:
+    description: Unique target cache namespace for this job.
+    required: true
+  components:
+    description: Comma-separated rustup components (e.g. clippy, rustfmt).
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated rustup targets (e.g. wasm32-unknown-unknown).
+    required: false
+    default: ""
+  need-apt:
+    description: Install Linux GUI/Bevy/DLSS development libraries and mold.
+    required: false
+    default: "false"
+  need-mold:
+    description: Install mold linker on Linux without heavy GUI libraries.
+    required: false
+    default: "true"
+  need-sdks:
+    description: Install/restore build-time DLSS and Vulkan SDK headers.
+    required: false
+    default: "false"
+  need-msvc:
+    description: Set up MSVC developer environment on Windows.
+    required: false
+    default: "false"
+  restore-target:
+    description: Restore Cargo target/ cache for this scope.
+    required: false
+    default: "true"
+
+outputs:
+  target-cache-matched:
+    description: Matched target cache key (empty on cold cache).
+    value: ${{ steps.restore-target.outputs.cache-matched-key }}
+  target-cache-key:
+    description: Exact target cache key to save if warming/updating cache.
+    value: target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
+  reg-cache-hit:
+    description: Whether the Cargo registry cache hit.
+    value: ${{ steps.restore-reg.outputs.cache-hit }}
+  reg-cache-key:
+    description: Cargo registry cache key.
+    value: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude build directories from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup")
+        foreach ($p in $paths) {
+          if ($p) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue } catch {}
+          }
+        }
+
+    - name: Restore Linux apt packages (viewer + mold)
+      if: runner.os == 'Linux' && inputs.need-apt == 'true'
+      id: apt-viewer-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/apt-viewer-debs
+        key: apt-viewer-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}
+
+    - name: Install Linux viewer build dependencies and mold
+      if: runner.os == 'Linux' && inputs.need-apt == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        PKGS="pkg-config libclang-dev libpipewire-0.3-dev libasound2-dev libgbm-dev libudev-dev libwayland-dev libxkbcommon-dev mold"
+        CACHE_DIR="$HOME/.cache/apt-viewer-debs"
+        mkdir -p "$CACHE_DIR"
+        if compgen -G "$CACHE_DIR/*.deb" > /dev/null; then
+          if ! sudo dpkg -i --force-confold "$CACHE_DIR"/*.deb >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -f --no-install-recommends
+          fi
+        else
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$CACHE_DIR" \
+            -o APT::Keep-Downloaded-Packages=true \
+            $PKGS
+          rm -rf "$CACHE_DIR/partial" "$CACHE_DIR/lock"
+        fi
+
+    - name: Restore Linux mold package
+      if: runner.os == 'Linux' && inputs.need-apt != 'true' && inputs.need-mold == 'true'
+      id: apt-mold-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/apt-mold-debs
+        key: apt-mold-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}
+
+    - name: Install mold linker (Linux)
+      if: runner.os == 'Linux' && inputs.need-apt != 'true' && inputs.need-mold == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        CACHE_DIR="$HOME/.cache/apt-mold-debs"
+        mkdir -p "$CACHE_DIR"
+        if compgen -G "$CACHE_DIR/*.deb" > /dev/null; then
+          if ! sudo dpkg -i --force-confold "$CACHE_DIR"/*.deb >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -f --no-install-recommends
+          fi
+        else
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$CACHE_DIR" \
+            -o APT::Keep-Downloaded-Packages=true \
+            mold
+          rm -rf "$CACHE_DIR/partial" "$CACHE_DIR/lock"
+        fi
+
+    - uses: dtolnay/rust-toolchain@1.89
+      with:
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+
+    - name: Set up MSVC environment (Windows)
+      if: runner.os == 'Windows' && inputs.need-msvc == 'true'
+      uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Configure CI Cargo profile and fast linker (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cargo"
+        {
+          echo '[profile.dev]'
+          echo 'opt-level = 0'
+          echo 'debug = 0'
+          echo ''
+          echo '[profile.dev.package."*"]'
+          echo 'opt-level = 0'
+          echo 'debug = 0'
+          echo ''
+          echo '[profile.test]'
+          echo 'debug = 0'
+          if command -v mold >/dev/null 2>&1; then
+            echo ''
+            echo '[target.x86_64-unknown-linux-gnu]'
+            echo 'rustflags = ["-C", "link-arg=-fuse-ld=mold"]'
+          fi
+        } > "$HOME/.cargo/config.toml"
+
+    - name: Configure CI Cargo profile and fast linker (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.cargo" | Out-Null
+        $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+        if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $lld = Get-Item "C:\Program Files\LLVM\bin\lld-link.exe"
+        }
+        $lines = @(
+          '[profile.dev]',
+          'opt-level = 0',
+          'debug = 0',
+          '',
+          '[profile.dev.package."*"]',
+          'opt-level = 0',
+          'debug = 0',
+          '',
+          '[profile.test]',
+          'debug = 0',
+          '',
+          '[target.x86_64-pc-windows-msvc]'
+        )
+        if ($lld) {
+          $lines += 'rustflags = ["-C", "linker=lld-link", "-C", "link-arg=/DEBUG:NONE"]'
+        } else {
+          $lines += 'rustflags = ["-C", "link-arg=/DEBUG:NONE"]'
+        }
+        $lines -join "`n" | Set-Content -Path "$env:USERPROFILE\.cargo\config.toml" -Encoding ascii
+
+    - name: Cache build-time DLSS and Vulkan SDK headers
+      if: inputs.need-sdks == 'true'
+      id: sdks-cache
+      uses: actions/cache@v4
+      with:
+        path: .sdks
+        key: sdks-v1-${{ runner.os }}-${{ hashFiles('scripts/setup_sdks.py') }}
+
+    - name: Install build-time DLSS and Vulkan SDK headers
+      if: inputs.need-sdks == 'true' && steps.sdks-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          python scripts/setup_sdks.py --ci
+        else
+          python3 scripts/setup_sdks.py --ci
+        fi
+
+    - name: Restore Cargo registry cache
+      id: restore-reg
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          cargo-reg-v1-${{ runner.os }}-
+
+    - name: Restore Cargo target cache
+      if: inputs.restore-target == 'true'
+      id: restore-target
+      uses: actions/cache/restore@v4
+      with:
+        path: target
+        key: target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
+        restore-keys: |
+          target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
+
+    - name: Restore deterministic source mtimes for Cargo cache
+      if: inputs.restore-target == 'true'
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          python scripts/ci_cache_mtimes.py prepare --target-dir target
+        else
+          python3 scripts/ci_cache_mtimes.py prepare --target-dir target
+        fi

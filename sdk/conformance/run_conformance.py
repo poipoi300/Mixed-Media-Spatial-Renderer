@@ -777,7 +777,11 @@ def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> 
         assert proc.returncode == 0, f"spatial_host exited with status {proc.returncode}"
 
 
-def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> None:
+def run_builtin_suite(
+    transports: list[str],
+    host_bin: Path | None = None,
+    rust_target_dir: Path | None = None,
+) -> None:
     fixture_count = check_golden_fixtures()
     print(f"PASS  golden_frames          fixtures={fixture_count}")
 
@@ -869,7 +873,15 @@ def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> No
 
         rust_dir = EXAMPLES_DIR / "rust-conformance"
         rust_package, rust_bin = _stage_plugin(rust_dir, scratch)
-        _build_rust_example(rust_dir, rust_package, rust_bin, scratch / "rust-target")
+        resolved_rust_target = rust_target_dir
+        if resolved_rust_target is None and (env_target := os.environ.get("SPATIAL_CONFORMANCE_RUST_TARGET_DIR")):
+            resolved_rust_target = Path(env_target)
+        _build_rust_example(
+            rust_dir,
+            rust_package,
+            rust_bin,
+            resolved_rust_target.expanduser().resolve() if resolved_rust_target else scratch / "rust-target",
+        )
         run_plugin_conformance(
             name="rust-conformance",
             cmd=[str(rust_bin)],
@@ -910,6 +922,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--host-bin",
         type=Path,
         help="Prebuilt spatial_host binary for the packaged suite (also settable via SPATIAL_HOST_BIN)",
+    )
+    parser.add_argument(
+        "--rust-target-dir",
+        type=Path,
+        help="Reusable Cargo target dir for rust-conformance (also settable via SPATIAL_CONFORMANCE_RUST_TARGET_DIR)",
     )
     parser.add_argument(
         "--plugin-dir",
@@ -972,7 +989,7 @@ def main(argv: list[str] | None = None) -> int:
             run_poison=not args.skip_poison,
         )
     else:
-        run_builtin_suite(transports, args.host_bin)
+        run_builtin_suite(transports, args.host_bin, args.rust_target_dir)
 
     return 0
 

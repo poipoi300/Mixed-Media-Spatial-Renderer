@@ -1,0 +1,45 @@
+name: Save Rust CI caches
+description: Save Cargo registry and target/ caches on main or cold cache misses only (zero upload overhead on warm PRs).
+
+inputs:
+  target-cache-key:
+    required: true
+  target-cache-matched:
+    required: true
+  reg-cache-key:
+    required: true
+  reg-cache-hit:
+    required: true
+  save-target:
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Save Cargo registry cache
+      if: inputs.reg-cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.reg-cache-key }}
+
+    - name: Record source mtimes before saving target cache
+      if: inputs.save-target == 'true' && (github.ref == 'refs/heads/main' || inputs.target-cache-matched == '')
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          python scripts/ci_cache_mtimes.py record --target-dir target
+        else
+          python3 scripts/ci_cache_mtimes.py record --target-dir target
+        fi
+
+    - name: Save Cargo target cache
+      if: inputs.save-target == 'true' && (github.ref == 'refs/heads/main' || inputs.target-cache-matched == '')
+      uses: actions/cache/save@v4
+      with:
+        path: target
+        key: ${{ inputs.target-cache-key }}

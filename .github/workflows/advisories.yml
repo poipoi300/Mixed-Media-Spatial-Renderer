@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/advisories.yml"
   schedule:
     - cron: "17 9 * * *"
 
@@ -27,27 +32,32 @@ jobs:
       CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - name: Cache cargo-deny binary
+        id: cache-deny
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ env.CARGO_DENY_VERSION }}
       - name: Install cargo-deny
         run: |
-          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
-          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$name.tar.gz" \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$name.tar.gz"
-          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
-      - name: cargo deny (workspace)
-        run: cargo deny --locked check advisories bans
-      # The Wasm viewer guests and experiments are workspaces of their own.
-      # cargo-deny finds the root deny.toml for them too; its ruzstd ignore
-      # matches nothing there, so an unused ignore is allowed, while the bans
-      # still keep ruzstd out.
-      - name: cargo deny (other lockfiles)
+          if [ ! -x "$HOME/.local/cargo-deny/cargo-deny" ]; then
+            mkdir -p "$HOME/.local/cargo-deny"
+            name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$name.tar.gz" \
+              "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$name.tar.gz"
+            echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
+            tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+            mv "$RUNNER_TEMP/$name/cargo-deny" "$HOME/.local/cargo-deny/cargo-deny"
+          fi
+          echo "$HOME/.local/cargo-deny" >> "$GITHUB_PATH"
+      - name: cargo deny (workspace and other lockfiles)
         run: |
           status=0
+          cargo deny --locked check advisories bans || status=1
+          # Reuse the fetched advisory database for every nested lockfile.
           for lock in $(git ls-files '*/Cargo.lock'); do
             echo "::group::$lock"
-            cargo deny --locked --manifest-path "$(dirname "$lock")/Cargo.toml" \
+            cargo deny --locked --offline --manifest-path "$(dirname "$lock")/Cargo.toml" \
               check advisories bans --allow advisory-not-detected || status=1
             echo "::endgroup::"
           done

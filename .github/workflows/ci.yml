@@ -4,95 +4,258 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# The steps of the rust job run scripts/check.py, so the same checks run locally.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "1"
+
 jobs:
-  rust:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+  # Fast change-impact job (~5s): computes affected crates/SDKs via Cargo graph
+  # and runs the quick Python script tests inline. On pushes to main or global
+  # config changes, every check runs in full.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      full: ${{ steps.affected.outputs.full }}
+      run_fmt: ${{ steps.affected.outputs.run_fmt }}
+      run_plugins: ${{ steps.affected.outputs.run_plugins }}
+      run_sdk_python: ${{ steps.affected.outputs.run_sdk_python }}
+      run_sdk_go: ${{ steps.affected.outputs.run_sdk_go }}
+      run_conformance: ${{ steps.affected.outputs.run_conformance }}
+      run_core: ${{ steps.affected.outputs.run_core }}
+      run_viewer: ${{ steps.affected.outputs.run_viewer }}
+      run_sandbox_release: ${{ steps.affected.outputs.run_sandbox_release }}
+      needs_sdks: ${{ steps.affected.outputs.needs_sdks }}
+      core_flags: ${{ steps.affected.outputs.core_flags }}
+      viewer_flags: ${{ steps.affected.outputs.viewer_flags }}
+      need_host_helper_bins: ${{ steps.affected.outputs.need_host_helper_bins }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - id: affected
+        name: Detect affected checks
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libclang-dev \
-            libpipewire-0.3-dev \
-            libasound2-dev \
-            libgbm-dev \
-            libudev-dev \
-            libwayland-dev \
-            libxkbcommon-dev
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/ci_affected.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_affected.py --full --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Python tests of scripts and performance harness
+        if: steps.affected.outputs.run_scripts == 'true'
+        run: python3 scripts/check.py scripts
+
+  fmt:
+    needs: changes
+    if: needs.changes.outputs.run_fmt == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89
         with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-      - name: Set up MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-      - name: Install build-time DLSS and Vulkan SDK headers
-        run: python3 scripts/setup_sdks.py --ci
-        if: runner.os == 'Linux'
-      - name: Install build-time DLSS and Vulkan SDK headers (Windows)
-        run: python scripts/setup_sdks.py --ci
-        if: runner.os == 'Windows'
+          components: rustfmt
       - name: cargo fmt (check only)
-        if: runner.os == 'Linux'
         run: python3 scripts/check.py fmt
-      - name: Python tests of the scripts and the performance harness
-        if: runner.os == 'Linux'
-        run: python3 scripts/check.py scripts
+
+  plugins:
+    needs: changes
+    if: needs.changes.outputs.run_plugins == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: plugins-linux
+          targets: wasm32-unknown-unknown
       - name: Verify bundled Wasm viewer plugins (deterministic rebuild)
-        if: runner.os == 'Linux'
         run: python3 scripts/check.py plugins
-      - name: cargo clippy
-        run: python3 scripts/check.py clippy
-        if: runner.os == 'Linux'
-      - name: cargo clippy (Windows)
-        run: python scripts/check.py clippy
-        if: runner.os == 'Windows'
-      - name: cargo test (sandbox, SDK, packager, and workspace)
-        if: runner.os == 'Linux'
-        run: python3 scripts/check.py --cargo-test test
-      # A Windows runner that runs out of memory stops answering and loses the
-      # step's log (#44), so build first and run the tests in a memory cap.
-      - name: Build tests (Windows)
-        if: runner.os == 'Windows'
-        timeout-minutes: 45
-        run: python scripts/check.py test --no-run
-      - name: cargo test (Windows, memory-capped)
-        if: runner.os == 'Windows'
-        timeout-minutes: 60
-        run: python scripts/ci_memory_cap.py -- python scripts/check.py --cargo-test test
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  rust-core-linux:
+    needs: changes
+    if: needs.changes.outputs.run_core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: core-linux
+          components: clippy
+      - name: cargo clippy (core crates)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
+      - name: Pre-build sibling plugin helper binaries for spatial_host tests
+        if: needs.changes.outputs.need_host_helper_bins == 'true'
+        run: cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
+      - name: cargo test (core crates)
+        run: cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  rust-viewer-linux:
+    needs: changes
+    if: needs.changes.outputs.run_viewer == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: viewer-linux
+          components: clippy
+          need-apt: "true"
+          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
+      - name: cargo clippy (viewer crates)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
+      - name: cargo test (viewer crates)
+        run: cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  sandbox-release-linux:
+    needs: changes
+    if: needs.changes.outputs.run_sandbox_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: sandbox-rel-linux
       - name: cargo test (sandbox, release)
-        if: runner.os == 'Linux'
         run: python3 scripts/check.py test-release
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  rust-core-windows:
+    needs: changes
+    if: needs.changes.outputs.run_core == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: core-win
+          components: clippy
+          need-msvc: "true"
+      - name: cargo clippy (core crates, Windows)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
+      - name: Build tests and helper binaries (core crates, Windows)
+        run: |
+          if ("${{ needs.changes.outputs.need_host_helper_bins }}" -eq "true") {
+            cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-run
+      - name: cargo test (core crates, Windows, memory-capped)
+        timeout-minutes: 20
+        run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  rust-viewer-windows:
+    needs: changes
+    if: needs.changes.outputs.run_viewer == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: viewer-win
+          components: clippy
+          need-msvc: "true"
+          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
+      - name: cargo clippy (viewer crates, Windows)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
+      - name: Build tests (viewer crates, Windows)
+        run: cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-run
+      - name: cargo test (viewer crates, Windows, memory-capped)
+        timeout-minutes: 20
+        run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
+
+  sandbox-release-windows:
+    needs: changes
+    if: needs.changes.outputs.run_sandbox_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: sandbox-rel-win
+          need-msvc: "true"
       - name: Build sandbox tests (Windows, release)
-        if: runner.os == 'Windows'
-        timeout-minutes: 45
         run: python scripts/check.py test-release --no-run
       - name: cargo test (sandbox, release, Windows, memory-capped)
-        if: runner.os == 'Windows'
-        timeout-minutes: 30
+        timeout-minutes: 15
         run: python scripts/ci_memory_cap.py -- python scripts/check.py test-release
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
 
   sdk-python:
+    needs: changes
+    if: needs.changes.outputs.run_sdk_python == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Python SDK lint and tests
         working-directory: sdk/python
         run: |
@@ -101,28 +264,45 @@ jobs:
           uv run pytest
 
   sdk-go:
+    needs: changes
+    if: needs.changes.outputs.run_sdk_go == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
       - name: Go SDK tests
         working-directory: sdk/go
         run: go test -v ./...
 
   conformance:
+    needs: changes
+    if: needs.changes.outputs.run_conformance == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: actions/setup-python@v5
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
         with:
-          python-version: "3.12"
+          cache-scope: conformance-linux
       - uses: actions/setup-go@v5
         with:
           go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
       - name: Build spatial_host
         run: cargo build --locked --bin spatial_host
       - name: Run cross-language conformance suite
-        run: python3 sdk/conformance/run_conformance.py --host-bin target/debug/spatial_host
+        run: >
+          python3 sdk/conformance/run_conformance.py
+          --host-bin target/debug/spatial_host
+          --rust-target-dir target/conformance-rust
+      - uses: ./.github/actions/save-rust-ci
+        with:
+          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
+          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
+          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
+          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
