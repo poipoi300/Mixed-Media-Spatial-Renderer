@@ -51,6 +51,7 @@ GLOBAL_PREFIXES = (".cargo/", ".config/", ".github/actions/", "vendor/")
 # Explicit cross-directory inputs read via include_str!/include_bytes!/CARGO_MANIFEST_DIR.
 IMPLICIT_PREFIX_PACKAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("assets/", ("spatial_viewer_ui",)),
+    ("crates/spatial_viewer_sandbox/wit/", ("spatial_viewer_sdk",)),
     ("docs/fixtures/", ("spatial_api", "spatial_pca")),
     ("sdk/conformance/fixtures/", ("spatial_plugin_protocol",)),
     ("tests/fixtures/", ("spatial_host", "spatial_viewer")),

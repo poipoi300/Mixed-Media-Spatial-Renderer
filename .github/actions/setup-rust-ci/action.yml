@@ -55,7 +55,7 @@ runs:
       id: keys
       shell: bash
       run: |
-        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/actions/setup-rust-ci/action.yml') }}" >> "$GITHUB_OUTPUT"
         echo "target_prefix=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "reg_key=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
         echo "reg_prefix=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"

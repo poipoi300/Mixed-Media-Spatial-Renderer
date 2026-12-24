@@ -143,6 +143,15 @@ class CiAffectedTests(unittest.TestCase):
                 res = ci_affected.analyze_changes([script_cfg], root=ROOT)
                 self.assertTrue(res["run_scripts"])
 
+        wit = ci_affected.analyze_changes(
+            ["crates/spatial_viewer_sandbox/wit/spatial-viewer.wit"], root=ROOT
+        )
+        self.assertTrue(wit["run_plugins"])
+        self.assertTrue(wit["run_sandbox_release"])
+        self.assertIn("spatial_viewer_sdk", wit["core_packages"])
+        self.assertIn("spatial_viewer_sandbox", wit["core_packages"])
+        self.assertIn("spatial_viewer", wit["viewer_packages"])
+
     def test_git_changed_files_reports_both_sides_of_a_rename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -194,27 +203,27 @@ class CiAffectedTests(unittest.TestCase):
             re.compile(r'include_(?:str|bytes)!\(\s*"(\.\./[^"]+)"'),
             re.compile(r'include_(?:str|bytes)!\(\s*concat!\(\s*"(\.\./[^"]+)"'),
             re.compile(r'#\[path\s*=\s*"(\.\./[^"]+)"\]'),
+            re.compile(r'\bpath\s*:\s*"(\.\./[^"]+)"'),
             re.compile(r'"(\.\./\.\./(?:assets|docs/fixtures|plugins|sdk/conformance|tests/fixtures)[^"]*)"'),
         )
-        dir_to_pkg, _ = ci_affected.load_workspace_graph(ROOT)
+        dir_to_pkg, rev_deps = ci_affected.load_workspace_graph(ROOT)
+        sorted_dirs = sorted(dir_to_pkg, key=len, reverse=True)
         known_prefixes = tuple(p for p, _ in ci_affected.IMPLICIT_PREFIX_PACKAGES)
         for base_dir in ("crates", "plugins"):
             for rs in (ROOT / base_dir).rglob("*.rs"):
                 text = rs.read_text(encoding="utf-8", errors="replace")
+                src_rel = rs.relative_to(ROOT).as_posix()
+                src_dir = next((d for d in sorted_dirs if src_rel.startswith(d + "/")), None)
+                src_pkg = dir_to_pkg.get(src_dir, "") if src_dir else ""
                 for pattern in path_patterns:
                     for match in pattern.finditer(text):
                         rel_target = match.group(1)
-                        # CARGO_MANIFEST_DIR-relative paths (`../../...`) resolve from the crate root,
-                        # whereas include_*/#[path] resolve from the .rs file's parent directory.
-                        if pattern is path_patterns[-1]:
-                            base = next(
-                                (
-                                    ROOT / d
-                                    for d in sorted(dir_to_pkg, key=len, reverse=True)
-                                    if rs.relative_to(ROOT).as_posix().startswith(d + "/")
-                                ),
-                                rs.parent,
-                            )
+                        # CARGO_MANIFEST_DIR-relative paths (`../../...`) and wit-bindgen `path:`
+                        # resolve from the crate root (or src/ for wit-bindgen); check crate root
+                        # first and fall back to rs.parent when needed.
+                        if pattern in (path_patterns[-1], path_patterns[-2]) and src_dir:
+                            candidate = (ROOT / src_dir / rel_target).resolve()
+                            base = ROOT / src_dir if candidate.exists() else rs.parent
                         else:
                             base = rs.parent
                         resolved = (base / rel_target).resolve()
@@ -222,16 +231,16 @@ class CiAffectedTests(unittest.TestCase):
                             rel = resolved.relative_to(ROOT).as_posix()
                         except ValueError:
                             continue
-                        src_rel = rs.relative_to(ROOT).as_posix()
-                        same_crate = any(
-                            src_rel.startswith(d + "/") and rel.startswith(d + "/")
-                            for d in dir_to_pkg
-                        )
+                        same_crate = bool(src_dir and rel.startswith(src_dir + "/"))
                         if same_crate:
                             continue
-                        in_another_crate = any(rel.startswith(d + "/") for d in dir_to_pkg)
-                        if in_another_crate and not rel.startswith("plugins/"):
-                            continue
+                        target_dir = next((d for d in sorted_dirs if rel.startswith(d + "/")), None)
+                        target_pkg = dir_to_pkg.get(target_dir, "") if target_dir else ""
+                        # If the target lives in another workspace crate that already triggers src_pkg
+                        # transitively via Cargo's dependency graph, no implicit mapping is needed.
+                        if target_pkg and not rel.startswith("plugins/"):
+                            if src_pkg and src_pkg in ci_affected.transitive_dependents({target_pkg}, rev_deps):
+                                continue
                         self.assertTrue(
                             any(rel.startswith(prefix) or (rel + "/") == prefix for prefix in known_prefixes),
                             f"{src_rel} references {rel}, which is not in IMPLICIT_PREFIX_PACKAGES",
