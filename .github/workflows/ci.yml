@@ -61,11 +61,22 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - uses: dtolnay/rust-toolchain@1.89
         with:
           components: rustfmt
       - name: cargo fmt (check only)
-        run: python3 scripts/check.py fmt
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.full }}" != "true" ]; then
+            mapfile -t RS_FILES < <(git diff --name-only --diff-filter=ACMR HEAD^1..HEAD | grep -E '^(crates|plugins)/.*\.rs$' || true)
+            if [ "${#RS_FILES[@]}" -gt 0 ]; then
+              echo "Checking formatting of ${#RS_FILES[@]} changed Rust file(s)"
+              rustfmt --edition 2021 --check "${RS_FILES[@]}"
+              exit 0
+            fi
+          fi
+          python3 scripts/check.py fmt
 
   plugins:
     needs: changes
@@ -112,7 +123,12 @@ jobs:
         run: cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
       - name: cargo nextest + doctests (core crates)
         run: |
-          cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast --status-level fail
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
+            export TMPDIR
+            trap 'rm -rf "$TMPDIR"' EXIT
+          fi
+          cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast --test-threads 8 --status-level slow --final-status-level slow
           cargo test --locked ${{ needs.changes.outputs.core_flags }} --doc --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
         with:
@@ -138,7 +154,13 @@ jobs:
       - name: cargo clippy (viewer crates)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
       - name: cargo test (viewer crates)
-        run: cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
+        run: |
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
+            export TMPDIR
+            trap 'rm -rf "$TMPDIR"' EXIT
+          fi
+          cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
@@ -179,6 +201,8 @@ jobs:
           cache-scope: core-win
           components: clippy
           need-msvc: "true"
+      - name: Install cargo-nextest (fast parallel test runner)
+        uses: taiki-e/install-action@nextest
       - name: cargo clippy (core crates, Windows)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_flags }} --all-targets -- -D warnings
       - name: Build tests and helper binaries (core crates, Windows)
@@ -187,10 +211,13 @@ jobs:
             cargo build --locked --profile test -p spatial-plugin-catalog-inspector -p spatial-plugin-dimensions
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-run
-      - name: cargo test (core crates, Windows, memory-capped)
+          cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-run
+      - name: cargo nextest + doctests (core crates, Windows, memory-capped)
         timeout-minutes: 20
-        run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast
+        run: |
+          python scripts/ci_memory_cap.py -- cargo nextest run --locked ${{ needs.changes.outputs.core_flags }} --no-fail-fast --status-level slow --final-status-level slow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.core_flags }} --doc --no-fail-fast
       - uses: ./.github/actions/save-rust-ci
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
@@ -301,10 +328,15 @@ jobs:
       - name: Build spatial_host
         run: cargo build --locked --bin spatial_host
       - name: Run cross-language conformance suite
-        run: >
-          python3 sdk/conformance/run_conformance.py
-          --host-bin target/debug/spatial_host
-          --rust-target-dir target
+        run: |
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            TMPDIR=$(mktemp -d /dev/shm/ci-tmp.XXXXXX)
+            export TMPDIR
+            trap 'rm -rf "$TMPDIR"' EXIT
+          fi
+          python3 sdk/conformance/run_conformance.py \
+            --host-bin target/debug/spatial_host \
+            --rust-target-dir target
       - uses: ./.github/actions/save-rust-ci
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}

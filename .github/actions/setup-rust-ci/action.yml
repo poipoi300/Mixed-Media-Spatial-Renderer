@@ -57,8 +57,9 @@ runs:
       run: |
         echo "target_key=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
         echo "target_prefix=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
-        echo "reg_key=cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
-        echo "reg_prefix=cargo-reg-v1-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
+        echo "reg_key=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+        echo "reg_prefix=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
+        echo "image_ver=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
     - name: Exclude build directories from Windows Defender
       if: runner.os == 'Windows'
       shell: pwsh
@@ -76,7 +77,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/apt-viewer-debs
-        key: apt-viewer-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}
+        key: apt-viewer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.image_ver }}
 
     - name: Install Linux viewer build dependencies and mold
       if: runner.os == 'Linux' && inputs.need-apt == 'true'
@@ -106,7 +107,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/apt-mold-debs
-        key: apt-mold-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}
+        key: apt-mold-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.image_ver }}
 
     - name: Install mold linker (Linux)
       if: runner.os == 'Linux' && inputs.need-apt != 'true' && inputs.need-mold == 'true'
@@ -198,16 +199,36 @@ runs:
       uses: actions/cache@v4
       with:
         path: .sdks
-        key: sdks-v1-${{ runner.os }}-${{ hashFiles('scripts/setup_sdks.py') }}
+        key: sdks-v2-${{ runner.os }}-${{ hashFiles('scripts/setup_sdks.py') }}
 
     - name: Install build-time DLSS and Vulkan SDK headers
       if: inputs.need-sdks == 'true' && steps.sdks-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
+        set -euo pipefail
         if [ "${{ runner.os }}" = "Windows" ]; then
           python scripts/setup_sdks.py --ci
         else
           python3 scripts/setup_sdks.py --ci
+        fi
+        # Prune runtime binaries, docs, git metadata, and non-host platform libs
+        # not used by dlss_wgpu's build.rs so the cached .sdks archive stays ~2-5 MB.
+        rm -rf .sdks/dlss/.git .sdks/dlss/doc .sdks/dlss/samples .sdks/vulkan/volk
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          rm -rf .sdks/dlss/lib/Linux_x86_64 \
+            .sdks/dlss/lib/Windows_x86_64/dev \
+            .sdks/dlss/lib/Windows_x86_64/rel \
+            .sdks/dlss/lib/Windows_x86_64/khr \
+            .sdks/dlss/lib/Windows_x86_64/uwp \
+            .sdks/dlss/lib/Windows_x86_64/vs2010 \
+            .sdks/dlss/lib/Windows_x86_64/vs2012 \
+            .sdks/dlss/lib/Windows_x86_64/vs2013
+          rm -f .sdks/dlss/lib/Windows_x86_64/x64/*_dbg*.lib \
+            .sdks/dlss/lib/Windows_x86_64/x64/*_iterator*.lib
+        else
+          rm -rf .sdks/dlss/lib/Windows_x86_64 \
+            .sdks/dlss/lib/Linux_x86_64/dev \
+            .sdks/dlss/lib/Linux_x86_64/rel
         fi
 
     - name: Restore Cargo registry cache

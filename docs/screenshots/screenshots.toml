@@ -38,9 +38,11 @@ argv = ["sh", "-c", "test -d \"$1/.git\" || git clone --quiet https://github.com
 argv = ["uv", "sync", "--quiet", "--locked", "--extra", "gpu", "--project", "{cache}/media-index"]
 
 # Embed the 93 catalog photos (downloads the model into the cache on the first run).
+# Mirror fixtures into a stable cache path via hardlinks so media.sqlite persists
+# across runs (avoiding ~16 min CPU re-embedding when the fixture set is unchanged).
 # Uses GPU when NVIDIA CUDA is available, otherwise falls back cleanly to CPU.
 [[setup]]
-argv = ["sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\" --db \"$2\" index \"$3\" --model google/siglip2-so400m-patch14-384 --device gpu; else exec \"$1\" --db \"$2\" index \"$3\" --cpu-only --model google/siglip2-so400m-patch14-384 --device cpu; fi", "sh", "{cache}/media-index/.venv/bin/media-index", "{fixtures}/index/media.sqlite", "{fixtures}/Landscapes"]
+argv = ["sh", "-c", "rm -rf \"$2\" && mkdir -p \"$2\" \"$(dirname \"$3\")\" && cp -al \"$1\"/. \"$2\"/ && if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$4\" --db \"$3\" index \"$2\" --model google/siglip2-so400m-patch14-384 --device gpu; else exec \"$4\" --db \"$3\" index \"$2\" --cpu-only --model google/siglip2-so400m-patch14-384 --device cpu; fi", "sh", "{fixtures}/Landscapes", "{cache}/landscapes", "{cache}/index/media.sqlite", "{cache}/media-index/.venv/bin/media-index"]
 env = { HF_HOME = "{cache}/huggingface" }
 
 # Three photographs over a mountain lake at sunset.
@@ -64,10 +66,10 @@ steps = [{ wait = 25 }]
 name = "embeddings"
 files = [
   { path = "{run}/state/plugins.toml", content = "[plugins.\"builtin:embeddings\"]\nenabled = true\n[plugins.\"builtin:url-catalog\"]\nenabled = false\n" },
-  { path = "{home}/.config/spatial_viewer/last_sources.json", content = '[{{"plugin_id": "core.local_fs", "entry_id": "source-1", "config": {{"path": "{fixtures}/Landscapes"}}}}]' },
+  { path = "{home}/.config/spatial_viewer/last_sources.json", content = '[{{"plugin_id": "core.local_fs", "entry_id": "source-1", "config": {{"path": "{cache}/landscapes"}}}}]' },
 ]
 services = [
-  { name = "media-index", argv = ["sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\" --db \"$2\" daemon --model google/siglip2-so400m-patch14-384; else exec \"$1\" --db \"$2\" daemon --cpu-only --model google/siglip2-so400m-patch14-384; fi", "sh", "{cache}/media-index/.venv/bin/media-index", "{fixtures}/index/media.sqlite"], env = { HF_HOME = "{cache}/huggingface", HF_HUB_OFFLINE = "1" }, ready = { path = "{xdg}/media-index.sock", timeout = 180 } },
+  { name = "media-index", argv = ["sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\" --db \"$2\" daemon --model google/siglip2-so400m-patch14-384; else exec \"$1\" --db \"$2\" daemon --cpu-only --model google/siglip2-so400m-patch14-384; fi", "sh", "{cache}/media-index/.venv/bin/media-index", "{cache}/index/media.sqlite"], env = { HF_HOME = "{cache}/huggingface", HF_HUB_OFFLINE = "1" }, ready = { path = "{xdg}/media-index.sock", timeout = 180 } },
   { name = "host", argv = ["{cache}/target/release/spatial_host", "--port", "{port}", "--plugins-dir", "{repo}/plugins", "--state-dir", "{run}/state", "--write-token-file", "{run}/token"], ready = { path = "{run}/token" } },
 ]
 app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token", "--control", "__layout=embeddings::embeddings", "--control", "embeddings::grid_order=tight_neighbors", "--camera", "36.751087,31.037376,-4.230252,96.566,-39.996"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }

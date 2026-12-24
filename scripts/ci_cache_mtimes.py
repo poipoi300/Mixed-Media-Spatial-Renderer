@@ -51,18 +51,49 @@ def tracked_blobs(root: Path = ROOT) -> dict[str, str]:
     return blobs
 
 
+def _sync_directory_mtimes(root: Path, file_mtimes: dict[str, int]) -> None:
+    """Set tracked subdirectory mtimes to the newest tracked file underneath them.
+
+    Build scripts using `cargo:rerun-if-changed=<dir>` (such as `spatial_viewer/build.rs`)
+    check the directory's own mtime; restoring it prevents fresh checkouts from
+    spuriously re-running build scripts and invalidating downstream crates.
+    """
+    dir_mtimes: dict[Path, int] = {}
+    for rel, mtime_ns in file_mtimes.items():
+        cur = Path(rel).parent
+        while cur != Path(".") and cur != cur.parent:
+            prev = dir_mtimes.get(cur)
+            if prev is None or mtime_ns > prev:
+                dir_mtimes[cur] = mtime_ns
+            cur = cur.parent
+
+    for rel_dir in sorted(dir_mtimes, key=lambda p: len(p.parts), reverse=True):
+        target = root / rel_dir
+        if not target.is_dir() or target.is_symlink():
+            continue
+        mtime_ns = dir_mtimes[rel_dir]
+        try:
+            os.utime(target, ns=(mtime_ns, mtime_ns))
+        except OSError:
+            # Windows may reject utime on directories under some C runtimes.
+            pass
+
+
 def prepare(target_dir: Path, root: Path = ROOT) -> dict[str, int]:
     meta_path = target_dir / META_FILENAME
     blobs = tracked_blobs(root)
     restored = 0
     marked_changed = 0
+    applied_mtimes: dict[str, int] = {}
 
     if not meta_path.is_file():
         for rel in blobs:
             path = root / rel
             if path.is_file() and not path.is_symlink():
                 os.utime(path, ns=(FIXED_EPOCH_NS, FIXED_EPOCH_NS))
+                applied_mtimes[rel] = FIXED_EPOCH_NS
                 restored += 1
+        _sync_directory_mtimes(root, applied_mtimes)
         return {"restored": restored, "changed": 0, "cold": 1}
 
     data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -81,14 +112,14 @@ def prepare(target_dir: Path, root: Path = ROOT) -> dict[str, int]:
         if cached and len(cached) == 2 and cached[0] == sha:
             mtime_ns = int(cached[1])
             os.utime(path, ns=(mtime_ns, mtime_ns))
+            applied_mtimes[rel] = mtime_ns
             restored += 1
         else:
             os.utime(path, ns=(changed_ns, changed_ns))
+            applied_mtimes[rel] = changed_ns
             marked_changed += 1
 
-    # If clock skew pushed changed_ns into the future relative to now_ns, wait
-    # until wall clock catches up? Never sleep; Cargo uses filesystem mtimes,
-    # and on GitHub runners clocks are NTP-synced (now_ns > saved_at_ns).
+    _sync_directory_mtimes(root, applied_mtimes)
     return {"restored": restored, "changed": marked_changed, "cold": 0}
 
 

@@ -177,3 +177,42 @@ opt-level = 2
 
 [profile.test.package.nalgebra]
 opt-level = 2
+
+[profile.test.package.intel_tex_2]
+opt-level = 2
+
+[profile.test.package.bevy_math]
+opt-level = 2
+
+[profile.test.package.adler2]
+opt-level = 2
+
+[profile.test.package.crc32fast]
+opt-level = 2
+
+[profile.test.package.zune-jpeg]
+opt-level = 2
+
+[profile.test.package.image-webp]
+opt-level = 2
+
+[profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.blake3]
+opt-level = 2
+
+# Small CPU-heavy workspace crates (image resampling, color morphing, SVD,
+# embedding grid refinement) where unoptimized debug loops add 30-50s of test
+# wall time on CI while adding <2s to incremental rebuilds.
+[profile.test.package.spatial_api]
+opt-level = 2
+
+[profile.test.package.spatial_morph]
+opt-level = 2
+
+[profile.test.package.spatial_pca]
+opt-level = 2
+
+[profile.test.package.spatial-plugin-embeddings]
+opt-level = 2

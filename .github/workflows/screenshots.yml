@@ -60,22 +60,33 @@ jobs:
           mkdir -p "$HOME/.cargo"
           printf '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n' > "$HOME/.cargo/config.toml"
 
-      - name: Restore forge screenshots build and fixtures cache
+      - name: Restore forge screenshots build, fixtures, and embedding index cache
         id: shots-cache
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/forge-screenshots/project/target
             ~/.cache/forge-screenshots/project/fixtures
-          key: screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
+            ~/.cache/forge-screenshots/project/index
+          key: screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
           restore-keys: |
-            screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-
+            screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-
+            screenshots-cpu-v2-
             screenshots-cpu-v1-
+
+      - name: Restore deterministic source mtimes for release build cache
+        working-directory: project
+        run: python3 scripts/ci_cache_mtimes.py prepare --target-dir "$HOME/.cache/forge-screenshots/project/target"
 
       - name: Capture the screenshots (CPU Vulkan via lavapipe)
         env:
           CONFIG: docs/screenshots/screenshots.toml
         run: |
+          # Ubuntu 24.04+ restricts unprivileged user namespaces via AppArmor by default;
+          # forge's screenshots harness uses a private user/network namespace for desk isolation.
+          if [ -w /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
           if [ -n "$LVP_ICD" ]; then
             export VK_DRIVER_FILES="$LVP_ICD"
@@ -85,14 +96,20 @@ jobs:
             forge screenshots run --repo project --config "$CONFIG" \
             --run-dir "$RUNNER_TEMP" --changed-list "$RUNNER_TEMP/changed-screenshots"
 
-      - name: Save forge screenshots build and fixtures cache
+      - name: Record source mtimes before saving screenshots cache
+        if: always() && steps.shots-cache.outputs.cache-hit != 'true'
+        working-directory: project
+        run: python3 scripts/ci_cache_mtimes.py record --target-dir "$HOME/.cache/forge-screenshots/project/target"
+
+      - name: Save forge screenshots build, fixtures, and embedding index cache
         if: always() && steps.shots-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
             ~/.cache/forge-screenshots/project/target
             ~/.cache/forge-screenshots/project/fixtures
-          key: screenshots-cpu-v1-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
+            ~/.cache/forge-screenshots/project/index
+          key: screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() || github.event_name == 'workflow_dispatch'

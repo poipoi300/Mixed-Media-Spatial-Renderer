@@ -78,6 +78,39 @@ class CiCacheMtimesTests(unittest.TestCase):
             self.assertEqual(a.stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
             self.assertEqual(b.stat().st_mtime_ns, b_gen2_mtime)
 
+    def test_directory_mtimes_follow_newest_tracked_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            target = Path(tmp) / "target"
+            (repo / "crate_a" / "src").mkdir(parents=True)
+            (repo / "crate_b" / "src").mkdir(parents=True)
+            self._git(repo, "init")
+            fa = repo / "crate_a" / "src" / "lib.rs"
+            fb = repo / "crate_b" / "src" / "lib.rs"
+            fa.write_text("pub fn a() {}\n", encoding="utf-8")
+            fb.write_text("pub fn b() {}\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+
+            ci_cache_mtimes.prepare(target, repo)
+            ci_cache_mtimes.record(target, repo)
+            if sys.platform != "win32":
+                self.assertEqual((repo / "crate_a" / "src").stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
+
+            fb.write_text("pub fn b() { let _ = 1; }\n", encoding="utf-8")
+            self._git(repo, "add", "crate_b/src/lib.rs")
+            self._git(repo, "commit", "-m", "edit b")
+            os.utime(fa, None)
+            os.utime(fb, None)
+            if sys.platform != "win32":
+                os.utime(repo / "crate_a" / "src", None)
+                os.utime(repo / "crate_b" / "src", None)
+
+            ci_cache_mtimes.prepare(target, repo)
+            if sys.platform != "win32":
+                self.assertEqual((repo / "crate_a" / "src").stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
+                self.assertGreater((repo / "crate_b" / "src").stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
+
 
 if __name__ == "__main__":
     unittest.main()
