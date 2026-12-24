@@ -40,17 +40,25 @@ outputs:
     value: ${{ steps.restore-target.outputs.cache-matched-key }}
   target-cache-key:
     description: Exact target cache key to save if warming/updating cache.
-    value: target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
+    value: ${{ steps.keys.outputs.target_key }}
   reg-cache-hit:
     description: Whether the Cargo registry cache hit.
     value: ${{ steps.restore-reg.outputs.cache-hit }}
   reg-cache-key:
     description: Cargo registry cache key.
-    value: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+    value: ${{ steps.keys.outputs.reg_key }}
 
 runs:
   using: composite
   steps:
+    - name: Compute cache keys
+      id: keys
+      shell: bash
+      run: |
+        echo "target_key=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+        echo "target_prefix=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
+        echo "reg_key=cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+        echo "reg_prefix=cargo-reg-v1-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
     - name: Exclude build directories from Windows Defender
       if: runner.os == 'Windows'
       shell: pwsh
@@ -210,9 +218,9 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: cargo-reg-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        key: ${{ steps.keys.outputs.reg_key }}
         restore-keys: |
-          cargo-reg-v1-${{ runner.os }}-
+          ${{ steps.keys.outputs.reg_prefix }}
 
     - name: Restore Cargo target cache
       if: inputs.restore-target == 'true'
@@ -220,9 +228,9 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: target
-        key: target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}
+        key: ${{ steps.keys.outputs.target_key }}
         restore-keys: |
-          target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
+          ${{ steps.keys.outputs.target_prefix }}
 
     - name: Restore deterministic source mtimes for Cargo cache
       if: inputs.restore-target == 'true'

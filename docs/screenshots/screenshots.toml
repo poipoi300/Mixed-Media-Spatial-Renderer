@@ -81,7 +81,7 @@ dest = "Lake/lake_01.jpg"
 
 [[fixtures]]  # Pexels 3408744
 url = "https://images.pexels.com/photos/3408744/pexels-photo-3408744.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "bedc2171fd5ae09e03ca2c1035889a88b87c78b1be14fbb0491b40bc543df9f4"
+sha256 = "10aa23ddb9dd62755bfdedc02648ace4b0c357af5c3df6b9e205441a6e104bd5"
 dest = "Lake/lake_02.jpg"
 
 [[fixtures]]  # Pexels 210243
@@ -101,7 +101,7 @@ dest = "Landscapes/landscape_002.jpg"
 
 [[fixtures]]  # Pexels 3408744
 url = "https://images.pexels.com/photos/3408744/pexels-photo-3408744.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "bedc2171fd5ae09e03ca2c1035889a88b87c78b1be14fbb0491b40bc543df9f4"
+sha256 = "10aa23ddb9dd62755bfdedc02648ace4b0c357af5c3df6b9e205441a6e104bd5"
 dest = "Landscapes/landscape_003.jpg"
 
 [[fixtures]]  # Pexels 219692
@@ -121,7 +121,7 @@ dest = "Landscapes/landscape_006.jpg"
 
 [[fixtures]]  # Pexels 443446
 url = "https://images.pexels.com/photos/443446/pexels-photo-443446.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "a3847888b9eacc57f61d3f61ebfa6da34b02924121c454e99d17b4e526df71e9"
+sha256 = "45c45dd69821143d419a5b651345ad6e2c0708a9d2e080997d7c470dadc76885"
 dest = "Landscapes/landscape_007.jpg"
 
 [[fixtures]]  # Pexels 355465
@@ -166,12 +166,12 @@ dest = "Landscapes/landscape_015.jpg"
 
 [[fixtures]]  # Pexels 1239162
 url = "https://images.pexels.com/photos/1239162/pexels-photo-1239162.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "c4edf7b6927e90619936a7c2e193a892660d7944f247003185f360987d9a38a6"
+sha256 = "48fd38e9fd2e0668d9c928f34a529098f650d09f3228bf89f6a14b30682f9122"
 dest = "Landscapes/landscape_016.jpg"
 
 [[fixtures]]  # Pexels 2559941
 url = "https://images.pexels.com/photos/2559941/pexels-photo-2559941.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "1e10cfdf2e6c8493df4ed1885285caad2aeb4d8d8cc177c76a289641513d93cf"
+sha256 = "16ab431d082f1616e738956ee4bcaef91131a8e18516a689334217cc4aed3f45"
 dest = "Landscapes/landscape_017.jpg"
 
 [[fixtures]]  # Pexels 1563356
@@ -211,7 +211,7 @@ dest = "Landscapes/landscape_024.jpg"
 
 [[fixtures]]  # Pexels 2666598
 url = "https://images.pexels.com/photos/2666598/pexels-photo-2666598.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "b0b84efbbaf3eb24ad1b4a56cfe62b7f10a2625ab8e63b87c56632ac812fe359"
+sha256 = "30c83d3c3f366b9d6175b38a64a18f5f4aed18023362cada8861ba333432a5a1"
 dest = "Landscapes/landscape_025.jpg"
 
 [[fixtures]]  # Pexels 270756
@@ -221,7 +221,7 @@ dest = "Landscapes/landscape_026.jpg"
 
 [[fixtures]]  # Pexels 1619317
 url = "https://images.pexels.com/photos/1619317/pexels-photo-1619317.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "ec9a0e4ab61f9da6d8fd9f35f5b667b660d6483eb2904922448a2886a8ee6e84"
+sha256 = "80db79df4fb33c3350a637057d0b9b154f748b6c0961d31f416ec26599a283ce"
 dest = "Landscapes/landscape_027.jpg"
 
 [[fixtures]]  # Pexels 417173
@@ -271,12 +271,12 @@ dest = "Landscapes/landscape_036.jpg"
 
 [[fixtures]]  # Pexels 1612353
 url = "https://images.pexels.com/photos/1612353/pexels-photo-1612353.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "49f69b13e23a42f970ffd43de0c9ce045da09b56b8752124f7cf5644e3ac3dc5"
+sha256 = "5f007c0062713f68992401c20a2e86835206ba4c5798e44ce227d6c7d12cb105"
 dest = "Landscapes/landscape_037.jpg"
 
 [[fixtures]]  # Pexels 1287142
 url = "https://images.pexels.com/photos/1287142/pexels-photo-1287142.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "f3eed95a8fe08fe956b032df6c429ac1b7f1e4fdb4d2705dc282076a5927f7dc"
+sha256 = "0052032bb3c4d076531a660d3d46158107355cbeb772d486677dce2262802523"
 dest = "Landscapes/landscape_038.jpg"
 
 [[fixtures]]  # Pexels 2832039
@@ -311,7 +311,7 @@ dest = "Landscapes/landscape_044.jpg"
 
 [[fixtures]]  # Pexels 1743165
 url = "https://images.pexels.com/photos/1743165/pexels-photo-1743165.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "4fce72411ef93cf6560a6a3c96a555d342b67095dcb91b193ea14d688c4a97b5"
+sha256 = "844ae51e4dc6c572acf5e5228a159bb11678b775bc9966ada37c319af143f7ed"
 dest = "Landscapes/landscape_045.jpg"
 
 [[fixtures]]  # Pexels 2175952
@@ -351,7 +351,7 @@ dest = "Landscapes/landscape_052.jpg"
 
 [[fixtures]]  # Pexels 2832055
 url = "https://images.pexels.com/photos/2832055/pexels-photo-2832055.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "e6c05a1d5fc3731cdcaa20fbcac3f72aafa477cc792da1d2ad69d41363ad9b41"
+sha256 = "f8a312638e7644554033de182007478aa57989d51f89f9da5ce24453ca2aac4f"
 dest = "Landscapes/landscape_053.jpg"
 
 [[fixtures]]  # Pexels 1054289
@@ -376,7 +376,7 @@ dest = "Landscapes/landscape_057.jpg"
 
 [[fixtures]]  # Pexels 1486974
 url = "https://images.pexels.com/photos/1486974/pexels-photo-1486974.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "e64cf245d6def556ddbe4a4be4909924361a23f5fb3e9778f3bc1835ae211e65"
+sha256 = "29cb779b4b65910643570f5901039d7b2cfddbd7d687323a8e145f8c94451e30"
 dest = "Landscapes/landscape_058.jpg"
 
 [[fixtures]]  # Pexels 1252890
@@ -426,22 +426,22 @@ dest = "Landscapes/landscape_067.jpg"
 
 [[fixtures]]  # Pexels 2559484
 url = "https://images.pexels.com/photos/2559484/pexels-photo-2559484.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "e954a3ba893b499ccfd8c752bc2e1295e6a3b9f21503b6c7c7d6741cda6bb658"
+sha256 = "e29ba6e3079ea86e0a731dd8f21910b80a069cd455a61c701cfcb6349e0efe33"
 dest = "Landscapes/landscape_068.jpg"
 
 [[fixtures]]  # Pexels 572741
 url = "https://images.pexels.com/photos/572741/pexels-photo-572741.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "5415854b3d3b1b0ded35a30093940fb31b3e79761ed2cae0bdf44cd5779c0fea"
+sha256 = "a5c7a9371be1d4debd8ff4cb0076078e20f2156b0b9beef7310f5052d170b390"
 dest = "Landscapes/landscape_069.jpg"
 
 [[fixtures]]  # Pexels 2086622
 url = "https://images.pexels.com/photos/2086622/pexels-photo-2086622.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "e557aff98bb8c3f7803696ea4c92d41b6fbb5bf85ec224daa2223f04d6b53938"
+sha256 = "6fa03d35dfc9dc8b9c6d598c028dd67100257b8e2abe4d492fdc43274c0e0659"
 dest = "Landscapes/landscape_070.jpg"
 
 [[fixtures]]  # Pexels 733174
 url = "https://images.pexels.com/photos/733174/pexels-photo-733174.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "4f8143dfa375a15a5e178037affc5ccb23ca3d1b9ed1cf32633e3a17b6207434"
+sha256 = "bb3442e01f1ea45aedac8ad334fd9d6bd282f581b2cc03447ab1aa7500ce587d"
 dest = "Landscapes/landscape_071.jpg"
 
 [[fixtures]]  # Pexels 1440476
@@ -471,7 +471,7 @@ dest = "Landscapes/landscape_076.jpg"
 
 [[fixtures]]  # Pexels 1261728
 url = "https://images.pexels.com/photos/1261728/pexels-photo-1261728.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "711ad37fa5b1933c96b0c7548c532c22109d38ad5474b9c7931f74f63951860d"
+sha256 = "a051f92ee444ef8d351b7bee009dfb9bfe3f74248502d51b9b6d1967a0edd4c7"
 dest = "Landscapes/landscape_077.jpg"
 
 [[fixtures]]  # Pexels 247599
@@ -521,7 +521,7 @@ dest = "Landscapes/landscape_086.jpg"
 
 [[fixtures]]  # Pexels 169647
 url = "https://images.pexels.com/photos/169647/pexels-photo-169647.jpeg?auto=compress&cs=tinysrgb&w=1100"
-sha256 = "493ced41ace6c066fec9be39ff4b8cf794784f4d7575167b02806be38fd2f3ef"
+sha256 = "36ce2d82052bad99a74805443e37a01bbcd125266432e4907508d7c7baffa158"
 dest = "Landscapes/landscape_087.jpg"
 
 [[fixtures]]  # Pexels 3560044

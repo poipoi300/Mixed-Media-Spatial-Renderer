@@ -54,10 +54,9 @@ jobs:
         run: |
           status=0
           cargo deny --locked check advisories bans || status=1
-          # Reuse the fetched advisory database for every nested lockfile.
           for lock in $(git ls-files '*/Cargo.lock'); do
             echo "::group::$lock"
-            cargo deny --locked --offline --manifest-path "$(dirname "$lock")/Cargo.toml" \
+            cargo deny --locked --manifest-path "$(dirname "$lock")/Cargo.toml" \
               check advisories bans --allow advisory-not-detected || status=1
             echo "::endgroup::"
           done
