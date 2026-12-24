@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -25,15 +27,15 @@ class CiAffectedTests(unittest.TestCase):
         self.assertFalse(result["full"])
         self.assertTrue(result["run_fmt"])
         self.assertTrue(result["run_viewer"])
-        self.assertFalse(result["run_viewer_ui"])
+        self.assertTrue(result["run_viewer_ui"])
         self.assertTrue(result["run_viewer_app"])
         self.assertTrue(result["needs_sdks"])
-        self.assertEqual(result["viewer_packages"], ["spatial_viewer"])
+        self.assertEqual(result["viewer_packages"], ["spatial_viewer", "spatial_viewer_ui"])
         self.assertEqual(
             result["viewer_build_packages"],
             ["desktop_windows", "spatial_viewer", "spatial_viewer_ui"],
         )
-        self.assertEqual(result["viewer_ui_packages"], [])
+        self.assertEqual(result["viewer_ui_packages"], ["spatial_viewer_ui"])
         self.assertEqual(result["viewer_app_packages"], ["spatial_viewer"])
         self.assertEqual(result["core_packages"], ["spatial_test_support"])
         self.assertIn("spatial_host", result["core_build_packages"])
@@ -81,6 +83,7 @@ class CiAffectedTests(unittest.TestCase):
         for path in (
             "Cargo.lock",
             "Cargo.toml",
+            "clippy.toml",
             ".github/workflows/ci.yml",
             ".cargo/config.toml",
             "crates/spatial_host/Cargo.toml",
@@ -108,6 +111,68 @@ class CiAffectedTests(unittest.TestCase):
         self.assertIn("spatial_viewer_sandbox", scenery["core_packages"])
         self.assertIn("spatial_viewer", scenery["viewer_packages"])
 
+        golden_frames = ci_affected.analyze_changes(
+            ["sdk/conformance/fixtures/golden_frames.json"], root=ROOT
+        )
+        self.assertTrue(golden_frames["run_conformance"])
+        self.assertTrue(golden_frames["run_sdk_go"])
+        self.assertTrue(golden_frames["run_sdk_python"])
+        self.assertIn("spatial_plugin_protocol", golden_frames["core_packages"])
+
+        pca_fixture = ci_affected.analyze_changes(["docs/fixtures/v1/pca/sample.json"], root=ROOT)
+        self.assertIn("spatial_pca", pca_fixture["core_packages"])
+        self.assertIn("spatial_api", pca_fixture["core_packages"])
+
+        morph = ci_affected.analyze_changes(["plugins/image-morph/viewer/image-morph.wasm"], root=ROOT)
+        self.assertTrue(morph["run_plugins"])
+        self.assertIn("spatial_viewer", morph["viewer_packages"])
+        self.assertIn("spatial_host", morph["core_packages"])
+
+        for wasm_path in (
+            "plugins/spatial-minimap/viewer/spatial-minimap.wasm",
+            "plugins/catalog-inspector/viewer/catalog-lens.wasm",
+        ):
+            with self.subTest(path=wasm_path):
+                res = ci_affected.analyze_changes([wasm_path], root=ROOT)
+                self.assertTrue(res["run_sandbox_release"])
+                self.assertIn("spatial_viewer_sandbox", res["core_packages"])
+                self.assertIn("spatial_viewer", res["viewer_packages"])
+
+        for script_cfg in (".gitignore", "t3.json"):
+            with self.subTest(path=script_cfg):
+                res = ci_affected.analyze_changes([script_cfg], root=ROOT)
+                self.assertTrue(res["run_scripts"])
+
+    def test_git_changed_files_reports_both_sides_of_a_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = lambda *args: subprocess.run(  # noqa: E731
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *args,
+                ],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            git("init")
+            (repo / "crates" / "a").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / "crates" / "a" / "x.rs").write_text("pub fn moved() {}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "init")
+            git("mv", "crates/a/x.rs", "docs/x.txt")
+            git("commit", "-m", "rename")
+
+            changed = ci_affected.git_changed_files("HEAD~1", "HEAD", root=repo)
+            self.assertEqual(changed, ["crates/a/x.rs", "docs/x.txt"])
+
     def test_viewer_ui_always_implies_viewer_app_for_shared_clippy(self) -> None:
         """rust-viewer-ui-* relies on rust-viewer-* shard 1 to run unified clippy."""
         dir_to_pkg, _ = ci_affected.load_workspace_graph(ROOT)
@@ -124,35 +189,53 @@ class CiAffectedTests(unittest.TestCase):
                 )
 
     def test_all_cross_directory_includes_are_covered(self) -> None:
-        """Guard against new include_str!/include_bytes! paths escaping IMPLICIT_PREFIX_PACKAGES."""
-        include_re = re.compile(r'include_(?:str|bytes)!\(\s*"(\.\./[^"]+)"')
+        """Guard against new cross-directory include/path/fixture reads escaping IMPLICIT_PREFIX_PACKAGES."""
+        path_patterns = (
+            re.compile(r'include_(?:str|bytes)!\(\s*"(\.\./[^"]+)"'),
+            re.compile(r'include_(?:str|bytes)!\(\s*concat!\(\s*"(\.\./[^"]+)"'),
+            re.compile(r'#\[path\s*=\s*"(\.\./[^"]+)"\]'),
+            re.compile(r'"(\.\./\.\./(?:assets|docs/fixtures|plugins|sdk/conformance|tests/fixtures)[^"]*)"'),
+        )
         dir_to_pkg, _ = ci_affected.load_workspace_graph(ROOT)
         known_prefixes = tuple(p for p, _ in ci_affected.IMPLICIT_PREFIX_PACKAGES)
         for base_dir in ("crates", "plugins"):
             for rs in (ROOT / base_dir).rglob("*.rs"):
                 text = rs.read_text(encoding="utf-8", errors="replace")
-                for match in include_re.finditer(text):
-                    resolved = (rs.parent / match.group(1)).resolve()
-                    try:
-                        rel = resolved.relative_to(ROOT).as_posix()
-                    except ValueError:
-                        continue
-                    # Ignore includes within the same crate directory.
-                    src_rel = rs.relative_to(ROOT).as_posix()
-                    same_crate = any(
-                        src_rel.startswith(d + "/") and rel.startswith(d + "/")
-                        for d in dir_to_pkg
-                    )
-                    if same_crate:
-                        continue
-                    # Ignore includes referencing another crate's source (covered by workspace graph).
-                    in_another_crate = any(rel.startswith(d + "/") for d in dir_to_pkg)
-                    if in_another_crate and not rel.startswith("plugins/"):
-                        continue
-                    self.assertTrue(
-                        any(rel.startswith(prefix) for prefix in known_prefixes),
-                        f"{src_rel} includes {rel}, which is not in IMPLICIT_PREFIX_PACKAGES",
-                    )
+                for pattern in path_patterns:
+                    for match in pattern.finditer(text):
+                        rel_target = match.group(1)
+                        # CARGO_MANIFEST_DIR-relative paths (`../../...`) resolve from the crate root,
+                        # whereas include_*/#[path] resolve from the .rs file's parent directory.
+                        if pattern is path_patterns[-1]:
+                            base = next(
+                                (
+                                    ROOT / d
+                                    for d in sorted(dir_to_pkg, key=len, reverse=True)
+                                    if rs.relative_to(ROOT).as_posix().startswith(d + "/")
+                                ),
+                                rs.parent,
+                            )
+                        else:
+                            base = rs.parent
+                        resolved = (base / rel_target).resolve()
+                        try:
+                            rel = resolved.relative_to(ROOT).as_posix()
+                        except ValueError:
+                            continue
+                        src_rel = rs.relative_to(ROOT).as_posix()
+                        same_crate = any(
+                            src_rel.startswith(d + "/") and rel.startswith(d + "/")
+                            for d in dir_to_pkg
+                        )
+                        if same_crate:
+                            continue
+                        in_another_crate = any(rel.startswith(d + "/") for d in dir_to_pkg)
+                        if in_another_crate and not rel.startswith("plugins/"):
+                            continue
+                        self.assertTrue(
+                            any(rel.startswith(prefix) or (rel + "/") == prefix for prefix in known_prefixes),
+                            f"{src_rel} references {rel}, which is not in IMPLICIT_PREFIX_PACKAGES",
+                        )
 
 
 if __name__ == "__main__":

@@ -145,14 +145,22 @@ def prepare(target_dir: Path, root: Path = ROOT) -> dict[str, int]:
     applied_mtimes: dict[str, int] = {}
 
     if not meta_path.is_file():
+        # If target_dir already holds restored build artifacts without our mtime
+        # metadata, stamp sources with the current time so Cargo never mistakes
+        # stale binaries for up-to-date outputs.
+        has_existing_artifacts = target_dir.is_dir() and any(target_dir.iterdir())
+        stamp_ns = time.time_ns() if has_existing_artifacts else FIXED_EPOCH_NS
         for rel in blobs:
             path = root / rel
             if path.is_file() and not path.is_symlink():
-                os.utime(path, ns=(FIXED_EPOCH_NS, FIXED_EPOCH_NS))
-                applied_mtimes[rel] = FIXED_EPOCH_NS
-                restored += 1
+                os.utime(path, ns=(stamp_ns, stamp_ns))
+                applied_mtimes[rel] = stamp_ns
+                if has_existing_artifacts:
+                    marked_changed += 1
+                else:
+                    restored += 1
         _sync_directory_mtimes(root, applied_mtimes)
-        return {"restored": restored, "changed": 0, "cold": 1}
+        return {"restored": restored, "changed": marked_changed, "cold": 1}
 
     data = json.loads(meta_path.read_text(encoding="utf-8"))
     saved_at_ns = int(data.get("saved_at_ns", 0))

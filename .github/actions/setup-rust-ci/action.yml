@@ -36,7 +36,7 @@ inputs:
 
 outputs:
   target-cache-matched:
-    description: Matched current-version target cache key (empty on cold cache or legacy fallback).
+    description: Matched exact target cache key (empty on cache miss or prefix fallback).
     value: ${{ steps.target-status.outputs.matched }}
   target-cache-key:
     description: Exact target cache key to save if warming/updating cache.
@@ -55,9 +55,8 @@ runs:
       id: keys
       shell: bash
       run: |
-        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
-        echo "target_prefix=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
-        echo "target_legacy_prefix=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
+        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+        echo "target_prefix=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "reg_key=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
         echo "reg_prefix=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "image_ver=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
@@ -75,7 +74,7 @@ runs:
     - name: Restore Linux apt packages (viewer + mold)
       if: runner.os == 'Linux' && inputs.need-apt == 'true'
       id: apt-viewer-cache
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/apt-viewer-debs
         key: apt-viewer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.image_ver }}
@@ -105,7 +104,7 @@ runs:
     - name: Restore Linux mold package
       if: runner.os == 'Linux' && inputs.need-apt != 'true' && inputs.need-mold == 'true'
       id: apt-mold-cache
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/apt-mold-debs
         key: apt-mold-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.image_ver }}
@@ -131,7 +130,7 @@ runs:
           rm -rf "$CACHE_DIR/partial" "$CACHE_DIR/lock"
         fi
 
-    - uses: dtolnay/rust-toolchain@1.89
+    - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
@@ -149,7 +148,7 @@ runs:
 
     - name: Set up MSVC environment (Windows)
       if: runner.os == 'Windows' && inputs.need-msvc == 'true'
-      uses: ilammy/msvc-dev-cmd@v1
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
     - name: Configure CI Cargo profile and fast linker (Linux)
       if: runner.os == 'Linux'
@@ -208,7 +207,7 @@ runs:
     - name: Cache build-time DLSS and Vulkan SDK headers
       if: inputs.need-sdks == 'true'
       id: sdks-cache
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: .sdks
         key: sdks-v2-${{ runner.os }}-${{ hashFiles('scripts/setup_sdks.py') }}
@@ -245,7 +244,7 @@ runs:
 
     - name: Restore Cargo registry cache
       id: restore-reg
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: |
           ~/.cargo/registry/index
@@ -258,22 +257,19 @@ runs:
     - name: Restore Cargo target cache
       if: inputs.restore-target == 'true'
       id: restore-target
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: target
         key: ${{ steps.keys.outputs.target_key }}
         restore-keys: |
           ${{ steps.keys.outputs.target_prefix }}
-          ${{ steps.keys.outputs.target_legacy_prefix }}
 
     - name: Classify target cache match
       id: target-status
       shell: bash
       run: |
-        MATCHED="${{ steps.restore-target.outputs.cache-matched-key }}"
-        PREFIX="${{ steps.keys.outputs.target_prefix }}"
-        if [ -n "$MATCHED" ] && [[ "$MATCHED" == "$PREFIX"* ]]; then
-          echo "matched=$MATCHED" >> "$GITHUB_OUTPUT"
+        if [ "${{ steps.restore-target.outputs.cache-hit }}" = "true" ]; then
+          echo "matched=${{ steps.restore-target.outputs.cache-matched-key }}" >> "$GITHUB_OUTPUT"
         else
           echo "matched=" >> "$GITHUB_OUTPUT"
         fi

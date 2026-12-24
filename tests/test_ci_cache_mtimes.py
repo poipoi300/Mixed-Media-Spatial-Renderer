@@ -111,6 +111,29 @@ class CiCacheMtimesTests(unittest.TestCase):
                 self.assertEqual((repo / "crate_a" / "src").stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
                 self.assertGreater((repo / "crate_b" / "src").stat().st_mtime_ns, ci_cache_mtimes.FIXED_EPOCH_NS)
 
+    def test_populated_target_without_metadata_invalidates_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            target = Path(tmp) / "target"
+            (target / "debug").mkdir(parents=True)
+            stale_bin = target / "debug" / "spatial_viewer"
+            stale_bin.write_bytes(b"stale")
+            stale_mtime = 1_700_000_000 * 1_000_000_000
+            os.utime(stale_bin, ns=(stale_mtime, stale_mtime))
+
+            repo.mkdir()
+            self._git(repo, "init")
+            src = repo / "lib.rs"
+            src.write_text("pub fn f() {}\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+
+            stats = ci_cache_mtimes.prepare(target, repo)
+            self.assertEqual(stats["cold"], 1)
+            self.assertEqual(stats["restored"], 0)
+            self.assertEqual(stats["changed"], 1)
+            self.assertGreater(src.stat().st_mtime_ns, stale_mtime)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,10 +31,10 @@ jobs:
       CARGO_DENY_VERSION: 0.22.3
       CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cache cargo-deny binary
         id: cache-deny
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.local/cargo-deny
           key: cargo-deny-${{ runner.os }}-${{ env.CARGO_DENY_VERSION }}

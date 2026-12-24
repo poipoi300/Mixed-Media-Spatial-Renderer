@@ -1,5 +1,5 @@
 name: Save Rust CI caches
-description: Save Cargo registry and target/ caches on main or cold cache misses only (zero upload overhead on warm PRs).
+description: Save Cargo registry and target/ caches on exact cache misses only (zero upload overhead on warm runs and no per-commit cache growth).
 
 inputs:
   target-cache-key:
@@ -25,7 +25,7 @@ runs:
   steps:
     - name: Save Cargo registry cache
       if: inputs.reg-cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: |
           ~/.cargo/registry/index
@@ -34,7 +34,7 @@ runs:
         key: ${{ inputs.reg-cache-key }}
 
     - name: Prune bulky artifacts and record source mtimes before saving target cache
-      if: inputs.save-target == 'true' && (github.ref == 'refs/heads/main' || inputs.target-cache-matched == '')
+      if: inputs.save-target == 'true' && inputs.target-cache-matched == ''
       shell: bash
       run: |
         EXTRA_PRUNE=""
@@ -53,8 +53,8 @@ runs:
         fi
 
     - name: Save Cargo target cache
-      if: inputs.save-target == 'true' && (github.ref == 'refs/heads/main' || inputs.target-cache-matched == '')
-      uses: actions/cache/save@v4
+      if: inputs.save-target == 'true' && inputs.target-cache-matched == ''
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: target
         key: ${{ inputs.target-cache-key }}

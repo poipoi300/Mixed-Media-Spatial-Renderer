@@ -32,6 +32,7 @@ GLOBAL_FILES = frozenset(
     {
         "Cargo.toml",
         "Cargo.lock",
+        "clippy.toml",
         "deny.toml",
         "rust-toolchain",
         "rust-toolchain.toml",
@@ -50,13 +51,16 @@ GLOBAL_PREFIXES = (".cargo/", ".config/", ".github/actions/", "vendor/")
 # Explicit cross-directory inputs read via include_str!/include_bytes!/CARGO_MANIFEST_DIR.
 IMPLICIT_PREFIX_PACKAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("assets/", ("spatial_viewer_ui",)),
-    ("docs/fixtures/", ("spatial_api",)),
+    ("docs/fixtures/", ("spatial_api", "spatial_pca")),
+    ("sdk/conformance/fixtures/", ("spatial_plugin_protocol",)),
     ("tests/fixtures/", ("spatial_host", "spatial_viewer")),
-    ("plugins/catalog-inspector/", ("spatial_host", "spatial_viewer")),
+    ("plugins/", ("spatial_host",)),
+    ("plugins/catalog-inspector/", ("spatial_host", "spatial_viewer", "spatial_viewer_sandbox")),
     ("plugins/dimensions/", ("spatial_host",)),
     ("plugins/embeddings/", ("spatial_host",)),
+    ("plugins/image-morph/", ("spatial_viewer",)),
     ("plugins/scenery/", ("spatial_viewer_sandbox", "spatial_viewer")),
-    ("plugins/spatial-minimap/", ("spatial_host", "spatial_viewer")),
+    ("plugins/spatial-minimap/", ("spatial_host", "spatial_viewer", "spatial_viewer_sandbox")),
 )
 
 # Integration tests in spatial_host spawn sibling plugin binaries from target/<profile>/.
@@ -236,7 +240,7 @@ def analyze_changes(
             if path.endswith(".rs"):
                 any_workspace_rs = True
 
-        if path.startswith(("scripts/", "tests/")):
+        if path in (".gitignore", "t3.json") or path.startswith(("scripts/", "tests/")):
             run_scripts = True
         if path.startswith("sdk/python/"):
             run_sdk_python = True
@@ -246,12 +250,19 @@ def analyze_changes(
             run_conformance = True
         if path.startswith("sdk/conformance/"):
             run_conformance = True
+            if path.startswith("sdk/conformance/fixtures/"):
+                run_sdk_go = True
+                run_sdk_python = True
 
     affected = transitive_dependents(seed_pkgs, rev_deps)
     if any_workspace_rs and "spatial_test_support" in rev_deps:
         # spatial_test_support audits all crates/ and plugins/ .rs files for script modes,
         # without implying its dependents changed.
         affected.add("spatial_test_support")
+    if "spatial_viewer" in affected and "spatial_viewer_ui" in rev_deps:
+        # spatial_viewer_ui::ui_audit and gallery_stamp inspect crates/spatial_viewer/src
+        # and crates/spatial_viewer/clippy.toml.
+        affected.add("spatial_viewer_ui")
     if affected & PLUGIN_BUILD_CRATES:
         run_plugins = True
     if "spatial_host" in affected:
@@ -304,14 +315,14 @@ def git_changed_files(base: str, head: str, root: Path = ROOT) -> list[str] | No
     if verify_base.returncode != 0:
         return None
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}..{head}"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}..{head}"],
         cwd=root,
         capture_output=True,
         text=True,
     )
     if diff.returncode != 0:
         return None
-    return diff.stdout.splitlines()
+    return [p for p in diff.stdout.split("\0") if p]
 
 
 def package_flags(packages: list[str]) -> str:

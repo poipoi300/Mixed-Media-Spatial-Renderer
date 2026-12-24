@@ -47,7 +47,7 @@ jobs:
       viewer_app_flags: ${{ steps.affected.outputs.viewer_app_flags }}
       need_host_helper_bins: ${{ steps.affected.outputs.need_host_helper_bins }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - id: affected
@@ -68,10 +68,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
         with:
           components: rustfmt
       - name: Pin RUSTUP_TOOLCHAIN to installed 1.89.0 toolchain
@@ -100,7 +100,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -122,14 +122,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
           cache-scope: core-linux
           components: clippy
       - name: Install cargo-nextest (fast parallel test runner)
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@a32e24eb93144056ae425be6a475a88517a381d4 # nextest
       - id: clippy
         name: cargo clippy (core crates)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_build_flags }} --all-targets -- -D warnings
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -194,7 +194,7 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -203,7 +203,7 @@ jobs:
           need-apt: "true"
           need-sdks: ${{ needs.changes.outputs.needs_sdks }}
       - name: Install cargo-nextest (fast parallel test runner)
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@a32e24eb93144056ae425be6a475a88517a381d4 # nextest
       - id: clippy
         if: matrix.shard == 1
         name: cargo clippy (all viewer crates)
@@ -226,7 +226,7 @@ jobs:
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
-          keep-executables: "true"
+          keep-executables: "false"
 
   sandbox-release-linux:
     needs: changes
@@ -234,7 +234,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -255,7 +255,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -263,7 +263,7 @@ jobs:
           components: clippy
           need-msvc: "true"
       - name: Install cargo-nextest (fast parallel test runner)
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@a32e24eb93144056ae425be6a475a88517a381d4 # nextest
       - id: clippy
         name: cargo clippy (core crates, Windows)
         run: cargo clippy --locked --profile test ${{ needs.changes.outputs.core_build_flags }} --all-targets -- -D warnings
@@ -295,7 +295,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -318,7 +318,7 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -327,7 +327,7 @@ jobs:
           need-msvc: "true"
           need-sdks: ${{ needs.changes.outputs.needs_sdks }}
       - name: Install cargo-nextest (fast parallel test runner)
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@a32e24eb93144056ae425be6a475a88517a381d4 # nextest
       - id: clippy
         if: matrix.shard == 1
         name: cargo clippy (all viewer crates, Windows)
@@ -344,7 +344,7 @@ jobs:
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
-          keep-executables: "true"
+          keep-executables: "false"
 
   sandbox-release-windows:
     needs: changes
@@ -352,7 +352,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
@@ -377,8 +377,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
           enable-cache: true
@@ -395,8 +395,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: sdk/go/go.mod
           cache-dependency-path: sdk/go/go.sum
@@ -410,12 +410,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: setup
         uses: ./.github/actions/setup-rust-ci
         with:
-          cache-scope: conformance-linux
-      - uses: actions/setup-go@v5
+          # Reuse the core-linux target and registry caches read-only (spatial_host is
+          # built there) instead of keeping a separate ~515 MB conformance cache.
+          cache-scope: core-linux
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: sdk/go/go.mod
           cache-dependency-path: sdk/go/go.sum
@@ -434,10 +436,3 @@ jobs:
           python3 sdk/conformance/run_conformance.py \
             --host-bin target/debug/spatial_host \
             --rust-target-dir target
-      - uses: ./.github/actions/save-rust-ci
-        with:
-          target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
-          target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
-          reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
-          reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
-          keep-incremental: "false"
