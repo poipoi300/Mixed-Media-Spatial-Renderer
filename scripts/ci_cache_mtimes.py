@@ -51,6 +51,59 @@ def tracked_blobs(root: Path = ROOT) -> dict[str, str]:
     return blobs
 
 
+def _set_windows_dir_mtime(path: Path, mtime_ns: int) -> None:
+    """Restore a directory's mtime on Windows using FILE_FLAG_BACKUP_SEMANTICS."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    FILE_WRITE_ATTRIBUTES = 0x0100
+    FILE_SHARE_READ_WRITE_DELETE = 0x00000007
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    # Windows FILETIME epoch is 1601-01-01 in 100 ns intervals.
+    ticks = (mtime_ns // 100) + 116_444_736_000_000_000
+    ft = FileTime(ticks & 0xFFFFFFFF, (ticks >> 32) & 0xFFFFFFFF)
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.CreateFileW(
+        str(path),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ_WRITE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        return
+    try:
+        kernel32.SetFileTime(handle, None, ctypes.byref(ft), ctypes.byref(ft))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _sync_directory_mtimes(root: Path, file_mtimes: dict[str, int]) -> None:
     """Set tracked subdirectory mtimes to the newest tracked file underneath them.
 
@@ -72,11 +125,16 @@ def _sync_directory_mtimes(root: Path, file_mtimes: dict[str, int]) -> None:
         if not target.is_dir() or target.is_symlink():
             continue
         mtime_ns = dir_mtimes[rel_dir]
-        try:
-            os.utime(target, ns=(mtime_ns, mtime_ns))
-        except OSError:
-            # Windows may reject utime on directories under some C runtimes.
-            pass
+        if sys.platform == "win32":
+            try:
+                _set_windows_dir_mtime(target, mtime_ns)
+            except OSError:
+                pass
+        else:
+            try:
+                os.utime(target, ns=(mtime_ns, mtime_ns))
+            except OSError:
+                pass
 
 
 def prepare(target_dir: Path, root: Path = ROOT) -> dict[str, int]:

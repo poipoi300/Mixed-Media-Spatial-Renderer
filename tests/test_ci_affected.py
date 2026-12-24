@@ -25,8 +25,12 @@ class CiAffectedTests(unittest.TestCase):
         self.assertFalse(result["full"])
         self.assertTrue(result["run_fmt"])
         self.assertTrue(result["run_viewer"])
+        self.assertFalse(result["run_viewer_ui"])
+        self.assertTrue(result["run_viewer_app"])
         self.assertTrue(result["needs_sdks"])
         self.assertEqual(result["viewer_packages"], ["spatial_viewer"])
+        self.assertEqual(result["viewer_ui_packages"], [])
+        self.assertEqual(result["viewer_app_packages"], ["spatial_viewer"])
         self.assertEqual(result["core_packages"], ["spatial_test_support"])
         self.assertFalse(result["run_sandbox_release"])
         self.assertFalse(result["run_plugins"])
@@ -84,6 +88,9 @@ class CiAffectedTests(unittest.TestCase):
     def test_implicit_cross_directory_assets_and_plugins(self) -> None:
         assets = ci_affected.analyze_changes(["assets/icons/menu.svg"], root=ROOT)
         self.assertEqual(assets["viewer_packages"], ["spatial_viewer", "spatial_viewer_ui"])
+        self.assertTrue(assets["run_viewer_ui"])
+        self.assertTrue(assets["run_viewer_app"])
+        self.assertEqual(assets["viewer_ui_packages"], ["spatial_viewer_ui"])
         self.assertTrue(assets["needs_sdks"])
 
         scenery = ci_affected.analyze_changes(["plugins/scenery/viewer/src/lib.rs"], root=ROOT)

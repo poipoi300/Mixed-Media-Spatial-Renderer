@@ -33,10 +33,14 @@ jobs:
       run_conformance: ${{ steps.affected.outputs.run_conformance }}
       run_core: ${{ steps.affected.outputs.run_core }}
       run_viewer: ${{ steps.affected.outputs.run_viewer }}
+      run_viewer_ui: ${{ steps.affected.outputs.run_viewer_ui }}
+      run_viewer_app: ${{ steps.affected.outputs.run_viewer_app }}
       run_sandbox_release: ${{ steps.affected.outputs.run_sandbox_release }}
       needs_sdks: ${{ steps.affected.outputs.needs_sdks }}
       core_flags: ${{ steps.affected.outputs.core_flags }}
       viewer_flags: ${{ steps.affected.outputs.viewer_flags }}
+      viewer_ui_flags: ${{ steps.affected.outputs.viewer_ui_flags }}
+      viewer_app_flags: ${{ steps.affected.outputs.viewer_app_flags }}
       need_host_helper_bins: ${{ steps.affected.outputs.need_host_helper_bins }}
     steps:
       - uses: actions/checkout@v4
@@ -142,9 +146,9 @@ jobs:
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
 
-  rust-viewer-linux:
+  rust-viewer-ui-linux:
     needs: changes
-    if: needs.changes.outputs.run_viewer == 'true'
+    if: needs.changes.outputs.run_viewer_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -155,11 +159,10 @@ jobs:
           cache-scope: viewer-linux
           components: clippy
           need-apt: "true"
-          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
       - id: clippy
-        name: cargo clippy (viewer crates)
-        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
-      - name: cargo test (viewer crates)
+        name: cargo clippy (viewer UI + desktop_windows)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_ui_flags }} --all-targets -- -D warnings
+      - name: cargo test (viewer UI + desktop_windows)
         run: |
           if command -v sudo >/dev/null 2>&1; then
             TMPDIR=/tmp/ci-tmp
@@ -169,9 +172,51 @@ jobs:
               trap 'sudo umount "$TMPDIR" 2>/dev/null || true' EXIT
             fi
           fi
-          cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
+          cargo test --locked ${{ needs.changes.outputs.viewer_ui_flags }} --no-fail-fast
+
+  rust-viewer-linux:
+    needs: changes
+    if: needs.changes.outputs.run_viewer_app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: viewer-linux
+          components: ${{ matrix.shard == 1 && 'clippy' || '' }}
+          need-apt: "true"
+          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
+      - name: Install cargo-nextest (fast parallel test runner)
+        uses: taiki-e/install-action@nextest
+      - id: clippy
+        if: matrix.shard == 1
+        name: cargo clippy (spatial_viewer)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_app_flags }} --all-targets -- -D warnings
+      - name: cargo nextest (spatial_viewer shard ${{ matrix.shard }}/2)
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            TMPDIR=/tmp/ci-tmp
+            sudo mkdir -p "$TMPDIR"
+            if sudo mount -t tmpfs -o size=2G,mode=1777 tmpfs "$TMPDIR"; then
+              export TMPDIR
+              trap 'sudo umount "$TMPDIR" 2>/dev/null || true' EXIT
+            fi
+          fi
+          cargo nextest run --locked ${{ needs.changes.outputs.viewer_app_flags }} --partition hash:${{ matrix.shard }}/2 --no-fail-fast --test-threads 6 --status-level slow --final-status-level slow
+          if [ "${{ matrix.shard }}" = "1" ]; then
+            cargo test --locked ${{ needs.changes.outputs.viewer_app_flags }} --doc --no-fail-fast
+          fi
+      - name: Warm viewer UI test targets before saving shared viewer cache
+        if: matrix.shard == 1 && needs.changes.outputs.run_viewer_ui == 'true' && (github.ref == 'refs/heads/main' || steps.setup.outputs.target-cache-matched == '')
+        run: cargo test --locked ${{ needs.changes.outputs.viewer_ui_flags }} --no-run
       - uses: ./.github/actions/save-rust-ci
-        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
+        if: "matrix.shard == 1 && !cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}
@@ -237,9 +282,9 @@ jobs:
           reg-cache-key: ${{ steps.setup.outputs.reg-cache-key }}
           reg-cache-hit: ${{ steps.setup.outputs.reg-cache-hit }}
 
-  rust-viewer-windows:
+  rust-viewer-ui-windows:
     needs: changes
-    if: needs.changes.outputs.run_viewer == 'true'
+    if: needs.changes.outputs.run_viewer_ui == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -250,17 +295,54 @@ jobs:
           cache-scope: viewer-win
           components: clippy
           need-msvc: "true"
-          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
       - id: clippy
-        name: cargo clippy (viewer crates, Windows)
-        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_flags }} --all-targets -- -D warnings
-      - name: Build tests (viewer crates, Windows)
-        run: cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-run
-      - name: cargo test (viewer crates, Windows, memory-capped)
+        name: cargo clippy (viewer UI + desktop_windows, Windows)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_ui_flags }} --all-targets -- -D warnings
+      - name: Build tests (viewer UI + desktop_windows, Windows)
+        run: cargo test --locked ${{ needs.changes.outputs.viewer_ui_flags }} --no-run
+      - name: cargo test (viewer UI + desktop_windows, Windows, memory-capped)
         timeout-minutes: 20
-        run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.viewer_flags }} --no-fail-fast
+        run: python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.viewer_ui_flags }} --no-fail-fast
+
+  rust-viewer-windows:
+    needs: changes
+    if: needs.changes.outputs.run_viewer_app == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: viewer-win
+          components: ${{ matrix.shard == 1 && 'clippy' || '' }}
+          need-msvc: "true"
+          need-sdks: ${{ needs.changes.outputs.needs_sdks }}
+      - name: Install cargo-nextest (fast parallel test runner)
+        uses: taiki-e/install-action@nextest
+      - id: clippy
+        if: matrix.shard == 1
+        name: cargo clippy (spatial_viewer, Windows)
+        run: cargo clippy --locked --profile test ${{ needs.changes.outputs.viewer_app_flags }} --all-targets -- -D warnings
+      - name: Build tests (spatial_viewer, Windows)
+        run: cargo nextest run --locked ${{ needs.changes.outputs.viewer_app_flags }} --no-run
+      - name: cargo nextest (spatial_viewer shard ${{ matrix.shard }}/2, Windows, memory-capped)
+        timeout-minutes: 20
+        run: |
+          python scripts/ci_memory_cap.py -- cargo nextest run --locked ${{ needs.changes.outputs.viewer_app_flags }} --partition hash:${{ matrix.shard }}/2 --no-fail-fast --status-level slow --final-status-level slow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ("${{ matrix.shard }}" -eq "1") {
+            python scripts/ci_memory_cap.py -- cargo test --locked ${{ needs.changes.outputs.viewer_app_flags }} --doc --no-fail-fast
+          }
+      - name: Warm viewer UI test targets before saving shared viewer cache
+        if: matrix.shard == 1 && needs.changes.outputs.run_viewer_ui == 'true' && (github.ref == 'refs/heads/main' || steps.setup.outputs.target-cache-matched == '')
+        run: cargo test --locked ${{ needs.changes.outputs.viewer_ui_flags }} --no-run
       - uses: ./.github/actions/save-rust-ci
-        if: "!cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
+        if: "matrix.shard == 1 && !cancelled() && (success() || (github.ref != 'refs/heads/main' && steps.setup.outputs.target-cache-matched == '' && steps.clippy.outcome == 'success'))"
         with:
           target-cache-key: ${{ steps.setup.outputs.target-cache-key }}
           target-cache-matched: ${{ steps.setup.outputs.target-cache-matched }}

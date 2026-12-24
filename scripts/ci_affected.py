@@ -19,7 +19,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # Crates that pull Bevy / Linux GUI / platform capture dependencies.
-VIEWER_CRATES = frozenset({"desktop_windows", "spatial_viewer_ui", "spatial_viewer"})
+VIEWER_UI_CRATES = frozenset({"desktop_windows", "spatial_viewer_ui"})
+VIEWER_APP_CRATES = frozenset({"spatial_viewer"})
+VIEWER_CRATES = VIEWER_UI_CRATES | VIEWER_APP_CRATES
 # Crates whose release tests must run whenever they (or their deps) change.
 SANDBOX_RELEASE_CRATES = frozenset({"spatial_viewer_sandbox", "spatial_thread_time"})
 # Crates that drive bundled Wasm plugin packing/rebuilding.
@@ -132,6 +134,8 @@ def analyze_changes(
     all_pkgs = sorted(rev_deps)
     all_core = sorted(p for p in all_pkgs if p not in VIEWER_CRATES)
     all_viewer = sorted(p for p in all_pkgs if p in VIEWER_CRATES)
+    all_viewer_ui = sorted(p for p in all_pkgs if p in VIEWER_UI_CRATES)
+    all_viewer_app = sorted(p for p in all_pkgs if p in VIEWER_APP_CRATES)
 
     def full_result(reason: str) -> dict[str, object]:
         return {
@@ -145,10 +149,14 @@ def analyze_changes(
             "run_conformance": True,
             "run_core": bool(all_core),
             "run_viewer": bool(all_viewer),
+            "run_viewer_ui": bool(all_viewer_ui),
+            "run_viewer_app": bool(all_viewer_app),
             "run_sandbox_release": True,
             "needs_sdks": True,
             "core_packages": all_core,
             "viewer_packages": all_viewer,
+            "viewer_ui_packages": all_viewer_ui,
+            "viewer_app_packages": all_viewer_app,
             "all_packages": all_pkgs,
         }
 
@@ -168,10 +176,14 @@ def analyze_changes(
             "run_conformance": False,
             "run_core": False,
             "run_viewer": False,
+            "run_viewer_ui": False,
+            "run_viewer_app": False,
             "run_sandbox_release": False,
             "needs_sdks": False,
             "core_packages": [],
             "viewer_packages": [],
+            "viewer_ui_packages": [],
+            "viewer_app_packages": [],
             "all_packages": [],
         }
 
@@ -242,8 +254,10 @@ def analyze_changes(
 
     core_packages = sorted(p for p in affected if p not in VIEWER_CRATES)
     viewer_packages = sorted(p for p in affected if p in VIEWER_CRATES)
+    viewer_ui_packages = sorted(p for p in affected if p in VIEWER_UI_CRATES)
+    viewer_app_packages = sorted(p for p in affected if p in VIEWER_APP_CRATES)
     run_sandbox_release = bool(affected & SANDBOX_RELEASE_CRATES)
-    needs_sdks = "spatial_viewer" in viewer_packages
+    needs_sdks = bool(viewer_app_packages)
 
     return {
         "full": False,
@@ -256,10 +270,14 @@ def analyze_changes(
         "run_conformance": run_conformance,
         "run_core": bool(core_packages),
         "run_viewer": bool(viewer_packages),
+        "run_viewer_ui": bool(viewer_ui_packages),
+        "run_viewer_app": bool(viewer_app_packages),
         "run_sandbox_release": run_sandbox_release,
         "needs_sdks": needs_sdks,
         "core_packages": core_packages,
         "viewer_packages": viewer_packages,
+        "viewer_ui_packages": viewer_ui_packages,
+        "viewer_app_packages": viewer_app_packages,
         "all_packages": sorted(affected),
     }
 
@@ -302,12 +320,16 @@ def write_github_outputs(result: dict[str, object], output_path: Path) -> None:
         "run_conformance",
         "run_core",
         "run_viewer",
+        "run_viewer_ui",
+        "run_viewer_app",
         "run_sandbox_release",
         "needs_sdks",
     ):
         lines.append(f"{key}={'true' if result[key] else 'false'}")
     lines.append(f"core_flags={package_flags(result['core_packages'])}")  # type: ignore[arg-type]
     lines.append(f"viewer_flags={package_flags(result['viewer_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"viewer_ui_flags={package_flags(result['viewer_ui_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"viewer_app_flags={package_flags(result['viewer_app_packages'])}")  # type: ignore[arg-type]
     lines.append(f"all_flags={package_flags(result['all_packages'])}")  # type: ignore[arg-type]
     lines.append(
         f"need_host_helper_bins={'true' if 'spatial_host' in result['core_packages'] else 'false'}"  # type: ignore[operator]
