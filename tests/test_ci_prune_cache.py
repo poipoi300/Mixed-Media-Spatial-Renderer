@@ -54,6 +54,26 @@ class CiPruneCacheTests(unittest.TestCase):
             self.assertFalse(inc_big_old.exists())
             self.assertTrue(inc_big_new.exists())
 
+    def test_keep_executables_preserves_test_binaries_while_dropping_debug_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            deps = target / "debug" / "deps"
+            deps.mkdir(parents=True)
+
+            pdb = deps / "foo-123.pdb"
+            dwp = deps / "foo-123.dwp"
+            win_exe = deps / "foo-123.exe"
+            unix_exe = deps / "foo-123"
+            for p in (pdb, dwp, win_exe, unix_exe):
+                p.write_bytes(b"x" * 16)
+            unix_exe.chmod(stat.S_IRWXU)
+
+            ci_prune_cache.prune_target(target, keep_incremental=True, keep_executables=True)
+            self.assertFalse(pdb.exists())
+            self.assertFalse(dwp.exists())
+            self.assertTrue(win_exe.exists())
+            self.assertTrue(unix_exe.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

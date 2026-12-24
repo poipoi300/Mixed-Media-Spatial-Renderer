@@ -40,6 +40,7 @@ GLOBAL_FILES = frozenset(
         "scripts/ci_affected.py",
         "scripts/ci_cache_mtimes.py",
         "scripts/ci_prune_cache.py",
+        "scripts/ci_run_crate_tests.py",
         "scripts/setup_sdks.py",
         "scripts/ci_memory_cap.py",
     }
@@ -154,7 +155,9 @@ def analyze_changes(
             "run_sandbox_release": True,
             "needs_sdks": True,
             "core_packages": all_core,
+            "core_build_packages": all_core,
             "viewer_packages": all_viewer,
+            "viewer_build_packages": all_viewer,
             "viewer_ui_packages": all_viewer_ui,
             "viewer_app_packages": all_viewer_app,
             "all_packages": all_pkgs,
@@ -181,7 +184,9 @@ def analyze_changes(
             "run_sandbox_release": False,
             "needs_sdks": False,
             "core_packages": [],
+            "core_build_packages": [],
             "viewer_packages": [],
+            "viewer_build_packages": [],
             "viewer_ui_packages": [],
             "viewer_app_packages": [],
             "all_packages": [],
@@ -275,7 +280,12 @@ def analyze_changes(
         "run_sandbox_release": run_sandbox_release,
         "needs_sdks": needs_sdks,
         "core_packages": core_packages,
+        # Always unify Cargo feature resolution across the full scope when any
+        # crate in that scope runs so scoped PRs reuse the warm target/ cache
+        # without triggering feature-hash recompilation of shared dependencies.
+        "core_build_packages": all_core if core_packages else [],
         "viewer_packages": viewer_packages,
+        "viewer_build_packages": all_viewer if viewer_packages else [],
         "viewer_ui_packages": viewer_ui_packages,
         "viewer_app_packages": viewer_app_packages,
         "all_packages": sorted(affected),
@@ -308,6 +318,12 @@ def package_flags(packages: list[str]) -> str:
     return " ".join(f"-p {pkg}" for pkg in packages)
 
 
+def nextest_package_filter(packages: list[str]) -> str:
+    if not packages:
+        return "none()"
+    return " | ".join(f"package({pkg})" for pkg in packages)
+
+
 def write_github_outputs(result: dict[str, object], output_path: Path) -> None:
     lines = []
     for key in (
@@ -327,8 +343,12 @@ def write_github_outputs(result: dict[str, object], output_path: Path) -> None:
     ):
         lines.append(f"{key}={'true' if result[key] else 'false'}")
     lines.append(f"core_flags={package_flags(result['core_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"core_build_flags={package_flags(result['core_build_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"core_nextest_filter={nextest_package_filter(result['core_packages'])}")  # type: ignore[arg-type]
     lines.append(f"viewer_flags={package_flags(result['viewer_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"viewer_build_flags={package_flags(result['viewer_build_packages'])}")  # type: ignore[arg-type]
     lines.append(f"viewer_ui_flags={package_flags(result['viewer_ui_packages'])}")  # type: ignore[arg-type]
+    lines.append(f"viewer_ui_packages={' '.join(result['viewer_ui_packages'])}")  # type: ignore[arg-type]
     lines.append(f"viewer_app_flags={package_flags(result['viewer_app_packages'])}")  # type: ignore[arg-type]
     lines.append(f"all_flags={package_flags(result['all_packages'])}")  # type: ignore[arg-type]
     lines.append(

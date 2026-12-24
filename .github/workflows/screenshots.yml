@@ -51,10 +51,16 @@ jobs:
             libudev-dev libwayland-dev libxkbcommon-dev mold
 
       - uses: dtolnay/rust-toolchain@1.89
+      - name: Pin RUSTUP_TOOLCHAIN to installed 1.89.0 toolchain
+        run: |
+          ACTIVE="$(rustup default | awk '{print $1}')"
+          if [ -n "$ACTIVE" ]; then
+            echo "RUSTUP_TOOLCHAIN=$ACTIVE" >> "$GITHUB_ENV"
+          fi
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          enable-cache: true
+          enable-cache: false
 
       - name: Configure fast Linux linker
         run: |
@@ -72,19 +78,27 @@ jobs:
           restore-keys: |
             screenshots-cargo-reg-v1-
 
-      - name: Restore forge screenshots build, fixtures, and embedding index cache
-        id: shots-cache
+      - name: Restore screenshot fixtures and embedding index cache
+        id: shots-assets-cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            ~/.cache/forge-screenshots/project/target
             ~/.cache/forge-screenshots/project/fixtures
             ~/.cache/forge-screenshots/project/index
-          key: screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
+          key: screenshots-assets-v1-${{ hashFiles('project/docs/screenshots/screenshots.toml') }}
           restore-keys: |
-            screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-
+            screenshots-assets-v1-
             screenshots-cpu-v2-
-            screenshots-cpu-v1-
+
+      - name: Restore release Cargo target cache for screenshots
+        id: shots-target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/forge-screenshots/project/target
+          key: screenshots-target-v1-${{ hashFiles('project/Cargo.lock', 'project/Cargo.toml') }}
+          restore-keys: |
+            screenshots-target-v1-
+            screenshots-cpu-v2-
 
       - name: Restore deterministic source mtimes for release build cache
         working-directory: project
@@ -119,20 +133,28 @@ jobs:
             forge screenshots run --repo project --config "$CONFIG" \
             --run-dir "$RUNNER_TEMP" --changed-list "$RUNNER_TEMP/changed-screenshots"
 
-      - name: Record source mtimes before saving screenshots cache
-        if: always() && steps.shots-cache.outputs.cache-hit != 'true'
-        working-directory: project
-        run: python3 scripts/ci_cache_mtimes.py record --target-dir "$HOME/.cache/forge-screenshots/project/target"
-
-      - name: Save forge screenshots build, fixtures, and embedding index cache
-        if: always() && steps.shots-cache.outputs.cache-hit != 'true'
+      - name: Save screenshot fixtures and embedding index cache
+        if: always() && steps.shots-assets-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            ~/.cache/forge-screenshots/project/target
             ~/.cache/forge-screenshots/project/fixtures
             ~/.cache/forge-screenshots/project/index
-          key: screenshots-cpu-v2-${{ hashFiles('project/Cargo.lock', 'project/docs/screenshots/screenshots.toml') }}-${{ github.sha }}
+          key: screenshots-assets-v1-${{ hashFiles('project/docs/screenshots/screenshots.toml') }}
+
+      - name: Prune release target cache and record source mtimes
+        if: always() && steps.shots-target-cache.outputs.cache-hit != 'true'
+        working-directory: project
+        run: |
+          python3 scripts/ci_prune_cache.py --target-dir "$HOME/.cache/forge-screenshots/project/target" --no-incremental --keep-executables
+          python3 scripts/ci_cache_mtimes.py record --target-dir "$HOME/.cache/forge-screenshots/project/target"
+
+      - name: Save release Cargo target cache for screenshots
+        if: always() && steps.shots-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/forge-screenshots/project/target
+          key: screenshots-target-v1-${{ hashFiles('project/Cargo.lock', 'project/Cargo.toml') }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() || github.event_name == 'workflow_dispatch'

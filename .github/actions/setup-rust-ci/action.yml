@@ -36,8 +36,8 @@ inputs:
 
 outputs:
   target-cache-matched:
-    description: Matched target cache key (empty on cold cache).
-    value: ${{ steps.restore-target.outputs.cache-matched-key }}
+    description: Matched current-version target cache key (empty on cold cache or legacy fallback).
+    value: ${{ steps.target-status.outputs.matched }}
   target-cache-key:
     description: Exact target cache key to save if warming/updating cache.
     value: ${{ steps.keys.outputs.target_key }}
@@ -55,8 +55,9 @@ runs:
       id: keys
       shell: bash
       run: |
-        echo "target_key=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
-        echo "target_prefix=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
+        echo "target_key=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+        echo "target_prefix=target-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
+        echo "target_legacy_prefix=target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-" >> "$GITHUB_OUTPUT"
         echo "reg_key=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}" >> "$GITHUB_OUTPUT"
         echo "reg_prefix=cargo-reg-v2-${{ inputs.cache-scope }}-${{ runner.os }}-" >> "$GITHUB_OUTPUT"
         echo "image_ver=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
@@ -134,6 +135,17 @@ runs:
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+
+    - name: Pin RUSTUP_TOOLCHAIN to installed 1.89.0 toolchain
+      shell: bash
+      run: |
+        # dtolnay/rust-toolchain@1.89 installs 1.89.0 as default, while rust-toolchain.toml
+        # specifies channel = "1.89" + all components/targets. Pinning RUSTUP_TOOLCHAIN
+        # prevents rustup from downloading a second copy of 1.89 on the first cargo call.
+        ACTIVE="$(rustup default | awk '{print $1}')"
+        if [ -n "$ACTIVE" ]; then
+          echo "RUSTUP_TOOLCHAIN=$ACTIVE" >> "$GITHUB_ENV"
+        fi
 
     - name: Set up MSVC environment (Windows)
       if: runner.os == 'Windows' && inputs.need-msvc == 'true'
@@ -252,6 +264,19 @@ runs:
         key: ${{ steps.keys.outputs.target_key }}
         restore-keys: |
           ${{ steps.keys.outputs.target_prefix }}
+          ${{ steps.keys.outputs.target_legacy_prefix }}
+
+    - name: Classify target cache match
+      id: target-status
+      shell: bash
+      run: |
+        MATCHED="${{ steps.restore-target.outputs.cache-matched-key }}"
+        PREFIX="${{ steps.keys.outputs.target_prefix }}"
+        if [ -n "$MATCHED" ] && [[ "$MATCHED" == "$PREFIX"* ]]; then
+          echo "matched=$MATCHED" >> "$GITHUB_OUTPUT"
+        else
+          echo "matched=" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Restore deterministic source mtimes for Cargo cache
       if: inputs.restore-target == 'true'

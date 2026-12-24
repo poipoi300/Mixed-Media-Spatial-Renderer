@@ -16,6 +16,9 @@ inputs:
   keep-incremental:
     required: false
     default: "true"
+  keep-executables:
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -36,7 +39,10 @@ runs:
       run: |
         EXTRA_PRUNE=""
         if [ "${{ inputs.keep-incremental }}" != "true" ]; then
-          EXTRA_PRUNE="--no-incremental"
+          EXTRA_PRUNE="$EXTRA_PRUNE --no-incremental"
+        fi
+        if [ "${{ inputs.keep-executables }}" = "true" ]; then
+          EXTRA_PRUNE="$EXTRA_PRUNE --keep-executables"
         fi
         if [ "${{ runner.os }}" = "Windows" ]; then
           python scripts/ci_prune_cache.py --target-dir target $EXTRA_PRUNE

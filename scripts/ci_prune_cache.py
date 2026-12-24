@@ -29,7 +29,8 @@ KEEP_INCREMENTAL_PREFIXES = (
     "spatial_viewer_ui-",
     "spatial_host-",
 )
-DROP_DEPS_SUFFIXES = (".pdb", ".dwp", ".dwo", ".exe")
+DROP_DEBUG_SUFFIXES = (".pdb", ".dwp", ".dwo")
+DROP_EXE_SUFFIXES = (".exe",)
 
 
 def dir_size(path: Path) -> int:
@@ -53,7 +54,12 @@ def is_unix_executable_without_ext(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
 
 
-def prune_target(target_dir: Path, *, keep_incremental: bool = True) -> dict[str, float]:
+def prune_target(
+    target_dir: Path,
+    *,
+    keep_incremental: bool = True,
+    keep_executables: bool = False,
+) -> dict[str, float]:
     if not target_dir.is_dir():
         return {"before_mb": 0.0, "after_mb": 0.0, "removed_files": 0}
 
@@ -74,7 +80,14 @@ def prune_target(target_dir: Path, *, keep_incremental: bool = True) -> dict[str
             for entry in deps.iterdir():
                 if not entry.is_file():
                     continue
-                if entry.suffix in DROP_DEPS_SUFFIXES or is_unix_executable_without_ext(entry):
+                drop = entry.suffix in DROP_DEBUG_SUFFIXES or (
+                    not keep_executables
+                    and (
+                        entry.suffix in DROP_EXE_SUFFIXES
+                        or is_unix_executable_without_ext(entry)
+                    )
+                )
+                if drop:
                     try:
                         entry.unlink()
                         removed += 1
@@ -116,8 +129,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target-dir", type=Path, default=Path("target"))
     parser.add_argument("--no-incremental", action="store_true")
+    parser.add_argument("--keep-executables", action="store_true")
     args = parser.parse_args()
-    stats = prune_target(args.target_dir, keep_incremental=not args.no_incremental)
+    stats = prune_target(
+        args.target_dir,
+        keep_incremental=not args.no_incremental,
+        keep_executables=args.keep_executables,
+    )
     print(f"[ci-prune-cache] {stats}")
     return 0
 

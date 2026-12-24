@@ -29,9 +29,18 @@ class CiAffectedTests(unittest.TestCase):
         self.assertTrue(result["run_viewer_app"])
         self.assertTrue(result["needs_sdks"])
         self.assertEqual(result["viewer_packages"], ["spatial_viewer"])
+        self.assertEqual(
+            result["viewer_build_packages"],
+            ["desktop_windows", "spatial_viewer", "spatial_viewer_ui"],
+        )
         self.assertEqual(result["viewer_ui_packages"], [])
         self.assertEqual(result["viewer_app_packages"], ["spatial_viewer"])
         self.assertEqual(result["core_packages"], ["spatial_test_support"])
+        self.assertIn("spatial_host", result["core_build_packages"])
+        self.assertEqual(
+            ci_affected.nextest_package_filter(result["core_packages"]),
+            "package(spatial_test_support)",
+        )
         self.assertFalse(result["run_sandbox_release"])
         self.assertFalse(result["run_plugins"])
         self.assertFalse(result["run_conformance"])
@@ -98,6 +107,21 @@ class CiAffectedTests(unittest.TestCase):
         self.assertTrue(scenery["run_sandbox_release"])
         self.assertIn("spatial_viewer_sandbox", scenery["core_packages"])
         self.assertIn("spatial_viewer", scenery["viewer_packages"])
+
+    def test_viewer_ui_always_implies_viewer_app_for_shared_clippy(self) -> None:
+        """rust-viewer-ui-* relies on rust-viewer-* shard 1 to run unified clippy."""
+        dir_to_pkg, _ = ci_affected.load_workspace_graph(ROOT)
+        for member_dir in dir_to_pkg:
+            result = ci_affected.analyze_changes([f"{member_dir}/src/lib.rs"], root=ROOT)
+            if result["run_viewer_ui"]:
+                self.assertTrue(
+                    result["run_viewer_app"],
+                    f"{member_dir} triggered run_viewer_ui without run_viewer_app",
+                )
+                self.assertEqual(
+                    result["viewer_build_packages"],
+                    sorted(ci_affected.VIEWER_CRATES),
+                )
 
     def test_all_cross_directory_includes_are_covered(self) -> None:
         """Guard against new include_str!/include_bytes! paths escaping IMPLICIT_PREFIX_PACKAGES."""
