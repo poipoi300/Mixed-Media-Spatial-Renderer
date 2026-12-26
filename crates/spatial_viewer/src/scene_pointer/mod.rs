@@ -15,7 +15,11 @@
 //! 7. Empty space.
 //!
 //! The gizmos have no menu of their own and cover what they belong to, so a
-//! right-click goes to what is behind them.
+//! right-click is told as one on what is behind them. (The Discover panel only
+//! takes one where it has the pointer itself.)
+//!
+//! Each frame tells at most one press or release. When more happen in a slow
+//! frame, the next ones tell the others, each with its own time and place.
 //!
 //! Systems that act on the pointer only read the result: who is hovered, who
 //! was pressed, what the wheel turned over, who was right-clicked. None casts
@@ -40,6 +44,7 @@
 
 mod look;
 mod offers;
+mod press;
 #[cfg(test)]
 mod tests;
 
@@ -50,24 +55,22 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{
-    Action, ContextMenuRootMarker, ControlInput, PauseMenuState, RenderResolutionSettings,
-    UiInputCapture, UiInputCaptureSystems, UiPointerInput, WorldRightClick,
+    ContextMenuRootMarker, PauseMenuState, RenderResolutionSettings, UiInputCapture,
+    UiInputCaptureSystems, WorldRightClick,
 };
 
 use crate::discover_world::DiscoverGalleryBillboard;
 use crate::folders::FolderKey;
 use crate::live_windows::LivePassthrough;
-use crate::video_controls::ray_plane_hit;
 use crate::{cursor_to_render_target_position, FlyCamera};
 
 pub(crate) use look::{manage_right_drag_cursor, view_center, RightDragCursorState};
 pub(crate) use offers::{nearest_picture_hit, BillboardHit};
+use press::{Aim, Edge, Press, PressEdges, PressInput, PressPhase, PressedBy};
 
 /// Raw mouse motion (device pixels) a press must gather before it is a drag;
 /// below this it is a click.
 pub(crate) const DRAG_MOTION_THRESHOLD: f32 = 4.0;
-/// A motionless press held at least this long is a hold rather than a click.
-const CLICK_HOLD_SECONDS: f32 = 0.35;
 
 /// Takes the pointer from the scene as soon as a fullscreen modal is open. The
 /// key or button that opens one is read after this frame's pointer is
@@ -339,35 +342,16 @@ impl PointerOffers {
     }
 }
 
-/// A press being held, and who has it.
-#[derive(Clone, Debug)]
-struct Press {
-    owner: PointerOwner,
-    /// It was the action that selects, rather than another use of the left
-    /// button by the interface.
-    selects: bool,
-    began_at: f32,
-    held_for: f32,
-    travelled: f32,
-    phase: PressPhase,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PressPhase {
-    Began,
-    Held,
-    Ended,
-}
-
 /// Who has the pointer over the scene this frame, and what it did.
 #[derive(Resource, Default)]
 pub(crate) struct ScenePointer {
-    cursor: Option<Vec2>,
-    render_position: Option<Vec2>,
-    ray: Option<Ray3d>,
-    view_ray: Option<Vec3>,
+    /// Where the pointer is for whoever has it.
+    aim: Aim,
+    /// Where the window's cursor is, or the crosshair.
+    free: Aim,
     owner: PointerOwner,
     press: Option<Press>,
+    edges: PressEdges,
     right_clicked: Option<PointerOwner>,
     /// This frame's wheel events, in notches, upward positive.
     wheel: Vec<f32>,
@@ -375,42 +359,46 @@ pub(crate) struct ScenePointer {
 
 impl ScenePointer {
     /// Nothing in the scene has it, or did anything with it, this frame. A
-    /// press still held is over.
+    /// press still held ends, as no click.
     fn take_away(&mut self) {
         self.owner = PointerOwner::Nobody;
-        self.press = None;
         self.right_clicked = None;
         self.wheel.clear();
+        self.edges = PressEdges::default();
+        if let Some(press) = &mut self.press {
+            press.phase = PressPhase::Ended;
+            press.clicks = false;
+        }
     }
 
     /// The pointer on the view, in logical window pixels: the crosshair
     /// while the user looks around, and the system's pointer while the view
     /// lets it through to a live window.
     pub(crate) fn cursor(&self) -> Option<Vec2> {
-        self.cursor
+        self.aim.cursor
     }
 
     /// The same in pixels of the scene's render target.
     pub(crate) fn render_position(&self) -> Option<Vec2> {
-        self.render_position
+        self.aim.render_position
     }
 
     /// The pointer's ray through the scene as last drawn: origin and
     /// direction.
     pub(crate) fn ray(&self) -> Option<(Vec3, Vec3)> {
-        self.ray.map(|ray| (ray.origin, *ray.direction))
+        self.aim.ray.map(|ray| (ray.origin, *ray.direction))
     }
 
     /// The direction of the pointer's ray in the view's own frame, which is
     /// the same whatever the pose of the camera.
     pub(crate) fn view_ray(&self) -> Option<Vec3> {
-        self.view_ray
+        self.aim.view_ray
     }
 
     /// The pointer's ray from where the camera is now, for placing things
     /// without trailing a moving view.
     pub(crate) fn ray_from(&self, camera: &Transform) -> Option<(Vec3, Vec3)> {
-        Some((camera.translation, camera.rotation * self.view_ray?))
+        Some((camera.translation, camera.rotation * self.view_ray()?))
     }
 
     pub(crate) fn owner(&self) -> &PointerOwner {
@@ -431,7 +419,7 @@ impl ScenePointer {
     pub(crate) fn pressed(&self) -> Option<&PointerOwner> {
         self.press
             .as_ref()
-            .filter(|press| press.phase == PressPhase::Began && press.selects)
+            .filter(|press| press.phase == PressPhase::Began && press.by == PressedBy::Select)
             .map(|press| &press.owner)
     }
 
@@ -458,11 +446,7 @@ impl ScenePointer {
 
     /// A press ended this frame as a click: quick and motionless.
     pub(crate) fn clicked(&self) -> bool {
-        self.press.as_ref().is_some_and(|press| {
-            press.phase == PressPhase::Ended
-                && press.travelled < DRAG_MOTION_THRESHOLD
-                && press.held_for < CLICK_HOLD_SECONDS
-        })
+        self.ended() && self.press.as_ref().is_some_and(|press| press.clicks)
     }
 
     /// Who was right-clicked this frame: a right press released before it
@@ -503,20 +487,18 @@ impl ScenePointer {
 impl ScenePointer {
     /// Holds a press on `target`, begun before this frame.
     pub(crate) fn hold_for_test(&mut self, target: PointerTarget, dragging: bool) {
-        self.press = Some(Press {
-            owner: PointerOwner::Target(PointerHit {
-                target,
-                region: Region::Handle,
-                distance: 1.0,
-                point: Vec3::ZERO,
-                local: Vec2::ZERO,
-            }),
-            selects: true,
-            began_at: 0.0,
-            held_for: 0.0,
-            travelled: if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 },
-            phase: PressPhase::Held,
+        let owner = PointerOwner::Target(PointerHit {
+            target,
+            region: Region::Handle,
+            distance: 1.0,
+            point: Vec3::ZERO,
+            local: Vec2::ZERO,
         });
+        let mut press = Press::beginning(owner, Aim::default());
+        press.phase = PressPhase::Held;
+        self.press = Some(press);
+        let travelled = if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 };
+        self.edges.hold_for_test(travelled);
     }
 }
 
@@ -604,97 +586,98 @@ fn aim_scene_pointer(
     capture: Option<Res<UiInputCapture>>,
     interface: DrawnInterface,
     open_menus: OpenMenus,
-    input: ControlInput,
-    ui_pointer: UiPointerInput,
+    input: PressInput,
+    surfaces: Query<&GlobalTransform>,
     mut pointer: ResMut<ScenePointer>,
     mut offers: ResMut<PointerOffers>,
 ) {
     let pointer = &mut *pointer;
-    pointer.cursor = None;
-    pointer.render_position = None;
-    pointer.ray = None;
-    pointer.view_ray = None;
+    pointer.free = Aim::default();
+    pointer.owner = PointerOwner::Nobody;
+    pointer
+        .press
+        .take_if(|press| press.phase == PressPhase::Ended);
     offers.cursor = None;
     offers.ray = None;
     offers.offered.clear();
     offers.claim = None;
     offers.menu_on = None;
-    pointer.owner = PointerOwner::Nobody;
-    if let (Ok((window, options)), Ok((camera, drawn_from))) =
+    let (Ok((window, options)), Ok((camera, drawn_from))) =
         (view.window.single(), view.camera.single())
-    {
-        // The crosshair is at the center also on compositors (Wayland) where
-        // the window cannot put the cursor there itself.
-        pointer.cursor = if view.right_drag.look_dragging() {
-            Some(view_center(window))
-        } else {
-            host_cursor_position(window, options, view.passthrough.as_deref())
-        };
-        let size = window.resolution.physical_size();
-        let size = view
-            .render_resolution
-            .as_deref()
-            .map_or(size, |resolution| resolution.target_size(size));
-        pointer.render_position = pointer
-            .cursor
-            .and_then(|cursor| cursor_to_render_target_position(window, cursor, size));
-        let through = |pose: &GlobalTransform| {
-            camera
-                .viewport_to_world(pose, pointer.render_position?)
-                .ok()
-        };
-        pointer.ray = through(drawn_from);
-        pointer.view_ray = through(&GlobalTransform::IDENTITY).map(|ray| *ray.direction);
+    else {
+        return;
+    };
+    let size = window.resolution.physical_size();
+    let size = view
+        .render_resolution
+        .as_deref()
+        .map_or(size, |resolution| resolution.target_size(size));
+    let aim_at = |cursor: Vec2| {
+        let render_position = cursor_to_render_target_position(window, cursor, size);
+        let through = |pose| camera.viewport_to_world(pose, render_position?).ok();
+        Aim {
+            cursor: Some(cursor),
+            render_position,
+            ray: through(drawn_from),
+            view_ray: through(&GlobalTransform::IDENTITY).map(|ray| *ray.direction),
+        }
+    };
+    let host_cursor = host_cursor_position(window, options, view.passthrough.as_deref());
+    // The crosshair is at the center also on compositors (Wayland) where the
+    // window cannot put the cursor there itself.
+    let cursor = if view.right_drag.look_dragging() {
+        Some(view_center(window))
+    } else {
+        host_cursor
+    };
+    pointer.free = cursor.map_or_else(Aim::default, aim_at);
+    // One that has ended already, and only waits to be told so, is not
+    // followed any more.
+    if let Some(press) = pointer.press.as_mut().filter(|_| pointer.edges.is_told()) {
+        let looking = view.right_drag.cursor_locked_or_restoring();
+        press.follow(pointer.free, looking, &surfaces);
+    }
 
-        let capture = capture.as_deref();
-        if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture) {
-            // The modal has everything, the press still held included.
-            pointer.take_away();
-            return;
-        }
-        let menu_open = capture.is_some_and(|capture| capture.context_menu_open);
-        offers.menu_on = menu_open.then(|| open_menus.all_on()).flatten();
-        // The interface finds what is under the pointer from the window's
-        // pointer events, which stop while the view lets the pointer through.
-        let passed_through = options.is_some_and(|options| !options.hit_test);
-        let over_interface = capture
-            .is_some_and(|capture| capture.pointer_over_ui || capture.pointer_over_plugin_surface)
-            || passed_through
-                && pointer
-                    .cursor
-                    .is_some_and(|cursor| interface.is_at(cursor * window.scale_factor()));
-        if over_interface || menu_open && offers.menu_on.is_none() {
-            pointer.owner = PointerOwner::Interface;
-            return;
-        }
-        if pointer.ray.is_none() {
-            return;
-        }
-        pointer.owner = PointerOwner::Space;
-        // Whoever holds a press keeps the pointer, so nothing is hit-tested
-        // until it ends.
-        let pressing_again =
-            input.just_pressed(Action::Select) || ui_pointer.primary_just_pressed();
-        if pressing_again || !pointer.holds() {
-            offers.cursor = pointer.cursor;
-            offers.ray = pointer.ray;
-        }
+    let capture = capture.as_deref();
+    if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture) {
+        pointer.take_away();
+        return;
+    }
+    let menu_open = capture.is_some_and(|capture| capture.context_menu_open);
+    offers.menu_on = menu_open.then(|| open_menus.all_on()).flatten();
+    // The interface finds what is under the pointer from the window's
+    // pointer events, which stop while the view lets the pointer through.
+    let passed_through = options.is_some_and(|options| !options.hit_test);
+    let over_interface = capture
+        .is_some_and(|capture| capture.pointer_over_ui || capture.pointer_over_plugin_surface)
+        || passed_through
+            && cursor.is_some_and(|cursor| interface.is_at(cursor * window.scale_factor()));
+    if over_interface || menu_open && offers.menu_on.is_none() {
+        pointer.owner = PointerOwner::Interface;
+        return;
+    }
+    if pointer.free.ray.is_none() {
+        return;
+    }
+    pointer.owner = PointerOwner::Space;
+    // Whoever holds a press keeps the pointer, so nothing is hit-tested until
+    // the next one.
+    if !pointer.holds() || input.pressed_now() {
+        offers.cursor = pointer.free.cursor;
+        offers.ray = pointer.free.ray;
     }
 }
 
-/// Picks who has the pointer, and follows its press.
+/// Picks who has the pointer, and tells the next press or release.
 fn resolve_scene_pointer(
     time: Option<Res<Time<Real>>>,
-    input: ControlInput,
-    ui_pointer: UiPointerInput,
+    input: PressInput,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
     mut right_clicks: MessageReader<WorldRightClick>,
     offers: Res<PointerOffers>,
     pause_menu: Option<Res<PauseMenuState>>,
     capture: Option<Res<UiInputCapture>>,
-    right_drag: Res<RightDragCursorState>,
-    surfaces: Query<&GlobalTransform, With<PointerSurface>>,
     mut pointer: ResMut<ScenePointer>,
 ) {
     let pointer = &mut *pointer;
@@ -734,51 +717,26 @@ fn resolve_scene_pointer(
         None => owner_among(&place, |_| true),
     };
 
-    let selects = input.just_pressed(Action::Select);
-    if selects || ui_pointer.primary_just_pressed() {
-        pointer.press = Some(Press {
-            owner: hovered.clone(),
-            selects,
-            began_at: now,
-            held_for: 0.0,
-            travelled: 0.0,
-            phase: PressPhase::Began,
-        });
-    } else if let Some(mut press) = pointer
+    let begin = Press::beginning(hovered.clone(), pointer.free);
+    // One that is still to be told is where the pointer is.
+    let held = pointer
         .press
-        .take()
-        .filter(|press| press.phase != PressPhase::Ended)
-    {
-        press.held_for = now - press.began_at;
-        if input.pressed(Action::Select) || ui_pointer.primary_pressed() {
-            press.travelled += travelled;
-            press.phase = PressPhase::Held;
-        } else {
+        .as_ref()
+        .filter(|_| pointer.edges.is_told())
+        .map_or(begin.aim, |press| press.aim);
+    pointer.edges.read(&input, now, travelled, held, &begin);
+    match (pointer.edges.pop(), &mut pointer.press) {
+        (Some(Edge::Begin(press)), _) => pointer.press = Some(press),
+        (Some(Edge::End { aim, clicks }), Some(press)) => {
             press.phase = PressPhase::Ended;
+            press.aim = aim;
+            press.clicks = clicks;
         }
-        pointer.press = Some(press);
-    }
-
-    // A look-drag takes the cursor, so what is held stays where it was held.
-    let ray = pointer
-        .ray()
-        .filter(|_| !right_drag.cursor_locked_or_restoring());
-    if let (Some((origin, direction)), Some(press)) = (ray, &mut pointer.press) {
-        if let PointerOwner::Target(hit) = &mut press.owner {
-            let pose = match hit.target {
-                PointerTarget::Surface(surface) if press.phase != PressPhase::Began => {
-                    surfaces.get(surface).ok()
-                }
-                _ => None,
-            };
-            if let Some((pose, local)) =
-                pose.and_then(|pose| Some((pose, ray_plane_hit(origin, direction, pose)?)))
-            {
-                hit.local = local;
-                hit.point = pose.transform_point(local.extend(0.0));
-                hit.distance = hit.point.distance(origin);
-            }
+        (None, Some(press)) => {
+            press.phase = PressPhase::Held;
+            press.travelled = pointer.edges.travelled();
         }
+        (_, None) => {}
     }
 
     if right_clicked {
@@ -793,9 +751,9 @@ fn resolve_scene_pointer(
             (None, _) => owner_among(&place, |layer| layer == PointerLayer::Scene),
         });
     }
-    pointer.owner = match &pointer.press {
-        Some(press) => press.owner.clone(),
-        None => hovered,
+    (pointer.owner, pointer.aim) = match &pointer.press {
+        Some(press) => (press.owner.clone(), press.aim),
+        None => (hovered, pointer.free),
     };
 }
 

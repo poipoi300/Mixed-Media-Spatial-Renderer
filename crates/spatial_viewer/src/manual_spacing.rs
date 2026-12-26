@@ -2948,6 +2948,9 @@ mod tests {
         {
             use bevy::camera::RenderTargetInfo;
 
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
             crate::test_fixtures::spawn_primary_window(
                 app.world_mut(),
                 UVec2::new(800, 600),

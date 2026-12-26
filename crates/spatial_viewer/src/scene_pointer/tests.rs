@@ -4,6 +4,8 @@ use bevy::ecs::schedule::ExecutorKind;
 use bevy::input::mouse::MouseScrollUnit;
 
 use super::*;
+use spatial_viewer_ui::Action;
+
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::folders::FolderScene;
@@ -15,6 +17,8 @@ use crate::test_fixtures::{
 };
 use crate::viewer_plugins::scene_3d::{offer_plugin_primitives, PluginScene3dState};
 use crate::{ExplorerScene, BILLBOARD_WORLD_SIZE};
+
+mod press_tests;
 
 const NEAR: f32 = 6.0;
 const FAR: f32 = 14.0;
@@ -277,6 +281,11 @@ impl View {
         }
     }
 
+    fn point_at(&mut self, cursor: Vec2) {
+        self.cursor = cursor;
+        set_primary_cursor(self.app.world_mut(), Some(cursor));
+    }
+
     fn move_mouse(&mut self, pixels: f32) {
         self.app.world_mut().write_message(MouseMotion {
             delta: Vec2::new(pixels, 0.0),
@@ -477,8 +486,9 @@ fn nothing_has_the_pointer_under_a_fullscreen_modal() {
     scroll(view.app.world_mut(), 1.0);
     let pointer = view.frame();
     assert_eq!(*pointer.owner(), PointerOwner::Nobody);
-    assert!(!pointer.holds() && !pointer.ended());
+    assert!(pointer.ended() && !pointer.clicked());
     assert_eq!(pointer.wheel(), 0.0);
+    assert!(!view.frame().ended(), "it ends once");
     view.capture(|capture| capture.menu_open = false);
     let pointer = view.frame();
     assert!(!pointer.holds(), "a press begun before the modal is over");
@@ -630,6 +640,8 @@ fn a_click_is_quick_and_motionless() {
         (1, 0.0, true),
         (1, 3.0, true),
         (1, 4.0, false),
+        // A flick, let go of in the frame of its motion.
+        (0, 40.0, false),
         (30, 0.0, false),
     ] {
         let mut view = View::over(&[]);
@@ -645,13 +657,6 @@ fn a_click_is_quick_and_motionless() {
         assert_eq!(pointer.clicked(), clicked, "{frames} frames, {pixels} px");
         assert!(!view.frame().clicked());
     }
-    // Both within one frame, as on a slow one.
-    let mut view = View::over(&[]);
-    let picture = view.place(Kind::LoadedPicture, NEAR);
-    view.button(Action::Select, true);
-    view.button(Action::Select, false);
-    assert_eq!(view.frame().pressed().and_then(spot), Some(picture));
-    assert!(view.frame().clicked());
 }
 
 #[test]
