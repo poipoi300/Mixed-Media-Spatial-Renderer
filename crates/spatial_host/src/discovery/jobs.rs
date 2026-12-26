@@ -128,7 +128,7 @@ impl Discovery {
             let task_id = format!("discovery:{}", self.supervisor.id());
             let permit = self
                 .scheduler
-                .try_permit(ctx.session, &task_id, "Discover images", Lane::Source, 0)
+                .try_permit(ctx.session, &task_id, "Discover", Lane::Source, 0)
                 .context("Discovery is busy")?;
             let crawl = Arc::new(Crawl::new(
                 task_id,
