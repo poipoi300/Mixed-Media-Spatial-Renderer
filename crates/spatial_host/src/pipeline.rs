@@ -7416,7 +7416,7 @@ mod tests {
     use spatial_plugin_protocol::FacetValue;
 
     fn drain_probe(pipeline: &mut Pipeline) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         pipeline.poll_probe();
         while pipeline.image_probes.is_busy()
             || !pipeline.probe_pending.is_empty()
@@ -8312,7 +8312,7 @@ label = "Example"
         assert!(Arc::ptr_eq(&scene, &second.cached_scene().unwrap()));
         let now = Instant::now();
         second.start_scan();
-        let deadline = now + Duration::from_secs(2);
+        let deadline = now + spatial_test_support::HANG_LIMIT;
         while second.scan.is_some() {
             second.poll_scan(Instant::now());
             assert!(Instant::now() < deadline);

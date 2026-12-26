@@ -464,10 +464,11 @@ mod tests {
 
         // The next start gets all of the grown time, and succeeding resets it.
         let packets = writer(&mut actor, 4);
+        let before = Instant::now();
         actor.configure(ID);
         let configure = request(packets.try_recv().unwrap());
         let call = &actor.active(ID).unwrap().in_flight[&configure.id.as_u64().unwrap()];
-        assert!(call.deadline >= Instant::now() + Duration::from_secs(79));
+        assert!(call.deadline >= before + Duration::from_secs(80));
         actor.rpc(
             ID,
             RpcMessage::Response(RpcResponse::ok(configure.id, Value::Null)),

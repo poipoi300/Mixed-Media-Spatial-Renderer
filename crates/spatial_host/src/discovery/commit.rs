@@ -1189,10 +1189,18 @@ mod tests {
         let held = service.commit_any(&request("r", &[], &ids), never).unwrap();
         let token = held.undo_token.unwrap();
         let mut index = service.review_index.lock().unwrap();
-        index.commits.get_mut("r").unwrap().server_deadline_ms = Some(now_ms() + 150);
+        let expire_at = now_ms() + 150;
+        index.commits.get_mut("r").unwrap().server_deadline_ms = Some(expire_at);
+        let (entering_tx, entering_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let undo = scope.spawn(|| service.undo_token(&token).unwrap());
-            std::thread::sleep(Duration::from_millis(400));
+            let undo = scope.spawn(|| {
+                entering_tx.send(()).unwrap();
+                service.undo_token(&token).unwrap()
+            });
+            spatial_test_support::wait::recv_within(&entering_rx, "undo thread started");
+            while now_ms() <= expire_at {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             drop(index);
             assert!(undo.join().unwrap().expired);
         });
@@ -1342,7 +1350,7 @@ mod tests {
             .is_err());
         break_sync(&commits, false);
         assert!(service.held().is_some());
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while files_exist(&service, &ids[0]) {
             assert!(
                 Instant::now() < deadline,
@@ -1359,10 +1367,10 @@ mod tests {
         service.commit_any(&request("r", &[], &ids), never).unwrap();
         {
             let mut index = service.review_index.lock().unwrap();
-            index.commits.get_mut("r").unwrap().server_deadline_ms = Some(now_ms() + 300);
+            index.commits.get_mut("r").unwrap().server_deadline_ms = Some(now_ms() + 20);
         }
         service.watch_hold();
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + spatial_test_support::HANG_LIMIT;
         while files_exist(&service, &ids[0]) {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(20));

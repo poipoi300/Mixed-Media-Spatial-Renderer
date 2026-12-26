@@ -2712,13 +2712,17 @@ mod tests {
                     identity,
                     Box::new(move || {
                         publishing.send(()).unwrap();
-                        blocked.recv_timeout(COMMAND_TIMEOUT).unwrap();
+                        blocked
+                            .recv_timeout(spatial_test_support::HANG_LIMIT)
+                            .unwrap();
                         std::fs::write(destination, b"image")?;
                         Ok(())
                     }),
                 )
             });
-            entered.recv_timeout(COMMAND_TIMEOUT).unwrap();
+            entered
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
+                .unwrap();
             assert!(sessions.manager.shutting_down.try_write().is_err());
             let stop = scope.spawn(|| sessions.shutdown());
             resume.send(()).unwrap();

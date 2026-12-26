@@ -6561,7 +6561,7 @@ mod tests {
         );
         probe.set_active_interest(true);
         probe.request_refresh();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while backend.calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
