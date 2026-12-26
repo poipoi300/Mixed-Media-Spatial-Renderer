@@ -30,8 +30,8 @@ use bevy::ui::{RelativeCursorPosition, UiGlobalTransform, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 
 use spatial_api::{
-    ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget, LocalActionKind,
-    PanelLayoutHint, TextCommitMode, WidgetAccent,
+    nearest_step, ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget,
+    LocalActionKind, PanelLayoutHint, TextCommitMode, WidgetAccent,
 };
 
 use crate::choice_control::{
@@ -1010,7 +1010,26 @@ impl ControlPanelState {
             .collect()
     }
 
-    /// Ends typing into one of `control_ids`, returning the text it has yet
+    /// The value the text being typed into `control_id` stands for. A slider's
+    /// is the nearest one it can hold, and nothing where that is no number.
+    fn typed_value(&self, control_id: &str) -> Option<ControlValue> {
+        let text = self.text_edit.text();
+        let Some(ControlWidget::Slider {
+            minimum,
+            maximum,
+            step,
+            ..
+        }) = self.panel.find(control_id)
+        else {
+            return Some(ControlValue::Text(text.to_owned()));
+        };
+        let typed: f64 = text.trim().parse().ok()?;
+        typed
+            .is_finite()
+            .then(|| ControlValue::Number(nearest_step(typed, *minimum, *maximum, *step)))
+    }
+
+    /// Ends typing into one of `control_ids`, returning the value it has yet
     /// to commit.
     fn take_typed_text(&mut self, control_ids: &[&str]) -> Option<(String, ControlValue)> {
         let control_id = self
@@ -1019,7 +1038,8 @@ impl ControlPanelState {
             .to_owned();
         let typed = self
             .has_uncommitted_text()
-            .then(|| ControlValue::Text(self.text_edit.text().to_owned()));
+            .then(|| self.typed_value(&control_id))
+            .flatten();
         self.clear_focus();
         typed.map(|value| (control_id, value))
     }
@@ -1204,6 +1224,7 @@ impl ControlPanelState {
             {
                 *commit_mode
             }
+            Some(ControlWidget::Slider { .. }) => TextCommitMode::Blur,
             _ => TextCommitMode::Enter,
         }
     }
@@ -1308,8 +1329,9 @@ impl ControlPanelState {
             return;
         };
         let action = self.text_commit_action(&control_id);
-        let value = ControlValue::Text(self.text_edit.text().to_owned());
+        let value = self.typed_value(&control_id);
         self.clear_focus();
+        let Some(value) = value else { return };
         self.set_value(&control_id, value);
         if action.is_some() {
             self.submit(action);
@@ -1328,7 +1350,9 @@ impl ControlPanelState {
             return;
         };
         self.text_last_committed = self.text_edit.text().to_owned();
-        let value = ControlValue::Text(self.text_edit.text().to_owned());
+        let Some(value) = self.typed_value(&control_id) else {
+            return;
+        };
         if self.values.get(&control_id) == Some(&value) {
             return;
         }
@@ -3269,6 +3293,44 @@ mod tests {
             submit.values.get("columns"),
             Some(&ControlValue::Number(512.0))
         );
+    }
+
+    /// A drag along Columns passes over most of its values; typing reaches
+    /// every one, and nothing the slider cannot hold.
+    #[test]
+    fn a_typed_slider_value_is_one_the_slider_can_hold() {
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1, "widgets": [
+            {"kind": "slider", "id": "columns", "label": "Columns", "value": 12.0,
+             "minimum": 1.0, "maximum": 512.0, "step": 1.0, "scale": "log",
+             "editable": true, "submits": true},
+        ]}))
+        .expect("panel parses");
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        for (typed, columns) in [
+            ("298", Some(298.0)),
+            (" 7.6 ", Some(8.0)),
+            ("9000", Some(512.0)),
+            ("-4", Some(1.0)),
+            ("many", None),
+            ("", None),
+            ("inf", None),
+        ] {
+            let before = state.value("columns").cloned();
+            state.focus_text("columns");
+            state
+                .text_edit
+                .reset_preserving_initial(typed, CONTROL_TEXT_MAX_CHARS, false);
+            // Clicking elsewhere keeps the value, as Enter does.
+            state.blur_text();
+            assert!(!state.input_focused(), "{typed:?} left the field");
+            let submitted = state
+                .take_pending_submit()
+                .and_then(|submit| submit.values.get("columns").cloned());
+            let expected = columns.map(ControlValue::Number);
+            assert_eq!(submitted, expected, "typed {typed:?}");
+            assert_eq!(state.value("columns").cloned(), expected.or(before));
+        }
     }
 
     #[test]
@@ -5671,6 +5733,42 @@ mod tests {
             transform.translation + content.min,
             transform.translation + content.max,
         )
+    }
+
+    /// Only an editable slider's value is a box to type in, wide enough for
+    /// the largest value of any slider here.
+    #[test]
+    fn an_editable_slider_shows_its_value_in_a_box_that_fits_it() {
+        let slider = |id: &str, editable: bool| {
+            serde_json::json!({"kind": "slider", "id": id, "label": "Top items",
+                "value": 100_000.0, "minimum": 1.0, "maximum": 100_000.0, "step": 1.0,
+                "scale": "log", "editable": editable})
+        };
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1,
+            "widgets": [slider("typed", true), slider("dragged", false)]}))
+        .expect("panel parses");
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), panel);
+        let world = app.world_mut();
+        let boxes: Vec<_> = world
+            .query::<(Entity, &ControlWidgetButton)>()
+            .iter(world)
+            .filter(|(_, button)| button.action == ControlAction::FocusText)
+            .map(|(entity, button)| (entity, button.control_id.clone()))
+            .collect();
+        let [(well, id)] = boxes.as_slice() else {
+            panic!("one box: {boxes:?}");
+        };
+        assert_eq!(id, "typed");
+        let value = world
+            .query::<(Entity, &ControlWidgetText, &Text)>()
+            .iter(world)
+            .find(|(_, text, _)| text.control_id == "typed" && text.role == ControlTextRole::Value)
+            .map(|(entity, _, text)| (entity, text.0.clone()))
+            .expect("the value is shown");
+        assert_eq!(value.1, "100000");
+        let (well, text) = (node_rect(world, *well), node_rect(world, value.0));
+        assert!(text.width() > 0.0 && text.width() <= well.width());
+        assert!(text.min.x >= well.min.x - 0.5 && text.max.x <= well.max.x + 0.5);
     }
 
     #[test]

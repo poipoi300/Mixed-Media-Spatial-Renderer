@@ -179,13 +179,20 @@ impl SliderScale {
             (Self::Log, Some(pivot)) => (fraction * (span / pivot).ln_1p()).exp_m1() * pivot,
             _ => fraction * span,
         };
-        let along = if step > 0.0 {
-            (along / step).round() * step
-        } else {
-            along
-        };
-        (minimum + along).clamp(minimum, maximum)
+        nearest_step(minimum + along, minimum, maximum, step)
     }
+}
+
+/// The value a slider can hold nearest to `value`: within its range, and on a
+/// multiple of `step` from the minimum when there is a step.
+pub fn nearest_step(value: f64, minimum: f64, maximum: f64, step: f64) -> f64 {
+    let along = value - minimum;
+    let along = if step > 0.0 {
+        (along / step).round() * step
+    } else {
+        along
+    };
+    (minimum + along).min(maximum).max(minimum)
 }
 
 /// Shell layout density hint for a [`ControlPanel`].
@@ -569,6 +576,7 @@ pub enum ControlWidget {
         submits: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
+        /// Its value can be typed too, for one no drag lands on.
         #[serde(default, skip_serializing_if = "is_false")]
         editable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -320,7 +320,7 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
                 let id = filter_value_id(channel);
                 controls.push(json!({
                     "kind": "slider", "id": id, "label": label, "minimum": min, "maximum": max,
-                    "step": step, "scale": scale, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
+                    "step": step, "scale": scale, "editable": true, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
                     "submits": true, "persist": "view"
                 }));
             }
