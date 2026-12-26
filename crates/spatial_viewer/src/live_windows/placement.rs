@@ -176,16 +176,12 @@ pub(super) fn list_and_place_picked_windows(
     mut row: ResMut<LiveRow>,
 ) {
     if picker.take_start_session_request() {
-        match start_embedded_session() {
-            Ok(info) => {
-                picker.set_session_state(true, format_session_status(Some(&info)));
-            }
-            Err(error) => {
-                picker.set_status(StatusLine::error(format!(
-                    "Could not start viewer session: {error}"
-                )));
-            }
-        }
+        let started = start_embedded_session();
+        picker.show_session_start(
+            started
+                .map(|info| format_session_status(Some(&info)))
+                .map_err(|error| error.to_string()),
+        );
     }
 
     if let Some((command, placement)) = picker.take_launch_request() {

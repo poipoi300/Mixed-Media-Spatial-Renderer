@@ -72,6 +72,15 @@ impl WindowPicker {
         self.session_status = status.into();
     }
 
+    /// How starting the session went: the line that describes it, or an error.
+    pub fn show_session_start(&mut self, started: Result<String, String>) {
+        let status = started.map_or_else(
+            |error| StatusLine::error(format!("Could not start viewer session: {error}")),
+            StatusLine::from,
+        );
+        self.set_session_state(true, status);
+    }
+
     /// The screen opened or asked for a fresh list.
     pub fn take_list_request(&mut self) -> bool {
         std::mem::take(&mut self.list_requested)
@@ -492,6 +501,17 @@ mod tests {
     fn long_titles_are_cut_on_characters_with_an_ellipsis() {
         assert_eq!(truncated("short", 10), "short");
         assert_eq!(truncated("ünïcödé title", 6), "ünïcö…");
+    }
+
+    #[test]
+    fn a_session_that_starts_after_all_takes_the_error_away() {
+        let mut picker = WindowPicker::default();
+        picker.show(Vec::new(), "No windows");
+        picker.show_session_start(Err("no display".to_owned()));
+        assert!(picker.session_status.is_error);
+        picker.show_session_start(Ok("Viewer session: wayland-2".to_owned()));
+        assert_eq!(picker.session_status, "Viewer session: wayland-2".into());
+        assert_eq!(picker.status, "No windows".into());
     }
 
     #[test]
