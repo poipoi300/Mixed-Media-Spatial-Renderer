@@ -145,6 +145,7 @@ struct TapSpan {
 }
 
 struct FilterTable {
+    src_len: u32,
     spans: Vec<TapSpan>,
     weights: Vec<f32>,
     max_span_len: usize,
@@ -216,6 +217,7 @@ fn build_filter_table(src_len: u32, dst_len: u32) -> FilterTable {
     }
 
     FilterTable {
+        src_len,
         spans,
         weights,
         max_span_len,
@@ -266,15 +268,20 @@ where
     F: FnMut(u32, &mut [[f32; 4]]) -> Result<(), E>,
 {
     let mut err: Option<E> = None;
-    downsample_rows_linear_antiring_dyn(src_w, src_h, dst_w, dst_h, out, &mut |sy, buf| {
-        match read_row(sy, buf) {
+    let (horiz, vert) = filters(src_w, src_h, dst_w, dst_h, out.len());
+    render_band(
+        &horiz,
+        &vert,
+        0,
+        out,
+        &mut |sy, buf| match read_row(sy, buf) {
             Ok(()) => true,
             Err(e) => {
                 err = Some(e);
                 false
             }
-        }
-    });
+        },
+    );
     match err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -412,16 +419,13 @@ fn encode_pixel(encoder: &SrgbEncoder, pixel: Pixel) -> [u8; 4] {
     ]
 }
 
-/// Non-generic core of the separable 2-pass Lanczos3 resampler so callers do
-/// not monomorphize the pixel loops into unoptimized test binaries.
-fn downsample_rows_linear_antiring_dyn(
+fn filters(
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    out: &mut [u8],
-    read_row: &mut dyn FnMut(u32, &mut [[f32; 4]]) -> bool,
-) {
+    out_len: usize,
+) -> (FilterTable, FilterTable) {
     let src_w = src_w.max(1);
     let src_h = src_h.max(1);
     let dst_w = dst_w.max(1);
@@ -429,27 +433,42 @@ fn downsample_rows_linear_antiring_dyn(
     let dst_w_usize = dst_w as usize;
     let expected_out = dst_w_usize.saturating_mul(dst_h as usize).saturating_mul(4);
     assert_eq!(
-        out.len(),
-        expected_out,
+        out_len, expected_out,
         "destination RGBA buffer size mismatch: {} != {}",
-        out.len(),
-        expected_out
+        out_len, expected_out
     );
 
     let horiz = build_filter_table(src_w, dst_w);
     let vert = build_filter_table(src_h, dst_h);
 
+    (horiz, vert)
+}
+
+/// Bands share the full image's coefficients. Only the rolling buffers are
+/// private. Start at the first contributing source row, including overlap
+/// with the preceding band, so a band boundary never acts as an image edge.
+fn render_band(
+    horiz: &FilterTable,
+    vert: &FilterTable,
+    first: usize,
+    out: &mut [u8],
+    read_row: &mut dyn FnMut(u32, &mut [Pixel]) -> bool,
+) {
+    let dst_w_usize = horiz.spans.len();
     let ring_len = vert.max_span_len + 1;
     let mut ring = vec![[0.0f32; 4]; ring_len * dst_w_usize];
-    let mut src_row = vec![[0.0f32; 4]; src_w as usize];
+    let mut src_row = vec![[0.0f32; 4]; horiz.src_len as usize];
     let mut acc = vec![[0.0f32; 4]; dst_w_usize];
     let mut lo = vec![[f32::INFINITY; 4]; dst_w_usize];
     let mut hi = vec![[f32::NEG_INFINITY; 4]; dst_w_usize];
 
     let encoder = SrgbEncoder::shared();
-    let mut loaded_until = 0u32;
+    let mut loaded_until = vert.spans[first].start;
 
-    for (dy, v_span) in vert.spans.iter().enumerate() {
+    for (v_span, out_row) in vert.spans[first..]
+        .iter()
+        .zip(out.chunks_exact_mut(dst_w_usize * 4))
+    {
         let last_needed = v_span.start + v_span.len - 1;
         while loaded_until <= last_needed {
             if !read_row(loaded_until, &mut src_row) {
@@ -461,9 +480,8 @@ fn downsample_rows_linear_antiring_dyn(
             loaded_until += 1;
         }
 
-        let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
         let v_weights = vert.weights_for(v_span);
-        if src_h as usize == 2 * dst_h as usize && v_span.len == 14 {
+        if vert.src_len as usize == 2 * vert.spans.len() && v_span.len == 14 {
             let weights = v_weights[1..13].try_into().unwrap();
             let rows: [_; 12] = std::array::from_fn(|i| {
                 let slot = (v_span.start as usize + 1 + i) % ring_len;
@@ -596,6 +614,23 @@ pub fn downsample_rgba8_linear_antiring_into(
     dst_h: u32,
     out: &mut [u8],
 ) {
+    downsample_rgba8_linear_antiring_parallel_into(src, src_w, src_h, dst_w, dst_h, out, 1);
+}
+
+/// Like [`downsample_rgba8_linear_antiring_into`], using at most `threads`
+/// threads including the caller. Zero and one run entirely on the caller.
+/// Use this for individual frames when spare cores are available. Each
+/// worker needs at most [`resample_ring_scratch_bytes`] of rolling scratch.
+/// The filter tables and caller-provided source and output are shared.
+pub fn downsample_rgba8_linear_antiring_parallel_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut [u8],
+    threads: usize,
+) {
     let expected = (src_w as usize)
         .saturating_mul(src_h as usize)
         .saturating_mul(4);
@@ -612,17 +647,37 @@ pub fn downsample_rgba8_linear_antiring_into(
     }
     let lut = srgb_u8_to_linear_lut();
     let stride = src_w as usize * 4;
-    downsample_rows_linear_antiring_into(src_w, src_h, dst_w, dst_h, out, |sy, buf| {
-        let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
-        for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
-            let a = f32::from(px[3]) * (1.0 / 255.0);
-            *dst_px = [
-                lut[px[0] as usize] * a,
-                lut[px[1] as usize] * a,
-                lut[px[2] as usize] * a,
-                a,
-            ];
+    let (horiz, vert) = filters(src_w, src_h, dst_w, dst_h, out.len());
+    let render = |first: usize, band: &mut [u8]| {
+        render_band(&horiz, &vert, first, band, &mut |sy, buf| {
+            let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
+            for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                let a = f32::from(px[3]) * (1.0 / 255.0);
+                *dst_px = [
+                    lut[px[0] as usize] * a,
+                    lut[px[1] as usize] * a,
+                    lut[px[2] as usize] * a,
+                    a,
+                ];
+            }
+            true
+        });
+    };
+    // Avoid spending more work on overlapping taps than on short bands.
+    let height = vert.spans.len();
+    let workers = threads.min(height / 16);
+    if workers <= 1 {
+        return render(0, out);
+    }
+    let rows = height.div_ceil(workers);
+    let bytes = rows * horiz.spans.len() * 4;
+    std::thread::scope(|scope| {
+        let (first, rest) = out.split_at_mut(bytes);
+        for (i, band) in rest.chunks_mut(bytes).enumerate() {
+            let render = &render;
+            scope.spawn(move || render((i + 1) * rows, band));
         }
+        render(0, first);
     });
 }
 
