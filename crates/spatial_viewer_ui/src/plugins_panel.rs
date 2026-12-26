@@ -34,9 +34,8 @@ use crate::kit::{
     SwitchSize, TipWhenCut,
 };
 use crate::menu_style::{
-    chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
-    spawn_small_key_content, KeyRow, MenuInk, MenuScrollBody, MenuText, SMALL_KEY_HEIGHT,
-    WELL_ROW_HEIGHT,
+    chevron, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, spawn_small_key_content,
+    KeyRow, MenuInk, MenuScrollBody, MenuText, WELL_ROW_HEIGHT,
 };
 use crate::pause_window::spawn_page;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -2958,9 +2957,7 @@ fn spawn_plugin_key(parent: &mut ChildSpawnerCommands, button: impl Bundle, labe
         HudKey::raised(),
         Node {
             min_width: Val::Px(88.0),
-            height: Val::Px(SMALL_KEY_HEIGHT),
-            padding: UiRect::horizontal(Val::Px(10.0)),
-            ..key_node()
+            ..KeySize::Row.node()
         },
         button,
         Text::new(label),
