@@ -374,7 +374,6 @@ undo or redo.
 - **Navigation** sets the base speed with a slider, which follows the mouse
   wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
   bearings.
-- **Developer** includes the [catalog benchmark](docs/benchmarking.md).
 
 Click a face of the axis gizmo to snap the camera to that axis. Click the
 same face again to look from the opposite direction.

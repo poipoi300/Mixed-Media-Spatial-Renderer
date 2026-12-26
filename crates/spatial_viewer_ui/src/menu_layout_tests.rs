@@ -6348,7 +6348,6 @@ mod discover_layout_tests {
 
         let mut app = discover_in(true);
         app.insert_resource(crate::NavigationSettings::new(10.0, 10.0))
-            .init_resource::<crate::DebugSettings>()
             .init_resource::<crate::PerformanceMetrics>()
             .init_resource::<PluginUiSurfaces>();
         app.world_mut()
@@ -6376,9 +6375,6 @@ mod discover_layout_tests {
                 .resource_mut::<crate::NavigationSettings>()
                 .speed_pill_expanded = true;
             world
-                .resource_mut::<crate::DebugSettings>()
-                .debug_pill_expanded = true;
-            world
                 .resource_mut::<crate::PerformanceMetrics>()
                 .metrics_pill_expanded = true;
             world
@@ -6391,7 +6387,6 @@ mod discover_layout_tests {
                 world
                     .resource::<crate::NavigationSettings>()
                     .speed_pill_expanded,
-                world.resource::<crate::DebugSettings>().debug_pill_expanded,
                 world
                     .resource::<crate::PerformanceMetrics>()
                     .metrics_pill_expanded,
@@ -6403,24 +6398,23 @@ mod discover_layout_tests {
         };
         expand(&mut app);
         settle(&mut app);
-        assert_eq!(expanded(&app), [true; 4], "closed Discover leaves drawers");
+        assert_eq!(expanded(&app), [true; 3], "closed Discover leaves drawers");
         for _ in 0..2 {
             app.world_mut()
                 .resource_mut::<PauseMenuState>()
                 .open_discovery();
             settle(&mut app);
-            assert_eq!(expanded(&app), [false; 4]);
+            assert_eq!(expanded(&app), [false; 3]);
             // Opened again by hand, they stay open while Discover is.
             expand(&mut app);
             settle(&mut app);
-            assert_eq!(expanded(&app), [true; 4]);
+            assert_eq!(expanded(&app), [true; 3]);
         }
 
         let written = |app: &App| {
             let world = app.world();
             [
                 world.get_resource_change_ticks::<crate::NavigationSettings>(),
-                world.get_resource_change_ticks::<crate::DebugSettings>(),
                 world.get_resource_change_ticks::<crate::PerformanceMetrics>(),
                 world.get_resource_change_ticks::<PluginUiSurfaces>(),
             ]

@@ -18,8 +18,8 @@ use crate::kit::{switch, KeySize, SwitchSize};
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
-    ControlPanelState, DebugSettings, FolderControls, NavigationSettings, PauseMenuState,
-    PerformanceMetrics, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    ControlPanelState, FolderControls, NavigationSettings, PauseMenuState, PerformanceMetrics,
+    SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -147,7 +147,6 @@ pub(crate) struct CapIcon;
 pub(crate) enum ExpandArrowTarget {
     ControlPanel,
     Navigation,
-    Debug,
     BillboardCounters,
     ControlGroup(String),
 }
@@ -352,7 +351,6 @@ pub(crate) fn style_ink(
 fn sync_expand_arrows(
     control_panel: Option<Res<ControlPanelState>>,
     navigation: Option<Res<NavigationSettings>>,
-    debug: Option<Res<DebugSettings>>,
     billboards: Option<Res<BillboardControls>>,
     added: Query<(), Added<ExpandArrowTarget>>,
     mut initialized: Local<bool>,
@@ -360,7 +358,6 @@ fn sync_expand_arrows(
 ) {
     let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
         || navigation.as_ref().is_some_and(|r| r.is_changed())
-        || debug.as_ref().is_some_and(|r| r.is_changed())
         || billboards.as_ref().is_some_and(|r| r.is_changed());
     if *initialized && !any_changed && added.is_empty() {
         return;
@@ -375,9 +372,6 @@ fn sync_expand_arrows(
             ExpandArrowTarget::Navigation => navigation
                 .as_deref()
                 .is_some_and(|settings| settings.speed_pill_expanded),
-            ExpandArrowTarget::Debug => debug
-                .as_deref()
-                .is_some_and(|settings| settings.debug_pill_expanded),
             ExpandArrowTarget::BillboardCounters => billboards
                 .as_deref()
                 .is_some_and(|controls| controls.counters_open),
@@ -1394,10 +1388,6 @@ mod tests {
             .init_resource::<crate::BillboardFacingSettings>()
             .init_resource::<crate::BenchmarkControls>()
             .insert_resource(crate::BillboardControls::new(512, 0))
-            .insert_resource(crate::DebugSettings {
-                debug_pill_expanded: true,
-                ..default()
-            })
             .insert_resource(SessionHudState {
                 status: Some("Session active. Updating catalog.".to_owned()),
                 ..default()
@@ -1426,7 +1416,6 @@ mod tests {
                     crate::update_billboard_panels,
                     crate::update_folder_panels,
                     crate::update_search_panels,
-                    crate::update_debug_panels,
                     crate::update_billboard_text,
                     crate::update_folder_text,
                     crate::update_search_text,

@@ -509,7 +509,6 @@ fn collapse_right_drawers(
     pause: Res<PauseMenuState>,
     mut answered: Local<u32>,
     navigation: Option<ResMut<crate::NavigationSettings>>,
-    debug: Option<ResMut<crate::DebugSettings>>,
     metrics: Option<ResMut<crate::PerformanceMetrics>>,
     plugins: Option<ResMut<crate::plugin_surfaces::PluginUiSurfaces>>,
 ) {
@@ -519,9 +518,6 @@ fn collapse_right_drawers(
     *answered = pause.discover_requests;
     if let Some(mut navigation) = navigation.filter(|it| it.speed_pill_expanded) {
         navigation.speed_pill_expanded = false;
-    }
-    if let Some(mut debug) = debug.filter(|it| it.debug_pill_expanded) {
-        debug.debug_pill_expanded = false;
     }
     if let Some(mut metrics) = metrics.filter(|it| it.metrics_pill_expanded) {
         metrics.metrics_pill_expanded = false;

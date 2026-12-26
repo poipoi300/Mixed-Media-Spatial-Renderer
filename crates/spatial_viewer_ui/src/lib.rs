@@ -494,7 +494,6 @@ impl BillboardCacheChurn {
 
 #[derive(Resource, Default)]
 pub struct DebugSettings {
-    pub debug_pill_expanded: bool,
     /// Colors the gaps between neighboring items by how far apart they were
     /// before grid snapping.
     pub show_distance_indicator: bool,
@@ -1062,7 +1061,6 @@ pub enum ViewerUiButton {
     SelectSearchMatches,
     PrevSearchMatch,
     NextSearchMatch,
-    ToggleDebugPill,
     ToggleDistanceIndicator,
     StartBenchmark,
     CycleBenchmarkDuration,
@@ -1220,8 +1218,6 @@ pub enum ViewerUiText {
     SearchSummary,
     SearchQuery,
     SearchResults,
-    DebugSummary,
-    DistanceIndicatorMark,
     BenchmarkStatus,
     BenchmarkDetails,
     PerformanceSummary,
@@ -1337,8 +1333,7 @@ pub enum ViewerUiPanel {
     SearchPill,
     SearchExpanded,
     EditPill,
-    DebugPill,
-    DebugExpanded,
+    DistanceLegend,
     PerformancePill,
     PerformanceExpanded,
     PauseOverlay,
@@ -1919,12 +1914,6 @@ impl BillboardControls {
     }
 }
 
-impl DebugSettings {
-    fn toggle_pill(&mut self) {
-        self.debug_pill_expanded = !self.debug_pill_expanded;
-    }
-}
-
 impl Default for PerformanceMetrics {
     fn default() -> Self {
         Self {
@@ -2402,7 +2391,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                         .with_children(|menus| {
                             spawn_performance_pill(menus);
                             spawn_speed_pill(menus);
-                            spawn_debug_pill(menus);
+                            distance_legend::spawn(menus);
                             plugin_surfaces::spawn_plugin_right_column_host(menus);
                         });
                     hud_frame::spawn_panel_scroll_bar::<HudRightColumn>(
@@ -2645,6 +2634,8 @@ pub fn handle_billboard_buttons(
 pub fn handle_debug_buttons(
     mut debug_settings: ResMut<DebugSettings>,
     mut benchmark: ResMut<BenchmarkControls>,
+    mut pause_menu: ResMut<PauseMenuState>,
+    mut notices: ResMut<ViewerNotices>,
     interaction_query: ButtonInteractionQuery,
 ) {
     for (interaction, button) in &interaction_query {
@@ -2652,7 +2643,6 @@ pub fn handle_debug_buttons(
             continue;
         }
         match button {
-            ViewerUiButton::ToggleDebugPill => debug_settings.toggle_pill(),
             ViewerUiButton::ToggleDistanceIndicator => {
                 debug_settings.show_distance_indicator = !debug_settings.show_distance_indicator;
             }
@@ -2661,6 +2651,12 @@ pub fn handle_debug_buttons(
             // measurement would make the result unattributable.
             ViewerUiButton::StartBenchmark if benchmark.phase != BenchmarkPhase::Recording => {
                 benchmark.request_start();
+                // It measures flying, which an open menu would hold still.
+                pause_menu.resume();
+                notices.post(format!(
+                    "Recording a {} s benchmark. Fly through the catalog.",
+                    benchmark.duration_seconds()
+                ));
             }
             ViewerUiButton::CycleBenchmarkDuration
                 if benchmark.phase != BenchmarkPhase::Recording =>
@@ -2669,6 +2665,26 @@ pub fn handle_debug_buttons(
             }
             _ => {}
         }
+    }
+}
+
+/// Says that a benchmark started from the menu is done, since the page that
+/// shows its results is closed while it runs.
+pub fn announce_benchmark(
+    benchmark: Res<BenchmarkControls>,
+    pause_menu: Res<PauseMenuState>,
+    mut was_recording: Local<bool>,
+    mut notices: ResMut<ViewerNotices>,
+) {
+    let finished = *was_recording && benchmark.phase == BenchmarkPhase::Complete;
+    *was_recording = benchmark.phase == BenchmarkPhase::Recording;
+    if finished && !(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental) {
+        // The summary's first line has the frame rate; the page has the rest.
+        let summary = benchmark.status_line();
+        let frames = summary.lines().next().unwrap_or_default();
+        notices.post(format!(
+            "Benchmark done: {frames}. Details are under Menu, Experimental."
+        ));
     }
 }
 
@@ -3159,37 +3175,21 @@ pub fn update_billboard_text(
 
 pub fn update_debug_text(
     benchmark: Res<BenchmarkControls>,
-    debug_settings: Option<Res<DebugSettings>>,
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
-    mut was_expanded: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
-    let expanded = debug_settings
-        .as_deref()
-        .is_none_or(|settings| settings.debug_pill_expanded);
-    let expanded_edge = expanded != *was_expanded;
-    if *initialized && !benchmark.is_changed() && !expanded_edge && added.is_empty() {
+    if *initialized && !benchmark.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
-    *was_expanded = expanded;
 
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
-            ViewerUiText::DebugSummary => {
-                let summary = match benchmark.phase {
-                    BenchmarkPhase::Recording => {
-                        format!("Bench {:>3.0}%", benchmark.progress * 100.0)
-                    }
-                    _ => String::new(),
-                };
-                set_text_if_neq(&mut text, summary);
-            }
-            ViewerUiText::BenchmarkStatus if expanded => {
+            ViewerUiText::BenchmarkStatus => {
                 set_text_if_neq(&mut text, benchmark.status_line());
             }
-            ViewerUiText::BenchmarkDetails if expanded => {
+            ViewerUiText::BenchmarkDetails => {
                 set_text_if_neq(&mut text, benchmark.detail_lines());
             }
             _ => {}
@@ -3504,39 +3504,6 @@ pub fn update_billboard_panels(
     }
 }
 
-pub fn update_debug_panels(
-    debug_settings: Res<DebugSettings>,
-    added: Query<(), Added<ViewerUiPanel>>,
-    mut initialized: Local<bool>,
-    mut panel_query: UiPanelQuery,
-) {
-    if *initialized && !debug_settings.is_changed() && added.is_empty() {
-        return;
-    }
-    *initialized = true;
-
-    for (mut node, panel) in &mut panel_query {
-        match panel {
-            ViewerUiPanel::DebugPill => {
-                let width = if debug_settings.debug_pill_expanded {
-                    Val::Px(300.0)
-                } else {
-                    Val::Px(164.0)
-                };
-                set_field(&mut node, |node| &mut node.width, width);
-            }
-            ViewerUiPanel::DebugExpanded => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(debug_settings.debug_pill_expanded),
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
 pub fn update_performance_panels(
     performance: Res<PerformanceMetrics>,
     added: Query<(), Added<ViewerUiPanel>>,
@@ -3813,15 +3780,15 @@ pub fn update_debug_button_colors(
     added: AddedDebugButtonsQuery,
     mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
-    mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
+    mut toggles: Query<(&ViewerUiButton, &mut HudToggle)>,
 ) {
     if *initialized && !debug_settings.is_changed() && !benchmark.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
 
-    for (mark, toggle) in &mut toggles {
-        if matches!(mark, ViewerUiText::DistanceIndicatorMark) {
+    for (button, toggle) in &mut toggles {
+        if matches!(button, ViewerUiButton::ToggleDistanceIndicator) {
             toggle
                 .map_unchanged(|toggle| &mut toggle.on)
                 .set_if_neq(debug_settings.show_distance_indicator);
@@ -4735,52 +4702,6 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
-
-    parent
-        .spawn(pill_node(164.0, ViewerUiPanel::DebugPill))
-        .with_children(|pill| {
-            spawn_pill_button(
-                pill,
-                ViewerUiButton::ToggleDebugPill,
-                ViewerUiText::DebugSummary,
-                13.0,
-            );
-            pill.spawn(expanded_panel(ViewerUiPanel::DebugExpanded))
-                .with_children(|expanded| {
-                    expanded.spawn(kit::section_label("Catalog benchmark"));
-                    spawn_hud_key_row(
-                        expanded,
-                        &[
-                            (ViewerUiButton::StartBenchmark, "Run"),
-                            (ViewerUiButton::CycleBenchmarkDuration, "Duration"),
-                        ],
-                    );
-                    spawn_hud_text(
-                        expanded,
-                        ViewerUiText::BenchmarkStatus,
-                        TextRole::Label,
-                        LabelInk::Primary,
-                    );
-                    spawn_hud_text(
-                        expanded,
-                        ViewerUiText::BenchmarkDetails,
-                        TextRole::Mono,
-                        LabelInk::Secondary,
-                    );
-                    expanded.spawn(kit::section_label("Overlays"));
-                    spawn_hud_toggle(
-                        expanded,
-                        ViewerUiButton::ToggleDistanceIndicator,
-                        ViewerUiText::DistanceIndicatorMark,
-                        "Distance fill",
-                    );
-                    distance_legend::spawn(expanded);
-                });
-        });
-}
-
 fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
     use hud_chrome::spawn_hud_text;
 
@@ -4919,7 +4840,6 @@ pub(crate) fn spawn_pill_button(
     }
     let heading = match action {
         ViewerUiButton::ToggleNavigationPill => Some(("Navigation", ExpandArrowTarget::Navigation)),
-        ViewerUiButton::ToggleDebugPill => Some(("Developer", ExpandArrowTarget::Debug)),
         _ => None,
     };
     if let Some((heading, arrow_target)) = heading {
@@ -4948,15 +4868,6 @@ pub(crate) fn spawn_pill_button(
                     spawn_expand_arrow(left, arrow_target);
                     left.spawn(kit::section_label(heading));
                 });
-                if matches!(action, ViewerUiButton::ToggleDebugPill) {
-                    row.spawn((
-                        Text::default(),
-                        TextFont::default(),
-                        TextColor::default(),
-                        HudInk::new(TextRole::Mono, LabelInk::Secondary),
-                        text_kind,
-                    ));
-                }
             });
         return;
     }
@@ -5468,7 +5379,6 @@ mod tests {
                 update_control_panels,
                 update_billboard_panels,
                 update_folder_panels,
-                update_debug_panels,
                 update_performance_panels,
                 update_pause_panels,
                 update_start_panels,
@@ -5496,6 +5406,55 @@ mod tests {
         );
 
         app.update();
+    }
+
+    /// Starting a benchmark leaves the menu so the user can fly, and its end
+    /// is announced, once, while the page with its results is closed.
+    #[test]
+    fn a_benchmark_closes_the_menu_and_announces_its_end() {
+        let mut app = App::new();
+        app.init_resource::<DebugSettings>()
+            .init_resource::<BenchmarkControls>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ViewerNotices>()
+            .add_systems(Update, (handle_debug_buttons, announce_benchmark).chain());
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        let run = app
+            .world_mut()
+            .spawn((Button, ViewerUiButton::StartBenchmark, Interaction::Pressed))
+            .id();
+        app.update();
+        app.world_mut().despawn(run);
+        let world = app.world_mut();
+        assert!(!world.resource::<PauseMenuState>().paused);
+        let mut benchmark = world.resource_mut::<BenchmarkControls>();
+        assert_eq!(
+            benchmark.take_start_request(),
+            Some(std::time::Duration::from_secs(15))
+        );
+        benchmark.report = Some(BenchmarkReport {
+            summary: "60 fps\n\n    more\n    details".to_owned(),
+            bottleneck: "none",
+            stages: Vec::new(),
+            fps: 60.0,
+            p95_ms: 17.0,
+            p99_ms: 18.0,
+            sampled_frames: 900,
+            decode_busy_fraction: 0.0,
+            starved_fraction: 0.0,
+            upload_mib_per_second: 0.0,
+            report_path: Err("not written".to_owned()),
+        });
+        for (phase, notices) in [
+            (BenchmarkPhase::Recording, 1),
+            (BenchmarkPhase::Complete, 2),
+            (BenchmarkPhase::Complete, 2),
+        ] {
+            app.world_mut().resource_mut::<BenchmarkControls>().phase = phase;
+            app.update();
+            let shown = app.world().resource::<ViewerNotices>().text();
+            assert_eq!(shown.lines().count(), notices, "{shown}");
+        }
     }
 
     /// The Billboards panel opens on its controls. The loading counters are
@@ -5585,10 +5544,12 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<DebugSettings>()
             .init_resource::<BenchmarkControls>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ViewerNotices>()
             .add_systems(Startup, |mut commands: Commands| {
                 commands
                     .spawn(Node::default())
-                    .with_children(spawn_debug_pill);
+                    .with_children(experimental_panel::spawn_developer_tray);
             })
             .add_systems(
                 Update,
@@ -5600,7 +5561,7 @@ mod tests {
             .query_filtered::<(Entity, &ViewerUiButton), With<HudToggle>>()
             .iter(world)
             .find(|(_, button)| matches!(button, ViewerUiButton::ToggleDistanceIndicator))
-            .expect("the developer panel has the switch");
+            .expect("the developer tray has the switch");
         let shown = |app: &App| {
             (
                 app.world()
@@ -6301,7 +6262,6 @@ mod tests {
                 update_billboard_panels,
                 update_folder_panels,
                 update_search_panels,
-                update_debug_panels,
                 update_performance_panels,
                 update_pause_panels,
                 update_animation_panels,
