@@ -138,7 +138,7 @@ impl LayoutAudit<'_, '_> {
     fn check_texts(&self, faults: &mut Vec<LayoutFault>) {
         let mut shown = Vec::new();
         for (entity, text, layout) in &self.texts {
-            let (Some(node), Ok((_, computed, transform, _))) =
+            let (Some(node), Ok((_, _, transform, _))) =
                 (self.rect(entity), self.nodes.get(entity))
             else {
                 continue;
@@ -146,12 +146,10 @@ impl LayoutAudit<'_, '_> {
             if text.0.trim().is_empty() {
                 continue;
             }
+            // Bevy keeps this size in logical pixels.
             let drawn = Rect::from_corners(
                 node.min,
-                node.min
-                    + layout.size
-                        * computed.inverse_scale_factor()
-                        * transform.to_scale_angle_translation().0,
+                node.min + layout.size * transform.to_scale_angle_translation().0,
             );
             let Some(visible) = self.shown(entity, drawn) else {
                 continue;
@@ -276,21 +274,30 @@ impl LayoutAudit<'_, '_> {
         }
     }
 
-    /// What `control` says: its texts, or its tip when it only has an icon.
+    /// What `control` says: its texts, or its tip when it only has an icon, or
+    /// what is written beside it.
     fn name(&self, control: Entity) -> String {
-        let texts: Vec<&str> = std::iter::once(control)
-            .chain(self.children.iter_descendants(control))
+        if let Some(texts) = self.words_in(control) {
+            return texts;
+        }
+        match self.tips.get(control) {
+            Ok(tip) if !tip.0.is_empty() => tip.0.clone(),
+            _ => self
+                .parents
+                .iter_ancestors(control)
+                .find_map(|around| self.words_in(around))
+                .unwrap_or_else(|| "unnamed".to_owned()),
+        }
+    }
+
+    fn words_in(&self, node: Entity) -> Option<String> {
+        let texts: Vec<&str> = std::iter::once(node)
+            .chain(self.children.iter_descendants(node))
             .filter_map(|node| self.words.get(node).ok())
             .map(|text| text.0.trim())
             .filter(|text| !text.is_empty())
             .collect();
-        if !texts.is_empty() {
-            return texts.join(" ");
-        }
-        match self.tips.get(control) {
-            Ok(tip) if !tip.0.is_empty() => tip.0.clone(),
-            _ => "unnamed".to_owned(),
-        }
+        (!texts.is_empty()).then(|| texts.join(" "))
     }
 }
 
@@ -303,10 +310,22 @@ mod tests {
 
     /// The faults of a 300 px wide panel holding `content`.
     fn faults(content: impl FnOnce(&mut ChildSpawnerCommands)) -> Vec<(LayoutFaultKind, String)> {
+        faults_at(1.0, content)
+    }
+
+    fn faults_at(
+        scale: f32,
+        content: impl FnOnce(&mut ChildSpawnerCommands),
+    ) -> Vec<(LayoutFaultKind, String)> {
         let mut app = layout_fixture();
         app.add_systems(PostUpdate, inherit_visibility);
         let world = app.world_mut();
-        world.spawn((Camera2d, layout_camera(UVec2::new(800, 600))));
+        let size = (Vec2::new(800.0, 600.0) * scale).as_uvec2();
+        let mut camera = layout_camera(size);
+        if let Some(target) = &mut camera.computed.target_info {
+            target.scale_factor = scale;
+        }
+        world.spawn((Camera2d, camera));
         world
             .commands()
             .spawn(Node {
@@ -400,6 +419,48 @@ mod tests {
             crowded,
             [(SmallTarget, "Down".into()), (SmallTarget, "Up".into())]
         );
+    }
+
+    #[test]
+    fn a_cut_text_is_found_at_every_display_scale() {
+        // Wider than its 60 px, but not twice as wide.
+        let text = "Too wide";
+        for scale in [1.0, 1.5, 2.0] {
+            let found = faults_at(scale, |panel| {
+                panel
+                    .spawn(clip(Overflow::clip()))
+                    .with_child((Text::new(text), TextLayout::new_with_no_wrap()));
+            });
+            assert_eq!(
+                found,
+                [(LayoutFaultKind::CutText, text.to_owned())],
+                "{scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_is_named_by_what_is_beside_it() {
+        let found = faults(|panel| {
+            for name in ["Snap to grid", "Grow on hover"] {
+                panel
+                    .spawn(Node {
+                        height: Val::Px(14.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn(Node::default()).with_child(Text::new(name));
+                        row.spawn(key(14.0, 14.0));
+                    });
+            }
+        });
+        let small: Vec<_> = found
+            .iter()
+            .filter(|(kind, _)| *kind == LayoutFaultKind::SmallTarget)
+            .map(|(_, what)| what.as_str())
+            .collect();
+        assert_eq!(small, ["Grow on hover", "Snap to grid"]);
     }
 
     #[test]

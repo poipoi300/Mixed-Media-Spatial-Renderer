@@ -24,35 +24,69 @@ use spatial_viewer_ui::{
     TEXTURE_BUDGET_STEP_MIB,
 };
 
+/// wgpu-hal 27 with MemoryHints::MemoryUsage uses gpu-alloc's buddy
+/// allocator below 8 MiB on Vulkan. Its power-of-two tail belongs to the
+/// picture, so it disappears when the picture is evicted. Leaving it in
+/// persistent other use can consume an entire smaller slider budget.
+/// Device-specific alignment beyond this reservation stays in the ledger.
+pub(crate) fn picture_charge(backend: Option<wgpu_types::Backend>, payload: usize) -> usize {
+    if backend == Some(wgpu_types::Backend::Vulkan) && (1..(8 << 20)).contains(&payload) {
+        payload.next_power_of_two()
+    } else {
+        payload
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Allocation {
     pub used: usize,
     pub fixed: usize,
-    pub pictures: usize,
+    other: usize,
 }
 
 impl Allocation {
-    fn split(
+    pub(crate) fn budget_for(self, limit: usize) -> usize {
+        limit.saturating_sub(self.other)
+    }
+}
+
+// Extraction can lose a Hero one frame before its asset is removed. Bevy
+// pipelines one main frame with rendering and requests two frames in flight.
+// Eight render samples cover that overlap and several more for wgpu to
+// retire the last submission and its uploads. This is not a fence guarantee:
+// outstanding references, a stalled queue or a retained staging pool can
+// live longer, in which case they really do consume the persistent budget.
+const HISTORY: usize = 8;
+
+#[derive(Default)]
+pub(crate) struct AllocationHistory {
+    other: Option<[usize; HISTORY]>,
+    next: usize,
+}
+
+impl AllocationHistory {
+    pub(crate) fn sample(
+        &mut self,
         allocated: usize,
         targets: usize,
         driver: usize,
         pictures: usize,
         video_workspace: usize,
-    ) -> Self {
+    ) -> Allocation {
         let used = allocated.saturating_sub(targets);
-        Self {
+        // The scheduler reserves the converter buffers and spare array
+        // layers alongside Hero textures. Credit them exactly once.
+        let other = used.saturating_sub(pictures.saturating_add(video_workspace));
+        let samples = self.other.get_or_insert([other; HISTORY]);
+        samples[self.next] = other;
+        self.next = (self.next + 1) % HISTORY;
+        // Filter only the remainder. Filtering used and pictures separately
+        // would charge evicted pictures a second time until the driver frees them.
+        Allocation {
             used,
             fixed: allocated.max(driver) - used,
-            // The scheduler reserves the converter buffers and spare array
-            // layers alongside Hero textures. Credit them exactly once.
-            pictures: pictures.saturating_add(video_workspace),
+            other: *samples.iter().min().unwrap(),
         }
-    }
-
-    /// A producer can reserve only the part of the limit left after the
-    /// other producers' allocations. Its existing residency counts once.
-    pub(crate) fn budget_for(self, limit: usize, resident: usize) -> usize {
-        limit.saturating_sub(self.used.saturating_sub(resident))
     }
 }
 
@@ -209,6 +243,7 @@ fn record_allocations(
     splats: Option<Res<crate::splat::SplatRenderResources>>,
     mut seen: Local<std::collections::HashSet<bevy::render::render_resource::TextureId>>,
     mut driver: Local<DriverSample>,
+    mut history: Local<AllocationHistory>,
 ) {
     let allocated = allocated_bytes(&device);
     if allocated == 0 {
@@ -287,7 +322,7 @@ fn record_allocations(
     // Native DLSS and driver allocations live outside wgpu. Cache only the
     // difference so an eviction immediately reduces the displayed total.
     let total = allocated + driver.refresh(&device);
-    *ledger.0.lock().unwrap() = Some(Allocation::split(
+    *ledger.0.lock().unwrap() = Some(history.sample(
         allocated,
         targets,
         total,
@@ -356,32 +391,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_vulkan_suballocations_reserve_power_of_two_blocks() {
+        use wgpu_types::Backend;
+        let mb = 1 << 20;
+        for (bytes, block) in [
+            (0, 0),
+            (mb, mb),
+            (mb + 1, 2 * mb),
+            (8 * mb, 8 * mb),
+            (9 * mb, 9 * mb),
+        ] {
+            assert_eq!(picture_charge(Some(Backend::Vulkan), bytes), block);
+            assert_eq!(picture_charge(Some(Backend::Dx12), bytes), bytes);
+        }
+    }
+
+    #[test]
     fn shared_video_workspace_is_charged_once_alongside_hero_layers() {
         let hero_layers = 300;
         let workspace = 120;
         let other = 80;
         let allocated = hero_layers + workspace + other;
-        let snapshot = Allocation::split(allocated, 0, allocated, hero_layers, workspace);
-        let available = snapshot.budget_for(allocated, snapshot.pictures);
+        let snapshot =
+            AllocationHistory::default().sample(allocated, 0, allocated, hero_layers, workspace);
+        let available = snapshot.budget_for(allocated);
         assert_eq!(available, hero_layers + workspace);
         assert_eq!(snapshot.used, allocated);
     }
 
     #[test]
-    fn unknown_texture_upload_and_retiring_bytes_reduce_picture_room_once() {
-        let snapshot = Allocation::split(700, 100, 850, 400, 0);
-        assert_eq!(
-            snapshot,
-            Allocation {
-                used: 600,
-                pictures: 400,
-                fixed: 250
-            }
-        );
-        assert_eq!(snapshot.budget_for(800, 400), 600);
-        assert_eq!(snapshot.budget_for(800, 300), 500);
-        assert_eq!(snapshot.budget_for(100, 300), 0);
-        assert_eq!(snapshot.budget_for(800, 700), 800);
+    fn device_usage_is_live_but_only_persistent_allocations_reduce_room() {
+        let mut history = AllocationHistory::default();
+        let first = history.sample(700, 100, 850, 400, 0);
+        assert_eq!(first.budget_for(800), 600);
+        assert_eq!(first.budget_for(100), 0);
+        assert_eq!((first.used, first.fixed), (600, 250));
+
+        for _ in 1..8 {
+            let retiring = history.sample(750, 100, 900, 300, 0);
+            assert_eq!((retiring.used, retiring.fixed), (650, 250));
+            assert_eq!(retiring.budget_for(800), 600);
+        }
+        assert_eq!(history.sample(750, 100, 900, 300, 0).budget_for(800), 450);
+        assert_eq!(history.sample(400, 100, 600, 300, 0).budget_for(800), 800);
     }
 
     #[cfg(feature = "dlss")]

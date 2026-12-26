@@ -22,6 +22,7 @@ use crate::test_fixtures::{
 use crate::viewer_plugins::scene_3d::{offer_plugin_primitives, PluginScene3dState};
 use crate::{ExplorerScene, BILLBOARD_WORLD_SIZE};
 
+mod click_tests;
 mod hold_tests;
 mod press_tests;
 

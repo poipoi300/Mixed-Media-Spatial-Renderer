@@ -19,9 +19,12 @@
 mod capture;
 mod frames;
 mod keys;
+mod router;
 
 pub use capture::{capture_binding, BindingEditor, BindingSlot};
 pub use frames::{InputFrameSystems, InputFrames, InputFramesPlugin, InputTime};
+pub use router::KeyRouter;
+pub(crate) use router::{KeyOwner, KeyQueue, KeyStroke};
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +33,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 
-use crate::{ControlPanelState, MenuFocus, TextEntry};
+use crate::{ControlPanelState, TextEntry};
 use keys::TextUse;
 
 /// How many bindings each action can have.
@@ -61,9 +64,6 @@ pub struct TypingFocus {
     /// text entry): `PauseMenu` and `Step*` navigation stay readable while
     /// camera/world shortcuts stand down.
     plugin_keyboard: bool,
-    /// A menu control has the keyboard focus: the arrows, Enter and Space are
-    /// its, not Discover's.
-    menu_control: bool,
 }
 
 impl TypingFocus {
@@ -110,7 +110,6 @@ pub fn update_typing_focus(
     window_focus: Res<WindowKeyboardFocus>,
     plugin_focus: Option<Res<PluginKeyboardFocus>>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
-    menu_focus: Option<Res<MenuFocus>>,
     mut focus: ResMut<TypingFocus>,
 ) {
     let window_keyboard = window_focus.holder.is_some();
@@ -126,16 +125,13 @@ pub fn update_typing_focus(
     let typing = text_typing || window_keyboard || plugin_keyboard;
     let capturing = editor.holds_input();
     let text_entry_active = !window_keyboard && text_typing;
-    let menu_control = menu_focus.is_some_and(|focus| focus.takes_keys());
     if focus.typing != typing
-        || focus.menu_control != menu_control
         || focus.text_typing != text_entry_active
         || focus.capturing != capturing
         || focus.window_keyboard != window_keyboard
         || focus.plugin_keyboard != plugin_keyboard
     {
         focus.typing = typing;
-        focus.menu_control = menu_control;
         focus.text_typing = text_entry_active;
         focus.capturing = capturing;
         focus.window_keyboard = window_keyboard;
@@ -193,45 +189,6 @@ pub fn tab_key_events() -> [KeyboardInput; 2] {
         repeat: false,
         window: Entity::PLACEHOLDER,
     })
-}
-
-/// This frame's [`MenuKey`]s, with the repeats of a held arrow or Tab.
-#[derive(SystemParam)]
-pub(crate) struct MenuKeys<'w, 's> {
-    events: MessageReader<'w, 's, KeyboardInput>,
-    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
-    focus: Option<Res<'w, TypingFocus>>,
-}
-
-impl MenuKeys<'_, '_> {
-    /// Nothing while a binding is being captured or a window or plugin panel
-    /// has the keyboard, or with Ctrl or Alt held.
-    pub(crate) fn read(&mut self) -> Vec<MenuKey> {
-        let held = self
-            .keys
-            .as_deref()
-            .map(Modifiers::held)
-            .unwrap_or_default();
-        let is_taken = self
-            .focus
-            .as_deref()
-            .is_some_and(|focus| focus.capturing || focus.window_keyboard || focus.plugin_keyboard);
-        let shift = held == Modifiers::SHIFT;
-        self.events
-            .read()
-            .filter(|event| event.state.is_pressed() && !is_taken)
-            .filter(|_| shift || held.is_empty())
-            .filter_map(|event| {
-                MenuKey::of(event.key_code, shift)
-                    .filter(|key| !event.repeat || !matches!(key, MenuKey::Enter | MenuKey::Space))
-            })
-            .collect()
-    }
-
-    /// Text is being typed, or an option list is open.
-    pub(crate) fn is_typing(&self) -> bool {
-        self.focus.as_deref().is_some_and(|focus| focus.text_typing)
-    }
 }
 
 /// A modifier, pressed with either of its two keys.
@@ -1732,6 +1689,16 @@ impl ControlBindings {
         })
     }
 
+    /// Whether pressing `key` with `held` down is a press of `action`.
+    fn is_pressed_by(&self, action: Action, key: KeyCode, held: Modifiers, doubled: bool) -> bool {
+        self.chords(action).any(|chord| {
+            chord.input.overlaps(Input::Key(key))
+                && (!chord.double_tap || doubled)
+                && chord.modifiers.is_within(held)
+                && !self.outranked(action, chord, held, doubled)
+        })
+    }
+
     /// Resolves which [`ActionContext::TextEntry`] action (if any) a keyboard
     /// press event triggers under the current bindings, honoring modifier
     /// specificity (`outranked`) and double-taps.
@@ -1741,15 +1708,9 @@ impl ControlBindings {
         held: Modifiers,
         doubled: bool,
     ) -> Option<Action> {
-        let input = Input::Key(key_code);
         Action::ALL.iter().copied().find(|&action| {
             action.context() == ActionContext::TextEntry
-                && self.chords(action).any(|chord| {
-                    chord.input.overlaps(input)
-                        && (!chord.double_tap || doubled)
-                        && chord.modifiers.is_within(held)
-                        && !self.outranked(action, chord, held, doubled)
-                })
+                && self.is_pressed_by(action, key_code, held, doubled)
         })
     }
 
@@ -1811,16 +1772,20 @@ struct InputTaps {
 
 impl InputTaps {
     fn record(&mut self, input: Input, now: f64) {
-        let doubled = self
-            .last_press
-            .remove(&input)
-            .is_some_and(|at| now - at <= DOUBLE_TAP_SECONDS);
+        let doubled = self.would_double(input, now);
+        self.last_press.remove(&input);
         if doubled {
             self.doubled.insert(input);
         } else {
             self.doubled.remove(&input);
             self.last_press.insert(input, now);
         }
+    }
+
+    fn would_double(&self, input: Input, now: f64) -> bool {
+        self.last_press
+            .get(&input)
+            .is_some_and(|at| now - at <= DOUBLE_TAP_SECONDS)
     }
 
     fn doubled(&self, input: Input) -> bool {
@@ -1850,6 +1815,11 @@ pub struct ControlInputState {
 }
 
 impl ControlInputState {
+    /// Whether pressing `input` at `now` makes a double-tap.
+    fn would_double(&self, input: Input, now: f64) -> bool {
+        self.taps.would_double(input, now)
+    }
+
     pub(crate) fn is_key_doubled(&self, key_code: KeyCode) -> bool {
         self.taps.doubled(Input::Key(key_code))
     }
@@ -1869,6 +1839,7 @@ pub fn update_control_input_state(
     mouse: Res<ButtonInput<MouseButton>>,
     focus: Res<TypingFocus>,
     ui_capture: Option<Res<crate::UiInputCapture>>,
+    router: Option<Res<KeyRouter>>,
     mut state: ResMut<ControlInputState>,
 ) {
     let now = time.seconds();
@@ -1889,6 +1860,7 @@ pub fn update_control_input_state(
         mouse: &mouse,
         taps,
         focus: &focus,
+        router: router.as_deref(),
         modal_open: modal_open(ui_capture.as_deref()),
     };
     for &action in Action::ALL {
@@ -1915,6 +1887,7 @@ struct InputReading<'a> {
     mouse: &'a ButtonInput<MouseButton>,
     taps: &'a InputTaps,
     focus: &'a TypingFocus,
+    router: Option<&'a KeyRouter>,
     modal_open: bool,
 }
 
@@ -1967,12 +1940,7 @@ impl InputReading<'_> {
                 }
         };
         let is_taken = |chord: Chord| {
-            let is_menu_key = self.focus.menu_control
-                && action.context().is_discover()
-                && chord.modifiers.is_within(Modifiers::SHIFT)
-                && matches!(chord.input, Input::Key(key) if MenuKey::of(key, false).is_some());
-            is_menu_key
-                || (keys_stand_down && chord.input.is_keyboard() && !types_nothing(chord))
+            (keys_stand_down && chord.input.is_keyboard() && !types_nothing(chord))
                 || (in_world_panel && self.bindings.turns_camera(chord))
         };
         self.bindings.chords(action).find(|&chord| {
@@ -1994,6 +1962,9 @@ impl InputReading<'_> {
 
     fn input(&self, input: Input, phase: Phase) -> bool {
         match (input, phase) {
+            (Input::Key(key), _) if !self.router.is_none_or(|router| router.is_shortcut(key)) => {
+                false
+            }
             (Input::Key(key), Phase::Held) => self.keys.pressed(key),
             (Input::Key(key), Phase::JustPressed) => self.keys.just_pressed(key),
             (Input::Key(key), Phase::JustReleased) => self.keys.just_released(key),
@@ -2027,6 +1998,7 @@ pub struct ControlInput<'w> {
     mouse: Res<'w, ButtonInput<MouseButton>>,
     focus: Res<'w, TypingFocus>,
     state: Res<'w, ControlInputState>,
+    router: Option<Res<'w, KeyRouter>>,
     ui_capture: Option<Res<'w, crate::UiInputCapture>>,
 }
 
@@ -2129,13 +2101,12 @@ impl ControlInput<'_> {
         if self.just_pressed(Action::StepRight) {
             events.push(PluginKeyNav::StepRight);
         }
-        if self
-            .keys
-            .any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
-        {
+        let reading = self.reading();
+        let is_pressed = |key| reading.input(Input::Key(key), Phase::JustPressed);
+        if is_pressed(KeyCode::Enter) || is_pressed(KeyCode::NumpadEnter) {
             events.push(PluginKeyNav::Confirm);
         }
-        if self.keys.just_pressed(KeyCode::Backspace) {
+        if is_pressed(KeyCode::Backspace) {
             events.push(PluginKeyNav::Backspace);
         }
         events
@@ -2152,6 +2123,7 @@ impl ControlInput<'_> {
             mouse: &self.mouse,
             taps: &self.state.taps,
             focus: &self.focus,
+            router: self.router.as_deref(),
             modal_open: self.modal_open(),
         }
     }
@@ -2390,6 +2362,7 @@ mod tests {
                 mouse: &ButtonInput::default(),
                 taps: &InputTaps::default(),
                 focus: &TypingFocus::default(),
+                router: None,
                 modal_open,
             }
             .action(Action::DiscoverResetView, Phase::JustPressed)
@@ -2664,6 +2637,7 @@ mod tests {
                     mouse: &ButtonInput::default(),
                     focus: &focus,
                     taps: &InputTaps::default(),
+                    router: None,
                     modal_open: false,
                 }
                 .action(Action::ToggleSearch, Phase::JustPressed);

@@ -9,11 +9,11 @@ use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 
 use crate::camera_mode::spawn_camera_mode_row;
-use crate::hud_style::{Chassis, HudKey, HudKeyLabel, HudTheme, TextRole};
+use crate::hud_style::{Chassis, HudKey, HudTheme, TextRole};
 use crate::input_bindings::{
     Action, ActionCategory, BindingEditor, BindingSlot, ControlBindings, HoldMode, SLOT_COUNT,
 };
-use crate::kit::{empty_note, section_label};
+use crate::kit::{empty_note, section_label, spawn_readout_key, KeySize};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_menu_head, spawn_menu_key, MenuInk, MenuText,
 };
@@ -29,7 +29,6 @@ const SLOT_WIDTH: f32 = 124.0;
 const MODE_WIDTH: f32 = 62.0;
 const RESET_WIDTH: f32 = 52.0;
 const CELL_GAP: f32 = 6.0;
-const CELL_HEIGHT: f32 = 22.0;
 /// The slots side by side, where a row without its own shows what it
 /// follows.
 const BINDINGS_WIDTH: f32 = SLOT_WIDTH * SLOT_COUNT as f32 + CELL_GAP * (SLOT_COUNT as f32 - 1.0);
@@ -285,7 +284,7 @@ fn spawn_category(list: &mut ChildSpawnerCommands, category: ActionCategory) {
         list.spawn((
             Node {
                 width: Val::Percent(100.0),
-                min_height: Val::Px(CELL_HEIGHT + 4.0),
+                min_height: Val::Px(KeySize::Cell.height() + 4.0),
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(CELL_GAP),
                 ..default()
@@ -310,12 +309,12 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
     if action.rebindable() {
         for slot in 0..SLOT_COUNT {
             let slot = BindingSlot { action, slot };
-            spawn_cell_button(
+            spawn_readout_key(
                 row,
-                ControlsSheetButton::Slot(slot),
-                "",
-                Some(ControlsSheetText::Slot(slot)),
+                HudKey::raised(),
                 cell_node(SLOT_WIDTH),
+                ControlsSheetButton::Slot(slot),
+                binding_text(ControlsSheetText::Slot(slot)),
             );
         }
     } else {
@@ -326,11 +325,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
             ..default()
         })
         .with_children(|cell| {
-            cell.spawn((
-                Text::default(),
-                MenuText::font_only(TextRole::Mono),
-                ControlsSheetText::Follows(action),
-            ));
+            cell.spawn(binding_text(ControlsSheetText::Follows(action)));
             if let Some(other) = action.shares_with() {
                 cell.spawn((
                     Text::new(format!("same as: {}", other.description())),
@@ -340,75 +335,43 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
         });
     }
     if action.can_toggle() {
-        spawn_cell_button(
+        spawn_readout_key(
             row,
-            ControlsSheetButton::HoldMode(action),
-            "",
-            Some(ControlsSheetText::HoldMode(action)),
+            HudKey::raised(),
             cell_node(MODE_WIDTH),
+            ControlsSheetButton::HoldMode(action),
+            binding_text(ControlsSheetText::HoldMode(action)),
         );
     } else {
         row.spawn(cell_node(MODE_WIDTH));
     }
     if action.rebindable() || action.can_toggle() {
-        spawn_cell_button(
+        spawn_key(
             row,
-            ControlsSheetButton::Reset(action),
-            "Reset",
-            None,
+            HudKey::flat(),
             cell_node(RESET_WIDTH),
+            ControlsSheetButton::Reset(action),
+            Text::new("Reset"),
         );
     } else {
         row.spawn(cell_node(RESET_WIDTH));
     }
 }
 
+/// A text the sheet keeps current, and colors by what it shows.
+fn binding_text(kind: ControlsSheetText) -> impl Bundle {
+    (Text::default(), MenuText::font_only(TextRole::Mono), kind)
+}
+
+/// The room a cell takes, with a key in it or not.
 fn cell_node(width: f32) -> Node {
     Node {
         width: Val::Px(width),
-        min_height: Val::Px(CELL_HEIGHT),
-        flex_shrink: 0.0,
-        ..default()
+        // A long binding takes a second line.
+        height: Val::Auto,
+        min_height: Val::Px(KeySize::Cell.height()),
+        ..KeySize::Cell.node()
     }
-}
-
-/// A keycap cell. A cell whose text the sheet keeps current colors it by
-/// what it shows; any other takes the key's own ink.
-fn spawn_cell_button(
-    parent: &mut ChildSpawnerCommands,
-    button: ControlsSheetButton,
-    label: &str,
-    text_kind: Option<ControlsSheetText>,
-    node: Node,
-) {
-    let key = match button {
-        ControlsSheetButton::Reset(_) => HudKey::flat(),
-        _ => HudKey::raised(),
-    };
-    let mut entity = parent.spawn((
-        Button,
-        Node {
-            padding: UiRect::horizontal(Val::Px(6.0)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            overflow: Overflow::clip(),
-            ..node
-        },
-        key,
-        button,
-    ));
-    entity.with_children(|cell| match text_kind {
-        Some(text_kind) => {
-            cell.spawn((
-                Text::new(label),
-                MenuText::font_only(TextRole::Mono),
-                text_kind,
-            ));
-        }
-        None => {
-            cell.spawn((Text::new(label), HudKeyLabel));
-        }
-    });
 }
 
 /// Carries out the sheet's buttons and takes the filter as it is typed.

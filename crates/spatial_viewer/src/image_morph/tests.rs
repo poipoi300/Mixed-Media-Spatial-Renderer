@@ -367,13 +367,13 @@ fn a_ray_hits_the_nearest_item_whether_or_not_it_is_loaded() {
                 depth(left).total_cmp(&depth(right))
             })
             .map(|point| point.image_id);
-        let hit = morph.nearest_hit(camera.translation, direction);
+        let hit = morph.nearest_hit(camera.translation, direction, None);
         assert_eq!(hit.map(|hit| hit.image_id), expected);
         hits += usize::from(expected.is_some());
         blocked += usize::from(expected.is_some_and(|hit| hit != aimed_at.image_id));
     }
     assert!(hits > 100 && hits < 400 && blocked > 10, "{hits} {blocked}");
-    let away = morph.nearest_hit(camera.translation, camera.back().into());
+    let away = morph.nearest_hit(camera.translation, camera.back().into(), None);
     assert!(away.is_none());
 }
 
@@ -708,6 +708,7 @@ fn reaches_picture(app: &mut App, image_id: usize, aside: Vec2) -> bool {
                     BILLBOARD_WORLD_SIZE,
                     &billboards,
                     Some(&morph),
+                    None,
                 ) {
                     depth += hit.distance;
                     if hit.image_id == image_id || depth > 0.1 {
@@ -993,6 +994,53 @@ fn a_morph_follows_the_catalog_and_ends_with_it() {
     assert!(!in_flight(&mut app));
     assert!(!app.world().resource::<ImageMorph>().is_displacing());
     assert_eq!(loader_places(&app), catalog_places(&app));
+}
+
+#[test]
+fn search_outlines_and_hover_follow_items_through_a_morph() {
+    use crate::hover_growth::HoverGrowth;
+    use crate::search_outline::tests::{add_outlines, framed, search_pictures};
+
+    let folder = Folder(std::env::temp_dir().join(format!("morph_search_{}", std::process::id())));
+    let (mut app, key) = app_with_plugin(&folder);
+    add_outlines(&mut app);
+    let ids: Vec<usize> = catalog_places(&app).into_keys().collect();
+    search_pictures(&mut app, ids.iter().copied());
+    app.update();
+    let outlined = |app: &App| -> HashMap<usize, Vec3> {
+        let framed = framed(app).into_iter();
+        framed.map(|(id, (center, _))| (id, center)).collect()
+    };
+    assert_eq!(outlined(&app), catalog_places(&app));
+    start_with_last_item(&mut app, &key);
+    for _ in 0..5 {
+        app.update();
+        if app.world().resource::<ImageMorph>().is_displacing() {
+            assert_eq!(outlined(&app), shown_places(&app));
+        }
+    }
+    update_until(&mut app, "a finished morph", |morph| {
+        morph.activity() == MorphActivity::Holding
+    });
+    assert_eq!(outlined(&app), shown_places(&app));
+
+    // Under the pointer an item is as large as it is drawn, and any other one
+    // its own size.
+    let world = app.world();
+    let morph = world.resource::<ImageMorph>();
+    let (id, place) = morph.shown().next().unwrap();
+    let half = morph.half_extent_of(id).unwrap();
+    let (camera, facing) = morph.turned.as_ref().unwrap();
+    let mut pose = Transform::from_translation(place);
+    face_camera(&mut pose, camera, facing);
+    let beside = pose.transform_point(Vec3::new(half.x * 1.05, 0.0, 0.01));
+    let toward = *pose.forward();
+    let is_hit = |hovered| {
+        let growth = HoverGrowth::grown(id, 1.1, hovered);
+        let hit = morph.nearest_hit(beside, toward, Some(&growth));
+        hit.is_some_and(|hit| hit.image_id == id && hit.distance < 0.1)
+    };
+    assert!(is_hit(true) && !is_hit(false));
 }
 
 #[test]

@@ -1,7 +1,6 @@
 //! Updates of bundled `builtin:` plugins through the package manager, against
 //! a real local bare monorepo served over `file://`; nothing here touches the
 //! network.
-#![cfg(unix)]
 
 use std::fs;
 use std::os::fd::FromRawFd;
@@ -9,8 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use spatial_api::{
@@ -25,6 +23,7 @@ use spatial_plugin_protocol::{
     read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, PluginManifest, RpcMessage,
     RpcResponse,
 };
+use spatial_test_support::wait_until_or_report;
 
 const SHAPES: &str = "builtin:shapes";
 const PLAIN: &str = "builtin:plain";
@@ -95,7 +94,7 @@ fn write_worker(dir: &Path, version: &str, mutate: bool, healthy: bool) {
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
     let script = format!(
         "#!/bin/sh\nPLUGIN_VERSION={version} PLUGIN_MUTATE={} PLUGIN_HEALTH={} \
-         exec '{escaped}' --exact plugin_process --nocapture\n",
+         exec '{escaped}' --exact builtin_updates::plugin_process --nocapture\n",
         u8::from(mutate),
         if healthy { "ok" } else { "bad" },
     );
@@ -336,18 +335,18 @@ impl Running {
     }
 
     fn running(&self, id: &str, version: &str) -> PluginSummary {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let summary = self.summary(id);
-            if summary.version == version && summary.status == PluginStatus::Running {
-                return summary;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{id} {version} never ran: {summary:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait_until_or_report(
+            &format!("{id} {version} running"),
+            Duration::from_millis(50),
+            || {
+                let summary = self.summary(id);
+                if summary.version == version && summary.status == PluginStatus::Running {
+                    Ok(summary)
+                } else {
+                    Err(format!("{summary:?}"))
+                }
+            },
+        )
     }
 
     fn dir(&self, id: &str) -> PathBuf {

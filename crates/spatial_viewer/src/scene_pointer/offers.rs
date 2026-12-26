@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use super::{PointerHit, PointerLayer, PointerOffers, PointerSurface, PointerTarget, Region};
 use crate::base_atlas::BasePickContext;
 use crate::folder_labels::{FolderHandleKind, FolderHandles};
+use crate::hover_growth::HoverGrowth;
 use crate::image_loading::MediaBillboard;
 use crate::image_morph::ImageMorph;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
@@ -144,18 +145,21 @@ impl BillboardHit {
 
 /// Nearest visible billboard (image or video) whose picture is under the
 /// ray. The see-through letterbox padding around a picture is not part of
-/// it, so it neither takes the pointer nor shields what lies behind.
+/// it, so it neither takes the pointer nor shields what lies behind. With
+/// `growth`, only the hovered one is as large as it is drawn.
 fn nearest_billboard_hit(
     ray_origin: Vec3,
     ray_direction: Vec3,
     billboard_size: f32,
     billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+    growth: Option<&HoverGrowth>,
 ) -> Option<BillboardHit> {
     billboards
         .iter()
         .filter(|(_, _, visibility)| **visibility != Visibility::Hidden)
         .filter_map(|(billboard, transform, _)| {
-            let half_extents = billboard.content_half_extents(billboard_size);
+            let reach = growth.map_or(1.0, |growth| growth.reach_of_drawn(billboard.image_id));
+            let half_extents = billboard.content_half_extents(billboard_size) * reach;
             let (distance, _) = ray_rect_hit(ray_origin, ray_direction, transform, half_extents)?;
             Some(BillboardHit {
                 image_id: billboard.image_id,
@@ -173,10 +177,16 @@ pub(crate) fn nearest_picture_hit(
     billboard_size: f32,
     billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     morph: Option<&ImageMorph>,
+    growth: Option<&HoverGrowth>,
 ) -> Option<BillboardHit> {
-    // A loaded one may have grown past its place in the morph.
-    let loaded = nearest_billboard_hit(ray_origin, ray_direction, billboard_size, billboards);
-    let morphed = morph.and_then(|morph| morph.nearest_hit(ray_origin, ray_direction));
+    let loaded = nearest_billboard_hit(
+        ray_origin,
+        ray_direction,
+        billboard_size,
+        billboards,
+        growth,
+    );
+    let morphed = morph.and_then(|morph| morph.nearest_hit(ray_origin, ray_direction, growth));
     [loaded, morphed]
         .into_iter()
         .flatten()

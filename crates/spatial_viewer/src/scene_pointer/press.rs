@@ -65,6 +65,12 @@ pub(super) struct Press {
     pub(super) travelled: f32,
     /// It ended as a click: quick and motionless.
     pub(super) clicks: bool,
+    /// What a click with it is on: its owner, or what an arrow of the
+    /// translate gizmo covers, for which a click means nothing.
+    pub(super) clicks_on: PointerOwner,
+    /// It adds to the selection, or the wheel turned while it was held: no
+    /// part of a double-click.
+    stands_alone: bool,
     /// Where it has the pointer.
     pub(super) aim: Aim,
     /// The plane through where it was made, square to the view then.
@@ -90,6 +96,7 @@ impl Press {
         let (by, selects) = input.began()?;
         let mut press = Self::new(owner.clone(), by, aim, view);
         press.selects = selects;
+        press.stands_alone = input.actions.pressed(Action::AddToSelection);
         press.since = input.time.seconds();
         Some(press)
     }
@@ -98,6 +105,8 @@ impl Press {
         let at = owner.target().map_or(Vec3::ZERO, |hit| hit.point);
         let square_on = Transform::from_translation(at).with_rotation(view.rotation);
         Self {
+            clicks_on: owner.clone(),
+            stands_alone: false,
             owner,
             by,
             selects: true,
@@ -114,15 +123,25 @@ impl Press {
         }
     }
 
-    /// Goes on for a frame in which the pointer moved by `travelled`, or ends.
-    pub(super) fn go_on(&mut self, input: &PressInput, travelled: f32) {
+    /// Goes on for a frame in which the pointer moved by `travelled` and the
+    /// `wheel` turned, or ends.
+    pub(super) fn go_on(&mut self, input: &PressInput, travelled: f32, wheel: &[f32]) {
         self.travelled += travelled;
+        self.stands_alone |= !wheel.is_empty();
         self.phase = PressPhase::Held;
         if !input.actions.is_down(self.by) {
             self.phase = PressPhase::Ended;
             self.clicks = self.travelled < DRAG_MOTION_THRESHOLD
                 && input.time.seconds() - self.since < CLICK_HOLD_SECONDS;
         }
+    }
+
+    /// What in the scene it clicked and when it came, if the click can be part
+    /// of a double-click.
+    pub(super) fn plain_click(&self) -> Option<(PointerTarget, f64)> {
+        let is_plain = self.clicks && self.selects && !self.stands_alone;
+        let on = self.clicks_on.target().filter(|_| is_plain)?;
+        Some((on.target.clone(), self.since))
     }
 
     /// What it is to the interface, when that is what it is made with.

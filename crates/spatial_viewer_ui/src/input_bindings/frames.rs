@@ -21,7 +21,7 @@ use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::input::{ButtonState, InputSystems};
 use bevy::prelude::*;
-use bevy::window::{CursorMoved, PrimaryWindow, RequestRedraw, WindowEvent};
+use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 
 use super::{Action, ControlBindings, Input};
 
@@ -42,7 +42,6 @@ impl Plugin for InputFramesPlugin {
             .add_message::<MouseWheel>()
             .add_message::<KeyboardInput>()
             .add_message::<KeyboardFocusLost>()
-            .add_message::<RequestRedraw>()
             .add_systems(
                 PreUpdate,
                 begin_input_frame
@@ -192,7 +191,6 @@ fn begin_input_frame(
     mut stream: MessageReader<WindowEvent>,
     mut frames: ResMut<InputFrames>,
     mut messages: InputMessages,
-    mut redraw: MessageWriter<RequestRedraw>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
 ) {
     let frames = &mut *frames;
@@ -210,10 +208,6 @@ fn begin_input_frame(
         messages.write(&event);
         frames.came_at = came_at;
         frames.events.push(event);
-    }
-    if !frames.waiting.is_empty() {
-        // Also where the viewer only draws when something happens.
-        redraw.write(RequestRedraw);
     }
 
     let Ok((entity, mut window)) = windows.single_mut() else {

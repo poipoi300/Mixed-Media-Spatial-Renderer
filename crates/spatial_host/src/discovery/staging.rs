@@ -1567,7 +1567,9 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().ok()?;
         let path = dir.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")
+            .stdin(std::process::Stdio::null())
             .args([
+                "-nostdin",
                 "-v",
                 "error",
                 "-y",
@@ -2457,61 +2459,79 @@ pub(super) mod tests {
         assert!(check_video_pixels(0, 8640).is_err());
         assert!(check_video_pixels(20_000, 10_000).is_err());
 
-        // Exercise real ffprobe + poster verification on a tiny synthetic 16K clip
-        // when ffmpeg/ffprobe are available on the machine.
+        // Exercise real ffprobe + poster verification on a synthetic 16K-wide
+        // >50 MP clip (exceeding both the 50 MP image cap and the 64 MiB image
+        // decode gate) when ffmpeg/ffprobe are available on the machine.
         let dir = tempfile::tempdir().unwrap();
         let clip = dir.path().join("16k.mkv");
-        let generated = std::process::Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=15360x8640:r=1:d=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libvpx-vp9",
-                "-lossless",
-                "0",
-                "-crf",
-                "63",
-                "-b:v",
-                "0",
-                "-cpu-used",
-                "8",
-                "-threads",
-                "1",
-            ])
-            .arg(&clip)
-            .status()
-            .is_ok_and(|s| s.success());
+        let make_16k = |codec_args: &[&str]| {
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=15360x3360:r=1:d=1",
+                    "-frames:v",
+                    "1",
+                ])
+                .args(codec_args)
+                .arg(&clip)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let generated = make_16k(&[
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "51",
+            "-threads",
+            "4",
+        ]) || make_16k(&["-c:v", "mjpeg", "-q:v", "31", "-threads", "4"]);
         if generated {
             let bytes = fs::read(&clip).unwrap();
             let (w, h, fmt, thumb, _) = verify(&bytes, || false).expect("16K video verifies");
-            assert_eq!((w, h, fmt), (15_360, 8640, "mkv"));
+            assert_eq!((w, h, fmt), (15_360, 3360, "mkv"));
             assert!(is_current_thumbnail_master(&thumb));
             let decoded = image::load_from_memory(&thumb).unwrap();
-            assert_eq!((decoded.width(), decoded.height()), (2048, 1152));
+            assert_eq!((decoded.width(), decoded.height()), (2048, 448));
         }
 
         // Verify resized video posters preserve linear-light luminance AND true
         // alpha (no gamma-space ffmpeg scaling, no alpha stripping).
-        let alpha_png = dir.path().join("alpha_frame.png");
-        let mut rgba_src = image::RgbaImage::new(2400, 1200);
-        for (x, y, px) in rgba_src.enumerate_pixels_mut() {
-            *px = if x < 1200 {
-                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-                image::Rgba([v, v, v, 255])
-            } else {
-                image::Rgba([0, 0, 255, 0])
+        let build_alpha_checkerboard = |w: u32, h: u32| {
+            let half = (w / 2) as usize;
+            let row_bytes = (w as usize) * 4;
+            let make_row = |parity: usize| {
+                let mut row = vec![0u8; row_bytes];
+                for x in 0..w as usize {
+                    let px = if x < half {
+                        let v = if (x + parity) % 2 == 0 { 255 } else { 0 };
+                        [v, v, v, 255]
+                    } else {
+                        [0, 0, 255, 0]
+                    };
+                    row[x * 4..x * 4 + 4].copy_from_slice(&px);
+                }
+                row
             };
-        }
-        rgba_src.save(&alpha_png).unwrap();
-        let alpha_clip = dir.path().join("alpha_2400.mkv");
+            let rows = [make_row(0), make_row(1)];
+            let mut rgba_bytes = vec![0u8; row_bytes * (h as usize)];
+            for y in 0..h as usize {
+                rgba_bytes[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&rows[y % 2]);
+            }
+            image::RgbaImage::from_raw(w, h, rgba_bytes).unwrap()
+        };
+        let alpha_png = dir.path().join("alpha_frame.png");
+        build_alpha_checkerboard(256, 128).save(&alpha_png).unwrap();
+        let alpha_clip = dir.path().join("alpha_256.mkv");
         let alpha_ok = std::process::Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-y", "-loop", "1", "-i"])
             .arg(&alpha_png)
@@ -2521,23 +2541,23 @@ pub(super) mod tests {
             .is_ok_and(|s| s.success());
         if alpha_ok {
             let poster =
-                crate::core_builtin::video_poster_sized(&alpha_clip, dir.path(), 600, &|| false)
+                crate::core_builtin::video_poster_sized(&alpha_clip, dir.path(), 64, &|| false)
                     .expect("resized alpha video poster");
             let spatial_plugin_protocol::RepresentationAccess::FilePath { path } = poster.access
             else {
                 panic!("expected poster file path");
             };
             let out = image::open(path).unwrap().to_rgba8();
-            assert_eq!(out.dimensions(), (600, 300));
+            assert_eq!(out.dimensions(), (64, 32));
             // Left half is 50/50 B&W checkerboard -> linear-light average ~188 sRGB (not 128).
-            let mid_lum = out.get_pixel(150, 150)[0];
+            let mid_lum = out.get_pixel(16, 16)[0];
             assert!(
                 (184..=192).contains(&mid_lum),
                 "video poster must downscale in linear light (~188 sRGB), got {mid_lum}"
             );
             // Right half stays genuinely transparent (alpha preserved).
             assert_eq!(
-                out.get_pixel(450, 150)[3],
+                out.get_pixel(48, 16)[3],
                 0,
                 "resized video poster must preserve alpha transparency"
             );
@@ -2546,11 +2566,15 @@ pub(super) mod tests {
         // Verify transparent VP9 WebM with a huge 120 KiB stream title tag
         // (> 64 KiB OS pipe buffer) still probes cleanly without deadlocking,
         // selects `libvpx-vp9`, and preserves alpha == 0.
+        let alpha_vp9_png = dir.path().join("alpha_vp9_frame.png");
+        build_alpha_checkerboard(2112, 32)
+            .save(&alpha_vp9_png)
+            .unwrap();
         let alpha_webm = dir.path().join("alpha_vp9.webm");
         let long_title = "T".repeat(120_000);
         let webm_ok = std::process::Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-y", "-loop", "1", "-i"])
-            .arg(&alpha_png)
+            .arg(&alpha_vp9_png)
             .args([
                 "-frames:v",
                 "1",
@@ -2560,6 +2584,10 @@ pub(super) mod tests {
                 "yuva420p",
                 "-auto-alt-ref",
                 "0",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
                 "-crf",
                 "10",
                 "-b:v",
@@ -2576,17 +2604,17 @@ pub(super) mod tests {
             let webm_bytes = fs::read(&alpha_webm).unwrap();
             let (w, h, fmt, thumb, _) =
                 verify(&webm_bytes, || false).expect("transparent VP9 WebM verifies");
-            assert_eq!((w, h, fmt), (2400, 1200, "webm"));
+            assert_eq!((w, h, fmt), (2112, 32, "webm"));
             assert!(is_current_thumbnail_master(&thumb));
             let out = image::load_from_memory(&thumb).unwrap().to_rgba8();
-            assert_eq!(out.dimensions(), (2048, 1024));
+            assert_eq!(out.dimensions(), (2048, 31));
             assert_eq!(
-                out.get_pixel(1536, 512)[3],
+                out.get_pixel(1536, 16)[3],
                 0,
                 "transparent VP9 WebM poster must preserve alpha == 0 via libvpx-vp9 even with >64 KiB stream metadata"
             );
             assert!(
-                out.get_pixel(512, 512)[3] >= 250,
+                out.get_pixel(512, 16)[3] >= 250,
                 "opaque half of VP9 WebM poster must stay opaque"
             );
         }

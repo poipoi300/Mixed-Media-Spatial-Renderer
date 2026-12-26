@@ -49,8 +49,6 @@ fn cleans_superseded_cache_entries_and_keeps_current_version() {
 
 #[cfg(unix)]
 mod unix {
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -59,67 +57,15 @@ mod unix {
     use spatial_sdk::protocol::content::methods::*;
     use spatial_sdk::protocol::*;
     use spatial_sdk::*;
+    use spatial_test_support::plugin::PluginSession;
+    use spatial_test_support::HANG_LIMIT;
 
     /// Ends a hung test. Every wait expects an answer, so the length costs
     /// nothing, and a busy machine can take seconds over a large frame.
-    const WAIT: Duration = spatial_test_support::HANG_LIMIT;
+    const WAIT: Duration = HANG_LIMIT;
 
-    struct Session {
-        stream: UnixStream,
-        server: thread::JoinHandle<Result<()>>,
-    }
-
-    impl Session {
-        fn spawn(server: PluginServer) -> Self {
-            let (stream, peer) = UnixStream::pair().unwrap();
-            stream.set_read_timeout(Some(WAIT)).unwrap();
-            let reader = peer.try_clone().unwrap();
-            let server = thread::spawn(move || server.run_over_streams(reader, peer));
-            Self { stream, server }
-        }
-
-        fn send(&mut self, message: RpcMessage) {
-            write_json_rpc(&mut self.stream, &message).unwrap();
-        }
-
-        fn request(&mut self, id: u64, method: &str, params: Value) {
-            self.send(RpcMessage::Request(RpcRequest::new(id, method, params)));
-        }
-
-        fn notify(&mut self, method: &str, params: Value) {
-            self.send(RpcMessage::Notification(RpcNotification::new(
-                method, params,
-            )));
-        }
-
-        fn next(&mut self) -> RpcMessage {
-            read_frame(&mut self.stream, None)
-                .unwrap()
-                .unwrap()
-                .decode_json_rpc()
-                .unwrap()
-        }
-
-        fn response(&mut self, id: u64) -> RpcResponse {
-            let RpcMessage::Response(response) = self.next() else {
-                panic!("expected response")
-            };
-            assert_eq!(response.id, RpcId::Number(id));
-            response
-        }
-
-        fn ok(&mut self, id: u64) -> Value {
-            let response = self.response(id);
-            assert_eq!(response.error, None);
-            response.result.unwrap_or(Value::Null)
-        }
-
-        fn finish(mut self) {
-            self.request(900, PLUGIN_SHUTDOWN, Value::Null);
-            self.ok(900);
-            self.stream.shutdown(Shutdown::Both).unwrap();
-            self.server.join().unwrap().unwrap();
-        }
+    fn spawn_session(server: PluginServer) -> PluginSession {
+        PluginSession::spawn(move |reader, peer| server.run_over_streams(reader, peer))
     }
 
     struct Lifecycle;
@@ -195,7 +141,7 @@ mod unix {
     fn discovery_capability_only_with_handler_and_distinct_rpc() {
         for present in [false, true] {
             let server = PluginServer::new(Lifecycle);
-            let mut session = Session::spawn(if present {
+            let mut session = spawn_session(if present {
                 server.with_crawler(Discovery)
             } else {
                 server
@@ -308,7 +254,7 @@ mod unix {
             })
             .with_enricher(Echo)
             .with_layout(Project);
-        let mut session = Session::spawn(server);
+        let mut session = spawn_session(server);
         session.request(1, PLUGIN_HELLO, json!({
             "protocol_version": PROTOCOL_VERSION, "host_version": "test", "plugin_id": "builtin:test", "alias": "test", "data_dir": "/data"
         }));
@@ -347,7 +293,7 @@ mod unix {
         }
         let mut seen = Vec::new();
         for _ in 0..2 {
-            let RpcMessage::Response(response) = session.next() else {
+            let RpcMessage::Response(response) = session.next_message() else {
                 panic!("expected layout response")
             };
             let id = response.id.as_u64().unwrap();
@@ -383,7 +329,7 @@ mod unix {
     #[test]
     fn heartbeat_and_cancellation_pass_an_active_handler() {
         let (started, wait) = mpsc::channel();
-        let mut session = Session::spawn(PluginServer::new(Lifecycle).with_enricher(Slow(started)));
+        let mut session = spawn_session(PluginServer::new(Lifecycle).with_enricher(Slow(started)));
         session.request(1, ENRICH_BATCH, batch());
         wait.recv_timeout(WAIT).unwrap();
         session.request(2, PLUGIN_HEARTBEAT, Value::Null);
@@ -416,8 +362,8 @@ mod unix {
         }
     }
 
-    fn expect_items(session: &mut Session, seq: u64) {
-        let RpcMessage::Notification(notification) = session.next() else {
+    fn expect_items(session: &mut PluginSession, seq: u64) {
+        let RpcMessage::Notification(notification) = session.next_message() else {
             panic!("expected source items")
         };
         assert_eq!(notification.method, SOURCE_ITEMS);
@@ -426,7 +372,7 @@ mod unix {
 
     #[test]
     fn source_ingest_waits_for_its_own_credit_and_can_be_cancelled() {
-        let mut session = Session::spawn(PluginServer::new(Lifecycle).with_source(Source));
+        let mut session = spawn_session(PluginServer::new(Lifecycle).with_source(Source));
         session.request(
             1,
             SOURCE_INGEST,
@@ -452,8 +398,8 @@ mod unix {
         assert_eq!(session.response(3).error.unwrap().code, RpcError::CANCELLED);
         session.finish();
     }
-    /// Returns a reply over the frame limit unless asked for one item.
-    struct Bulky;
+    /// Returns a reply over the configured frame limit unless asked for one item.
+    struct Bulky(usize);
     impl LayoutHandler for Bulky {
         fn project(
             &self,
@@ -463,7 +409,7 @@ mod unix {
             _: AttachmentMap,
         ) -> Result<LayoutProjectResult> {
             let summary = if params.limit > 1 {
-                "x".repeat(MAX_FRAME_BYTES)
+                "x".repeat(self.0)
             } else {
                 String::new()
             };
@@ -477,13 +423,15 @@ mod unix {
 
     #[test]
     fn an_oversized_reply_reports_a_typed_frame_error() {
+        const TEST_FRAME_LIMIT: usize = 4096;
         let server = PluginServer::new(Lifecycle)
             .with_identity(PluginIdentity {
                 plugin_dir: "/plugin".into(),
                 ..PluginIdentity::default()
             })
-            .with_layout(Bulky);
-        let mut session = Session::spawn(server);
+            .with_max_frame_bytes(TEST_FRAME_LIMIT)
+            .with_layout(Bulky(TEST_FRAME_LIMIT));
+        let mut session = spawn_session(server);
         session.request(1, PLUGIN_HELLO, json!({
             "protocol_version": PROTOCOL_VERSION, "host_version": "test", "plugin_id": "builtin:test", "alias": "test", "data_dir": "/data"
         }));
@@ -547,7 +495,7 @@ mod unix {
 
         let (acquired_tx, acquired_rx) = mpsc::channel();
         let mut session =
-            Session::spawn(PluginServer::new(Lifecycle).with_action(LeaseWorker(acquired_tx)));
+            spawn_session(PluginServer::new(Lifecycle).with_action(LeaseWorker(acquired_tx)));
         session.request(
             1,
             PLUGIN_HELLO,
@@ -570,7 +518,7 @@ mod unix {
         );
 
         // Expect host.resource_acquire.
-        let RpcMessage::Request(acq_req) = session.next() else {
+        let RpcMessage::Request(acq_req) = session.next_message() else {
             panic!("expected host.resource_acquire");
         };
         assert_eq!(acq_req.method, HOST_RESOURCE_ACQUIRE);
@@ -587,7 +535,7 @@ mod unix {
         acquired_rx.recv_timeout(WAIT).unwrap();
 
         // Wait for background auto-renewal (~1 s for ttl_ms = 3000).
-        let RpcMessage::Request(renew_req) = session.next() else {
+        let RpcMessage::Request(renew_req) = session.next_message() else {
             panic!("expected host.resource_renew");
         };
         assert_eq!(renew_req.method, HOST_RESOURCE_RENEW);
@@ -600,7 +548,7 @@ mod unix {
         // Cancel the handler RPC; guard.update and Drop release must still complete cleanly.
         session.notify(CANCEL_REQUEST, json!({ "request_id": 2 }));
 
-        let RpcMessage::Request(upd_req) = session.next() else {
+        let RpcMessage::Request(upd_req) = session.next_message() else {
             panic!("expected host.resource_update");
         };
         assert_eq!(upd_req.method, HOST_RESOURCE_UPDATE);
@@ -616,7 +564,7 @@ mod unix {
             }),
         )));
 
-        let RpcMessage::Request(rel_req) = session.next() else {
+        let RpcMessage::Request(rel_req) = session.next_message() else {
             panic!("expected host.resource_release on drop");
         };
         assert_eq!(rel_req.method, HOST_RESOURCE_RELEASE);
@@ -654,13 +602,13 @@ mod unix {
             }
         }
 
-        let mut session = Session::spawn(PluginServer::new(Lifecycle).with_action(Waiter));
+        let mut session = spawn_session(PluginServer::new(Lifecycle).with_action(Waiter));
         session.request(
             1,
             ACTION_EXECUTE,
             json!({ "action_id": "wait", "job_id": "j2" }),
         );
-        let RpcMessage::Request(acq_req) = session.next() else {
+        let RpcMessage::Request(acq_req) = session.next_message() else {
             panic!("expected host.resource_acquire");
         };
         assert_eq!(acq_req.method, HOST_RESOURCE_ACQUIRE);
@@ -672,7 +620,7 @@ mod unix {
         let mut saw_cancel_forward = false;
         let mut saw_handler_reply = false;
         while !(saw_cancel_forward && saw_handler_reply) {
-            match session.next() {
+            match session.next_message() {
                 RpcMessage::Notification(n) if n.method == CANCEL_REQUEST => {
                     assert_eq!(
                         n.params["request_id"],
@@ -700,7 +648,7 @@ mod unix {
             }),
         )));
 
-        let RpcMessage::Request(auto_rel) = session.next() else {
+        let RpcMessage::Request(auto_rel) = session.next_message() else {
             panic!("expected automatic host.resource_release for late grant");
         };
         assert_eq!(auto_rel.method, HOST_RESOURCE_RELEASE);
@@ -797,7 +745,7 @@ mod unix {
         let (started_tx, started_rx) = mpsc::channel();
         let (pause_entered_tx, pause_entered_rx) = mpsc::channel();
         let (pause_release_tx, pause_release_rx) = mpsc::channel();
-        let mut session = Session::spawn(
+        let mut session = spawn_session(
             PluginServer::new(CtrlLifecycle {
                 events: Arc::clone(&events),
                 pause_entered: pause_entered_tx,
@@ -918,7 +866,7 @@ mod unix {
         }
 
         let (closed_tx, closed_rx) = mpsc::channel();
-        let mut session = Session::spawn(
+        let mut session = spawn_session(
             PluginServer::new(Lifecycle)
                 .with_layout(Project)
                 .with_reactive(DemoReactive(closed_tx)),
@@ -966,7 +914,7 @@ mod unix {
             REACTIVE_SESSION_OPEN,
             json!({ "session_id": "s1", "reactive_id": "live" }),
         );
-        let RpcMessage::Notification(panel_push) = session.next() else {
+        let RpcMessage::Notification(panel_push) = session.next_message() else {
             panic!("expected host.reactive_panel_update notification");
         };
         assert_eq!(panel_push.method, HOST_REACTIVE_PANEL_UPDATE);
@@ -989,7 +937,7 @@ mod unix {
                 "target_cube": [0.0, 0.0, -3.0],
             }),
         );
-        let RpcMessage::Request(unproj_req) = session.next() else {
+        let RpcMessage::Request(unproj_req) = session.next_message() else {
             panic!("expected host.unproject");
         };
         assert_eq!(unproj_req.method, HOST_UNPROJECT);
@@ -1046,7 +994,7 @@ mod unix {
         }
 
         let (tx, rx) = mpsc::channel();
-        let mut session = Session::spawn(PluginServer::new(ChannelLifecycle(tx)));
+        let mut session = spawn_session(PluginServer::new(ChannelLifecycle(tx)));
         session.request(
             1,
             PLUGIN_HELLO,
@@ -1082,7 +1030,7 @@ mod unix {
             }),
         );
 
-        let RpcMessage::Request(pub_req) = session.next() else {
+        let RpcMessage::Request(pub_req) = session.next_message() else {
             panic!("expected host.channel_publish request");
         };
         assert_eq!(pub_req.method, HOST_CHANNEL_PUBLISH);

@@ -8,7 +8,7 @@ use spatial_api::ControlOption;
 
 use crate::choice_control::{ComboChoices, ComboOwner, MenuCombobox};
 use crate::hud_style::HudKey;
-use crate::input_bindings::{update_control_input_state, update_typing_focus};
+use crate::input_bindings::{update_control_input_state, update_typing_focus, Chord, Input};
 use crate::menu_layout_tests::{
     inherit_visibility, inside, layout_app, layout_camera, layout_fixture, rect, same, show,
     SCREENS,
@@ -20,7 +20,7 @@ use crate::{
     dragged_sliders, handle_pause_menu_buttons, handle_text_entry_keyboard, update_pause_panels,
     Action, BindingEditor, ButtonInteractionQuery, ComboboxPlugin, ControlBindings, ControlInput,
     ControlInputState, ControlPanelState, FocusRegion, MenuFocus, MenuSliderQuery, OwnKeys,
-    PauseMenuState, PauseScreen, TextEntry, TextEntryBox, TextEntryTarget, TypingFocus,
+    PauseMenuState, PauseScreen, SafeAnswer, TextEntry, TextEntryBox, TextEntryTarget, TypingFocus,
     ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
 };
 
@@ -115,9 +115,16 @@ fn column(app: &mut App, region: FocusRegion, left: f32, count: usize) -> (Entit
 }
 
 fn send(app: &mut App, key_code: KeyCode, state: ButtonState, repeat: bool) {
+    let logical_key = match key_code {
+        KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::Space => Key::Space,
+        KeyCode::KeyX => Key::Character("x".into()),
+        _ => Key::Unidentified(NativeKey::Unidentified),
+    };
     app.world_mut().write_message(KeyboardInput {
         key_code,
-        logical_key: Key::Unidentified(NativeKey::Unidentified),
+        logical_key,
         state,
         text: None,
         repeat,
@@ -171,13 +178,20 @@ fn go_to(app: &mut App, key: KeyCode, control: Entity) {
 #[derive(Resource, Default)]
 struct Click(Option<Entity>);
 
+/// Keeps the left button down, on nothing.
+#[derive(Resource)]
+struct HoldsButton;
+
 /// Stands in for the pointer, which needs a real window.
 fn click_control(
     mut click: ResMut<Click>,
+    held: Option<Res<HoldsButton>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut interactions: Query<&mut Interaction>,
 ) {
-    if let Some(control) = click.0.take() {
+    if held.is_some() {
+        mouse.press(MouseButton::Left);
+    } else if let Some(control) = click.0.take() {
         mouse.press(MouseButton::Left);
         *interactions.get_mut(control).unwrap() = Interaction::Pressed;
     } else if mouse.pressed(MouseButton::Left) {
@@ -295,6 +309,7 @@ fn a_dialog_keeps_the_focus_and_returns_it_to_what_opened_it() {
     let mut app = bare_menu();
     let (_, page) = column(&mut app, FocusRegion::page(), 0.0, 3);
     let (dialog, answers) = column(&mut app, FocusRegion::dialog(), 200.0, 2);
+    app.world_mut().entity_mut(answers[1]).insert(SafeAnswer);
     let set_open = |app: &mut App, open: bool| {
         app.world_mut().get_mut::<Node>(dialog).unwrap().display = crate::display_if(open);
         app.update();
@@ -306,13 +321,13 @@ fn a_dialog_keeps_the_focus_and_returns_it_to_what_opened_it() {
     assert_eq!(ringed(&mut app), Some(page[1]));
 
     set_open(&mut app, true);
-    assert_eq!(ringed(&mut app), Some(answers[0]));
-    for expected in [answers[1], answers[0]] {
+    assert_eq!(ringed(&mut app), Some(answers[1]), "not the one that acts");
+    for expected in [answers[0], answers[1]] {
         tap(&mut app, KeyCode::Tab);
         assert_eq!(ringed(&mut app), Some(expected), "Tab stays in the dialog");
     }
     tap(&mut app, KeyCode::ArrowLeft);
-    assert_eq!(ringed(&mut app), Some(answers[0]), "so do the arrows");
+    assert_eq!(ringed(&mut app), Some(answers[1]), "so do the arrows");
 
     set_open(&mut app, false);
     assert_eq!(ringed(&mut app), Some(page[1]));
@@ -526,14 +541,14 @@ fn enter_opens_a_text_box_without_typing_and_tab_leaves_it() {
     let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 2);
     app.world_mut()
         .entity_mut(keys[0])
-        .insert(TextEntryBox(TextEntryTarget::SourceField));
+        .insert(TextEntryBox(TextEntryTarget::PluginField));
     let well = keys[0];
     app.add_systems(
         Update,
         (move |buttons: Query<&Interaction, Changed<Interaction>>,
                mut entry: ResMut<TextEntry>| {
             if buttons.get(well) == Ok(&Interaction::Pressed) {
-                entry.begin(TextEntryTarget::SourceField, "ab");
+                entry.begin(TextEntryTarget::PluginField, "ab");
             }
         })
         .before(handle_text_entry_keyboard),
@@ -546,7 +561,7 @@ fn enter_opens_a_text_box_without_typing_and_tab_leaves_it() {
         assert_eq!(
             app.world()
                 .resource::<TextEntry>()
-                .text(TextEntryTarget::SourceField),
+                .text(TextEntryTarget::PluginField),
             Some("ab"),
             "{key:?}"
         );
@@ -559,7 +574,7 @@ fn enter_opens_a_text_box_without_typing_and_tab_leaves_it() {
         assert_eq!(
             app.world_mut()
                 .resource_mut::<TextEntry>()
-                .take_submitted(TextEntryTarget::SourceField)
+                .take_submitted(TextEntryTarget::PluginField)
                 .as_deref(),
             Some("ab"),
             "Tab hands a form's text over"
@@ -934,4 +949,431 @@ fn discover_keeps_its_arrows_until_tab_and_gets_them_back() {
     app.update();
     tap(&mut app, KeyCode::ArrowDown);
     assert_eq!(app.world().resource::<Turned>().0, 3);
+}
+
+/// A page whose first control is a box for `target`, holding "ab", with the
+/// ring on it.
+fn page_with_box(target: TextEntryTarget) -> (App, Vec<Entity>) {
+    let mut app = bare_menu();
+    let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 2);
+    let well = keys[0];
+    app.world_mut()
+        .entity_mut(well)
+        .insert(TextEntryBox(target));
+    app.add_systems(
+        Update,
+        (move |buttons: Query<&Interaction, Changed<Interaction>>,
+               mut entry: ResMut<TextEntry>| {
+            if buttons.get(well) == Ok(&Interaction::Pressed) && !entry.is_active() {
+                entry.begin(target, "ab");
+            }
+        })
+        .before(handle_text_entry_keyboard),
+    );
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Tab);
+    assert_eq!(ringed(&mut app), Some(well));
+    (app, keys)
+}
+
+fn is_editing(app: &App) -> bool {
+    app.world().resource::<TextEntry>().is_active()
+}
+
+fn submitted(app: &mut App, target: TextEntryTarget) -> Option<String> {
+    app.world_mut()
+        .resource_mut::<TextEntry>()
+        .take_submitted(target)
+}
+
+#[test]
+fn an_enter_held_on_a_box_opens_it_and_starts_nothing() {
+    for target in [
+        TextEntryTarget::SessionCommand,
+        TextEntryTarget::DiscoveryQuery,
+    ] {
+        let (mut app, _) = page_with_box(target);
+        send(&mut app, KeyCode::Enter, ButtonState::Pressed, false);
+        app.update();
+        for _ in 0..5 {
+            send(&mut app, KeyCode::Enter, ButtonState::Pressed, true);
+            app.update();
+        }
+        send(&mut app, KeyCode::Enter, ButtonState::Released, false);
+        app.update();
+        assert!(is_editing(&app), "{target:?}");
+        assert_eq!(submitted(&mut app, target), None, "{target:?}");
+        tap(&mut app, KeyCode::Enter);
+        assert_eq!(submitted(&mut app, target).as_deref(), Some("ab"));
+    }
+}
+
+#[test]
+fn a_letter_and_tab_in_one_frame_are_typed_and_then_leave() {
+    /// Everything the box ever held.
+    #[derive(Resource, Default)]
+    struct Draft(String);
+    let target = TextEntryTarget::SourceField;
+    let (mut app, keys) = page_with_box(target);
+    app.init_resource::<Draft>().add_systems(
+        Update,
+        (move |entry: Res<TextEntry>, mut draft: ResMut<Draft>| {
+            if let Some(text) = entry.text(target) {
+                draft.0 = text.to_owned();
+            }
+        })
+        .after(handle_text_entry_keyboard),
+    );
+    tap(&mut app, KeyCode::Enter);
+    for key in [KeyCode::KeyX, KeyCode::Tab] {
+        send(&mut app, key, ButtonState::Pressed, false);
+        send(&mut app, key, ButtonState::Released, false);
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Draft>().0, "abx");
+    assert_eq!(ringed(&mut app), Some(keys[1]));
+    assert!(!is_editing(&app));
+    assert_eq!(submitted(&mut app, target), None, "only Enter submits");
+}
+
+/// How often the pause key and the controls key were pressed.
+#[derive(Resource, Default)]
+struct Shortcuts {
+    pause: usize,
+    controls: usize,
+}
+
+/// Leaves the menu on the pause key, as the viewer does.
+fn with_shortcuts(app: &mut App) {
+    app.init_resource::<Shortcuts>().add_systems(
+        Update,
+        (|input: ControlInput,
+          mut count: ResMut<Shortcuts>,
+          mut entry: ResMut<TextEntry>,
+          mut menu: ResMut<PauseMenuState>| {
+            if input.just_pressed(Action::ShowControls) {
+                count.controls += 1;
+            }
+            if input.just_pressed(Action::PauseMenu) {
+                count.pause += 1;
+                if entry.is_active() {
+                    entry.cancel();
+                } else {
+                    menu.resume();
+                }
+            }
+        })
+        .after(update_typing_focus),
+    );
+}
+
+#[test]
+fn keys_of_one_frame_act_in_the_order_they_came() {
+    let mut app = bare_menu();
+    with_shortcuts(&mut app);
+    let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 1);
+    app.update();
+    app.update();
+    let both = |app: &mut App, order: [KeyCode; 2]| {
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        tap(app, KeyCode::Tab);
+        app.world_mut().resource_mut::<Presses>().0.clear();
+        for key in order {
+            send(app, key, ButtonState::Pressed, false);
+        }
+        app.update();
+        let is_open = app.world().resource::<PauseMenuState>().paused;
+        for key in order {
+            send(app, key, ButtonState::Released, false);
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(!app.world().resource::<PauseMenuState>().paused);
+        (
+            is_open,
+            std::mem::take(&mut app.world_mut().resource_mut::<Presses>().0),
+        )
+    };
+    assert_eq!(
+        both(&mut app, [KeyCode::Escape, KeyCode::Enter]),
+        (false, vec![]),
+        "the menu was left before Enter"
+    );
+    assert_eq!(
+        both(&mut app, [KeyCode::Enter, KeyCode::Escape]),
+        (true, vec![keys[0]]),
+        "Enter pressed the key before the menu was left"
+    );
+}
+
+#[test]
+fn a_dialog_that_arrives_with_enter_stops_no_later_press() {
+    let mut app = bare_menu();
+    let (_, page) = column(&mut app, FocusRegion::page(), 0.0, 1);
+    let (dialog, answers) = column(&mut app, FocusRegion::dialog(), 200.0, 2);
+    app.world_mut().entity_mut(answers[1]).insert(SafeAnswer);
+    app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::None;
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Tab);
+
+    // The host's answer opens it in the frame Enter goes down.
+    app.add_systems(
+        Update,
+        move |mut nodes: Query<&mut Node>, mut is_done: Local<bool>| {
+            if !std::mem::replace(&mut *is_done, true) {
+                nodes.get_mut(dialog).unwrap().display = Display::Flex;
+            }
+        },
+    );
+    send(&mut app, KeyCode::Enter, ButtonState::Pressed, false);
+    app.update();
+    assert_eq!(
+        app.world().resource::<Presses>().0,
+        [page[0]],
+        "pressed at once"
+    );
+    for _ in 0..4 {
+        send(&mut app, KeyCode::Enter, ButtonState::Pressed, true);
+        app.update();
+    }
+    assert_eq!(
+        app.world().resource::<Presses>().0,
+        [page[0]],
+        "and only then"
+    );
+    assert_eq!(ringed(&mut app), Some(answers[1]));
+}
+
+#[test]
+fn a_menu_key_bound_to_pause_or_the_controls_does_only_that() {
+    let mut app = bare_menu();
+    with_shortcuts(&mut app);
+    let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 3);
+    app.update();
+    app.update();
+    let bind = |app: &mut App, action, key| {
+        app.world_mut()
+            .resource_mut::<ControlBindings>()
+            .set_slot(action, 1, Some(Chord::plain(Input::Key(key))))
+            .unwrap();
+    };
+    tap(&mut app, KeyCode::ArrowDown);
+    bind(&mut app, Action::ShowControls, KeyCode::Enter);
+    tap(&mut app, KeyCode::Enter);
+    assert_eq!(app.world().resource::<Shortcuts>().controls, 1);
+    assert!(app.world().resource::<Presses>().0.is_empty());
+    tap(&mut app, KeyCode::Space);
+    assert_eq!(app.world().resource::<Presses>().0, [keys[0]]);
+
+    bind(&mut app, Action::PauseMenu, KeyCode::ArrowDown);
+    app.update();
+    send(&mut app, KeyCode::ArrowDown, ButtonState::Pressed, false);
+    app.update();
+    let world = app.world();
+    assert_eq!(world.resource::<Shortcuts>().pause, 1);
+    assert!(!world.resource::<PauseMenuState>().paused);
+    assert!(
+        !world.resource::<MenuFocus>().shows(keys[1]),
+        "the focus stayed where it was"
+    );
+}
+
+#[test]
+fn a_space_bound_to_pause_is_still_typed() {
+    let target = TextEntryTarget::SourceField;
+    let (mut app, _) = page_with_box(target);
+    with_shortcuts(&mut app);
+    tap(&mut app, KeyCode::Enter);
+    app.world_mut()
+        .resource_mut::<ControlBindings>()
+        .set_slot(
+            Action::PauseMenu,
+            1,
+            Some(Chord::plain(Input::Key(KeyCode::Space))),
+        )
+        .unwrap();
+    tap(&mut app, KeyCode::Space);
+    let entry = app.world().resource::<TextEntry>();
+    assert_eq!(entry.text(target), Some("ab "));
+    assert_eq!(app.world().resource::<Shortcuts>().pause, 0);
+}
+
+#[test]
+fn no_key_moves_or_presses_while_the_button_holds_something() {
+    let mut app = bare_menu();
+    let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 3);
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Tab);
+    app.insert_resource(HoldsButton);
+    app.update();
+    for key in [
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::ArrowDown,
+        KeyCode::Space,
+    ] {
+        tap(&mut app, key);
+        assert_eq!(ringed(&mut app), None, "{key:?}");
+    }
+    // Still down when the button is let go, it goes on doing nothing.
+    send(&mut app, KeyCode::Tab, ButtonState::Pressed, false);
+    app.update();
+    app.world_mut().remove_resource::<HoldsButton>();
+    for _ in 0..3 {
+        app.update();
+        send(&mut app, KeyCode::Tab, ButtonState::Pressed, true);
+    }
+    app.update();
+    assert_eq!(ringed(&mut app), None);
+    assert!(app.world().resource::<Presses>().0.is_empty());
+    send(&mut app, KeyCode::Tab, ButtonState::Released, false);
+    tap(&mut app, KeyCode::Tab);
+    assert_eq!(ringed(&mut app), Some(keys[1]));
+}
+
+#[test]
+fn a_letter_held_when_a_box_closes_flies_nowhere() {
+    #[derive(Resource, Default)]
+    struct Moved(bool);
+    let (mut app, _) = page_with_box(TextEntryTarget::SourceField);
+    app.init_resource::<Moved>().add_systems(
+        Update,
+        (|input: ControlInput, mut moved: ResMut<Moved>| {
+            moved.0 |= input.pressed(Action::MoveForward);
+        })
+        .after(update_typing_focus),
+    );
+    app.world_mut()
+        .resource_mut::<ControlBindings>()
+        .set_slot(
+            Action::MoveForward,
+            0,
+            Some(Chord::plain(Input::Key(KeyCode::KeyX))),
+        )
+        .unwrap();
+    tap(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    app.update();
+    app.world_mut().resource_mut::<TextEntry>().cancel();
+    app.world_mut().resource_mut::<PauseMenuState>().resume();
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(!app.world().resource::<Moved>().0);
+    send(&mut app, KeyCode::KeyX, ButtonState::Released, false);
+    app.update();
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    app.update();
+    assert!(app.world().resource::<Moved>().0, "pressed anew, it flies");
+}
+
+#[test]
+fn a_dialog_that_names_no_safe_answer_takes_no_blind_enter() {
+    let mut app = bare_menu();
+    let (_, page) = column(&mut app, FocusRegion::page(), 0.0, 1);
+    let (dialog, answers) = column(&mut app, FocusRegion::dialog(), 200.0, 2);
+    app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::None;
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Tab);
+    assert_eq!(ringed(&mut app), Some(page[0]));
+    app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::Flex;
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Enter);
+    tap(&mut app, KeyCode::Space);
+    assert!(app.world().resource::<Presses>().0.is_empty());
+    tap(&mut app, KeyCode::Tab);
+    assert_eq!(ringed(&mut app), Some(answers[0]));
+}
+
+#[test]
+fn every_dialog_names_its_safe_answer() {
+    let mut app = layout_app(SIZE);
+    let world = app.world_mut();
+    let dialogs: Vec<Entity> = world
+        .query::<(Entity, &FocusRegion)>()
+        .iter(world)
+        .filter(|(_, region)| region.is_dialog())
+        .map(|(entity, _)| entity)
+        .collect();
+    assert!(dialogs.len() >= 4, "the menu's dialogs");
+    let safe: Vec<Entity> = world
+        .query_filtered::<Entity, With<SafeAnswer>>()
+        .iter(world)
+        .collect();
+    for dialog in dialogs {
+        let count = safe
+            .iter()
+            .filter(|answer| inside(world, **answer, dialog))
+            .count();
+        assert_eq!(count, 1, "{}", label(world, dialog));
+    }
+}
+
+#[test]
+fn enter_on_a_control_scrolled_away_only_brings_it_back() {
+    let mut app = bare_menu();
+    let mut keys = Vec::new();
+    let body = app
+        .world_mut()
+        .spawn((
+            Node {
+                width: Val::Px(200.0),
+                height: Val::Px(100.0),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            FocusRegion::page(),
+        ))
+        .with_children(|column| {
+            for _ in 0..12 {
+                keys.push(column.spawn((key_node(), HudKey::raised())).id());
+            }
+        })
+        .id();
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::Tab);
+    for key in [KeyCode::Enter, KeyCode::Space] {
+        app.world_mut().resource_mut::<Presses>().0.clear();
+        app.world_mut().get_mut::<ScrollPosition>(body).unwrap().y = 150.0;
+        app.update();
+        tap(&mut app, key);
+        let world = app.world();
+        assert!(world.resource::<Presses>().0.is_empty(), "{key:?}");
+        assert_eq!(world.get::<ScrollPosition>(body).unwrap().y, 0.0);
+        tap(&mut app, key);
+        assert_eq!(app.world().resource::<Presses>().0, [keys[0]], "{key:?}");
+    }
+}
+
+#[test]
+fn a_control_off_for_a_moment_keeps_the_focus_and_takes_no_press() {
+    let mut app = bare_menu();
+    let (_, keys) = column(&mut app, FocusRegion::page(), 0.0, 3);
+    app.update();
+    app.update();
+    tap(&mut app, KeyCode::ArrowDown);
+    app.world_mut().entity_mut(keys[0]).insert((
+        HudKey::raised().with_disabled(true),
+        crate::focus::BrieflyOff,
+    ));
+    app.update();
+    tap(&mut app, KeyCode::Enter);
+    assert_eq!(ringed(&mut app), Some(keys[0]));
+    assert!(app.world().resource::<Presses>().0.is_empty());
+    app.world_mut()
+        .entity_mut(keys[0])
+        .insert(HudKey::raised())
+        .remove::<crate::focus::BrieflyOff>();
+    tap(&mut app, KeyCode::Enter);
+    assert_eq!(app.world().resource::<Presses>().0, [keys[0]]);
 }

@@ -1652,7 +1652,8 @@ mod tests {
     #[test]
     fn decode_single_mid_tile_times_out_and_cleans_up_hanging_video() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran,
+            write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -1661,11 +1662,10 @@ mod tests {
 
         let pid_file = dir.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
         let video_path = dir.join("hang_mid.mp4");
         std::fs::write(&video_path, b"synthetic video").unwrap();
-        let meta = MidPendingMeta {
+        let meta = Arc::new(MidPendingMeta {
             image_id: 1,
             visual_hash: 1,
             face_path: Some(video_path.to_string_lossy().into()),
@@ -1673,16 +1673,17 @@ mod tests {
             video_still_seconds: Some(1.0),
             source_size: Some(UVec2::new(128, 128)),
             scale: 1.0,
-        };
+        });
 
-        let (mid, base) = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_single_mid_tile hanging video",
-            move || {
-                let cancel = CancelToken::new();
-                decode_single_mid_tile(&meta, false, None, None, &cancel)
-            },
-        );
+        let (mid, base) = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let meta = meta.clone();
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_single_mid_tile hanging video",
+                move || decode_single_mid_tile(&meta, false, None, None, &CancelToken::new()),
+            )
+        });
         assert!(mid.is_none() && base.is_none());
         assert_single_pid_reaped(&pid_file, "mid tile loader");
     }

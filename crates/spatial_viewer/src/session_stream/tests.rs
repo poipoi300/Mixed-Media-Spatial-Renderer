@@ -3,7 +3,7 @@ use crate::folders::{FolderKey, ManualPlacement};
 use crate::{
     catalog_load::{
         apply_control_submit_requests,
-        tests::{catalog_app, test_snapshot},
+        tests::{catalog_app, fills_the_view, part_of_view_filled, settle_folders, test_snapshot},
     },
     effects::absolute_test_path,
     image_loading::make_test_resident,
@@ -618,7 +618,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.frame.as_ref().unwrap().epoch, 2);
     assert_eq!(session.last_activity_seq, 1);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
 
     let mut remove = delta(2, 1);
     if let CatalogStreamEvent::Delta {
@@ -1497,7 +1497,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
         !session.connected && session.frame.is_some()
     });
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.retry, 1);
     advance_until(&mut app, |app| {
         app.world()
@@ -1508,7 +1508,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
     });
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.last_activity_seq, 0);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(
         app.world().resource::<ExplorerScene>().projection.points[0].image_id,
         9
@@ -1784,12 +1784,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     assert!(!report.yielded);
     assert!(!report.lend_gpu);
     assert!(!app.world().resource::<ImageLoadingState>().uploads_paused());
-    assert!(
-        !app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144))
-            .1
-    );
+    assert!(!app.world().resource::<SessionStreamTask>().gpu_policy().1);
     assert_eq!(
         app.world().resource::<WinitSettings>().focused_mode,
         WinitSettings::game().focused_mode
@@ -2113,10 +2108,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(1, 1, true, Some(0)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Transport disconnect holds the lowered ceiling until a new epoch connects.
@@ -2127,10 +2120,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
         .resource_mut::<StartMenuState>()
         .set_status("Session disconnected, reconnecting");
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Epoch 2 reconnects after the server finished work (no Activity follows):
@@ -2150,7 +2141,7 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     );
     app.update();
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.connection_status, None);
     assert_eq!(
         app.world().resource::<StartMenuState>().status,
@@ -2163,10 +2154,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(3, 1, true, Some(128)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(128), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(128)), true)
     );
 }
 
@@ -2196,35 +2185,23 @@ fn session_without_explicit_ceiling_follows_slider_and_yields_on_activity() {
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
-    );
-    assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(10_240)),
-        (mib_bytes(10_240), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 
     send(&stream, activity(1, 1, true, Some(512)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(512), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(512)), true)
     );
 
     // Clean reconnect without busy activity restores the full slider budget.
     send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 }
 
@@ -4739,4 +4716,73 @@ fn a_stopped_sessions_rejections_do_not_hide_the_next_ones() {
 
     let controls = app.world().resource::<ControlPanelState>();
     assert_eq!(controls.last_error.as_deref(), Some("new"));
+}
+
+fn camera(app: &mut App) -> Entity {
+    let world = app.world_mut();
+    let mut cameras = world.query_filtered::<Entity, With<FlyCamera>>();
+    cameras.single(world).unwrap()
+}
+
+#[test]
+fn resetting_the_layout_of_a_session_shows_the_whole_of_it_again() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let points = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(1, 1, &points));
+    app.update();
+    let camera = camera(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+
+    // One is dragged far off, so the view that shows it all is another one
+    // than after the reset.
+    let far = Vec3::new(3000.0, 0.0, 0.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().place(2, ManualPlacement::Loose(far));
+    let mut folders = app.world_mut().resource_mut::<FolderViewState>();
+    folders.relayout(None);
+    settle_folders(&mut app);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert!(scene.image_points.iter().any(|point| point.position == far));
+
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation = Vec3::new(1.0, 2.0, 300.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().clear();
+    app.world_mut()
+        .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
+        .reset_with_relayout();
+    // The session has nothing new while the layout is worked out.
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .reset_to_first_open();
+    settle_folders(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+}
+
+#[test]
+fn a_session_fits_its_catalog_again_for_new_items_only() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let camera = camera(&mut app);
+    let last_placed = |app: &App| {
+        let camera = app.world().entity(camera);
+        camera.get_ref::<Transform>().unwrap().last_changed()
+    };
+    let first = last_placed(&app);
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    assert!(last_placed(&app) == first, "nothing came, so nothing moves");
+    let more = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(2, 1, &more));
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .last_projection_rebuild = None;
+    app.update();
+    assert!(last_placed(&app) != first);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
 }

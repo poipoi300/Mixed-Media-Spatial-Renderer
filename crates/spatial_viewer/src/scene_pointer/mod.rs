@@ -56,8 +56,9 @@ use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::ui::{ComputedNode, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{CursorOptions, PrimaryWindow};
+use spatial_viewer_ui::discovery_panel::review::DOUBLE_CLICK_SECONDS;
 use spatial_viewer_ui::{
-    ContextMenuRootMarker, InputFramesPlugin, PanelButton, PauseMenuState,
+    ContextMenuRootMarker, InputFrames, InputFramesPlugin, PanelButton, PauseMenuState,
     RenderResolutionSettings, UiInputCapture, UiInputCaptureSystems, WorldRightClick,
 };
 
@@ -137,7 +138,7 @@ impl Plugin for ScenePointerPlugin {
                     )
                         .in_set(ScenePointerSystems::Offer),
                     resolve_scene_pointer.in_set(ScenePointerSystems::Resolve),
-                    tell_interface.in_set(ScenePointerSystems::Deliver),
+                    (tell_interface, keep_drawing).in_set(ScenePointerSystems::Deliver),
                 ),
             );
     }
@@ -354,6 +355,10 @@ pub(crate) struct ScenePointer {
     view: Transform,
     owner: PointerOwner,
     press: Option<Press>,
+    /// The last click on something in the scene, and when its press came,
+    /// while a second one would make it a double-click.
+    last_click: Option<(PointerTarget, f64)>,
+    double_clicked: Option<PointerTarget>,
     right_clicked: Option<PointerOwner>,
     /// This frame's wheel events, in notches, upward positive.
     wheel: Vec<f32>,
@@ -364,6 +369,8 @@ impl ScenePointer {
     /// press still held ends, as no click.
     fn take_away(&mut self) {
         self.owner = PointerOwner::Nobody;
+        self.last_click = None;
+        self.double_clicked = None;
         self.right_clicked = None;
         self.wheel.clear();
         if let Some(press) = &mut self.press {
@@ -465,6 +472,30 @@ impl ScenePointer {
     /// A press ended this frame as a click: quick and motionless.
     pub(crate) fn clicked(&self) -> bool {
         self.ended() && self.press.as_ref().is_some_and(|press| press.clicks)
+    }
+
+    /// What in the scene was double-clicked, on the frame its second click
+    /// ends. Each of the two is a click of its own as well, and the first is
+    /// not held back to wait for the second. The arrows of the translate
+    /// gizmo, which the first may bring up right there, are not in the way.
+    pub(crate) fn double_clicked(&self) -> Option<&PointerTarget> {
+        self.double_clicked.as_ref()
+    }
+
+    /// Takes in the press that ended this frame, as the first or the second
+    /// click of a double-click or as neither.
+    fn follow_clicks(&mut self) {
+        let previous = self.last_click.take();
+        let click = self.press.as_ref().and_then(Press::plain_click);
+        let Some((target, since)) = click else {
+            return;
+        };
+        if previous.is_some_and(|(on, first)| on == target && since - first <= DOUBLE_CLICK_SECONDS)
+        {
+            self.double_clicked = Some(target);
+        } else {
+            self.last_click = Some((target, since));
+        }
     }
 
     /// Who was right-clicked this frame: a right press released before it
@@ -731,6 +762,7 @@ fn resolve_scene_pointer(
     pointer.wheel.extend(notches);
     let right_clicked = right_clicks.read().count() > 0;
     pointer.right_clicked = None;
+    pointer.double_clicked = None;
     if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture.as_deref()) {
         pointer.take_away();
         return;
@@ -764,9 +796,21 @@ fn resolve_scene_pointer(
     };
 
     match &mut pointer.press {
-        Some(press) => press.go_on(&input, right_drag.pointer_travel()),
+        Some(press) => {
+            press.go_on(&input, right_drag.pointer_travel(), &pointer.wheel);
+            if press.phase == PressPhase::Ended {
+                pointer.follow_clicks();
+            }
+        }
         None => {
             pointer.press = Press::beginning(&input, &hovered, pointer.free, &pointer.view);
+            if let Some(press) = &mut pointer.press {
+                if let Some(PointerTarget::TranslateGizmo(_)) =
+                    hovered.target().map(|hit| &hit.target)
+                {
+                    press.clicks_on = owner_among(&place, |layer| layer == PointerLayer::Scene);
+                }
+            }
         }
     }
 
@@ -782,6 +826,14 @@ fn resolve_scene_pointer(
         Some(press) => (press.owner.clone(), press.aim),
         None => (hovered, pointer.free),
     };
+}
+
+/// Keeps the viewer at full speed for input that still waits for its frame,
+/// and for a held press, which what it holds follows.
+fn keep_drawing(mut commands: Commands, pointer: Res<ScenePointer>, frames: Res<InputFrames>) {
+    if pointer.holds() || frames.is_waiting() {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
 }
 
 /// Tells the interface to leave what comes with a press on the scene to that,

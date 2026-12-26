@@ -1,34 +1,29 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::ops::Deref;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
-use spatial_api::SpatialApiClient;
 use spatial_host::pkgmgr::PkgOptions;
 use spatial_host::resources::{ResourceConfig, ResourceProbe};
 use spatial_host::server::Host;
 use spatial_plugin_protocol::{GpuVramSource, ResourceQueryResult};
-use tiny_http::Server;
+use spatial_test_support::host::HostHarness;
 
 const TOKEN: &str = "resource-scheduler-test-token";
 
 struct Harness {
-    api: SpatialApiClient,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    inner: HostHarness,
+    #[cfg(unix)]
+    host: Arc<Host>,
 }
 
 impl Harness {
     fn with_probe(state: &Path, plugins: Option<&Path>, probe: ResourceProbe) -> Self {
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host = Arc::new(
             Host::with_probe(
                 TOKEN.into(),
@@ -40,43 +35,27 @@ impl Harness {
             )
             .unwrap(),
         );
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(50)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-        let url = format!("http://{address}");
+        let inner = HostHarness::serve_arc(
+            TOKEN,
+            Arc::clone(&host),
+            Host::shutdown,
+            |host, request, address| {
+                let _ = host.handle(request, address);
+            },
+        );
         Self {
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            server,
-            done,
-            thread: Some(thread),
+            inner,
+            #[cfg(unix)]
+            host,
         }
     }
 }
 
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
-    }
-}
+impl Deref for Harness {
+    type Target = HostHarness;
 
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 
@@ -108,47 +87,21 @@ fn resources_endpoint_reports_probe_and_cli_override_wiring() {
     let cli_root = tempfile::tempdir().unwrap();
     let cli_plugins = cli_root.path().join("plugins");
     fs::create_dir(&cli_plugins).unwrap();
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_spatial_host"))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--token",
-                TOKEN,
-                "--gpu-vram-mib",
-                "6144",
-                "--ram-mib",
-                "12288",
-                "--cpu-limit",
-                "4",
-                "--state-dir",
-            ])
-            .arg(cli_root.path().join("state"))
-            .arg("--plugins-dir")
-            .arg(&cli_plugins)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let cli_host = HostHarness::spawn_binary(
+        Path::new(env!("CARGO_BIN_EXE_spatial_host")),
+        &cli_root.path().join("state"),
+        Some(&cli_plugins),
+        TOKEN,
+        &[
+            "--gpu-vram-mib",
+            "6144",
+            "--ram-mib",
+            "12288",
+            "--cpu-limit",
+            "4",
+        ],
     );
-    let stderr = child.0.stderr.take().unwrap();
-    let mut stderr = BufReader::new(stderr);
-    let url = loop {
-        let mut line = String::new();
-        let n = stderr.read_line(&mut line).unwrap();
-        assert!(
-            n > 0,
-            "spatial_host exited before printing listening banner"
-        );
-        if let Some(addr) = line.trim().strip_prefix("Spatial host listening on ") {
-            break addr.to_owned();
-        }
-    };
-    thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-
-    let api = SpatialApiClient::new(&url).with_token(TOKEN);
-    let cli_res: ResourceQueryResult = api.fetch_resources_as().unwrap();
+    let cli_res: ResourceQueryResult = cli_host.api.fetch_resources_as().unwrap();
     assert_eq!(cli_res.snapshot.gpu_vram_total_mib, Some(6144));
     assert_eq!(cli_res.snapshot.gpu_vram_source, GpuVramSource::Override);
     assert_eq!(cli_res.snapshot.ram_total_mib, Some(12288));
@@ -166,7 +119,7 @@ mod unix_e2e {
 
     use serde_json::{json, Value};
     use spatial_api::{
-        CatalogStreamEvent, PluginStatus, ProjectionRequest, TaskControlAction, TaskControlRequest,
+        CatalogStreamEvent, ProjectionRequest, TaskControlAction, TaskControlRequest,
         ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
         CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TASK_QUEUE,
     };
@@ -176,6 +129,7 @@ mod unix_e2e {
         ResourceAcquireResult, ResourceAcquireStatus, ResourcePauseResult, ResourceReclaimResult,
         RpcId, RpcMessage, RpcRequest, RpcResponse, PROTOCOL_VERSION,
     };
+    use spatial_test_support::plugin::PluginSession;
 
     fn write_tiny_png(path: &Path) {
         const PNG: &[u8] = &[
@@ -214,7 +168,7 @@ gpu = true
         spatial_test_support::write_script(
             dir.join("worker"),
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact unix_e2e::scheduler_worker --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact resource_scheduler::unix_e2e::scheduler_worker --nocapture\n"
             ),
         );
     }
@@ -267,9 +221,9 @@ gpu = true
             );
         }
 
-        fn wait_reply(&self, id: u64, timeout: Duration) -> Value {
+        fn wait_reply(&self, id: u64) -> Value {
             let path = self.data_dir.join(format!("reply-{id}.json"));
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             while Instant::now() < deadline {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Ok(value) = serde_json::from_slice(&bytes) {
@@ -284,9 +238,9 @@ gpu = true
             );
         }
 
-        fn wait_event(&self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> Value {
+        fn wait_event(&self, pred: impl Fn(&Value) -> bool) -> Value {
             let path = self.data_dir.join("events.jsonl");
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             while Instant::now() < deadline {
                 if let Ok(content) = fs::read_to_string(&path) {
                     for line in content.lines() {
@@ -304,27 +258,6 @@ gpu = true
                 "timed out waiting for event in {:?}; seen:\n{raw}",
                 self.data_dir
             );
-        }
-    }
-
-    fn wait_plugins_running(api: &SpatialApiClient, ids: &[&str]) {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            let list = api.list_plugins().unwrap();
-            let all_ready = ids.iter().all(|id| {
-                list.plugins
-                    .iter()
-                    .any(|p| p.id == *id && p.status == PluginStatus::Running)
-            });
-            if all_ready {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "plugins did not reach Running: {:?}",
-                list.plugins
-            );
-            thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -473,13 +406,13 @@ gpu = true
             cpu_limit: Some(8),
         });
         let harness = Harness::with_probe(&state, Some(&plugins), probe);
-        wait_plugins_running(&harness.api, &["builtin:worker_a", "builtin:worker_b"]);
+        harness.wait_plugins_running(&["builtin:worker_a", "builtin:worker_b"]);
 
         let mut a = WorkerDriver::new(&state, "builtin:worker_a");
         let mut b = WorkerDriver::new(&state, "builtin:worker_b");
 
         // Verify host_capabilities passed in plugin.hello.
-        let hello_a = a.wait_event(Duration::from_secs(3), |e| e["event"] == "hello");
+        let hello_a = a.wait_event(|e| e["event"] == "hello");
         let host_caps = hello_a["params"]["host_capabilities"]
             .as_array()
             .expect("host_capabilities array");
@@ -497,8 +430,7 @@ gpu = true
             }),
         );
         let res_a: ResourceAcquireResult =
-            serde_json::from_value(a.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(a.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_a.status, ResourceAcquireStatus::Granted);
         let lease_a1 = res_a.lease_id.unwrap();
 
@@ -506,11 +438,7 @@ gpu = true
             HOST_RESOURCE_RELEASE,
             json!({"lease_id": lease_a1, "retained_vram_mib": 4000, "retained_ram_mib": 0}),
         );
-        assert!(
-            a.wait_reply(id, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(a.wait_reply(id)["result"]["released"].as_bool().unwrap());
 
         // B requests 5000 MiB (4000 retained + 5000 > 7680) -> Stage 1 reclaims A's idle cache.
         let id = b.send_rpc(
@@ -522,10 +450,9 @@ gpu = true
                 "label": "b-after-reclaim",
             }),
         );
-        a.wait_event(Duration::from_secs(5), |e| e["event"] == "reclaim");
+        a.wait_event(|e| e["event"] == "reclaim");
         let res_b1: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_b1.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b1.reclaimed.iter().any(|p| p == "builtin:worker_a"),
@@ -535,11 +462,7 @@ gpu = true
         let lease_b1 = res_b1.lease_id.unwrap();
 
         let id = b.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_b1}));
-        assert!(
-            b.wait_reply(id, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(b.wait_reply(id)["result"]["released"].as_bool().unwrap());
 
         // --- Stage 2: Priority preemption (pause background victim, auto-resume after release) ---
         let id = a.send_rpc(
@@ -552,8 +475,7 @@ gpu = true
             }),
         );
         let res_a2: ResourceAcquireResult =
-            serde_json::from_value(a.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(a.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_a2.status, ResourceAcquireStatus::Granted);
         let lease_a2 = res_a2.lease_id.unwrap();
 
@@ -566,10 +488,9 @@ gpu = true
                 "label": "b-active-job",
             }),
         );
-        a.wait_event(Duration::from_secs(5), |e| e["event"] == "pause");
+        a.wait_event(|e| e["event"] == "pause");
         let res_b2: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_b2.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b2.preempted.iter().any(|p| p == "builtin:worker_a"),
@@ -596,11 +517,7 @@ gpu = true
             HOST_RESOURCE_RENEW,
             json!({"lease_id": lease_b2, "ttl_ms": 60_000}),
         );
-        assert!(
-            b.wait_reply(renew_id, Duration::from_secs(5))["result"]["ok"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(b.wait_reply(renew_id)["result"]["ok"].as_bool().unwrap());
         let upd_id = b.send_rpc(
             HOST_RESOURCE_UPDATE,
             json!({
@@ -609,33 +526,24 @@ gpu = true
             }),
         );
         let upd_res: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(upd_id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(upd_id)["result"].clone()).unwrap();
         assert_eq!(upd_res.status, ResourceAcquireStatus::Granted);
         let snap_rpc_id = b.send_rpc("host.resource_snapshot", json!({}));
-        let snap_rpc: ResourceQueryResult = serde_json::from_value(
-            b.wait_reply(snap_rpc_id, Duration::from_secs(5))["result"].clone(),
-        )
-        .unwrap();
+        let snap_rpc: ResourceQueryResult =
+            serde_json::from_value(b.wait_reply(snap_rpc_id)["result"].clone()).unwrap();
         assert_eq!(snap_rpc.snapshot.gpu_vram_total_mib, Some(8192));
 
         // Releasing B automatically resumes A via plugin.resource_resume.
         let rel_b2 = b.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_b2}));
-        assert!(
-            b.wait_reply(rel_b2, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
-        a.wait_event(Duration::from_secs(5), |e| {
-            e["event"] == "notification" && e["method"] == PLUGIN_RESOURCE_RESUME
-        });
+        assert!(b.wait_reply(rel_b2)["result"]["released"]
+            .as_bool()
+            .unwrap());
+        a.wait_event(|e| e["event"] == "notification" && e["method"] == PLUGIN_RESOURCE_RESUME);
 
         let rel_a2 = a.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_a2}));
-        assert!(
-            a.wait_reply(rel_a2, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(a.wait_reply(rel_a2)["result"]["released"]
+            .as_bool()
+            .unwrap());
 
         // --- Stage 3: Viewer yield + viewer_load-before-acknowledge ordering + Resource HUD ---
         let api_for_stream = harness.api.clone();
@@ -662,7 +570,7 @@ gpu = true
 
         // Wait for Snapshot to capture session_id, stream_epoch, coord_revision.
         let (session_id, stream_epoch, coord_revision) = {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let ev = event_rx
@@ -697,7 +605,7 @@ gpu = true
             .unwrap();
 
         // Wait until GET /resources sees viewer_vram_mib == 4096.
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         loop {
             let res: ResourceQueryResult = harness.api.fetch_resources_as().unwrap();
             if res.snapshot.viewer_vram_mib == 4096 {
@@ -726,7 +634,7 @@ gpu = true
 
         // Wait for Activity stream event carrying yield seq, evict_to_mib, and HUD resources.
         let (yield_seq, evict_to_mib) = {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let ev = event_rx
@@ -771,8 +679,7 @@ gpu = true
             .unwrap();
 
         let res_b3: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(acq_b3, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(acq_b3)["result"].clone()).unwrap();
         assert_eq!(res_b3.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b3.viewer_yielded,
@@ -809,7 +716,7 @@ gpu = true
             cpu_limit: Some(8),
         });
         let harness = Harness::with_probe(&state, Some(&plugins), probe);
-        wait_plugins_running(&harness.api, &["builtin:holder", "builtin:waiter"]);
+        harness.wait_plugins_running(&["builtin:holder", "builtin:waiter"]);
 
         let mut holder = WorkerDriver::new(&state, "builtin:holder");
         let mut waiter = WorkerDriver::new(&state, "builtin:waiter");
@@ -824,10 +731,8 @@ gpu = true
                 "label": "holder-lease",
             }),
         );
-        let res_h: ResourceAcquireResult = serde_json::from_value(
-            holder.wait_reply(acq_h, Duration::from_secs(5))["result"].clone(),
-        )
-        .unwrap();
+        let res_h: ResourceAcquireResult =
+            serde_json::from_value(holder.wait_reply(acq_h)["result"].clone()).unwrap();
         assert_eq!(res_h.status, ResourceAcquireStatus::Granted);
 
         // Waiter asks for 5000 MiB (6000 + 5000 > 7680) and blocks in the waiter queue.
@@ -838,19 +743,19 @@ gpu = true
                 "priority": "active",
                 "yieldable": false,
                 "label": "waiter-lease",
-                "wait_timeout_ms": 10_000,
+                "wait_timeout_ms": 60_000,
             }),
         );
 
-        // Give waiter a brief beat to register in the broker queue, then crash holder!
-        thread::sleep(Duration::from_millis(120));
+        // Wait until the scheduler has queued the waiter, then crash holder!
+        spatial_test_support::wait_until("waiter queued in resource broker", || {
+            harness.host.has_resource_waiter("builtin:waiter")
+        });
         holder.crash();
 
         // Supervisor reset() calls evict_plugin_resources -> waiter is granted immediately!
-        let res_w: ResourceAcquireResult = serde_json::from_value(
-            waiter.wait_reply(acq_w, Duration::from_secs(6))["result"].clone(),
-        )
-        .unwrap();
+        let res_w: ResourceAcquireResult =
+            serde_json::from_value(waiter.wait_reply(acq_w)["result"].clone()).unwrap();
         assert_eq!(res_w.status, ResourceAcquireStatus::Granted);
 
         let snap: ResourceQueryResult = harness.api.fetch_resources_as().unwrap();
@@ -874,41 +779,11 @@ gpu = true
         // Keep the absent daemon socket private and short enough for Unix sockets.
         let daemon_dir = tempfile::tempdir_in("/tmp").unwrap();
         let daemon_socket = daemon_dir.path().join("media-index.sock");
-        let (mut host, peer) = UnixStream::pair().unwrap();
-        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let reader = peer.try_clone().unwrap();
-        let server_thread = thread::spawn(move || {
+        let mut session = PluginSession::spawn(|reader, peer| {
             spatial_plugin_embeddings::server().run_over_streams(reader, peer)
         });
 
-        let send_req = |sock: &mut UnixStream, id: u64, method: &str, params: Value| {
-            write_json_rpc(
-                sock,
-                &RpcMessage::Request(RpcRequest::new(id, method, params)),
-            )
-            .unwrap();
-        };
-        let recv_ok = |sock: &mut UnixStream, expected_id: u64| -> Value {
-            let budget = MemoryBudget::default_plugin();
-            loop {
-                let frame = read_frame(sock, Some(&budget)).unwrap().unwrap();
-                if frame.kind != FrameKind::JsonRpc {
-                    continue;
-                }
-                if let RpcMessage::Response(resp) = frame.decode_json_rpc().unwrap() {
-                    assert_eq!(resp.id, RpcId::Number(expected_id));
-                    assert!(
-                        resp.error.is_none(),
-                        "unexpected RPC error: {:?}",
-                        resp.error
-                    );
-                    return resp.result.unwrap_or(Value::Null);
-                }
-            }
-        };
-
-        send_req(
-            &mut host,
+        session.request(
             1,
             PLUGIN_HELLO,
             json!({
@@ -920,7 +795,7 @@ gpu = true
                 "host_capabilities": ["resource_scheduler_v1", "reactive_sessions_v1"],
             }),
         );
-        let hello: PluginHelloResult = serde_json::from_value(recv_ok(&mut host, 1)).unwrap();
+        let hello: PluginHelloResult = session.result_with(1, |_| {});
         for cap in ["layout_unproject", "resource_pause", "resource_reclaim"] {
             assert!(
                 hello.capabilities.iter().any(|c| c == cap),
@@ -929,52 +804,39 @@ gpu = true
             );
         }
 
-        send_req(
-            &mut host,
+        session.request(
             2,
             PLUGIN_CONFIGURE,
             json!({"config_rev": 1, "settings": {"socket_path": daemon_socket}}),
         );
-        recv_ok(&mut host, 2);
+        session.ok_with(2, |_| {});
 
-        let pause = |sock: &mut UnixStream, id, seq| -> ResourcePauseResult {
-            send_req(
-                sock,
+        let pause = |session: &mut PluginSession, id: u64, seq: u64| -> ResourcePauseResult {
+            session.request(
                 id,
                 PLUGIN_RESOURCE_PAUSE,
                 json!({"seq": seq, "lease_ids": [], "reason": "preempt"}),
             );
-            serde_json::from_value(recv_ok(sock, id)).unwrap()
+            session.result_with(id, |_| {})
         };
-        let paused = pause(&mut host, 3, 2);
+        let paused = pause(&mut session, 3, 2);
         assert!(paused.paused, "{paused:?}");
         assert_eq!(paused.retained_vram_mib, 0);
 
         // An older pause request reports the current state without changing it.
-        assert!(pause(&mut host, 4, 1).paused);
-        write_json_rpc(
-            &mut host,
-            &RpcMessage::Notification(spatial_plugin_protocol::RpcNotification::new(
-                PLUGIN_RESOURCE_RESUME,
-                json!({"seq": 2, "lease_ids": []}),
-            )),
-        )
-        .unwrap();
-        assert!(!pause(&mut host, 5, 1).paused);
+        assert!(pause(&mut session, 4, 1).paused);
+        session.notify(PLUGIN_RESOURCE_RESUME, json!({"seq": 2, "lease_ids": []}));
+        assert!(!pause(&mut session, 5, 1).paused);
 
-        send_req(
-            &mut host,
+        session.request(
             6,
             PLUGIN_RESOURCE_RECLAIM,
             json!({"target_vram_mib": 1024, "gpu_index": 0}),
         );
-        let reclaimed: ResourceReclaimResult =
-            serde_json::from_value(recv_ok(&mut host, 6)).unwrap();
+        let reclaimed: ResourceReclaimResult = session.result_with(6, |_| {});
         assert_eq!(reclaimed.released_vram_mib, 0);
         assert_eq!(reclaimed.retained_vram_mib, 0);
 
-        send_req(&mut host, 7, PLUGIN_SHUTDOWN, Value::Null);
-        recv_ok(&mut host, 7);
-        server_thread.join().unwrap().unwrap();
+        session.finish();
     }
 }

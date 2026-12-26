@@ -13,7 +13,8 @@ use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 
 use crate::input_bindings::{
-    Action, BindingEditor, ControlBindings, ControlInputState, Modifier, TextModifierState,
+    Action, BindingEditor, ControlBindings, ControlInputState, KeyRouter, Modifier,
+    TextModifierState,
 };
 
 /// Maximum undo snapshots kept per edit session.
@@ -922,19 +923,27 @@ pub struct TextShortcutInput<'w, 's> {
     bindings: Option<Res<'w, ControlBindings>>,
     input_state: Option<Res<'w, ControlInputState>>,
     editor: Option<Res<'w, BindingEditor>>,
+    router: Option<Res<'w, KeyRouter>>,
     clipboard: Option<NonSendMut<'w, TextClipboard>>,
 }
 
 impl TextShortcutInput<'_, '_> {
-    /// Clears tracked modifiers on focus loss and drains this frame's
-    /// [`KeyboardInput`] events.
+    /// Clears tracked modifiers on focus loss and takes this frame's
+    /// [`KeyboardInput`] events: those the [`KeyRouter`] gave to text, with
+    /// every modifier's, or all of them where no menu shares the keyboard.
     pub(crate) fn drain_events(&mut self) -> Vec<KeyboardInput> {
         if let Some(messages) = self.focus_lost.as_deref() {
             if self.focus_lost_cursor.read(messages).count() > 0 {
                 self.modifiers.clear();
             }
         }
-        self.keyboard.read().cloned().collect()
+        match self.router.as_deref() {
+            Some(router) => {
+                self.keyboard.clear();
+                router.typed().to_vec()
+            }
+            None => self.keyboard.read().cloned().collect(),
+        }
     }
 
     pub(crate) fn capturing_binding(&self) -> bool {
@@ -998,6 +1007,8 @@ pub(crate) fn dispatch_text_key_event(
         }
     }
     match &event.logical_key {
+        // Held, it submits once.
+        Key::Enter if event.repeat && !held.contains(Modifier::Shift) => TextKeyOutcome::Ignored,
         Key::Enter => TextKeyOutcome::Enter {
             shift: held.contains(Modifier::Shift),
         },

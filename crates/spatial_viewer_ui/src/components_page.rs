@@ -9,6 +9,7 @@ use bevy::ecs::entity::EntityHashMap;
 use bevy::prelude::*;
 use bevy::text::LineBreak;
 
+use crate::focus::{BrieflyOff, MenuFocus};
 use crate::hud_style::{Chassis, HudAccent, HudKey, TextRole};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
@@ -311,17 +312,22 @@ fn spawn_component_row(parent: &mut ChildSpawnerCommands, row: usize) {
         });
 }
 
-/// What a key of a row is for and where it stands, for how long it was drawn
-/// there, and whether a press that counts began on it.
+/// What a key of a row is for and where it stands, for how long it was drawn so,
+/// and whether a press that counts began on it.
 #[derive(Default)]
 struct Standing {
-    shown: Option<(Vec2, &'static str, String)>,
-    drawn_for: Duration,
+    shown: Option<(&'static str, String)>,
+    place: Vec2,
+    shown_for: Duration,
+    placed_for: Duration,
     is_pressed: bool,
+    is_off: bool,
 }
 
 /// The keys of the rows act when they are let go. They are dimmed until a press
-/// on them counts.
+/// on them counts: a click may be aimed at what was there a moment ago, whether
+/// the key moved or asks for something else now. From the keyboard, which
+/// presses the key that has the ring wherever it is, only the latter counts.
 #[allow(clippy::type_complexity)]
 fn handle_components_keys(
     time: Res<Time<Real>>,
@@ -337,9 +343,12 @@ fn handle_components_keys(
         ),
         With<Button>,
     >,
+    focus: Option<Res<MenuFocus>>,
+    mut commands: Commands,
     mut standing: Local<EntityHashMap<Standing>>,
 ) {
     let is_open = menu.paused && menu.screen == PauseScreen::Components;
+    let has_keys = (focus.as_deref()).is_some_and(MenuFocus::takes_keys);
     for (entity, button, interaction, place, face) in &mut keys {
         let ViewerUiButton::Components(key) = *button else {
             continue;
@@ -358,27 +367,50 @@ fn handle_components_keys(
             .rows
             .get(row)
             .filter(|row| is_open && row.label(action).is_some());
-        let shown = row.map(|row| (place.translation, row.id, row.command.clone()));
+        let shown = row.map(|row| (row.id, row.command.clone()));
         let key = standing.entry(entity).or_default();
+        let frame = time.delta().min(LONGEST_FRAME);
         if key.shown != shown {
-            *key = Standing { shown, ..default() };
+            *key = Standing {
+                shown,
+                is_off: key.is_off,
+                ..default()
+            };
         } else {
-            key.drawn_for += time.delta().min(LONGEST_FRAME);
+            key.shown_for += frame;
         }
-        let is_settled = key.drawn_for >= SETTLED;
+        if key.place != place.translation {
+            key.place = place.translation;
+            key.placed_for = Duration::ZERO;
+            // It moved from under the pointer that holds it.
+            key.is_pressed &= has_keys;
+        } else {
+            key.placed_for += frame;
+        }
+        let is_known = key.shown_for >= SETTLED;
+        let is_settled = is_known && key.placed_for >= SETTLED;
         if is_press {
-            key.is_pressed = is_settled;
+            let by_key = (focus.as_deref()).is_some_and(|focus| focus.presses(entity));
+            key.is_pressed = is_settled || (is_known && by_key);
         } else if *interaction != Interaction::Pressed && std::mem::take(&mut key.is_pressed) {
             // Let go elsewhere, it is no longer under the pointer.
             let shown = key.shown.as_ref();
-            if let Some((_, id, _)) = shown.filter(|_| *interaction == Interaction::Hovered) {
+            if let Some((id, _)) = shown.filter(|_| *interaction == Interaction::Hovered) {
                 page.requests.push(ComponentsRequest::Row(id, action));
             }
         }
-        if is_settled {
-            set_button_color(face, action.is_main(), &interaction);
-        } else {
+        let is_off = !(is_settled || (is_known && has_keys));
+        if is_off {
             set_disabled_switch(face, action.is_main());
+        } else {
+            set_button_color(face, action.is_main(), &interaction);
+        }
+        if std::mem::replace(&mut key.is_off, is_off) != is_off {
+            if is_off {
+                commands.entity(entity).insert(BrieflyOff);
+            } else {
+                commands.entity(entity).remove::<BrieflyOff>();
+            }
         }
     }
 }
@@ -625,6 +657,38 @@ mod tests {
             wait(&mut app, 2.0);
             assert_eq!(click(&mut app, INSTALL), installs);
         }
+    }
+
+    /// The keyboard presses the key that has the ring, wherever scrolling to it
+    /// has put it, but not one that asks for something else by now.
+    #[test]
+    fn a_key_scrolled_to_takes_a_press_from_the_keyboard_at_once() {
+        let mut app = open_page(&[Install], 2.0);
+        let key = point(&mut app, INSTALL, Interaction::None);
+        let enter = |app: &mut App| {
+            app.insert_resource(MenuFocus::pressing(key));
+            click(app, INSTALL)
+        };
+        app.world_mut()
+            .entity_mut(key)
+            .insert(UiGlobalTransform::from_xy(0.0, 40.0));
+        assert_eq!(
+            enter(&mut app),
+            [ComponentsRequest::Row("tool", Install)],
+            "it only moved"
+        );
+        assert!(!app.world().get::<HudKey>(key).unwrap().disabled);
+
+        app.world_mut().resource_mut::<ComponentsPage>().rows[0].command = "other tool".to_owned();
+        assert_eq!(enter(&mut app), [], "it runs another command");
+        assert!(app.world().get::<HudKey>(key).unwrap().disabled);
+        assert!(
+            app.world().get::<BrieflyOff>(key).is_some(),
+            "and the focus waits for it"
+        );
+        wait(&mut app, 2.0);
+        assert!(app.world().get::<BrieflyOff>(key).is_none());
+        assert_eq!(enter(&mut app).len(), 1);
     }
 
     #[test]
