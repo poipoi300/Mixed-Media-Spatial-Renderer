@@ -11,7 +11,7 @@ use spatial_viewer_ui::{
 };
 
 use crate::camera_look::{angle_between, is_level, level_rotation, placed_rotation, turn_between};
-use crate::folders::{BillboardHover, Folder};
+use crate::folders::Folder;
 use crate::image_loading::{
     billboard_rotation, content_half_extents, BillboardPoint, MediaBillboard,
 };
@@ -185,7 +185,6 @@ pub(crate) fn fit_selection_to_view(
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
     simulation: Option<Res<crate::scenery::Simulation>>,
-    hover: Res<BillboardHover>,
     billboards: Query<&MediaBillboard>,
     placeables: Query<(Entity, &Placeable, &GlobalTransform, &InheritedVisibility)>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
@@ -216,8 +215,8 @@ pub(crate) fn fit_selection_to_view(
     let scene_corners: Vec<Vec3> = if everything {
         catalog_corners(&scene, settled.rotation, shown, folder_center)
     } else {
-        // At the size it settles at, grown while under the pointer. What is
-        // loaded may know better what shape it is.
+        // At its own size: one under the pointer is left no room to grow by
+        // a view it fills. What is loaded may know better what shape it is.
         let loaded: HashMap<usize, Vec2> = billboards
             .iter()
             .filter(|billboard| selection.is_selected(billboard.image_id))
@@ -237,8 +236,7 @@ pub(crate) fn fit_selection_to_view(
                     .get(&point.image_id)
                     .copied()
                     .unwrap_or_else(|| content_half_extents(point.source_size, cube_size))
-                    * point.scale
-                    * hover.growth(point.image_id);
+                    * point.scale;
                 billboard_view_corners(shown(point), settled.rotation, half)
             });
         let folders = selection
@@ -816,7 +814,6 @@ mod tests {
             .init_resource::<PauseMenuState>()
             .init_resource::<SelectionState>()
             .init_resource::<ImageMorph>()
-            .init_resource::<BillboardHover>()
             .init_resource::<CameraFlight>()
             .insert_resource(CameraMode::FreeLook);
         app.world_mut().resource_mut::<PauseMenuState>().resume();

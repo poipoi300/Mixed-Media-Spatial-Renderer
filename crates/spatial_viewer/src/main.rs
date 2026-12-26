@@ -103,6 +103,7 @@ mod fit_view;
 mod folder_labels;
 mod folders;
 mod graphics;
+mod hover_growth;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
@@ -908,6 +909,7 @@ fn build_app(
         .insert_resource(restored_catalog)
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
+        .init_resource::<hover_growth::HoverGrowth>()
         .init_resource::<WithheldPlaceholders>()
         .add_message::<FolderCommand>()
         .init_resource::<CatalogLoadTask>()
@@ -1295,6 +1297,7 @@ fn build_app(
                             animate_billboards,
                             animate_retiring_billboards,
                             report_session_viewport,
+                            hover_growth::grow_hovered_pictures,
                             sync_folder_shells,
                             animate_folder_shells,
                             sync_folder_labels,

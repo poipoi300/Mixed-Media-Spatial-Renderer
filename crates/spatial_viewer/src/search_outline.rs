@@ -38,7 +38,8 @@ use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings, ControlPan
 
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::folders::{FolderKey, FolderShell};
-use crate::image_loading::{content_half_extents, ImageLoadingState, MediaBillboard};
+use crate::hover_growth::{resting_picture, HoverGrowth};
+use crate::image_loading::{ImageLoadingState, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::ImagePointIndex;
 use crate::point_cloud::ViewBounds;
@@ -281,6 +282,7 @@ struct Shown<'w, 's> {
     morph: Res<'w, ImageMorph>,
     simulation: Option<Res<'w, Simulation>>,
     atlas: Option<Res<'w, BaseBillboardAtlas>>,
+    growth: Res<'w, HoverGrowth>,
     billboards: Query<'w, 's, (&'static MediaBillboard, &'static Transform)>,
     shells: Query<'w, 's, (&'static FolderShell, &'static Transform)>,
 }
@@ -308,27 +310,18 @@ impl Shown<'_, '_> {
     /// The picture where it rests, if the scene shows it full size.
     fn picture(&self, image_id: usize) -> Option<Outlined> {
         let point = self.scene.image_points.get(self.index.get(image_id)?)?;
-        let morphed = self.morph.half_extent_of(image_id);
-        if morphed.is_none() && (point.scale < 1.0 || self.morph.is_displacing()) {
+        if point.scale < 1.0 && !self.morph.is_displacing() {
             return None;
         }
-        let center = self
-            .simulation
-            .as_deref()
-            .and_then(|simulation| simulation.position(image_id))
-            .unwrap_or_else(|| self.morph.place_of(point));
-        let cube = self.scene.billboard_world_size;
-        let half = morphed.unwrap_or_else(|| {
-            // A tile knows the shape of a picture the catalog does not.
-            let tile = self
-                .atlas
-                .as_deref()
-                .and_then(|atlas| atlas.half_extents_of(image_id));
-            tile.map_or_else(
-                || content_half_extents(point.source_size, cube),
-                |half| half * cube,
-            ) * point.scale
-        });
+        let (center, half) = resting_picture(
+            image_id,
+            &self.scene,
+            &self.index,
+            &self.morph,
+            self.simulation.as_deref(),
+            self.atlas.as_deref(),
+        )?;
+        let half = half * self.growth.factor(image_id);
         Some(Outlined::picture(center, half))
     }
 
@@ -461,6 +454,14 @@ impl SearchOutlines {
             if let Some(&place) = self.pictures.get(&billboard.image_id) {
                 let half = billboard.content_half_extents(cube) * transform.scale.x;
                 moved.insert(place, Outlined::picture(transform.translation, half));
+            }
+        }
+        // The hovered picture may be one that only an atlas tile shows.
+        for id in shown.growth.pictures() {
+            if let Some(&place) = self.pictures.get(&id) {
+                if let Some(grown) = shown.picture(id) {
+                    moved.entry(place).or_insert(grown);
+                }
             }
         }
         for (shell, transform) in &shown.shells {

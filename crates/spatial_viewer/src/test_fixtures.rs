@@ -26,6 +26,7 @@ use crate::catalog_load::CatalogLoadTask;
 use crate::fit_view::CameraFlight;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{BillboardHover, FolderCommand, FolderScene, FolderViewState};
+use crate::hover_growth::HoverGrowth;
 use crate::image_loading::{BillboardPoint, ImageLoadingState};
 use crate::image_morph::ImageMorph;
 use crate::item_actions::ItemActions;
@@ -354,6 +355,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .init_resource::<FolderViewState>()
         .init_resource::<FolderHandles>()
         .init_resource::<BillboardHover>()
+        .init_resource::<HoverGrowth>()
         .init_resource::<SelectionBox>()
         .init_resource::<SelectionState>()
         .init_resource::<ArrangementHistory>()

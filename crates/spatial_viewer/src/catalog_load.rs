@@ -51,10 +51,10 @@ use crate::camera_look::placed_rotation;
 use crate::file_dialog::{pick_folder_dialog, FolderPickOutcome};
 use crate::fit_view::whole_catalog_from_the_front;
 use crate::folders::{
-    lay_out_points, ArrangementReader, BillboardGrowth, BillboardMotion, FolderLayoutInput,
-    FolderScene, FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
-    SharedArrangement,
+    lay_out_points, ArrangementReader, BillboardMotion, FolderLayoutInput, FolderScene,
+    FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard, SharedArrangement,
 };
+use crate::hover_growth::BillboardGrowth;
 use crate::image_loading::{
     BillboardPoint, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
 };

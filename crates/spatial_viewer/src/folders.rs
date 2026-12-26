@@ -49,6 +49,7 @@ use spatial_viewer_ui::{
 use crate::arrangement_history::{step_arrangement, ArrangementHistory};
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::catalog_load::CatalogLoadTask;
+use crate::hover_growth::BillboardGrowth;
 use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardSurfaceAssets, BillboardWorldSize,
     ImageLoadingState, MediaBillboard,
@@ -126,8 +127,6 @@ const SELECTED_FOLDER_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.45);
 #[allow(clippy::disallowed_methods)]
 const DROP_TARGET_FOLDER_COLOR: Color = Color::srgba(0.30, 0.78, 1.0, 0.5);
 
-/// A hovered image grows by this factor.
-const HOVER_GROWTH: f32 = 1.15;
 /// A hovered closed folder's cube grows by this factor: just short of
 /// filling its cell, so it never overlaps its neighbours.
 const FOLDER_HOVER_GROWTH: f32 = 1.08;
@@ -149,10 +148,10 @@ const PLACEHOLDER_REVEAL_SECONDS: f32 = 0.45;
 /// A damped spring. Under-damped, so motion overshoots a little and
 /// settles: the folders should feel springy, not mechanical.
 #[derive(Clone, Copy)]
-struct Spring {
+pub(crate) struct Spring {
     /// Natural frequency, radians per second.
-    frequency: f32,
-    damping_ratio: f32,
+    pub(crate) frequency: f32,
+    pub(crate) damping_ratio: f32,
 }
 
 const POSITION_SPRING: Spring = Spring {
@@ -198,7 +197,13 @@ impl Spring {
         (value, velocity)
     }
 
-    fn advance_scalar(self, value: f32, velocity: f32, target: f32, seconds: f32) -> (f32, f32) {
+    pub(crate) fn advance_scalar(
+        self,
+        value: f32,
+        velocity: f32,
+        target: f32,
+        seconds: f32,
+    ) -> (f32, f32) {
         let (value, velocity) = self.advance(
             Vec3::splat(value),
             Vec3::splat(velocity),
@@ -211,7 +216,10 @@ impl Spring {
 
 /// How far this frame advances animations: at most a hitch's worth of real
 /// time, at the animation scale.
-fn animation_step_seconds(real_time: &Time<Real>, animations: &AnimationSettings) -> f32 {
+pub(crate) fn animation_step_seconds(
+    real_time: &Time<Real>,
+    animations: &AnimationSettings,
+) -> f32 {
     animations.animation_seconds(real_time.delta_secs().min(MAX_SPRING_STEP_SECONDS))
 }
 
@@ -2074,34 +2082,15 @@ pub(crate) fn settle_drops(
 }
 
 /// Springs a billboard toward where its loaded record says it belongs, at
-/// the record's scale, and its [`BillboardGrowth`] toward the hover's.
+/// the record's scale. Its [`BillboardGrowth`] is `hover_growth`'s to change.
 /// Removed once the billboard settles, so a still scene pays nothing for it.
 #[derive(Component, Default)]
 pub(crate) struct BillboardMotion {
     velocity: Vec3,
     /// Of the scale the layout gives the billboard, apart from its growth.
     base_scale_velocity: f32,
-    growth_velocity: f32,
     /// Seconds of animation left before the billboard starts moving.
     delay: f32,
-}
-
-/// How much larger than the size its layout gives it a billboard is drawn
-/// right now: its hover growth, part way there while that animates. Its
-/// scale is always its layout's times this, so the two animate apart.
-#[derive(Component, Clone, Copy)]
-pub(crate) struct BillboardGrowth(f32);
-
-impl Default for BillboardGrowth {
-    fn default() -> Self {
-        Self(1.0)
-    }
-}
-
-impl BillboardGrowth {
-    pub(crate) fn factor(self) -> f32 {
-        self.0
-    }
 }
 
 impl BillboardMotion {
@@ -2151,26 +2140,25 @@ impl BillboardHover {
         }
     }
 
-    /// How much larger than its own size the image is drawn: grown while it
-    /// is under the pointer and images grow on hover.
-    pub(crate) fn growth(&self, image_id: usize) -> f32 {
-        if self.grows && self.image_id == Some(image_id) {
-            HOVER_GROWTH
-        } else {
-            1.0
-        }
+    #[cfg(test)]
+    pub(crate) fn hover_for_test(&mut self, image_id: Option<usize>) {
+        self.image_id = image_id;
+        self.grows = true;
+    }
+
+    /// Whether what is hovered is drawn larger.
+    pub(crate) fn grows(&self) -> bool {
+        self.grows
     }
 }
 
-/// Moves and sizes billboards toward their layout and hover growth: each
-/// springs while its animation plays ([`Animation::Rearranging`] and
-/// [`Animation::HoverGrowth`]) and is simply there while it does not.
+/// Moves and sizes billboards toward their layout: they spring while
+/// [`Animation::Rearranging`] plays and are simply there while it does not.
 pub(crate) fn animate_billboards(
     mut commands: Commands,
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
     loading: Res<ImageLoadingState>,
-    hover: Res<BillboardHover>,
     facing: Res<BillboardFacingSettings>,
     cube_size: Res<BillboardWorldSize>,
     simulation: Option<Res<crate::scenery::Simulation>>,
@@ -2180,15 +2168,14 @@ pub(crate) fn animate_billboards(
         &MediaBillboard,
         &mut Transform,
         &mut BillboardMotion,
-        &mut BillboardGrowth,
+        &BillboardGrowth,
     )>,
 ) {
     let seconds = animation_step_seconds(&real_time, &animations);
     let rearranges = animations.plays(Animation::Rearranging);
-    let grows_gradually = animations.plays(Animation::HoverGrowth);
     let camera = camera.single().ok();
     let settle_distance = cube_size.0 * 1e-3;
-    for (entity, billboard, mut transform, mut motion, mut growth) in &mut billboards {
+    for (entity, billboard, mut transform, mut motion, growth) in &mut billboards {
         let Some(point) = loading.loaded_point(billboard.image_id) else {
             commands.entity(entity).remove::<BillboardMotion>();
             continue;
@@ -2197,13 +2184,7 @@ pub(crate) fn animate_billboards(
             .as_deref()
             .and_then(|sim| sim.position(billboard.image_id));
         let target_position = sim_pos.unwrap_or(point.position);
-        let target_growth = hover.growth(billboard.image_id);
-        let (next_growth, growth_velocity) = if grows_gradually {
-            SCALE_SPRING.advance_scalar(growth.0, motion.growth_velocity, target_growth, seconds)
-        } else {
-            (target_growth, 0.0)
-        };
-        let base_scale = transform.scale.x / growth.0;
+        let base_scale = transform.scale.x / growth.factor();
         let waiting = rearranges && sim_pos.is_none() && motion.delay > 0.0;
         if waiting {
             motion.delay -= seconds;
@@ -2248,20 +2229,16 @@ pub(crate) fn animate_billboards(
             && position.distance(target_position) < settle_distance
             && velocity.length() < settle_distance
             && (base_scale - point.scale).abs() < 1e-3
-            && base_scale_velocity.abs() < 1e-3
-            && (next_growth - target_growth).abs() < 1e-3
-            && growth_velocity.abs() < 1e-3;
-        let (position, base_scale, next_growth) = if settled {
+            && base_scale_velocity.abs() < 1e-3;
+        let (position, base_scale) = if settled {
             commands.entity(entity).remove::<BillboardMotion>();
-            (target_position, point.scale, target_growth)
+            (target_position, point.scale)
         } else {
             motion.velocity = velocity;
             motion.base_scale_velocity = base_scale_velocity;
-            motion.growth_velocity = growth_velocity;
-            (position, base_scale.max(0.01), next_growth.max(0.01))
+            (position, base_scale.max(0.01))
         };
-        growth.0 = next_growth;
-        transform.scale = Vec3::splat(base_scale * next_growth);
+        transform.scale = Vec3::splat(base_scale * growth.factor());
         if position != transform.translation {
             transform.translation = position;
             if let Some(camera) = camera {
@@ -2386,20 +2363,16 @@ pub(crate) fn animate_retiring_billboards(
     }
 }
 
-/// Finds what the pointer is on, the way a press resolves it, and starts
-/// the images whose growth changed toward their new size (cubes follow
-/// [`BillboardHover::folder_growth`] by themselves).
+/// Finds what the pointer is on, the way a press resolves it. Cubes follow
+/// [`BillboardHover::folder_growth`] by themselves, and pictures grow in
+/// `hover_growth`.
 pub(crate) fn update_billboard_hover(
-    mut commands: Commands,
     mut hover: ResMut<BillboardHover>,
     pointer: Res<ScenePointer>,
     scene: Res<ExplorerScene>,
-    loading: Res<ImageLoadingState>,
     billboard_controls: Res<BillboardControls>,
     selection: Res<SelectionState>,
-    motions: Query<(), With<BillboardMotion>>,
     strips: Query<&VideoControlsOwner>,
-    mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
 ) {
     let on = pointer.target().filter(|_| !selection.drag_active());
     let (hovered, hovered_folder) = match on.map(|hit| (&hit.target, hit.region)) {
@@ -2428,24 +2401,6 @@ pub(crate) fn update_billboard_hover(
     }
     if hovered == hover.image_id && grows == hover.grows {
         return;
-    }
-    let previous_hovered = hover.image_id;
-    for image_id in [previous_hovered, hovered].into_iter().flatten() {
-        if let Some(entity) = loading.loaded_entity(image_id) {
-            if motions.get(entity).is_err() {
-                commands.entity(entity).insert(BillboardMotion::default());
-            }
-        }
-    }
-    if let Some(atlas) = base_atlas.as_deref_mut() {
-        if let Some(old_id) = previous_hovered {
-            if Some(old_id) != hovered {
-                atlas.set_hover_growth(old_id, 1.0);
-            }
-        }
-        if let Some(new_id) = hovered {
-            atlas.set_hover_growth(new_id, if grows { HOVER_GROWTH } else { 1.0 });
-        }
     }
     hover.image_id = hovered;
     hover.grows = grows;
