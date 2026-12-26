@@ -2950,14 +2950,9 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
-/// Both atlas passes and Hero must select detail at the final display
-/// resolution. A half-resolution viewport doubles derivatives, so subtract
-/// one mip. Layer-only DLSS leaves the billboard viewport unchanged.
-fn billboard_mip_bias(
-    scale: f32,
-    config: &splat::dlss::DlssConfig,
-    state: &splat::dlss::DlssState,
-) -> f32 {
+/// Spatial scaling already changes the texture derivatives. Only a temporal
+/// reconstruction can resolve detail above the rendered pixel grid.
+fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
     let output = config.output_size;
     let ratio = if config.view_upscaling && output.x > 0 {
         state.render_size(output).x.max(1) as f32 / output.x as f32
@@ -2967,16 +2962,16 @@ fn billboard_mip_bias(
     // A moving 2:1 upscale resolves more fine strokes with one further
     // mip of detail. Native frames shimmer with that extra bias. Taper it
     // out at smaller upscales and leave DLAA and layer-only DLSS alone.
-    (scale * ratio).log2() + ratio.log2().clamp(-1.0, 0.0)
+    let bias = ratio.min(1.0).log2();
+    bias + bias.max(-1.0)
 }
 
 fn sync_billboard_mip_bias(
-    settings: Res<RenderResolutionSettings>,
     config: Res<splat::dlss::DlssConfig>,
     state: Res<splat::dlss::DlssState>,
     mut cameras: Query<&mut MipBias, With<FlyCamera>>,
 ) {
-    let bias = billboard_mip_bias(settings.selected_scale(), &config, &state);
+    let bias = billboard_mip_bias(&config, &state);
     for mut current in &mut cameras {
         if current.0 != bias {
             current.0 = bias;
@@ -4672,25 +4667,26 @@ mod tests {
     #[test]
     fn billboard_detail_tracks_only_active_whole_view_upscaling() {
         use splat::dlss::{DlssConfig, DlssResolutions, DlssState};
-        let size = UVec2::new(1600, 1000);
-        let mut config = DlssConfig {
-            output_size: size,
-            view_upscaling: true,
-            ..default()
-        };
-        let active = DlssState::active_only(DlssResolutions {
-            render: size / 2,
-            upscaled: size,
-            feature: spatial_viewer_ui::DlssFeature::SuperResolution,
-        });
-        let native = billboard_mip_bias(1.0, &config, &DlssState::OFF);
-        assert_eq!(billboard_mip_bias(1.0, &config, &active), native - 2.0);
-        assert_eq!(billboard_mip_bias(0.5, &config, &active), native - 3.0);
-        config.view_upscaling = false;
-        assert_eq!(billboard_mip_bias(1.0, &config, &active), native);
-        config.view_upscaling = true;
-        config.output_size = size * 2;
-        assert_eq!(billboard_mip_bias(1.0, &config, &active), native);
+        for percent in [50, 75, 100, 150] {
+            let size = UVec2::new(1600, 1000) * percent / 100;
+            let mut config = DlssConfig {
+                output_size: size,
+                view_upscaling: true,
+                ..default()
+            };
+            let active = DlssState::active_only(DlssResolutions {
+                render: size / 2,
+                upscaled: size,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            });
+            assert_eq!(billboard_mip_bias(&config, &DlssState::OFF), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), -2.0);
+            config.view_upscaling = false;
+            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            config.view_upscaling = true;
+            config.output_size = size * 2;
+            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+        }
     }
 
     #[test]

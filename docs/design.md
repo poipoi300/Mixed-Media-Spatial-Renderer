@@ -202,9 +202,9 @@ what's resident, decode time, camera motion, and available memory.
   the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
 
-The scene camera adjusts mip bias by the log₂ of the render-to-display
-resolution ratio. When whole-view DLSS upscales the scene, a second
-log₂(render/output) term adds up to one more mip of detail at 2×.
+Spatial render scale leaves the mip bias at zero. Whole-view DLSS uses
+log₂(render/output) for the resolution it reconstructs, with a second
+log₂ term adding up to one more mip of detail at 2×.
 Hero reads that bias
 through `StandardMaterial`. Base and Mid scale both UV derivatives by
 `exp2(bias)` before edge inset and sampling in both color and alpha-mask
