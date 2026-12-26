@@ -947,6 +947,41 @@ pub fn decode_video_still(
     )
 }
 
+/// Simultaneous posters and seek thumbnails share a probe. Keep the
+/// per-file lock separate so a slow file never stalls an unrelated one.
+fn poster_chroma(
+    path: &Path,
+    probe: impl FnOnce() -> Result<crate::video_frame::Chroma>,
+) -> crate::video_frame::Chroma {
+    use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+    type Entry = (
+        (u64, SystemTime),
+        Arc<Mutex<Option<crate::video_frame::Chroma>>>,
+    );
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, Entry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let file = std::fs::metadata(path).ok()?;
+    let revision = (file.len(), file.modified().ok()?);
+    let slot = {
+        let mut cache = CACHE.lock().unwrap();
+        let (previous, value) = cache
+            .entry(path.to_owned())
+            .or_insert_with(|| (revision, Arc::default()));
+        if *previous != revision {
+            *previous = revision;
+            *value = Arc::default();
+        }
+        value.clone()
+    };
+    let mut cached = slot.lock().unwrap();
+    // A successful probe with no rotation is worth caching too. Failed
+    // probes may recover on the next request.
+    if cached.is_none() {
+        *cached = probe().ok();
+    }
+    cached.flatten()
+}
+
 fn decode_video_still_with(
     program: &OsStr,
     timeout: Duration,
@@ -956,9 +991,10 @@ fn decode_video_still_with(
 ) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
     let started = Instant::now();
-    let chroma = crate::media_probe::probe_video_file(path, started + timeout)
-        .ok()
-        .and_then(|(info, _, _)| info.video?.chroma);
+    let chroma = poster_chroma(path, || {
+        let (info, _, _) = crate::media_probe::probe_video_file(path, started + timeout)?;
+        Ok(info.video.and_then(|v| v.chroma))
+    });
     decode_video_still_attempts(
         path,
         time_seconds,
@@ -5399,6 +5435,20 @@ mod tests {
                     .has_alpha
             );
         }
+    }
+
+    #[test]
+    fn video_stills_probe_once_per_file_revision_and_retry_failures() {
+        let dir = TempDirGuard::new("poster_probe");
+        let path = dir.path().join("clip");
+        std::fs::write(&path, b"a").unwrap();
+        assert_eq!(poster_chroma(&path, || bail!("temporary failure")), None);
+        assert_eq!(poster_chroma(&path, || Ok(None)), None);
+        assert_eq!(poster_chroma(&path, || panic!("duplicate probe")), None);
+        std::fs::write(&path, b"new clip").unwrap();
+        let rotated = Some([256, 128]);
+        assert_eq!(poster_chroma(&path, || Ok(rotated)), rotated);
+        assert_eq!(poster_chroma(&path, || panic!("duplicate probe")), rotated);
     }
 
     #[test]
