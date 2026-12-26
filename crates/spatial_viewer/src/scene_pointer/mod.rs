@@ -120,6 +120,7 @@ impl Plugin for ScenePointerPlugin {
                     )
                         .in_set(ScenePointerSystems::Offer),
                     resolve_scene_pointer.in_set(ScenePointerSystems::Resolve),
+                    tell_interface.in_set(ScenePointerSystems::Deliver),
                 ),
             );
     }
@@ -752,7 +753,12 @@ fn resolve_scene_pointer(
     if right_clicked {
         pointer.right_clicked = Some(match (&offers.claim, &pointer.press) {
             (Some(claim), _) => PointerOwner::Target(claim.clone()),
-            (None, Some(press)) if press.phase != PressPhase::Began => press.owner.clone(),
+            // What is dragged over the interface has no menu there.
+            (None, Some(press))
+                if press.phase != PressPhase::Began && place != PointerOwner::Interface =>
+            {
+                press.owner.clone()
+            }
             (None, _) => owner_among(&place, |layer| layer == PointerLayer::Scene),
         });
     }
@@ -760,4 +766,12 @@ fn resolve_scene_pointer(
         Some(press) => press.owner.clone(),
         None => hovered,
     };
+}
+
+/// Tells the interface to leave what comes with a press on the scene to that.
+fn tell_interface(pointer: Res<ScenePointer>, capture: Option<ResMut<UiInputCapture>>) {
+    if let Some(mut capture) = capture {
+        let in_scene = matches!(pointer.owner, PointerOwner::Space | PointerOwner::Target(_));
+        capture.scene_holds_pointer = pointer.press.is_some() && in_scene;
+    }
 }

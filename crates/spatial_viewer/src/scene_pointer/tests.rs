@@ -255,6 +255,14 @@ impl View {
         world.resource::<ScenePointer>()
     }
 
+    /// A frame, and whether it told the interface that the scene holds the
+    /// pointer.
+    fn told_the_interface(&mut self) -> bool {
+        self.frame();
+        let capture = self.app.world().resource::<UiInputCapture>();
+        capture.scene_holds_pointer
+    }
+
     fn button(&mut self, action: Action, down: bool) {
         let button = mouse_button(&self.app, action);
         let mut buttons = self
@@ -346,7 +354,8 @@ fn the_topmost_of_any_two_things_has_the_pointer() {
             let cover = view.cover();
             view.move_mouse(DRAG_MOTION_THRESHOLD);
             scroll(view.app.world_mut(), 1.0);
-            let pointer = view.frame();
+            assert!(view.told_the_interface(), "{context}");
+            let pointer = view.app.world().resource::<ScenePointer>();
             assert!(pointer.holds() && pointer.drags(), "{context}");
             assert_eq!(pointer.pressed(), None, "{context}: it is pressed once");
             assert_eq!(spot(pointer.owner()).as_ref(), Some(&on_top), "{context}");
@@ -359,7 +368,8 @@ fn the_topmost_of_any_two_things_has_the_pointer() {
             assert!(!pointer.clicked(), "{context}: a drag is no click");
             assert_eq!(spot(pointer.owner()).as_ref(), Some(&on_top), "{context}");
 
-            let pointer = view.frame();
+            assert!(!view.told_the_interface(), "{context}");
+            let pointer = view.app.world().resource::<ScenePointer>();
             assert!(!pointer.ended(), "{context}");
             let next = if kind.layer() == PointerLayer::Scene {
                 &cover
@@ -395,7 +405,9 @@ fn the_interface_is_over_everything_in_the_scene() {
             let pointer = view.frame();
             assert_eq!(pointer.pressed(), Some(&PointerOwner::Interface));
             view.capture(|capture| interface(capture, false));
-            assert_eq!(*view.frame().owner(), PointerOwner::Interface, "{kind:?}");
+            assert!(!view.told_the_interface(), "{kind:?}: it is its own press");
+            let pointer = view.app.world().resource::<ScenePointer>();
+            assert_eq!(*pointer.owner(), PointerOwner::Interface, "{kind:?}");
             view.button(Action::Select, false);
             assert_eq!(*view.frame().owner(), PointerOwner::Interface, "{kind:?}");
             assert_eq!(spot(view.frame().owner()), Some(under.clone()));
@@ -405,6 +417,7 @@ fn the_interface_is_over_everything_in_the_scene() {
             view.frame();
             view.capture(|capture| interface(capture, true));
             assert_eq!(spot(view.frame().owner()), Some(under.clone()));
+            assert_eq!(view.right_click(), Some(PointerOwner::Interface));
             view.button(Action::Select, false);
             assert_eq!(spot(view.frame().owner()), Some(under));
             assert_eq!(*view.frame().owner(), PointerOwner::Interface, "{kind:?}");

@@ -800,6 +800,10 @@ pub struct UiInputCapture {
     /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
     /// interactive 3D primitive).
     pub pointer_over_plugin_surface: bool,
+    /// A press that began in the scene is held, or ends this frame: the
+    /// wheel and a right-click belong to what it holds, whatever the pointer
+    /// is over. Set after this snapshot is taken, once the scene knows.
+    pub scene_holds_pointer: bool,
     /// True while right-drag camera look has crossed its drag threshold and is
     /// actively turning the camera. Updated by the viewer's look-drag system.
     pub look_dragging: bool,
@@ -848,7 +852,8 @@ pub fn update_ui_input_capture(
     // Discover opens as a fullscreen modal without pausing; either one pauses
     // world navigation and right-drag camera look. Per-frame overlay flags
     // (`context_menu_open`, `pointer_over_live_window`,
-    // `pointer_over_plugin_surface`, `look_dragging`) reset here every frame
+    // `pointer_over_plugin_surface`, `scene_holds_pointer`, `look_dragging`)
+    // reset here every frame
     // before their owners re-assert them.
     let discover_modal_open = discover_modal_open(&pause_menu, in_world.as_deref());
     let next = UiInputCapture {
@@ -857,6 +862,7 @@ pub fn update_ui_input_capture(
         context_menu_open: false,
         pointer_over_live_window: false,
         pointer_over_plugin_surface: false,
+        scene_holds_pointer: false,
         look_dragging: false,
     };
     capture.set_if_neq(next);

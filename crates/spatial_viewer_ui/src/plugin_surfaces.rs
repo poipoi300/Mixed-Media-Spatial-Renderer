@@ -2035,6 +2035,9 @@ pub fn handle_plugin_ui_interactions(
 
     let left_just_pressed = pointer.primary_just_pressed();
     let left_just_released = pointer.primary_just_released();
+    let scene_holds_pointer = capture
+        .as_deref()
+        .is_some_and(|capture| capture.scene_holds_pointer);
 
     // Report pointer ownership across panels, canvases, and every child interactive widget.
     // Preserve 3D plugin surface pointer capture set during `PreUpdate`
@@ -2319,7 +2322,8 @@ pub fn handle_plugin_ui_interactions(
             .map(|p| Vec2::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)));
         // Rely strictly on `Interaction` so higher-Z `FocusPolicy::Block` occluders
         // and hidden HUD layers cannot leak pointer or scroll events into a canvas.
-        let hovered = *interaction != Interaction::None;
+        // What is dragged from the scene over it keeps the pointer.
+        let hovered = *interaction != Interaction::None && !scene_holds_pointer;
         let canvas_key = (
             canvas.module_key.clone(),
             canvas.node_id.clone(),
@@ -5401,5 +5405,29 @@ mod tests {
             )),
             "WorldRightClick must deliver paired secondary click to hovered canvas: {events:?}"
         );
+
+        // While the scene holds the pointer, a right-click and the wheel are
+        // for what it holds.
+        for held in [true, false] {
+            app.world_mut()
+                .resource_mut::<UiInputCapture>()
+                .scene_holds_pointer = held;
+            app.world_mut().write_message(crate::WorldRightClick);
+            app.world_mut().write_message(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            let events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+            let reached = events.iter().any(|event| {
+                matches!(
+                    event,
+                    PluginUiEvent::CanvasPointerDown { .. } | PluginUiEvent::CanvasScroll { .. }
+                )
+            });
+            assert_eq!(reached, !held, "{events:?}");
+        }
     }
 }
