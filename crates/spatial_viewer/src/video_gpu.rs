@@ -487,7 +487,7 @@ impl Converter {
             }
             src = dst;
             dst = (dst / 2).max(UVec2::ONE);
-            planes.bytes = 3;
+            planes.depth = 1; // Subsequent levels read the previous mip.
         }
         steps
     }
@@ -586,6 +586,9 @@ mod tests {
             "yuv444p10le",
             "nv12",
             "p010le",
+            "p012le",
+            "yuv420p12le",
+            "yuv422p12le",
         ] {
             let mut planes = Planes::parse(fmt, "left").unwrap();
             assert!(planes.color("tv", "bt709"));
@@ -602,11 +605,12 @@ mod tests {
                 u.chain(v).collect()
             };
             for code in luma.chain(chroma) {
-                if planes.bytes == 1 {
+                if planes.depth == 8 {
                     bytes.push(code);
                 } else {
                     bytes.extend_from_slice(
-                        &((u16::from(code) * 4 + 1) << planes.shift).to_le_bytes(),
+                        &(((u16::from(code) << (planes.depth - 8)) + 1) << planes.shift)
+                            .to_le_bytes(),
                     );
                 }
             }

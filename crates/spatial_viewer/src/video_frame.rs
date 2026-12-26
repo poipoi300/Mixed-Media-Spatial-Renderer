@@ -39,7 +39,7 @@ impl Native {
         chroma: Chroma,
     ) -> Option<Self> {
         let mut planes = Planes::parse(fmt, location)?;
-        if planes.bytes == 0 || !planes.color(range, space) {
+        if planes.depth == 0 || !planes.color(range, space) {
             return None;
         }
         let matrix = match space {
@@ -141,12 +141,12 @@ pub fn rgba_bytes(size: UVec2) -> Option<usize> {
 }
 
 /// The coefficients and layout travel with each frame, including after
-/// a filter graph reinitialization. Bytes per sample is zero for RGBA.
+/// a filter graph reinitialization. Sample depth is zero for RGBA.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Planes {
     pub subsample: [u32; 2],
-    pub bytes: u32,
+    pub depth: u32,
     pub interleaved: u32,
     pub origin: [f32; 2],
     pub shift: u32,
@@ -159,8 +159,9 @@ impl Planes {
     pub fn parse(fmt: &str, location: &str) -> Option<Self> {
         let subsample = match fmt {
             "rgba" => return Some(Self::default()),
-            "nv12" | "p010le" | "yuv420p" | "yuvj420p" | "yuv420p10le" => [2, 2],
-            "yuv422p" | "yuvj422p" | "yuv422p10le" => [2, 1],
+            "nv12" | "p010le" | "p012le" | "yuv420p" | "yuvj420p" | "yuv420p10le"
+            | "yuv420p12le" => [2, 2],
+            "yuv422p" | "yuvj422p" | "yuv422p10le" | "yuv422p12le" => [2, 1],
             "yuv444p" | "yuvj444p" | "yuv444p10le" => [1, 1],
             _ => return None,
         };
@@ -175,13 +176,23 @@ impl Planes {
         };
         Some(Self {
             subsample,
-            bytes: if fmt.ends_with("10le") { 2 } else { 1 },
-            interleaved: u32::from(matches!(fmt, "nv12" | "p010le")),
+            depth: if fmt.ends_with("12le") {
+                12
+            } else if fmt.ends_with("10le") {
+                10
+            } else {
+                8
+            },
+            interleaved: u32::from(matches!(fmt, "nv12" | "p010le" | "p012le")),
             origin: [
                 if left || subsample[0] == 1 { 0.0 } else { 0.5 },
                 if subsample[1] == 1 { 0.0 } else { y },
             ],
-            shift: if fmt == "p010le" { 6 } else { 0 },
+            shift: match fmt {
+                "p010le" => 6,
+                "p012le" => 4,
+                _ => 0,
+            },
             full: u32::from(fmt.starts_with("yuvj")),
             kr: 0.299,
             kb: 0.114,
@@ -206,7 +217,7 @@ impl Planes {
     }
 
     pub fn len(self, size: UVec2) -> Option<usize> {
-        if self.bytes == 0 {
+        if self.depth == 0 {
             return rgba_bytes(size);
         }
         let w = u64::from(size.x);
@@ -215,7 +226,7 @@ impl Planes {
             return None;
         }
         let c = w.div_ceil(self.subsample[0].into()) * h.div_ceil(self.subsample[1].into());
-        let len = (w * h + 2 * c) * u64::from(self.bytes);
+        let len = (w * h + 2 * c) * u64::from(self.depth.div_ceil(8));
         Some(len as usize)
     }
 }
@@ -250,7 +261,7 @@ impl Layout {
     }
 
     fn can_read(self, size: UVec2) -> bool {
-        if self.planes.bytes == 0 {
+        if self.planes.depth == 0 {
             rgba_bytes(size).is_some_and(|n| n <= MAX_RGBA_BYTES)
         } else {
             self.fits(size)
@@ -263,7 +274,7 @@ impl Layout {
             displayed
         } else {
             // The native decoder is restarted as RGBA before this point.
-            debug_assert_eq!(self.planes.bytes, 0);
+            debug_assert_eq!(self.planes.depth, 0);
             bytes = crate::media_decode::DecodedImage::video(displayed, bytes, self.side).rgba;
             size
         };
@@ -289,7 +300,7 @@ pub fn rotated_chroma(
     angle: Option<f64>,
     matrix: Option<&str>,
 ) -> Chroma {
-    if !fmt.contains("420") && !matches!(fmt, "nv12" | "p010le") {
+    if !fmt.contains("420") && !matches!(fmt, "nv12" | "p010le" | "p012le") {
         return None;
     }
     let [x, y] = Planes::parse("yuv420p", location)?
@@ -528,6 +539,9 @@ mod tests {
         for (format, bytes) in [
             ("nv12", 27),
             ("p010le", 54),
+            ("p012le", 54),
+            ("yuv420p12le", 54),
+            ("yuv422p12le", 66),
             ("yuv420p", 27),
             ("yuv420p10le", 54),
             ("yuv422p", 33),
@@ -538,7 +552,14 @@ mod tests {
         ] {
             let planes = Planes::parse(format, "left").unwrap();
             assert_eq!(planes.len(UVec2::new(5, 3)), Some(bytes), "{format}");
-            assert_eq!(planes.shift, if format == "p010le" { 6 } else { 0 });
+            assert_eq!(
+                planes.shift,
+                match format {
+                    "p010le" => 6,
+                    "p012le" => 4,
+                    _ => 0,
+                }
+            );
             assert!(planes.len(UVec2::splat(u32::MAX)).is_none());
         }
         assert!(Planes::parse("yuva420p", "center").is_none());

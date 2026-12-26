@@ -4,7 +4,7 @@ struct Params {
     src: vec2u,
     dst: vec2u,
     subsample: vec2u,
-    bytes: u32,
+    depth: u32, // 0 for RGBA, 1 for a mip, 8/10/12 for YUV
     interleaved: u32,
     chroma_origin: vec2f,
     shift: u32,
@@ -32,9 +32,9 @@ fn select_frame(z: u32) {
 }
 
 fn code(i: u32) -> f32 {
-    let b = i * p.bytes;
+    let b = i * select(1u, 2u, p.depth > 8u);
     let bits = words[base + (b >> 2u)] >> ((b & 3u) * 8u + p.shift);
-    return f32(bits & select(255u, 1023u, p.bytes == 2u));
+    return f32(bits & ((1u << p.depth) - 1u));
 }
 
 fn uv_at(ij: vec2i, shape: vec2u) -> vec2f {
@@ -47,14 +47,14 @@ fn uv_at(ij: vec2i, shape: vec2u) -> vec2f {
 
 fn unpack(q: vec2u) -> vec4f {
     let idx = q.y * p.src.x + q.x;
-    if p.bytes == 0u { return unpack4x8unorm(words[base+idx]); }
+    if p.depth == 0u { return unpack4x8unorm(words[base+idx]); }
     let shape = (p.src + p.subsample - 1u) / p.subsample;
     let uv = (vec2f(q) - p.chroma_origin) / vec2f(p.subsample);
     let ij = vec2i(floor(uv));
     let t = fract(uv);
     let c = mix(mix(uv_at(ij, shape), uv_at(ij+vec2i(1,0), shape), t.x),
                 mix(uv_at(ij+vec2i(0,1), shape), uv_at(ij+vec2i(1), shape), t.x), t.y);
-    let scale = select(1.0,4.0,p.bytes == 2u);
+    let scale = f32(1u << (p.depth - 8u));
     let peak = scale * 256.0 - 1.0;
     let y = (code(idx) - select(16.0*scale,0.0,p.full != 0u)) /
              select(219.0*scale,peak,p.full != 0u);
@@ -151,7 +151,7 @@ fn mip_tile(q: vec2u, local: vec2u) {
 fn horizontal(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) local: vec3u) {
     select_frame(id.z);
     let q = id.xy;
-    if p.bytes == 3u {
+    if p.depth == 1u {
         mip_tile(q,local.xy);
     } else if q.x<p.dst.x && q.y<p.src.y {
         if all(p.src == p.dst) {
