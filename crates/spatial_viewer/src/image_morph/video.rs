@@ -88,6 +88,12 @@ impl Clip {
         }
         args.extend(["-threads", "2"].map(std::ffi::OsString::from));
         args.extend(self.location().input_arguments());
+        let layout = crate::video_frame::Layout::new(
+            Default::default(),
+            SIDE,
+            self.size,
+            crate::video_frame::MAX_FRAME_BYTES,
+        );
         args.extend([
             std::ffi::OsString::from("-map"),
             "0:V:0".into(),
@@ -97,20 +103,15 @@ impl Clip {
             "-filter_threads".into(),
             "1".into(),
             "-vf".into(),
-            format!("settb=1/1000000,{}", crate::video_frame::FRAME_FILTER).into(),
+            format!("settb=1/1000000,{}", layout.filter(None)).into(),
             self.passthrough[0].into(),
             self.passthrough[1].into(),
         ]);
         args.extend(crate::video_frame::OUTPUT.map(std::ffi::OsString::from));
         let size = self.size;
         let pixel_aspect = self.pixel_aspect;
-        let frames = crate::video_frame::spawn(
-            "morph-video".into(),
-            args,
-            SIDE,
-            1,
-            Default::default(),
-            move |frame, pts| {
+        let frames =
+            crate::video_frame::spawn("morph-video".into(), args, layout, 1, move |frame, pts| {
                 let image =
                     crate::media_decode::DecodedImage::video(frame.source, frame.bytes, SIDE);
                 let dimensions = image.content.size();
@@ -127,9 +128,8 @@ impl Clip {
                     target: Arc::new(target),
                     seconds: pts as f64 / 1_000_000.0 - origin,
                 }
-            },
-        )
-        .map_err(|_| FAILED)?;
+            })
+            .map_err(|_| FAILED)?;
         Ok(frames)
     }
 }

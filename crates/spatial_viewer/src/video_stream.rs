@@ -416,9 +416,17 @@ impl ActiveVideoPlayback {
     ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
-        let native = storage_limit.and(video).and_then(|v| v.native.as_ref());
-        let planes = native.map(|f| f.planes).unwrap_or_default();
-        let bytes = video.and_then(|v| planes.len(UVec2::new(v.width, v.height)));
+        let probed = video.map_or(UVec2::ZERO, |v| UVec2::new(v.width, v.height));
+        let limit = storage_limit.unwrap_or(crate::video_frame::MAX_FRAME_BYTES);
+        let native = storage_limit
+            .and(video)
+            .and_then(|v| v.native.as_ref())
+            .filter(|n| {
+                crate::video_frame::Layout::new(n.planes, side, probed, limit).fits(probed)
+            });
+        let planes = native.map(|n| n.planes).unwrap_or_default();
+        let layout = crate::video_frame::Layout::new(planes, side, probed, limit);
+        let bytes = planes.len(probed);
         match crate::video_frame::spawn(
             format!("video-{image_id}"),
             video_stream_arguments(
@@ -432,11 +440,10 @@ impl ActiveVideoPlayback {
                 },
                 timing,
                 start_frame_index,
-                native,
+                layout.filter(native),
             ),
-            side,
+            layout,
             read_ahead_frames(timing.fps(), bytes),
-            planes,
             move |mut frame, _| {
                 // On a downlevel device the decoder worker prepares the
                 // same linear-light RGBA mip chain as a still poster.

@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
-pub const FRAME_FILTER: &str = "format=rgba,showinfo=checksum=0";
+
 /// The rawvideo encoder fixes its pixel format and colorimetry at startup.
 /// Convert subsequent changes before showinfo so only dimensions and PTS
 /// have to travel through stderr.
@@ -85,7 +85,7 @@ pub(crate) fn passthrough_args() -> [&'static str; 2] {
 
 pub fn rgba_bytes(size: UVec2) -> Option<usize> {
     let pixels = u64::from(size.x) * u64::from(size.y);
-    (size.min_element() > 0 && pixels <= (MAX_FRAME_BYTES / 4) as u64).then(|| pixels as usize * 4)
+    (size.min_element() > 0 && pixels <= (isize::MAX / 4) as u64).then(|| pixels as usize * 4)
 }
 
 /// The coefficients and layout travel with each frame, including after
@@ -158,13 +158,83 @@ impl Planes {
         }
         let w = u64::from(size.x);
         let h = u64::from(size.y);
-        if size.min_element() == 0 || w * h > MAX_FRAME_BYTES as u64 {
+        if size.min_element() == 0 || w * h > isize::MAX as u64 / 6 {
             return None;
         }
         let c = w.div_ceil(self.subsample[0].into()) * h.div_ceil(self.subsample[1].into());
         let len = (w * h + 2 * c) * u64::from(self.bytes);
-        (len <= MAX_FRAME_BYTES as u64).then_some(len as usize)
+        Some(len as usize)
     }
+}
+
+/// An output pipe is bounded even if the file reports bogus dimensions.
+/// The probe can raise the normal safety ceiling only as far as the actual
+/// device permits. A stream can also change dimensions after a seek.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub planes: Planes,
+    pub side: u32,
+    pub limit: usize,
+}
+
+impl Layout {
+    pub fn new(planes: Planes, side: u32, probed: UVec2, storage: usize) -> Self {
+        let bytes = planes.len(probed).unwrap_or_default().saturating_add(4);
+        Self {
+            planes,
+            side,
+            limit: MAX_FRAME_BYTES.max(bytes).min(storage),
+        }
+    }
+
+    pub fn fits(self, size: UVec2) -> bool {
+        let output = video_extent(size, self.side);
+        self.planes
+            .len(size)
+            .is_some_and(|n| n <= self.limit.saturating_sub(4))
+            && size.y <= 65535 * 8
+            && (size == output || u64::from(output.x) * u64::from(size.y) * 16 <= self.limit as u64)
+    }
+
+    /// Keep native rows when they fit. Evaluate the same bounds inside
+    /// FFmpeg so even a mid-stream size change is handled before the pipe.
+    fn scale(self) -> String {
+        let Self {
+            planes,
+            side,
+            limit,
+        } = self;
+        let bytes = if planes.bytes == 0 {
+            "iw*ih*4".to_owned()
+        } else {
+            let [x, y] = planes.subsample;
+            format!("(iw*ih+2*ceil(iw/{x})*ceil(ih/{y}))*{}", planes.bytes)
+        };
+        let ratio = format!("min(1,{side}/max(iw,ih))");
+        let width = format!("max(1,round(iw*{ratio}))");
+        let height = format!("max(1,round(ih*{ratio}))");
+        let too_large = format!(
+            "gt({bytes},{})+gt(ih,524280)+gt(max(iw,ih),{side})*gt({width}*ih*16,{limit})",
+            limit - 4
+        );
+        format!("scale=w='if({too_large},{width},iw)':h='if({too_large},{height},ih)'")
+    }
+
+    pub fn filter(self, native: Option<&Native>) -> String {
+        let scale = self.scale();
+        match native {
+            Some(native)=>native.filter.replacen("scale=iw:ih",&scale,1),
+            None=>format!("format=rgba,{scale}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba,showinfo=checksum=0")
+        }
+    }
+}
+
+pub fn poster_filter(side: u32) -> String {
+    let layout = Layout::new(Planes::default(), side, UVec2::ZERO, MAX_FRAME_BYTES);
+    format!(
+        "format=rgba,{}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba",
+        layout.scale()
+    )
 }
 
 #[derive(Debug)]
@@ -243,9 +313,8 @@ fn headers(stderr: impl Read, tx: Sender<Header>) -> String {
 pub fn spawn<T: Send + 'static>(
     name: String,
     args: Vec<OsString>,
-    side: u32,
+    layout: Layout,
     ahead: usize,
-    planes: Planes,
     map: impl Fn(Frame, i64) -> T + Send + 'static,
 ) -> anyhow::Result<FfmpegStream<T>> {
     let (tx, rx) = bounded::<Header>(256);
@@ -260,19 +329,15 @@ pub fn spawn<T: Send + 'static>(
             let meta = rx
                 .recv_timeout(Duration::from_secs(30))
                 .map_err(|_| invalid())?;
-            let len = planes
-                .len(meta.size)
-                .filter(|&len| len <= MAX_FRAME_BYTES - 4)
-                .ok_or_else(invalid)?;
+            if !layout.fits(meta.size) {
+                return Err(invalid());
+            }
+            let planes = layout.planes;
+            let len = planes.len(meta.size).ok_or_else(invalid)?;
             let mut bytes = vec![0; len];
             bytes[0] = first[0];
             stdout.read_exact(&mut bytes[1..]).map_err(|_| invalid())?;
-            let size = video_extent(meta.size, side);
-            if meta.size.y > 65535 * 8
-                || u64::from(size.x) * u64::from(meta.size.y) * 16 > MAX_FRAME_BYTES as u64
-            {
-                return Err(invalid());
-            }
+            let size = video_extent(meta.size, layout.side);
             Ok(map(
                 Frame {
                     source: meta.size,
@@ -291,6 +356,25 @@ pub fn spawn<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_frames_follow_actual_binding_limits_and_scale_before_the_pipe() {
+        for (fmt, size) in [
+            ("yuv420p10le", UVec2::splat(8192)),
+            ("yuv444p10le", UVec2::new(7680, 4320)),
+            ("rgba", UVec2::new(8192, 4320)),
+        ] {
+            let planes = Planes::parse(fmt, "left").unwrap();
+            let small = Layout::new(planes, 1024, size, 128 << 20);
+            assert!(!small.fits(size));
+            assert!(small.fits(video_extent(size, 1024)));
+            assert!(Layout::new(planes, 1024, size, 256 << 20).fits(size));
+            assert!(!Layout::new(planes, 1024, UVec2::ZERO, 256 << 20).fits(size));
+        }
+        assert!(poster_filter(1024).contains("gt(iw*ih*4,134217724)"));
+        assert!(!Layout::new(Planes::default(), 1024, UVec2::ONE, 128 << 20)
+            .fits(UVec2::splat(u32::MAX)));
+    }
 
     #[test]
     fn native_planes_keep_odd_chroma_rows_and_word_alignment() {
@@ -374,7 +458,7 @@ mod tests {
                 (3000000, UVec2::new(181, 321))
             ]
         );
-        for size in [UVec2::ZERO, UVec2::splat(u32::MAX), UVec2::splat(16384)] {
+        for size in [UVec2::ZERO, UVec2::splat(u32::MAX)] {
             assert!(rgba_bytes(size).is_none());
         }
     }
