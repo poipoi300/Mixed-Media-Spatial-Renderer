@@ -7,7 +7,7 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use spatial_viewer_ui::{Action, ControlInput, Input, InputTime, UiPointerInput};
+use spatial_viewer_ui::{Action, ControlInput, Input, InputTime, PanelButton, UiPointerInput};
 
 use super::{PointerOwner, PointerTarget, Region, DRAG_MOTION_THRESHOLD};
 use crate::video_controls::ray_plane_hit;
@@ -122,6 +122,16 @@ impl Press {
             self.phase = PressPhase::Ended;
             self.clicks = self.travelled < DRAG_MOTION_THRESHOLD
                 && input.time.seconds() - self.since < CLICK_HOLD_SECONDS;
+        }
+    }
+
+    /// What it is to the interface, when that is what it is made with.
+    pub(super) fn panel_button(&self) -> PanelButton {
+        match self.phase {
+            _ if self.by != Input::INTERFACE => PanelButton::Up,
+            PressPhase::Began => PanelButton::Pressed,
+            PressPhase::Held => PanelButton::Held,
+            PressPhase::Ended => PanelButton::Released,
         }
     }
 

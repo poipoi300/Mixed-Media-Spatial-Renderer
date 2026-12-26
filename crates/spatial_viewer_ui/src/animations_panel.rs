@@ -14,8 +14,8 @@ use crate::menu_style::{
 use crate::{
     dragged_sliders, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
     set_text_if_neq, spawn_settings_slider, ButtonInteractionQuery, MenuSliderQuery,
-    PauseMenuState, PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    PauseMenuState, PauseScreen, UiButtonColorQuery, UiPointerInput, UiTextQuery, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -242,7 +242,7 @@ fn spawn_animation_trays(screen: &mut ChildSpawnerCommands) {
 /// "Disable animations" overrides take no input while it is on.
 pub fn handle_animation_buttons(
     mut settings: ResMut<AnimationSettings>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
@@ -264,9 +264,11 @@ pub fn handle_animation_buttons(
     if settings.all_disabled {
         return;
     }
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         if matches!(button, ViewerUiButton::SetAnimationScaleFromSlider) {
             settings.set_duration_scale_from_slider(fraction);
         }

@@ -26,7 +26,7 @@ use crate::scenery::{
 use crate::{
     display_if, dragged_sliders, set_button_color, set_disabled_switch, set_field,
     ButtonInteractionQuery, MenuSliderQuery, PauseScreen, UiButtonColorQuery, UiPanelQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    UiPointerInput, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Width of the Scenery screen's panel.
@@ -752,7 +752,7 @@ fn handle_scenery_input(
     status: Res<SceneryStatus>,
     mut ui: ResMut<SceneryUi>,
     mut requests: MessageWriter<SceneryRequest>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<ActiveMenuSlider>>,
     presses: ButtonInteractionQuery,
     sliders: MenuSliderQuery,
@@ -775,9 +775,11 @@ fn handle_scenery_input(
         }
         scene.set_if_neq(next);
     }
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         let ViewerUiButton::Scenery(SceneryControl::Slider(dial)) = button else {
             continue;
         };

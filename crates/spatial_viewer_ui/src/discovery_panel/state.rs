@@ -1905,11 +1905,24 @@ impl DiscoverInWorld {
     }
 }
 
+/// The interface's button on the in-world Discover panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelButton {
+    #[default]
+    Up,
+    Pressed,
+    Held,
+    Released,
+}
+
 /// Pointer mapped onto the in-world Discover billboard, in UI logical pixels.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct DiscoverUiPointer {
     /// UI cursor mapped from the gallery billboard UV, when the ray hits it.
     pub cursor: Option<Vec2>,
+    /// What the interface's button does there. The scene says, as it knows
+    /// which presses are the panel's.
+    pub button: PanelButton,
     /// The UI node held by the current press across frames.
     pub pressed: Option<Entity>,
     /// The UI node released on this frame, so sliders consume release-frame motion.

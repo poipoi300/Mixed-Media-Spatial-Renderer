@@ -17,7 +17,8 @@ use crate::menu_style::{
 use crate::{
     dragged_sliders, set_button_color, set_disabled_switch, set_field, set_text_if_neq,
     ButtonInteractionQuery, MenuSliderQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
-    UiPanelQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    UiPanelQuery, UiPointerInput, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
@@ -1069,15 +1070,17 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
 pub fn handle_experimental_buttons(
     mut settings: ResMut<ExperimentalSettings>,
     mut notices: ResMut<ViewerNotices>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
     let mut dragging_passes = false;
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         let ViewerUiButton::SetExperimentalFromSlider(slider) = button else {
             continue;
         };

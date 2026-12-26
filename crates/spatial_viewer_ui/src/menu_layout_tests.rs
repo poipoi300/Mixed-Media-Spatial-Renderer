@@ -1168,6 +1168,23 @@ mod discover_layout_tests {
         SourcesForm, TextEntry,
     };
 
+    /// Stands in for the scene, which gives the panel in the world its button.
+    fn give_panel_the_button(
+        mouse: crate::UiPointerInput,
+        mut pointer: ResMut<crate::DiscoverUiPointer>,
+    ) {
+        use crate::PanelButton;
+        pointer.button = if mouse.primary_just_pressed() {
+            PanelButton::Pressed
+        } else if mouse.primary_just_released() {
+            PanelButton::Released
+        } else if mouse.primary_pressed() {
+            PanelButton::Held
+        } else {
+            PanelButton::Up
+        };
+    }
+
     fn discover_app(size: UVec2, scale_factor: f32) -> App {
         let phys = UVec2::new(
             (size.x as f32 * scale_factor).round() as u32,
@@ -1208,6 +1225,12 @@ mod discover_layout_tests {
         .init_resource::<MenuCombobox>()
         .init_resource::<DiscoverComboState>()
         .init_resource::<SourcesForm>()
+        .add_systems(
+            PreUpdate,
+            give_panel_the_button
+                .after(bevy::input::InputSystems)
+                .before(crate::discovery_panel::apply_discover_pointer),
+        )
         .add_systems(
             Update,
             (update_pause_panels, crate::discovery_panel::display),

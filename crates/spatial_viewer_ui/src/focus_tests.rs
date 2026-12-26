@@ -383,7 +383,9 @@ fn arrows_move_a_slider_to_every_value_its_page_takes() {
          active: Res<ActiveMenuSlider>,
          sliders: MenuSliderQuery,
          mut fills: Query<(&mut Node, &ViewerUiPanel)>| {
-            for (_, fraction) in dragged_sliders(&sliders, Some(&mouse), Some(&active)) {
+            for (_, fraction) in
+                dragged_sliders(&sliders, mouse.pressed(MouseButton::Left), Some(&active))
+            {
                 value.0 = (fraction * 3.0).round() / 3.0;
             }
             for (mut node, _) in &mut fills {

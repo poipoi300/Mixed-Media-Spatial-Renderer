@@ -24,7 +24,9 @@ use crate::hud_style::{
     LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
 use crate::kit::{self, KeySize, SwitchSize};
-use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{
+    PauseMenuState, PauseScreen, Step, UiPointerInput, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+};
 
 /// Opacity of the scrim over the scene behind an open menu.
 const SCRIM_ALPHA: f32 = 0.6;
@@ -1298,7 +1300,7 @@ struct SliderEnd;
 /// pointer leaves the slider track vertically or horizontally. A slider that
 /// is hidden or disabled meanwhile is let go.
 fn sync_active_menu_slider(
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    buttons: UiPointerInput,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut active: ResMut<ActiveMenuSlider>,
@@ -1306,12 +1308,6 @@ fn sync_active_menu_slider(
     ends: Query<(&Interaction, &ChildOf), With<SliderEnd>>,
 ) {
     let cursor = windows.single().ok().and_then(Window::cursor_position);
-    let left_held = mouse_buttons
-        .as_deref()
-        .is_some_and(|buttons| buttons.pressed(MouseButton::Left));
-    let left_released = mouse_buttons
-        .as_deref()
-        .is_some_and(|buttons| buttons.just_released(MouseButton::Left));
     let in_world_active = discover_pointer
         .as_deref()
         .is_some_and(|pointer| pointer.pressed.is_some() || pointer.released.is_some());
@@ -1326,7 +1322,7 @@ fn sync_active_menu_slider(
                 !slider.disabled && is_visible_rect(node, visibility)
             })
     };
-    if left_released {
+    if buttons.primary_just_released() {
         if let Some(entity) = active.entity.filter(|_| !active.released) {
             if usable(entity) {
                 active.released = true;
@@ -1337,7 +1333,7 @@ fn sync_active_menu_slider(
         active.clear();
         return;
     }
-    if !left_held {
+    if !buttons.primary_pressed() {
         active.clear();
         return;
     }
@@ -1399,7 +1395,7 @@ pub(crate) fn slider_drag_fraction(
     interaction: &Interaction,
     slider: &MenuSlider,
     cursor: Option<&RelativeCursorPosition>,
-    mouse_buttons: Option<&ButtonInput<MouseButton>>,
+    is_held: bool,
     active_slider: Option<&ActiveMenuSlider>,
     discover_pointer: Option<&crate::DiscoverUiPointer>,
 ) -> Option<f32> {
@@ -1408,8 +1404,7 @@ pub(crate) fn slider_drag_fraction(
     }
     let released_here = active_slider.is_some_and(|active| active.released_entity(entity))
         || discover_pointer.is_some_and(|pointer| pointer.released == Some(entity));
-    let left_held = mouse_buttons.is_none_or(|buttons| buttons.pressed(MouseButton::Left));
-    if !left_held && !released_here {
+    if !is_held && !released_here {
         return None;
     }
     let captured =
@@ -1750,9 +1745,13 @@ mod tests {
                 |mouse: Res<ButtonInput<MouseButton>>,
                  active: Res<ActiveMenuSlider>,
                  sliders: crate::MenuSliderQuery| {
-                    crate::dragged_sliders(&sliders, Some(&mouse), Some(&active))
-                        .next()
-                        .map(|(_, fraction)| fraction)
+                    crate::dragged_sliders(
+                        &sliders,
+                        mouse.pressed(MouseButton::Left),
+                        Some(&active),
+                    )
+                    .next()
+                    .map(|(_, fraction)| fraction)
                 },
             )
             .unwrap()

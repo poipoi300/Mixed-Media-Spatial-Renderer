@@ -33,7 +33,7 @@ use crate::set;
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field_with, TextField, TextFieldBinding};
-use crate::{display_if, PauseMenuState, PauseScreen};
+use crate::{display_if, PauseMenuState, PauseScreen, UiPointerInput};
 
 /// Pooled capacity for the read-only Latest staged strip (§7.3).
 pub const LATEST_STAGED_CAP: usize = 24;
@@ -1017,7 +1017,7 @@ pub(crate) fn handle_input(
     pause: Res<PauseMenuState>,
     discover_pointer: Option<Res<DiscoverUiPointer>>,
     active_slider: Option<Res<ActiveMenuSlider>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     time: Option<Res<Time<Real>>>,
     mut text_entry: ResMut<TextEntry>,
     mut sources_form: Option<ResMut<SourcesForm>>,
@@ -1153,7 +1153,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 Some(cursor),
-                Some(&mouse_buttons),
+                pointer.primary_pressed(),
                 active_slider.as_deref(),
                 discover_pointer.as_deref(),
             ) else {
@@ -1188,9 +1188,9 @@ pub(crate) fn handle_input(
             panel.set_shared_filters_local(next);
             panel.pools.filter_drag_dirty = true;
         }
-        if any_dragging && mouse_buttons.pressed(MouseButton::Left) {
+        if any_dragging && pointer.primary_pressed() {
             panel.pools.filter_drag_active = true;
-        } else if !mouse_buttons.pressed(MouseButton::Left)
+        } else if !pointer.primary_pressed()
             && (any_dragging || panel.pools.filter_drag_active || panel.pools.filter_drag_dirty)
         {
             panel.flush_shared_filter_drag(now);

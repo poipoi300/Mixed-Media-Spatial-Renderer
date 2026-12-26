@@ -13,8 +13,8 @@ use crate::control_panel::ControlPanelState;
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hud_style::{ui_color, Chassis, HudFonts, HudTheme, TextRole};
 use crate::input_bindings::{
-    Action, BindingEditor, ControlBindings, ControlInputState, Modifier, Modifiers, UiPointerInput,
-    DOUBLE_TAP_SECONDS,
+    Action, BindingEditor, ControlBindings, ControlInputState, InputTime, Modifier, Modifiers,
+    UiPointerInput, DOUBLE_TAP_SECONDS,
 };
 use crate::menu_style::{FocusRing, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::plugins_panel::PluginsPanel;
@@ -1176,7 +1176,7 @@ pub struct TextFieldPointerInput<'w, 's> {
     pause: Option<Res<'w, crate::PauseMenuState>>,
     in_world: Option<Res<'w, crate::DiscoverInWorld>>,
     discover_pointer: Option<Res<'w, crate::DiscoverUiPointer>>,
-    real_time: Option<Res<'w, Time<Real>>>,
+    time: InputTime<'w>,
     bindings: Option<Res<'w, ControlBindings>>,
     keys: Option<Res<'w, ButtonInput<KeyCode>>>,
     pointer: UiPointerInput<'w>,
@@ -1257,10 +1257,7 @@ pub fn handle_text_field_pointer(
 
     let default_bindings = ControlBindings::default();
     let bindings = input.bindings.as_deref().unwrap_or(&default_bindings);
-    let now = input
-        .real_time
-        .as_deref()
-        .map_or(0.0, Time::elapsed_secs_f64);
+    let now = input.time.seconds();
     let held_modifiers = input
         .keys
         .as_deref()

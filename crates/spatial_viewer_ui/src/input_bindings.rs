@@ -2219,6 +2219,13 @@ impl UiPointerInput<'_> {
             .is_some_and(|mouse| mouse.just_released(MouseButton::Middle))
     }
 
+    /// Any button went down.
+    pub fn any_just_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.get_just_pressed().next().is_some())
+    }
+
     pub(crate) fn buttons(&self) -> Option<&ButtonInput<MouseButton>> {
         self.mouse.as_deref()
     }

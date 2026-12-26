@@ -22,7 +22,7 @@ use bevy::ui::UiGlobalTransform;
 
 use crate::choice_control::{drawn_rect, logical_rect, ComboRow, ComboScrim, ComboSource};
 use crate::hud_style::{DotMatrix, HudKey, HudToggle, MatrixFill};
-use crate::input_bindings::{MenuKey, MenuKeys};
+use crate::input_bindings::{MenuKey, MenuKeys, UiPointerInput};
 use crate::menu_style::{ActiveMenuSlider, FocusRing, MenuSlider, SliderDisplay};
 use crate::{DiscoverInWorld, MenuCombobox, PauseMenuState, TextEntry, ViewerUiPanel};
 
@@ -425,7 +425,7 @@ fn reveal(control: Entity, tree: &MenuTree, areas: &mut ScrollAreas) {
 pub(crate) fn drive_menu_focus(
     mut commands: Commands,
     mut keys: MenuKeys,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     pause_menu: Option<Res<PauseMenuState>>,
     mut combo: Option<ResMut<MenuCombobox>>,
     mut text_entry: Option<ResMut<TextEntry>>,
@@ -471,10 +471,8 @@ pub(crate) fn drive_menu_focus(
     let regions = tree.regions();
     settle(&mut focus, &tree, &regions);
 
-    let is_held = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.pressed(MouseButton::Left));
-    if mouse.is_some_and(|mouse| mouse.just_pressed(MouseButton::Left)) {
+    let is_held = pointer.primary_pressed();
+    if pointer.primary_just_pressed() {
         focus.is_shown = false;
         let clicked = regions
             .iter()

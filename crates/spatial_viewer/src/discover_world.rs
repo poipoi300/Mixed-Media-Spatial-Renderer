@@ -42,7 +42,7 @@ use spatial_viewer_ui::{
     combo_bounds, handle_pause_menu_buttons, update_pause_panels, BillboardFacingAxis,
     BillboardFacingSettings, ComboScrim, ComboTip, ContextMenu, ContextMenuRootMarker,
     ContextMenuSystems, DiscoverInWorld, DiscoverTileCommand, DiscoverUiMode, DiscoverUiPointer,
-    DiscoverWorldCommand, MenuCombobox, PauseMenuState, PreviewTextureBank,
+    DiscoverWorldCommand, MenuCombobox, PanelButton, PauseMenuState, PreviewTextureBank,
     RenderResolutionSettings, UiCursor, UiInputCapture, ViewSettings, ViewerUiPanel,
 };
 
@@ -1988,6 +1988,7 @@ fn route_discover_pointer(
     mut panel: ResMut<Panel>,
 ) {
     pointer.cursor = None;
+    pointer.button = PanelButton::Up;
     let Some(hit) = scene_pointer.target() else {
         return;
     };
@@ -2017,6 +2018,7 @@ fn route_discover_pointer(
             let Some(content) = content.filter(|_| in_world.enabled && pause.discovering()) else {
                 return;
             };
+            pointer.button = scene_pointer.panel_button();
             Some(gallery_surface_local_to_ui_cursor(
                 (hit.local - content.center()) / content.size(),
                 in_world.size.as_vec2(),
@@ -5359,6 +5361,85 @@ mod tests {
             app.world().get::<Node>(pause_overlay).unwrap().display,
             Display::None
         );
+    }
+
+    #[test]
+    fn the_panel_is_pressed_only_by_presses_that_begin_on_it() {
+        use spatial_viewer_ui::{Action, Chord, ControlBindings, Input};
+
+        let mut app = pointer_app();
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
+        let (geometry, root) = spawn_gallery(&mut app);
+        let left = mouse_button(&app, Action::Select);
+        let key = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let mut bindings = app.world_mut().resource_mut::<ControlBindings>();
+        let chord = Chord::plain(Input::Key(key));
+        bindings.set_slot(Action::Select, 1, Some(chord)).unwrap();
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        let content = root.transform_point(geometry.content_center().extend(0.0));
+        let content = on_screen(&mut app, content);
+        let aside = Vec2::new(5.0, 5.0);
+        let state = |down| {
+            if down {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            }
+        };
+        // What the panel has of the button, with the pointer there.
+        let button = |app: &mut App, at: Vec2, input: Option<(Input, bool)>| {
+            set_primary_cursor(app.world_mut(), Some(at));
+            let event = input.map(|(input, down)| match input {
+                Input::Mouse(button) => WindowEvent::from(MouseButtonInput {
+                    button,
+                    state: state(down),
+                    window,
+                }),
+                _ => WindowEvent::from(bevy::input::keyboard::KeyboardInput {
+                    key_code: key,
+                    logical_key: bevy::input::keyboard::Key::Escape,
+                    state: state(down),
+                    text: None,
+                    repeat: false,
+                    window,
+                }),
+            });
+            if let Some(event) = event {
+                app.world_mut().write_message(event);
+            }
+            app.update();
+            app.world().resource::<DiscoverUiPointer>().button
+        };
+        let (left, key) = (Input::Mouse(left), Input::Key(key));
+        for (at, input, expected) in [
+            (content, Some((left, true)), PanelButton::Pressed),
+            (aside, None, PanelButton::Held),
+            (aside, Some((left, false)), PanelButton::Released),
+            (content, None, PanelButton::Up),
+            // Held beside it, by the button or by the key.
+            (aside, Some((left, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (aside, Some((key, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (content, Some((key, false)), PanelButton::Up),
+            // What else selects is not the panel's button, on it either, and
+            // the button takes nothing over from it.
+            (content, Some((key, true)), PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (content, Some((key, false)), PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Pressed),
+        ] {
+            assert_eq!(button(&mut app, at, input), expected, "{input:?} at {at}");
+        }
     }
 
     #[test]

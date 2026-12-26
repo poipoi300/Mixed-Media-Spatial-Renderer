@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
 use crate::hud_style::{chassis_drop_shadow, Chassis, TextRole};
+use crate::input_bindings::UiPointerInput;
 use crate::menu_style::{MenuInk, MenuText};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
 use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
@@ -483,7 +484,7 @@ pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
     mut active_plugin: Option<ResMut<ActivePluginTextInput>>,
     mut text_input: TextShortcutInput,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     boxes: Query<(&Interaction, &TextEntryBox)>,
     plugin_boxes: Query<(&Interaction, &PluginTextEntryBox)>,
 ) {
@@ -496,9 +497,7 @@ pub fn handle_text_entry_keyboard(
         text_input.observe_inactive(&events);
         return;
     };
-    let pressed = [MouseButton::Left, MouseButton::Right]
-        .into_iter()
-        .any(|button| mouse_buttons.just_pressed(button));
+    let pressed = pointer.primary_just_pressed() || pointer.secondary_just_pressed();
     let on_box = if editing == TextEntryTarget::PluginSurface {
         match active_plugin.as_deref().and_then(|owner| owner.0.as_ref()) {
             Some((module_key, node_id)) if !plugin_boxes.is_empty() => {

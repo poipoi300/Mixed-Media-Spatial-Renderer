@@ -709,7 +709,7 @@ fn a_trackpad_s_pixels_add_up_to_notches() {
 }
 
 /// Reads of the pointer that are for the resolver alone.
-const RAW_POINTER_INPUT: [&str; 14] = [
+const RAW_POINTER_INPUT: [&str; 15] = [
     "MouseWheel",
     "AccumulatedMouseScroll",
     "MouseButtonInput",
@@ -724,6 +724,7 @@ const RAW_POINTER_INPUT: [&str; 14] = [
     "viewport_to_world",
     "viewport_to_ndc",
     "MessageReader<WorldRightClick>",
+    "MessageWriter<KeyboardInput>",
 ];
 
 /// Who may read it still, and what for.
@@ -761,8 +762,20 @@ const RAW_POINTER_INPUT_ALLOWED: [(&str, &[&str], &str); 5] = [
     ),
 ];
 
-/// The raw reads in the shipped code of `source`, as line and needle.
-fn raw_pointer_input(file: &str, source: &str) -> Vec<(usize, &'static str)> {
+/// What the interface reads, and makes up, in its input module alone.
+const RAW_BUTTON_INPUT: [&str; 4] = [
+    "ButtonInput<MouseButton>",
+    "MouseButtonInput",
+    "MouseButton::",
+    "MessageWriter<KeyboardInput>",
+];
+
+/// The `needles` in the shipped code of `source`, with their lines.
+fn raw_input(
+    file: &str,
+    source: &str,
+    needles: &'static [&'static str],
+) -> Vec<(usize, &'static str)> {
     let mut code = mask_comments_and_strings(source).into_bytes();
     let masked = String::from_utf8(code.clone()).unwrap();
     for range in test_code_ranges(file, &masked) {
@@ -776,33 +789,39 @@ fn raw_pointer_input(file: &str, source: &str) -> Vec<(usize, &'static str)> {
     code.lines()
         .enumerate()
         .flat_map(|(line, text)| {
-            RAW_POINTER_INPUT
-                .into_iter()
-                .filter(move |needle| text.contains(needle))
-                .map(move |needle| (line + 1, needle))
+            needles
+                .iter()
+                .filter(move |needle| text.contains(**needle))
+                .map(move |needle| (line + 1, *needle))
         })
         .collect()
 }
 
-#[test]
-fn only_the_resolver_reads_the_raw_pointer() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// The source files of the crate at `root`, by their paths in it.
+fn sources(root: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     collect_rs_files(&root.join("src"), &mut files);
     files.sort();
+    let read = |path: std::path::PathBuf| {
+        let file = path.strip_prefix(root).unwrap().to_string_lossy();
+        let source = std::fs::read_to_string(&path).unwrap();
+        (file.replace('\\', "/"), source)
+    };
+    files.into_iter().map(read).collect()
+}
+
+#[test]
+fn only_the_resolver_reads_the_raw_pointer() {
     let mut stray = Vec::new();
     let mut unused: Vec<(&str, &str)> = RAW_POINTER_INPUT_ALLOWED
         .iter()
         .flat_map(|(file, needles, _)| needles.iter().map(|needle| (*file, *needle)))
         .collect();
-    for path in files {
-        let file = path.strip_prefix(root).unwrap().to_string_lossy();
-        let file = file.replace('\\', "/");
+    for (file, source) in sources(Path::new(env!("CARGO_MANIFEST_DIR"))) {
         if file.starts_with("src/scene_pointer/") || file == "src/test_fixtures.rs" {
             continue;
         }
-        let source = std::fs::read_to_string(&path).unwrap();
-        for (line, needle) in raw_pointer_input(&file, &source) {
+        for (line, needle) in raw_input(&file, &source, &RAW_POINTER_INPUT) {
             let allowed = RAW_POINTER_INPUT_ALLOWED
                 .iter()
                 .any(|(of, needles, _)| *of == file && needles.contains(&needle));
@@ -823,6 +842,26 @@ fn only_the_resolver_reads_the_raw_pointer() {
 }
 
 #[test]
+fn the_interface_reads_the_buttons_in_one_place() {
+    let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spatial_viewer_ui");
+    let stray: Vec<String> = sources(&interface)
+        .into_iter()
+        .filter(|(file, _)| !file.starts_with("src/input_bindings"))
+        .flat_map(|(file, source)| {
+            let found = raw_input(&file, &source, &RAW_BUTTON_INPUT);
+            let tell = move |(line, needle)| format!("  {file}:{line} has `{needle}`");
+            found.into_iter().map(tell)
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "read `UiPointerInput` or `DiscoverUiPointer` instead, and send made-up input as \
+         `WindowEvent`s:\n{}",
+        stray.join("\n")
+    );
+}
+
+#[test]
 fn the_raw_pointer_scan_sees_shipped_code_only() {
     let source = r#"
 fn shipped(input: ControlInput) -> bool {
@@ -836,7 +875,7 @@ mod tests {
     fn helper(wheel: MouseWheel) {}
 }
 "#;
-    let found = raw_pointer_input("src/example.rs", source);
+    let found = raw_input("src/example.rs", source, &RAW_POINTER_INPUT);
     let needles: Vec<&str> = found.iter().map(|(_, needle)| *needle).collect();
     assert_eq!(
         needles,

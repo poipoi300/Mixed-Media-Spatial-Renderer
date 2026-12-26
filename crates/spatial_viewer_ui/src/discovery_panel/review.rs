@@ -27,7 +27,7 @@ use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
     HudKeyLabel, HudSegmented, HudTheme, HudToggle, LampAnimation, LampTone, StatusLamp, TextRole,
 };
-use crate::input_bindings::{Action, ControlInput, UiPointerInput};
+use crate::input_bindings::{Action, ControlInput, InputTime, UiPointerInput};
 use crate::kit::{
     fixed_choice, section_label, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize,
 };
@@ -1012,6 +1012,7 @@ pub(crate) struct ReviewWorldContext<'w> {
     discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
     active_slider: Option<Res<'w, ActiveMenuSlider>>,
     ui_capture: Option<Res<'w, crate::UiInputCapture>>,
+    input_time: InputTime<'w>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1023,7 +1024,6 @@ pub(crate) fn handle_input(
     controls: ControlInput,
     pointer: UiPointerInput,
     mut right_clicks: MessageReader<crate::WorldRightClick>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut combo: ResMut<MenuCombobox>,
     mut combo_state: ResMut<DiscoverComboState>,
     mut tile_menu: ResMut<ContextMenu<DiscoverTileCommand>>,
@@ -1142,7 +1142,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 Some(cursor),
-                Some(&mouse_buttons),
+                pointer.primary_pressed(),
                 world_ctx.active_slider.as_deref(),
                 world_ctx.discover_pointer.as_deref(),
             ) {
@@ -1265,6 +1265,7 @@ pub(crate) fn handle_input(
             }
         }
     }
+    let clicked_at = world_ctx.input_time.seconds();
     let mut clicked_tile = false;
     if !handled_sub_btn && !panel.review.committing && !combo.is_open() {
         let shift = controls.pressed(Action::DiscoverRangeSelect);
@@ -1286,7 +1287,9 @@ pub(crate) fn handle_input(
                     // spawns a world billboard in front of the camera; in 2D overlay mode it
                     // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
-                        if prev_digest == &digest && now - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS {
+                        if prev_digest == &digest
+                            && clicked_at - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS
+                        {
                             panel.review.last_tile_click = None;
                             if in_world_active {
                                 let tile_rect = logical_rect(computed, transform);
@@ -1306,7 +1309,7 @@ pub(crate) fn handle_input(
                             break;
                         }
                     }
-                    panel.review.last_tile_click = Some((digest, now));
+                    panel.review.last_tile_click = Some((digest, clicked_at));
                 }
                 break;
             }

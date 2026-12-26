@@ -73,7 +73,7 @@ pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHud
 pub mod discovery_panel;
 pub use discovery_panel::{
     DiscoverInWorld, DiscoverPanelPlugin, DiscoverTileCommand, DiscoverUiPointer,
-    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, PanelButton,
     PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
 };
 mod search_panel;
@@ -2497,14 +2497,16 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
 
 pub fn handle_navigation_buttons(
     mut navigation: ResMut<NavigationSettings>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         if matches!(button, ViewerUiButton::SetSpeedFromSlider) {
             navigation.set_speed_from_slider(fraction);
         }
@@ -2557,7 +2559,7 @@ pub type MenuSliderQuery<'w, 's> = Query<
 /// is, through the frame the button is released.
 pub(crate) fn dragged_sliders<'a>(
     sliders: &'a MenuSliderQuery,
-    mouse_buttons: Option<&'a ButtonInput<MouseButton>>,
+    is_held: bool,
     active_slider: Option<&'a menu_style::ActiveMenuSlider>,
 ) -> impl Iterator<Item = (ViewerUiButton, f32)> + 'a {
     sliders
@@ -2568,7 +2570,7 @@ pub(crate) fn dragged_sliders<'a>(
                 interaction,
                 slider,
                 cursor,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 None,
             )?;
@@ -2580,7 +2582,7 @@ pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
     mut billboard_controls: ResMut<BillboardControls>,
     scores: Res<ScoreHudState>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
     interaction_query: ButtonInteractionQuery,
@@ -2594,7 +2596,7 @@ pub fn handle_billboard_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2862,7 +2864,7 @@ pub(crate) fn interface_cursor_position(
 
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2876,7 +2878,7 @@ pub fn handle_resolution_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2950,7 +2952,7 @@ pub fn update_font_settings_ui(
 
 pub fn handle_audio_buttons(
     mut audio_settings: ResMut<AudioSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2964,7 +2966,7 @@ pub fn handle_audio_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {

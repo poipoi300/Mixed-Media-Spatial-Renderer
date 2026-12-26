@@ -57,8 +57,8 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{
-    ContextMenuRootMarker, InputFramesPlugin, PauseMenuState, RenderResolutionSettings,
-    UiInputCapture, UiInputCaptureSystems, WorldRightClick,
+    ContextMenuRootMarker, InputFramesPlugin, PanelButton, PauseMenuState,
+    RenderResolutionSettings, UiInputCapture, UiInputCaptureSystems, WorldRightClick,
 };
 
 use crate::discover_world::DiscoverGalleryBillboard;
@@ -426,6 +426,13 @@ impl ScenePointer {
             .as_ref()
             .filter(|press| press.phase == PressPhase::Began && press.selects)
             .map(|press| &press.owner)
+    }
+
+    /// What the interface's button does with what has the pointer.
+    pub(crate) fn panel_button(&self) -> PanelButton {
+        self.press
+            .as_ref()
+            .map_or(PanelButton::Up, Press::panel_button)
     }
 
     /// A press is held; its owner keeps the pointer.
