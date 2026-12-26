@@ -166,7 +166,7 @@ pub(crate) struct LiveScreen {
     members: Vec<Entity>,
     panel: Entity,
     /// Hold this member in place during the next row layout.
-    resize_anchor: Option<(Entity, Vec3)>,
+    resize_anchor: Option<(Entity, FramedSurfaceGeometry, IVec2)>,
 }
 
 /// The screen's backdrop, sized by its layout.
@@ -369,7 +369,7 @@ fn show_live_window_frames(
                 *pose = chrome.geometry.resized_pose(&next, edge, *pose);
                 for mut screen in &mut screens {
                     if screen.members.contains(&entity) {
-                        screen.resize_anchor = Some((entity, pose.translation));
+                        screen.resize_anchor = Some((entity, chrome.geometry, edge));
                     }
                 }
             }

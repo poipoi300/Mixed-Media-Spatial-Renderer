@@ -583,7 +583,7 @@ impl ScreenLayout {
     /// Recenter the backdrop around the new row, moving its neighbours.
     fn anchor(&self, screen: &mut Transform, index: usize, origin: Vec3) {
         let offset = self.origins[index].extend(0.0);
-        screen.translation = origin - screen.rotation * (screen.scale * offset);
+        screen.translation = screen.transform_point(origin - offset);
     }
 }
 
@@ -657,7 +657,7 @@ pub(super) fn layout_live_screens(
             commands.entity(screen_entity).despawn();
             continue;
         }
-        let (members, geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
+        let (members, mut geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
             .members
             .iter()
             .filter_map(|member| {
@@ -666,9 +666,18 @@ pub(super) fn layout_live_screens(
             })
             .unzip();
         let layout = screen_layout(&geometries);
-        if let Some((member, origin)) = screen.resize_anchor.take() {
+        if let Some((member, previous, edge)) = screen.resize_anchor.take() {
             if let Some(index) = members.iter().position(|id| *id == member) {
-                layout.anchor(&mut screen_transform, index, origin);
+                // The screen may itself have moved since the previous layout.
+                // Compute both keys in its own plane before applying that move.
+                let next = std::mem::replace(&mut geometries[index], previous);
+                let old_key = screen_layout(&geometries).origins[index];
+                let origin = previous.resized_pose(
+                    &next,
+                    edge,
+                    Transform::from_translation(old_key.extend(0.0)),
+                );
+                layout.anchor(&mut screen_transform, index, origin.translation);
             }
         }
         for (member, origin) in members.into_iter().zip(&layout.origins) {
@@ -728,11 +737,14 @@ mod tests {
         let mut screen = Transform::from_xyz(1., 2., 3.).with_rotation(Quat::from_rotation_y(0.72));
         let before = screen_layout(&[old, old]);
         let after = screen_layout(&[new, old]);
-        let first = screen * Transform::from_translation(before.origins[0].extend(0.));
+        let first = Transform::from_translation(before.origins[0].extend(0.));
         let next = old.resized_pose(&new, IVec2::X, first);
+        // A screen drag in the same frame as a late reply must survive.
+        screen.translation += Vec3::new(4., -3., 2.);
         let neighbour = screen.transform_point(before.origins[1].extend(0.));
+        let fixed = (screen * first).transform_point(Vec3::NEG_X * old.content.x * 0.5);
         after.anchor(&mut screen, 0, next.translation);
-        let fixed = first.transform_point(Vec3::NEG_X * old.content.x * 0.5);
+
         let left =
             screen.transform_point(after.origins[0].extend(0.) - Vec3::X * new.content.x * 0.5);
         assert!(fixed.distance(left) < 1e-5);
