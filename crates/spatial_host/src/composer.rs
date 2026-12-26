@@ -89,6 +89,9 @@ pub struct PanelInput<'a> {
     pub values: &'a ControlValues,
     pub plugins: Vec<PluginSectionInput>,
     pub rejection: Option<&'a Rejection>,
+    /// Whether the scene has items its layout gave no position, which is all
+    /// the [`UNMAPPED`] choice is about.
+    pub has_unplaced: bool,
 }
 
 pub fn text_value<'a>(values: &'a ControlValues, id: &str, default: &'a str) -> &'a str {
@@ -165,29 +168,38 @@ fn select(id: &str, label: &str, value: &str, options: Vec<Value>, persist: &str
 }
 
 pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
-    let host = json!({
-        "id": "__view", "label": "View", "children": [
-            select(LAYOUT, "Layout", input.active_layout, input.layouts.iter().map(|(id, label)| option(id, label)).collect(), "view"),
-            select(
-                UNMAPPED,
-                "Unmapped items",
-                text_value(input.values, UNMAPPED, "dock"),
-                vec![
-                    option_with_detail(
-                        "dock",
-                        "Dock",
-                        "Collect items without a layout position into compact dock blocks below the scene.",
-                    ),
-                    option_with_detail(
-                        "hide",
-                        "Hide",
-                        "Hide items that have no position in the active layout.",
-                    ),
-                ],
-                "view",
-            )
-        ]
-    });
+    let mut view = vec![select(
+        LAYOUT,
+        "Layout",
+        input.active_layout,
+        input
+            .layouts
+            .iter()
+            .map(|(id, label)| option(id, label))
+            .collect(),
+        "view",
+    )];
+    if input.has_unplaced {
+        view.push(select(
+            UNMAPPED,
+            "Items without a position",
+            text_value(input.values, UNMAPPED, "dock"),
+            vec![
+                option_with_detail(
+                    "dock",
+                    "Dock",
+                    "Collect items without a layout position into compact dock blocks below the scene.",
+                ),
+                option_with_detail(
+                    "hide",
+                    "Hide",
+                    "Hide items that have no position in the active layout.",
+                ),
+            ],
+            "view",
+        ));
+    }
+    let host = json!({"id": "__view", "label": "View", "children": view});
     let mut host_sections = vec![host];
     if input.active_layout == GRID {
         host_sections.push(grid_section(input.values));

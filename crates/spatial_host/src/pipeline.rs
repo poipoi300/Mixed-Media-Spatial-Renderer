@@ -1305,7 +1305,8 @@ impl Pipeline {
             self.layout_plugin(&layout)
                 .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
         });
-        let panel = self.panel(&layout, frame, policy)?;
+        // Every choice, whether or not the scene shows it now, can be set.
+        let panel = self.panel(&layout, frame, policy, true)?;
         let unchanged_base_sources = request.roots == self.request.roots
             && request.sources == self.request.sources
             && request.url_catalogs == self.request.url_catalogs;
@@ -4279,7 +4280,7 @@ impl Pipeline {
                 self.unlisted_submitted_keys
                     .retain(|key| !key.starts_with(&prefix));
                 let view = self
-                    .panel(&pending.id, &result, result.score_axis)
+                    .panel(&pending.id, &result, result.score_axis, false)
                     .ok()
                     .map(|panel| {
                         panel
@@ -5778,7 +5779,6 @@ impl Pipeline {
             frame.score_axis
         };
         let hidden = composer::text_value(&self.values, UNMAPPED, "dock") == "hide";
-        let mut dock = BTreeMap::<String, Vec<&Item>>::new();
         let mut points = Vec::new();
         let mut placed: BTreeSet<_> = frame.points.iter().map(|point| point.item_id).collect();
         let layout_scores = frame.scores.as_ref();
@@ -5875,7 +5875,25 @@ impl Pipeline {
             point
         };
         let layout_places = layout_scores.is_some_and(|scores| scores.places);
-        let panel = self.panel(&active, frame, score_policy)?;
+        let mut dock = BTreeMap::<String, Vec<&Item>>::new();
+        for item in items {
+            if layout_excludes(&item.id) {
+                continue;
+            }
+            let reason = reasons
+                .get(&item.id)
+                .cloned()
+                .or_else(|| frame.unmapped_reasons.get(&item.id).cloned())
+                .or_else(|| {
+                    (!placed.contains(&item.id) && offset == 0 && visible_eligible <= limit)
+                        .then(|| "Waiting for layout".into())
+                });
+            if let Some(reason) = reason {
+                dock.entry(reason).or_default().push(item);
+            }
+        }
+        let dock_total: usize = dock.values().map(Vec::len).sum();
+        let panel = self.panel(&active, frame, score_policy, dock_total > 0)?;
         // Omit default/inactive `grid_order` so existing Even grid and non-grid
         // arrangements and cameras keep their exact canonical view key.
         let order_ids = self.layout_plugin(&active).and_then(|(plugin, _)| {
@@ -5901,7 +5919,7 @@ impl Pipeline {
                 })
                 .unwrap_or(true)
         });
-        let view_values = panel
+        let mut view_values: ControlValues = panel
             .typed
             .walk()
             .into_iter()
@@ -5930,6 +5948,11 @@ impl Pipeline {
                 Some((id.into(), value))
             })
             .collect();
+        // The panel offers this choice only while it applies, but arrangements
+        // and cameras are saved under a key that always held it.
+        view_values.entry(UNMAPPED.into()).or_insert_with(|| {
+            ControlValue::Text(composer::text_value(&self.values, UNMAPPED, "dock").into())
+        });
         let mut axis_labels = frame.axis_labels.clone();
         let mut axis_pole_labels = frame.axis_pole_labels.clone();
         if score_policy == ScoreAxisPolicy::ZOverride && !layout_places {
@@ -6067,23 +6090,6 @@ impl Pipeline {
         for (item, position) in visible {
             points.push(project_point(item, &position));
         }
-        for item in items {
-            if layout_excludes(&item.id) {
-                continue;
-            }
-            let reason = reasons
-                .get(&item.id)
-                .cloned()
-                .or_else(|| frame.unmapped_reasons.get(&item.id).cloned())
-                .or_else(|| {
-                    (!placed.contains(&item.id) && offset == 0 && visible_eligible <= limit)
-                        .then(|| "Waiting for layout".into())
-                });
-            if let Some(reason) = reason {
-                dock.entry(reason).or_default().push(item);
-            }
-        }
-        let dock_total: usize = dock.values().map(Vec::len).sum();
         if !hidden {
             let skip_dock =
                 offset.saturating_sub(visible_total.saturating_sub(dock_total) + synthetic.len());
@@ -6166,6 +6172,7 @@ impl Pipeline {
         active: &str,
         frame: &LayoutProjectResult,
         score_policy: ScoreAxisPolicy,
+        has_unplaced: bool,
     ) -> Result<Panel> {
         let layouts = std::iter::once((GRID.into(), "Grid".into()))
             .chain(
@@ -6247,6 +6254,7 @@ impl Pipeline {
             values: &self.values,
             plugins,
             rejection: self.rejection.as_ref(),
+            has_unplaced,
         })?)
     }
 
@@ -11173,5 +11181,17 @@ supports_unproject = true
         pipeline.values.insert(even_key, ControlValue::Bool(false));
         let off_scene = pipeline.scene().unwrap();
         assert!(!off_scene.view_key.view_values.contains_key(&order_key));
+
+        // Grid places every item, so there is nothing to choose about unplaced
+        // ones, yet the key arrangements were saved under still names it.
+        pipeline
+            .values
+            .insert(composer::LAYOUT.into(), ControlValue::Text(GRID.into()));
+        let grid_scene = pipeline.scene().unwrap();
+        assert!(grid_scene.panel.typed.find(UNMAPPED).is_none());
+        assert_eq!(
+            grid_scene.view_key.view_values.get(UNMAPPED),
+            Some(&ControlValue::Text("dock".into()))
+        );
     }
 }

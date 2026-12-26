@@ -3,11 +3,13 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use spatial_api::{ControlValue, ControlValues, PluginStatus, PointStatus};
+use spatial_api::{ControlValue, ControlValues, ControlWidget, PluginStatus, PointStatus};
 use spatial_host::catalog::{
     columns, generation, Catalog, Enricher, Fence, Origin, ScoreBindings, ScoreFilter,
 };
-use spatial_host::composer::{compose, filter_id, status, PanelInput, Rejection, HIGHLIGHT, PLACE};
+use spatial_host::composer::{
+    compose, filter_id, status, PanelInput, Rejection, HIGHLIGHT, PLACE, UNMAPPED,
+};
 use spatial_host::core_builtin::{self, file_stamp, GRID, LOCAL_FS};
 use spatial_plugin_protocol::panel_ast::PluginSectionInput;
 use spatial_plugin_protocol::{
@@ -615,6 +617,7 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
             values: &values,
             plugins: inputs.clone(),
             rejection,
+            has_unplaced: false,
         })
         .unwrap()
     };
@@ -705,6 +708,7 @@ fn scores_controls_use_human_labels_and_option_tooltips() {
         values: &values,
         plugins: Vec::new(),
         rejection: None,
+        has_unplaced: false,
     })
     .unwrap();
     let wire = panel.wire();
@@ -746,6 +750,7 @@ fn scores_controls_use_human_labels_and_option_tooltips() {
         values: &values,
         plugins: Vec::new(),
         rejection: None,
+        has_unplaced: false,
     })
     .unwrap();
     let dup_wire = dup_panel.wire();
@@ -764,4 +769,29 @@ fn scores_controls_use_human_labels_and_option_tooltips() {
         .map(|opt| opt["label"].as_str().unwrap())
         .collect();
     assert_eq!(dup_labels, ["None", "Alpha · Rank", "Beta · Rank"]);
+}
+
+#[test]
+fn the_unplaced_items_choice_shows_only_while_there_are_some() {
+    let layouts = BTreeMap::from([(GRID.into(), "Grid".into())]);
+    let choice = |has_unplaced| {
+        let panel = compose(PanelInput {
+            layouts: &layouts,
+            active_layout: GRID,
+            frame: &LayoutProjectResult::default(),
+            score_policy: ScoreAxisPolicy::Unsupported,
+            scores: &BTreeSet::new(),
+            values: &ControlValues::new(),
+            plugins: Vec::new(),
+            rejection: None,
+            has_unplaced,
+        })
+        .unwrap();
+        panel.typed.find(UNMAPPED).map(|widget| match widget {
+            ControlWidget::Select { label, .. } => label.clone(),
+            other => panic!("expected a choice, got {other:?}"),
+        })
+    };
+    assert_eq!(choice(false), None);
+    assert_eq!(choice(true).as_deref(), Some("Items without a position"));
 }
