@@ -1097,6 +1097,7 @@ pub struct ImageLoadingState {
     /// after Hero completion was pushed to `completed`, so scheduler admission
     /// and `yield_complete()` never under-count them.
     piggyback_tail_active: Arc<AtomicUsize>,
+    pub(crate) texture_backend: Option<wgpu_types::Backend>,
     session_ceiling: Option<usize>,
     slider_limit: crate::base_atlas::TextureLimit,
     allocation: Option<crate::graphics::memory::Allocation>,
@@ -1453,6 +1454,7 @@ impl ImageLoadingState {
             decode_workers: Arc::default(),
             video_workspace: 0,
             piggyback_tail_active: Arc::default(),
+            texture_backend: None,
             session_ceiling: None,
             slider_limit: default(),
             allocation: None,
@@ -2023,6 +2025,7 @@ impl ImageLoadingState {
             self.max_texture_side,
             self.device_max_texture_side,
             self.texture_format,
+            self.texture_backend,
             &self.observed_bytes,
         )
     }
@@ -2535,6 +2538,7 @@ impl ImageLoadingState {
         let max_texture_side = self.max_texture_side;
         let device_max_texture_side = self.device_max_texture_side;
         let texture_format = self.texture_format;
+        let texture_backend = self.texture_backend;
         let observed_bytes = &self.observed_bytes;
         let candidates = self
             .pending
@@ -2544,6 +2548,7 @@ impl ImageLoadingState {
                     max_texture_side,
                     device_max_texture_side,
                     texture_format,
+                    texture_backend,
                     observed_bytes,
                 )
             });
@@ -4469,10 +4474,9 @@ pub fn receive_image_loads(
                     }
                 }
                 let texture_side = decoded.side;
-                let resident_bytes = completed
-                    .uploaded_surface
-                    .as_ref()
-                    .map_or(0, |surface| surface.bytes);
+                let resident_bytes = completed.uploaded_surface.as_ref().map_or(0, |surface| {
+                    crate::graphics::memory::picture_charge(state.texture_backend, surface.bytes)
+                });
                 if point.source_size.is_none() && resident_bytes > 0 {
                     let format = state.texture_format;
                     state.observed_bytes.insert(
@@ -6804,6 +6808,7 @@ fn estimate_point_texture_bytes(
     max_texture_side: u32,
     device_max_texture_side: u32,
     texture_format: BillboardTextureFormat,
+    texture_backend: Option<wgpu_types::Backend>,
     observed_bytes: &HashMap<usize, ObservedTextureBytes>,
 ) -> usize {
     let limit =
@@ -6818,7 +6823,10 @@ fn estimate_point_texture_bytes(
             }
         }
     }
-    point.texture_bytes_capped(texture_format, limit)
+    crate::graphics::memory::picture_charge(
+        texture_backend,
+        point.texture_bytes_capped(texture_format, limit),
+    )
 }
 
 /// Weight of a candidate of `scale` at `position`: its [`load_utility_at`], measured from
@@ -10787,6 +10795,21 @@ mod tests {
             assert!(state.in_flight.is_empty());
             assert!(state.loaded.contains_key(&0));
         }
+    }
+
+    #[test]
+    fn vulkan_reserves_the_whole_picture_block_through_upload() {
+        let point = sized_point(0, Vec3::Z, 2048);
+        let mut state = ImageLoadingState::new(Vec::new(), 16 * MIB, 1, 0);
+        state.texture_backend = Some(wgpu_types::Backend::Vulkan);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        let reserved = state.point_texture_bytes(&point);
+        let bytes = point.texture_bytes(state.texture_format);
+        let state = receive_decoded(state, Vec::new(), point, None);
+        // The transfer only carries compressed mip data. The resident Vulkan
+        // image occupies a whole buddy block, including its unused tail.
+        assert_eq!(state.last_upload_bytes, bytes);
+        assert_eq!((reserved, state.live_texture_bytes()), (8 * MIB, 8 * MIB));
     }
 
     #[test]

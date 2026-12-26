@@ -24,6 +24,19 @@ use spatial_viewer_ui::{
     TEXTURE_BUDGET_STEP_MIB,
 };
 
+/// wgpu-hal 27 with MemoryHints::MemoryUsage uses gpu-alloc's buddy
+/// allocator below 8 MiB on Vulkan. Its power-of-two tail belongs to the
+/// picture, so it disappears when the picture is evicted. Leaving it in
+/// persistent other use can consume an entire smaller slider budget.
+/// Device-specific alignment beyond this reservation stays in the ledger.
+pub(crate) fn picture_charge(backend: Option<wgpu_types::Backend>, payload: usize) -> usize {
+    if backend == Some(wgpu_types::Backend::Vulkan) && (1..(8 << 20)).contains(&payload) {
+        payload.next_power_of_two()
+    } else {
+        payload
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Allocation {
     pub used: usize,
@@ -376,6 +389,22 @@ fn budget_from_free(free: Option<usize>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_vulkan_suballocations_reserve_power_of_two_blocks() {
+        use wgpu_types::Backend;
+        let mb = 1 << 20;
+        for (bytes, block) in [
+            (0, 0),
+            (mb, mb),
+            (mb + 1, 2 * mb),
+            (8 * mb, 8 * mb),
+            (9 * mb, 9 * mb),
+        ] {
+            assert_eq!(picture_charge(Some(Backend::Vulkan), bytes), block);
+            assert_eq!(picture_charge(Some(Backend::Dx12), bytes), bytes);
+        }
+    }
 
     #[test]
     fn shared_video_workspace_is_charged_once_alongside_hero_layers() {
