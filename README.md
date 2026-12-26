@@ -427,6 +427,7 @@ share the **Texture VRAM** budget. **Base** uses 128×128 tiles, **Mid** uses
 512×512 tiles and **Hero** uses the source resolution up to the texture
 limit. The viewer uses BC1 for Base and BC7 for Mid and Hero on supported
 GPUs, with an RGBA8 fallback. Only Base tiles use the 512 MiB disk tile cache.
+An older saved limit of 128 MiB becomes 512 MiB and keeps the existing tiles.
 
 The Billboards panel shows live GPU use against the limit. Video, preview
 images, window captures, splats and upload buffers also consume this space.
@@ -522,7 +523,7 @@ To start in a spiral with **Shapes** enabled, pass
 | `--api-token-file PATH` | Read the launch token from a private file |
 | `--control ID=VALUE` | Set an initial server control. Repeat for multiple controls |
 | `--limit COUNT` | Limit projected points per page (default 10,000). Spatial Host pages larger catalogs around the camera |
-| `--texture-budget-mib MIB` | Set the billboard texture budget (default 6,144 MiB) |
+| `--texture-budget-mib MIB` | Override the saved or automatic texture budget for this run |
 | `--session-vram-budget-mib MIB` | Set an additional texture ceiling for streaming sessions |
 | `--tile-cache MODE` | Cache base tiles on disk (`on`, the default) or stream them in memory (`off`) |
 | `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 512 MiB, 0 disables it) |
