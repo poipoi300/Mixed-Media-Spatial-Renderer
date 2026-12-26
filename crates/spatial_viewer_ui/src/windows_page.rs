@@ -11,7 +11,7 @@ use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
     spawn_menu_text, well_row, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 use crate::{
     set_button_color, set_field, set_text_if_neq, Action, ButtonInteractionQuery, ControlBindings,
     PauseMenuState, PauseScreen, TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery,
@@ -142,31 +142,19 @@ fn spawn_session_bar(parent: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
                 ViewerUiText::WindowSessionStatus,
             ));
-            bar.spawn((
-                Button,
-                Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Px(SMALL_KEY_HEIGHT),
-                    padding: UiRect::horizontal(Val::Px(10.0)),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Chassis::well(),
-                ViewerUiButton::SessionCommandEdit,
-                TextEntryBox(TextEntryTarget::SessionCommand),
-            ))
-            .with_children(|well| {
-                spawn_text_field_viewport(
-                    well,
+            spawn_text_field(
+                bar,
+                TextField::new(
                     TextFieldBinding::Entry(TextEntryTarget::SessionCommand),
-                    (
-                        Text::default(),
-                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                        ViewerUiText::WindowSessionCommandValue,
-                    ),
-                );
-            });
+                    "Type a command, such as foot, firefox or krita",
+                )
+                .mono(),
+                (
+                    ViewerUiButton::SessionCommandEdit,
+                    TextEntryBox(TextEntryTarget::SessionCommand),
+                ),
+                ViewerUiText::WindowSessionCommandValue,
+            );
             bar.spawn(Node {
                 flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(6.0),
@@ -373,13 +361,7 @@ pub fn update_window_picker_text(
                 set_text_if_neq(&mut text, &picker.session_status);
             }
             ViewerUiText::WindowSessionCommandValue if open => {
-                let value = if let Some(editing) = editing_command {
-                    editing
-                } else if picker.session_command.is_empty() {
-                    "Click to type a command (e.g. foot, firefox, krita)…"
-                } else {
-                    picker.session_command.as_str()
-                };
+                let value = editing_command.unwrap_or(&picker.session_command);
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::WindowRowTitle(row_index) if open => {

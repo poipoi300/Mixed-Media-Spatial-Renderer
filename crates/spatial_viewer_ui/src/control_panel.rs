@@ -48,6 +48,7 @@ use crate::hud_style::{
     HudToggle,
 };
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
+use crate::text_field_view::{set_field_hints, TextFieldBinding, TextFieldViewport};
 use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 mod view;
@@ -102,11 +103,8 @@ pub enum ControlAction {
     /// A segment of a two-option choice: pick the option at this index in
     /// the current panel, which may have renamed it since the key spawned.
     SelectOption(usize),
-    /// The checkbox of a single-option choice: sets the option, or clears
-    /// the choice when it may be left empty.
-    ToggleChoice {
-        clearable: bool,
-    },
+    /// The switch of a single option that may be left out: sets or clears it.
+    ToggleChoice,
     /// Drop the unapplied edits of the submit scope named by the button's
     /// control id.
     DiscardScope,
@@ -133,8 +131,6 @@ pub enum ControlTextRole {
     Heading,
     /// A text field's fixed prefix.
     Prefix,
-    /// A text field's placeholder, shown while it is empty.
-    Placeholder,
     /// A slider's unit.
     Unit,
     /// A meter's value text.
@@ -1124,7 +1120,7 @@ impl ControlPanelState {
         };
         match action {
             ControlAction::SelectOption(index) => options.get(*index),
-            ControlAction::ToggleChoice { .. } => options.first(),
+            ControlAction::ToggleChoice => options.first(),
             ControlAction::ToggleDropdown => {
                 let current = self
                     .values
@@ -1919,6 +1915,14 @@ fn find_section<'a>(widgets: &'a [ControlWidget], section_id: &str) -> Option<&'
     })
 }
 
+/// What a text widget's box says while it is empty.
+fn control_field_hint(state: &ControlPanelState, control_id: &str) -> Option<String> {
+    match state.panel.find(control_id)? {
+        ControlWidget::Text { placeholder, .. } => Some(placeholder.clone().unwrap_or_default()),
+        _ => None,
+    }
+}
+
 /// The text a widget's text node shows in `role`. Section roles take a
 /// section id.
 pub(crate) fn control_widget_text(
@@ -1939,17 +1943,6 @@ pub(crate) fn control_widget_text(
                 prefix: Some(prefix),
                 ..
             }) => prefix.clone(),
-            _ => String::new(),
-        },
-        ControlTextRole::Placeholder => match widget() {
-            Some(ControlWidget::Text {
-                placeholder: Some(placeholder),
-                ..
-            }) if state.focused_text_id() != Some(control_id)
-                && state.display_value(control_id).is_empty() =>
-            {
-                truncate_ui_label(placeholder, CONTROL_VALUE_MAX_CHARS)
-            }
             _ => String::new(),
         },
         ControlTextRole::Unit => match widget() {
@@ -2159,10 +2152,7 @@ pub fn handle_control_buttons(
                     state.set_value(&control_id, ControlValue::Text(value));
                 }
             }
-            // A required single option is checked and disabled: its box
-            // takes no press, whatever value is held.
-            ControlAction::ToggleChoice { clearable: false } => {}
-            ControlAction::ToggleChoice { clearable: true } => {
+            ControlAction::ToggleChoice => {
                 let Some(option) = choice_options(state.panel(), &control_id).first() else {
                     continue;
                 };
@@ -2330,6 +2320,7 @@ pub fn update_control_text(
     mut widget_text: Query<(&mut Text, &ControlWidgetText)>,
     mut inks: Query<(Ref<PanelInk>, &mut TextFont, &mut TextColor)>,
     mut headings: Query<(&SectionHeading, &mut EngravedLabel)>,
+    mut fields: Query<&mut TextFieldViewport>,
 ) {
     let theme_changed = theme.as_ref().is_some_and(|theme| theme.is_changed());
     let fonts_changed = fonts.as_ref().is_some_and(|fonts| fonts.is_changed());
@@ -2385,6 +2376,10 @@ pub fn update_control_text(
         };
         set_text(&mut text, value);
     }
+    set_field_hints(&mut fields, |binding| match binding {
+        TextFieldBinding::ControlPanel(id) => control_field_hint(&state, id),
+        _ => None,
+    });
     for (heading, mut label) in &mut headings {
         if let Some(section) = find_section(&state.panel.widgets, &heading.0) {
             if label.text != section.label {
@@ -2834,7 +2829,6 @@ type WidgetKeyQuery<'w, 's> = Query<
         &'static ControlWidgetButton,
         Option<&'static mut HudKey>,
         Option<&'static mut HudToggle>,
-        Option<&'static mut Outline>,
     ),
 >;
 
@@ -2872,7 +2866,7 @@ pub fn update_control_button_colors(
             key.set_if_neq(next);
         }
     }
-    for (button, key, toggle, outline) in &mut widget_keys {
+    for (button, key, toggle) in &mut widget_keys {
         let id = button.control_id.as_str();
         let disabled = state.panel().find(id).is_some_and(ControlWidget::disabled);
         if let Some(mut key) = key {
@@ -2888,18 +2882,15 @@ pub fn update_control_button_colors(
         }
         if let Some(mut toggle) = toggle {
             let next = match button.action {
-                // A single option's checkbox shows whether it is picked; a
-                // required one cannot be cleared, so it shows disabled.
-                ControlAction::ToggleChoice { clearable } => HudToggle {
-                    on: !clearable
-                        || choice_options(&state.panel, id)
-                            .first()
-                            .is_some_and(|option| {
-                                state
-                                    .value(id)
-                                    .is_some_and(|value| value.as_text() == option.value)
-                            }),
-                    disabled: disabled || !clearable,
+                ControlAction::ToggleChoice => HudToggle {
+                    on: choice_options(&state.panel, id)
+                        .first()
+                        .is_some_and(|option| {
+                            state
+                                .value(id)
+                                .is_some_and(|value| value.as_text() == option.value)
+                        }),
+                    disabled,
                     ..*toggle
                 },
                 _ => HudToggle {
@@ -2909,19 +2900,6 @@ pub fn update_control_button_colors(
                 },
             };
             toggle.set_if_neq(next);
-        }
-        if let (Some(mut outline), Some(theme)) = (outline, theme.as_deref()) {
-            let focused = state.focused_text_id() == Some(id);
-            let next = Outline {
-                width: Val::Px(if focused { theme.focus.width_px } else { 0.0 }),
-                offset: Val::Px(theme.focus.offset_px),
-                color: if focused {
-                    crate::hud_style::ui_color(theme.focus.ring)
-                } else {
-                    Color::NONE
-                },
-            };
-            outline.set_if_neq(next);
         }
     }
 }
@@ -5335,6 +5313,7 @@ mod tests {
             (
                 rebuild_control_widgets,
                 update_control_text,
+                crate::menu_style::style_menu_text,
                 update_control_panels,
                 style_key_labels,
                 fit_hud_right_column,
@@ -6167,11 +6146,11 @@ mod tests {
         assert!(actions("none", &mut world).is_empty(), "nothing to press");
         assert_eq!(
             actions("optional", &mut world),
-            [ControlAction::ToggleChoice { clearable: true }]
+            [ControlAction::ToggleChoice]
         );
-        assert_eq!(
-            actions("required", &mut world),
-            [ControlAction::ToggleChoice { clearable: false }]
+        assert!(
+            actions("required", &mut world).is_empty(),
+            "a required option is not a switch"
         );
         let mut pair = actions("pair", &mut world);
         pair.sort_by_key(|action| format!("{action:?}"));
@@ -6193,7 +6172,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_option_checkbox_sets_and_clears_only_when_clearable() {
+    fn a_single_option_that_may_be_left_out_is_a_switch() {
         let single = |id: &str, value: &str| ControlWidget::Select {
             id: id.to_owned(),
             label: id.to_owned(),
@@ -6216,20 +6195,20 @@ mod tests {
         state.apply_panel(
             ControlPanel {
                 revision: 1,
-                widgets: vec![single("free", ""), single("fixed", "on")],
+                widgets: vec![single("free", "")],
                 ..ControlPanel::default()
             },
             0,
             0,
         );
         app.insert_resource(state);
-        let press = |app: &mut App, id: &str, clearable: bool| {
+        let press = |app: &mut App, id: &str| {
             app.world_mut().spawn((
                 Button,
                 Interaction::Pressed,
                 ControlWidgetButton {
                     control_id: id.to_owned(),
-                    action: ControlAction::ToggleChoice { clearable },
+                    action: ControlAction::ToggleChoice,
                 },
             ));
             app.update();
@@ -6244,18 +6223,12 @@ mod tests {
                 .value(id)
                 .map(ControlValue::as_text)
         };
-        assert_eq!(press(&mut app, "free", true).as_deref(), Some("on"));
-        assert_eq!(press(&mut app, "free", true).as_deref(), Some(""));
-        assert_eq!(press(&mut app, "fixed", false).as_deref(), Some("on"));
-        assert_eq!(
-            press(&mut app, "fixed", false).as_deref(),
-            Some("on"),
-            "a required option stays checked"
-        );
+        assert_eq!(press(&mut app, "free").as_deref(), Some("on"));
+        assert_eq!(press(&mut app, "free").as_deref(), Some(""));
     }
 
     #[test]
-    fn a_required_single_option_shows_checked_and_disabled_and_takes_no_press() {
+    fn a_required_single_option_is_plain_text_with_nothing_to_press() {
         use bevy::ecs::system::RunSystemOnce;
 
         let single = |id: &str, value: &str| ControlWidget::Select {
@@ -6296,45 +6269,23 @@ mod tests {
             .run_system_once(rebuild_control_widgets)
             .unwrap();
         app.world_mut()
-            .run_system_once(update_control_button_colors)
+            .run_system_once(update_control_text)
             .unwrap();
         let world = app.world_mut();
-        let toggles: Vec<(String, ControlAction, HudToggle)> = world
+        let switches: Vec<_> = world
             .query::<(&ControlWidgetButton, &HudToggle)>()
             .iter(world)
-            .map(|(button, toggle)| (button.control_id.clone(), button.action.clone(), *toggle))
+            .map(|(button, _)| button.control_id.clone())
             .collect();
-        let toggle = |id: &str| {
-            toggles
-                .iter()
-                .find(|(control, ..)| control == id)
-                .cloned()
-                .unwrap()
-        };
-        let (_, action, required) = toggle("required");
-        assert_eq!(action, ControlAction::ToggleChoice { clearable: false });
-        assert!(required.on && required.disabled, "checked and disabled");
-        let (_, action, optional) = toggle("optional");
-        assert_eq!(action, ControlAction::ToggleChoice { clearable: true });
-        assert!(!optional.on && !optional.disabled);
-
-        // A press on the required box changes nothing, stale value or not.
-        let world = app.world_mut();
-        let mut buttons = world.query::<(&ControlWidgetButton, &mut Interaction)>();
-        for (button, mut interaction) in buttons.iter_mut(world) {
-            if button.control_id == "required" {
-                *interaction = Interaction::Pressed;
-            }
-        }
-        app.update();
-        assert_eq!(
-            app.world()
-                .resource::<ControlPanelState>()
-                .value("required")
-                .map(ControlValue::as_text)
-                .as_deref(),
-            Some("stale")
-        );
+        assert_eq!(switches, ["optional"], "only the optional one switches");
+        let shown = world
+            .query::<(&ControlWidgetText, &Text)>()
+            .iter(world)
+            .find(|(widget, _)| {
+                widget.control_id == "required" && widget.role == ControlTextRole::OptionLabel(0)
+            })
+            .map(|(_, text)| text.0.clone());
+        assert_eq!(shown.as_deref(), Some("Only"));
     }
 
     #[test]
@@ -6405,8 +6356,8 @@ mod tests {
         };
         state.apply_panel(panel, 0, 0);
         assert_eq!(
-            control_widget_text(&state, "text_instruction", ControlTextRole::Placeholder),
-            placeholder
+            control_field_hint(&state, "text_instruction").as_deref(),
+            Some(placeholder)
         );
     }
 

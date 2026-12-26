@@ -31,14 +31,17 @@ use crate::hud_frame::{
 };
 use crate::hud_style::{
     chassis_drop_shadow, set_slider_fraction, ui_color, Chassis, DotMatrix, HudFonts,
-    HudInteraction, HudKey, HudKeyLabel, HudTheme, HudToggle, TextRole,
+    HudInteraction, HudKey, HudKeyLabel, HudSegmented, HudTheme, HudToggle, TextRole,
 };
 use crate::input_bindings::{PluginKeyboardFocus, UiPointerInput};
+use crate::kit::{segment_node, switch, track_node, KeySize, SwitchSize};
 use crate::text_entry::{
     ActivePluginTextInput, PluginTextEntryBox, TextEntry, TextEntryBox, TextEntryTarget,
     MAX_PLUGIN_SURFACE_CHARS,
 };
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{
+    spawn_text_field, TextField, TextFieldBinding, TextFieldEntities, TextFieldViewport,
+};
 use crate::{
     cursor_fraction, display_if, set_field, HudVisibility, PauseMenuState, UiInputCapture,
     ViewerUiPanel, PLUGIN_HUD_Z_INDEX,
@@ -963,7 +966,6 @@ pub struct PluginTextInputControl {
     module_key: String,
     node_id: String,
     value: String,
-    placeholder: String,
     max_len: u32,
     enabled: bool,
 }
@@ -1631,6 +1633,7 @@ pub struct PluginPatchQueries<'w, 's> {
     button_controls_q: Query<'w, 's, &'static mut PluginButtonControl>,
     select_controls_q: Query<'w, 's, &'static mut PluginSelectControl>,
     text_input_controls_q: Query<'w, 's, &'static mut PluginTextInputControl>,
+    text_fields_q: Query<'w, 's, &'static mut TextFieldViewport>,
     canvases_q: Query<'w, 's, &'static mut PluginPixelCanvas>,
     backgrounds_q: Query<'w, 's, &'static mut BackgroundColor>,
     borders_q: Query<'w, 's, &'static mut BorderColor>,
@@ -2455,20 +2458,15 @@ pub fn handle_plugin_ui_interactions(
     }
 }
 
-/// Renders the live [`TextEntry`] buffer (with a trailing `|` caret) into the
-/// active plugin `TextInput` node each frame, and restores resting value or
-/// placeholder text immediately on blur/cancel/submit.
+/// Puts the resting value back into a plugin `TextInput` the moment its edit
+/// ends. While it is edited, `sync_text_field_views` shows the live text.
 pub fn sync_active_plugin_text_display(
-    theme: Option<Res<HudTheme>>,
     text_entry: Option<Res<TextEntry>>,
     active_text: Option<Res<ActivePluginTextInput>>,
     mut runtime: ResMut<PluginUiRuntimeState>,
     controls_q: Query<&PluginTextInputControl>,
-    mut texts_q: Query<(&mut Text, &mut TextColor)>,
+    mut texts_q: Query<&mut Text>,
 ) {
-    let default_theme = Theme::default();
-    let resolved_theme: &Theme = theme.as_deref().map_or(&default_theme, |t| &t.0);
-
     let live_owner = active_text
         .as_deref()
         .and_then(|active| active.0.clone())
@@ -2477,67 +2475,23 @@ pub fn sync_active_plugin_text_display(
                 .as_deref()
                 .is_some_and(|entry| entry.text(TextEntryTarget::PluginSurface).is_some())
         });
-
-    if runtime.displayed_text_owner != live_owner {
-        if let Some((prev_mod, prev_node)) = runtime.displayed_text_owner.take() {
-            if let Some(record) = runtime
-                .panels
-                .get(&prev_mod)
-                .and_then(|panel| panel.nodes.get(&prev_node))
-            {
-                if let NodePartEntities::TextInput { button, text } = record.parts {
-                    if let (Ok(ctrl), Ok((mut t, mut c))) =
-                        (controls_q.get(button), texts_q.get_mut(text))
-                    {
-                        let shown = if ctrl.value.is_empty() {
-                            ctrl.placeholder.clone()
-                        } else {
-                            ctrl.value.clone()
-                        };
-                        if t.0 != shown {
-                            t.0 = shown;
-                        }
-                        let tone = if ctrl.value.is_empty() {
-                            PluginUiTone::Muted
-                        } else {
-                            PluginUiTone::Primary
-                        };
-                        let ink = resolve_tone_color(tone, record.surface, resolved_theme);
-                        c.set_if_neq(TextColor(ui_color(ink)));
-                    }
-                }
-            }
-        }
+    if runtime.displayed_text_owner == live_owner {
+        return;
     }
-
-    if let Some((module_key, node_id)) = live_owner {
-        if let Some(before) = text_entry
-            .as_deref()
-            .and_then(|entry| entry.before_text(TextEntryTarget::PluginSurface))
+    if let Some((prev_mod, prev_node)) = runtime.displayed_text_owner.take() {
+        if let Some(NodePartEntities::TextInput { button, text }) = runtime
+            .panels
+            .get(&prev_mod)
+            .and_then(|panel| panel.nodes.get(&prev_node))
+            .map(|record| &record.parts)
         {
-            if let Some(record) = runtime
-                .panels
-                .get(&module_key)
-                .and_then(|panel| panel.nodes.get(&node_id))
+            if let (Ok(control), Ok(mut shown)) = (controls_q.get(*button), texts_q.get_mut(*text))
             {
-                if let NodePartEntities::TextInput { text, .. } = record.parts {
-                    if let Ok((mut t, mut c)) = texts_q.get_mut(text) {
-                        if t.0 != before {
-                            t.0.clear();
-                            t.0.push_str(before);
-                        }
-                        let ink = resolve_tone_color(
-                            PluginUiTone::Primary,
-                            record.surface,
-                            resolved_theme,
-                        );
-                        c.set_if_neq(TextColor(ui_color(ink)));
-                    }
-                }
+                crate::set_text_if_neq(&mut shown, control.value.as_str());
             }
-            runtime.displayed_text_owner = Some((module_key, node_id));
         }
     }
+    runtime.displayed_text_owner = live_owner;
 }
 
 // ---------------------------------------------------------------------------
@@ -3028,11 +2982,7 @@ fn spawn_widget_node(
                     Button,
                     Node {
                         display,
-                        min_height: Val::Px(26.0),
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        ..default()
+                        ..KeySize::Drawer.node()
                     },
                     HudKey::raised()
                         .with_selected(*active)
@@ -3086,18 +3036,14 @@ fn spawn_widget_node(
                 .with_children(|row| {
                     toggle_entity = row
                         .spawn((
-                            Button,
-                            Node {
-                                width: Val::Px(28.0),
-                                height: Val::Px(18.0),
-                                flex_shrink: 0.0,
-                                ..default()
-                            },
-                            HudToggle {
-                                on: *checked,
-                                disabled: !*enabled,
-                                ..default()
-                            },
+                            switch(
+                                SwitchSize::Drawer,
+                                HudToggle {
+                                    on: *checked,
+                                    disabled: !*enabled,
+                                    ..default()
+                                },
+                            ),
                             PluginSurfaceInteractive,
                             PluginToggleControl {
                                 module_key: module_key.to_owned(),
@@ -3252,26 +3198,20 @@ fn spawn_widget_node(
                         ))
                         .id();
                     if options_capped.len() <= 3 {
-                        col.spawn(Node {
-                            width: Val::Percent(100.0),
-                            column_gap: Val::Px(4.0),
-                            flex_wrap: FlexWrap::Wrap,
-                            ..default()
-                        })
+                        col.spawn((
+                            track_node(Node {
+                                width: Val::Percent(100.0),
+                                ..default()
+                            }),
+                            HudSegmented::default(),
+                        ))
                         .with_children(|row| {
                             for (idx, opt) in options_capped.iter().enumerate() {
                                 let mut opt_label = Entity::PLACEHOLDER;
                                 let btn = row
                                     .spawn((
                                         Button,
-                                        Node {
-                                            min_height: Val::Px(24.0),
-                                            padding: UiRect::horizontal(Val::Px(8.0)),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            flex_grow: 1.0,
-                                            ..default()
-                                        },
+                                        segment_node(KeySize::Drawer, true),
                                         HudKey::flat()
                                             .with_selected(idx == selected_idx)
                                             .with_disabled(!*enabled),
@@ -3317,13 +3257,7 @@ fn spawn_widget_node(
                             let prev_btn = row
                                 .spawn((
                                     Button,
-                                    Node {
-                                        width: Val::Px(24.0),
-                                        height: Val::Px(24.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    },
+                                    KeySize::Row.square(),
                                     HudKey::raised().with_disabled(!*enabled),
                                     PluginSurfaceInteractive,
                                     PluginSelectControl {
@@ -3350,13 +3284,7 @@ fn spawn_widget_node(
                             let next_btn = row
                                 .spawn((
                                     Button,
-                                    Node {
-                                        width: Val::Px(24.0),
-                                        height: Val::Px(24.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    },
+                                    KeySize::Row.square(),
                                     HudKey::raised().with_disabled(!*enabled),
                                     PluginSurfaceInteractive,
                                     PluginSelectControl {
@@ -3397,31 +3325,19 @@ fn spawn_widget_node(
         } => {
             let clean_val = sanitize_single_line(value, MAX_PLUGIN_SURFACE_CHARS);
             let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
-            let shown_text = if clean_val.is_empty() {
-                clean_placeholder.clone()
-            } else {
-                clean_val.clone()
-            };
-            let ink_tone = if clean_val.is_empty() {
-                PluginUiTone::Muted
-            } else {
-                PluginUiTone::Primary
-            };
-            let ink = resolve_tone_color(ink_tone, PluginUiSurfaceStyle::Sunken, theme);
-            let mut text_entity = Entity::PLACEHOLDER;
-            let root = parent
-                .spawn((
-                    Button,
-                    Node {
-                        display,
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(26.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        ..default()
+            let TextFieldEntities { well, text } = spawn_text_field(
+                parent,
+                TextField::new(
+                    TextFieldBinding::PluginSurface {
+                        module_key: module_key.to_owned(),
+                        node_id: node.id.clone(),
                     },
-                    Chassis::well(),
+                    clean_placeholder,
+                )
+                .mono()
+                .value(clean_val.clone())
+                .hidden_if(display == Display::None),
+                (
                     PluginSurfaceInteractive,
                     TextEntryBox(TextEntryTarget::PluginSurface),
                     PluginTextEntryBox {
@@ -3432,36 +3348,19 @@ fn spawn_widget_node(
                         module_key: module_key.to_owned(),
                         node_id: node.id.clone(),
                         value: clean_val,
-                        placeholder: clean_placeholder,
                         max_len: (*max_len).clamp(1, MAX_PLUGIN_SURFACE_CHARS as u32),
                         enabled: *enabled,
                     },
-                ))
-                .with_children(|well| {
-                    text_entity = spawn_text_field_viewport(
-                        well,
-                        TextFieldBinding::PluginSurface {
-                            module_key: module_key.to_owned(),
-                            node_id: node.id.clone(),
-                        },
-                        (
-                            Text::new(shown_text),
-                            fonts.text_font(theme, TextRole::Mono),
-                            TextColor(ui_color(ink)),
-                        ),
-                    );
-                })
-                .id();
+                ),
+                (),
+            );
             records.insert(
                 node.id.clone(),
                 SpawnedNodeRecord {
-                    root,
+                    root: well,
                     tag,
                     surface: PluginUiSurfaceStyle::Sunken,
-                    parts: NodePartEntities::TextInput {
-                        button: root,
-                        text: text_entity,
-                    },
+                    parts: NodePartEntities::TextInput { button: well, text },
                 },
             );
         }
@@ -3988,30 +3887,17 @@ fn patch_node_in_place(
             let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
             if let Ok(mut ctrl) = patch.text_input_controls_q.get_mut(*btn_ent) {
                 ctrl.value.clone_from(&clean_val);
-                ctrl.placeholder.clone_from(&clean_placeholder);
                 ctrl.max_len = (*max_len).clamp(1, MAX_PLUGIN_SURFACE_CHARS as u32);
                 ctrl.enabled = *enabled;
             }
-            let is_editing = active_text_node_id == Some(node.id.as_str());
-            if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*text_ent) {
-                f.set_if_neq(fonts.text_font(theme, TextRole::Mono));
-                if !is_editing {
-                    let is_empty = clean_val.is_empty();
-                    let shown = if is_empty {
-                        clean_placeholder
-                    } else {
-                        clean_val
-                    };
-                    if t.0 != shown {
-                        t.0 = shown;
-                    }
-                    let tone = if is_empty {
-                        PluginUiTone::Muted
-                    } else {
-                        PluginUiTone::Primary
-                    };
-                    let ink = resolve_tone_color(tone, record.surface, theme);
-                    c.set_if_neq(TextColor(ui_color(ink)));
+            for mut field in &mut patch.text_fields_q {
+                if field.text == *text_ent {
+                    field.set_hint(&clean_placeholder);
+                }
+            }
+            if active_text_node_id != Some(node.id.as_str()) {
+                if let Ok((mut text, ..)) = patch.texts_q.get_mut(*text_ent) {
+                    crate::set_text_if_neq(&mut text, clean_val);
                 }
             }
         }
@@ -5323,6 +5209,8 @@ mod tests {
 
     #[test]
     fn in_place_patching_updates_canvas_layout_theme_live_caret_and_extreme_slider_bounds() {
+        use bevy::ecs::system::RunSystemOnce;
+
         // Extreme slider spans must never yield Inf or NaN.
         assert_eq!(normalized_slider_bounds(-f32::MAX, f32::MAX), (0.0, 1.0));
         let snapped = snap_slider_value(0.5, -f32::MAX, f32::MAX, 1e-30);
@@ -5383,6 +5271,9 @@ mod tests {
         app.world_mut().resource_mut::<TextEntry>().paste("x");
         *app.world_mut().get_mut::<Interaction>(inp_btn).unwrap() = Interaction::None;
         app.update();
+        app.world_mut()
+            .run_system_once(crate::text_field_view::sync_text_field_views)
+            .unwrap();
         assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "x");
 
         // Patch layout gap, canvas surface_id/interactive, BiDi-only TextInput value, and theme.
@@ -5424,17 +5315,15 @@ mod tests {
         assert_eq!(canvas_ctrl.surface_id, 42);
         assert!(!canvas_ctrl.interactive);
 
-        // BiDi-only value sanitizes to empty -> displays placeholder with Muted tone!
-        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "Filter...");
-        let expected_muted = ui_color(resolve_tone_color(
-            PluginUiTone::Muted,
-            PluginUiSurfaceStyle::Sunken,
-            &custom_theme,
-        ));
-        assert_eq!(
-            app.world().get::<TextColor>(inp_text).unwrap().0,
-            expected_muted
-        );
+        // BiDi-only value sanitizes to empty, so the box shows its hint.
+        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "");
+        let world = app.world_mut();
+        let hint = world
+            .query::<&TextFieldViewport>()
+            .iter(world)
+            .find(|field| field.text == inp_text)
+            .map(|field| field.hint().to_owned());
+        assert_eq!(hint.as_deref(), Some("Filter..."));
         assert_eq!(
             app.world().get::<BackgroundColor>(div_ent).unwrap().0,
             expected_divider_bg

@@ -8,15 +8,16 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 
-use crate::hud_style::{Chassis, EngravedLabel, HudKey, HudKeyLabel, HudTheme, LabelInk, TextRole};
+use crate::hud_style::{Chassis, HudKey, HudKeyLabel, HudTheme, TextRole};
 use crate::input_bindings::{
     Action, ActionCategory, BindingEditor, BindingSlot, ControlBindings, HoldMode, SLOT_COUNT,
 };
+use crate::kit::{empty_note, section_label};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_menu_head, spawn_menu_key, MenuInk, MenuText,
 };
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 use crate::{
     display_if, set_button_color, set_disabled_button_color, ButtonFace, PauseMenuState,
     PauseScreen, ViewerUiButton, ViewerUiPanel,
@@ -130,32 +131,18 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
     overlay.spawn(panel).with_children(|sheet| {
         spawn_menu_head(sheet, "Controls", &[]);
         sheet.spawn((Text::new(EXPLAINER), MenuText::body(MUTED_INK)));
-        sheet
-            .spawn((
-                Button,
-                Node {
-                    width: Val::Percent(100.0),
-                    min_height: Val::Px(30.0),
-                    padding: UiRect::horizontal(Val::Px(12.0)),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Chassis::well(),
+        spawn_text_field(
+            sheet,
+            TextField::new(
+                TextFieldBinding::Entry(TextEntryTarget::ControlsFilter),
+                "Search the controls",
+            ),
+            (
                 ControlsSheetButton::Filter,
                 TextEntryBox(TextEntryTarget::ControlsFilter),
-            ))
-            .with_children(|well| {
-                spawn_text_field_viewport(
-                    well,
-                    TextFieldBinding::Entry(TextEntryTarget::ControlsFilter),
-                    (
-                        Text::default(),
-                        MenuText::body(TEXT_INK),
-                        ControlsSheetText::Filter,
-                    ),
-                );
-            });
+            ),
+            ControlsSheetText::Filter,
+        );
         sheet.spawn((
             Text::default(),
             MenuText::body(CONFLICT_INK),
@@ -205,8 +192,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                                 spawn_category(content, category);
                             }
                             content.spawn((
-                                Text::new("No control matches the filter."),
-                                MenuText::body(MUTED_INK),
+                                empty_note("No control matches the filter."),
                                 ControlsSheetText::NoMatches,
                             ));
                         });
@@ -283,7 +269,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
 
 fn spawn_category(list: &mut ChildSpawnerCommands, category: ActionCategory) {
     list.spawn((
-        EngravedLabel::new(category.title()).with_ink(LabelInk::Header),
+        section_label(category.title()),
         Node {
             margin: UiRect::new(Val::Px(2.0), Val::Px(0.0), Val::Px(10.0), Val::Px(4.0)),
             ..default()
@@ -648,7 +634,7 @@ pub fn update_controls_sheet(
             ),
             ControlsSheetText::Follows(action) => (bindings.label(action), Some(MUTED_INK)),
             // Colored by their own ink.
-            ControlsSheetText::Filter => (filter_text(&sheet.filter, sheet.editing_filter), None),
+            ControlsSheetText::Filter => (sheet.filter.clone(), None),
             ControlsSheetText::Warnings => {
                 let warnings = warnings_text(&editor, &conflicts);
                 set_display(&mut node, !warnings.is_empty());
@@ -718,14 +704,6 @@ fn slot_text(
         None => ("-".to_owned(), MUTED_INK),
         Some(chord) if conflicted => (chord.name(), CONFLICT_INK),
         Some(chord) => (chord.name(), BINDING_INK),
-    }
-}
-
-fn filter_text(filter: &str, editing: bool) -> String {
-    match (editing, filter.is_empty()) {
-        (true, _) => filter.to_owned(),
-        (false, true) => "Click to search the controls".to_owned(),
-        (false, false) => filter.to_owned(),
     }
 }
 

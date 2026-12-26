@@ -1,5 +1,5 @@
-//! Unified scrollable, selectable text-field viewport, caret rendering, and
-//! pointer interaction (click-to-place caret, drag selection, double-click
+//! The one text box: its well, its value, the dimmed hint an empty one shows,
+//! its focus ring and caret, and pointer interaction (click-to-place caret, drag selection, double-click
 //! word selection via [`Action::TextSelectWord`], and triple-click select-all).
 
 use bevy::ecs::system::SystemParam;
@@ -8,13 +8,15 @@ use bevy::text::{TextBackgroundColor, TextLayoutInfo};
 use bevy::ui::{UiGlobalTransform, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 
-use crate::choice_control::{logical_rect, ComboFilterPart, ComboSource, MenuCombobox};
+use crate::choice_control::{logical_rect, ComboFilterPrefix, ComboSource, MenuCombobox};
 use crate::control_panel::ControlPanelState;
-use crate::hud_style::{ui_color, HudTheme};
+use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
+use crate::hud_style::{ui_color, Chassis, HudFonts, HudTheme, TextRole};
 use crate::input_bindings::{
     Action, BindingEditor, ControlBindings, ControlInputState, Modifier, Modifiers, UiPointerInput,
     DOUBLE_TAP_SECONDS,
 };
+use crate::menu_style::{FocusRing, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::plugins_panel::PluginsPanel;
 use crate::sources_panel::SourcesForm;
 use crate::text_edit::TextEditBuffer;
@@ -50,7 +52,8 @@ pub enum TextFieldBinding {
     ComboFilter(ComboSource),
 }
 
-/// Clipped viewport wrapping a text field's `Text`, selection spans, and caret.
+/// Clipped viewport wrapping a text field's `Text`, selection spans, hint, and
+/// caret. Only [`spawn_text_field`] makes one, so every text box looks alike.
 #[derive(Component, Clone, Debug)]
 pub struct TextFieldViewport {
     pub binding: TextFieldBinding,
@@ -60,9 +63,45 @@ pub struct TextFieldViewport {
     pub caret: Entity,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    hint_node: Entity,
+    hint: String,
+    role: TextRole,
     last_revision: u64,
     caret_blink_secs: f32,
 }
+
+impl TextFieldViewport {
+    /// Sets what the box says while it is empty. The value never holds it.
+    pub fn set_hint(&mut self, hint: &str) {
+        if self.hint != hint {
+            hint.clone_into(&mut self.hint);
+        }
+    }
+
+    /// What the box says while it is empty.
+    pub fn hint(&self) -> &str {
+        &self.hint
+    }
+}
+
+/// Sets the hint of every text box whose binding `hint_for` knows.
+pub(crate) fn set_field_hints(
+    viewports: &mut Query<&mut TextFieldViewport>,
+    mut hint_for: impl FnMut(&TextFieldBinding) -> Option<String>,
+) {
+    for mut viewport in viewports {
+        if let Some(hint) = hint_for(&viewport.binding) {
+            if viewport.hint != hint {
+                viewport.set_hint(&hint);
+            }
+        }
+    }
+}
+
+/// Marks the hint inside a [`TextFieldViewport`], shown in the theme's hint
+/// ink while the box is empty.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct TextFieldHint;
 
 /// Marks the primary `Text` node inside a [`TextFieldViewport`].
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -80,28 +119,159 @@ pub struct TextFieldSuffixSpan;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct TextFieldCaret;
 
-/// Spawns a clipped, scrollable text-field viewport inside a text well and
-/// returns the spawned primary `Text` entity.
-pub(crate) fn spawn_text_field_viewport(
-    well: &mut ChildSpawnerCommands,
-    binding: TextFieldBinding,
-    text_bundle: impl Bundle,
-) -> Entity {
-    spawn_text_field_viewport_with_extra(well, binding, text_bundle, |_| {})
+/// Height of a text box on a line of its own.
+pub(crate) const TEXT_FIELD_HEIGHT: f32 = 30.0;
+
+/// How a text box takes the width of its row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FieldWidth {
+    /// All of it.
+    Full,
+    /// What its neighbors leave, down to this many pixels.
+    Rest(f32),
+    /// This many pixels, shrinking to the second number when it must.
+    Fixed(f32, f32),
 }
 
-/// Same as [`spawn_text_field_viewport`], allowing extra sibling nodes (such
-/// as a placeholder text node) inside the clipped viewport.
-pub(crate) fn spawn_text_field_viewport_with_extra(
-    well: &mut ChildSpawnerCommands,
+/// What a page chooses about a text box. How it looks is the same everywhere.
+pub(crate) struct TextField {
     binding: TextFieldBinding,
-    text_bundle: impl Bundle,
-    extra: impl FnOnce(&mut ChildSpawnerCommands),
-) -> Entity {
+    role: TextRole,
+    width: FieldWidth,
+    height: f32,
+    hidden: bool,
+    hint: String,
+    value: String,
+}
+
+impl TextField {
+    /// A full-width box on a line of its own.
+    pub(crate) fn new(binding: TextFieldBinding, hint: impl Into<String>) -> Self {
+        Self {
+            binding,
+            role: TextRole::Body,
+            width: FieldWidth::Full,
+            height: TEXT_FIELD_HEIGHT,
+            hidden: false,
+            hint: hint.into(),
+            value: String::new(),
+        }
+    }
+
+    /// For commands, paths and addresses.
+    pub(crate) fn mono(mut self) -> Self {
+        self.role = TextRole::Mono;
+        self
+    }
+
+    /// As tall as the small keys beside it in a row.
+    pub(crate) fn in_row(mut self, width: FieldWidth) -> Self {
+        self.height = SMALL_KEY_HEIGHT;
+        self.width = width;
+        self
+    }
+
+    pub(crate) fn width(mut self, width: FieldWidth) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Not laid out until its page shows it.
+    pub(crate) fn hidden_if(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    pub(crate) fn value(mut self, value: impl Into<String>) -> Self {
+        self.value = value.into();
+        self
+    }
+
+    fn node(&self) -> Node {
+        let mut node = Node {
+            display: crate::display_if(!self.hidden),
+            min_height: Val::Px(self.height),
+            padding: UiRect::horizontal(Val::Px(10.0)),
+            column_gap: Val::Px(4.0),
+            align_items: AlignItems::Center,
+            overflow: Overflow::clip(),
+            ..default()
+        };
+        match self.width {
+            FieldWidth::Full => node.width = Val::Percent(100.0),
+            FieldWidth::Rest(min) => {
+                node.flex_grow = 1.0;
+                node.flex_basis = Val::Px(0.0);
+                node.min_width = Val::Px(min);
+            }
+            FieldWidth::Fixed(width, min) => {
+                node.width = Val::Px(width);
+                node.min_width = Val::Px(min);
+            }
+        }
+        node
+    }
+}
+
+/// The well and the value text of a spawned text box.
+pub(crate) struct TextFieldEntities {
+    pub well: Entity,
+    pub text: Entity,
+}
+
+/// Spawns a text box: `marker` goes on the well, which takes the presses, and
+/// `value` on the text its page writes the current value to.
+pub(crate) fn spawn_text_field(
+    parent: &mut ChildSpawnerCommands,
+    field: TextField,
+    marker: impl Bundle,
+    value: impl Bundle,
+) -> TextFieldEntities {
+    spawn_text_field_with(parent, field, marker, value, |_| {}, |_| {})
+}
+
+/// A text box with parts `before` and `after` its text inside the well, such
+/// as an icon or a clear key.
+pub(crate) fn spawn_text_field_with(
+    parent: &mut ChildSpawnerCommands,
+    field: TextField,
+    marker: impl Bundle,
+    value: impl Bundle,
+    before: impl FnOnce(&mut ChildSpawnerCommands),
+    after: impl FnOnce(&mut ChildSpawnerCommands),
+) -> TextFieldEntities {
+    let mut text = Entity::PLACEHOLDER;
+    let well = parent
+        .spawn((
+            Button,
+            field.node(),
+            Chassis::well(),
+            FocusRing::default(),
+            marker,
+        ))
+        .with_children(|well| {
+            before(well);
+            text = spawn_viewport(well, field, value);
+            after(well);
+        })
+        .id();
+    TextFieldEntities { well, text }
+}
+
+/// The filter line of an open option list, which is part of the list's popup
+/// rather than a well of its own.
+pub(crate) fn spawn_filter_field(row: &mut ChildSpawnerCommands, source: ComboSource, hint: &str) {
+    let mut field = TextField::new(TextFieldBinding::ComboFilter(source), hint);
+    field.role = TextRole::Label;
+    spawn_viewport(row, field, ());
+}
+
+fn spawn_viewport(well: &mut ChildSpawnerCommands, field: TextField, value: impl Bundle) -> Entity {
     let mut text_entity = Entity::PLACEHOLDER;
     let mut selected_span = Entity::PLACEHOLDER;
     let mut suffix_span = Entity::PLACEHOLDER;
     let mut caret_entity = Entity::PLACEHOLDER;
+    let mut hint_node = Entity::PLACEHOLDER;
 
     let mut viewport_cmd = well.spawn(Node {
         flex_grow: 1.0,
@@ -114,7 +284,8 @@ pub(crate) fn spawn_text_field_viewport_with_extra(
     viewport_cmd.with_children(|viewport| {
         text_entity = viewport
             .spawn((
-                text_bundle,
+                Text::new(field.value),
+                MenuText::new(field.role, MenuInk::PRIMARY),
                 TextLayout::new_with_no_wrap(),
                 Node {
                     flex_shrink: 0.0,
@@ -122,6 +293,7 @@ pub(crate) fn spawn_text_field_viewport_with_extra(
                 },
                 UiTransform::default(),
                 TextFieldText,
+                value,
             ))
             .with_children(|text| {
                 selected_span = text
@@ -134,7 +306,20 @@ pub(crate) fn spawn_text_field_viewport_with_extra(
                 suffix_span = text.spawn((TextSpan::default(), TextFieldSuffixSpan)).id();
             })
             .id();
-        extra(viewport);
+        hint_node = viewport
+            .spawn((
+                Text::default(),
+                MenuText::new(field.role, MenuInk::HINT),
+                TextLayout::new_with_no_wrap(),
+                Node {
+                    display: Display::None,
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    ..default()
+                },
+                TextFieldHint,
+            ))
+            .id();
         caret_entity = viewport
             .spawn((
                 Node {
@@ -151,13 +336,16 @@ pub(crate) fn spawn_text_field_viewport_with_extra(
             .id();
     });
     viewport_cmd.insert(TextFieldViewport {
-        binding,
+        binding: field.binding,
         text: text_entity,
         selected_span,
         suffix_span,
         caret: caret_entity,
         scroll_x: 0.0,
         scroll_y: 0.0,
+        hint_node,
+        hint: field.hint,
+        role: field.role,
         last_revision: 0,
         caret_blink_secs: 0.0,
     });
@@ -652,20 +840,35 @@ type SuffixSpanQuery<'w, 's> = Query<
     ),
 >;
 
+type FieldHintQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Text, &'static mut Node),
+    (
+        With<TextFieldHint>,
+        Without<TextFieldText>,
+        Without<TextFieldCaret>,
+        Without<ComboFilterPrefix>,
+    ),
+>;
+
 /// Syncs every [`TextFieldViewport`]'s 3 text spans (`before`, `selected`,
-/// `suffix`), selection background color, span font/ink inheritance, combobox
-/// filter prefix/placeholder visibility, and caret visibility before Bevy
+/// `suffix`), selection background color, span font/ink inheritance, hint,
+/// focus ring, combobox filter prefix, and caret visibility before Bevy
 /// measures and lays out text.
 pub fn sync_text_field_views(
     theme: Option<Res<HudTheme>>,
+    fonts: Option<Res<HudFonts>>,
     real_time: Option<Res<Time<Real>>>,
     owners: TextFieldReadOwners,
-    mut viewports: Query<&mut TextFieldViewport>,
+    mut viewports: Query<(&mut TextFieldViewport, &ComputedNode, &ChildOf)>,
+    mut rings: Query<&mut FocusRing>,
+    mut hints: FieldHintQuery,
     mut texts: TextFieldTextQuery,
     mut selected_spans: SelectedSpanQuery,
     mut suffix_spans: SuffixSpanQuery,
     mut carets: Query<(&mut Node, &mut BackgroundColor), With<TextFieldCaret>>,
-    mut combo_parts: Query<(&ComboFilterPart, &mut Node), Without<TextFieldCaret>>,
+    mut prefixes: Query<(&ComboFilterPrefix, &mut Node), Without<TextFieldCaret>>,
 ) {
     let default_theme = spatial_theme::Theme::default();
     let resolved_theme = theme.as_deref().map_or(&default_theme, |t| &t.0);
@@ -673,10 +876,7 @@ pub fn sync_text_field_views(
     let default_caret_color = ui_color(resolved_theme.ink.primary);
     let dt = real_time.as_deref().map_or(0.0, Time::delta_secs);
 
-    for (part, mut node) in &mut combo_parts {
-        let source = match *part {
-            ComboFilterPart::Prefix(source) | ComboFilterPart::Placeholder(source) => source,
-        };
+    for (&ComboFilterPrefix(source), mut node) in &mut prefixes {
         let buffer = active_buffer(
             &TextFieldBinding::ComboFilter(source),
             owners.text_entry.as_deref(),
@@ -686,17 +886,13 @@ pub fn sync_text_field_views(
             owners.active_plugin.as_deref(),
             owners.menu_combo.as_deref(),
         );
-        let has_filter = buffer.is_some_and(|buf| !buf.text().is_empty());
-        let desired = match *part {
-            ComboFilterPart::Prefix(_) => crate::display_if(has_filter),
-            ComboFilterPart::Placeholder(_) => crate::display_if(!has_filter),
-        };
+        let desired = crate::display_if(buffer.is_some_and(|buf| !buf.text().is_empty()));
         if node.display != desired {
             node.display = desired;
         }
     }
 
-    for mut viewport in &mut viewports {
+    for (mut viewport, viewport_node, well) in &mut viewports {
         let active = active_buffer(
             &viewport.binding,
             owners.text_entry.as_deref(),
@@ -707,9 +903,42 @@ pub fn sync_text_field_views(
             owners.menu_combo.as_deref(),
         );
 
+        if let Ok(mut ring) = rings.get_mut(well.parent()) {
+            ring.set_if_neq(FocusRing::new(active.is_some()));
+        }
+
         let Ok((mut root_text, root_font, root_color)) = texts.get_mut(viewport.text) else {
             continue;
         };
+        // An edit shows its own buffer, and a closed option list nothing.
+        let empty = match active {
+            Some(buffer) => buffer.text().is_empty(),
+            None => {
+                matches!(viewport.binding, TextFieldBinding::ComboFilter(_))
+                    || root_text.0.is_empty()
+            }
+        };
+        if let Ok((mut hint_text, mut hint_node)) = hints.get_mut(viewport.hint_node) {
+            let display = crate::display_if(empty && !viewport.hint.is_empty());
+            crate::set_field(&mut hint_node, |node| &mut node.display, display);
+            if empty {
+                let room = viewport_node.size().x * viewport_node.inverse_scale_factor();
+                match fonts.as_deref().filter(|_| room > 1.0) {
+                    Some(fonts) => {
+                        let (fitted, _) = ellipsize_for_fonts(
+                            &viewport.hint,
+                            room,
+                            viewport.role,
+                            resolved_theme,
+                            Some(fonts),
+                            EllipsisMode::End,
+                        );
+                        crate::set_text_if_neq(&mut hint_text, fitted);
+                    }
+                    None => crate::set_text_if_neq(&mut hint_text, viewport.hint.as_str()),
+                }
+            }
+        }
         let font_clone = root_font.clone();
         let color_copy = *root_color;
 
@@ -755,11 +984,7 @@ pub fn sync_text_field_views(
                 viewport.caret_blink_secs =
                     (viewport.caret_blink_secs + dt) % CARET_BLINK_PERIOD_SECS;
             }
-            // Hide the caret in an empty combobox filter so its placeholder
-            // prompt reads cleanly until the user starts typing.
-            let show_caret = !matches!(viewport.binding, TextFieldBinding::ComboFilter(_))
-                || !buffer.text().is_empty();
-            let caret_on = show_caret && viewport.caret_blink_secs < CARET_BLINK_PERIOD_SECS * 0.55;
+            let caret_on = viewport.caret_blink_secs < CARET_BLINK_PERIOD_SECS * 0.55;
             if let Ok((mut caret_node, mut caret_bg)) = carets.get_mut(viewport.caret) {
                 let desired_display = if caret_on {
                     Display::Flex
@@ -1364,33 +1589,24 @@ mod tests {
                 ..default()
             })
             .with_children(|root| {
-                well_entity = root
-                    .spawn((
-                        Button,
-                        Node {
-                            width: Val::Px(viewport_width + 16.0),
-                            height: Val::Px(28.0),
-                            padding: UiRect::horizontal(Val::Px(8.0)),
-                            align_items: AlignItems::Center,
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
+                let field = spawn_text_field(
+                    root,
+                    TextField::new(
+                        TextFieldBinding::Entry(TextEntryTarget::Search),
+                        "Type a name",
+                    )
+                    .width(FieldWidth::Fixed(viewport_width + 20.0, 0.0)),
+                    (
                         ViewerUiButton::FocusSearch,
                         TextEntryBox(TextEntryTarget::Search),
-                    ))
-                    .with_children(|well| {
-                        text_entity = spawn_text_field_viewport(
-                            well,
-                            TextFieldBinding::Entry(TextEntryTarget::Search),
-                            (
-                                Text::new(""),
-                                font.clone(),
-                                TextColor(Color::WHITE),
-                                crate::ViewerUiText::SearchQuery,
-                            ),
-                        );
-                    })
-                    .id();
+                    ),
+                    (
+                        font.clone(),
+                        TextColor(Color::WHITE),
+                        crate::ViewerUiText::SearchQuery,
+                    ),
+                );
+                (well_entity, text_entity) = (field.well, field.text);
             });
         app.world_mut().flush();
         // Prime fonts and layout.
@@ -1398,6 +1614,23 @@ mod tests {
             app.update();
         }
         (app, well_entity, text_entity)
+    }
+
+    /// How the menus' filter line shows its prefix and its hint.
+    fn filter_parts(app: &mut App) -> (Display, Display) {
+        let world = app.world_mut();
+        let (_, prefix) = world
+            .query::<(&ComboFilterPrefix, &Node)>()
+            .single(world)
+            .expect("one filter prefix");
+        let prefix = prefix.display;
+        let hint = world
+            .query::<&TextFieldViewport>()
+            .iter(world)
+            .find(|field| field.binding == TextFieldBinding::ComboFilter(ComboSource::Menu))
+            .expect("menu filter field")
+            .hint_node;
+        (prefix, world.get::<Node>(hint).expect("hint").display)
     }
 
     fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Node>>) {
@@ -2139,10 +2372,11 @@ mod tests {
                 ..default()
             })
             .with_children(|well| {
-                spawn_text_field_viewport(
+                spawn_text_field(
                     well,
-                    TextFieldBinding::ControlPanel("prompt".into()),
-                    (Text::new(""), font.clone(), TextColor(Color::WHITE)),
+                    TextField::new(TextFieldBinding::ControlPanel("prompt".into()), "").value(""),
+                    (),
+                    (font.clone(), TextColor(Color::WHITE)),
                 );
             });
         app.world_mut().flush();
@@ -2540,10 +2774,12 @@ mod tests {
                 ..default()
             })
             .with_children(|well| {
-                spawn_text_field_viewport(
+                spawn_text_field(
                     well,
-                    TextFieldBinding::ControlPanel("axis".into()),
-                    (Text::new("initial"), font.clone(), TextColor(Color::WHITE)),
+                    TextField::new(TextFieldBinding::ControlPanel("axis".into()), "")
+                        .value("initial"),
+                    (),
+                    (font.clone(), TextColor(Color::WHITE)),
                 );
             });
         app.world_mut().flush();
@@ -2806,10 +3042,6 @@ mod tests {
                 Update,
                 handle_menu_combobox_input.before(handle_text_field_pointer),
             );
-        let font = app
-            .world()
-            .resource::<HudFonts>()
-            .text_font(app.world().resource::<HudTheme>(), TextRole::Label);
         app.world_mut()
             .commands()
             .spawn(Node {
@@ -2821,13 +3053,7 @@ mod tests {
                 ..default()
             })
             .with_children(|popup| {
-                spawn_combo_filter_row(
-                    popup,
-                    ComboSource::Menu,
-                    (font.clone(), TextColor(Color::WHITE)),
-                    (font.clone(), TextColor(Color::WHITE)),
-                    (font.clone(), TextColor(Color::WHITE)),
-                );
+                spawn_combo_filter_row(popup, ComboSource::Menu);
             });
         app.world_mut().flush();
 
@@ -2847,24 +3073,10 @@ mod tests {
         );
         settle(&mut app);
 
-        // Empty filter: placeholder shown, prefix and caret hidden.
-        for (part, node) in app
-            .world_mut()
-            .query::<(&ComboFilterPart, &Node)>()
-            .iter(app.world())
-        {
-            match *part {
-                ComboFilterPart::Prefix(ComboSource::Menu) => {
-                    assert_eq!(node.display, Display::None)
-                }
-                ComboFilterPart::Placeholder(ComboSource::Menu) => {
-                    assert_eq!(node.display, Display::Flex)
-                }
-                _ => {}
-            }
-        }
+        // Empty filter: hint shown, prefix hidden.
+        assert_eq!(filter_parts(&mut app), (Display::None, Display::Flex));
 
-        // Paste filter text, press Ctrl+A -> prefix shown, placeholder hidden, selection highlighted, caret shown.
+        // Paste filter text, press Ctrl+A -> prefix shown, hint hidden, selection highlighted, caret shown.
         app.world_mut()
             .non_send_resource_mut::<TextClipboard>()
             .set_text("alpha");
@@ -2883,21 +3095,7 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .release(ctrl);
 
-        for (part, node) in app
-            .world_mut()
-            .query::<(&ComboFilterPart, &Node)>()
-            .iter(app.world())
-        {
-            match *part {
-                ComboFilterPart::Prefix(ComboSource::Menu) => {
-                    assert_eq!(node.display, Display::Flex)
-                }
-                ComboFilterPart::Placeholder(ComboSource::Menu) => {
-                    assert_eq!(node.display, Display::None)
-                }
-                _ => {}
-            }
-        }
+        assert_eq!(filter_parts(&mut app), (Display::Flex, Display::None));
         let (selected_span, caret_entity) = {
             let mut q = app.world_mut().query::<&TextFieldViewport>();
             q.iter(app.world())

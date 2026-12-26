@@ -19,6 +19,7 @@ use crate::hud_style::{
     LampTone, StatusLamp, TextRole,
 };
 use crate::input_bindings::{Action, ControlInput};
+use crate::kit::section_label;
 use crate::menu_style::{
     chevron, key_node, spawn_chip_with, spawn_key, spawn_menu_body, FocusRing, MenuInk, MenuText,
     WheelCaptureArea, SMALL_KEY_HEIGHT,
@@ -305,7 +306,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             })
             .with_children(|head| {
                 head.spawn((
-                    EngravedLabel::new("1 of 1").with_ink(LabelInk::Header),
+                    section_label("1 of 1"),
                     Node {
                         flex_grow: 1.0,
                         ..default()

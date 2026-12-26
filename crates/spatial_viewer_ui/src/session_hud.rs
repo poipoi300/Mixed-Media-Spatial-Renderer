@@ -20,9 +20,9 @@ use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
 use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET, WHEEL_LINE_PIXELS};
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, EngravedLabel, HudKey, HudKeyLabel, HudKeyPip, LabelInk,
-    TextRole,
+    floating_drop_shadow, Chassis, HudKey, HudKeyLabel, HudKeyPip, LabelInk, TextRole,
 };
+use crate::kit::{section_label, KeySize};
 use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
 /// Task rows the popover holds inside its scrollable list; matches the host's
@@ -44,8 +44,6 @@ const PULSE_WIDTH_PERCENT: f32 = 30.0;
 const PULSE_PERIOD_SECS: f32 = 1.6;
 /// Above the HUD's pills, below the comboboxes.
 const POPOVER_Z_INDEX: i32 = 10;
-/// Height of a task row's keys.
-const TASK_KEY_HEIGHT: f32 = 20.0;
 /// Longest task label shown whole.
 const TASK_LABEL_CHARS: usize = 40;
 /// Longest reason shown whole.
@@ -698,7 +696,7 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
         ))
         .with_children(|popover| {
             popover.spawn((
-                EngravedLabel::new("Tasks").with_ink(LabelInk::Header),
+                section_label("Tasks"),
                 Node {
                     flex_shrink: 0.0,
                     ..default()
@@ -792,7 +790,11 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                 })
                 .with_children(|footer| {
                     footer
-                        .spawn((task_key_node(), HudKey::flat(), SessionHudButton::LendGpu))
+                        .spawn((
+                            KeySize::Row.node(),
+                            HudKey::flat(),
+                            SessionHudButton::LendGpu,
+                        ))
                         .with_children(|key| {
                             key.spawn((
                                 Node {
@@ -806,22 +808,14 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                             key.spawn((Text::new("Lend GPU to plugins"), HudKeyLabel));
                         });
                     footer
-                        .spawn((task_key_node(), HudKey::raised(), SessionHudButton::Close))
+                        .spawn((
+                            KeySize::Row.node(),
+                            HudKey::raised(),
+                            SessionHudButton::Close,
+                        ))
                         .with_child((Text::new("\u{00d7}"), HudKeyLabel));
                 });
         });
-}
-
-fn task_key_node() -> Node {
-    Node {
-        height: Val::Px(TASK_KEY_HEIGHT),
-        padding: UiRect::horizontal(Val::Px(8.0)),
-        column_gap: Val::Px(6.0),
-        justify_content: JustifyContent::Center,
-        align_items: AlignItems::Center,
-        flex_shrink: 0.0,
-        ..default()
-    }
 }
 
 /// One pooled task row: label, lane and count; the reason it waits; its bar
@@ -945,7 +939,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                     line.spawn((
                         Node {
                             display: Display::None,
-                            ..task_key_node()
+                            ..KeySize::Row.node()
                         },
                         HudKey::raised(),
                         SessionHudButton::Task { row, key },

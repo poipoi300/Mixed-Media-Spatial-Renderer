@@ -20,9 +20,9 @@ use bevy::ui::{FocusPolicy, UiSystems};
 use bevy::window::PrimaryWindow;
 
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, EngravedLabel, GrilleSlot, HudKey, HudKeyLabel, HudToggle,
-    LabelInk, TextRole,
+    floating_drop_shadow, Chassis, GrilleSlot, HudKey, HudKeyLabel, HudToggle, LabelInk, TextRole,
 };
+use crate::kit::{section_label, switch, SwitchSize};
 use crate::menu_style::{key_node, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::{
     update_ui_input_capture, Action, ControlBindings, ControlInput, ControlInputState, TypingFocus,
@@ -46,8 +46,6 @@ const TEXT_INK: MenuInk = MenuInk::PRIMARY;
 const VALUE_INK: MenuInk = MenuInk::Readout;
 const INFO_LABEL_INK: MenuInk = MenuInk::SECONDARY;
 const DISABLED_INK: MenuInk = MenuInk::Label(LabelInk::Disabled);
-/// A toggle item's switch, smaller than a menu's.
-const ITEM_TOGGLE_SIZE: Vec2 = Vec2::new(30.0, 16.0);
 
 /// What a menu shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -640,7 +638,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
         for (section_index, section) in open.model.sections.iter().enumerate() {
             if let Some(heading) = &section.heading {
                 panel.spawn((
-                    EngravedLabel::new(heading.as_str()).with_ink(LabelInk::Header),
+                    section_label(heading.as_str()),
                     Node {
                         padding: UiRect::new(
                             Val::Px(8.0),
@@ -739,18 +737,13 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                 .with_children(|row| {
                     spawn_label(row, label, TEXT_INK);
                     // Shows the setting; the row takes the press.
-                    row.spawn((
-                        Node {
-                            width: Val::Px(ITEM_TOGGLE_SIZE.x),
-                            height: Val::Px(ITEM_TOGGLE_SIZE.y),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
+                    row.spawn((switch(
+                        SwitchSize::Drawer,
                         HudToggle {
                             on: *on,
                             ..default()
                         },
-                    ));
+                    ),));
                 });
         }
         ContextMenuItem::Choice {

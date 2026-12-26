@@ -22,14 +22,18 @@ use crate::choice_control::{
     choice_form, option_measure, spawn_combo_filter_row, spawn_combo_row, ChoiceForm, ComboHead,
     ComboPopup, ComboRow, ComboSource, DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
 };
-use crate::hud_chrome::{spawn_expand_arrow, spawn_hud_icon, ExpandArrowTarget};
+use crate::hud_chrome::{spawn_expand_arrow, ExpandArrowTarget};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, ColumnLevel, DotMatrix,
-    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
-    HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
+    GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel, HudSegment,
+    HudSegmented, HudToggle, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
+};
+use crate::kit::{
+    fixed_choice, section_label, segment_node, spawn_dropdown_key, switch, track_node, KeySize,
+    SwitchSize,
 };
 use crate::menu_style::spawn_slider_with_glass_height;
-use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field_with, FieldWidth, TextField, TextFieldBinding};
 use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Indent per group nesting level, in pixels.
@@ -240,14 +244,8 @@ fn spacer() -> Node {
 fn key_node(grow: bool) -> Node {
     Node {
         flex_grow: if grow { 1.0 } else { 0.0 },
-        min_width: Val::Px(0.0),
-        height: Val::Px(CONTROL_HEIGHT),
-        padding: UiRect::horizontal(Val::Px(12.0)),
-        column_gap: Val::Px(8.0),
-        justify_content: JustifyContent::Center,
-        align_items: AlignItems::Center,
-        overflow: Overflow::clip(),
-        ..default()
+        flex_shrink: 1.0,
+        ..KeySize::Control.node()
     }
 }
 
@@ -574,13 +572,7 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
             ViewerUiText::ControlDropdownTitle,
             ComboHead(ComboSource::Control),
         ));
-        spawn_combo_filter_row(
-            dropdown,
-            ComboSource::Control,
-            PanelInk::new(TextRole::Label, PanelTone::Secondary),
-            PanelInk::new(TextRole::Label, PanelTone::Primary),
-            PanelInk::new(TextRole::Label, PanelTone::Muted),
-        );
+        spawn_combo_filter_row(dropdown, ComboSource::Control);
         for row_index in 0..CONTROL_DROPDOWN_VISIBLE_OPTIONS {
             // The full label: a description shows in the row's tooltip, so
             // nothing crowds the name.
@@ -797,7 +789,7 @@ fn spawn_section(bays: &mut ChildSpawnerCommands, section: &ControlSection) {
     .with_children(|tray| {
         tray.spawn(control_row(20.0)).with_children(|head| {
             head.spawn((
-                EngravedLabel::new(&section.label).with_ink(LabelInk::Header),
+                section_label(&section.label),
                 SectionHeading(section.id.clone()),
             ));
             head.spawn(spacer());
@@ -1089,8 +1081,9 @@ struct Choice<'a> {
 fn spawn_choice(parent: &mut ChildSpawnerCommands, choice: Choice, depth: usize) {
     match choice_form(choice.options.len(), choice.clearable) {
         ChoiceForm::Unavailable => spawn_unavailable_row(parent, choice.id, choice.labelled, depth),
-        ChoiceForm::Checkbox { clearable } => {
-            spawn_choice_checkbox_row(parent, choice.id, choice.labelled, clearable, depth);
+        ChoiceForm::Fixed => spawn_fixed_row(parent, choice.id, choice.labelled, depth),
+        ChoiceForm::Checkbox => {
+            spawn_choice_checkbox_row(parent, choice.id, choice.labelled, depth);
         }
         ChoiceForm::Toggle => {
             let selected = choice
@@ -1144,13 +1137,34 @@ fn spawn_unavailable_row(
         });
 }
 
-/// A choice of one option: a checkbox labelled with it. A required option
-/// shows checked and disabled.
+/// The only option of a required choice: its name, with nothing to press.
+fn spawn_fixed_row(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    labelled: bool,
+    depth: usize,
+) {
+    parent
+        .spawn(indented_column(depth))
+        .with_children(|column| {
+            column.spawn(control_row(26.0)).with_children(|row| {
+                if labelled {
+                    row.spawn(label_column(control_id));
+                }
+                row.spawn(fixed_choice(super::ControlWidgetText {
+                    control_id: control_id.to_owned(),
+                    role: ControlTextRole::OptionLabel(0),
+                }));
+            });
+            spawn_widget_detail(column, control_id);
+        });
+}
+
+/// A choice of one option that may be left out: a switch labelled with it.
 fn spawn_choice_checkbox_row(
     parent: &mut ChildSpawnerCommands,
     control_id: &str,
     labelled: bool,
-    clearable: bool,
     depth: usize,
 ) {
     parent
@@ -1161,14 +1175,8 @@ fn spawn_choice_checkbox_row(
                     row.spawn(label_column(control_id));
                 }
                 row.spawn((
-                    Node {
-                        width: Val::Px(38.0),
-                        height: Val::Px(20.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    HudToggle::default(),
-                    widget_button(control_id, ControlAction::ToggleChoice { clearable }),
+                    switch(SwitchSize::Page, HudToggle::default()),
+                    widget_button(control_id, ControlAction::ToggleChoice),
                 ));
                 row.spawn((
                     widget_text(
@@ -1213,42 +1221,30 @@ pub(super) fn spawn_select_row(
                     if fill_width && compact {
                         button_node.width = Val::Percent(100.0);
                     }
-                    let mut key = row.spawn((
+                    let key = spawn_dropdown_key(
+                        row,
+                        KeySize::Control,
                         button_node,
-                        HudKey::raised(),
                         widget_button(control_id, ControlAction::ToggleDropdown),
-                    ));
+                        super::ControlWidgetText {
+                            control_id: control_id.to_owned(),
+                            role: ControlTextRole::Value,
+                        },
+                    );
+                    let mut commands = row.commands();
+                    let mut key = commands.entity(key);
                     // A key that is not stretched to its row grows to its
                     // widest option, so the value it shows is never cut.
                     if !fill_width {
                         key.insert(FitToOptions);
                     }
-                    key.with_children(|key| {
-                        key.spawn(option_measure((
-                            HudKeyLabel,
-                            super::ControlWidgetText {
-                                control_id: control_id.to_owned(),
-                                role: ControlTextRole::OptionMeasure,
-                            },
-                        )));
-                        key.spawn(Node {
-                            flex_grow: 1.0,
-                            min_width: Val::Px(0.0),
-                            overflow: Overflow::clip(),
-                            align_items: AlignItems::Center,
-                            ..default()
-                        })
-                        .with_child((
-                            Text::new(""),
-                            TextLayout::new_with_no_wrap(),
-                            HudKeyLabel,
-                            super::ControlWidgetText {
-                                control_id: control_id.to_owned(),
-                                role: ControlTextRole::Value,
-                            },
-                        ));
-                        spawn_hud_icon(key, HudIcon::ChevronDown, 12.0, LabelInk::Muted);
-                    });
+                    key.with_child(option_measure((
+                        HudKeyLabel,
+                        super::ControlWidgetText {
+                            control_id: control_id.to_owned(),
+                            role: ControlTextRole::OptionMeasure,
+                        },
+                    )));
                 });
             spawn_widget_detail(column, control_id);
         });
@@ -1274,11 +1270,12 @@ fn spawn_segmented_row(
                     }
                     row.spawn((
                         Node {
-                            flex_grow: 1.0,
-                            min_width: Val::Px(0.0),
-                            padding: UiRect::all(Val::Px(3.0)),
-                            column_gap: Val::Px(3.0),
-                            ..default()
+                            flex_shrink: 1.0,
+                            ..track_node(Node {
+                                flex_grow: 1.0,
+                                min_width: Val::Px(0.0),
+                                ..default()
+                            })
                         },
                         group,
                         widget_panel(control_id, ControlWidgetPanelRole::SegmentedTrack),
@@ -1287,13 +1284,7 @@ fn spawn_segmented_row(
                         for index in 0..count {
                             track
                                 .spawn((
-                                    Node {
-                                        flex_basis: Val::Px(0.0),
-                                        height: Val::Px(CONTROL_HEIGHT - 2.0),
-                                        padding: UiRect::horizontal(Val::Px(8.0)),
-                                        column_gap: Val::Px(6.0),
-                                        ..key_node(true)
-                                    },
+                                    segment_node(KeySize::Control, true),
                                     HudKey::flat(),
                                     HudSegment(index),
                                     widget_button(control_id, ControlAction::SelectOption(index)),
@@ -1333,56 +1324,31 @@ pub(super) fn spawn_text_row(
                     if labelled {
                         row.spawn(label_column(control_id));
                     }
-                    row.spawn((
-                        Node {
-                            justify_content: JustifyContent::FlexStart,
-                            column_gap: Val::Px(4.0),
-                            height: Val::Px(CONTROL_HEIGHT + 2.0),
-                            padding: UiRect::horizontal(Val::Px(WELL_PADDING)),
-                            ..key_node(true)
-                        },
-                        Chassis::well(),
-                        Outline::new(Val::Px(0.0), Val::Px(1.0), Color::NONE),
-                        Button,
+                    spawn_text_field_with(
+                        row,
+                        TextField::new(TextFieldBinding::ControlPanel(control_id.to_owned()), "")
+                            .width(FieldWidth::Rest(0.0)),
                         widget_button(control_id, ControlAction::FocusText),
-                    ))
-                    .with_children(|well| {
-                        well.spawn((
-                            widget_text(
-                                control_id,
-                                ControlTextRole::Prefix,
-                                PanelInk::new(TextRole::Mono, PanelTone::Muted),
-                            ),
-                            TextLayout::new_with_no_wrap(),
-                            Node {
-                                flex_shrink: 0.0,
-                                ..default()
-                            },
-                        ));
-                        spawn_text_field_viewport_with_extra(
-                            well,
-                            TextFieldBinding::ControlPanel(control_id.to_owned()),
-                            widget_text(
-                                control_id,
-                                ControlTextRole::Value,
-                                PanelInk::new(TextRole::Body, PanelTone::Primary),
-                            ),
-                            |viewport| {
-                                viewport.spawn((
-                                    widget_text(
-                                        control_id,
-                                        ControlTextRole::Placeholder,
-                                        PanelInk::new(TextRole::Body, PanelTone::Muted),
-                                    ),
-                                    TextLayout::new_with_no_wrap(),
-                                    Node {
-                                        flex_shrink: 0.0,
-                                        ..default()
-                                    },
-                                ));
-                            },
-                        );
-                    });
+                        super::ControlWidgetText {
+                            control_id: control_id.to_owned(),
+                            role: ControlTextRole::Value,
+                        },
+                        |well| {
+                            well.spawn((
+                                widget_text(
+                                    control_id,
+                                    ControlTextRole::Prefix,
+                                    PanelInk::new(TextRole::Mono, PanelTone::Muted),
+                                ),
+                                TextLayout::new_with_no_wrap(),
+                                Node {
+                                    flex_shrink: 0.0,
+                                    ..default()
+                                },
+                            ));
+                        },
+                        |_| {},
+                    );
                 });
             spawn_widget_detail(column, control_id);
         });
@@ -1460,13 +1426,7 @@ pub(super) fn spawn_toggle_row(
                     },
                 ));
                 row.spawn((
-                    Node {
-                        width: Val::Px(38.0),
-                        height: Val::Px(20.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    HudToggle { on, ..default() },
+                    switch(SwitchSize::Page, HudToggle { on, ..default() }),
                     widget_button(control_id, ControlAction::ToggleBool),
                 ));
             });

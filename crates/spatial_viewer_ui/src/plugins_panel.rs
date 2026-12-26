@@ -19,19 +19,22 @@ use spatial_api::{
 };
 
 use crate::choice_control::{
-    choice_active, choice_key_enabled, choice_option_label, choice_press, field_form,
+    choice_active, choice_key_enabled, choice_option_label, choice_press, field_form, field_hint,
     spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
-    MenuCombobox, NO_OPTIONS,
+    MenuCombobox,
 };
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
+use crate::kit::spawn_step_keys;
 use crate::menu_style::menu_chassis;
 use crate::menu_style::{
     chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head, spawn_menu_text,
-    spawn_small_key, spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{
+    set_field_hints, spawn_text_field, FieldWidth, TextField, TextFieldBinding, TextFieldViewport,
+};
 use crate::{
     display_if, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
     set_text_if_neq, ButtonInteractionQuery, PauseMenuState, PauseScreen, Step, UiButtonColorQuery,
@@ -2150,31 +2153,19 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
         ViewerUiPanel::PluginInstallBar,
     ))
     .with_children(|bar| {
-        bar.spawn((
-            Button,
-            Node {
-                width: Val::Percent(100.0),
-                min_height: Val::Px(SMALL_KEY_HEIGHT),
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
-                ..default()
-            },
-            Chassis::well(),
-            ViewerUiButton::PluginSpecEdit,
-            TextEntryBox(TextEntryTarget::PluginSpec),
-        ))
-        .with_children(|well| {
-            spawn_text_field_viewport(
-                well,
+        spawn_text_field(
+            bar,
+            TextField::new(
                 TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
-                (
-                    Text::default(),
-                    MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                    ViewerUiText::PluginSpecValue,
-                ),
-            );
-        });
+                "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir",
+            )
+            .mono(),
+            (
+                ViewerUiButton::PluginSpecEdit,
+                TextEntryBox(TextEntryTarget::PluginSpec),
+            ),
+            ViewerUiText::PluginSpecValue,
+        );
         bar.spawn(Node {
             flex_wrap: FlexWrap::Wrap,
             column_gap: Val::Px(6.0),
@@ -2472,36 +2463,19 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                 ..default()
             })
             .with_children(|controls| {
-                controls
-                    .spawn((
-                        Button,
-                        Node {
-                            display: Display::None,
-                            width: Val::Px(240.0),
-                            min_width: Val::Px(160.0),
-                            flex_shrink: 1.0,
-                            min_height: Val::Px(SMALL_KEY_HEIGHT),
-                            padding: UiRect::horizontal(Val::Px(10.0)),
-                            align_items: AlignItems::Center,
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
-                        Chassis::well(),
+                spawn_text_field(
+                    controls,
+                    TextField::new(TextFieldBinding::PluginField(field_index), "")
+                        .mono()
+                        .in_row(FieldWidth::Fixed(240.0, 160.0))
+                        .hidden_if(true),
+                    (
                         ViewerUiButton::PluginFieldEdit(field_index),
                         TextEntryBox(TextEntryTarget::PluginField),
                         ViewerUiPanel::PluginFieldPart(field_index, FieldPart::Well),
-                    ))
-                    .with_children(|well| {
-                        spawn_text_field_viewport(
-                            well,
-                            TextFieldBinding::PluginField(field_index),
-                            (
-                                Text::default(),
-                                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                                ViewerUiText::PluginFieldValue(field_index),
-                            ),
-                        );
-                    });
+                    ),
+                    ViewerUiText::PluginFieldValue(field_index),
+                );
                 controls
                     .spawn((
                         Node {
@@ -2512,16 +2486,9 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         ViewerUiPanel::PluginFieldPart(field_index, FieldPart::Steps),
                     ))
                     .with_children(|steppers| {
-                        spawn_small_key(
-                            steppers,
-                            ViewerUiButton::PluginFieldStep(field_index, Step::Lower),
-                            "\u{2212}",
-                        );
-                        spawn_small_key(
-                            steppers,
-                            ViewerUiButton::PluginFieldStep(field_index, Step::Higher),
-                            "+",
-                        );
+                        spawn_step_keys(steppers, |step| {
+                            ViewerUiButton::PluginFieldStep(field_index, step)
+                        });
                     });
                 spawn_choice_parts(
                     controls,
@@ -2677,6 +2644,7 @@ pub fn update_plugins_text(
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
+    mut fields: Query<&mut TextFieldViewport>,
 ) {
     let open = pause_menu
         .as_deref()
@@ -2694,6 +2662,10 @@ pub fn update_plugins_text(
     *was_open = true;
 
     let config = panel.open_config();
+    set_field_hints(&mut fields, |binding| match (binding, &config) {
+        (TextFieldBinding::PluginField(index), Some((_, form))) => form.get(*index).map(field_hint),
+        _ => None,
+    });
     for (mut text, kind) in &mut text_query {
         match *kind {
             ViewerUiText::PluginsStatus => set_text_if_neq(&mut text, panel.status_line()),
@@ -2750,8 +2722,6 @@ pub fn update_plugins_text(
                 let value =
                     if let Some(before) = text_entry.before_text(TextEntryTarget::PluginSpec) {
                         before.to_owned()
-                    } else if panel.spec.is_empty() {
-                        "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir".to_owned()
                     } else {
                         panel.spec.clone()
                     };
@@ -2878,7 +2848,7 @@ pub fn update_plugins_text(
                         Some(field)
                             if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) =>
                         {
-                            NO_OPTIONS.to_owned()
+                            String::new()
                         }
                         Some(field) if field.kind == FieldKind::Text => {
                             field_text(field, &panel.effective(&plugin.id, field))
@@ -2897,7 +2867,7 @@ pub fn update_plugins_text(
                 let value = match &config {
                     Some((plugin, fields)) => match fields.get(index) {
                         Some(field) => match field_form(field) {
-                            FieldForm::Choice(ChoiceForm::Checkbox { .. }) => {
+                            FieldForm::Choice(ChoiceForm::Checkbox | ChoiceForm::Fixed) => {
                                 choice_option_label(field, 0)
                             }
                             FieldForm::Choice(ChoiceForm::Combobox) => truncated(

@@ -24,14 +24,15 @@ use crate::hud_style::{
     Chassis, DotMatrix, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle,
     LabelInk, LampAnimation, LampTone, StatusLamp, TextRole,
 };
+use crate::kit::{empty_note, section_label, switch, SwitchSize};
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
-    ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field_with, TextField, TextFieldBinding};
 use crate::{display_if, PauseMenuState, PauseScreen};
 
 /// Pooled capacity for the read-only Latest staged strip (§7.3).
@@ -159,9 +160,6 @@ pub struct SearchQueryWell;
 
 #[derive(Component)]
 pub struct SearchQueryText;
-
-#[derive(Component)]
-pub struct SearchQueryPlaceholder;
 
 #[derive(Component)]
 pub struct SearchPreviewLead;
@@ -326,7 +324,7 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 ..default()
             })
             .with_children(|head| {
-                head.spawn(EngravedLabel::new("Crawl pools").with_ink(LabelInk::Header));
+                head.spawn(section_label("Crawl pools"));
                 spawn_key(
                     head,
                     HudKey::raised(),
@@ -503,18 +501,14 @@ fn spawn_pool_row(parent: &mut ChildSpawnerCommands, from_catalog: bool, index: 
         ))
         .with_children(|row| {
             row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: false,
-                    accent: HudAccent::Hardware,
-                    disabled: false,
-                },
+                switch(
+                    SwitchSize::Page,
+                    HudToggle {
+                        on: false,
+                        accent: HudAccent::Hardware,
+                        disabled: false,
+                    },
+                ),
                 FocusRing::default(),
                 PoolRowToggle {
                     from_catalog,
@@ -646,55 +640,30 @@ fn spawn_search_tray(parent: &mut ChildSpawnerCommands) {
         .insert(SearchTrayRoot)
         .with_children(|tray| {
             // Query text field (`TextEntryTarget::DiscoveryQuery`).
-            tray.spawn((
-                Button,
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Px(30.0),
-                    padding: UiRect::horizontal(Val::Px(10.0)),
-                    column_gap: Val::Px(6.0),
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Chassis::well(),
-                TextEntryBox(TextEntryTarget::DiscoveryQuery),
-                FocusRing::default(),
-                SearchQueryWell,
-            ))
-            .with_children(|well| {
-                well.spawn((
-                    ImageNode::new(HudIcon::Search.handle()),
-                    Node {
-                        width: Val::Px(14.0),
-                        height: Val::Px(14.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                ));
-                spawn_text_field_viewport_with_extra(
-                    well,
+            spawn_text_field_with(
+                tray,
+                TextField::new(
                     TextFieldBinding::Entry(TextEntryTarget::DiscoveryQuery),
-                    (
-                        Text::default(),
-                        MenuText::body(MenuInk::PRIMARY),
-                        SearchQueryText,
-                    ),
-                    |vp| {
-                        vp.spawn((
-                            Text::new("Search terms, used by pools with {query}"),
-                            TextLayout::new_with_no_wrap(),
-                            MenuText::body(MenuInk::MUTED),
-                            Node {
-                                position_type: PositionType::Absolute,
-                                left: Val::Px(0.0),
-                                ..default()
-                            },
-                            SearchQueryPlaceholder,
-                        ));
-                    },
-                );
-            });
+                    "Search terms, used by pools with {query}",
+                ),
+                (
+                    TextEntryBox(TextEntryTarget::DiscoveryQuery),
+                    SearchQueryWell,
+                ),
+                SearchQueryText,
+                |well| {
+                    well.spawn((
+                        ImageNode::new(HudIcon::Search.handle()),
+                        Node {
+                            width: Val::Px(14.0),
+                            height: Val::Px(14.0),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                    ));
+                },
+                |_| {},
+            );
 
             // Live preview lead + resolved URLs well.
             tray.spawn((
@@ -760,7 +729,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                     RunStatusLamp,
                 ));
                 head.spawn((
-                    EngravedLabel::new("Budget").with_ink(LabelInk::Header),
+                    section_label("Budget"),
                     Node {
                         flex_grow: 1.0,
                         ..default()
@@ -881,8 +850,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
             .with_children(|latest| {
                 latest.spawn(EngravedLabel::new("Latest staged").with_ink(LabelInk::Muted));
                 latest.spawn((
-                    Text::new("Nothing staged yet."),
-                    MenuText::body(MenuInk::MUTED),
+                    empty_note("Nothing staged yet."),
                     RunLatestEmptyHint,
                 ));
                 latest
@@ -986,18 +954,14 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
             ));
             rank.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: true,
-                    accent: HudAccent::Search,
-                    disabled: false,
-                },
+                switch(
+                    SwitchSize::Page,
+                    HudToggle {
+                        on: true,
+                        accent: HudAccent::Search,
+                        disabled: false,
+                    },
+                ),
                 FocusRing::default(),
                 PoolsFooterRankToggle,
             ));
@@ -1788,7 +1752,6 @@ pub(crate) fn sync_search(
     mut search_q: ParamSet<(
         Query<&mut FocusRing, With<SearchQueryWell>>,
         Query<&mut Text, With<SearchQueryText>>,
-        Query<&mut Node, With<SearchQueryPlaceholder>>,
         Query<&mut Text, With<SearchPreviewLead>>,
         Query<&mut Node, With<SearchPreviewUrlsWell>>,
         Query<&mut Text, With<SearchPreviewUrlsText>>,
@@ -1798,9 +1761,6 @@ pub(crate) fn sync_search(
         return;
     }
     let editing_query = text_entry.editing() == Some(TextEntryTarget::DiscoveryQuery);
-    for mut ring in &mut search_q.p0() {
-        set!(ring.active = editing_query);
-    }
     let query_shown = if editing_query {
         text_entry
             .before_text(TextEntryTarget::DiscoveryQuery)
@@ -1814,22 +1774,19 @@ pub(crate) fn sync_search(
             text.0 = query_shown.clone();
         }
     }
-    for mut node in &mut search_q.p2() {
-        set!(node.display = display_if(panel.pools.query.is_empty() && !editing_query));
-    }
 
     let (lead_text, resolved_urls) = build_search_preview_copy(&panel.pools);
-    for mut text in &mut search_q.p3() {
+    for mut text in &mut search_q.p2() {
         if text.0 != lead_text {
             text.0 = lead_text.clone();
         }
     }
-    for mut node in &mut search_q.p4() {
+    for mut node in &mut search_q.p3() {
         set!(node.display = display_if(!resolved_urls.is_empty()));
     }
     if !resolved_urls.is_empty() {
         let joined = resolved_urls.join("\n");
-        for mut text in &mut search_q.p5() {
+        for mut text in &mut search_q.p4() {
             if text.0 != joined {
                 text.0 = joined.clone();
             }

@@ -93,7 +93,32 @@ fn raw_text_fonts(source: &str) -> usize {
     source.matches("TextFont {").count()
 }
 
+/// Parts of a control that only [`kit`](crate::kit) builds: an option list's
+/// chevron, a section heading's ink and a switch with a size of its own.
+fn hand_built_controls(source: &str) -> usize {
+    let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let hand_sized_switches = source
+        .split("Node {")
+        .skip(1)
+        .filter(|rest| {
+            rest.split_once("},")
+                .is_some_and(|(_, after)| after.trim_start().starts_with("HudToggle"))
+        })
+        .count();
+    source.matches("HudIcon::ChevronDown").count()
+        + source.matches("with_ink(LabelInk::Header)").count()
+        + hand_sized_switches
+}
+
 const RULES: &[Rule] = &[
+    Rule {
+        name: "a control built by hand",
+        instead: "use `kit::spawn_dropdown_key`, `kit::section_label` or `kit::switch`, and add \
+                  what the kit is missing there",
+        count: hand_built_controls,
+        menus_only: true,
+        allowed: &[],
+    },
     Rule {
         name: "a literal color",
         instead: "take colors from `HudTheme` via `ui_color(theme.…)` / `ui_color_scaled` \
@@ -114,7 +139,6 @@ const RULES: &[Rule] = &[
             ("spatial_viewer_ui/src/look_crosshair.rs", 2),
             ("spatial_viewer_ui/src/notices.rs", 3),
             ("spatial_viewer_ui/src/selection_box.rs", 2),
-            ("spatial_viewer_ui/src/text_entry.rs", 7),
         ],
     },
     Rule {
@@ -140,7 +164,6 @@ const RULES: &[Rule] = &[
             ("spatial_viewer_ui/src/look_crosshair.rs", 2),
             ("spatial_viewer_ui/src/notices.rs", 1),
             ("spatial_viewer_ui/src/selection_box.rs", 2),
-            ("spatial_viewer_ui/src/text_entry.rs", 1),
         ],
     },
     Rule {
@@ -154,7 +177,7 @@ const RULES: &[Rule] = &[
             ("spatial_viewer_ui/src/controls_sheet.rs", 1),
             // The render-to-image 3D Target viewport: aims directly by pointer position.
             ("spatial_viewer_ui/src/discovery_panel/target.rs", 1),
-            ("spatial_viewer_ui/src/lib.rs", 3),
+            ("spatial_viewer_ui/src/lib.rs", 1),
             ("spatial_viewer_ui/src/plugin_surfaces.rs", 2),
             ("spatial_viewer_ui/src/session_hud.rs", 1),
         ],
@@ -189,7 +212,7 @@ fn collect_sources(directory: &Path, out: &mut Vec<PathBuf>) {
             }
         } else if name.ends_with(".rs")
             && !name.ends_with("tests.rs")
-            && !matches!(name, "menu_style.rs" | "ui_audit.rs")
+            && !matches!(name, "kit.rs" | "menu_style.rs" | "ui_audit.rs")
         {
             out.push(path);
         }
@@ -289,6 +312,16 @@ fn audit_detectors_catch_violations_and_pass_clean_code() {
 
     assert_eq!(pointer_tracks("RelativeCursorPosition::default()"), 1);
     assert_eq!(pointer_tracks("menu_style::spawn_slider_with_head("), 0);
+
+    assert_eq!(
+        hand_built_controls("(Button, Node { width, ..default() }, HudToggle::default())"),
+        1
+    );
+    assert_eq!(hand_built_controls("HudIcon::ChevronDown.handle()"), 1);
+    assert_eq!(
+        hand_built_controls("switch(SwitchSize::Page, HudToggle::default())"),
+        0
+    );
 
     assert_eq!(text_checkboxes("Text::new(\"[ ] Enable\")"), 1);
     assert_eq!(text_checkboxes("format!(\"[{}] {}\", mark, label)"), 1);

@@ -22,6 +22,7 @@ use crate::hud_style::{
     HudLayoutSystems, HudSegment, HudSegmented, HudTheme, HudToggle, LabelInk, LampTone,
     StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
+use crate::kit::{self, KeySize, SwitchSize};
 use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Opacity of the scrim over the scene behind an open menu.
@@ -36,8 +37,6 @@ pub(crate) const WELL_ROW_HEIGHT: f32 = 32.0;
 const SLIDER_GLASS_HEIGHT: f32 = 20.0;
 /// Height of the display glass in the dock's compact drawers.
 const COMPACT_SLIDER_GLASS_HEIGHT: f32 = 8.0;
-/// A toggle switch's size.
-pub(crate) const TOGGLE_SIZE: Vec2 = Vec2::new(38.0, 20.0);
 /// Gap between the parts of a panel.
 pub(crate) const PANEL_GAP: f32 = 10.0;
 /// Room the menus leave around them: the dock stays above the scrim, so
@@ -154,6 +153,8 @@ impl MenuInk {
     pub const PRIMARY: Self = Self::Label(LabelInk::Primary);
     pub const SECONDARY: Self = Self::Label(LabelInk::Secondary);
     pub const MUTED: Self = Self::Label(LabelInk::Muted);
+    /// What an empty text box says, dimmer than typed text in every theme.
+    pub const HINT: Self = Self::MUTED;
 
     /// The color under `theme`.
     pub fn color(self, theme: &Theme) -> Color {
@@ -197,7 +198,7 @@ impl MenuText {
     }
 }
 
-fn style_menu_text(
+pub(crate) fn style_menu_text(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
     mut texts: Query<(Ref<MenuText>, &mut TextFont, &mut TextColor)>,
@@ -808,25 +809,14 @@ pub(crate) fn spawn_tray<'a>(
         Chassis::tray(),
     ));
     if let Some(heading) = heading {
-        tray.with_child(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+        tray.with_child(kit::section_label(heading));
     }
     tray
 }
 
-/// The node every key starts from: its label centered.
+/// The node of a page's own key, such as Back.
 pub(crate) fn key_node() -> Node {
-    Node {
-        height: Val::Px(MENU_KEY_HEIGHT),
-        padding: UiRect::horizontal(Val::Px(12.0)),
-        column_gap: Val::Px(7.0),
-        justify_content: JustifyContent::Center,
-        align_items: AlignItems::Center,
-        overflow: Overflow::clip(),
-        // Clipped, so flex layout would otherwise squash it to nothing
-        // when its panel runs out of room.
-        flex_shrink: 0.0,
-        ..default()
-    }
+    KeySize::Page.node()
 }
 
 /// A key button carrying `marker`, labelled by the text bundle `label`,
@@ -877,38 +867,34 @@ pub(crate) fn spawn_key_row(
     keys: &[(ViewerUiButton, &str)],
     style: KeyRow,
 ) {
-    let (key, height) = match style {
-        KeyRow::Segmented => (HudKey::flat(), MENU_KEY_HEIGHT - 6.0),
-        KeyRow::Raised => (HudKey::raised(), MENU_KEY_HEIGHT),
-    };
     let segmented = style == KeyRow::Segmented;
-    let mut row = parent.spawn(Node {
+    let row = Node {
         width: Val::Percent(100.0),
         flex_shrink: 0.0,
-        padding: UiRect::all(Val::Px(if segmented { 3.0 } else { 0.0 })),
-        column_gap: Val::Px(if segmented { 2.0 } else { 8.0 }),
+        column_gap: Val::Px(8.0),
         ..default()
-    });
-    if segmented {
+    };
+    let mut row = if segmented {
         // Only the track: these keys are not segments, so the color
         // systems, not a press, decide which one shows as selected.
-        row.insert(HudSegmented::default());
-    }
+        parent.spawn((kit::track_node(row), HudSegmented::default()))
+    } else {
+        parent.spawn(row)
+    };
     row.with_children(|row| {
         for (action, label) in keys {
-            spawn_key(
-                row,
-                key,
-                Node {
+            let (key, node) = if segmented {
+                (HudKey::flat(), kit::segment_node(KeySize::Page, true))
+            } else {
+                let node = Node {
                     flex_grow: 1.0,
                     flex_basis: Val::Px(0.0),
-                    height: Val::Px(height),
                     padding: UiRect::horizontal(Val::Px(8.0)),
                     ..key_node()
-                },
-                *action,
-                Text::new(*label),
-            );
+                };
+                (HudKey::raised(), node)
+            };
+            spawn_key(row, key, node, *action, Text::new(*label));
         }
     });
 }
@@ -959,35 +945,20 @@ pub fn spawn_segmented_with<M: Bundle, B: Bundle>(
 ) -> Entity {
     parent
         .spawn((
-            Node {
+            kit::track_node(Node {
                 width: if stretch {
                     Val::Percent(100.0)
                 } else {
                     Val::Auto
                 },
-                height: Val::Px(26.0),
-                padding: UiRect::all(Val::Px(3.0)),
-                column_gap: Val::Px(2.0),
-                align_items: AlignItems::Center,
-                flex_shrink: 0.0,
                 ..default()
-            },
+            }),
             group,
             track_marker,
         ))
         .with_children(|track| {
             for index in 0..count {
-                let mut node = Node {
-                    height: Val::Px(20.0),
-                    padding: UiRect::horizontal(Val::Px(if stretch { 8.0 } else { 14.0 })),
-                    column_gap: Val::Px(6.0),
-                    ..key_node()
-                };
-                if stretch {
-                    node.flex_grow = 1.0;
-                    node.flex_basis = Val::Px(0.0);
-                    node.flex_shrink = 1.0;
-                }
+                let node = kit::segment_node(KeySize::Row, stretch);
                 track
                     .spawn((
                         Button,
@@ -1090,17 +1061,8 @@ pub(crate) fn spawn_toggle_row(
                 },
                 label_bundle,
             ));
-            let mut switch = row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle::default(),
-                action,
-            ));
+            let mut switch =
+                row.spawn((kit::switch(SwitchSize::Page, HudToggle::default()), action));
             if let Some(mark) = mark.into() {
                 switch.with_child((
                     Text::default(),
@@ -1171,13 +1133,7 @@ pub(crate) fn spawn_small_key_content(
     spawn_key(
         parent,
         HudKey::raised(),
-        Node {
-            min_width: Val::Px(SMALL_KEY_HEIGHT + 6.0),
-            height: Val::Px(SMALL_KEY_HEIGHT),
-            padding: UiRect::horizontal(Val::Px(8.0)),
-            flex_shrink: 0.0,
-            ..key_node()
-        },
+        KeySize::Row.square(),
         action,
         label,
     );

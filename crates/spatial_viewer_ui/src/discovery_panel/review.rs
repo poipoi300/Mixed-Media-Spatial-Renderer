@@ -24,14 +24,16 @@ use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, Ellip
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
-    HudKeyLabel, HudSegmented, HudTheme, HudToggle, LabelInk, LampAnimation, LampTone, StatusLamp,
-    TextRole,
+    HudKeyLabel, HudSegmented, HudTheme, HudToggle, LampAnimation, LampTone, StatusLamp, TextRole,
 };
 use crate::input_bindings::{Action, ControlInput, UiPointerInput};
+use crate::kit::{
+    fixed_choice, section_label, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize,
+};
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_chip_with, spawn_inline_slider_track, spawn_key,
     spawn_menu_body, spawn_segmented, spawn_segmented_with, ActiveMenuSlider, FocusRing, MenuInk,
-    MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::tile_grid::{pool_item_for_slot, TileGrid, TileVirtualWindow};
@@ -202,11 +204,9 @@ pub struct ReviewDestTwoSegment(pub usize);
 #[derive(Component)]
 pub struct ReviewDestTwoLabel(pub usize);
 
+/// The only destination there is, as plain text.
 #[derive(Component)]
-pub struct ReviewDestSingleRow;
-
-#[derive(Component)]
-pub struct ReviewDestSingleLabel;
+pub struct ReviewDestSingle;
 
 #[derive(Component)]
 pub struct ReviewDestEmptyWell;
@@ -306,7 +306,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         })
         .with_children(|bar| {
             bar.spawn((
-                EngravedLabel::new("0 waiting").with_ink(LabelInk::Header),
+                section_label("0 waiting"),
                 ReviewWaitingCount,
             ));
             bar.spawn((
@@ -357,18 +357,11 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 ));
                 dup.spawn((
-                    Button,
-                    Node {
-                        width: Val::Px(TOGGLE_SIZE.x),
-                        height: Val::Px(TOGGLE_SIZE.y),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    HudToggle {
+                    switch(SwitchSize::Page, HudToggle {
                         on: false,
                         accent: HudAccent::Search,
                         disabled: false,
-                    },
+                    }),
                     FocusRing::default(),
                     ReviewHideDupToggle,
                 ));
@@ -468,8 +461,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     ))
                     .with_children(|empty| {
                         empty.spawn((
-                            EngravedLabel::new("Nothing waiting for review")
-                                .with_ink(LabelInk::Header),
+                            section_label("Nothing waiting for review"),
                             ReviewEmptyHeading,
                         ));
                         empty.spawn((
@@ -823,42 +815,18 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             MenuText::new(TextRole::Control, MenuInk::MUTED),
         ));
 
-        // 1: single checked disabled switch + path label
+        // 1: the only folder there is, as plain text.
         row.spawn((
+            fixed_choice(ReviewDestSingle),
             Node {
                 display: Display::None,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
                 flex_shrink: 1.0,
                 min_width: Val::Px(72.0),
                 overflow: Overflow::clip(),
                 ..default()
             },
             HoverTip::default(),
-            ReviewDestSingleRow,
-        ))
-        .with_children(|single| {
-            single.spawn((
-                Button,
-                Node {
-                    width: Val::Px(TOGGLE_SIZE.x),
-                    height: Val::Px(TOGGLE_SIZE.y),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle {
-                    on: true,
-                    accent: HudAccent::Hardware,
-                    disabled: true,
-                },
-            ));
-            single.spawn((
-                Text::default(),
-                TextLayout::new_with_no_wrap(),
-                MenuText::new(TextRole::Control, MenuInk::PRIMARY),
-                ReviewDestSingleLabel,
-            ));
-        });
+        ));
 
         // 2: two-segment switch
         let two_track = spawn_segmented_with(
@@ -883,61 +851,32 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             },
         );
         row.commands().entity(two_track).insert(Node {
-            display: Display::None,
-            height: Val::Px(26.0),
-            padding: UiRect::all(Val::Px(3.0)),
-            column_gap: Val::Px(2.0),
-            align_items: AlignItems::Center,
             flex_shrink: 1.0,
-            min_width: Val::Px(72.0),
-            ..default()
+            ..track_node(Node {
+                display: Display::None,
+                min_width: Val::Px(72.0),
+                ..default()
+            })
         });
 
         // 3+: combobox trigger (`ComboOwner::DiscoverDestination`)
-        row.spawn((
-            Button,
+        spawn_dropdown_key(
+            row,
+            KeySize::Row,
             Node {
                 display: Display::None,
                 width: Val::Px(240.0),
                 min_width: Val::Px(72.0),
-                height: Val::Px(SMALL_KEY_HEIGHT),
-                padding: UiRect::horizontal(Val::Px(12.0)),
-                column_gap: Val::Px(8.0),
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
                 flex_shrink: 1.0,
                 ..default()
             },
-            HudKey::raised(),
-            ViewerUiButton::DiscoverDestinationOpen,
-            HoverTip::default(),
-            ReviewDestComboButton,
-        ))
-        .with_children(|btn| {
-            btn.spawn((
-                Text::default(),
-                TextLayout::new_with_no_wrap(),
-                HudKeyLabel,
-                Node {
-                    flex_grow: 1.0,
-                    min_width: Val::Px(0.0),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                ReviewDestComboLabel,
-            ));
-            btn.spawn((
-                ImageNode::new(HudIcon::ChevronDown.handle()),
-                Node {
-                    width: Val::Px(12.0),
-                    height: Val::Px(12.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudKeyLabel,
-            ));
-        });
+            (
+                ViewerUiButton::DiscoverDestinationOpen,
+                HoverTip::default(),
+                ReviewDestComboButton,
+            ),
+            ReviewDestComboLabel,
+        );
 
         // Unclipped count summary (NEVER truncated, §8.4).
         row.spawn((
@@ -2639,8 +2578,7 @@ pub(crate) fn sync_footer_dest(
         Query<&mut Text, With<ReviewDestComboLabel>>,
         Query<(&mut Node, &mut HudSegmented), With<ReviewDestTwoTrack>>,
         Query<(&ReviewDestTwoLabel, &mut Text)>,
-        Query<(&mut Node, &mut HoverTip), With<ReviewDestSingleRow>>,
-        Query<&mut Text, With<ReviewDestSingleLabel>>,
+        Query<(&mut Node, &mut HoverTip, &mut Text), With<ReviewDestSingle>>,
     )>,
     mut initialized: Local<bool>,
     mut was_shown: Local<bool>,
@@ -2717,14 +2655,10 @@ pub(crate) fn sync_footer_dest(
             }
         }
     }
-    for (mut n, mut tip) in &mut dest_q.p6() {
-        set!(n.display = display_if(matches!(form, ChoiceForm::Checkbox { .. })));
+    for (mut n, mut tip, mut t) in &mut dest_q.p6() {
+        set!(n.display = display_if(form == ChoiceForm::Fixed));
         set!(tip.0 = selected_dest.clone());
-    }
-    for mut t in &mut dest_q.p7() {
-        if t.0 != ell_dest {
-            t.0 = ell_dest.clone();
-        }
+        crate::set_text_if_neq(&mut t, ell_dest.as_str());
     }
 }
 

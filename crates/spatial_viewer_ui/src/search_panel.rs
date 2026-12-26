@@ -5,10 +5,10 @@
 use bevy::prelude::*;
 
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
-use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_text, HudInk};
-use crate::hud_style::{ui_color, Chassis, HudFonts, HudKey, HudTheme, LabelInk, TextRole};
+use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+use crate::hud_style::{HudFonts, HudKey, HudTheme, LabelInk, TextRole};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 use crate::{
     display_if, expanded_panel, pill_node, set_field, set_text_if_neq, spawn_pill_button,
     ButtonInteractionQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
@@ -69,34 +69,18 @@ pub(crate) fn spawn_search_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::SearchExpanded))
                 .with_children(|expanded| {
-                    expanded
-                        .spawn((
-                            Button,
-                            Node {
-                                width: Val::Percent(100.0),
-                                min_height: Val::Px(28.0),
-                                padding: UiRect::horizontal(Val::Px(8.0)),
-                                align_items: AlignItems::Center,
-                                overflow: Overflow::clip(),
-                                ..default()
-                            },
-                            Chassis::well(),
-                            Outline::default(),
+                    spawn_text_field(
+                        expanded,
+                        TextField::new(
+                            TextFieldBinding::Entry(TextEntryTarget::Search),
+                            "Type a name",
+                        ),
+                        (
                             ViewerUiButton::FocusSearch,
                             TextEntryBox(TextEntryTarget::Search),
-                        ))
-                        .with_children(|field| {
-                            spawn_text_field_viewport(
-                                field,
-                                TextFieldBinding::Entry(TextEntryTarget::Search),
-                                (
-                                    Text::default(),
-                                    TextColor::default(),
-                                    HudInk::new(TextRole::Body, LabelInk::Primary),
-                                    ViewerUiText::SearchQuery,
-                                ),
-                            );
-                        });
+                        ),
+                        ViewerUiText::SearchQuery,
+                    );
                     spawn_hud_text(
                         expanded,
                         ViewerUiText::SearchResults,
@@ -180,7 +164,7 @@ pub fn update_search_text(
             ViewerUiText::SearchSummary => search_summary(&controls),
             ViewerUiText::SearchQuery => match editing {
                 Some(before) => before.to_owned(),
-                None => query_line(&controls.query, false),
+                None => controls.query.clone(),
             },
             ViewerUiText::SearchResults => fitted_results_line(&controls, &theme, &fonts),
             _ => continue,
@@ -222,26 +206,13 @@ pub fn update_search_panels(
     }
 }
 
-type AddedSearchControls<'w, 's> =
-    Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<TextEntryBox>)>>;
-
 pub fn update_search_button_colors(
     controls: Res<SearchControls>,
-    text_entry: Res<TextEntry>,
-    theme: Res<HudTheme>,
-    changed_fields: Query<(), (With<TextEntryBox>, Changed<Interaction>)>,
-    added: AddedSearchControls,
+    added: Query<(), Added<ViewerUiButton>>,
     mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
-    mut fields: Query<(&TextEntryBox, &Interaction, &mut Outline)>,
 ) {
-    if *initialized
-        && !controls.is_changed()
-        && !text_entry.is_changed()
-        && !theme.is_changed()
-        && changed_fields.is_empty()
-        && added.is_empty()
-    {
+    if *initialized && !controls.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
@@ -257,22 +228,6 @@ pub fn update_search_button_colors(
         key.map_unchanged(|key| &mut key.disabled)
             .set_if_neq(disabled);
     }
-    let editing = text_entry.editing() == Some(TextEntryTarget::Search);
-    for (field, interaction, mut outline) in &mut fields {
-        if field.0 == TextEntryTarget::Search {
-            let width = if editing || *interaction != Interaction::None {
-                Val::Px(1.0)
-            } else {
-                Val::ZERO
-            };
-            let color = if editing {
-                theme.search.domain.accent
-            } else {
-                LabelInk::Secondary.color(&theme)
-            };
-            outline.set_if_neq(Outline::new(width, Val::ZERO, ui_color(color)));
-        }
-    }
 }
 
 fn search_summary(controls: &SearchControls) -> String {
@@ -280,14 +235,6 @@ fn search_summary(controls: &SearchControls) -> String {
         "Search".to_owned()
     } else {
         format!("Search: {}", controls.match_count)
-    }
-}
-
-fn query_line(query: &str, editing: bool) -> String {
-    match (editing, query.is_empty()) {
-        (true, _) => query.to_owned(),
-        (false, true) => "Click to type a name".to_owned(),
-        (false, false) => query.to_owned(),
     }
 }
 
@@ -368,14 +315,5 @@ mod tests {
         let shortened = line(&controls);
         assert!(shortened.starts_with("1234 of 2000, in folder cats"));
         assert!(shortened.ends_with('…'), "{shortened}");
-    }
-
-    #[test]
-    fn a_long_query_is_not_truncated_for_scrolling_viewport() {
-        let query = "a".repeat(40) + "end";
-        assert_eq!(query_line(&query, false), query);
-        assert_eq!(query_line(&query, true), query);
-        assert_eq!(query_line("", false), "Click to type a name");
-        assert_eq!(query_line("", true), "");
     }
 }

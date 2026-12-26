@@ -14,6 +14,7 @@ use crate::hud_style::{
     EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel, HudLayoutSystems,
     HudTheme, HudToggle, LabelInk, TextRole,
 };
+use crate::kit::{switch, KeySize, SwitchSize};
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
@@ -184,24 +185,6 @@ pub(crate) fn spawn_expand_arrow(parent: &mut ChildSpawnerCommands, target: Expa
     ));
 }
 
-pub(crate) fn spawn_hud_icon(
-    parent: &mut ChildSpawnerCommands,
-    icon: HudIcon,
-    size_px: f32,
-    ink: LabelInk,
-) {
-    parent.spawn((
-        Node {
-            width: Val::Px(size_px),
-            height: Val::Px(size_px),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        ImageNode::new(icon.handle()),
-        HudInk::new(TextRole::Control, ink),
-    ));
-}
-
 pub(crate) fn spawn_cap_icon(parent: &mut ChildSpawnerCommands, icon: HudIcon, size_px: f32) {
     parent.spawn((
         Node {
@@ -236,18 +219,7 @@ pub(crate) fn spawn_hud_key(
     key: HudKey,
 ) -> Entity {
     parent
-        .spawn((
-            Button,
-            Node {
-                min_height: Val::Px(26.0),
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            action,
-            key,
-        ))
+        .spawn((Button, KeySize::Drawer.node(), action, key))
         .with_child((Text::new(label), HudKeyLabel))
         .id()
 }
@@ -283,14 +255,7 @@ pub(crate) fn spawn_hud_toggle(
         })
         .with_children(|row| {
             row.spawn((
-                Button,
-                Node {
-                    width: Val::Px(28.0),
-                    height: Val::Px(18.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                HudToggle::default(),
+                switch(SwitchSize::Drawer, HudToggle::default()),
                 action,
                 mark,
             ));

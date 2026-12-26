@@ -14,10 +14,11 @@ use spatial_theme::Rgba;
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{ui_color, HudFonts, HudKey, HudKeyLabel, HudSegmented, HudTheme, TextRole};
+use crate::kit::{segment_node, track_node, KeySize};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
     spawn_menu_key, spawn_menu_text, spawn_slider_with_head, spawn_small_key_content,
-    spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk, MenuText, MENU_KEY_HEIGHT,
+    spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk, MenuText,
 };
 use crate::scenery::{
     Background, Preset, SceneryRequest, ScenerySettings, SceneryStatus, SceneryTool, SceneryView,
@@ -707,26 +708,17 @@ fn spawn_dials(parent: &mut ChildSpawnerCommands, dials: &[Dial], cell: f32) {
 fn spawn_swatch_row(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
-            Node {
+            track_node(Node {
                 width: Val::Percent(100.0),
-                flex_shrink: 0.0,
-                padding: UiRect::all(Val::Px(3.0)),
-                column_gap: Val::Px(2.0),
                 ..default()
-            },
+            }),
             HudSegmented::default(),
         ))
         .with_children(|row| {
             for swatch in Swatch::ALL {
                 row.spawn((
                     Button,
-                    Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
-                        height: Val::Px(MENU_KEY_HEIGHT - 6.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        ..key_node()
-                    },
+                    segment_node(KeySize::Page, true),
                     HudKey::flat(),
                     button(SceneryControl::Swatch(swatch)),
                 ))

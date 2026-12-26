@@ -11,8 +11,10 @@
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
+use crate::hud_style::{chassis_drop_shadow, Chassis, TextRole};
+use crate::menu_style::{MenuInk, MenuText};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
-use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
+use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
 
 /// Enough for any name or filter; addresses get [`MAX_LONG_CHARS`].
 const MAX_CHARS: usize = 80;
@@ -527,7 +529,6 @@ pub enum RenamePromptPart {
     Text,
 }
 
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
@@ -541,12 +542,10 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                 padding: UiRect::all(Val::Px(14.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
-            BorderColor::all(Color::srgba(0.78, 0.84, 0.92, 0.60)),
-            BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.97)),
+            Chassis::panel(),
+            chassis_drop_shadow(),
             ZIndex(PROMPT_Z_INDEX),
             Interaction::default(),
             FocusPolicy::Block,
@@ -556,42 +555,20 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
         .with_children(|prompt| {
             prompt.spawn((
                 Text::new("Rename folder"),
-                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Title),
-                TextColor(Color::srgb(0.96, 0.97, 0.99)),
+                MenuText::new(TextRole::Title, MenuInk::PRIMARY),
             ));
-            prompt
-                .spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        min_height: Val::Px(30.0),
-                        padding: UiRect::horizontal(Val::Px(8.0)),
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
-                    BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
-                ))
-                .with_children(|well| {
-                    spawn_text_field_viewport(
-                        well,
-                        TextFieldBinding::Entry(TextEntryTarget::FolderName),
-                        (
-                            Text::new(""),
-                            crate::menu_style::MenuText::font_only(
-                                crate::hud_style::TextRole::Body,
-                            ),
-                            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                            RenamePromptPart::Text,
-                        ),
-                    );
-                });
+            spawn_text_field(
+                prompt,
+                TextField::new(
+                    TextFieldBinding::Entry(TextEntryTarget::FolderName),
+                    "Default name",
+                ),
+                (),
+                RenamePromptPart::Text,
+            );
             prompt.spawn((
                 Text::new("Enter to save, Esc to cancel. Empty restores the default name."),
-                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Control),
-                TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
             ));
         });
 }

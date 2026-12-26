@@ -4064,26 +4064,15 @@ mod discover_layout_tests {
                 custom_detail.is_some_and(|detail| detail.contains("{url}")),
                 "Custom crawler must surface its detail caption: {custom_detail:?}"
             );
-            let mut value_styles =
-                world.query::<(Entity, &Text, &crate::menu_style::MenuText, &ViewerUiText)>();
-            let custom_placeholder =
-                value_styles
-                    .iter(world)
-                    .find_map(|(entity, text, style, kind)| match kind {
-                        ViewerUiText::SourceFieldValue(2)
-                            if descendant_of(world, entity, drawer) =>
-                        {
-                            Some((text.0.clone(), style.ink))
-                        }
-                        _ => None,
-                    });
-            assert_eq!(
-                custom_placeholder,
-                Some((
-                    "e.g. gallery-dl -G {url}".to_owned(),
-                    Some(crate::menu_style::MenuInk::MUTED),
-                ))
-            );
+            let custom_hint = world
+                .query::<(Entity, &crate::text_field_view::TextFieldViewport)>()
+                .iter(world)
+                .find(|(entity, field)| {
+                    field.binding == crate::text_field_view::TextFieldBinding::SourceField(2)
+                        && descendant_of(world, *entity, drawer)
+                })
+                .map(|(_, field)| field.hint());
+            assert_eq!(custom_hint, Some("e.g. gallery-dl -G {url}"));
         }
         {
             let mut form = app.world_mut().resource_mut::<SourcesForm>();
@@ -6431,6 +6420,119 @@ mod discover_layout_tests {
                 rv_one::<crate::discovery_panel::review::ReviewFooterPrimaryButton>(&mut app);
             let key = app.world().get::<HudKey>(save).unwrap();
             assert_eq!((key.selected, key.disabled), (selected, !selected));
+        }
+    }
+}
+
+/// Every text box in the interface, on whatever page, says what it is for in
+/// one ink that is dimmer than typed text, in every theme.
+#[test]
+fn every_text_box_shows_its_hint_dimmer_than_typed_text_in_every_theme() {
+    use crate::hud_style::{ui_color, HudTheme};
+    use crate::plugin_surfaces::wcag_contrast_ratio;
+    use crate::text_field_view::{
+        sync_text_field_views, TextFieldBinding, TextFieldHint, TextFieldViewport,
+    };
+    use crate::{ControlPanelState, TextEntryTarget};
+    use bevy::ecs::system::RunSystemOnce;
+    use spatial_theme::{Theme, ThemeRegistry};
+
+    for preset in ThemeRegistry::IDS {
+        let theme = ThemeRegistry::get(preset).expect("a preset");
+        let mut app = layout_fixture();
+        crate::spawn_viewer_ui(&mut app.world_mut().commands());
+        app.world_mut().flush();
+        app.world_mut().insert_resource(HudTheme(theme.clone()));
+        let mut panel = ControlPanelState::default();
+        panel.apply_panel(
+            serde_json::from_value(serde_json::json!({
+                "revision": 1,
+                "widgets": [{
+                    "kind": "text", "id": "prompt", "label": "Prompt", "value": "",
+                    "placeholder": "Describe an image"
+                }]
+            }))
+            .expect("a panel with a text box"),
+            0,
+            0,
+        );
+        app.insert_resource(panel);
+        app.world_mut()
+            .run_system_once(crate::rebuild_control_widgets)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(crate::update_control_text)
+            .unwrap();
+        for _ in 0..2 {
+            app.update();
+            app.world_mut()
+                .run_system_once(sync_text_field_views)
+                .unwrap();
+        }
+
+        let world = app.world_mut();
+        let fields: Vec<(TextFieldBinding, Entity, Entity)> = world
+            .query::<(&TextFieldViewport, &Children)>()
+            .iter(world)
+            .map(|(field, children)| {
+                let hint = children
+                    .iter()
+                    .find(|child| world.get::<TextFieldHint>(*child).is_some())
+                    .expect("every box has a hint node");
+                (field.binding.clone(), field.text, hint)
+            })
+            .collect();
+        for expected in [
+            TextFieldBinding::Entry(TextEntryTarget::Search),
+            TextFieldBinding::Entry(TextEntryTarget::FolderName),
+            TextFieldBinding::Entry(TextEntryTarget::ControlsFilter),
+            TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
+            TextFieldBinding::Entry(TextEntryTarget::SessionCommand),
+            TextFieldBinding::Entry(TextEntryTarget::DiscoveryQuery),
+            TextFieldBinding::Entry(TextEntryTarget::TargetPole(0)),
+            TextFieldBinding::SourceField(0),
+            TextFieldBinding::PluginField(0),
+            TextFieldBinding::ControlPanel("prompt".into()),
+        ] {
+            assert!(
+                fields.iter().any(|(binding, ..)| *binding == expected),
+                "{preset}: no box for {expected:?}"
+            );
+        }
+        let contrast = |theme: &Theme, ink| wcag_contrast_ratio(ink, theme.surface.sunken.bottom);
+        assert!(
+            contrast(&theme, theme.ink.muted) < 0.7 * contrast(&theme, theme.ink.primary),
+            "{preset}: hints read as bright as typed text"
+        );
+        for (binding, text, hint) in fields {
+            let color = |entity| world.get::<TextColor>(entity).expect("styled").0;
+            assert_eq!(
+                color(hint),
+                ui_color(theme.ink.muted),
+                "{preset}: {binding:?}"
+            );
+            assert_eq!(
+                color(text),
+                ui_color(theme.ink.primary),
+                "{preset}: {binding:?}"
+            );
+            assert_eq!(
+                world.get::<Text>(text).unwrap().0,
+                "",
+                "{preset}: {binding:?} types its hint into the value"
+            );
+            let from_schema = matches!(
+                binding,
+                TextFieldBinding::SourceField(_) | TextFieldBinding::PluginField(_)
+            );
+            if !from_schema {
+                assert_eq!(
+                    world.get::<Node>(hint).unwrap().display,
+                    Display::Flex,
+                    "{preset}: {binding:?} says nothing while empty"
+                );
+                assert!(!world.get::<Text>(hint).unwrap().0.is_empty());
+            }
         }
     }
 }

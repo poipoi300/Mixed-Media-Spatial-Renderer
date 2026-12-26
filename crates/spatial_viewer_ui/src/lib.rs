@@ -40,6 +40,7 @@ pub use hud_frame::{
 };
 pub use hud_style::FontSettings;
 mod input_bindings;
+mod kit;
 mod look_crosshair;
 #[cfg(test)]
 mod menu_layout_tests;
@@ -3313,7 +3314,8 @@ pub fn update_start_text(
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
-    mut text_query: Query<(&mut Text, Option<&mut menu_style::MenuText>, &ViewerUiText)>,
+    mut text_query: UiTextQuery,
+    mut fields: Query<&mut text_field_view::TextFieldViewport>,
 ) {
     let open = pause_menu
         .as_deref()
@@ -3330,25 +3332,17 @@ pub fn update_start_text(
     *initialized = true;
     *was_open = true;
 
-    for (mut text, mut style, text_kind) in &mut text_query {
+    text_field_view::set_field_hints(&mut fields, |binding| match binding {
+        text_field_view::TextFieldBinding::SourceField(index) => {
+            sources_panel::source_field_hint(*index, &form)
+        }
+        _ => None,
+    });
+    for (mut text, text_kind) in &mut text_query {
         if let Some(form_text) =
             sources_panel::source_form_text(*text_kind, &start_menu, &form, &text_entry)
         {
             set_text_if_neq(&mut text, form_text);
-            if let (ViewerUiText::SourceFieldValue(index), Some(menu_text)) =
-                (*text_kind, style.as_deref_mut())
-            {
-                let want_ink = Some(
-                    if sources_panel::source_field_is_placeholder(index, &form, &text_entry) {
-                        menu_style::MenuInk::MUTED
-                    } else {
-                        menu_style::MenuInk::PRIMARY
-                    },
-                );
-                if menu_text.ink != want_ink {
-                    menu_text.ink = want_ink;
-                }
-            }
             continue;
         }
         if let ViewerUiText::StartStatus = text_kind {
@@ -3403,7 +3397,6 @@ pub fn update_billboard_panels(
     added: Query<(), Added<ViewerUiPanel>>,
     mut initialized: Local<bool>,
     mut panel_query: UiPanelQuery,
-    mut meters: Query<(&ViewerUiPanel, &mut hud_style::DotMatrix)>,
 ) {
     if *initialized && !billboard_controls.is_changed() && !scores.is_changed() && added.is_empty()
     {
@@ -3449,31 +3442,27 @@ pub fn update_billboard_panels(
                     Val::Percent(billboard_controls.score_strength() * 100.0),
                 );
             }
+            ViewerUiPanel::BillboardTextureBudgetFill => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(billboard_controls.texture_budget_slider_percent()),
+                );
+            }
+            ViewerUiPanel::BillboardTileCacheFill => {
+                let percent = if billboard_controls.tile_cache_enabled {
+                    billboard_controls.tile_cache_slider_percent()
+                } else {
+                    0.0
+                };
+                set_field(&mut node, |node| &mut node.width, Val::Percent(percent));
+            }
             ViewerUiPanel::BillboardTextureSharpnessFill => {
                 set_field(
                     &mut node,
                     |node| &mut node.width,
                     Val::Percent(billboard_controls.texture_sharpness() * 100.0),
                 );
-            }
-            _ => {}
-        }
-    }
-    for (panel, mut meter) in &mut meters {
-        match panel {
-            ViewerUiPanel::BillboardTextureBudgetFill => {
-                hud_style::set_slider_fraction(
-                    &mut meter,
-                    billboard_controls.texture_budget_slider_percent() * 0.01,
-                );
-            }
-            ViewerUiPanel::BillboardTileCacheFill => {
-                let fraction = if billboard_controls.tile_cache_enabled {
-                    billboard_controls.tile_cache_slider_percent() * 0.01
-                } else {
-                    0.0
-                };
-                hud_style::set_slider_fraction(&mut meter, fraction);
             }
             _ => {}
         }
@@ -4271,48 +4260,18 @@ fn spawn_settings_font_row(parent: &mut ChildSpawnerCommands) {
         })
         .with_children(|row| {
             row.spawn((Text::new("Font"), MenuText::body(MenuInk::PRIMARY)));
-            row.spawn((
-                Button,
+            kit::spawn_dropdown_key(
+                row,
+                kit::KeySize::Row,
                 Node {
                     min_width: Val::Px(180.0),
                     max_width: Val::Px(240.0),
-                    height: Val::Px(menu_style::SMALL_KEY_HEIGHT),
-                    padding: UiRect::horizontal(Val::Px(12.0)),
-                    column_gap: Val::Px(8.0),
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    overflow: Overflow::clip(),
                     flex_shrink: 0.0,
                     ..default()
                 },
-                hud_style::HudKey::raised(),
                 ViewerUiButton::SettingsFontOpen,
-            ))
-            .with_children(|key| {
-                key.spawn(Node {
-                    flex_grow: 1.0,
-                    min_width: Val::Px(0.0),
-                    overflow: Overflow::clip(),
-                    align_items: AlignItems::Center,
-                    ..default()
-                })
-                .with_child((
-                    Text::default(),
-                    TextLayout::new_with_no_wrap(),
-                    hud_style::HudKeyLabel,
-                    ViewerUiText::SettingsFontValue,
-                ));
-                key.spawn((
-                    ImageNode::new(hud_style::HudIcon::ChevronDown.handle()),
-                    Node {
-                        width: Val::Px(12.0),
-                        height: Val::Px(12.0),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    hud_style::HudKeyLabel,
-                ));
-            });
+                ViewerUiText::SettingsFontValue,
+            );
         });
 }
 
@@ -4502,8 +4461,8 @@ pub(crate) fn spawn_hud_slider(
 }
 
 fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key, spawn_hud_text, spawn_hud_toggle};
-    use hud_style::{DotMatrix, HudInteraction, HudSegment, HudSegmented};
+    use hud_chrome::spawn_hud_toggle;
+    use hud_style::{HudSegment, HudSegmented};
 
     parent
         .spawn(pill_node(190.0, ViewerUiPanel::BillboardsPill))
@@ -4552,57 +4511,40 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiText::BillboardHoverGrowthMark,
                                 "Grow on hover",
                             );
-                            appearance.spawn(
-                                EngravedLabel::new("Facing axis").with_ink(LabelInk::Header),
-                            );
+                            appearance.spawn(kit::section_label("Facing axis"));
                             appearance
                                 .spawn((
-                                    Node {
+                                    kit::track_node(Node {
                                         align_self: AlignSelf::FlexStart,
-                                        padding: UiRect::all(Val::Px(2.0)),
                                         ..default()
-                                    },
+                                    }),
                                     HudSegmented::default(),
                                     BillboardAxisSegments,
                                 ))
                                 .with_children(|group| {
                                     for (index, axis) in BILLBOARD_AXES.into_iter().enumerate() {
-                                        let key = spawn_hud_key(
+                                        menu_style::spawn_key(
                                             group,
-                                            ViewerUiButton::SetBillboardAxis(axis),
-                                            axis.label(),
                                             HudKey::flat(),
+                                            kit::segment_node(kit::KeySize::Drawer, false),
+                                            (
+                                                ViewerUiButton::SetBillboardAxis(axis),
+                                                HudSegment(index),
+                                            ),
+                                            Text::new(axis.label()),
                                         );
-                                        group.commands().entity(key).insert(HudSegment(index));
                                     }
                                 });
                         });
                         grid.spawn(column).with_children(|detail| {
-                            detail.spawn(
-                                EngravedLabel::new("Cache and detail").with_ink(LabelInk::Header),
-                            );
-                            detail.spawn(billboard_readout()).with_children(|row| {
-                                row.spawn(EngravedLabel::new("Texture VRAM"));
-                                spawn_hud_text(
-                                    row,
-                                    ViewerUiText::BillboardTextureBudgetSummary,
-                                    TextRole::Mono,
-                                    LabelInk::Primary,
-                                );
-                            });
-                            detail.spawn((
-                                Button,
-                                Node {
-                                    height: Val::Px(22.0),
-                                    width: Val::Percent(100.0),
-                                    ..default()
-                                },
-                                RelativeCursorPosition::default(),
+                            detail.spawn(kit::section_label("Cache and detail"));
+                            spawn_hud_slider(
+                                detail,
+                                "Texture VRAM",
+                                ViewerUiText::BillboardTextureBudgetSummary,
                                 ViewerUiButton::SetTextureBudgetFromSlider,
-                                DotMatrix::slider(0.0),
-                                HudInteraction::default(),
                                 ViewerUiPanel::BillboardTextureBudgetFill,
-                            ));
+                            );
                             // The limit has a line of its own: beside the
                             // switch and its label it has no room.
                             spawn_hud_toggle(
@@ -4611,31 +4553,13 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiText::BillboardTileCacheMark,
                                 "Disk cache",
                             );
-                            detail.spawn(billboard_readout()).with_children(|row| {
-                                row.spawn(EngravedLabel::new("Limit"));
-                                spawn_hud_text(
-                                    row,
-                                    (
-                                        ViewerUiText::BillboardTileCacheSummary,
-                                        TextLayout::new_with_no_wrap(),
-                                    ),
-                                    TextRole::Mono,
-                                    LabelInk::Primary,
-                                );
-                            });
-                            detail.spawn((
-                                Button,
-                                Node {
-                                    height: Val::Px(22.0),
-                                    width: Val::Percent(100.0),
-                                    ..default()
-                                },
-                                RelativeCursorPosition::default(),
+                            spawn_hud_slider(
+                                detail,
+                                "Limit",
+                                ViewerUiText::BillboardTileCacheSummary,
                                 ViewerUiButton::SetTileCacheBudgetFromSlider,
-                                DotMatrix::slider(0.0),
-                                HudInteraction::default(),
                                 ViewerUiPanel::BillboardTileCacheFill,
-                            ));
+                            );
                         });
                         spawn_hud_slider(
                             grid,
@@ -4758,8 +4682,7 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::DebugExpanded))
                 .with_children(|expanded| {
-                    expanded
-                        .spawn(EngravedLabel::new("Catalog benchmark").with_ink(LabelInk::Header));
+                    expanded.spawn(kit::section_label("Catalog benchmark"));
                     spawn_hud_key_row(
                         expanded,
                         &[
@@ -4779,7 +4702,7 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
                         TextRole::Mono,
                         LabelInk::Secondary,
                     );
-                    expanded.spawn(EngravedLabel::new("Overlays").with_ink(LabelInk::Header));
+                    expanded.spawn(kit::section_label("Overlays"));
                     spawn_hud_toggle(
                         expanded,
                         ViewerUiButton::ToggleDistanceIndicator,
@@ -4813,7 +4736,7 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
             .with_children(spawn_cruise_readout);
             pill.spawn(expanded_panel(ViewerUiPanel::PerformanceExpanded))
                 .with_children(|expanded| {
-                    expanded.spawn(EngravedLabel::new("Performance").with_ink(LabelInk::Header));
+                    expanded.spawn(kit::section_label("Performance"));
                     spawn_hud_text(
                         expanded,
                         ViewerUiText::PerformanceDetails,
@@ -4947,7 +4870,7 @@ pub(crate) fn spawn_pill_button(
                 })
                 .with_children(|left| {
                     spawn_expand_arrow(left, arrow_target);
-                    left.spawn(EngravedLabel::new(heading).with_ink(LabelInk::Header));
+                    left.spawn(kit::section_label(heading));
                 });
                 if matches!(action, ViewerUiButton::ToggleDebugPill) {
                     row.spawn((

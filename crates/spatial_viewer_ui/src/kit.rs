@@ -1,0 +1,240 @@
+//! The controls every menu page and HUD panel is made of, one of each kind.
+//!
+//! A page says what a control is for, how it shares its row and what marks
+//! it. Height, padding, colors and font are set here, so two pages cannot
+//! draw the same control differently. Text boxes are in
+//! [`text_field_view`](crate::text_field_view), sliders and scrolling bodies
+//! in [`menu_style`](crate::menu_style), option lists in
+//! [`choice_control`](crate::choice_control).
+
+use bevy::prelude::*;
+
+use crate::hud_style::{
+    EngravedLabel, HudIcon, HudKey, HudKeyLabel, HudToggle, LabelInk, TextRole,
+};
+use crate::menu_style::{MenuInk, MenuText, MENU_KEY_HEIGHT, SMALL_KEY_HEIGHT};
+use crate::Step;
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// How big a key is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeySize {
+    /// A key on a page's own line, such as Back.
+    Page,
+    /// A key in the catalog panel, beside its other controls.
+    Control,
+    /// A key in a HUD drawer or a plugin's panel.
+    Drawer,
+    /// A key inside a row, beside a value or a name.
+    Row,
+}
+
+impl KeySize {
+    pub(crate) const fn height(self) -> f32 {
+        match self {
+            Self::Page => MENU_KEY_HEIGHT,
+            Self::Control => 28.0,
+            Self::Drawer => 26.0,
+            Self::Row => SMALL_KEY_HEIGHT,
+        }
+    }
+
+    const fn padding(self) -> f32 {
+        match self {
+            Self::Page | Self::Control => 12.0,
+            Self::Drawer | Self::Row => 10.0,
+        }
+    }
+
+    /// The node of a key as wide as its label.
+    pub(crate) fn node(self) -> Node {
+        Node {
+            min_width: Val::Px(0.0),
+            height: Val::Px(self.height()),
+            padding: UiRect::horizontal(Val::Px(self.padding())),
+            column_gap: Val::Px(6.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            overflow: Overflow::clip(),
+            flex_shrink: 0.0,
+            ..default()
+        }
+    }
+
+    /// The node of a square key holding one glyph or icon.
+    pub(crate) fn square(self) -> Node {
+        Node {
+            width: Val::Px(self.height()),
+            padding: UiRect::ZERO,
+            ..self.node()
+        }
+    }
+}
+
+/// The − and + keys that step a number.
+pub(crate) fn spawn_step_keys<M: Bundle>(
+    parent: &mut ChildSpawnerCommands,
+    marker: impl Fn(Step) -> M,
+) {
+    for (step, glyph) in [(Step::Lower, "\u{2212}"), (Step::Higher, "+")] {
+        parent
+            .spawn((
+                Button,
+                KeySize::Row.square(),
+                HudKey::raised(),
+                marker(step),
+            ))
+            .with_child((Text::new(glyph), HudKeyLabel));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switches
+// ---------------------------------------------------------------------------
+
+/// How big a switch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwitchSize {
+    /// On menu pages and in the catalog panel.
+    Page,
+    /// In HUD drawers, context menus and plugin panels.
+    Drawer,
+}
+
+/// An on/off switch. It shows `toggle`; its marker says what a press does.
+pub(crate) fn switch(size: SwitchSize, toggle: HudToggle) -> impl Bundle {
+    let size = match size {
+        SwitchSize::Page => Vec2::new(38.0, 20.0),
+        SwitchSize::Drawer => Vec2::new(28.0, 18.0),
+    };
+    (
+        Button,
+        Node {
+            width: Val::Px(size.x),
+            height: Val::Px(size.y),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        toggle,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Choices
+// ---------------------------------------------------------------------------
+
+/// The only option of a choice that must have one: plain text, since there is
+/// nothing to switch. `markers` go on the text.
+pub(crate) fn fixed_choice(markers: impl Bundle) -> impl Bundle {
+    (
+        Text::default(),
+        TextLayout::new_with_no_wrap(),
+        MenuText::body(MenuInk::PRIMARY),
+        markers,
+    )
+}
+
+/// The key that shows a choice's value and opens its list. `node` says how it
+/// shares its row; the rest is set here.
+pub(crate) fn spawn_dropdown_key(
+    parent: &mut ChildSpawnerCommands,
+    size: KeySize,
+    node: Node,
+    markers: impl Bundle,
+    value: impl Bundle,
+) -> Entity {
+    let base = size.node();
+    parent
+        .spawn((
+            Button,
+            Node {
+                height: base.height,
+                padding: UiRect::horizontal(Val::Px(12.0)),
+                column_gap: Val::Px(8.0),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..node
+            },
+            HudKey::raised(),
+            markers,
+        ))
+        .with_children(|key| {
+            key.spawn(Node {
+                flex_grow: 1.0,
+                min_width: Val::Px(0.0),
+                overflow: Overflow::clip(),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_child((
+                Text::default(),
+                TextLayout::new_with_no_wrap(),
+                HudKeyLabel,
+                value,
+            ));
+            key.spawn((
+                ImageNode::new(HudIcon::ChevronDown.handle()),
+                Node {
+                    width: Val::Px(12.0),
+                    height: Val::Px(12.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                HudKeyLabel,
+            ));
+        })
+        .id()
+}
+
+/// The node of the recessed track around a group of keys of which one is lit.
+/// `node` says how the track shares its row.
+pub(crate) fn track_node(node: Node) -> Node {
+    Node {
+        padding: UiRect::all(Val::Px(3.0)),
+        column_gap: Val::Px(2.0),
+        align_items: AlignItems::Center,
+        flex_shrink: 0.0,
+        ..node
+    }
+}
+
+/// The node of one key in such a track, which is as tall as keys of `size`
+/// beside it. Equal keys share the track's width; others fit their labels.
+pub(crate) fn segment_node(size: KeySize, equal: bool) -> Node {
+    let node = Node {
+        height: Val::Px(size.height() - 4.0),
+        ..size.node()
+    };
+    if equal {
+        Node {
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            flex_basis: Val::Px(0.0),
+            padding: UiRect::horizontal(Val::Px(8.0)),
+            ..node
+        }
+    } else {
+        node
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// The engraved name over a group of controls.
+pub(crate) fn section_label(text: impl Into<String>) -> EngravedLabel {
+    EngravedLabel::new(text).with_ink(LabelInk::Header)
+}
+
+/// What a list says while it has nothing to show.
+pub(crate) fn empty_note(text: impl Into<String>) -> impl Bundle {
+    (
+        Text::new(text),
+        MenuText::new(TextRole::Body, MenuInk::MUTED),
+    )
+}
