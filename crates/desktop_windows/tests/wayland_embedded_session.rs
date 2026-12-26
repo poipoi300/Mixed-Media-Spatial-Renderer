@@ -340,7 +340,7 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .resize_limits()
             .filter(|l| l.min == [220, 120] && l.max == [600, 400])
     });
-    capture.request_resize([999, 10], true).unwrap();
+    assert_eq!(capture.request_resize([999, 10], true).unwrap(), [600, 120]);
     wait_for(&mut client, |state| {
         (state.size == Some((600, 120, true))).then_some(())
     });
@@ -359,13 +359,35 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
     assert_eq!(rounded.configured_size, Some([503, 241]));
     assert_pixel(&rounded, 100, 70, GREEN);
     assert_pixel(&rounded, 495, 239, BOTTOM_BLUE);
+    client.draw_split(&win, 530, 275, TOP_RED, BOTTOM_BLUE);
+    wait_for(&mut client, |_| {
+        capture
+            .take_frame()
+            .filter(|f| (f.width, f.height) == (530, 275))
+    });
+    client.state.size = None;
+    capture.request_resize([503, 241], false).unwrap();
+    wait_for(&mut client, |state| {
+        (state.size == Some((503, 241, false))).then_some(())
+    });
+    capture.request_resize([496, 240], true).unwrap();
+    wait_for(&mut client, |state| {
+        (state.size == Some((496, 240, true))).then_some(())
+    });
     win.toplevel.set_min_size(496, 240);
     win.toplevel.set_max_size(496, 240);
     win.surface.commit();
     wait_for(&mut client, |_| {
         capture.resize_limits().is_none().then_some(())
     });
-    assert!(capture.request_resize([500, 300], false).is_err());
+    assert!(capture.request_resize([500, 300], true).is_err());
+    assert_eq!(
+        capture.request_resize([500, 300], false).unwrap(),
+        [496, 240]
+    );
+    wait_for(&mut client, |state| {
+        (state.size == Some((496, 240, false))).then_some(())
+    });
     client.close_popup(child_popup);
     client.close_popup(popup);
 

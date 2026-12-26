@@ -327,9 +327,9 @@ pub(super) fn restore_window_arrangement(
                 match window.capture.request_resize(placed.size.to_array(), false) {
                     // Redo may arrive before this restore has drawn. Compare
                     // it against the request in flight, not the stale image.
-                    Ok(()) => {
+                    Ok(size) => {
                         window.pending = Some(super::PendingResize {
-                            size: placed.size,
+                            size: UVec2::from_array(size),
                             edge: None,
                         })
                     }

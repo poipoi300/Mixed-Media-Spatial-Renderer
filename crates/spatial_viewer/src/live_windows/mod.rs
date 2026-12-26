@@ -297,9 +297,9 @@ fn resize_live_windows(
             .capture
             .request_resize(request.size.to_array(), request.dragging)
         {
-            Ok(()) => {
+            Ok(size) => {
                 window.pending = Some(PendingResize {
-                    size: request.size,
+                    size: UVec2::from_array(size),
                     edge: Some(request.edge),
                 })
             }

@@ -800,7 +800,13 @@ impl CompositorStateData {
                         state.states.unset(xdg_toplevel::State::Resizing);
                     }
                 });
-                toplevel.send_pending_configure();
+                if dragging {
+                    toplevel.send_pending_configure();
+                } else {
+                    // A client can change size independently between two
+                    // equal requests. Undo must still reach it.
+                    toplevel.send_configure();
+                }
             }
             CompositorCommand::FocusWindow(id) => {
                 let valid = id.filter(|id| self.window_by_id(*id).is_some());

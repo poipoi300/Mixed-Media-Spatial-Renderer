@@ -97,12 +97,19 @@ impl WindowCapture {
     }
 
     /// Ask the application to relayout. Send a final request with `dragging`
-    /// false on release. Only a delivered frame establishes the new size.
-    pub fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+    /// false on release. Returns the clamped request. Only a delivered
+    /// frame establishes the size the application actually drew.
+    pub fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<[u32; 2], Error> {
+        // A client can become fixed during a drag. It must still get the
+        // final configure that takes it out of the resizing state.
         let limits = self
+            .session
             .resize_limits()
+            .filter(|limits| !dragging || limits.min != limits.max)
             .ok_or(Error::UnsupportedFeature("resizing this window"))?;
-        self.session.request_resize(limits.clamp(size), dragging)
+        let requested = limits.clamp(size);
+        self.session.request_resize(requested, dragging)?;
+        Ok(requested)
     }
 
     /// Changes how many frames are kept, e.g. full rate while the user works
