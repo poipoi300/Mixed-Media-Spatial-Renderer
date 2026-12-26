@@ -55,6 +55,7 @@ pub(crate) struct WindowFrame {
 }
 
 #[derive(Component)]
+#[require(Transform, Visibility)]
 pub(crate) enum FramePart {
     Content,
     Bar,
