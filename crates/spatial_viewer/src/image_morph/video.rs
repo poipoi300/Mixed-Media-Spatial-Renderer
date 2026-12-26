@@ -306,6 +306,10 @@ impl Playback {
         }
     }
 
+    pub(crate) fn playing(&self) -> bool {
+        self.controls.clock_advancing(CHANNEL)
+    }
+
     fn seek(&mut self, time: f32, generation: u64) -> Result<(), &'static str> {
         self.frames = self.clip.decode(time)?;
         self.generation = generation;

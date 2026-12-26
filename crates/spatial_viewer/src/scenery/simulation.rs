@@ -720,6 +720,7 @@ impl Display<'_, '_> {
 }
 
 pub(super) fn simulate(
+    mut commands: Commands,
     mut simulation: ResMut<Simulation>,
     mut surface: ResMut<Surface>,
     mut display: Display,
@@ -827,6 +828,8 @@ pub(super) fn simulate(
         );
         sim.sync_contained_maps();
 
+        // A held swell still allows ripples to spread and fade.
+        let mut moving = settings.water && surface.waves.rings.iter().any(|ring| ring.w != 0.);
         for (slot, body) in sim.bodies.iter().enumerate() {
             if let BodyTarget::Image(id) = sim.targets[slot] {
                 let moved = rebuilt
@@ -835,6 +838,7 @@ pub(super) fn simulate(
                         .get(&id)
                         .is_none_or(|&prev| prev.distance_squared(body.position) > 1e-10);
                 if moved {
+                    moving = true;
                     display.place(id, body.position, true, &camera);
                     sim.last_placed.insert(id, body.position);
                 }
@@ -847,9 +851,13 @@ pub(super) fn simulate(
                     .get(&id)
                     .is_none_or(|&prev| prev.distance_squared(pos) > 1e-10);
             if moved {
+                moving = true;
                 display.place(id, pos, true, &camera);
                 sim.last_placed.insert(id, pos);
             }
+        }
+        if moving {
+            commands.trigger(crate::frame_pacing::Draw);
         }
     }
     let description = if !enabled {
@@ -1064,6 +1072,52 @@ mod tests {
             world.resource::<ExplorerScene>().image_points[0].position,
             anchor
         );
+    }
+
+    #[test]
+    fn pacing_follows_body_motion_and_the_last_ripple() {
+        use bevy::winit::{UpdateMode, WinitSettings};
+
+        let mut app = floating_scene(Vec3::Y * 6.);
+        app.add_plugins(crate::frame_pacing::schedule_frames);
+        {
+            let mut settings = app.world_mut().resource_mut::<ScenerySettings>();
+            settings.gravity = 0.;
+            settings.water = false;
+            settings.waves = 0.;
+        }
+        let step = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+            app.world().resource::<WinitSettings>().focused_mode
+        };
+        for _ in 0..20 {
+            step(&mut app);
+        }
+        let resting = step(&mut app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        app.world_mut().write_message(SceneryRequest::Tool(Toss));
+        assert_eq!(step(&mut app), UpdateMode::Continuous);
+        {
+            let mut settings = app.world_mut().resource_mut::<ScenerySettings>();
+            settings.physics = false;
+            settings.water = true;
+        }
+        for _ in 0..20 {
+            step(&mut app);
+        }
+        assert_eq!(step(&mut app), resting);
+        app.world_mut()
+            .resource_mut::<Surface>()
+            .waves
+            .ripple(Vec2::ZERO, 0.3);
+        assert_eq!(step(&mut app), UpdateMode::Continuous);
+        for _ in 0..100 {
+            step(&mut app);
+        }
+        assert_eq!(step(&mut app), resting);
     }
 
     #[test]

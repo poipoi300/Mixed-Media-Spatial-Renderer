@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::pacing::FramePacer;
@@ -140,6 +140,12 @@ impl WindowCapture {
         }
     }
 
+    /// Wake a sleeping consumer when the mailbox goes from empty to ready,
+    /// or capture ends. Install once, before the first call to `take_frame`.
+    pub fn on_frame(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.mailbox.wake.set(Box::new(wake));
+    }
+
     /// The newest frame delivered since the last call, if any.
     pub fn take_frame(&self) -> Option<CapturedFrame> {
         self.mailbox.lock().latest.take()
@@ -167,6 +173,7 @@ pub enum CaptureEnd {
 /// Hand-off point between a platform capture thread and the consumer.
 pub(crate) struct FrameMailbox {
     state: Mutex<MailboxState>,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct MailboxState {
@@ -179,6 +186,7 @@ struct MailboxState {
 impl FrameMailbox {
     pub(crate) fn new(pacing: FramePacing) -> Self {
         Self {
+            wake: OnceLock::new(),
             state: Mutex::new(MailboxState {
                 latest: None,
                 next_sequence: 0,
@@ -223,6 +231,7 @@ impl FrameMailbox {
         let mut state = self.lock();
         let sequence = state.next_sequence;
         state.next_sequence += 1;
+        let empty = state.latest.is_none();
         state.latest = Some(CapturedFrame {
             width,
             height,
@@ -230,16 +239,44 @@ impl FrameMailbox {
             sequence,
             configured_size,
         });
+        drop(state);
+        if empty {
+            self.notify();
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
     }
 
     pub(crate) fn end(&self, end: CaptureEnd) {
         self.lock().end.get_or_insert(end);
+        self.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_once_per_unread_batch_and_on_close() {
+        let mailbox = FrameMailbox::new(FramePacing::Native);
+        let (send, recv) = std::sync::mpsc::channel();
+        assert!(mailbox
+            .wake
+            .set(Box::new(move || send.send(()).unwrap()))
+            .is_ok());
+        mailbox.deliver(1, 1, vec![0; 4]);
+        mailbox.deliver(1, 1, vec![0; 4]);
+        assert_eq!(recv.try_iter().count(), 1);
+        mailbox.lock().latest.take();
+        mailbox.deliver(1, 1, vec![0; 4]);
+        mailbox.end(CaptureEnd::WindowClosed);
+        assert_eq!(recv.try_iter().count(), 2);
+    }
 
     #[test]
     fn take_returns_only_the_newest_frame_once() {

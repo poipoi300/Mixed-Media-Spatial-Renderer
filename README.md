@@ -611,6 +611,13 @@ The [performance harness](tests/performance) compares synthetic catalogs
 against a baseline. The [SDK conformance suite](sdk/conformance) exercises
 the plugin protocol across languages.
 
+A still viewer updates at a quarter of the current monitor's refresh rate
+(at least 30 Hz, or 60 Hz if unknown). Input wakes it immediately. When adding
+animation, call `commands.trigger(crate::frame_pacing::Draw)` each update through
+the final easing step. The [frame scheduler](crates/spatial_viewer/src/frame_pacing.rs)
+keeps drawing at full speed for at least 300 ms and 16 more frames. Keep checks
+independent of catalog size. Signal from the system already doing the work.
+
 For live Rust development, see [the Recast workflow](AGENTS.md#live-rust-development).
 Only the viewer binary reloads live. Linked crates, the host and plugins
 need separate rebuilds.

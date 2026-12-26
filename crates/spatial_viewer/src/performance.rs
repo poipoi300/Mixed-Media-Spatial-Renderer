@@ -277,7 +277,7 @@ fn load_config(path: &Path) -> Result<HarnessConfig, String> {
 }
 
 #[derive(Resource)]
-struct PerformanceHarness {
+pub(crate) struct PerformanceHarness {
     config: HarnessConfig,
     output: BufWriter<File>,
     started: Instant,

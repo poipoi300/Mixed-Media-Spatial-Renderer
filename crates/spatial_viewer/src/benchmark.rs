@@ -1005,6 +1005,10 @@ struct WorstFrame {
 }
 
 impl BenchmarkRun {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
     fn start(&mut self, duration: Duration, immediate: bool) {
         self.active = Some(ActiveRun {
             started: Instant::now(),

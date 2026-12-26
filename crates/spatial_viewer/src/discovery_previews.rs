@@ -2214,6 +2214,7 @@ fn commit_ready_original(
 }
 
 fn poll_preview_loader(
+    mut commands: Commands,
     mut loader: ResMut<DiscoveryPreviewLoader>,
     mut bank: ResMut<PreviewTextureBank>,
     mut images: ResMut<Assets<Image>>,
@@ -2553,6 +2554,15 @@ fn poll_preview_loader(
         if pumped_originals && !loader.pending_originals.is_empty() {
             loader.pump_original_queue(&scene.client, &sid, &mut bank, panel.as_deref(), wake);
         }
+    }
+    if pumped_thumbs
+        || pumped_originals
+        || !loader.in_flight_thumbs.is_empty()
+        || !loader.in_flight_originals.is_empty()
+        || !loader.staging_thumbs.is_empty()
+        || !loader.staging_originals.is_empty()
+    {
+        commands.trigger(crate::frame_pacing::Draw);
     }
 }
 
@@ -3600,6 +3610,49 @@ mod tests {
             bank.original_status.get("dig-swap"),
             Some(&OriginalLoadStatus::Ready)
         );
+    }
+
+    #[test]
+    fn frame_pacing_tracks_in_flight_and_staged_previews() {
+        use crate::test_fixtures::advance_frames;
+        use bevy::winit::{UpdateMode, WinitSettings};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins(crate::frame_pacing::schedule_frames)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                25,
+            )))
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<PreviewTextureBank>()
+            .add_systems(Update, poll_preview_loader);
+        let mode = |app: &App| app.world().resource::<WinitSettings>().focused_mode;
+        advance_frames(&mut app, 18);
+        let resting = mode(&app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        app.world_mut()
+            .resource_mut::<DiscoveryPreviewLoader>()
+            .in_flight_thumbs
+            .insert(("tile".into(), 64));
+        app.update();
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        {
+            let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+            loader.in_flight_thumbs.clear();
+            loader.staging_originals.push(StagedOriginalUpload {
+                digest: "tile".into(),
+                handle: Handle::default(),
+                size: UVec2::ONE,
+                surface_bytes: 4,
+            });
+        }
+        advance_frames(&mut app, 18);
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        app.world_mut()
+            .resource_mut::<DiscoveryPreviewLoader>()
+            .staging_originals
+            .clear();
+        advance_frames(&mut app, 18);
+        assert_eq!(mode(&app), resting);
     }
 
     #[test]

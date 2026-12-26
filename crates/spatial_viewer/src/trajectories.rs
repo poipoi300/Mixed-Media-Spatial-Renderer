@@ -15,7 +15,7 @@ pub(crate) struct TrajectoryPaths {
     paths: Vec<TrajectoryPath>,
     revision: u64,
     current: Option<usize>,
-    playing: bool,
+    pub(crate) playing: bool,
 }
 
 impl TrajectoryPaths {

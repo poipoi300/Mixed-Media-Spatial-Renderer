@@ -1172,6 +1172,9 @@ fn apply_module_frame_output(
 
     // 1. Apply Surface B pixel updates BEFORE UI/3D so newly created/resized
     //    handles are immediately resolved by `PixelCanvas` and 3D `Quad`.
+    if !output.surfaces.is_empty() {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     for update in output.surfaces {
         apply_surface_update(
             &module_key_str,
@@ -1190,6 +1193,7 @@ fn apply_module_frame_output(
             .last_ui_revision
             .is_none_or(|prev| ui_snapshot.revision > prev)
         {
+            commands.trigger(crate::frame_pacing::Draw);
             rec.last_ui_revision = Some(ui_snapshot.revision);
             runtime
                 .monotonic_revisions
@@ -1216,6 +1220,7 @@ fn apply_module_frame_output(
             .last_scene_3d_revision
             .is_none_or(|prev| scene_snapshot.revision > prev)
         {
+            commands.trigger(crate::frame_pacing::Draw);
             rec.last_scene_3d_revision = Some(scene_snapshot.revision);
             runtime
                 .monotonic_revisions
@@ -2305,6 +2310,40 @@ mod tests {
             app.update();
             assert_eq!(app.world().resource::<Lighting>().shadow_maps, shadows);
         }
+    }
+
+    #[test]
+    fn minimap_output_wakes_a_parked_viewer() {
+        use crate::test_fixtures::advance_frames;
+        use bevy::{
+            time::TimeUpdateStrategy,
+            winit::{UpdateMode, WinitSettings},
+        };
+
+        let mut app = build_headless_viewer_plugins_app();
+        app.add_plugins(crate::frame_pacing::schedule_frames)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(25),
+            ));
+        let mode = |app: &App| app.world().resource::<WinitSettings>().focused_mode;
+        advance_frames(&mut app, 18);
+        let resting = mode(&app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        let wasm = bundled_wasm_bytes("../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
+        let (key, status) = app
+            .world_mut()
+            .resource_mut::<ViewerPluginsRuntime>()
+            .load_module_sync(minimap_descriptor(), wasm);
+        assert!(status.is_running());
+        app.update();
+        assert_eq!(mode(&app), UpdateMode::Continuous);
+        advance_frames(&mut app, 18);
+        assert!(app
+            .world()
+            .resource::<ViewerPluginsRuntime>()
+            .module_status(&key)
+            .is_some_and(ModuleStatus::is_running));
+        assert_eq!(mode(&app), resting);
     }
 
     #[test]

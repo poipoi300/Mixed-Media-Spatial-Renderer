@@ -24,7 +24,7 @@ use std::{
 
 use bevy::{ecs::system::SystemParam, prelude::*, window::PrimaryWindow};
 use spatial_api::PointStatus;
-use spatial_viewer_ui::{PauseMenuState, PauseScreen, StartMenuState};
+use spatial_viewer_ui::{PauseMenuState, StartMenuState};
 
 use crate::{
     background_work::{spawn_background, CancelToken, CompletedWork},
@@ -35,8 +35,8 @@ use crate::{
     base_tile_loader::{video_still_seconds, BaseTileLoader},
     folders::BillboardHover,
     image_loading::{
-        camera_focal_length_px, scheduling_view, BillboardPoint, BillboardWorldSize,
-        FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
+        billboard_work_paused, camera_focal_length_px, scheduling_view, BillboardPoint,
+        BillboardWorldSize, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
     },
     manual_spacing::ImagePointIndex,
     media_decode::{
@@ -606,12 +606,6 @@ pub(crate) fn eligible_for_mid_tile(point: &BillboardPoint) -> bool {
     true
 }
 
-fn work_paused(menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
-    menu.paused
-        && !(menu.screen == PauseScreen::CatalogOptions
-            && catalog.is_some_and(|catalog| catalog.loading))
-}
-
 fn decode_single_mid_tile(
     meta: &MidPendingMeta,
     use_bc7: bool,
@@ -687,6 +681,7 @@ pub(crate) struct MidReceiveSceneContext<'w, 's> {
 /// per-frame GPU upload byte budget, exact arrival victim revalidation, and
 /// atlas pipeline readiness before hiding [`PointCloud`].
 pub(crate) fn receive_mid_tiles(
+    mut commands: Commands,
     mut loader: ResMut<MidTileLoader>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
     mut atlas: ResMut<BaseBillboardAtlas>,
@@ -715,7 +710,7 @@ pub(crate) fn receive_mid_tiles(
         }
         return;
     }
-    if work_paused(&pause_menu, catalog.as_deref()) {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         return;
     }
 
@@ -1100,6 +1095,9 @@ pub(crate) fn receive_mid_tiles(
 
     if loader.staged_tiles.is_empty() {
         atlas.clear_mid_growth_wait();
+    }
+    if uploaded_bytes != 0 {
+        commands.trigger(crate::frame_pacing::Draw);
     }
     loader.last_upload_count = uploaded;
     loader.last_upload_bytes = uploaded_bytes;

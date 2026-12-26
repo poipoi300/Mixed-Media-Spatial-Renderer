@@ -1912,6 +1912,12 @@ pub struct ControlInput<'w> {
 }
 
 impl ControlInput<'_> {
+    /// Physical activity keeps rendering responsive even while typing or
+    /// rebinding. A toggled action alone does not mean a key is still down.
+    pub fn any_input_held(&self) -> bool {
+        self.keys.get_pressed().next().is_some() || self.mouse.get_pressed().next().is_some()
+    }
+
     fn modal_open(&self) -> bool {
         modal_open(self.ui_capture.as_deref())
     }

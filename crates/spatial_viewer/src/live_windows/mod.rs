@@ -327,6 +327,7 @@ fn show_live_window_frames(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    proxy: Option<Res<bevy::winit::EventLoopProxyWrapper>>,
     mut windows: Query<(
         Entity,
         &mut LiveWindow,
@@ -346,7 +347,16 @@ fn show_live_window_frames(
         }
     }
     for (entity, mut window, mut chrome, mut placeable, mut pose) in &mut windows {
+        if window.is_added() {
+            if let Some(proxy) = proxy.as_deref() {
+                let proxy = Some((**proxy).clone());
+                window
+                    .capture
+                    .on_frame(move || crate::frame_pacing::wake(&proxy));
+            }
+        }
         if let Some(end) = window.capture.ended() {
+            commands.trigger(crate::frame_pacing::Draw);
             info!("live window {:?} ended: {end:?}", window.title);
             remove_window(entity, &mut commands, &mut screens, &mut keyboard);
             arrangement.adopt_window(window.id);
@@ -385,6 +395,7 @@ fn show_live_window_frames(
         let Some(frame) = frame else {
             continue;
         };
+        commands.trigger(crate::frame_pacing::Draw);
         // A fresh image per frame, as video frames do: the GPU copy of the
         // last one is dropped when this one is extracted.
         let image = images.add(Image::new(

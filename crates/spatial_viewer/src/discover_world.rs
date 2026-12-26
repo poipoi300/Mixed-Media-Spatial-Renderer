@@ -282,7 +282,7 @@ struct DiscoverWorldCard {
 
 /// In-progress Minimize animation for one world card.
 #[derive(Component)]
-struct DiscoverCardMinimize {
+pub(crate) struct DiscoverCardMinimize {
     elapsed: f32,
     start: Transform,
     /// Target slot pose in the gallery root's local frame so moving the gallery

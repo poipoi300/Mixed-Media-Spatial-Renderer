@@ -308,12 +308,13 @@ impl FrameUploadBudget {
 /// Runs before anything uploads, so every tier and the renderer's own limit
 /// share one allowance.
 pub fn pace_gpu_uploads(
+    pacing: Option<Res<crate::frame_pacing::Pacing>>,
     time: Res<Time<Real>>,
     loading: Res<ImageLoadingState>,
     mut budget: ResMut<FrameUploadBudget>,
 ) {
-    // A yielded GPU waits between frames on purpose. Those are not slow frames.
-    if !loading.uploads_paused() {
+    // Skip the previous frame's intentional wait, including on the wake frame.
+    if !loading.uploads_paused() && !pacing.is_some_and(|p| p.resting) {
         budget.pace(time.delta());
     }
 }
@@ -2123,6 +2124,10 @@ impl ImageLoadingState {
             .collect()
     }
 
+    pub(crate) fn has_work_in_progress(&self) -> bool {
+        !self.in_flight.is_empty() || !self.completed.is_empty() || !self.pending_ready.is_empty()
+    }
+
     /// Poster decodes currently running, counted against the decode budget.
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
@@ -2912,7 +2917,10 @@ pub(crate) fn enforce_billboard_atlas_budget(
     }
 }
 
-fn billboard_work_paused(pause_menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
+pub(crate) fn billboard_work_paused(
+    pause_menu: &PauseMenuState,
+    catalog: Option<&StartMenuState>,
+) -> bool {
     pause_menu.paused
         && !(pause_menu.screen == PauseScreen::CatalogOptions
             && catalog.is_some_and(|catalog| catalog.loading))
@@ -4642,6 +4650,9 @@ pub fn receive_image_loads(
         }
     }
 
+    if uploaded_bytes != 0 {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     state.last_upload_count = uploaded_textures;
     state.last_upload_bytes = uploaded_bytes;
 

@@ -2750,6 +2750,7 @@ pub(crate) fn sync_folder_shells(
 /// a shell shows only while it is accented (selected, or a drop target);
 /// it springs all the same, so it shows in place when it is.
 pub(crate) fn animate_folder_shells(
+    mut commands: Commands,
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
     hover: Res<BillboardHover>,
@@ -2771,6 +2772,7 @@ pub(crate) fn animate_folder_shells(
     let animates = animations.plays(Animation::FolderCubes);
     let grows_gradually = animations.plays(Animation::HoverGrowth);
     let settle_distance = scene.billboard_world_size * 1e-3;
+    let mut moving = false;
     for (mut transform, mut shell, mut material, mut visibility) in &mut shells {
         let Some(folder) = scene.folders.get(&shell.key) else {
             continue;
@@ -2807,6 +2809,7 @@ pub(crate) fn animate_folder_shells(
         if at_rest {
             continue;
         }
+        moving = true;
         let ((position, velocity), (size, size_velocity)) = if let Some(pos) = sim_center {
             let size_step = if animates {
                 SHELL_SPRING.advance(shell.size, shell.size_velocity, folder.size, seconds)
@@ -2872,6 +2875,9 @@ pub(crate) fn animate_folder_shells(
             material.0 = assets.material(level, folder.open, accent);
         }
     }
+    if moving {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
 }
 
 /// Placeholders held back while an opening folder's cube grows around
@@ -2879,7 +2885,7 @@ pub(crate) fn animate_folder_shells(
 /// with every layout, so the ones still waiting are held back again then.
 #[derive(Resource, Default)]
 pub(crate) struct WithheldPlaceholders {
-    waiting: HashMap<usize, f32>,
+    pub(crate) waiting: HashMap<usize, f32>,
 }
 
 /// Holds back the placeholders of the images each newly opened folder
