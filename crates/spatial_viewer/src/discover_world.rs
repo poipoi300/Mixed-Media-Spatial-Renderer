@@ -155,7 +155,6 @@ impl Plugin for DiscoverWorldPlugin {
             .add_systems(
                 Update,
                 (
-                    resize_gallery,
                     sync_discover_ui_surface,
                     sync_gallery_billboard,
                     cancel_minimize_on_lift,
@@ -169,7 +168,8 @@ impl Plugin for DiscoverWorldPlugin {
                 )
                     .chain()
                     .after(ContextMenuSystems::Render)
-                    .after(handle_selection_and_drag),
+                    .after(handle_selection_and_drag)
+                    .after(resize_gallery),
             )
             .add_systems(
                 PostUpdate,

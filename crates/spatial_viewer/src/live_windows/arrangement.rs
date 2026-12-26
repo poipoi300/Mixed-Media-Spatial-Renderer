@@ -42,6 +42,10 @@ pub(crate) struct Stand {
     edge: IVec2,
 }
 
+fn same_place(a: &Transform, b: &Transform) -> bool {
+    a.translation.abs_diff_eq(b.translation, 1e-4) && a.rotation.abs_diff_eq(b.rotation, 1e-4)
+}
+
 impl Stand {
     pub(super) fn here(point: Transform) -> Self {
         Self {
@@ -151,12 +155,14 @@ pub(crate) enum Place {
     Docked(Vec<Client>),
 }
 
-/// What an application was asked for, until it takes a size by itself.
+/// What an application was asked for, until it answers or takes a size by
+/// itself.
+#[derive(Default)]
 pub(super) struct Asked {
-    last: UVec2,
-    /// The final request whose answer is still out.
-    out: Option<u64>,
-    dragging: bool,
+    /// The last one is what the user wants. Those before it may still arrive.
+    sizes: Vec<UVec2>,
+    /// The number of the last one, `None` while the edge is held.
+    request: Option<u64>,
 }
 
 /// Numbers the final requests, for all windows and their later captures.
@@ -180,46 +186,58 @@ impl LiveWindow {
     }
 
     fn waits(&self) -> bool {
-        self.asked.as_ref().is_some_and(|asked| asked.out.is_some())
+        self.wished_size() != self.frame_size
     }
 
-    /// The size asked for while the answer is out, else the one shown.
+    /// The size asked for while its answer is out, else the one shown.
     pub(super) fn wished_size(&self) -> UVec2 {
-        let asked = self.asked.as_ref().filter(|asked| asked.out.is_some());
-        asked.map_or(self.frame_size, |asked| asked.last)
+        self.asked.sizes.last().copied().unwrap_or(self.frame_size)
     }
 
     pub(super) fn ask(&mut self, size: UVec2, dragging: bool) -> Result<(), Error> {
         let request = (!dragging).then(|| REQUESTS.fetch_add(1, Ordering::Relaxed));
-        let size = UVec2::from_array(self.capture.request_resize(size.to_array(), request)?);
-        let before = self.asked.take();
-        let out = before.as_ref().and_then(|asked| asked.out);
-        // Other sizes may still come from the way here.
-        let passed = before.is_some_and(|asked| asked.dragging && asked.last != size);
-        let settled = out.is_none() && !passed && size == self.frame_size;
-        self.asked = Some(Asked {
-            last: size,
-            out: request.filter(|_| !settled).or(out),
-            dragging,
-        });
+        let size = self
+            .capture
+            .request_resize(size.to_array(), request)
+            // Nothing more will be asked, so what it shows is what it has.
+            .inspect_err(|_| self.asked.sizes.clear())?;
+        let size = UVec2::from_array(size);
+        if self.asked.sizes.last() != Some(&size) {
+            self.asked.sizes.push(size);
+        }
+        self.asked.request = request;
         Ok(())
     }
 
     /// Takes the size of a new frame. The built-in session tells which request
-    /// a frame answers. Elsewhere a size that comes no nearer to the one asked
-    /// for is the application's own.
+    /// a frame answers, and only the answer to the last one settles it.
+    ///
+    /// Elsewhere only sizes are seen. Requests are answered in order, and some
+    /// not at all, so a frame of one of these sizes, or on the way to it, is
+    /// about the first request it fits. In doubt the user's wish stays. Any
+    /// other size is the application's own.
     pub(super) fn take_size(&mut self, size: UVec2, answers: Option<u64>) {
         let before = std::mem::replace(&mut self.frame_size, size);
-        let Some(asked) = &mut self.asked else {
+        let Asked { sizes, request } = &mut self.asked;
+        if let Some(answered) = answers {
+            if request.is_some_and(|last| answered >= last) {
+                sizes.clear();
+            }
             return;
-        };
-        let away = |from: UVec2| from.as_ivec2().distance_squared(asked.last.as_ivec2());
-        let nearer = away(size) < away(before);
-        match asked.out {
-            Some(out) if answers.map_or(size == asked.last, |last| last >= out) => asked.out = None,
-            Some(_) if answers.is_some() || nearer => {}
-            _ if size != before => self.asked = None,
-            _ => {}
+        }
+        if size == before {
+            return;
+        }
+        let away = |from: UVec2, to: &UVec2| from.as_ivec2().distance_squared(to.as_ivec2());
+        let reached = sizes.iter().position(|asked| *asked == size);
+        let nearer = |asked: &UVec2| away(size, asked) < away(before, asked);
+        match reached.or_else(|| sizes.iter().position(nearer)) {
+            Some(at) => {
+                let answered = reached.is_some() && at + 1 < sizes.len();
+                sizes.drain(..at + usize::from(answered));
+            }
+            None if request.is_some() => sizes.clear(),
+            None => {}
         }
     }
 }
@@ -335,8 +353,8 @@ fn take_moves(
 fn record_moves(
     mut press: ResMut<Press>,
     selection: Res<SelectionState>,
-    windows: Query<&LiveWindow>,
-    row: Res<LiveRow>,
+    mut windows: Query<&mut LiveWindow>,
+    mut row: ResMut<LiveRow>,
     gallery: Query<(Entity, &Transform), With<DiscoverGalleryBillboard>>,
     pause: Res<PauseMenuState>,
     mut history: ResMut<ArrangementHistory>,
@@ -348,17 +366,40 @@ fn record_moves(
         return;
     }
     let lifted = std::mem::take(&mut press.lifted);
-    if row.screen.is_some_and(|screen| lifted.contains(&screen)) {
+    // What is back where it was still stands as wished before the press, by
+    // the same edge.
+    let here = |(held, _)| row.order.contains(&held);
+    if press.row != row.stand && press.row.held.is_none_or(here) {
+        let now = std::mem::replace(&mut row.stand, press.row.clone());
+        let size_of = |client| {
+            let mut windows = windows.iter();
+            Some(windows.find(|w| w.client() == client)?.frame_size)
+        };
+        if !same_place(&row.poses(size_of).0, &now.pose) {
+            row.stand = now;
+        }
+    }
+    let row_lifted = row.screen.is_some_and(|screen| lifted.contains(&screen));
+    if row_lifted && press.row != row.stand {
         history.selected(WindowEdit::Row {
             stands: [press.row.clone(), row.stand.clone()],
             follows: false,
         });
     }
-    for window in lifted.iter().filter_map(|&entity| windows.get(entity).ok()) {
+    for &entity in &lifted {
+        let Ok(mut window) = windows.get_mut(entity) else {
+            continue;
+        };
         let client = window.client();
         let Some((_, before, ..)) = press.windows.iter().find(|(of, ..)| *of == client) else {
             continue;
         };
+        if let Place::Pinned(stand) = before {
+            let size = window.frame_size;
+            if same_place(&stand.pose(size), &window.stand.pose(size)) {
+                window.stand = *stand;
+            }
+        }
         let wishes =
             [before.clone(), window.place(&row)].map(|place| Some(Wish { place, size: None }));
         for edit in WindowEdit::window(client, &window.title, wishes, &press.row, &row) {
@@ -368,6 +409,7 @@ fn record_moves(
     if let Some(((entity, pose), (_, before))) = gallery
         .zip(press.gallery)
         .filter(|((entity, _), (held, _))| entity == held && lifted.contains(entity))
+        .filter(|((_, pose), (_, before))| !same_place(pose, before))
     {
         history.selected(WindowEdit::Gallery {
             shown: (entity, pause.discover_requests),
@@ -407,7 +449,7 @@ fn resize_live_windows(
         let Some((_, place, size, waited)) = before.filter(|_| !request.dragging) else {
             continue;
         };
-        // With no answer out, what was on screen stood by this edge as well.
+        // At its wished size, what was on screen stood by this edge as well.
         // Said that way, undo keeps the edge still until the answer to it.
         let mut wishes = [(place.clone(), *size), (window.place(&row), request.size)];
         let mut stood = press.row.clone();
@@ -549,6 +591,13 @@ impl Wishes<'_, '_> {
                 WindowEdit::Gallery { shown, wishes } => self.set_gallery(*shown, wishes[side]),
             }
         }
+        // Its window may have closed since.
+        let LiveRow {
+            order: docked,
+            stand,
+            ..
+        } = &mut *self.row;
+        stand.held.take_if(|(held, _)| !docked.contains(held));
         let windows = &self.windows;
         let shown = |client| {
             let mut windows = windows.iter().map(|(_, window)| window);
@@ -558,11 +607,10 @@ impl Wishes<'_, '_> {
         let (order_after, after) = self.look();
         acted
             || order != order_after
-            || before.iter().zip(&after).any(|(before, after)| {
-                before.1 != after.1
-                    || !before.0.translation.abs_diff_eq(after.0.translation, 1e-4)
-                    || !before.0.rotation.abs_diff_eq(after.0.rotation, 1e-4)
-            })
+            || before
+                .iter()
+                .zip(&after)
+                .any(|(before, after)| before.1 != after.1 || !same_place(&before.0, &after.0))
     }
 
     fn set(&mut self, entity: Entity, wish: &Wish) {
@@ -573,9 +621,7 @@ impl Wishes<'_, '_> {
             Place::Pinned(stand) => window.stand = *stand,
             Place::Docked(order) => self.row.insert(window.client(), order),
         }
-        let asked = window.asked.as_ref().map(|asked| asked.last);
-        let missing = |size: &UVec2| *size != window.wished_size() && Some(*size) != asked;
-        if let Some(size) = wish.size.filter(missing) {
+        if let Some(size) = wish.size.filter(|&size| size != window.wished_size()) {
             if let Err(error) = window.ask(size, false) {
                 warn!("cannot resize {:?}: {error}", window.title);
             }
@@ -664,6 +710,7 @@ pub(super) fn arrange_windows(app: &mut App) {
                 placement::follow_placeable_moves,
                 record_moves.before(crate::folders::record_arrangement_history),
                 resize_live_windows,
+                crate::discover_world::resize_gallery,
                 restore_window_arrangement
                     .after(crate::arrangement_history::apply_edit_requests)
                     .after(crate::folders::apply_folder_commands),

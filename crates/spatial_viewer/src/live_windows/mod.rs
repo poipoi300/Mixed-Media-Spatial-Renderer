@@ -136,7 +136,7 @@ pub(crate) struct LiveWindow {
     frame_size: UVec2,
     /// Where it stands while it is not docked.
     stand: Stand,
-    asked: Option<Asked>,
+    asked: Asked,
     material: Handle<StandardMaterial>,
     content: Entity,
 }
@@ -238,11 +238,11 @@ fn spawn_live_window(
         pacing: placement::STARTING_PACING,
         frame_size: started.frame_size,
         stand,
-        asked: None,
+        asked: default(),
         material,
         content,
     };
-    if let Some(size) = size.filter(|&size| size != window.frame_size) {
+    if let Some(size) = size {
         if let Err(error) = window.ask(size, false) {
             warn!("cannot resize {:?}: {error}", window.title);
         }

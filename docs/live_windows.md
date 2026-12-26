@@ -138,7 +138,10 @@ asked for before and after: a fixed point (the edge opposite the dragged one,
 or after a move the window's key) and a size, or a place among the row's
 neighbours. How the application answers never enters a step, so undo does not
 wait for it, and redo asks for the same size again. A size an application
-takes by itself is part of where the next gesture starts.
+takes by itself is part of where the next gesture starts. A late frame of an
+earlier request is not: until the last request is answered, the next gesture
+starts from the size it asked for. The built-in session says which request a
+frame answers. On niri and Windows this is told by the size alone.
 
 A step that would change nothing on screen, such as one the application
 refused, is skipped. While an answer is still out, undo takes that request

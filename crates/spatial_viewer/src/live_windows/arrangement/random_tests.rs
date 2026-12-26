@@ -54,12 +54,10 @@ impl Program {
         }
     }
 
-    /// Whether the user cannot know yet what became of the last request.
+    /// Whether the last request may still be answered. Without a word from
+    /// the program, a refusal looks like that for ever.
     fn waits(&self) -> bool {
-        match self.kind {
-            2 if self.last.is_some_and(|last| last != self.size) => true,
-            _ => !self.asked.is_empty(),
-        }
+        !self.asked.is_empty() || self.kind == 2 && self.last.is_some_and(|last| last != self.size)
     }
 }
 
@@ -76,11 +74,23 @@ struct Wanted {
     size: Option<UVec2>,
 }
 
-/// The row by its center, or by the point opposite an edge of a window.
-type RowSpot = (Transform, Option<(Client, IVec2)>);
+/// The row by the point opposite an edge of a window in it, or by its center.
+#[derive(Clone, Copy, Debug)]
+struct RowSpot {
+    /// Where it last was on screen, for when there is no such window.
+    center: Transform,
+    held: Option<(Client, IVec2, Transform)>,
+}
+
+impl PartialEq for RowSpot {
+    fn eq(&self, other: &Self) -> bool {
+        self.held == other.held && (self.held.is_some() || self.center == other.center)
+    }
+}
+
 type Panel = (Transform, UVec2);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Change {
     windows: Vec<(Client, [Option<Wanted>; 2])>,
     row: Option<[RowSpot; 2]>,
@@ -88,6 +98,9 @@ struct Change {
     row_moved: bool,
     gallery: Option<[Panel; 2]>,
 }
+
+/// The row's order, then every pose and size as shown and as wished.
+type Look = (Vec<Client>, Vec<(Transform, UVec2)>);
 
 struct Model {
     spots: HashMap<u32, Spot>,
@@ -173,7 +186,10 @@ impl World {
             model: Model {
                 spots,
                 order,
-                row: (Transform::IDENTITY, None),
+                row: RowSpot {
+                    center: Transform::IDENTITY,
+                    held: None,
+                },
                 gallery: (at, size),
                 done: Vec::new(),
                 undone: Vec::new(),
@@ -228,20 +244,17 @@ impl World {
         for kind in self.live() {
             let entity = self.entity(kind).unwrap();
             let window = self.app.world().get::<LiveWindow>(entity).unwrap();
-            let Some(asked) = &window.asked else {
+            let Asked { sizes, request } = &window.asked;
+            let Some(&asked) = sizes.last() else {
                 continue;
             };
             let program = &mut self.programs[kind as usize];
-            let number = asked.out.filter(|&out| out > program.heard);
-            let passed = asked.dragging && program.last != Some(asked.last);
+            let number = request.filter(|&request| request > program.heard);
+            let passed = request.is_none() && program.last != Some(asked);
             if number.is_some() || passed {
-                if kind == 2 {
-                    // Such a system passes on only the newest request.
-                    program.asked.clear();
-                }
-                program.asked.push_back((asked.last, number));
+                program.asked.push_back((asked, number));
                 program.heard = number.unwrap_or(program.heard);
-                program.last = Some(asked.last);
+                program.last = Some(asked);
             }
         }
         if self.programs[0].asked.is_empty() {
@@ -253,19 +266,26 @@ impl World {
     /// The program gets to its next request.
     fn answer(&mut self, kind: u32) {
         let shown = self.entity(kind);
+        let skips = kind == 2 && self.dice.roll(3) == 0;
         let program = &mut self.programs[kind as usize];
+        if skips {
+            // Such a system may pass on only the newest request.
+            program.asked.drain(..program.asked.len().saturating_sub(1));
+        }
         let Some((asked, number)) = program.asked.pop_front() else {
             return;
         };
         let next = program.draws(asked);
         let on_the_way = (program.size + next) / 2;
         let silent = next != asked && kind == 2;
+        // Nobody can tell such a frame from the answer to a later request.
+        let ambiguous = program.asked.iter().any(|(later, _)| *later == on_the_way);
         program.size = next;
         program.answered = number.unwrap_or(program.answered);
         let answers = (kind != 2).then_some(program.answered);
         self.publish(kind);
         if let Some(window) = shown.filter(|_| !silent) {
-            if kind == 2 && self.dice.roll(2) == 0 {
+            if kind == 2 && !ambiguous && self.dice.roll(2) == 0 {
                 show(&mut self.app, window, on_the_way, None);
                 self.check();
             }
@@ -304,26 +324,26 @@ impl World {
             let entity = self.entity(kind).unwrap();
             if let Spot::At(at, edge) = self.spot(kind) {
                 let point = self.point(entity, edge);
-                same_place(point, at, &format!("{context}: window {kind} by {edge}"));
+                assert_place(point, at, &format!("{context}: window {kind} by {edge}"));
             }
         }
-        if let (at, Some((client, edge))) = self.model.row {
+        if let Some((client, edge, at)) = self.model.row.held {
             let entity = entity(&mut self.app, client).unwrap();
-            same_place(
+            assert_place(
                 self.point(entity, edge),
                 at,
                 &format!("{context}: held in the row"),
             );
         } else if let Some(screen) = self.screen() {
-            same_place(
+            assert_place(
                 pose(&self.app, screen),
-                self.model.row.0,
+                self.model.row.center,
                 &format!("{context}: the row"),
             );
         }
         let discover = self.app.world().resource::<ViewSettings>().discover_size;
         assert_eq!(discover, self.model.gallery.1, "{context}: Discover's size");
-        same_place(pose(&self.app, self.panel), self.model.gallery.0, &context);
+        assert_place(pose(&self.app, self.panel), self.model.gallery.0, &context);
     }
 
     fn point(&self, entity: Entity, edge: IVec2) -> Transform {
@@ -335,12 +355,99 @@ impl World {
         at
     }
 
-    fn leaves_row(&mut self, client: Client) {
-        self.model.order.retain(|&other| other != client);
-        if self.model.row.1.is_some_and(|(held, _)| held == client) {
-            let screen = self.screen().unwrap();
-            self.model.row = (pose(&self.app, screen), None);
+    /// Where the row's center and all windows are at these sizes. The layout
+    /// itself has its own tests.
+    fn laid_out(
+        &self,
+        spot: RowSpot,
+        size_of: &dyn Fn(u32) -> UVec2,
+    ) -> (Transform, HashMap<u32, Transform>) {
+        let members: Vec<_> = self.model.order.iter().map(|&c| self.kind(c)).collect();
+        let geometries: Vec<_> = members
+            .iter()
+            .map(|&k| window_geometry(size_of(k)))
+            .collect();
+        let origins = screen_layout(&geometries).origins;
+        let mut center = spot.center;
+        if let Some((held, edge, at)) = spot.held {
+            let slot = members.iter().position(|&kind| kind == self.kind(held));
+            let slot = slot.expect("the held window is in the row");
+            let from_center = geometries[slot].opposite(edge) + origins[slot].extend(0.);
+            center = at;
+            center.translation = at.transform_point(-from_center);
         }
+        let slots = members.into_iter().zip(origins).map(|(kind, origin)| {
+            let mut pose = center;
+            pose.translation = center.transform_point(origin.extend(0.));
+            (kind, pose)
+        });
+        let slots = slots.collect();
+        (center, slots)
+    }
+
+    /// Where a window that stands alone has its origin at this size.
+    fn origin(&self, at: Transform, edge: IVec2, size: UVec2) -> Transform {
+        let mut origin = at;
+        if edge != IVec2::ZERO {
+            origin.translation = at.transform_point(-window_geometry(size).opposite(edge));
+        }
+        origin
+    }
+
+    /// The row's spot, with its center as it is on screen.
+    fn row_spot(&mut self) -> RowSpot {
+        let shown = self.sizes(false);
+        let mut spot = self.model.row;
+        spot.center = self.laid_out(spot, &|kind| shown[&kind]).0;
+        spot
+    }
+
+    fn sizes(&mut self, wished: bool) -> HashMap<u32, UVec2> {
+        let live = self.live();
+        let size_of = |kind| match wished {
+            true => self.wanted_size(kind),
+            false => {
+                let entity = self.entity(kind).unwrap();
+                size(&self.app, entity)
+            }
+        };
+        live.iter()
+            .copied()
+            .zip(live.iter().copied().map(size_of))
+            .collect()
+    }
+
+    /// What the user sees, and will see once every wish came true.
+    fn look(&self, live: &[u32], sizes: &[HashMap<u32, UVec2>; 2]) -> Look {
+        let mut seen = vec![self.model.gallery];
+        for sizes in sizes {
+            // A window that is not back yet has no place in the row.
+            let size_of = |kind: u32| sizes.get(&kind).copied().unwrap_or(START);
+            let (_, slots) = self.laid_out(self.model.row, &size_of);
+            for &kind in live {
+                let pose = match self.spot(kind) {
+                    Spot::At(at, edge) => self.origin(at, edge, size_of(kind)),
+                    Spot::Row(_) => slots[&kind],
+                };
+                seen.push((pose, size_of(kind)));
+            }
+        }
+        (self.model.order.clone(), seen)
+    }
+
+    fn leave_row(&mut self, clients: &[Client]) {
+        if self
+            .model
+            .row
+            .held
+            .is_some_and(|(held, ..)| clients.contains(&held))
+        {
+            self.model.row = RowSpot {
+                held: None,
+                ..self.row_spot()
+            };
+        }
+        self.model.order.retain(|other| !clients.contains(other));
     }
 
     fn does(&mut self, change: Change) {
@@ -368,11 +475,14 @@ impl World {
         if self.dice.roll(2) == 0 {
             held.reverse();
         }
-        let row_before = self.model.row;
+        let row_before = self.row_spot();
+        let start: Vec<_> = held.iter().map(|&entity| pose(&self.app, entity)).collect();
         let before: Vec<_> = kinds.iter().map(|&kind| self.spot(kind)).collect();
-        for &kind in &kinds {
-            self.leaves_row(self.programs[kind as usize].client);
-        }
+        let clients: Vec<_> = kinds
+            .iter()
+            .map(|&kind| self.programs[kind as usize].client)
+            .collect();
+        self.leave_row(&clients);
         let shift = |mut at: Transform| {
             at.translation.x += 3.;
             at
@@ -382,7 +492,10 @@ impl World {
             self.model.spots.insert(kind, Spot::At(at, IVec2::ZERO));
         }
         if let Some(row) = row {
-            self.model.row = (shift(pose(&self.app, row)), None);
+            self.model.row = RowSpot {
+                center: shift(pose(&self.app, row)),
+                held: None,
+            };
         }
         let panel_before = self.model.gallery;
         if with_gallery {
@@ -394,6 +507,24 @@ impl World {
         for _ in 0..self.dice.roll(3) {
             self.program_acts();
         }
+        let returns = self.dice.roll(3) == 0;
+        if returns {
+            self.say(format_args!("and back"));
+            for (&entity, start) in held.iter().zip(start) {
+                if let Some(mut pose) = self.app.world_mut().get_mut::<Transform>(entity) {
+                    *pose = start;
+                }
+                if let Some(at) = windows.iter().position(|&window| window == entity) {
+                    let spot = Spot::At(start, IVec2::ZERO);
+                    self.model.spots.insert(kinds[at], spot);
+                } else if Some(entity) == row {
+                    self.model.row.center = start;
+                } else {
+                    self.model.gallery.0 = start;
+                }
+            }
+        }
+        self.model.row = self.row_spot();
         if let ([kind], Some(_), true) = (&kinds[..], self.screen(), self.dice.roll(2) == 0) {
             let client = self.programs[*kind as usize].client;
             if self.entity(*kind).is_some() {
@@ -406,12 +537,34 @@ impl World {
                     .insert(slot, client);
             }
         }
-        end_press(&mut self.app);
+        // Whatever is back where it was still stands as it did.
+        let shown = self.sizes(false);
+        for (&kind, before) in kinds.iter().zip(&before) {
+            let (Spot::At(old, edge), Some(&size)) = (before, shown.get(&kind)) else {
+                continue;
+            };
+            let Spot::At(now, _) = self.model.spots[&kind] else {
+                continue;
+            };
+            if same_place(&self.origin(*old, *edge, size), &now) {
+                self.model.spots.insert(kind, before.clone());
+            }
+        }
+        let here = |(client, ..): (Client, IVec2, Transform)| self.model.order.contains(&client);
+        if self.model.row != row_before && row_before.held.is_none_or(here) {
+            let center = |spot| self.laid_out(spot, &|kind| shown[&kind]).0;
+            if same_place(&center(row_before), &center(self.model.row)) {
+                self.model.row = row_before;
+            }
+        }
         let row_after = self.model.row;
+        end_press(&mut self.app);
+        let row_moved = row.is_some() && row_before != row_after;
         let mut change = Change {
-            row: row.map(|_| [row_before, row_after]),
-            row_moved: row.is_some(),
-            gallery: with_gallery.then_some([panel_before, self.model.gallery]),
+            row: row_moved.then_some([row_before, row_after]),
+            row_moved,
+            gallery: (with_gallery && !same_place(&panel_before.0, &self.model.gallery.0))
+                .then_some([panel_before, self.model.gallery]),
             ..default()
         };
         for (&kind, before) in kinds.iter().zip(before) {
@@ -422,7 +575,7 @@ impl World {
             let docked = [&before, &after]
                 .iter()
                 .any(|spot| matches!(spot, Spot::Row(_)));
-            if before == after && row_before == row_after {
+            if before == after && (!docked || row_before == row_after) {
                 continue;
             }
             if docked {
@@ -448,44 +601,58 @@ impl World {
         let client = self.programs[kind as usize].client;
         let edges = [IVec2::X, IVec2::NEG_X, IVec2::ONE, IVec2::NEG_Y];
         let edge = self.dice.pick(&edges).unwrap();
-        let mut to = size(&self.app, window);
-        to.x = 30 + self.dice.roll(70) as u32;
+        let shown = size(&self.app, window);
+        let mut to = shown;
+        to.x = self.any_width(shown);
         if edge.y != 0 {
             to.y = 20 + self.dice.roll(30) as u32;
         }
         let held_point = self.point(window, edge);
         let docked = self.model.order.contains(&client);
         let mut sizes = [self.wanted_size(kind), to];
+        let [now, wished] = [false, true].map(|wished| self.sizes(wished));
+        // With only wished sizes on screen, what the user holds now is where
+        // it was wished to be, too.
         let waits = if docked {
-            let mut members = self.model.order.iter();
-            members.any(|&member| self.programs[self.kind(member) as usize].waits())
+            let mut members = self.model.order.iter().map(|&member| self.kind(member));
+            members.any(|member| now[&member] != wished[&member])
         } else {
-            self.programs[kind as usize].waits()
+            now[&kind] != wished[&kind]
         };
-        let (spot, row_before) = (self.spot(kind), self.model.row);
+        let (spot, row_before) = (self.spot(kind), self.row_spot());
         self.say(format_args!("resize {kind} by {edge} to {to}"));
         let held = grab(&mut self.app, window, edge);
         let mut before = spot.clone();
         if docked {
-            self.model.row = (held_point, Some((client, edge)));
+            self.model.row.held = Some((client, edge, held_point));
         } else {
             self.model.spots.insert(kind, Spot::At(held_point, edge));
             if !waits {
                 before = self.spot(kind);
             }
         }
-        if self.dice.roll(3) == 0 {
-            let halfway = UVec2::new(to.x + 10, to.y);
-            drag(&mut self.app, held, halfway, true);
+        for _ in 0..self.dice.roll(4) {
+            let passed = UVec2::new(self.any_width(shown), to.y);
+            self.say(format_args!("past {passed}"));
+            drag(&mut self.app, held, passed, true);
             self.listen();
-            self.program_acts();
+            for _ in 0..self.dice.roll(3) {
+                self.program_acts();
+            }
             if self.programs[kind as usize].closed {
                 return;
             }
         }
+        let row_after = self.row_spot();
         drag(&mut self.app, held, to, false);
-        let row_after = self.model.row;
-        let row_before = if waits { row_before } else { row_after };
+        let row_before = RowSpot {
+            held: if waits {
+                row_before.held
+            } else {
+                row_after.held
+            },
+            ..row_before
+        };
         let after = self.spot(kind);
         if sizes[0] != sizes[1] || before != after || docked && row_before != row_after {
             let mut wanted = [before, after].into_iter().map(|spot| {
@@ -502,10 +669,20 @@ impl World {
         self.listen();
     }
 
+    /// Often one of a few, so that drags and undos come back to a size.
+    fn any_width(&mut self, shown: UVec2) -> u32 {
+        match self.dice.roll(6) {
+            0 => shown.x,
+            1..4 => 30 + 10 * self.dice.roll(7) as u32,
+            _ => 30 + self.dice.roll(70) as u32,
+        }
+    }
+
     fn delete(&mut self) {
         let mut kinds = self.live();
         kinds.retain(|_| self.dice.roll(2) == 0);
-        let row_before = self.model.row;
+        let row_before = self.row_spot();
+        self.model.row = row_before;
         let mut change = Change::default();
         for &kind in &kinds {
             let client = self.programs[kind as usize].client;
@@ -522,8 +699,9 @@ impl World {
         if windows.is_empty() {
             return;
         }
-        for (client, wanted) in &change.windows {
-            self.leaves_row(*client);
+        let clients: Vec<_> = change.windows.iter().map(|(client, _)| *client).collect();
+        self.leave_row(&clients);
+        for (_, wanted) in &change.windows {
             if let Some(Wanted {
                 spot: Spot::Row(_), ..
             }) = wanted[0]
@@ -538,14 +716,12 @@ impl World {
         delete(&mut self.app, windows);
         // The row closes up in the next frame, before anyone can act on it.
         self.app.update();
-        // Nobody sees what the window goes through until it is back.
-        for &kind in &kinds {
-            let program = &mut self.programs[kind as usize];
-            let last = program.asked.pop_back();
-            program.asked.clear();
-            program
-                .asked
-                .extend(last.filter(|&(last, _)| last != program.size));
+        if kinds.contains(&2) {
+            // Without numbers a window that comes back knows nothing of the
+            // requests before, so they are answered by then.
+            while !self.programs[2].asked.is_empty() {
+                self.answer(2);
+            }
         }
         self.does(change);
         self.listen();
@@ -585,9 +761,8 @@ impl World {
             6..8 => {
                 let program = &self.programs[kind as usize];
                 let answers = (kind != 2).then_some(program.answered);
-                let (size, idle) = (program.size, program.asked.is_empty());
-                if let Some(window) = shown.filter(|_| kind != 2 || idle) {
-                    show(&mut self.app, window, size, answers);
+                if let Some(window) = shown {
+                    show(&mut self.app, window, program.size, answers);
                 }
             }
             8..11 => {
@@ -619,7 +794,7 @@ impl World {
         let Some(window) = shown else {
             return;
         };
-        self.leaves_row(client);
+        self.leave_row(&[client]);
         super::resize_tests::close(&mut self.app, window);
         for steps in [&mut self.model.done, &mut self.model.undone] {
             for change in steps.iter_mut() {
@@ -634,31 +809,55 @@ impl World {
     }
 
     fn step(&mut self, back: bool) -> bool {
-        let depths = |app: &App| app.world().resource::<ArrangementHistory>().depths();
-        let model = [self.model.done.len(), self.model.undone.len()];
-        assert_eq!(depths(&self.app), model, "seed {}: steps", self.seed);
+        self.compare_depths("before a step");
         let side = usize::from(!back);
         self.say(format_args!("step, back {back}"));
+        let live = self.live();
+        let mut acted = false;
+        while !acted {
+            let steps = [&mut self.model.done, &mut self.model.undone];
+            let Some(change) = steps.into_iter().nth(side).unwrap().pop() else {
+                break;
+            };
+            let shown = self.sizes(false);
+            let mut wished = self.sizes(true);
+            let before = self.look(&live, &[shown.clone(), wished.clone()]);
+            for (client, wanted) in &change.windows {
+                let kind = self.kind(*client);
+                let there = live.contains(&kind);
+                match (&wanted[side], &wanted[1 - side]) {
+                    (None, _) => acted |= there,
+                    (_, None) if !there => acted |= !self.programs[kind as usize].closed,
+                    (Some(Wanted { size, .. }), _) if there => {
+                        wished
+                            .entry(kind)
+                            .and_modify(|old| *old = size.unwrap_or(*old));
+                    }
+                    _ => {}
+                }
+            }
+            self.carry_out(&change, side);
+            acted = acted || !same_look(&before, &self.look(&live, &[shown, wished]));
+            self.say(format_args!("acted {acted}: {change:?}"));
+            if acted {
+                let steps = [&mut self.model.done, &mut self.model.undone];
+                steps.into_iter().nth(1 - side).unwrap().push(change);
+            }
+        }
         if back {
             undo(&mut self.app);
         } else {
             redo(&mut self.app);
         }
-        let left = depths(&self.app);
-        let taken = model[side] - left[side];
-        let kept = left[1 - side] - model[1 - side];
-        assert!(kept <= 1 && kept <= taken, "seed {}", self.seed);
-        for step in 0..taken {
-            let steps = [&mut self.model.done, &mut self.model.undone];
-            let change = steps.into_iter().nth(side).unwrap().pop().unwrap();
-            self.carry_out(&change, side);
-            if step + 1 == taken && kept == 1 {
-                let steps = [&mut self.model.done, &mut self.model.undone];
-                steps.into_iter().nth(1 - side).unwrap().push(change);
-            }
-        }
+        self.compare_depths("after a step");
         self.listen();
-        taken > 0
+        acted
+    }
+
+    fn compare_depths(&self, when: &str) {
+        let depths = self.app.world().resource::<ArrangementHistory>().depths();
+        let model = [self.model.done.len(), self.model.undone.len()];
+        assert_eq!(depths, model, "seed {}: steps {when}", self.seed);
     }
 
     fn carry_out(&mut self, change: &Change, side: usize) {
@@ -689,11 +888,9 @@ impl World {
         self.model.order = order;
         if let Some(row) = change.row {
             self.model.row = row[side];
-            if let Some((client, _)) = row[side].1.filter(|(held, _)| !here.contains(held)) {
-                // Its window has closed, so the row stands where it stood.
-                assert!(self.programs[self.kind(client) as usize].closed);
-                self.model.row = (self.app.world().resource::<LiveRow>().stand.pose, None);
-            }
+            // If its window has closed, the row stands where it stood.
+            let held = &mut self.model.row.held;
+            held.take_if(|(held, ..)| !here.contains(held));
         }
         if let Some(gallery) = change.gallery {
             self.model.gallery = gallery[side];
@@ -707,6 +904,7 @@ impl World {
         }
         self.app.update();
         self.check();
+        self.compare_depths("at rest");
         (0..WINDOWS)
             .map(|kind| {
                 let entity = self.entity(kind)?;
@@ -738,7 +936,7 @@ impl World {
     }
 }
 
-fn same_place(at: Transform, expected: Transform, context: &str) {
+fn assert_place(at: Transform, expected: Transform, context: &str) {
     assert!(
         at.translation.abs_diff_eq(expected.translation, 2e-3)
             && at.rotation.abs_diff_eq(expected.rotation, 1e-3),
@@ -746,7 +944,13 @@ fn same_place(at: Transform, expected: Transform, context: &str) {
     );
 }
 
-fn same_look(
+fn same_look((order, seen): &Look, (new_order, new): &Look) -> bool {
+    let same =
+        |(a, b): (&(Transform, UVec2), &(Transform, UVec2))| a.1 == b.1 && same_place(&a.0, &b.0);
+    order == new_order && seen.iter().zip(new).all(same)
+}
+
+fn assert_look(
     shown: &[Option<(Transform, UVec2)>],
     expected: &[Option<(Transform, UVec2)>],
     context: &str,
@@ -754,7 +958,7 @@ fn same_look(
     for (shown, expected) in shown.iter().zip(expected) {
         assert_eq!(shown.map(|s| s.1), expected.map(|s| s.1), "{context}");
         if let (Some(shown), Some(expected)) = (shown, expected) {
-            same_place(shown.0, expected.0, context);
+            assert_place(shown.0, expected.0, context);
         }
     }
 }
@@ -790,7 +994,7 @@ fn run(seed: u64) {
         // A program that took a size on the way and refused the last one, or
         // heard only that, ends elsewhere when asked for the last one again.
         if world.quiet && (back || !world.programs[0].refuses) {
-            same_look(&shown, &expected, &format!("seed {seed}, back: {back}"));
+            assert_look(&shown, &expected, &format!("seed {seed}, back: {back}"));
         }
     }
 }
