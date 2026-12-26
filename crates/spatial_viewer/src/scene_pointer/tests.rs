@@ -474,12 +474,65 @@ fn right_drag_looks_around_over_anything_also_while_it_is_held() {
 #[test]
 fn of_things_that_touch_the_smaller_has_the_pointer() {
     let mut view = View::over(&[]);
-    let picture = view.place(Kind::LoadedPicture, NEAR);
-    assert_eq!(spot(view.frame().owner()), Some(picture));
-    let strip = view.place(Kind::StripButton, NEAR);
-    assert_eq!(spot(view.frame().owner()), Some(strip.clone()));
-    view.place(Kind::FolderTag, NEAR);
-    assert_eq!(spot(view.frame().owner()), Some(strip));
+    for kind in [Kind::LoadedPicture, Kind::FolderTag, Kind::StripButton] {
+        let placed = view.place(kind, NEAR);
+        assert_eq!(spot(view.frame().owner()), Some(placed));
+    }
+}
+
+#[test]
+fn a_folder_s_cube_covers_what_is_behind_it_also_before_its_tag() {
+    let mut view = View::over(&[]);
+    let cube = view.place(Kind::FolderCube, NEAR);
+    let PointerTarget::Folder(key) = &cube.0 else {
+        unreachable!("a cube is a folder's");
+    };
+    let tag_at = Vec3::NEG_Z * FAR;
+    let mut handles = view.app.world_mut().resource_mut::<FolderHandles>();
+    handles.place(key.clone(), FolderHandleKind::Label, tag_at, 2.0);
+    view.place(Kind::Card, NEAR + 1.0);
+    assert_eq!(spot(view.frame().owner()), Some(cube));
+}
+
+#[test]
+fn of_things_at_the_same_distance_the_same_one_is_always_on_top() {
+    let mut world = World::new();
+    let mut surfaces: [Entity; 2] = std::array::from_fn(|_| world.spawn_empty().id());
+    surfaces.sort();
+    let primitive = |prim_id| PointerTarget::PluginPrimitive {
+        module_key: "p/m".to_owned(),
+        prim_id,
+    };
+    // Topmost first.
+    let targets = [
+        PointerTarget::Surface(surfaces[0]),
+        PointerTarget::Surface(surfaces[1]),
+        PointerTarget::Folder(FolderKey::group("a")),
+        PointerTarget::Folder(FolderKey::group("b")),
+        PointerTarget::Picture(1),
+        PointerTarget::Picture(2),
+        primitive(1),
+        primitive(2),
+    ];
+    for (rank, above) in targets.iter().enumerate() {
+        for below in &targets[rank + 1..] {
+            for order in [[above, below], [below, above]] {
+                let mut offers = PointerOffers::default();
+                for target in order {
+                    let hit = PointerHit {
+                        target: target.clone(),
+                        region: Region::Content,
+                        distance: NEAR,
+                        point: Vec3::ZERO,
+                        local: Vec2::ZERO,
+                    };
+                    offers.offer(PointerLayer::Scene, hit);
+                }
+                let on_top = offers.topmost(|_| true).map(|hit| &hit.target);
+                assert_eq!(on_top, Some(above), "offered as {order:?}");
+            }
+        }
+    }
 }
 
 #[test]

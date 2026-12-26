@@ -47,8 +47,9 @@ pub(super) fn offer_surfaces(
     }
 }
 
-/// Offers the nearest picture, whatever shows it, and the folder there: its
-/// closed cube, or its tag or close icon, which stand in for their own cube.
+/// Offers the nearest picture, whatever shows it, the nearest folder's tag or
+/// close icon, and the closed cube there. (The first of a folder's own wins
+/// where they touch.)
 pub(crate) fn offer_catalog(
     mut offers: ResMut<PointerOffers>,
     scene: Option<Res<ExplorerScene>>,
@@ -91,19 +92,12 @@ pub(crate) fn offer_catalog(
             hit.distance,
         );
     }
-    let handle = handles
-        .and_then(|handles| handles.hit(origin, direction))
-        .filter(|handle| picture.is_none_or(|hit| handle.distance < hit.distance));
-    if let Some(handle) = &handle {
+    if let Some(handle) = handles.and_then(|handles| handles.hit(origin, direction)) {
         let region = match handle.kind {
             FolderHandleKind::Label => Region::Handle,
             FolderHandleKind::Close => Region::Control,
         };
-        offer(
-            PointerTarget::Folder(handle.key.clone()),
-            region,
-            handle.distance,
-        );
+        offer(PointerTarget::Folder(handle.key), region, handle.distance);
     }
     // Folders cannot be seen while a morph has their images.
     if morph.is_some_and(|morph| morph.is_displacing()) {
@@ -120,7 +114,6 @@ pub(crate) fn offer_catalog(
                 .unwrap_or(folder.center)
         },
     );
-    let folder = folder.filter(|(key, _)| handle.is_none_or(|handle| handle.key != **key));
     if let Some((key, distance)) = folder {
         offer(
             PointerTarget::Folder(key.clone()),
@@ -158,7 +151,10 @@ fn nearest_billboard_hit(
                 distance,
             })
         })
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+        .min_by(|left, right| {
+            let by_id = || left.image_id.cmp(&right.image_id);
+            left.distance.total_cmp(&right.distance).then_with(by_id)
+        })
 }
 
 /// As [`nearest_billboard_hit`], but among all items while a morph shows them,

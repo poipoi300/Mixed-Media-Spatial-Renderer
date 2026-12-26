@@ -139,22 +139,24 @@ impl Plugin for ScenePointerPlugin {
     }
 }
 
-/// What the pointer can be on in the scene.
-#[derive(Clone, Debug, PartialEq)]
+/// What the pointer can be on in the scene. Of two at the same distance, the
+/// lesser is on top: surfaces lie on what they touch, a folder's tag lies on
+/// its pictures, and a plugin's primitives give way to what the viewer shows.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PointerTarget {
     /// The orientation gizmo in the corner of the view.
     AxisGizmo,
     /// An arrow of the translate gizmo, by its axis.
     TranslateGizmo(usize),
-    /// A picture or video, by its image id.
-    Picture(usize),
+    /// An entity with a [`PointerSurface`].
+    Surface(Entity),
     /// A folder: its closed cube ([`Region::Content`]), its tag
     /// ([`Region::Handle`]) or its close icon ([`Region::Control`]).
     Folder(FolderKey),
+    /// A picture or video, by its image id.
+    Picture(usize),
     /// An interactive primitive of a viewer plugin.
     PluginPrimitive { module_key: String, prim_id: u32 },
-    /// An entity with a [`PointerSurface`].
-    Surface(Entity),
 }
 
 /// Which part of a target the pointer is on.
@@ -321,15 +323,9 @@ impl PointerOffers {
         self.claim = Some(hit);
     }
 
-    /// The topmost of the offers in `layers`: by layer, then the nearest. Of
-    /// two at the same distance, the smaller thing: a surface lies on what it
-    /// touches, and a folder's tag on its pictures.
+    /// The topmost of the offers in `layers`: by layer, then the nearest,
+    /// then by the order of [`PointerTarget`].
     fn topmost(&self, layers: impl Fn(PointerLayer) -> bool) -> Option<&PointerHit> {
-        let on_top = |hit: &PointerHit| match hit.target {
-            PointerTarget::Surface(_) => 0,
-            PointerTarget::Picture(_) => 2,
-            _ => 1,
-        };
         self.offered
             .iter()
             .filter(|(layer, _)| layers(*layer))
@@ -337,7 +333,7 @@ impl PointerOffers {
                 left_layer
                     .cmp(right_layer)
                     .then(left.distance.total_cmp(&right.distance))
-                    .then(on_top(left).cmp(&on_top(right)))
+                    .then_with(|| left.target.cmp(&right.target))
             })
             .map(|(_, hit)| hit)
     }
