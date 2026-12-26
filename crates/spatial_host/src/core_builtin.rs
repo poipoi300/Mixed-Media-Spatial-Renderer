@@ -1135,9 +1135,6 @@ pub(crate) fn video_poster_sized(
                     } else {
                         let lut = spatial_api::resample::srgb_u8_to_linear_lut();
                         let mut raw_row = vec![0u8; src_row_bytes];
-                        let mut prev_raw_row = vec![0u8; src_row_bytes];
-                        let mut prev_linear = vec![[0.0f32; 4]; raw_w as usize];
-                        let mut have_prev = false;
                         let mut next_row = 0u32;
                         spatial_api::resample::try_downsample_rows_linear_antiring(
                             raw_w,
@@ -1150,10 +1147,6 @@ pub(crate) fn video_poster_sized(
                                 }
                                 reader.read_exact(&mut raw_row).map_err(|_| ())?;
                                 next_row += 1;
-                                if have_prev && raw_row == prev_raw_row {
-                                    dst_row.copy_from_slice(&prev_linear);
-                                    return Ok(());
-                                }
                                 if channels == 4 {
                                     for (out_px, px) in
                                         dst_row.iter_mut().zip(raw_row.chunks_exact(4))
@@ -1178,9 +1171,6 @@ pub(crate) fn video_poster_sized(
                                         ];
                                     }
                                 }
-                                prev_raw_row.copy_from_slice(&raw_row);
-                                prev_linear.copy_from_slice(dst_row);
-                                have_prev = true;
                                 Ok(())
                             },
                         )
