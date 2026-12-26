@@ -10,9 +10,9 @@ use spatial_theme::Rgba;
 use crate::hover_tip::HoverTip;
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, Chassis, Corner, DotMatrix,
-    EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel, HudLayoutSystems,
-    HudTheme, HudToggle, LabelInk, TextRole,
+    chassis_drop_shadow, floating_drop_shadow, ui_color, BackedMark, CapButton, Chassis, Corner,
+    DotMatrix, EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudKey, HudKeyLabel,
+    HudLayoutSystems, HudTheme, HudToggle, LabelInk, TextRole,
 };
 use crate::kit::{switch, KeySize, SwitchSize};
 use crate::session_hud::SessionPillLane;
@@ -181,6 +181,7 @@ pub(crate) fn spawn_expand_arrow(parent: &mut ChildSpawnerCommands, target: Expa
         ImageNode::new(HudIcon::ChevronRight.handle()),
         UiTransform::default(),
         ExpandArrow::default(),
+        BackedMark,
         target,
     ));
 }

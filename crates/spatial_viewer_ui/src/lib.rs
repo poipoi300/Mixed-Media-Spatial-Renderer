@@ -4543,7 +4543,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiText::BillboardHoverGrowthMark,
                                 "Grow on hover",
                             );
-                            appearance.spawn(kit::section_label("Facing axis"));
+                            appearance.spawn((kit::section_label("Facing axis"), text_wide()));
                             appearance
                                 .spawn((
                                     kit::track_node(Node {
@@ -4569,7 +4569,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 });
                         });
                         grid.spawn(column).with_children(|detail| {
-                            detail.spawn(kit::section_label("Cache and detail"));
+                            detail.spawn((kit::section_label("Cache and detail"), text_wide()));
                             spawn_hud_slider(
                                 detail,
                                 "Texture VRAM",
@@ -4768,7 +4768,7 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
             .with_children(spawn_cruise_readout);
             pill.spawn(expanded_panel(ViewerUiPanel::PerformanceExpanded))
                 .with_children(|expanded| {
-                    expanded.spawn(kit::section_label("Performance"));
+                    expanded.spawn((kit::section_label("Performance"), text_wide()));
                     spawn_hud_text(
                         expanded,
                         ViewerUiText::PerformanceDetails,
@@ -4836,6 +4836,14 @@ pub(crate) fn pill_node(
     )
 }
 
+/// A label in a column, no wider than its text, and so is the patch behind it.
+fn text_wide() -> Node {
+    Node {
+        align_self: AlignSelf::Start,
+        ..default()
+    }
+}
+
 pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
     (
         Node {
@@ -4870,6 +4878,7 @@ pub(crate) fn spawn_pill_button(
             TextColor::default(),
             HudInk::new(TextRole::Label, LabelInk::Header),
             text_kind,
+            text_wide(),
         ));
         return;
     }
