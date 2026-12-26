@@ -1088,8 +1088,8 @@ fn single_frame_surface_update_burst_is_capped_in_empty_outbound_slot() {
 #[test]
 fn events_dispatched_while_loading_never_leak_into_new_instance() {
     // Guest whose `init()` runs 3,000 bulk `memory.fill` iterations (~10-30 ms, well
-    // under the 250 ms init budget) so the module reliably sits in `ModuleStatus::Loading`
-    // while the test thread dispatches fatal `UiClick(999)` events via `step_sync`.
+    // under the 250 ms init budget) so the module mostly sits in `ModuleStatus::Loading`
+    // while the test thread dispatches a fatal `UiClick(999)` event via `step_sync`.
     let mut init_fn = Function::new([(1, ValType::I32)]);
     init_fn.instruction(&Instruction::Loop(BlockType::Empty));
     init_fn.instruction(&Instruction::I32Const(1024));
@@ -1140,31 +1140,36 @@ fn events_dispatched_while_loading_never_leak_into_new_instance() {
 
     let engine = Arc::new(SandboxEngine::new().expect("engine"));
     let worker = SandboxWorker::spawn(Arc::clone(&engine)).expect("spawn");
-    let spec = make_test_spec(
-        "r2",
-        "loading-drop",
-        bytes,
-        all_viewer_permissions(),
-        ViewerModuleLimits::default(),
-    );
-    let key = spec.key.clone();
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
 
-    // Start async load, assert the module is genuinely in `Loading` state while
-    // we inject fatal `UiClick(999)` via `step_sync` so the worker processes the
-    // event before `LoadFinished` arrives.
-    let gen = worker.load_module(spec);
-    assert!(gen > 0);
-    assert_eq!(
-        worker.module_status(&key),
-        Some(ModuleStatus::Loading),
-        "module should still be Loading during background compile + init"
-    );
-    let mut f = FrameInput::new(0.0);
-    f.push_event(key.clone(), PluginEvent::UiClick(999));
-    let _ = worker.step_sync(f);
+    // Inject the fatal `UiClick(999)` while the module is `Loading`. On a busy
+    // machine it may finish first and rightly get the event: that says nothing,
+    // so try with another one.
+    let mut attempts = 0;
+    let key = loop {
+        attempts += 1;
+        let spec = make_test_spec(
+            "r2",
+            &format!("loading-drop-{attempts}"),
+            bytes.clone(),
+            all_viewer_permissions(),
+            ViewerModuleLimits::default(),
+        );
+        let key = spec.key.clone();
+        assert!(worker.load_module(spec) > 0);
+        let mut f = FrameInput::new(0.0);
+        f.push_event(key.clone(), PluginEvent::UiClick(999));
+        let _ = worker.step_sync(f);
+        if worker.module_status(&key) == Some(ModuleStatus::Loading) {
+            break key;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "loaded before the event in each of {attempts} attempts"
+        );
+    };
 
     // Wait for background compile+init to finish.
-    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         match worker.module_status(&key) {
             Some(ModuleStatus::Running) => break,
