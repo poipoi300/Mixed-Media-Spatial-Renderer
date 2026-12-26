@@ -10,6 +10,7 @@
 use bevy::prelude::*;
 use bevy::text::TextLayoutInfo;
 
+use crate::control_panel::PanelFill;
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
@@ -269,6 +270,49 @@ pub(crate) fn fit_texts(
             fit.shown = shown;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+/// Height of a progress bar inside a row.
+pub(crate) const PROGRESS_HEIGHT: f32 = 2.0;
+
+/// A thin bar showing how much is done; it takes no input. `node` gives its
+/// height and how it shares its row. The page sets the `width` of the node
+/// marked `fill`, in percent.
+pub(crate) fn spawn_progress_bar(
+    parent: &mut ChildSpawnerCommands,
+    node: Node,
+    track: impl Bundle,
+    fill: impl Bundle,
+) {
+    let border_radius = node.border_radius;
+    parent
+        .spawn((
+            Node {
+                overflow: Overflow::clip(),
+                ..node
+            },
+            BackgroundColor(Color::NONE),
+            PanelFill::Track,
+            track,
+        ))
+        .with_child((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                left: Val::Percent(0.0),
+                width: Val::Percent(0.0),
+                border_radius,
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            PanelFill::Progress,
+            fill,
+        ));
 }
 
 // ---------------------------------------------------------------------------

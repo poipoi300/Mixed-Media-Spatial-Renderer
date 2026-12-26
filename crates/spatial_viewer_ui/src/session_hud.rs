@@ -16,13 +16,12 @@ use spatial_api::{
     ResourceSummary, TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary,
 };
 
-use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
 use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET, WHEEL_LINE_PIXELS};
 use crate::hud_style::{
     floating_drop_shadow, Chassis, HudKey, HudKeyLabel, HudKeyPip, LabelInk, TextRole,
 };
-use crate::kit::{section_label, FitText, KeySize};
+use crate::kit::{section_label, spawn_progress_bar, FitText, KeySize, PROGRESS_HEIGHT};
 use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
 /// Task rows the popover holds inside its scrollable list; matches the host's
@@ -32,8 +31,6 @@ pub const MAX_POPOVER_ROWS: usize = 16;
 pub const MAX_DETAIL_ROWS: usize = 6;
 /// Height of the bar along the pill's bottom edge.
 const BAR_HEIGHT: f32 = 3.0;
-/// Height of a task row's bar.
-const ROW_BAR_HEIGHT: f32 = 2.0;
 /// Width of the popover, when the frame has room for it.
 const POPOVER_WIDTH: f32 = 400.0;
 /// Minimum width of the bottom status pill so brief task changes don't jitter it.
@@ -641,7 +638,8 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                 TextLayout::new_with_no_wrap(),
                 hud_text(TextRole::Body, LabelInk::Secondary),
             ));
-            pill.spawn((
+            spawn_progress_bar(
+                pill,
                 Node {
                     display: Display::None,
                     position_type: PositionType::Absolute,
@@ -649,26 +647,10 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                     right: Val::Px(10.0),
                     bottom: Val::Px(1.0),
                     height: Val::Px(BAR_HEIGHT),
-                    overflow: Overflow::clip(),
                     border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
                     ..default()
                 },
-                BackgroundColor(Color::NONE),
-                PanelFill::Track,
                 SessionPart::Bar,
-            ))
-            .with_child((
-                Node {
-                    position_type: PositionType::Absolute,
-                    top: Val::Px(0.0),
-                    bottom: Val::Px(0.0),
-                    left: Val::Percent(0.0),
-                    width: Val::Percent(0.0),
-                    border_radius: BorderRadius::all(Val::Px(BAR_HEIGHT * 0.5)),
-                    ..default()
-                },
-                BackgroundColor(Color::NONE),
-                PanelFill::Progress,
                 SessionPart::BarFill,
             ));
         });
@@ -727,29 +709,17 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                         },
                         SessionText::ResourceHeader,
                     ));
-                    strip
-                        .spawn((
-                            Node {
-                                display: Display::None,
-                                width: Val::Percent(100.0),
-                                height: Val::Px(ROW_BAR_HEIGHT),
-                                overflow: Overflow::clip(),
-                                ..default()
-                            },
-                            BackgroundColor(Color::NONE),
-                            PanelFill::Track,
-                            SessionPart::ResourceBar,
-                        ))
-                        .with_child((
-                            Node {
-                                width: Val::Percent(0.0),
-                                height: Val::Percent(100.0),
-                                ..default()
-                            },
-                            BackgroundColor(Color::NONE),
-                            PanelFill::Progress,
-                            SessionPart::ResourceBarFill,
-                        ));
+                    spawn_progress_bar(
+                        strip,
+                        Node {
+                            display: Display::None,
+                            width: Val::Percent(100.0),
+                            height: Val::Px(PROGRESS_HEIGHT),
+                            ..default()
+                        },
+                        SessionPart::ResourceBar,
+                        SessionPart::ResourceBarFill,
+                    );
                 });
             popover
                 .spawn((
@@ -917,25 +887,14 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 ..default()
             })
             .with_children(|line| {
-                line.spawn((
+                spawn_progress_bar(
+                    line,
                     Node {
                         flex_grow: 1.0,
-                        height: Val::Px(ROW_BAR_HEIGHT),
-                        overflow: Overflow::clip(),
+                        height: Val::Px(PROGRESS_HEIGHT),
                         ..default()
                     },
-                    BackgroundColor(Color::NONE),
-                    PanelFill::Track,
                     SessionPart::RowBar(row),
-                ))
-                .with_child((
-                    Node {
-                        width: Val::Percent(0.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    BackgroundColor(Color::NONE),
-                    PanelFill::Progress,
                     SessionPart::RowBarFill(row),
                 ));
                 for key in TASK_KEYS {

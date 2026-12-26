@@ -2101,6 +2101,72 @@ mod discover_layout_tests {
         assert_eq!(search, run);
         assert_ne!(pools, search);
     }
+
+    #[test]
+    fn discover_budgets_are_progress_bars_and_a_failed_search_is_an_error() {
+        let mut app = discover_app(UVec2::new(1600, 1000), 1.0);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        let budget = CrawlBudget::default();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![sample_pool("p1", false, true, false)];
+            panel.pools.job = Some(DiscoveryJob {
+                task_id: "j1".into(),
+                usage: CrawlUsage {
+                    pages: budget.pages / 2,
+                    ..default()
+                },
+                budget,
+                elapsed_ms: 2000,
+                staged: 0,
+                skipped: 0,
+                message: String::new(),
+                finished: true,
+                cancelled: false,
+                error: Some("The host is gone".into()),
+                pools: vec![],
+            });
+        }
+        settle(&mut app);
+        let world = app.world_mut();
+        let meters: Vec<(Entity, usize, Val)> = world
+            .query::<(Entity, &RunMeter, &Node)>()
+            .iter(world)
+            .map(|(entity, meter, node)| (entity, meter.0, node.width))
+            .collect();
+        assert_eq!(meters.len(), 3);
+        for (entity, meter, width) in meters {
+            assert!(world.get::<DotMatrix>(entity).is_none(), "no slider");
+            assert_eq!(
+                world.get::<PanelFill>(entity),
+                Some(&PanelFill::Progress),
+                "drawn as the task list draws progress"
+            );
+            let share = if meter == 0 {
+                (budget.pages / 2) as f32 / budget.pages as f32
+            } else {
+                0.0
+            };
+            assert_eq!(width, Val::Percent(share * 100.0), "budget {meter}");
+        }
+        let (message, style) = world
+            .query_filtered::<(&Text, &MenuText), With<RunMessageText>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(message.0, "The host is gone");
+        assert_eq!(style.ink, Some(MenuInk::Error));
+
+        let rank = world
+            .query_filtered::<&HudToggle, With<PoolsFooterRankToggle>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(rank.accent, HudToggle::default().accent);
+    }
+
     #[test]
     fn discover_pools_zero_drawer_compact_order_mid_run_review_and_zero_end() {
         let mut app = discover_app(UVec2::new(960, 540), 1.0);

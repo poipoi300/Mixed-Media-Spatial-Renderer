@@ -1,7 +1,7 @@
 //! Pools & Search workspace: Crawl pools tray (with shared `SourcesForm`
 //! `Add pool` drawer, saved pools + catalog-derived pools, inline E8 per-pool
 //! progress), Search-for tray (debounced live preview + resolved URLs),
-//! always-present Run tray (Doto count, 3 `DotMatrix::meter` bars, 24-cell
+//! always-present Run tray (Doto count, 3 progress bars, 24-cell
 //! read-only `Latest staged` strip), and Pools action bar.
 
 use bevy::prelude::*;
@@ -21,10 +21,12 @@ use super::state::{
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    Chassis, DotMatrix, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle,
-    LabelInk, LampAnimation, LampTone, StatusLamp, TextRole,
+    Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle, LabelInk,
+    LampAnimation, LampTone, StatusLamp, TextRole,
 };
-use crate::kit::{empty_note, section_label, switch, SwitchSize};
+use crate::kit::{
+    empty_note, section_label, spawn_progress_bar, switch, SwitchSize, PROGRESS_HEIGHT,
+};
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
     ActiveMenuSlider, FocusRing, MenuInk, MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
@@ -757,7 +759,7 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                 ));
             });
 
-            // Stats row: Doto staged count left + 3 DotMatrix::meter bars right.
+            // Stats row: Doto staged count left + 3 progress bars right.
             tray.spawn(Node {
                 width: Val::Percent(100.0),
                 align_items: AlignItems::Center,
@@ -811,16 +813,17 @@ fn spawn_run_tray(parent: &mut ChildSpawnerCommands) {
                                         ..default()
                                     },
                                 ));
-                                row.spawn((
+                                spawn_progress_bar(
+                                    row,
                                     Node {
                                         flex_grow: 1.0,
                                         min_width: Val::Px(40.0),
-                                        height: Val::Px(16.0),
+                                        height: Val::Px(PROGRESS_HEIGHT),
                                         ..default()
                                     },
-                                    DotMatrix::meter(0.0),
+                                    (),
                                     RunMeter(idx),
-                                ));
+                                );
                                 row.spawn((
                                     Text::new("0 / 0"),
                                     TextLayout::new_with_no_wrap(),
@@ -971,8 +974,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
                     SwitchSize::Page,
                     HudToggle {
                         on: true,
-                        accent: HudAccent::Search,
-                        disabled: false,
+                        ..default()
                     },
                 ),
                 FocusRing::default(),
@@ -1793,9 +1795,9 @@ pub(crate) fn sync_run_meters(
         Query<&mut EngravedLabel, With<RunHeading>>,
         Query<&mut Text, With<RunElapsedText>>,
         Query<&mut Text, With<RunStagedBigCount>>,
-        Query<(&RunMeter, &mut DotMatrix)>,
+        Query<(&RunMeter, &mut Node)>,
         Query<(&RunMeterReadout, &mut Text)>,
-        Query<&mut Text, With<RunMessageText>>,
+        Query<(&mut Text, &mut MenuText), With<RunMessageText>>,
     )>,
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
@@ -1904,8 +1906,8 @@ pub(crate) fn sync_run_meters(
             text.0 = staged_str.clone();
         }
     }
-    for (meter, mut dm) in &mut run_a.p4() {
-        crate::hud_style::set_slider_fraction(&mut dm, meters[meter.0.min(2)].0);
+    for (meter, mut node) in &mut run_a.p4() {
+        set!(node.width = Val::Percent(meters[meter.0.min(2)].0 * 100.0));
     }
     for (ro, mut text) in &mut run_a.p5() {
         let s = &meters[ro.0.min(2)].1;
@@ -1913,10 +1915,21 @@ pub(crate) fn sync_run_meters(
             text.0 = s.clone();
         }
     }
-    for mut text in &mut run_a.p6() {
+    let has_failed = panel
+        .pools
+        .job
+        .as_ref()
+        .is_some_and(|job| job.error.is_some());
+    for (mut text, mut style) in &mut run_a.p6() {
         if text.0 != msg_str {
             text.0 = msg_str.clone();
         }
+        let ink = if has_failed {
+            MenuInk::Error
+        } else {
+            MenuInk::SECONDARY
+        };
+        set!(style.ink = Some(ink));
     }
 }
 
