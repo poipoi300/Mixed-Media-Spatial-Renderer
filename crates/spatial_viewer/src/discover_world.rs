@@ -2066,7 +2066,6 @@ fn spawn_card(
         .map(|size| size.max_element())
         .unwrap_or(0);
     let material = materials.add(card_material(texture));
-    let bounds = Rect::from_center_size(Vec2::ZERO, half_extents * 2.0);
     let root = commands
         .spawn((
             pose,
@@ -2092,10 +2091,12 @@ fn spawn_card(
         ))
         .id();
     if let Some(quad) = assets.quad.as_ref() {
+        let geometry = FramedSurfaceGeometry::centered(half_extents * 2.0);
+        WindowFrame::attach(commands, root, quad, geometry, None, ());
         commands.spawn((
             Mesh3d(quad.clone()),
             MeshMaterial3d(material),
-            Transform::from_scale((half_extents * 2.0).extend(1.0)),
+            FramePart::Content,
             DiscoverCardSurface,
             ChildOf(root),
             Name::new(format!("discover card surface {digest}")),

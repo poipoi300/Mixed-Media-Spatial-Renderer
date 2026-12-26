@@ -1,5 +1,5 @@
-//! The frame shared by floating surfaces. The root is at the centre of
-//! the key. Only content scales with the application's pixel dimensions.
+//! Shared floating surface frame. Windows pivot at the key. Cards and
+//! screens pivot at the content centre so turning and docking stay stable.
 // The pointer resolver arrives in a separate integration change.
 #[cfg_attr(not(test), allow(dead_code))]
 mod resize;
@@ -205,7 +205,7 @@ pub(crate) fn draw_frames(
 }
 
 /// World sizes and offsets of an interactive world surface and its drag bar
-/// below it. The root entity's origin sits at the center of the drag bar.
+/// below it. A centred surface keeps its original pivot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FramedSurfaceGeometry {
     pub(crate) pixels: UVec2,
@@ -214,6 +214,7 @@ pub(crate) struct FramedSurfaceGeometry {
     pub(crate) bar: Vec2,
     /// Height of the content's center above the bar's center.
     pub(crate) bar_drop: f32,
+    key: Vec2,
     /// Content and bar together, for laying surfaces out.
     pub(crate) footprint: Vec2,
 }
@@ -221,9 +222,14 @@ pub(crate) struct FramedSurfaceGeometry {
 impl FramedSurfaceGeometry {
     /// Builds framed surface geometry from a pixel size and world units per pixel.
     pub(crate) fn from_pixel_size(pixel_size: UVec2, pixel_world_size: f32) -> Self {
-        let pixels = pixel_size.as_vec2();
+        Self::layout(
+            pixel_size.as_vec2() * pixel_world_size,
+            pixel_size,
+            pixel_world_size,
+        )
+    }
 
-        let content = pixels * pixel_world_size;
+    fn layout(content: Vec2, pixel_size: UVec2, pixel_world_size: f32) -> Self {
         let bar = BAR_PIXELS * FRAME_PIXEL;
         let bar_drop = content.y * 0.5 + BAR_GAP + bar.y * 0.5;
         Self {
@@ -232,30 +238,42 @@ impl FramedSurfaceGeometry {
             content,
             bar,
             bar_drop,
+            key: Vec2::ZERO,
             footprint: Vec2::new(content.x.max(bar.x), content.y + BAR_GAP + bar.y),
         }
     }
 
-    /// Where the content's center is, from the bar's.
+    /// A screen or image already sized in world units has its own pivot.
+    pub(crate) fn centered(content: Vec2) -> Self {
+        let mut geometry = Self::layout(
+            content,
+            (content / FRAME_PIXEL).round().as_uvec2(),
+            FRAME_PIXEL,
+        );
+        geometry.key.y = -geometry.bar_drop;
+        geometry
+    }
+
+    /// The content centre in the root's local plane.
     pub(crate) fn content_center(&self) -> Vec2 {
-        Vec2::new(0.0, self.bar_drop)
+        self.key + Vec2::new(0.0, self.bar_drop)
     }
 
     /// The bar, by which the surface is grabbed, and the whole surface.
     pub(crate) fn placeable(&self) -> Placeable {
         let half_width = self.content.x.max(self.bar.x) * 0.5;
         Placeable {
-            grab: Rect::from_center_size(Vec2::ZERO, self.bar),
+            grab: Rect::from_center_size(self.key, self.bar),
             bounds: Rect::new(
                 -half_width,
-                -self.bar.y * 0.5,
+                self.key.y - self.bar.y * 0.5,
                 half_width,
-                self.bar_drop + self.content.y * 0.5,
+                self.content_center().y + self.content.y * 0.5,
             ),
         }
     }
 
-    /// Root pose (bar center) that puts the middle of the whole surface at
+    /// Root pose that puts the middle of the whole surface at
     /// `middle`'s place, turned and scaled as it is.
     pub(crate) fn pose_with_middle_at(&self, middle: Transform) -> Transform {
         let offset = self.placeable().bounds.center().extend(0.0);
@@ -280,7 +298,7 @@ impl FramedSurfaceGeometry {
     }
 
     pub(crate) fn bar_pose(&self) -> Transform {
-        Transform::from_scale(self.bar.extend(1.0))
+        Transform::from_translation(self.key.extend(0.)).with_scale(self.bar.extend(1.0))
     }
 }
 
@@ -421,6 +439,20 @@ mod tests {
             assert_eq!(&material.0, expected);
         }
         assert_ne!(assets.idle, assets.hovered);
+    }
+
+    #[test]
+    fn a_centered_frame_preserves_the_content_pivot_and_exact_extents() {
+        let size = Vec2::new(2.53, 1.45);
+        let geometry = FramedSurfaceGeometry::centered(size);
+        assert_eq!(geometry.content, size);
+        assert_eq!(geometry.content_center(), Vec2::ZERO);
+        assert!(geometry.placeable().grab.max.y < -size.y * 0.5);
+        assert!(geometry
+            .bar_pose()
+            .translation
+            .truncate()
+            .abs_diff_eq(geometry.placeable().grab.center(), 1e-5));
     }
 
     #[test]

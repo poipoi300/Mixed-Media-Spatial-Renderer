@@ -23,6 +23,7 @@ use super::{
 use crate::manual_spacing::{PlaceableMoved, SelectionState};
 use crate::scene_pointer::ScenePointer;
 use crate::video_controls::ray_rect_hit;
+use crate::window_frame::WindowFrame;
 use crate::FlyCamera;
 
 /// The screen's panel is a unit square scaled to size.
@@ -440,6 +441,14 @@ pub(super) fn spawn_screen(
     members: Vec<Entity>,
 ) -> Entity {
     let screen = commands.spawn_empty().id();
+    WindowFrame::attach(
+        commands,
+        screen,
+        &assets.quad,
+        FramedSurfaceGeometry::centered(EMPTY_SCREEN_PIXELS * WINDOW_PIXEL_WORLD_SIZE),
+        None,
+        (),
+    );
     let panel = commands
         .spawn((
             Mesh3d(assets.quad.clone()),
@@ -629,11 +638,21 @@ type ScreenPanelTransforms<'w, 's> = Query<
 pub(super) fn layout_live_screens(
     mut commands: Commands,
     selection: Res<SelectionState>,
-    mut screens: Query<(Entity, &mut LiveScreen, &mut Transform), Without<LiveWindow>>,
+    mut screens: Query<
+        (
+            Entity,
+            &mut LiveScreen,
+            &mut Transform,
+            &mut WindowFrame,
+            &mut Placeable,
+        ),
+        Without<LiveWindow>,
+    >,
     mut windows: Query<(&LiveWindow, &mut Transform), Without<LiveScreen>>,
     mut panels: ScreenPanelTransforms,
 ) {
-    for (screen_entity, mut screen, mut screen_transform) in &mut screens {
+    for (screen_entity, mut screen, mut screen_transform, mut frame, mut placeable) in &mut screens
+    {
         if screen.members.is_empty() && !selection.pressing() {
             commands.entity(screen_entity).despawn();
             continue;
@@ -661,6 +680,10 @@ pub(super) fn layout_live_screens(
                 };
                 transform.set_if_neq(placed);
             }
+        }
+        if frame.geometry.content != layout.panel_size {
+            frame.geometry = FramedSurfaceGeometry::centered(layout.panel_size);
+            *placeable = frame.geometry.placeable();
         }
         if let Ok(mut panel) = panels.get_mut(screen.panel) {
             let sized = Transform::from_xyz(0.0, 0.0, -PANEL_DEPTH)
