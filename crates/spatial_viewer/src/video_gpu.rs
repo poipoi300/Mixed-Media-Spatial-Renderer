@@ -527,16 +527,152 @@ mod tests {
         assert_eq!(span as usize, std::mem::size_of::<Params>());
     }
 
-    #[test]
-    #[ignore = "requires a Vulkan adapter"]
-    fn sparse_video_updates_preserve_paused_layers_and_reuse_vacancies() {
+    fn headless_device() -> Option<(Device, Queue)> {
         use futures_lite::future::block_on;
         let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::VULKAN,
+            backends: Backends::PRIMARY,
             ..Default::default()
         });
-        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        let adapter = block_on(instance.request_adapter(&Default::default())).ok()?;
+        storage_limit(
+            adapter.get_downlevel_capabilities().flags,
+            adapter
+                .get_texture_format_features(TextureFormat::Rgba8Unorm)
+                .allowed_usages,
+            &adapter.limits(),
+        )?;
+        Some(block_on(adapter.request_device(&Default::default())).unwrap())
+    }
+
+    #[test]
+    fn odd_video_mip_matches_ffmpeg_and_the_shared_linear_resampler() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let mut converter = Converter::new(&device);
+        let size = UVec2::new(17, 9);
+        let handle = bevy::prelude::Assets::<Image>::default().reserve_handle();
+        let id = handle.id();
+        converter.allocate(&device, &mut [(id, size)], |_, _, _| {});
+        for fmt in ["yuv420p", "yuv420p10le"] {
+            let mut planes = Planes::parse(fmt, "left").unwrap();
+            assert!(planes.color("tv", "bt709"));
+            let mut bytes = Vec::new();
+            let luma = (0..17 * 9).map(|i| if i % 2 == 0 { 54u8 } else { 193 });
+            for code in luma
+                .chain(std::iter::repeat_n(110, 9 * 5))
+                .chain(std::iter::repeat_n(145, 9 * 5))
+            {
+                if planes.bytes == 1 {
+                    bytes.push(code);
+                } else {
+                    bytes.extend_from_slice(&(u16::from(code) * 4 + 1).to_le_bytes());
+                }
+            }
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    fmt,
+                    "-s",
+                    "17x9",
+                    "-color_range",
+                    "tv",
+                    "-colorspace",
+                    "bt709",
+                    "-chroma_sample_location",
+                    "left",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "1",
+                    "-threads:v",
+                    "1",
+                    "-sws_flags",
+                    crate::video_frame::CHROMA_FILTER,
+                    "-pix_fmt",
+                    "rgba",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let rgba = child.wait_with_output().unwrap();
+            assert!(rgba.status.success());
+            let expected =
+                spatial_api::resample::downsample_rgba8_linear_antiring(&rgba.stdout, 17, 9, 8, 4);
+            let frame = Frame {
+                source: size,
+                size,
+                planes,
+                bytes,
+                cpu_mips: false,
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            converter.encode(&device, &mut encoder, &HashMap::from([(id, &frame)]));
+            let buffer = device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 4 * 256,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                TexelCopyTextureInfo {
+                    mip_level: 1,
+                    ..converter.arrays[0].texture.as_image_copy()
+                },
+                TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: TexelCopyBufferLayout {
+                        bytes_per_row: Some(256),
+                        ..Default::default()
+                    },
+                },
+                Extent3d {
+                    width: 8,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(MapMode::Read, |result| result.unwrap());
+            device.poll(PollType::wait_indefinitely()).unwrap();
+            let data = buffer.slice(..).get_mapped_range();
+            let actual = data.chunks_exact(256).flat_map(|row| &row[..8 * 4]);
+            let max = actual
+                .zip(expected)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(max <= 2, "{fmt}: maximum error {max}");
+        }
+    }
+
+    #[test]
+    fn sparse_video_updates_preserve_paused_layers_and_reuse_vacancies() {
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
         let mut converter = Converter::new(&device);
         let images = bevy::prelude::Assets::<Image>::default();
         let handles = [(); 4].map(|_| images.reserve_handle());
