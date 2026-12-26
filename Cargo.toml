@@ -82,9 +82,137 @@ opt-level = 3
 
 # Optimizing every dependency for interactive use pushed the cold Windows
 # test build past 45 minutes. Keep the specific overrides above for tests
-# that depend on the solver and plugin frame budget.
+# that depend on the solver and plugin frame budget, plus a small set of
+# CPU-bound image/text/layout/JIT crates whose unoptimized builds dominate
+# workspace test runtime.
 [profile.test]
 opt-level = 0
 
 [profile.test.package."*"]
 opt-level = 0
+
+[profile.test.package.cranelift-codegen]
+opt-level = 2
+
+[profile.test.package.wasmtime-internal-cranelift]
+opt-level = 2
+
+[profile.test.package.png]
+opt-level = 2
+
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package.miniz_oxide]
+opt-level = 2
+
+[profile.test.package.fdeflate]
+opt-level = 2
+
+[profile.test.package.simd-adler32]
+opt-level = 2
+
+[profile.test.package.zstd]
+opt-level = 2
+
+[profile.test.package.zstd-safe]
+opt-level = 2
+
+[profile.test.package.zstd-sys]
+opt-level = 2
+
+[profile.test.package.image]
+opt-level = 2
+
+[profile.test.package.bcdec_rs]
+opt-level = 2
+
+[profile.test.package.taffy]
+opt-level = 2
+
+[profile.test.package.cosmic-text]
+opt-level = 2
+
+[profile.test.package.swash]
+opt-level = 2
+
+[profile.test.package.harfrust]
+opt-level = 2
+
+[profile.test.package.ttf-parser]
+opt-level = 2
+
+[profile.test.package.read-fonts]
+opt-level = 2
+
+[profile.test.package.skrifa]
+opt-level = 2
+
+[profile.test.package.zeno]
+opt-level = 2
+
+[profile.test.package.fontdb]
+opt-level = 2
+
+[profile.test.package.bevy_ecs]
+opt-level = 2
+
+[profile.test.package.bevy_text]
+opt-level = 2
+
+[profile.test.package.bevy_ui]
+opt-level = 2
+
+[profile.test.package.tiny-skia]
+opt-level = 2
+
+[profile.test.package.resvg]
+opt-level = 2
+
+[profile.test.package.usvg]
+opt-level = 2
+
+[profile.test.package.ab_glyph]
+opt-level = 2
+
+[profile.test.package.nalgebra]
+opt-level = 2
+
+[profile.test.package.intel_tex_2]
+opt-level = 2
+
+[profile.test.package.bevy_math]
+opt-level = 2
+
+[profile.test.package.adler2]
+opt-level = 2
+
+[profile.test.package.crc32fast]
+opt-level = 2
+
+[profile.test.package.zune-jpeg]
+opt-level = 2
+
+[profile.test.package.image-webp]
+opt-level = 2
+
+[profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.blake3]
+opt-level = 2
+
+# Small CPU-heavy workspace crates (image resampling, color morphing, SVD,
+# embedding grid refinement) where unoptimized debug loops add 30-50s of test
+# wall time on CI while adding <2s to incremental rebuilds.
+[profile.test.package.spatial_api]
+opt-level = 2
+
+[profile.test.package.spatial_morph]
+opt-level = 2
+
+[profile.test.package.spatial_pca]
+opt-level = 2
+
+[profile.test.package.spatial-plugin-embeddings]
+opt-level = 2

@@ -219,6 +219,32 @@ pub fn try_downsample_rows_linear_antiring_into<E, F>(
 where
     F: FnMut(u32, &mut [[f32; 4]]) -> Result<(), E>,
 {
+    let mut err: Option<E> = None;
+    downsample_rows_linear_antiring_dyn(src_w, src_h, dst_w, dst_h, out, &mut |sy, buf| {
+        match read_row(sy, buf) {
+            Ok(()) => true,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Non-generic core of the separable 2-pass Lanczos3 resampler so callers do
+/// not monomorphize the pixel loops into unoptimized test binaries.
+fn downsample_rows_linear_antiring_dyn(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut [u8],
+    read_row: &mut dyn FnMut(u32, &mut [[f32; 4]]) -> bool,
+) {
     let src_w = src_w.max(1);
     let src_h = src_h.max(1);
     let dst_w = dst_w.max(1);
@@ -248,7 +274,9 @@ where
     for (dy, v_span) in vert.spans.iter().enumerate() {
         let last_needed = v_span.start + v_span.len - 1;
         while loaded_until <= last_needed {
-            read_row(loaded_until, &mut src_row)?;
+            if !read_row(loaded_until, &mut src_row) {
+                return;
+            }
             let slot = (loaded_until as usize) % ring_len;
             let dst_row = &mut ring[slot * dst_w_usize..(slot + 1) * dst_w_usize];
             if src_w == dst_w {
@@ -337,8 +365,6 @@ where
             }
         }
     }
-
-    Ok(())
 }
 
 /// Fallible strip-streamed separable 2-pass linear-light premultiplied-alpha

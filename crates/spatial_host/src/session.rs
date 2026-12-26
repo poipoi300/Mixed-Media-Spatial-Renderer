@@ -2753,7 +2753,14 @@ mod tests {
             lookup: Arc::default(),
             wake: Wake::noop(),
         };
-        let previous_contact = Instant::now() - IDLE_TIMEOUT;
+        let previous_contact = Instant::now().checked_sub(IDLE_TIMEOUT).unwrap_or_else(|| {
+            // Freshly booted VMs (e.g. Windows CI runners with uptime < 10 min)
+            // cannot represent `Instant::now() - IDLE_TIMEOUT`. Sleep briefly
+            // so `previous_contact` is strictly older than `Command::Inspect`.
+            let earlier = Instant::now();
+            std::thread::sleep(Duration::from_millis(5));
+            earlier
+        });
         let (mut worker, _, _) = start.into_worker(previous_contact);
         let (reply, response) = mpsc::channel();
         worker.command(Command::Inspect(CatalogSnapshotParams::default(), reply));

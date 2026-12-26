@@ -1,0 +1,9 @@
+# Nextest configuration shared by CI and local `scripts/check.py`.
+#
+# `loaded_watchdog` intentionally saturates every CPU core with spinner threads
+# to measure epoch-watchdog latency under load, and `adversarial` checks
+# wall-clock timeout ceilings. Run both exclusively so concurrent CPU-heavy
+# tests (such as software-GPU compute shaders) cannot starve the watchdog.
+[[profile.default.overrides]]
+filter = 'package(spatial_viewer_sandbox) & (binary(loaded_watchdog) | binary(adversarial))'
+threads-required = "num-cpus"
