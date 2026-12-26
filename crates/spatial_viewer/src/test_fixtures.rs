@@ -283,6 +283,18 @@ pub(crate) fn mouse_button(app: &App, action: Action) -> MouseButton {
         .expect("a mouse button does it")
 }
 
+/// The key that does `action`.
+pub(crate) fn key(app: &App, action: Action) -> KeyCode {
+    app.world()
+        .resource::<ControlBindings>()
+        .chords(action)
+        .find_map(|chord| match chord.input {
+            spatial_viewer_ui::Input::Key(key) => Some(key),
+            _ => None,
+        })
+        .expect("a key does it")
+}
+
 /// Turns the wheel by `notches`, upward positive.
 pub(crate) fn scroll(world: &mut World, notches: f32) {
     world.write_message(MouseWheel {

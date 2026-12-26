@@ -1215,8 +1215,9 @@ fn build_app(
             Update,
             (
                 (
-                    toggle_pause_menu,
-                    // A wheel event can arrive with the pause shortcut.
+                    // A press or a wheel event can arrive with the pause
+                    // shortcut.
+                    (toggle_pause_menu, scene_pointer::yield_to_modal).chain(),
                     fit_hud_right_column,
                     toggle_hud,
                     show_look_crosshair,
@@ -4386,6 +4387,59 @@ mod tests {
             .press(pause_key);
         app.update();
         assert!(app.world().resource::<PauseMenuState>().paused);
+    }
+
+    #[test]
+    fn what_comes_with_the_pause_key_is_not_for_the_scene() {
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins(scene_pointer::ScenePointerPlugin)
+            .add_systems(
+                PreUpdate,
+                spatial_viewer_ui::update_ui_input_capture
+                    .in_set(spatial_viewer_ui::UiInputCaptureSystems),
+            )
+            .add_systems(
+                Update,
+                (
+                    toggle_pause_menu,
+                    scene_pointer::yield_to_modal,
+                    apply_fly_speed_wheel,
+                )
+                    .chain(),
+            );
+        let size = UVec2::new(800, 600);
+        let cursor = Some(size.as_vec2() * 0.5);
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+        crate::test_fixtures::camera_at(Transform::IDENTITY)
+            .with_viewport(size)
+            .spawn(app.world_mut());
+        let select = crate::test_fixtures::mouse_button(&app, Action::Select);
+        let pause = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let speed = |app: &App| app.world().resource::<NavigationSettings>().base_speed;
+        app.update();
+
+        // Opening the menu, closing it, and with it closed.
+        for (pauses, paused, scene_scrolls) in [
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let before = speed(&app);
+            let world = app.world_mut();
+            world.resource_mut::<ButtonInput<KeyCode>>().reset(pause);
+            if pauses {
+                world.resource_mut::<ButtonInput<KeyCode>>().press(pause);
+            }
+            let mut buttons = world.resource_mut::<ButtonInput<MouseButton>>();
+            buttons.reset(select);
+            buttons.press(select);
+            crate::test_fixtures::scroll(world, 1.0);
+            app.update();
+            assert_eq!(app.world().resource::<PauseMenuState>().paused, paused);
+            let pointer = app.world().resource::<scene_pointer::ScenePointer>();
+            assert_eq!(pointer.pressed().is_some(), scene_scrolls);
+            assert_eq!(speed(&app) != before, scene_scrolls, "paused: {paused}");
+        }
     }
 
     #[test]

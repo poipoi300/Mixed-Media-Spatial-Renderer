@@ -69,6 +69,19 @@ pub(crate) const DRAG_MOTION_THRESHOLD: f32 = 4.0;
 /// A motionless press held at least this long is a hold rather than a click.
 const CLICK_HOLD_SECONDS: f32 = 0.35;
 
+/// Takes the pointer from the scene as soon as a fullscreen modal is open. The
+/// key or button that opens one is read after this frame's pointer is
+/// resolved, and what else came in the same frame is not for the scene.
+pub(crate) fn yield_to_modal(
+    pause_menu: Res<PauseMenuState>,
+    capture: Res<UiInputCapture>,
+    mut pointer: ResMut<ScenePointer>,
+) {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture)) {
+        pointer.take_away();
+    }
+}
+
 /// The steps of [`ScenePointerPlugin`], in `PreUpdate`, in this order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ScenePointerSystems {
@@ -365,6 +378,15 @@ pub(crate) struct ScenePointer {
 }
 
 impl ScenePointer {
+    /// Nothing in the scene has it, or did anything with it, this frame. A
+    /// press still held is over.
+    fn take_away(&mut self) {
+        self.owner = PointerOwner::Nobody;
+        self.press = None;
+        self.right_clicked = None;
+        self.wheel.clear();
+    }
+
     /// The pointer on the view, in logical window pixels: the crosshair
     /// while the user looks around, and the system's pointer while the view
     /// lets it through to a live window.
@@ -610,7 +632,7 @@ fn aim_scene_pointer(
         let capture = capture.as_deref();
         if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture) {
             // The modal has everything, the press still held included.
-            pointer.press = None;
+            pointer.take_away();
             return;
         }
         let menu_open = capture.is_some_and(|capture| capture.context_menu_open);
@@ -674,7 +696,7 @@ fn resolve_scene_pointer(
     let right_clicked = right_clicks.read().count() > 0;
     pointer.right_clicked = None;
     if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture.as_deref()) {
-        pointer.wheel.clear();
+        pointer.take_away();
         return;
     }
 
