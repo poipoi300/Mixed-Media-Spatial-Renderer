@@ -2459,49 +2459,51 @@ pub(super) mod tests {
         assert!(check_video_pixels(0, 8640).is_err());
         assert!(check_video_pixels(20_000, 10_000).is_err());
 
-        // Exercise real ffprobe + poster verification on a synthetic 16K-wide
-        // >50 MP clip (exceeding both the 50 MP image cap and the 64 MiB image
-        // decode gate) when ffmpeg/ffprobe are available on the machine.
+        // Exercise real ffprobe + poster verification on a tiny synthetic 16K clip
+        // when ffmpeg/ffprobe are available on the machine.
+        // MJPEG, because VP9 takes 13 GB of memory for one frame of this size.
         let dir = tempfile::tempdir().unwrap();
         let clip = dir.path().join("16k.mkv");
-        let make_16k = |codec_args: &[&str]| {
-            std::process::Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=15360x3360:r=1:d=1",
-                    "-frames:v",
-                    "1",
-                ])
-                .args(codec_args)
-                .arg(&clip)
-                .status()
-                .is_ok_and(|s| s.success())
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=15360x8640:r=1:d=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "31",
+                "-threads",
+                "1",
+            ])
+            .arg(&clip)
+            .status();
+        // Without ffmpeg this part is skipped; with it, a clip that cannot be made is a failure.
+        let generated = match generated {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            status => {
+                let status = status.unwrap();
+                assert!(
+                    status.success(),
+                    "ffmpeg could not make the 16K clip: {status}"
+                );
+                true
+            }
         };
-        let generated = make_16k(&[
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "51",
-            "-threads",
-            "4",
-        ]) || make_16k(&["-c:v", "mjpeg", "-q:v", "31", "-threads", "4"]);
         if generated {
             let bytes = fs::read(&clip).unwrap();
             let (w, h, fmt, thumb, _) = verify(&bytes, || false).expect("16K video verifies");
-            assert_eq!((w, h, fmt), (15_360, 3360, "mkv"));
+            assert_eq!((w, h, fmt), (15_360, 8640, "mkv"));
             assert!(is_current_thumbnail_master(&thumb));
             let decoded = image::load_from_memory(&thumb).unwrap();
-            assert_eq!((decoded.width(), decoded.height()), (2048, 448));
+            assert_eq!((decoded.width(), decoded.height()), (2048, 1152));
         }
 
         // Verify resized video posters preserve linear-light luminance AND true
