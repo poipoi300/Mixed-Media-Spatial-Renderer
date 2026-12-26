@@ -15,7 +15,7 @@ use spatial_viewer_ui::{Action, ControlInput, EditControls, EditRequest, PauseMe
 use crate::catalog_load::CatalogLoadTask;
 use crate::folders::{ArrangementSnapshot, FolderViewState, ManualArrangement};
 use crate::live_windows::{WindowArrangement, WindowArrangementSnapshot};
-use crate::manual_spacing::SelectionState;
+use crate::scene_pointer::ScenePointer;
 
 /// Most steps kept to undo.
 const MAX_UNDO_STEPS: usize = 100;
@@ -178,7 +178,7 @@ impl ArrangementHistory {
 pub(crate) fn apply_edit_requests(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
-    selection: Res<SelectionState>,
+    pointer: Res<ScenePointer>,
     task: Res<CatalogLoadTask>,
     mut history: ResMut<ArrangementHistory>,
     mut windows: ResMut<WindowArrangement>,
@@ -186,7 +186,7 @@ pub(crate) fn apply_edit_requests(
     mut folder_view: ResMut<FolderViewState>,
 ) {
     let key_request = || {
-        if pause_menu.paused || selection.pressing() {
+        if pause_menu.paused || pointer.holds() {
             None
         } else if input.just_pressed(Action::Redo) {
             Some(EditRequest::Redo)

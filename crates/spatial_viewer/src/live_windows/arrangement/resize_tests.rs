@@ -447,3 +447,40 @@ fn restoring_an_unanswered_size_clears_its_old_edge() {
     deliver(&mut app, a, size);
     assert_eq!(*app.world().get::<Transform>(a).unwrap(), restored);
 }
+
+#[test]
+fn undo_and_redo_shortcuts_wait_for_the_pointer_to_release() {
+    use crate::arrangement_history::apply_edit_requests;
+    use crate::scene_pointer::{PointerTarget, ScenePointer};
+    use spatial_viewer_ui::EditControls;
+    let (mut app, root) = fixture(false);
+    app.init_resource::<EditControls>()
+        .add_systems(PreUpdate, apply_edit_requests);
+    let moved = Transform::from_xyz(1., 2., 3.);
+    *app.world_mut().get_mut::<Transform>(root).unwrap() = moved;
+    app.update();
+    for (key, before, after) in [
+        (KeyCode::KeyZ, moved, Transform::IDENTITY),
+        (KeyCode::KeyY, Transform::IDENTITY, moved),
+    ] {
+        app.world_mut()
+            .resource_mut::<ScenePointer>()
+            .hold_for_test(PointerTarget::Surface(root), true);
+        resize(&mut app, root, START, true);
+        let shortcut = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ControlLeft);
+            keys.press(key);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+        };
+        shortcut(&mut app);
+        assert_eq!(*app.world().get::<Transform>(root).unwrap(), before);
+        app.insert_resource(ScenePointer::default());
+        resize(&mut app, root, START, false);
+        shortcut(&mut app);
+        assert_eq!(*app.world().get::<Transform>(root).unwrap(), after);
+    }
+}
