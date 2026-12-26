@@ -276,8 +276,6 @@ struct ActivePrimDrag {
     module_key: String,
     prim_id: u32,
     space: CoordSpace,
-    plane_normal: Vec3,
-    plane_point: Vec3,
     last_world_pos: Vec3,
 }
 
@@ -1103,7 +1101,6 @@ pub(crate) fn handle_plugin_3d_interactions(
     capture: Option<Res<UiInputCapture>>,
     hud: Option<Res<HudVisibility>>,
     scene: Res<ExplorerScene>,
-    camera_query: Query<&GlobalTransform, With<FlyCamera>>,
     mut state: ResMut<PluginScene3dState>,
 ) {
     if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
@@ -1160,14 +1157,10 @@ pub(crate) fn handle_plugin_3d_interactions(
 
     // Handle active drag updates / completion.
     if let Some(mut drag) = state.active_drag.take() {
-        let mut world_pos = drag.last_world_pos;
-        if let Some(hit) = pointer.ray().and_then(|(ray_origin, ray_dir)| {
-            ray_plane_hit(ray_origin, ray_dir, drag.plane_point, drag.plane_normal)
-        }) {
-            world_pos = hit;
-            drag.last_world_pos = hit;
+        if let Some((.., point)) = primitive_under(pointer.owner()) {
+            drag.last_world_pos = point;
         }
-        let pos = world_to_space(world_pos, drag.space, &scene);
+        let pos = world_to_space(drag.last_world_pos, drag.space, &scene);
         if !pointer.holds() {
             state.pending_events.push((
                 ModuleKey::from_qualified(drag.module_key),
@@ -1217,16 +1210,10 @@ pub(crate) fn handle_plugin_3d_interactions(
         },
     ));
     if button == PointerButton::Primary && target.draggable {
-        let plane_normal = camera_query
-            .single()
-            .map(|camera| (camera.rotation() * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z))
-            .unwrap_or(Vec3::NEG_Z);
         state.active_drag = Some(ActivePrimDrag {
             module_key: module_key.to_owned(),
             prim_id,
             space: target.space,
-            plane_normal,
-            plane_point: point,
             last_world_pos: point,
         });
     }
@@ -1406,20 +1393,6 @@ fn ray_hit_target(ray_origin: Vec3, ray_dir: Vec3, shape: &HitShape) -> Option<(
             (tmin > 0.0).then(|| (tmin, ray_origin + ray_dir * tmin))
         }
     }
-}
-
-fn ray_plane_hit(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    plane_point: Vec3,
-    plane_normal: Vec3,
-) -> Option<Vec3> {
-    let denom = ray_dir.dot(plane_normal);
-    if denom.abs() < 1e-6 {
-        return None;
-    }
-    let t = (plane_point - ray_origin).dot(plane_normal) / denom;
-    (t > 0.0 && t.is_finite()).then(|| ray_origin + ray_dir * t)
 }
 
 // ---------------------------------------------------------------------------

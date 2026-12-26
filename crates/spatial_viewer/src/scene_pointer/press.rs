@@ -7,7 +7,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use spatial_viewer_ui::{Action, ControlInput, UiPointerInput};
 
-use super::{PointerOwner, PointerTarget, DRAG_MOTION_THRESHOLD};
+use super::{PointerOwner, PointerTarget, Region, DRAG_MOTION_THRESHOLD};
 use crate::video_controls::ray_plane_hit;
 
 /// A motionless press held at least this long is a hold rather than a click.
@@ -203,11 +203,23 @@ pub(super) struct Press {
     pub(super) clicks: bool,
     /// Where it has the pointer.
     pub(super) aim: Aim,
+    /// The plane through where it was made, square to the view then.
+    square_on: GlobalTransform,
+    /// Its last place on the window.
+    cursor: Option<Vec2>,
+    /// That place, from the window's cursor.
+    offset: Vec2,
+    /// A look-drag has had the cursor since.
+    adrift: bool,
+    /// Where that left the cursor.
+    left_at: Option<Vec2>,
 }
 
 impl Press {
     /// One beginning where the pointer is, by a button still to be told.
-    pub(super) fn beginning(owner: PointerOwner, aim: Aim) -> Self {
+    pub(super) fn beginning(owner: PointerOwner, aim: Aim, view: &GlobalTransform) -> Self {
+        let at = owner.target().map_or(Vec3::ZERO, |hit| hit.point);
+        let square_on = Transform::from_translation(at).with_rotation(view.rotation());
         Self {
             owner,
             by: PressedBy::Select,
@@ -215,26 +227,102 @@ impl Press {
             travelled: 0.0,
             clicks: false,
             aim,
+            square_on: square_on.into(),
+            cursor: aim.cursor,
+            offset: Vec2::ZERO,
+            adrift: false,
+            left_at: None,
         }
     }
 
-    /// Follows the pointer for a frame. While a look-drag has the cursor,
-    /// what is held stays where it was held.
-    pub(super) fn follow(&mut self, aim: Aim, looking: bool, surfaces: &Query<&GlobalTransform>) {
-        self.aim = aim;
-        let (Some(ray), PointerOwner::Target(hit)) = (aim.ray, &mut self.owner) else {
+    /// Where a look-drag leaves the cursor: at its last place in the view,
+    /// where that is what it goes on from.
+    pub(super) fn returns_to(&self) -> Option<Vec2> {
+        self.cursor
+            .filter(|_| self.phase != PressPhase::Ended && !self.stays_in_world())
+    }
+
+    /// Whether the pointer stays with a spot in the world when the view turns
+    /// (on a slider, a window or a plugin's primitive), rather than with its
+    /// place in the view.
+    fn stays_in_world(&self) -> bool {
+        self.owner.target().is_some_and(|hit| match hit.target {
+            PointerTarget::Surface(_) => hit.region != Region::Handle,
+            PointerTarget::PluginPrimitive { .. } => true,
+            _ => false,
+        })
+    }
+
+    /// The plane the pointer is followed on, for what has one.
+    fn plane(&self, surfaces: &Query<&GlobalTransform>) -> Option<GlobalTransform> {
+        let hit = self.owner.target()?;
+        match hit.target {
+            PointerTarget::Surface(surface) => surfaces.get(surface).ok().copied(),
+            PointerTarget::PluginPrimitive { .. } => Some(self.square_on),
+            _ => None,
+        }
+    }
+
+    /// Follows the window's cursor for a frame. After a look-drag, which
+    /// leaves the cursor somewhere else and the view turned, the pointer goes
+    /// on as if it were still on what it holds.
+    pub(super) fn follow(
+        &mut self,
+        cursor: Option<Vec2>,
+        surfaces: &Query<&GlobalTransform>,
+        on_window: impl Fn(Vec3) -> Option<Vec2>,
+        aim_at: impl Fn(Vec2) -> Aim,
+    ) {
+        let plane = self.plane(surfaces);
+        let stays_in_world = self.stays_in_world();
+        let hit = match &mut self.owner {
+            PointerOwner::Target(hit) => Some(hit),
+            _ => None,
+        };
+        self.aim = Aim::default();
+        let Some(cursor) = cursor else {
             return;
         };
-        let PointerTarget::Surface(surface) = hit.target else {
+        if self.adrift {
+            let spot = match (plane, &hit) {
+                (Some(plane), Some(hit)) if stays_in_world => {
+                    on_window(plane.transform_point(hit.local.extend(0.0)))
+                }
+                _ => self.cursor,
+            };
+            let left_at = self.left_at.take().unwrap_or(cursor);
+            // Behind the viewer, it is out of reach until they turn back.
+            let Some(spot) = spot else {
+                return;
+            };
+            self.offset = spot - left_at;
+            self.adrift = false;
+        }
+        self.cursor = Some(cursor + self.offset);
+        self.aim = aim_at(cursor + self.offset);
+        if let (Some(ray), Some(plane), Some(hit)) = (self.aim.ray, plane, hit) {
+            if let Some(local) = ray_plane_hit(ray.origin, *ray.direction, &plane) {
+                hit.local = local;
+                hit.point = plane.transform_point(local.extend(0.0));
+                hit.distance = hit.point.distance(ray.origin);
+            }
+        }
+    }
+
+    /// A look-drag has the cursor, for one more frame: whoever holds the
+    /// press has none, so nothing held moves by it.
+    pub(super) fn drift(&mut self, cursor: Option<Vec2>, surfaces: &Query<&GlobalTransform>) {
+        self.aim = Aim::default();
+        self.left_at = cursor;
+        if std::mem::replace(&mut self.adrift, true) {
             return;
-        };
-        let Some(plane) = surfaces.get(surface).ok().filter(|_| !looking) else {
-            return;
-        };
-        if let Some(local) = ray_plane_hit(ray.origin, *ray.direction, plane) {
-            hit.local = local;
-            hit.point = plane.transform_point(local.extend(0.0));
-            hit.distance = hit.point.distance(ray.origin);
+        }
+        // What it holds may have moved since the pointer was last on it, as a
+        // slider's knob does under the pointer.
+        let plane = self.plane(surfaces);
+        if let (Some(plane), PointerOwner::Target(hit)) = (plane, &mut self.owner) {
+            let inverse = plane.to_matrix().inverse();
+            hit.local = inverse.transform_point3(hit.point).truncate();
         }
     }
 }

@@ -1477,7 +1477,7 @@ mod tests {
         let world = app.world_mut();
         world
             .resource_mut::<ScenePointer>()
-            .hold_for_test(PointerTarget::Picture(3), false);
+            .hold_for_test(PointerTarget::Picture(3), false, None);
         world
             .resource_mut::<VideoControlsState>()
             .begin_scrub(3, ScrubGrab::Knob(0.0));

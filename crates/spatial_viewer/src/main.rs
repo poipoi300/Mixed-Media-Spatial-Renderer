@@ -3556,14 +3556,6 @@ pub(crate) fn cursor_to_render_target_position(
         return None;
     }
 
-    if cursor_position.x < 0.0
-        || cursor_position.x > window_size.x
-        || cursor_position.y < 0.0
-        || cursor_position.y > window_size.y
-    {
-        return None;
-    }
-
     Some(cursor_position / window_size * render_size.as_vec2())
 }
 
@@ -3819,8 +3811,9 @@ mod tests {
             Some(Vec2::new(400.0, 25.0))
         );
         assert_eq!(
-            cursor_to_render_target_position(&window, Vec2::new(1601.0, 500.0), render_size),
-            None
+            cursor_to_render_target_position(&window, Vec2::new(1700.0, 500.0), render_size),
+            Some(Vec2::new(850.0, 250.0)),
+            "where a press can be held"
         );
     }
 

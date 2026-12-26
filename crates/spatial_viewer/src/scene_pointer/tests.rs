@@ -286,6 +286,16 @@ impl View {
         set_primary_cursor(self.app.world_mut(), Some(cursor));
     }
 
+    /// Turns the view to the right.
+    fn turn(&mut self, radians: f32) {
+        let world = self.app.world_mut();
+        let mut cameras =
+            world.query_filtered::<(&mut Transform, &mut GlobalTransform), With<FlyCamera>>();
+        let (mut pose, mut drawn_from) = cameras.single_mut(world).unwrap();
+        pose.rotate_y(-radians);
+        *drawn_from = (*pose).into();
+    }
+
     fn move_mouse(&mut self, pixels: f32) {
         self.app.world_mut().write_message(MouseMotion {
             delta: Vec2::new(pixels, 0.0),
@@ -671,9 +681,6 @@ fn a_held_surface_gives_the_place_on_its_plane_past_its_edges() {
     set_primary_cursor(view.app.world_mut(), Some(Vec2::new(1270.0, 360.0)));
     let local = view.frame().on(card).unwrap().local;
     assert!(local.x > BILLBOARD_WORLD_SIZE * 0.6, "{local}");
-    // The look-drag has the cursor, so the place stays.
-    crate::test_fixtures::start_looking(&mut view.app);
-    assert_eq!(view.frame().on(card).unwrap().local, local);
 }
 
 #[test]

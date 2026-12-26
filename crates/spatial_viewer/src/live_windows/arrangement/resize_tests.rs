@@ -473,7 +473,7 @@ fn undo_and_redo_shortcuts_wait_for_the_pointer_to_release() {
     ] {
         app.world_mut()
             .resource_mut::<ScenePointer>()
-            .hold_for_test(PointerTarget::Surface(root), true);
+            .hold_for_test(PointerTarget::Surface(root), true, None);
         resize(&mut app, root, START, true);
         let shortcut = |app: &mut App| {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();

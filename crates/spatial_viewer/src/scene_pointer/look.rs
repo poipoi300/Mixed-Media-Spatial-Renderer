@@ -6,8 +6,8 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{Action, ControlInput, PauseMenuState, UiInputCapture, WorldRightClick};
 
+use super::{Press, ScenePointer};
 use crate::live_windows::LivePassthrough;
-use crate::manual_spacing::SelectionState;
 
 /// Raw mouse motion (device pixels) a held right button must accumulate
 /// before it counts as a look-drag; below this it is a plain right click and
@@ -33,6 +33,8 @@ pub(crate) struct RightDragCursorState {
     /// flick that crosses the threshold on the release frame, or final motion
     /// arriving on the release frame of an established look-drag).
     look_delta: Vec2,
+    /// The pointer's place and motion are the view's this frame.
+    has_pointer: bool,
     /// The threshold was crossed: the cursor is hidden and pinned to the
     /// center of the view, under the look crosshair, until release.
     dragging: bool,
@@ -54,6 +56,7 @@ impl Default for RightDragCursorState {
             accumulated_motion: 0.0,
             pending_delta: Vec2::ZERO,
             look_delta: Vec2::ZERO,
+            has_pointer: false,
             dragging: false,
             pending_cursor_restore: None,
             defer_cursor_restore: cfg!(target_os = "windows"),
@@ -68,11 +71,11 @@ impl RightDragCursorState {
         self.dragging
     }
 
-    /// True while the cursor is pinned for look-drag or waiting one frame for
-    /// a deferred post-unlock restore, so active selection drags stay anchored
-    /// instead of reading the center-warped pointer.
-    pub(crate) fn cursor_locked_or_restoring(&self) -> bool {
-        self.dragging || self.pending_cursor_restore.is_some()
+    /// The pointer's place and motion are the view's this frame: it is being
+    /// dragged around, up to and including the frame that puts the cursor
+    /// back.
+    pub(crate) fn has_pointer(&self) -> bool {
+        self.has_pointer
     }
 
     /// Classified camera-look motion delta for this frame.
@@ -99,13 +102,15 @@ pub(crate) fn manage_right_drag_cursor(
     mut mouse_motion: MessageReader<MouseMotion>,
     ui_capture: Option<Res<UiInputCapture>>,
     pause_menu: Option<Res<PauseMenuState>>,
-    selection: Option<Res<SelectionState>>,
+    pointer: Res<ScenePointer>,
     mut state: ResMut<RightDragCursorState>,
     mut right_clicks: MessageWriter<WorldRightClick>,
     passthrough: Option<Res<LivePassthrough>>,
     mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
     state.look_delta = Vec2::ZERO;
+    state.has_pointer = state.dragging || state.pending_cursor_restore.is_some();
+    let returns_to = pointer.press.as_ref().and_then(Press::returns_to);
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
@@ -127,12 +132,9 @@ pub(crate) fn manage_right_drag_cursor(
     // without a drag emits `WorldRightClick` on release so surfaces open menus
     // without capturing look.
     if input.just_pressed(Action::Look) && !menu_open {
-        state.anchor = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor)
-            .or_else(|| {
-                super::host_cursor_position(&window, Some(&cursor_options), passthrough.as_deref())
-            });
+        state.anchor = returns_to.or_else(|| {
+            super::host_cursor_position(&window, Some(&cursor_options), passthrough.as_deref())
+        });
         state.accumulated_motion = 0.0;
         state.pending_delta = Vec2::ZERO;
     }
@@ -144,6 +146,7 @@ pub(crate) fn manage_right_drag_cursor(
             state.pending_delta += frame_delta;
             if state.accumulated_motion >= RIGHT_DRAG_MOTION_THRESHOLD {
                 state.dragging = true;
+                state.has_pointer = true;
                 state.look_delta = state.pending_delta;
                 state.pending_delta = Vec2::ZERO;
                 // Move to the center before flipping grab/visibility: bevy's
@@ -170,12 +173,9 @@ pub(crate) fn manage_right_drag_cursor(
         }
         cursor_options.visible = true;
         cursor_options.grab_mode = CursorGrabMode::None;
-        // While carrying a selection drag, the carried item stayed at its
-        // pre-look screen position, so restore the cursor right back onto the
-        // grabbed handle instead of detaching it at center.
-        let restore_pos = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor);
+        // What is held stayed at its place in the view, so the cursor goes
+        // back onto it.
+        let restore_pos = returns_to;
         if state.defer_cursor_restore {
             // On Windows, Bevy applies cursor position before grab mode in the
             // same frame, so an off-center drag anchor waits one frame until
@@ -197,6 +197,7 @@ pub(crate) fn manage_right_drag_cursor(
         } else {
             // Fast flick crossed the drag threshold on the release frame:
             // suppress `WorldRightClick` and apply the flick to camera look.
+            state.has_pointer = true;
             state.look_delta = state.pending_delta + frame_delta;
         }
     }

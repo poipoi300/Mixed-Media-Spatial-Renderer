@@ -86,8 +86,7 @@ use crate::image_loading::{
 use crate::image_morph::ImageMorph;
 use crate::point_cloud::PointCloud;
 use crate::scene_pointer::{
-    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region,
-    RightDragCursorState, ScenePointer,
+    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region, ScenePointer,
 };
 use crate::tier_classifier::BillboardTierStore;
 use crate::{ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -270,16 +269,6 @@ enum PressKind {
         /// Where the player was and looked last frame, so what is held is
         /// carried along as they fly and look around.
         last_view: Transform,
-        /// Logical window cursor position where the held item was last placed
-        /// by a non-look-drag frame (or initially pressed). Kept untouched
-        /// while look-drag warps or moves the pointer so releasing look-drag
-        /// restores the cursor onto the grabbed handle even when the first
-        /// right-drag motion arrived in the same frame as right press.
-        last_pointer_logical: Option<Vec2>,
-        /// Whether right-drag camera look was active last frame (locking and
-        /// warping the cursor to center), so the ray is re-anchored to
-        /// wherever the look-drag leaves the cursor.
-        was_look_dragging: bool,
     },
     /// A press on empty world: a click clears the selection (unless it
     /// extends it), and a drag selects what the box dragged out holds.
@@ -551,19 +540,6 @@ impl SelectionState {
         self.press
             .as_ref()
             .is_some_and(|press| matches!(press.kind, PressKind::Item { .. }))
-    }
-
-    /// Logical window cursor position of the held item before any right-drag
-    /// camera look began, so releasing look-drag restores the cursor directly
-    /// onto the carried handle.
-    pub(crate) fn drag_cursor_anchor(&self) -> Option<Vec2> {
-        match self.press.as_ref()?.kind {
-            PressKind::Item {
-                last_pointer_logical,
-                ..
-            } => last_pointer_logical,
-            _ => None,
-        }
     }
 
     /// What a drag of the selection moves: the selected folders that show
@@ -878,7 +854,6 @@ pub fn handle_selection_and_drag(
     real_time: Res<Time<Real>>,
     input: ControlInput,
     pointer: Res<ScenePointer>,
-    right_drag: Option<Res<RightDragCursorState>>,
     facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
     gizmo: Res<TranslateGizmo>,
@@ -1077,10 +1052,6 @@ pub fn handle_selection_and_drag(
             anchor_ray: view_ray,
             last_ray: view_ray,
             last_view: *camera_transform,
-            last_pointer_logical: pointer.cursor(),
-            was_look_dragging: right_drag
-                .as_deref()
-                .is_some_and(RightDragCursorState::cursor_locked_or_restoring),
         }));
         // If no wheel tick arrived on the grab frame itself, finish here; if
         // one did, fall straight through so it adjusts distance immediately
@@ -1124,21 +1095,17 @@ pub fn handle_selection_and_drag(
             anchor_ray,
             last_ray,
             last_view,
-            last_pointer_logical,
-            was_look_dragging,
             ..
         } => {
-            let look_dragging = right_drag
-                .as_deref()
-                .is_some_and(RightDragCursorState::cursor_locked_or_restoring);
             let scroll_steps = pointer.wheel();
             if !*dragging {
-                if scroll_steps == 0.0 && !pointer.drags() {
-                    // Flight or camera look before the drag threshold is crossed
-                    // must not later count as a carry displacement or turn, so
-                    // keep the anchors fresh while still below the threshold.
+                let turned = last_view.rotation != camera_transform.rotation;
+                if scroll_steps == 0.0 && !turned && !pointer.drags() {
+                    // Flight before the drag threshold is crossed must not
+                    // later count as a carry displacement, so keep the anchor
+                    // fresh while still below the threshold. What is held
+                    // goes along with a view that turns, though.
                     *last_view = *camera_transform;
-                    *was_look_dragging = look_dragging;
                     return;
                 }
                 *dragging = true;
@@ -1150,17 +1117,9 @@ pub fn handle_selection_and_drag(
             let distance_scale = DRAG_DISTANCE_SCROLL_FACTOR.powf(scroll_steps);
             let view = *camera_transform;
             let view_before = std::mem::replace(last_view, view);
-            // A look-drag locks and warps the cursor to the screen's center,
-            // so what is held keeps its place in the view until it ends.
-            let view_ray = pointer.view_ray().filter(|_| !look_dragging);
-            let after_look = std::mem::replace(was_look_dragging, look_dragging);
             // The arc the cursor ray swept in the view since last frame.
+            let view_ray = pointer.view_ray();
             let swept = match view_ray {
-                Some(ray) if after_look => {
-                    *anchor_ray = ray;
-                    *last_ray = ray;
-                    Quat::IDENTITY
-                }
                 Some(ray) if ray != *last_ray => {
                     // Re-anchor before the anchor arc nears 180°, where
                     // `from_rotation_arc` degenerates; path independence
@@ -1168,12 +1127,11 @@ pub fn handle_selection_and_drag(
                     if anchor_ray.dot(ray) < 0.0 {
                         *anchor_ray = *last_ray;
                     }
-                    let swept = cursor_drag_rotation(*anchor_ray, *last_ray, ray);
-                    *last_pointer_logical = pointer.cursor();
-                    swept
+                    cursor_drag_rotation(*anchor_ray, *last_ray, ray)
                 }
-                // A still cursor (or one outside the window) contributes
-                // no rotation; flight, look and scroll still apply.
+                // A still cursor (or one outside the window, or one that
+                // looks around) contributes no rotation; flight, look and
+                // scroll still apply.
                 _ => Quat::IDENTITY,
             };
             let ray_before = std::mem::replace(last_ray, view_ray.unwrap_or(*last_ray));
@@ -2591,13 +2549,7 @@ mod tests {
     }
 
     /// Holds `grabbed` since an earlier frame, when the pointer was at `ray`.
-    fn hold_item(
-        app: &mut App,
-        grabbed: Grabbed,
-        dragging: bool,
-        ray: Vec3,
-        last_pointer_logical: Option<Vec2>,
-    ) {
+    fn hold_item(app: &mut App, grabbed: Grabbed, dragging: bool, ray: Vec3, cursor: Option<Vec2>) {
         let world = app.world_mut();
         let last_view = *world
             .query_filtered::<&Transform, With<FlyCamera>>()
@@ -2610,15 +2562,13 @@ mod tests {
         };
         world
             .resource_mut::<ScenePointer>()
-            .hold_for_test(target, dragging);
+            .hold_for_test(target, dragging, cursor);
         world.resource_mut::<SelectionState>().press = Some(PressState::new(PressKind::Item {
             grabbed,
             dragging,
             anchor_ray: ray,
             last_ray: ray,
             last_view,
-            last_pointer_logical,
-            was_look_dragging: false,
         }));
         let select = mouse_button(app, Action::Select);
         let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
@@ -2951,6 +2901,7 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .clear();
+
             crate::test_fixtures::spawn_primary_window(
                 app.world_mut(),
                 UVec2::new(800, 600),
@@ -4338,13 +4289,6 @@ mod tests {
                 .grab_mode,
             CursorGrabMode::None
         );
-        assert!(
-            !app.world()
-                .resource::<crate::RightDragCursorState>()
-                .cursor_locked_or_restoring(),
-            "ordinary look release on Windows must not queue a deferred center warp"
-        );
-
         // Next frame: genuine free pointer movement must be preserved untouched.
         let free_pos = Vec2::new(820.0, 410.0);
         app.world_mut()
@@ -4359,6 +4303,12 @@ mod tests {
                 .cursor_position(),
             Some(free_pos),
             "post-release free pointer movement must not be discarded by a spurious center warp"
+        );
+        assert!(
+            !app.world()
+                .resource::<crate::RightDragCursorState>()
+                .has_pointer(),
+            "ordinary look release on Windows must not queue a deferred center warp"
         );
     }
 

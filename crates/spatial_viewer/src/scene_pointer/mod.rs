@@ -5,7 +5,8 @@
 //!
 //! 1. Nobody, while a fullscreen modal is open or the pointer is elsewhere.
 //! 2. Whoever got the press still held, wherever the pointer went since, up
-//!    to and including the frame of its release.
+//!    to and including the frame of its release. Looking around with the
+//!    right button leaves the pointer where that press has it.
 //! 3. The interface: a HUD panel, or an open context menu. A menu of the
 //!    Discover panel in the world is on that panel, so the panel's content
 //!    has the pointer for it, and the rest of the scene stays quiet.
@@ -349,6 +350,8 @@ pub(crate) struct ScenePointer {
     aim: Aim,
     /// Where the window's cursor is, or the crosshair.
     free: Aim,
+    /// The view as last drawn.
+    view: GlobalTransform,
     owner: PointerOwner,
     press: Option<Press>,
     edges: PressEdges,
@@ -374,6 +377,10 @@ impl ScenePointer {
     /// The pointer on the view, in logical window pixels: the crosshair
     /// while the user looks around, and the system's pointer while the view
     /// lets it through to a live window.
+    ///
+    /// Whoever holds a press has no pointer, here and in the frames of
+    /// reference below, while the user looks around, and so nothing held
+    /// moves by that. Afterwards the pointer goes on from the place it had.
     pub(crate) fn cursor(&self) -> Option<Vec2> {
         self.aim.cursor
     }
@@ -485,8 +492,13 @@ impl ScenePointer {
 
 #[cfg(test)]
 impl ScenePointer {
-    /// Holds a press on `target`, begun before this frame.
-    pub(crate) fn hold_for_test(&mut self, target: PointerTarget, dragging: bool) {
+    /// Holds a press on `target`, begun before this frame at `cursor`.
+    pub(crate) fn hold_for_test(
+        &mut self,
+        target: PointerTarget,
+        dragging: bool,
+        cursor: Option<Vec2>,
+    ) {
         let owner = PointerOwner::Target(PointerHit {
             target,
             region: Region::Handle,
@@ -494,7 +506,11 @@ impl ScenePointer {
             point: Vec3::ZERO,
             local: Vec2::ZERO,
         });
-        let mut press = Press::beginning(owner, Aim::default());
+        let aim = Aim {
+            cursor,
+            ..default()
+        };
+        let mut press = Press::beginning(owner, aim, &GlobalTransform::IDENTITY);
         press.phase = PressPhase::Held;
         self.press = Some(press);
         let travelled = if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 };
@@ -607,6 +623,7 @@ fn aim_scene_pointer(
     else {
         return;
     };
+    pointer.view = *drawn_from;
     let size = window.resolution.physical_size();
     let size = view
         .render_resolution
@@ -634,8 +651,15 @@ fn aim_scene_pointer(
     // One that has ended already, and only waits to be told so, is not
     // followed any more.
     if let Some(press) = pointer.press.as_mut().filter(|_| pointer.edges.is_told()) {
-        let looking = view.right_drag.cursor_locked_or_restoring();
-        press.follow(pointer.free, looking, &surfaces);
+        if view.right_drag.has_pointer() {
+            press.drift(host_cursor, &surfaces);
+        } else {
+            let on_window = |point| {
+                let viewport = camera.world_to_viewport(drawn_from, point).ok()?;
+                Some(viewport / size.as_vec2() * window.size())
+            };
+            press.follow(host_cursor, &surfaces, on_window, aim_at);
+        }
     }
 
     let capture = capture.as_deref();
@@ -678,10 +702,14 @@ fn resolve_scene_pointer(
     offers: Res<PointerOffers>,
     pause_menu: Option<Res<PauseMenuState>>,
     capture: Option<Res<UiInputCapture>>,
+    right_drag: Res<RightDragCursorState>,
     mut pointer: ResMut<ScenePointer>,
 ) {
     let pointer = &mut *pointer;
-    let travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
+    let mut travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
+    if right_drag.has_pointer() {
+        travelled = 0.0;
+    }
     pointer.wheel.clear();
     let notches = wheel.read().map(spatial_viewer_ui::wheel_notches);
     pointer.wheel.extend(notches);
@@ -717,7 +745,7 @@ fn resolve_scene_pointer(
         None => owner_among(&place, |_| true),
     };
 
-    let begin = Press::beginning(hovered.clone(), pointer.free);
+    let begin = Press::beginning(hovered.clone(), pointer.free, &pointer.view);
     // One that is still to be told is where the pointer is.
     let held = pointer
         .press

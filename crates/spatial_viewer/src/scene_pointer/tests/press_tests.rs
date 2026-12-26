@@ -2,18 +2,18 @@
 
 use bevy::time::TimeUpdateStrategy;
 use spatial_viewer_sandbox::PluginEvent;
-use spatial_viewer_ui::{BillboardControls, Chord, ControlBindings, Input};
+use spatial_viewer_ui::{BillboardControls, Chord, ControlBindings, Input, SelectionBox};
 
 use super::*;
 use crate::audio_stream::AudioPlaybackState;
 use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable, PlaceableMoved};
-use crate::test_fixtures::key;
+use crate::test_fixtures::{key, start_looking, stop_looking};
 use crate::video_controls::{release_slider_drag, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{handle_video_strip_input, strip_for_test};
 use crate::viewer_plugins::scene_3d::handle_plugin_3d_interactions;
 
-/// Off the middle of the view.
+/// Off the middle of the view, which is where a look-drag has the cursor.
 const ASIDE: Vec2 = Vec2::new(900.0, 250.0);
 
 /// The pointer aside, with everyone there who drags something.
@@ -56,18 +56,38 @@ fn spawn_placeable(view: &mut View, at: Vec3) -> Entity {
     item
 }
 
-/// Something a press drags.
+/// Everything a press drags that does not turn with the view.
 #[derive(Clone, Copy, Debug)]
 enum Dragged {
+    Arrow,
+    SelectionBox,
     Slider,
     Primitive,
 }
 
 impl Dragged {
+    const ALL: [Self; 4] = [
+        Self::Arrow,
+        Self::SelectionBox,
+        Self::Slider,
+        Self::Primitive,
+    ];
+
     /// Puts it under the pointer.
     fn place(self, view: &mut View) {
         let at = under_pointer(view);
         match self {
+            Self::Arrow => {
+                let item = spawn_placeable(view, at);
+                let world = view.app.world_mut();
+                world
+                    .resource_mut::<TranslateGizmo>()
+                    .set_for_test(item, at - Vec3::X * 1.2, 2.0);
+                world
+                    .resource_mut::<SelectionState>()
+                    .select_only([], [], [item]);
+            }
+            Self::SelectionBox => {}
             Self::Slider => {
                 let world = view.app.world_mut();
                 let mut video = crate::test_fixtures::point(10, at + Vec3::Y * 3.0);
@@ -95,6 +115,11 @@ impl Dragged {
     fn dragged_to(self, view: &mut View) -> Option<f32> {
         let world = view.app.world_mut();
         match self {
+            Self::Arrow => {
+                let mut items = world.query_filtered::<&Transform, With<Placeable>>();
+                Some(items.single(world).unwrap().translation.x)
+            }
+            Self::SelectionBox => world.resource::<SelectionBox>().rect.map(|rect| rect.max.x),
             Self::Slider => {
                 let controls = world.resource::<VideoControlsState>();
                 controls.dragged_slider()?;
@@ -113,6 +138,122 @@ impl Dragged {
             }
         }
     }
+}
+
+#[test]
+fn looking_around_moves_nothing_that_is_dragged() {
+    for dragged in Dragged::ALL {
+        let mut view = view_with_draggers();
+        dragged.place(&mut view);
+        view.button(Action::Select, true);
+        view.frame();
+        let drag = |view: &mut View, from: Vec2| {
+            view.move_mouse(20.0);
+            view.point_at(from + Vec2::X * 20.0);
+            view.frame();
+            dragged.dragged_to(view).expect("it is dragged")
+        };
+        let from = drag(&mut view, ASIDE);
+        let from_cursor = view.cursor;
+        let before = drag(&mut view, from_cursor);
+        let step = before - from;
+        assert!(step > 0.0, "{dragged:?} went from {from} to {before}");
+
+        start_looking(&mut view.app);
+        for _ in 0..3 {
+            view.turn(0.05);
+            view.move_mouse(30.0);
+            view.frame();
+            let now = dragged.dragged_to(&mut view);
+            assert_eq!(now, Some(before), "{dragged:?} moved with the view");
+        }
+        stop_looking(&mut view.app);
+        view.frame();
+        assert_eq!(dragged.dragged_to(&mut view), Some(before));
+        view.frame();
+        let after = dragged.dragged_to(&mut view).expect("it is held still");
+        assert!(
+            (after - before).abs() < step * 0.01,
+            "{dragged:?} jumped from {before} to {after}, {step} a step"
+        );
+
+        // From wherever the cursor is now, it goes on.
+        let world = view.app.world_mut();
+        let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
+        let cursor = windows.single(world).unwrap().cursor_position().unwrap();
+        let again = drag(&mut view, cursor) - after;
+        assert!(
+            (0.7..1.4).contains(&(again / step)),
+            "{dragged:?} went {again} on, and {step} before"
+        );
+    }
+}
+
+#[test]
+fn a_held_press_has_no_pointer_while_the_user_looks_around() {
+    for kind in Kind::ALL.map(Some).into_iter().chain([None]) {
+        let mut view = View::over(kind.as_slice());
+        if kind != Some(Kind::AxisGizmo) {
+            view.point_at(ASIDE);
+        }
+        if let Some(kind) = kind {
+            view.place(kind, NEAR);
+        }
+        let context = format!("{kind:?}");
+        view.button(Action::Select, true);
+        let point = |pointer: &ScenePointer| pointer.target().map(|hit| hit.point);
+        let pointer = view.frame();
+        let (held_at, on) = (pointer.cursor(), point(pointer));
+        assert_eq!(held_at, Some(view.cursor), "{context}");
+
+        start_looking(&mut view.app);
+        for _ in 0..3 {
+            view.turn(0.05);
+            view.move_mouse(30.0);
+            let pointer = view.frame();
+            assert!(pointer.holds() && !pointer.drags(), "{context}: no drag");
+            assert_eq!(pointer.cursor(), None, "{context}");
+            assert_eq!(pointer.render_position(), None, "{context}");
+            assert_eq!((pointer.ray(), pointer.view_ray()), (None, None));
+            assert_eq!(point(pointer), on, "{context}");
+        }
+        stop_looking(&mut view.app);
+        view.frame();
+        let pointer = view.frame();
+        // What the user works on is in the world, and the rest turns along.
+        let in_world = matches!(
+            kind,
+            Some(Kind::StripButton | Kind::PanelContent | Kind::CardButton | Kind::PluginPrimitive)
+        );
+        let cursor = pointer.cursor().expect("it is back");
+        if in_world {
+            let slip = point(pointer).unwrap().distance(on.unwrap());
+            assert!(slip < 1e-3, "{context}: it slipped by {slip}");
+            assert!(cursor.distance(held_at.unwrap()) > 50.0, "{context}");
+        } else {
+            assert_eq!(Some(cursor), held_at, "{context}");
+        }
+        view.button(Action::Select, false);
+        assert!(view.frame().clicked(), "{context}: the mouse held still");
+    }
+}
+
+#[test]
+fn the_crosshair_points_while_the_user_looks_around() {
+    let mut view = View::over(&[]);
+    let card = view.place(Kind::Card, FAR);
+    view.point_at(ASIDE);
+    assert_eq!(*view.frame().owner(), PointerOwner::Space);
+    start_looking(&mut view.app);
+    assert_eq!(spot(view.frame().owner()), Some(card.clone()));
+    view.button(Action::Select, true);
+    assert_eq!(view.frame().pressed().and_then(spot), Some(card.clone()));
+    // Let go of the look, the card is still held by its middle.
+    stop_looking(&mut view.app);
+    view.frame();
+    let pointer = view.frame();
+    assert_eq!(spot(pointer.owner()), Some(card));
+    assert_eq!(pointer.cursor(), Some(View::SIZE.as_vec2() * 0.5));
 }
 
 #[test]
