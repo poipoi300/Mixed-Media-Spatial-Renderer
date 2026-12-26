@@ -41,16 +41,20 @@ fn canonicalize_path(path: PathBuf) -> PathBuf {
     canonical
 }
 
+/// Where the built viewer looks for DLSS 5 by itself. A directory somebody
+/// named stays as they named it, since a link they chose may point elsewhere
+/// later. One found beside the sources is a link of this worktree, so it is
+/// resolved to be the same in all of them.
 fn resolve_dlss5_default_dir(viewer_root: &Path) -> Option<PathBuf> {
     for var in ["SPATIAL_DLSS5_DIR", "DLSS5_DIR"] {
         if let Some(value) = resolve_env_path(var, viewer_root) {
-            return Some(canonicalize_path(value));
+            return Some(value);
         }
     }
     if let Some(sdk_dir) = resolve_env_path("SPATIAL_VIEWER_SDK_DIR", viewer_root) {
         let candidate = sdk_dir.join("dlss5");
         if has_dlss5_model(&candidate) {
-            return Some(canonicalize_path(candidate));
+            return Some(candidate);
         }
     }
     let local = viewer_root.join(".sdks").join("dlss5");
