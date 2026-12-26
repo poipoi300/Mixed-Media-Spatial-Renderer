@@ -176,9 +176,8 @@ pub fn present_hover_tip<'a>(
         }
     }
 
-    let text_h = layouts
-        .map(|l| l.size.y / l.scale_factor.max(f32::EPSILON))
-        .fold(0.0_f32, f32::max);
+    // Bevy has already divided this size by the scale factor.
+    let text_h = layouts.map(|l| l.size.y).fold(0.0_f32, f32::max);
 
     for (mut node, mut visibility, computed) in chips {
         let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
@@ -507,6 +506,55 @@ mod tests {
         let (anchor, room) = clear_of_panels(undo, edit, [status].into_iter(), bounds);
         let placed = hover_tip_rect(anchor, tip, room);
         assert_eq!(placed.min, Vec2::new(undo.min.x, edit.max.y + TIP_GAP));
+    }
+
+    #[test]
+    fn a_tip_too_tall_for_its_chip_widens_at_every_scale() {
+        for scale_factor in [1.0, 2.0] {
+            let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+            let (standard, room) = tip_limits(bounds);
+            let mut world = World::new();
+            let chip = world
+                .spawn((
+                    Node {
+                        display: Display::Flex,
+                        ..default()
+                    },
+                    Visibility::Hidden,
+                    computed_box(Vec2::new(standard, room)),
+                ))
+                .id();
+            let layout = bevy::text::TextLayoutInfo {
+                scale_factor,
+                size: Vec2::new(standard, room * 1.2),
+                ..default()
+            };
+            let mut dwell = HoverTipDwell::default();
+            let mut chips = world.query::<(&mut Node, &mut Visibility, &ComputedNode)>();
+            // The pointer rests, the tip appears, and its layout is known.
+            for _ in 0..3 {
+                let target = HoverTipTarget {
+                    entity: chip,
+                    anchor: Rect::new(100.0, 100.0, 200.0, 130.0),
+                    text: "A long address".to_owned(),
+                    keyboard: false,
+                };
+                present_hover_tip(
+                    Some(target),
+                    Some(bounds),
+                    TIP_DWELL_SECS,
+                    &mut dwell,
+                    chips.iter_mut(&mut world),
+                    std::iter::empty(),
+                    std::iter::once(&layout),
+                );
+            }
+            let width = world.get::<Node>(chip).unwrap().max_width;
+            assert!(
+                matches!(width, Val::Px(width) if width > standard),
+                "at {scale_factor}: {width:?}"
+            );
+        }
     }
 
     #[test]
