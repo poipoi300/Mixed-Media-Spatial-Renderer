@@ -144,6 +144,7 @@ mod stream_relay;
 mod target_viewport;
 mod trajectories;
 mod ui_gallery;
+mod ui_picture_bias;
 mod video_controls;
 mod video_frame;
 mod video_gpu;
@@ -232,6 +233,7 @@ use tile_cache::TileCacheConfig;
 use trajectories::{
     handle_trajectory_actions, sync_trajectory_overlay, Autopilot, TrajectoryPaths,
 };
+use ui_picture_bias::NATIVE_MIP_BIAS;
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
     handle_video_keyboard, release_slider_drag, remember_playback_positions,
@@ -1038,6 +1040,7 @@ fn build_app(
         .add_plugins(VideoStripPlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
+        .add_plugins(ui_picture_bias::UiPictureBiasPlugin)
         .add_plugins(frame_pacing::FramePacingPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
@@ -2952,12 +2955,6 @@ fn toggle_pause_menu(
     pause_menu.escape_pressed();
     stop_camera(&mut query);
 }
-
-/// Trilinear filtering blends in the next smaller mip, which leaves a picture
-/// about a fifth softer than a clean downscale to its size on screen. Half a
-/// mip more detail undoes that and flickers no more in motion; a whole mip
-/// shimmers.
-const NATIVE_MIP_BIAS: f32 = -0.5;
 
 /// Spatial scaling already changes the texture derivatives. Only a temporal
 /// reconstruction can resolve detail above the rendered pixel grid.
