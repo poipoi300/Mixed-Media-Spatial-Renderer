@@ -180,18 +180,17 @@ impl CameraByHand<'_> {
 pub(crate) struct FitPicture(pub(crate) usize);
 
 /// The picture this frame's double-click flies to and selects. Two clicks on
-/// a video stay two clicks, and so do two that add to the selection.
+/// a video stay two clicks.
 pub(crate) fn double_clicked_picture(
     pointer: &ScenePointer,
-    input: &ControlInput,
     scene: &ExplorerScene,
 ) -> Option<usize> {
     let &PointerTarget::Picture(image_id) = pointer.double_clicked()? else {
         return None;
     };
     let is_picture = |point: &BillboardPoint| point.image_id == image_id && !point.is_video;
-    (!input.pressed(Action::AddToSelection) && scene.image_points.iter().any(is_picture))
-        .then_some(image_id)
+    let mut points = scene.image_points.iter();
+    points.any(is_picture).then_some(image_id)
 }
 
 /// Starts a flight that fits something to the view: the selection when the
@@ -215,7 +214,7 @@ pub(crate) fn fit_selection_to_view(
     mut flight: ResMut<CameraFlight>,
 ) {
     let asked = asked.read().last().map(|&FitPicture(image_id)| image_id);
-    let picture = asked.or_else(|| double_clicked_picture(&pointer, &input, &scene));
+    let picture = asked.or_else(|| double_clicked_picture(&pointer, &scene));
     let fit_all = input.just_pressed(Action::FitAll);
     let fits = picture.is_some() || fit_all || input.just_pressed(Action::FitSelection);
     if pause_menu.paused || !fits {

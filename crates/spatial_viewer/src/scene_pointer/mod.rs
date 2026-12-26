@@ -325,6 +325,9 @@ struct Press {
     /// It was the action that selects, rather than another use of the left
     /// button by the interface.
     selects: bool,
+    /// It added to the selection, or the wheel turned while it was held: no
+    /// part of a double-click.
+    stands_alone: bool,
     began_at: f32,
     held_for: f32,
     travelled: f32,
@@ -460,7 +463,7 @@ impl ScenePointer {
         let click = self
             .press
             .as_ref()
-            .filter(|press| press.selects && self.clicked());
+            .filter(|press| press.selects && !press.stands_alone && self.clicked());
         let Some((target, began_at)) =
             click.and_then(|press| Some((press.clicks.target()?.target.clone(), press.began_at)))
         else {
@@ -518,6 +521,7 @@ impl ScenePointer {
             clicks: owner.clone(),
             owner,
             selects: true,
+            stands_alone: false,
             began_at: 0.0,
             held_for: 0.0,
             travelled: if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 },
@@ -732,6 +736,7 @@ fn resolve_scene_pointer(
             owner: hovered.clone(),
             clicks,
             selects,
+            stands_alone: input.pressed(Action::AddToSelection) || !pointer.wheel.is_empty(),
             began_at: now,
             held_for: 0.0,
             travelled: 0.0,
@@ -743,6 +748,7 @@ fn resolve_scene_pointer(
         .filter(|press| press.phase != PressPhase::Ended)
     {
         press.held_for = now - press.began_at;
+        press.stands_alone |= !pointer.wheel.is_empty();
         if input.pressed(Action::Select) || ui_pointer.primary_pressed() {
             press.travelled += travelled;
             press.phase = PressPhase::Held;

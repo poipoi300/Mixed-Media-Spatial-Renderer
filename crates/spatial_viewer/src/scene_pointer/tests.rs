@@ -635,6 +635,37 @@ fn two_quick_clicks_on_one_thing_are_a_double_click() {
     let mut view = View::over(&[]);
     click(&mut view, 1, 0.0);
     assert_eq!(click(&mut view, 5, 0.0), None, "on nothing");
+
+    // Neither of the two may add to the selection, or move the picture with
+    // the wheel.
+    for special in 0..2 {
+        let (mut view, _) = over_picture();
+        for nth in 0..2 {
+            if nth == special {
+                let mut keys = view.app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(KeyCode::ShiftLeft);
+            }
+            view.button(Action::Select, true);
+            view.frame();
+            // It need not be held until the button is up.
+            let mut keys = view.app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::ShiftLeft);
+            view.button(Action::Select, false);
+            assert_eq!(view.frame().double_clicked(), None, "Shift with {special}");
+        }
+
+        let (mut view, _) = over_picture();
+        for nth in 0..2 {
+            view.button(Action::Select, true);
+            view.frame();
+            if nth == special {
+                scroll(view.app.world_mut(), 1.0);
+            }
+            view.frame();
+            view.button(Action::Select, false);
+            assert_eq!(view.frame().double_clicked(), None, "wheel in {special}");
+        }
+    }
 }
 
 #[test]

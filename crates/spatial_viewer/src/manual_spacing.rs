@@ -895,7 +895,7 @@ pub fn handle_selection_and_drag(
 
     if pointer.ended() {
         let selection = &mut *selection;
-        let flown_to = double_clicked_picture(&pointer, &input, &stores.scene);
+        let flown_to = double_clicked_picture(&pointer, &stores.scene);
         if let Some(press) = selection.press.take() {
             if let PressKind::Box {
                 extend, dragging, ..
