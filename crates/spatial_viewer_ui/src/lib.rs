@@ -543,6 +543,13 @@ pub struct BenchmarkReport {
     pub report_path: Result<std::path::PathBuf, String>,
 }
 
+impl BenchmarkReport {
+    /// Why the run says nothing about the catalog, if it does not.
+    fn invalid(&self) -> Option<&str> {
+        self.bottleneck.strip_prefix("INVALID: ")
+    }
+}
+
 #[derive(Resource)]
 pub struct BenchmarkControls {
     pub phase: BenchmarkPhase,
@@ -617,6 +624,25 @@ impl BenchmarkControls {
                 .map(|report| report.summary.clone())
                 .unwrap_or_else(|| "Complete".to_owned()),
         }
+    }
+
+    /// The finished run in a sentence or two: its frame rate, unless the run
+    /// says nothing about the catalog, and a report that was not written.
+    fn outcome(&self) -> String {
+        let summary = self.status_line();
+        let invalid = self.report.as_ref().and_then(BenchmarkReport::invalid);
+        let mut outcome = match invalid {
+            Some(reason) => format!("Benchmark invalid: {reason}."),
+            // The first line has the frame rate; the page has the rest.
+            None => format!(
+                "Benchmark done: {}.",
+                summary.lines().next().unwrap_or_default()
+            ),
+        };
+        if let Some(Err(error)) = self.report.as_ref().map(|report| &report.report_path) {
+            outcome.push_str(&format!(" Its report was not written: {error}."));
+        }
+        outcome + " Details are under Menu, Experimental."
     }
 
     /// Multi-line detail for the expanded panel.
@@ -2683,12 +2709,7 @@ pub fn announce_benchmark(
     let finished = *was_recording && benchmark.phase == BenchmarkPhase::Complete;
     *was_recording = benchmark.phase == BenchmarkPhase::Recording;
     if finished && !(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental) {
-        // The summary's first line has the frame rate; the page has the rest.
-        let summary = benchmark.status_line();
-        let frames = summary.lines().next().unwrap_or_default();
-        notices.post(format!(
-            "Benchmark done: {frames}. Details are under Menu, Experimental."
-        ));
+        notices.post(benchmark.outcome());
     }
 }
 
@@ -5447,7 +5468,7 @@ mod tests {
             decode_busy_fraction: 0.0,
             starved_fraction: 0.0,
             upload_mib_per_second: 0.0,
-            report_path: Err("not written".to_owned()),
+            report_path: Ok("report.json".into()),
         });
         for (phase, notices) in [
             (BenchmarkPhase::Recording, 1),
@@ -5459,6 +5480,56 @@ mod tests {
             let shown = app.world().resource::<ViewerNotices>().text();
             assert_eq!(shown.lines().count(), notices, "{shown}");
         }
+        let benchmark = app.world().resource::<BenchmarkControls>();
+        assert!(app
+            .world()
+            .resource::<ViewerNotices>()
+            .text()
+            .contains(&benchmark.outcome()));
+    }
+
+    /// A run that measured nothing, or whose report is lost, never reads as a
+    /// plain result, and the page keeps the last run until the next starts.
+    #[test]
+    fn a_benchmark_says_when_it_is_invalid_or_was_not_saved() {
+        let mut benchmark = BenchmarkControls {
+            phase: BenchmarkPhase::Complete,
+            ..default()
+        };
+        let mut outcome = |bottleneck, report_path| {
+            benchmark.report = Some(BenchmarkReport {
+                summary: format!("240 fps\n\n    {bottleneck}"),
+                bottleneck,
+                stages: Vec::new(),
+                fps: 240.0,
+                p95_ms: 5.0,
+                p99_ms: 6.0,
+                sampled_frames: 900,
+                decode_busy_fraction: 0.0,
+                starved_fraction: 0.0,
+                upload_mib_per_second: 0.0,
+                report_path,
+            });
+            (benchmark.outcome(), benchmark.detail_lines())
+        };
+        let saved = || Ok(std::path::PathBuf::from("report.json"));
+        let end = "Details are under Menu, Experimental.";
+
+        let (good, page) = outcome("none", saved());
+        assert_eq!(good, format!("Benchmark done: 240 fps. {end}"));
+        assert!(page.contains("saved report.json"));
+        let (invalid, page) = outcome("INVALID: nothing was in view", saved());
+        let reason = "nothing was in view";
+        assert_eq!(invalid, format!("Benchmark invalid: {reason}. {end}"));
+        assert!(page.contains(reason));
+        let (unsaved, page) = outcome("none", Err("disk full".to_owned()));
+        let lost = "Its report was not written: disk full.";
+        assert_eq!(unsaved, format!("Benchmark done: 240 fps. {lost} {end}"));
+        assert!(page.contains("not saved: disk full"));
+
+        assert!(benchmark.status_line().starts_with("240 fps"));
+        benchmark.request_start();
+        assert!(benchmark.report.is_none());
     }
 
     /// The Billboards panel opens on its controls. The loading counters are
