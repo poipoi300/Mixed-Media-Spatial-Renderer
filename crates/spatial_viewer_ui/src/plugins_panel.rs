@@ -2533,6 +2533,9 @@ pub fn handle_plugins_buttons(
     if open && !was_open {
         panel.request_list();
     }
+    if was_open && !open {
+        panel.cancel_question();
+    }
     if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginField) {
         if let Some(field_index) = panel.editing_field.take() {
             panel.set_text_field(field_index, typed);
@@ -4728,5 +4731,33 @@ mod tests {
         let disabled_summary = panel.viewer_modules_summary_text(&panel.plugins()[0]);
         assert!(disabled_summary.contains("Disabled"), "{disabled_summary}");
         assert!(!disabled_summary.contains("Fault:"), "{disabled_summary}");
+    }
+
+    /// A question left open is asked again, not found still open, whether the
+    /// menu closes or shows another page.
+    #[test]
+    fn leaving_the_page_cancels_its_question() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<TextEntry>()
+            .add_plugins(PluginsPanelPlugin);
+        let leave: [fn(&mut PauseMenuState); 2] = [PauseMenuState::resume, |menu| {
+            menu.open_page(PauseScreen::Settings);
+        }];
+        for leave in leave {
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_page(PauseScreen::Plugins);
+            let mut panel = ready(vec![]);
+            panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+            app.insert_resource(panel);
+            app.update();
+            assert!(app.world().resource::<PluginsPanel>().plan().is_some());
+
+            leave(&mut app.world_mut().resource_mut::<PauseMenuState>());
+            app.update();
+            assert!(app.world().resource::<PluginsPanel>().plan().is_none());
+        }
     }
 }
