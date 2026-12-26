@@ -43,10 +43,10 @@ use spatial_api::ProjectionPage;
 use spatial_geometry::{block_extent, SlotGrid};
 use spatial_viewer_ui::{
     Action, Animation, AnimationSettings, BillboardControls, BillboardFacingSettings, ControlInput,
-    FolderControls, FolderRequest, PauseMenuState, TextEntry, TextEntryTarget,
+    EditRequest, FolderControls, FolderRequest, PauseMenuState, TextEntry, TextEntryTarget,
 };
 
-use crate::arrangement_history::{step_arrangement, ArrangementHistory};
+use crate::arrangement_history::ArrangementHistory;
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::catalog_load::CatalogLoadTask;
 use crate::hover_growth::BillboardGrowth;
@@ -55,7 +55,6 @@ use crate::image_loading::{
     ImageLoadingState, MediaBillboard,
 };
 use crate::image_morph::ImageMorph;
-use crate::live_windows::WindowArrangement;
 use crate::manual_spacing::{ImagePointIndex, SelectionState};
 use crate::point_cloud::PointCloud;
 use crate::scene_pointer::{PointerTarget, Region, ScenePointer};
@@ -1761,13 +1760,10 @@ pub(crate) fn apply_folder_requests(
 pub(crate) fn record_arrangement_history(
     selection: Res<SelectionState>,
     task: Res<CatalogLoadTask>,
-    mut windows: ResMut<WindowArrangement>,
     mut history: ResMut<ArrangementHistory>,
 ) {
-    if selection.pressing() {
-        history.adopt(&mut windows);
-    } else {
-        history.record(&task.arrangement(), &mut windows);
+    if !selection.pressing() {
+        history.record(&task.arrangement());
     }
 }
 
@@ -1842,7 +1838,6 @@ pub(crate) fn apply_folder_commands(
     mut rename: ResMut<FolderRename>,
     mut text_entry: ResMut<TextEntry>,
     mut history: ResMut<ArrangementHistory>,
-    mut windows: ResMut<WindowArrangement>,
     index: Res<ImagePointIndex>,
     scene: Res<ExplorerScene>,
     task: Res<CatalogLoadTask>,
@@ -1896,13 +1891,8 @@ pub(crate) fn apply_folder_commands(
                 folder_view.relayout(Some(folder));
             }
             FolderCommand::Move { folder } => selection.select_only_folder(folder.clone()),
-            FolderCommand::Undo | FolderCommand::Redo => step_arrangement(
-                &mut history,
-                &mut task.arrangement(),
-                &mut windows,
-                &mut folder_view,
-                *command == FolderCommand::Undo,
-            ),
+            FolderCommand::Undo => history.request = Some(EditRequest::Undo),
+            FolderCommand::Redo => history.request = Some(EditRequest::Redo),
             FolderCommand::SetTagShown { folder, shown } => {
                 task.arrangement().set_tag_shown(folder, *shown);
                 folder_view.relayout(None);
@@ -2942,7 +2932,6 @@ mod tests {
         });
         let mut app = crate::test_fixtures::scene_app_with(scene);
         app.init_resource::<FolderRename>()
-            .init_resource::<WindowArrangement>()
             .insert_resource(ImageLoadingState::new(vec![shown], 1 << 30, 1, 0))
             .add_systems(Update, apply_folder_commands);
         app.world_mut()

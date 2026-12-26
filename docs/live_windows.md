@@ -131,8 +131,19 @@ density until the application draws again. The built-in session sends
 xdg toplevel configures within the application's size limits. It sends at
 most one update per 34 ms while dragging and a final configure on release.
 The dimensions the client actually draws determine the new geometry, even
-if a terminal rounds to whole character cells. Undo keeps the size and
-placement together for the life of the arrangement.
+if a terminal rounds to whole character cells.
+
+A completed drag or command makes one undo step. It holds what the user
+asked for before and after: a fixed point (the edge opposite the dragged one,
+or after a move the window's key) and a size, or a place among the row's
+neighbours. How the application answers never enters a step, so undo does not
+wait for it, and redo asks for the same size again. A size an application
+takes by itself is part of where the next gesture starts.
+
+A step that would change nothing on screen, such as one the application
+refused, is skipped. While an answer is still out, undo takes that request
+back first. Undoing a deletion brings back a still-running window and asks
+for its last size. Windows, Discover and pictures share the last 100 steps.
 
 Windows uses the captured window's visible bounds to calculate the outer
 size for `SetWindowPos`. On niri, only floating windows can be resized
