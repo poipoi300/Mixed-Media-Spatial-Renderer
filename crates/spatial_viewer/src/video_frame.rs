@@ -22,7 +22,11 @@ pub const NATIVE_FILTER: &str = concat!(
     "yuv420p10le|yuv422p10le|yuv444p10le|yuvj420p|yuvj422p|yuvj444p|rgba,",
     "showinfo=checksum=0"
 );
-pub const OUTPUT: [&str; 11] = [
+/// Match the shader's chroma interpolation wherever CPU consumers need RGBA.
+pub const CHROMA_FILTER: &str = "bilinear+full_chroma_int+accurate_rnd";
+pub const OUTPUT: [&str; 13] = [
+    "-sws_flags",
+    CHROMA_FILTER,
     "-nostats",
     "-loglevel",
     "info",

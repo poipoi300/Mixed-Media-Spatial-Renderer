@@ -1541,6 +1541,21 @@ mod tests {
     }
 
     #[test]
+    fn video_poster_interpolates_chroma_at_the_playback_sample_location() {
+        let Some(fixtures) = rotation_fixtures() else {
+            return;
+        };
+        let poster =
+            crate::media_decode::single_video_preview(&fixtures.join("video-0.mp4"), 320).unwrap();
+        // At the yellow/blue boundary, left-sited 4:2:0 interpolates to
+        // [218, 219, 255]. Replicating each sample gives [250, 254, 1].
+        let index = poster.stride() * 20 + 87 * 4;
+        for (actual, expected) in poster.rgba[index..index + 3].iter().zip([218, 219, 255]) {
+            assert!(actual.abs_diff(expected) <= 2, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
     fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
         let Some(fixtures) = rotation_fixtures() else {
             return;

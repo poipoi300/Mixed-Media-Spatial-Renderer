@@ -1219,6 +1219,7 @@ fn decode_rgba_video_frame(
         .arg("-i")
         .arg(path)
         .args(["-map", "0:V:0", "-frames:v", "1", "-c:v", "pam"])
+        .args(["-sws_flags", crate::video_frame::CHROMA_FILTER])
         .args(["-an", "-f", "image2pipe", "-pix_fmt", "rgba", "pipe:1"]);
 
     let output = run_command_bounded(command, crate::video_frame::MAX_FRAME_BYTES + 256, deadline)
@@ -1390,9 +1391,8 @@ pub fn encode_billboard_surface(
     }
 
     // BC7 textures must have 4x4-aligned mip-0 dimensions for wgpu/Vulkan. Still
-    // image decodes already block-snap in `fit_rgba_to_square`, but callers
-    // such as video posters with arbitrary caps can pass non-multiple-of-4
-    // squares; normalize them in linear light before BC7 encoding.
+    // image decodes already block-snap in `fit_rgba_to_square`. Normalize
+    // other square inputs in linear light before BC7 encoding.
     if format == BillboardTextureFormat::Bc7
         && (!width.is_multiple_of(TEXTURE_BLOCK_SIDE) || !height.is_multiple_of(TEXTURE_BLOCK_SIDE))
     {

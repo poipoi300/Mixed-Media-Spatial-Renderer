@@ -6107,9 +6107,6 @@ fn attach_billboard_surface(
 /// feathered edge stays visible rather than being cut away.
 const BILLBOARD_SURFACE_ALPHA_MODE: AlphaMode = AlphaMode::Mask(0.05);
 
-/// Places the surface's quad on the billboard's square, in texel
-/// coordinates.
-///
 /// Fit the displayed aspect exactly, even if one texel of a very thin
 /// frame spans many source pixels. Both poster and playback use this.
 pub(crate) fn video_surface_transform(size: UVec2) -> Transform {
@@ -6117,6 +6114,7 @@ pub(crate) fn video_surface_transform(size: UVec2) -> Transform {
     Transform::from_scale(scale.extend(1.0))
 }
 
+/// Places the surface's quad on the billboard's square, in texel coordinates.
 /// The surface covers only the image rectangle, not the whole square, so the
 /// letterbox margin is simply not drawn. Coordinates stay relative to the
 /// square so the placement is independent of how the image sits within it,
@@ -12279,7 +12277,7 @@ mod tests {
             video.texture_bytes_capped(BillboardTextureFormat::Bc7, 1024),
             poster_bytes
         );
-        let playback_rgba_bytes = BillboardTextureFormat::Rgba8.surface_bytes(576, 1024);
+        let playback_rgba_bytes = BillboardTextureFormat::Rgba8.surface_bytes(768, 1024);
 
         let mut app = deferred_readiness_test_app(vec![video.clone()], 64 * 1024 * 1024);
         {
