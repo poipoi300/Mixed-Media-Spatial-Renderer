@@ -26,31 +26,46 @@ fn has_dlss5_model(dir: &Path) -> bool {
     dir.join("model").join("manifest.json").is_file() && dir.join("runtime").is_dir()
 }
 
-fn resolve_dlss5_default_dir(viewer_root: &Path) -> PathBuf {
+fn canonicalize_path(path: PathBuf) -> PathBuf {
+    let Ok(canonical) = std::fs::canonicalize(&path) else {
+        return path;
+    };
+    #[cfg(windows)]
+    if let Some(stripped) = canonical
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .filter(|s| !s.starts_with("UNC\\"))
+    {
+        return PathBuf::from(stripped);
+    }
+    canonical
+}
+
+fn resolve_dlss5_default_dir(viewer_root: &Path) -> Option<PathBuf> {
     for var in ["SPATIAL_DLSS5_DIR", "DLSS5_DIR"] {
         if let Some(value) = resolve_env_path(var, viewer_root) {
-            return value;
+            return Some(canonicalize_path(value));
         }
     }
     if let Some(sdk_dir) = resolve_env_path("SPATIAL_VIEWER_SDK_DIR", viewer_root) {
         let candidate = sdk_dir.join("dlss5");
         if has_dlss5_model(&candidate) {
-            return candidate;
+            return Some(canonicalize_path(candidate));
         }
     }
     let local = viewer_root.join(".sdks").join("dlss5");
     if has_dlss5_model(&local) {
-        return local;
+        return Some(canonicalize_path(local));
     }
     if let Some(dlss_sdk) = resolve_env_path("DLSS_SDK", viewer_root) {
         if let Some(parent) = dlss_sdk.parent() {
             let sibling = parent.join("dlss5");
             if has_dlss5_model(&sibling) {
-                return sibling;
+                return Some(canonicalize_path(sibling));
             }
         }
     }
-    local
+    None
 }
 
 fn main() {
@@ -101,9 +116,10 @@ fn main() {
     println!("cargo:rustc-env=SPATIAL_VIEWER_DIRTY={dirty}");
     let profile = std::env::var("PROFILE").expect("cargo sets PROFILE");
     println!("cargo:rustc-env=SPATIAL_VIEWER_PROFILE={profile}");
-    let dlss5_default_dir = resolve_dlss5_default_dir(viewer_root);
-    println!(
-        "cargo:rustc-env=SPATIAL_DLSS5_DEFAULT_DIR={}",
-        dlss5_default_dir.display()
-    );
+    if let Some(dlss5_default_dir) = resolve_dlss5_default_dir(viewer_root) {
+        println!(
+            "cargo:rustc-env=SPATIAL_DLSS5_DEFAULT_DIR={}",
+            dlss5_default_dir.display()
+        );
+    }
 }
