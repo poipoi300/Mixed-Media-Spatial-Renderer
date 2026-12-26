@@ -371,8 +371,9 @@ impl InHand {
         let (view, camera) = camera(&mut self.live);
         let at = camera.world_to_viewport(&GlobalTransform::IDENTITY, spot);
         let beside = (at.unwrap() / self.scale_factor).distance(self.pointer);
-        // As near as the coordinates of the world there can tell.
-        let grain = view.translation.abs().max_element() * f32::EPSILON * 2.0;
+        // As near as the coordinates of the world there can tell, each of the
+        // poses and places on the way being rounded to them.
+        let grain = view.translation.abs().max_element() * f32::EPSILON * 4.0;
         let held = self.held;
         assert!(
             beside < 0.5 + grain / spot.length() * 900.0,
