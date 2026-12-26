@@ -2116,12 +2116,11 @@ pub(crate) fn poll_session_stream(
         }
     });
     if let Some(text) = status {
-        let status = StatusLine {
-            text: text.to_owned(),
-            is_error: session.load_error.is_some(),
-        };
-        if menu.start_menu.status != status {
-            menu.start_menu.set_status(status);
+        let is_error = session.load_error.is_some();
+        let shown = &menu.start_menu.status;
+        if shown.text != text || shown.is_error != is_error {
+            let text = text.to_owned();
+            menu.start_menu.set_status(StatusLine { text, is_error });
         }
     }
 }
