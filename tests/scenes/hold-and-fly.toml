@@ -1,0 +1,205 @@
+title = "A window and Discover are held while flying, looking around and rolling"
+size = [1600, 1000]
+
+[fixture]
+pictures = 6
+review = 6
+window = "Notes"
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "PauseMenu"
+
+[[steps]]
+click = "Controls"
+
+[[steps]]
+click = "CameraModeOpen"
+
+[[steps]]
+click = "Free look"
+
+[[steps]]
+click = "Windows"
+
+[[steps]]
+click = "SessionCommandEdit"
+
+[[steps]]
+type = "fixture-window"
+
+[[steps]]
+click = "Launch ahead"
+
+[[steps]]
+wait = "shown('window:Notes')"
+
+[[steps]]
+settle = true
+
+[[steps]]
+remember = "start"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [-120, 60]
+hold = true
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 8"
+why = "The bar stays under the pointer"
+
+[[steps]]
+remember = "notes_held"
+
+[[steps]]
+fly = "a"
+frames = 40
+
+[[steps]]
+check = "distance(camera.at, notes_held.camera.at) > 1"
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 8"
+why = "It comes along while flying, with the mouse still"
+
+[[steps]]
+fly = "s"
+frames = 30
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 8"
+
+[[steps]]
+look = [260, -180]
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 8"
+why = "It comes along while looking around"
+
+[[steps]]
+remember = "notes_turned"
+
+[[steps]]
+fly = "q"
+frames = 30
+
+[[steps]]
+check = "abs(camera.roll - notes_turned.camera.roll) > 0.2"
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 8"
+why = "It comes along while rolling"
+
+[[steps]]
+capture = "notes-held"
+
+[[steps]]
+release = true
+
+[[steps]]
+remember = "notes_let_go"
+
+[[steps]]
+fly = "d"
+frames = 30
+
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', notes_let_go).at) < 0.01"
+why = "Let go, it stays where it is in the world"
+
+[[steps]]
+capture = "notes-let-go"
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover images"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "discover-opened"
+
+[[steps]]
+check = "abs(tilt('discover')) < 1"
+why = "It opens upright for a tilted camera too"
+
+[[steps]]
+drag = "discover-bar"
+by = [-120, 20]
+hold = true
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 8"
+why = "The bar stays under the pointer"
+
+[[steps]]
+remember = "gallery_held"
+
+[[steps]]
+fly = "a"
+frames = 40
+
+[[steps]]
+check = "distance(camera.at, gallery_held.camera.at) > 1"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 8"
+why = "It comes along while flying, with the mouse still"
+
+[[steps]]
+fly = "s"
+frames = 30
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 8"
+
+[[steps]]
+look = [260, -180]
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 8"
+why = "It comes along while looking around"
+
+[[steps]]
+remember = "gallery_turned"
+
+[[steps]]
+fly = "q"
+frames = 30
+
+[[steps]]
+check = "abs(camera.roll - gallery_turned.camera.roll) > 0.2"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 8"
+why = "It comes along while rolling"
+
+[[steps]]
+capture = "discover-held"
+
+[[steps]]
+release = true
+
+[[steps]]
+remember = "gallery_let_go"
+
+[[steps]]
+fly = "d"
+frames = 30
+
+[[steps]]
+check = "distance(thing('discover').at, thing('discover', gallery_let_go).at) < 0.01"
+why = "Let go, it stays where it is in the world"
+
+[[steps]]
+capture = "discover-let-go"
