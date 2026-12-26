@@ -2455,12 +2455,8 @@ fn axis_screen_mapping(
     Some((screen_step / screen_length, probe_length / screen_length))
 }
 
-/// Keeps one highlight quad parented under every selected, loaded billboard
-/// and spawns quads for newly selected or freshly
-/// (re)loaded billboards, drops them on deselection, and forgets entries
-/// whose quad died with an evicted billboard so a later reload gets its
-/// highlight back. A highlight follows changes to the picture
-/// bounds.
+/// Keeps one highlight quad on each selected, loaded billboard. It follows
+/// the picture bounds and is recreated if the billboard is evicted and reloaded.
 pub fn sync_selection_highlights(
     mut commands: Commands,
     selection: Res<SelectionState>,
