@@ -132,6 +132,7 @@ mod scene_pointer;
 mod scenery;
 mod scores;
 mod search;
+mod search_outline;
 mod session_stream;
 mod sources_client;
 mod sources_store;
@@ -1007,6 +1008,7 @@ fn build_app(
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(search_outline::SearchOutlinePlugin)
         .add_plugins(graphics::GraphicsPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)

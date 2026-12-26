@@ -2159,6 +2159,12 @@ impl BaseBillboardAtlas {
         }
     }
 
+    /// Half the size of a picture, as a share of the cube it stands in.
+    pub(crate) fn half_extents_of(&self, image_id: usize) -> Option<Vec2> {
+        let &slot = self.id_to_slot.get(&image_id)?;
+        Some(self.gpu_instances[slot as usize].half_extents.into())
+    }
+
     pub fn visual_hash_of(&self, image_id: usize) -> Option<u64> {
         self.id_to_slot
             .get(&image_id)

@@ -26,7 +26,7 @@ use crate::{ExplorerScene, FlyCamera};
 
 /// Something whose name holds the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Match {
+pub(crate) enum Match {
     Folder(FolderKey),
     Image {
         id: usize,
@@ -50,6 +50,17 @@ pub(crate) struct SearchState {
 }
 
 impl SearchState {
+    /// A search that found the pictures and folders of `matches`, on the one
+    /// numbered `at`.
+    #[cfg(test)]
+    pub(crate) fn found(matches: Vec<Match>, at: Option<usize>) -> Self {
+        Self {
+            matches,
+            at,
+            ..default()
+        }
+    }
+
     /// Takes `matches` for the same query, keeping its place among them.
     fn refresh(&mut self, matches: Vec<Match>) {
         if let Some(at) = self.at.filter(|_| !self.at_is_gone) {
@@ -62,7 +73,12 @@ impl SearchState {
         self.matches = matches;
     }
 
-    fn current(&self) -> Option<usize> {
+    pub(crate) fn matches(&self) -> &[Match] {
+        &self.matches
+    }
+
+    /// Which of the matches the view is on.
+    pub(crate) fn current(&self) -> Option<usize> {
         self.at.filter(|_| !self.at_is_gone)
     }
 

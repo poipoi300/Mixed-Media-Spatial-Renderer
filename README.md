@@ -368,9 +368,11 @@ undo or redo.
   cubes still take clicks and appear when selected or dragged over.
 - **Search** finds files and folders by name as you type. A scene folder is
   one match, fitted and selected without opening it. A folder on disk matches
-  the images in it. **Select shown** selects visible matches. **Next** or
-  `Enter` flies to the next match and **Previous** to the one before, opening
-  the folders they are in.
+  the images in it. Matches are outlined in the scene, and a closed folder for
+  those inside it. The match you are on has a heavier outline that shows
+  through whatever is in front of it. **Select shown** selects visible matches.
+  **Next** or `Enter` flies to the next match and **Previous** to the one
+  before, opening the folders they are in.
 - **Navigation** sets the base speed with a slider, which follows the mouse
   wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
   bearings.
