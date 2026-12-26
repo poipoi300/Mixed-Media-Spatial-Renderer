@@ -70,6 +70,9 @@ impl Clip {
         max_fps: f32,
         audio: &AudioPlaybackState,
     ) -> Result<Playback, &'static str> {
+        if crate::video_frame::outdated_ffmpeg() {
+            return Err(crate::video_frame::VERSION_NOTICE);
+        }
         let mut audio = audio.independent_player();
         audio.activate_revision(CHANNEL, &self.path, 0);
         audio.follow_locations([(CHANNEL, self.location())]);

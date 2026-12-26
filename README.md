@@ -66,7 +66,7 @@ and [Pexels photographs](https://www.pexels.com/license/) on pushes to `main`.
     libasound2-dev libgbm-dev libudev-dev libwayland-dev libxkbcommon-dev
   ```
 
-For video, put [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe`) on
+For video, put [FFmpeg](https://ffmpeg.org/) 4.4 or newer (`ffmpeg` and `ffprobe`) on
 `PATH`, or let the viewer [install it](#optional-components). For web sources,
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) handles video and browser cookies,
 [gallery-dl](https://github.com/mikf/gallery-dl)

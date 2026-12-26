@@ -79,22 +79,58 @@ pub const OUTPUT: [&str; 13] = [
     "pipe:1",
 ];
 
-/// Probe once while probing a video, off the viewer thread. Old FFmpeg
-/// lacks fps_mode and recent releases have removed vsync.
+pub const VERSION_NOTICE: &str = "Videos need FFmpeg 4.4 or newer";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ffmpeg {
+    Current,
+    Vsync,
+    TooOld,
+}
+
+static FFMPEG: std::sync::OnceLock<Ffmpeg> = std::sync::OnceLock::new();
+
+fn legacy_ffmpeg(version: &str) -> Ffmpeg {
+    // Distributions may prefix the release with n or append a package
+    // revision. Do not reject development snapshots without a release tag.
+    let release = version.split_whitespace().nth(2).and_then(|s| {
+        let (major, tail) = s.trim_start_matches('n').split_once('.')?;
+        let minor = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+    });
+    if release.is_some_and(|v| v < (4, 4)) {
+        Ffmpeg::TooOld
+    } else {
+        Ffmpeg::Vsync
+    }
+}
+
+/// Probe while reading file metadata, off the viewer thread. With older
+/// ffmpeg the option parser fails before printing the release number.
 pub(crate) fn passthrough_args() -> [&'static str; 2] {
-    static ARGS: std::sync::OnceLock<[&str; 2]> = std::sync::OnceLock::new();
-    *ARGS.get_or_init(|| {
-        let mut command = Command::new("ffmpeg");
-        command.args(["-fps_mode", "passthrough", "-version"]);
+    let installed = FFMPEG.get_or_init(|| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        if crate::ffmpeg_pipe::run_command_bounded(command, 0, deadline)
-            .is_ok_and(|output| output.status.success())
-        {
-            ["-fps_mode", "passthrough"]
+        let probe = |args: &[&str]| {
+            let mut command = Command::new("ffmpeg");
+            command.args(args).arg("-version");
+            crate::ffmpeg_pipe::run_command_bounded(command, 512, deadline).ok()
+        };
+        if probe(&["-fps_mode", "passthrough"]).is_some_and(|o| o.status.success()) {
+            Ffmpeg::Current
         } else {
-            ["-vsync", "0"]
+            probe(&[]).map_or(Ffmpeg::Vsync, |o| {
+                legacy_ffmpeg(&String::from_utf8_lossy(&o.stdout))
+            })
         }
-    })
+    });
+    match installed {
+        Ffmpeg::Current => ["-fps_mode", "passthrough"],
+        _ => ["-vsync", "0"],
+    }
+}
+
+pub fn outdated_ffmpeg() -> bool {
+    FFMPEG.get() == Some(&Ffmpeg::TooOld)
 }
 
 pub fn rgba_bytes(size: UVec2) -> Option<usize> {
@@ -395,6 +431,22 @@ pub fn spawn<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_playback_requires_noautoscale_even_with_legacy_vsync() {
+        for version in ["4.3.7-ubuntu", "n4.3", "3.4.9"] {
+            assert_eq!(
+                legacy_ffmpeg(&format!("ffmpeg version {version} Copyright")),
+                Ffmpeg::TooOld
+            );
+        }
+        for version in ["4.4", "n4.4.4-arch", "5.0", "git-2025"] {
+            assert_eq!(
+                legacy_ffmpeg(&format!("ffmpeg version {version} Copyright")),
+                Ffmpeg::Vsync
+            );
+        }
+    }
 
     #[test]
     fn oversized_video_frames_are_reduced_in_linear_light_after_the_pipe() {

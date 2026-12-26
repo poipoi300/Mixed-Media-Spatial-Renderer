@@ -328,8 +328,18 @@ impl MediaProbes {
     }
 }
 
-pub fn receive_media_probes(mut probes: ResMut<MediaProbes>) {
+pub fn receive_media_probes(
+    mut probes: ResMut<MediaProbes>,
+    notices: Option<ResMut<spatial_viewer_ui::ViewerNotices>>,
+    mut warned: Local<bool>,
+) {
     probes.receive();
+    if !*warned && crate::video_frame::outdated_ffmpeg() {
+        if let Some(mut notices) = notices {
+            notices.post(crate::video_frame::VERSION_NOTICE);
+            *warned = true;
+        }
+    }
 }
 
 /// Asks the server where the streamed video at `path` plays from, and

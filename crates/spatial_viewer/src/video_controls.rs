@@ -725,7 +725,7 @@ impl VideoPlaybackControl<'_> {
     /// told.
     pub(crate) fn lacks_ffmpeg(&mut self) -> bool {
         let components = self.components.as_deref_mut();
-        components.is_some_and(Components::stops_video)
+        crate::video_frame::outdated_ffmpeg() || components.is_some_and(Components::stops_video)
     }
 
     pub(crate) fn state(&self) -> &VideoControlsState {
@@ -917,6 +917,7 @@ pub(crate) fn clear_stale_video_controls(
                 existing
                     .get(id)
                     .is_none_or(|billboard| !clock.matches(billboard))
+                    || crate::video_frame::outdated_ffmpeg()
                     || (video_playback.has_failed(**id) && !audio_playback.may_sound(**id))
             })
             .map(|(&id, _)| id)

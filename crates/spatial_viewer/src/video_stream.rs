@@ -336,7 +336,7 @@ impl VideoPlaybackState {
         let max_fps = self.max_fps;
         let active = self.active.get_mut(&image_id)?;
         let timing = active.resolve_timing(probe, max_fps)?;
-        if active.broken {
+        if active.broken || crate::video_frame::outdated_ffmpeg() {
             return None;
         }
         active.choose_subtitles(subtitles);
