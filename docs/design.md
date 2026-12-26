@@ -209,7 +209,7 @@ Tier-0 tiles are cached by default in a single bounded binary pack file
 (`base_tiles_v1.pack` in the user's cache directory) storing zstd-compressed BC1 tiles
 (~9–10 KiB per photographic tile, CRC32-verified with crash-safe appends, advisory lock so
 secondary instances open read-only, atomic compaction, and content-stamp invalidation on
-file size, mtime, and `media_rev`). The default cap is **128 MiB** (adjustable in the
+file size, mtime, and `media_rev`). The default cap is **512 MiB** (adjustable in the
 Billboards panel from `16..1024 MiB` or via `--tile-cache-mib`), evicting previous-session entries LRU to a
 90% low-water mark and demoting gracefully to RAM-only mode if the active session's
 working set fills the cap so disk writes never thrash. Users can switch to pure RAM-only

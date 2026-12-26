@@ -222,7 +222,10 @@ struct SettingsFile {
     billboard_texture_sharpness: f32,
     /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
     tile_cache_enabled: bool,
-    /// Maximum size of the Tier-0 tile disk cache in MiB.
+    /// Earlier versions wrote 128 even when the user never touched the slider.
+    #[serde(rename = "tile_cache_budget_mib", skip_serializing)]
+    legacy_tile_cache_mib: Option<u32>,
+    #[serde(rename = "tile_cache_limit_mib")]
     tile_cache_budget_mib: u32,
     /// Last selected Gaussian splat quality preset (`performance`, `quality`, or `ultra`).
     splat_quality: String,
@@ -300,6 +303,7 @@ impl Default for SettingsFile {
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
             billboard_texture_sharpness: BillboardControls::DEFAULT_TEXTURE_SHARPNESS,
+            legacy_tile_cache_mib: None,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             splat_quality: SplatQualityMode::default().label().to_owned(),
@@ -478,7 +482,9 @@ impl MediaSettings {
             texture_sharpness: saved.billboard_texture_sharpness.clamp(0.0, 1.0),
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
-                .tile_cache_budget_mib
+                .legacy_tile_cache_mib
+                .filter(|&limit| limit != 128)
+                .unwrap_or(saved.tile_cache_budget_mib)
                 .clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB),
             tile_cache_enabled_override: None,
             tile_cache_budget_mib_override: None,
@@ -680,6 +686,7 @@ impl MediaSettings {
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
             billboard_texture_sharpness: self.texture_sharpness,
+            legacy_tile_cache_mib: None,
             tile_cache_enabled: self.tile_cache_enabled,
             tile_cache_budget_mib: self.tile_cache_budget_mib,
             splat_quality: self.splat_quality.label().to_owned(),
@@ -1174,6 +1181,18 @@ mod tests {
         settings.save(app, true);
         assert!(settings.writer.take_failure());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn only_the_legacy_disk_cache_default_is_upgraded() {
+        for (json, expected) in [
+            (r#"{"tile_cache_budget_mib":128}"#, 512),
+            (r#"{"tile_cache_budget_mib":256}"#, 256),
+            (r#"{"tile_cache_limit_mib":128}"#, 128),
+        ] {
+            let settings = MediaSettings::from_file(serde_json::from_str(json).unwrap(), None);
+            assert_eq!(settings.tile_cache_budget_mib(), expected);
+        }
     }
 
     #[test]

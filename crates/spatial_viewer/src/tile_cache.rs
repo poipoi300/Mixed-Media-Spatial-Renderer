@@ -6,7 +6,7 @@
 //!
 //! Two user-selectable modes:
 //! - **Disk-backed mode (default)**: enabled with a user-bounded disk cap
-//!   (default 128 MiB, sized for ~12–13k real images at ~9–10 KiB per BC1+zstd
+//!   (default 512 MiB, sized for ~50k real images at ~9–10 KiB per BC1+zstd
 //!   tile).
 //!   Old-session entries are evicted LRU; if the current session's active
 //!   working set fills the cap, new writes gracefully demote to RAM-only mode
@@ -667,7 +667,7 @@ impl TilePackState {
         if candidates.is_empty() {
             return false;
         }
-        candidates.sort_unstable_by_key(|&(touched, access, _)| (touched, access));
+        candidates.sort_unstable();
         for (_, _, key) in candidates {
             if self.active_bytes <= target_bytes {
                 break;
@@ -1835,6 +1835,39 @@ mod tests {
             ]);
         }
         encode_base_tile_from_rgba(img.as_raw(), 128, 128, UVec2::new(width, height), true)
+    }
+
+    #[test]
+    fn larger_default_keeps_pack_and_evicts_by_last_read_across_launches() {
+        let (dir, pack) = temp_pack_path("larger");
+        let stamp = TileStamp::default();
+        let tile = sample_bc1_tile(1, 128, 128, false);
+        let original = TileDiskCache::open(Some(pack.clone()), TileCacheConfig::new(true, 128));
+        for key in 1..=4 {
+            assert!(original.put(key, stamp, &tile));
+        }
+        original.get(1, stamp).unwrap();
+        original.flush_sync().unwrap();
+        drop(original);
+        let config = TileCacheConfig::new(true, spatial_viewer_ui::DEFAULT_TILE_CACHE_MIB);
+        assert_eq!(config.max_bytes, 512 << 20);
+        // A sparse uncommitted tail must not cause a payload-sized read or allocation.
+        let file = OpenOptions::new().write(true).open(&pack).unwrap();
+        file.set_len(config.max_bytes).unwrap();
+        drop(file);
+        let mut reopened = TilePackState::new(Some(pack.clone()), config);
+        assert_eq!(reopened.file_end, 512 << 20);
+        assert_eq!(reopened.entries.len(), 4);
+        assert!(reopened.pending_writes.is_empty());
+        let target = reopened.active_bytes - 1;
+        assert!(reopened.evict_down_to(target, true));
+        assert!(!reopened.key_to_slot.contains_key(&2));
+        assert!(reopened.key_to_slot.contains_key(&1));
+        drop(reopened);
+        let cache = TileDiskCache::open(Some(pack), config);
+        assert_eq!(cache.get(1, stamp).unwrap().mips, tile.mips);
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

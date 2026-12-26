@@ -519,7 +519,7 @@ To start in a spiral with **Shapes** enabled, pass
 | `--texture-budget-mib MIB` | Set the billboard texture budget (default 6,144 MiB) |
 | `--session-vram-budget-mib MIB` | Set an additional texture ceiling for streaming sessions |
 | `--tile-cache MODE` | Cache base tiles on disk (`on`, the default) or stream them in memory (`off`) |
-| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 128 MiB, 0 disables it) |
+| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 512 MiB, 0 disables it) |
 | `--image-concurrency COUNT` | Set the number of local decode workers (default 12) |
 | `--max-texture-side PX` | Cap texture dimensions (default 0 keeps source resolution up to the GPU limit) |
 | `--max-video-fps FPS` | Limit playback frame rate (default 60) |

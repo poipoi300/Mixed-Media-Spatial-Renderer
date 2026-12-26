@@ -93,7 +93,7 @@ pub struct ViewerArgs {
     /// `None` = remembered `media_settings.json` choice, default on).
     pub tile_cache_enabled: Option<bool>,
     /// Optional override for the Tier-0 tile disk cache cap in MiB (`None` =
-    /// remembered setting, default 128 MiB).
+    /// remembered setting, default 512 MiB).
     pub tile_cache_budget_mib: Option<u32>,
     /// Ceiling on video playback rate; a slower source plays at its native
     /// rate. Decoded frames are uncompressed, so memory and upload cost grow
@@ -594,7 +594,7 @@ OPTIONS:
                           disk cache [default: on; off uses RAM-only streaming]
     --tile-cache-mib <MIB>
                           Size cap for the single-file base tile disk cache in MiB
-                          [default: 128; 0 disables disk caching, range 16..=1024]
+                          [default: 512; 0 disables disk caching, range 16..=1024]
     --session-vram-budget-mib <MIB>
                           Optional extra texture VRAM ceiling for session streams;
                           unset follows --texture-budget-mib and the Billboards slider

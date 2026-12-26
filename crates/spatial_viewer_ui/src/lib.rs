@@ -253,13 +253,12 @@ pub const DEFAULT_TEXTURE_BUDGET_MIB: u32 = 6144;
 /// Slider granularity, so a drag lands on round values.
 const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
 /// Tier-0 BC1+zstd single-file disk cache defaults and bounds, in MiB.
-/// 128 MiB comfortably holds ~12–13k real photographic/art images (~9–10 KiB
-/// each), while 512 MiB covers ~50k images. Disk-backed caching (`true`) is
+/// 512 MiB holds ~50k photographic tiles at 9–10 KiB each. Disk-backed caching is
 /// default; disabling selects pure RAM-only mode with zero disk cache I/O.
 pub const DEFAULT_TILE_CACHE_ENABLED: bool = true;
 pub const MIN_TILE_CACHE_MIB: u32 = 16;
 pub const MAX_TILE_CACHE_MIB: u32 = 1024;
-pub const DEFAULT_TILE_CACHE_MIB: u32 = 128;
+pub const DEFAULT_TILE_CACHE_MIB: u32 = 512;
 const TILE_CACHE_STEP_MIB: u32 = 16;
 const MIN_RENDER_SCALE: f32 = 0.25;
 const MAX_RENDER_SCALE: f32 = 1.5;
