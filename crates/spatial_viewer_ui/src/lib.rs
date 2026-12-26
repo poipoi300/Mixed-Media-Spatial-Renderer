@@ -3585,6 +3585,25 @@ pub fn update_pause_panels(
                 );
             }
             ViewerUiPanel::Discover => {
+                // In the world the surface itself sets both dimensions.
+                // Restore the modal limits when returning to the overlay.
+                let dimension = |limit| {
+                    if in_world_enabled {
+                        Val::Percent(100.)
+                    } else {
+                        Val::Px(limit)
+                    }
+                };
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    dimension(discovery_panel::MODAL_MAX_WIDTH),
+                );
+                set_field(
+                    &mut node,
+                    |node| &mut node.height,
+                    dimension(discovery_panel::MODAL_MAX_HEIGHT),
+                );
                 set_field(
                     &mut node,
                     |node| &mut node.display,
