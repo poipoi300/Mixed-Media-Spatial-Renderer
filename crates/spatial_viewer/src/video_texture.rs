@@ -22,7 +22,7 @@ use bevy::{
     render::{
         erased_render_asset::prepare_erased_assets,
         render_asset::{prepare_assets, RenderAssets},
-        renderer::{RenderDevice, RenderQueue},
+        renderer::{RenderAdapter, RenderDevice, RenderQueue},
         texture::GpuImage,
         MainWorld, Render, RenderApp, RenderSystems,
     },
@@ -96,7 +96,14 @@ impl VideoFrameUploads {
     /// reserved for frames of its size (see [`VideoFrameTexture::is`]).
     pub fn queue(&mut self, texture: &Handle<Image>, frame: Frame) {
         assert_eq!(
-            frame.planes.len(frame.source),
+            if frame.cpu_mips {
+                Some(
+                    crate::media_decode::BillboardTextureFormat::Rgba8
+                        .surface_bytes(frame.size.x, frame.size.y),
+                )
+            } else {
+                frame.planes.len(frame.source)
+            },
             Some(frame.bytes.len()),
             "incomplete video frame"
         );
@@ -142,7 +149,22 @@ impl Plugin for VideoTexturePlugin {
                     .after(prepare_assets::<GpuImage>)
                     .before(prepare_erased_assets::<MeshMaterial3d<StandardMaterial>>),
             );
+        app.add_systems(Startup, configure_video_device);
     }
+}
+
+fn configure_video_device(
+    adapter: Res<RenderAdapter>,
+    device: Res<RenderDevice>,
+    mut playback: ResMut<crate::video_stream::VideoPlaybackState>,
+) {
+    playback.storage_limit = video_gpu::storage_limit(
+        adapter.get_downlevel_capabilities().flags,
+        adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm)
+            .allowed_usages,
+        &device.limits(),
+    );
 }
 
 fn extract_video_frames(
@@ -179,6 +201,45 @@ fn write_video_frames(
         return;
     }
     let device = render_device.wgpu_device();
+    let image_for = |texture: &wgpu::Texture, texture_view: wgpu::TextureView| {
+        let sampler = render_device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..default()
+        });
+        GpuImage {
+            size: wgpu::Extent3d {
+                depth_or_array_layers: 1,
+                ..texture.size()
+            },
+            mip_level_count: texture.mip_level_count(),
+            texture_format: texture.format(),
+            texture_view_format: Some(video_gpu::SRGB),
+            texture: texture.clone().into(),
+            texture_view: texture_view.into(),
+            sampler,
+            had_data: true,
+        }
+    };
+    if extracted.frames[0].frame.cpu_mips {
+        for upload in extracted.frames.drain(..) {
+            let id = upload.handle.id();
+            if gpu_images.get(id).is_none() {
+                let texture = video_gpu::cpu_texture(device, upload.frame.size);
+                let image = image_for(&texture, texture.create_view(&Default::default()));
+                gpu_images.insert(id, image);
+            }
+            video_gpu::write_cpu_mips(
+                &render_queue,
+                &gpu_images.get(id).unwrap().texture,
+                &upload.frame.bytes,
+            );
+        }
+        return;
+    }
+
     let converter = converter.get_or_insert_with(|| Converter::new(device));
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut missing = Vec::new();
@@ -191,30 +252,7 @@ fn write_video_frames(
         frames.insert(id, &upload.frame);
     }
     converter.allocate(device, &mut missing, |id, texture, layer| {
-        let texture_view = video_gpu::sampled(texture, layer);
-        let sampler = render_device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 16,
-            ..default()
-        });
-        gpu_images.insert(
-            id,
-            GpuImage {
-                size: wgpu::Extent3d {
-                    depth_or_array_layers: 1,
-                    ..texture.size()
-                },
-                mip_level_count: texture.mip_level_count(),
-                texture_format: texture.format(),
-                texture_view_format: Some(video_gpu::SRGB),
-                texture: texture.clone().into(),
-                texture_view: texture_view.into(),
-                sampler,
-                had_data: true,
-            },
-        );
+        gpu_images.insert(id, image_for(texture, video_gpu::sampled(texture, layer)));
     });
     converter.encode(device, &mut encoder, &frames);
     extracted.frames.clear();

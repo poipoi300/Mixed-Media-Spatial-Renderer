@@ -38,6 +38,7 @@ pub struct VideoPlaybackState {
     /// Ceiling on any video's playback rate; slower sources play natively.
     max_fps: f32,
     active: HashMap<usize, ActiveVideoPlayback>,
+    pub(crate) storage_limit: Option<usize>,
 }
 
 impl Default for VideoPlaybackState {
@@ -169,6 +170,7 @@ impl VideoPlaybackState {
         Self {
             max_fps,
             active: HashMap::new(),
+            storage_limit: Some(crate::video_frame::MAX_FRAME_BYTES),
         }
     }
 
@@ -317,7 +319,7 @@ impl VideoPlaybackState {
         }
         if active.stream_must_restart(timing, target, position.advancing) {
             let video = probe.info().and_then(|i| i.video.as_ref());
-            active.start_stream(image_id, timing, target, video);
+            active.start_stream(image_id, timing, target, video, self.storage_limit);
         }
         let image = active.read_stream_to(image_id, target);
         if active.broken
@@ -410,10 +412,11 @@ impl ActiveVideoPlayback {
         timing: VideoTiming,
         start_frame_index: u64,
         video: Option<&VideoStreamInfo>,
+        storage_limit: Option<usize>,
     ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
-        let native = video.and_then(|v| v.native.as_ref());
+        let native = storage_limit.and(video).and_then(|v| v.native.as_ref());
         let planes = native.map(|f| f.planes).unwrap_or_default();
         let bytes = video.and_then(|v| planes.len(UVec2::new(v.width, v.height)));
         match crate::video_frame::spawn(
@@ -434,7 +437,22 @@ impl ActiveVideoPlayback {
             side,
             read_ahead_frames(timing.fps(), bytes),
             planes,
-            |frame, _| frame,
+            move |mut frame, _| {
+                // On a downlevel device the decoder worker prepares the
+                // same linear-light RGBA mip chain as a still poster.
+                if storage_limit.is_none() {
+                    use crate::media_decode::{
+                        encode_billboard_surface, BillboardTextureFormat, DecodedImage,
+                    };
+                    let image = DecodedImage::video(frame.source, frame.bytes, side);
+                    frame.bytes = encode_billboard_surface(&image, BillboardTextureFormat::Rgba8)
+                        .surface
+                        .expect("nonempty video frame")
+                        .pixels;
+                    frame.cpu_mips = true;
+                }
+                frame
+            },
         ) {
             Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
             Err(error) => {

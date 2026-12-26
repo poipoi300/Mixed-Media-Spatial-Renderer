@@ -173,6 +173,7 @@ pub struct Frame {
     pub size: UVec2,
     pub planes: Planes,
     pub bytes: Vec<u8>,
+    pub cpu_mips: bool,
 }
 
 impl Frame {
@@ -188,6 +189,7 @@ impl Frame {
             size,
             planes: Planes::default(),
             bytes,
+            cpu_mips: false,
         }
     }
 }
@@ -277,6 +279,7 @@ pub fn spawn<T: Send + 'static>(
                     size,
                     planes,
                     bytes,
+                    cpu_mips: false,
                 },
                 meta.pts,
             ))

@@ -25,6 +25,71 @@ struct Params {
     _pad: u32,
 }
 
+/// A lack of view formats alone rules out sRGB sampling of the storage
+/// texture. Check the adapter and the limits enabled on the logical device.
+pub fn storage_limit(
+    flags: DownlevelFlags,
+    usages: TextureUsages,
+    limits: &Limits,
+) -> Option<usize> {
+    if !flags.contains(DownlevelFlags::VIEW_FORMATS | DownlevelFlags::COMPUTE_SHADERS)
+        || !usages.contains(TextureUsages::STORAGE_BINDING)
+        || limits.max_storage_textures_per_shader_stage == 0
+        || limits.max_storage_buffers_per_shader_stage < 2
+        || limits.max_compute_workgroup_storage_size < 336 * 16
+        || limits.max_compute_invocations_per_workgroup < 64
+        || limits.max_compute_workgroup_size_x < 8
+        || limits.max_compute_workgroup_size_y < 8
+        || limits.max_storage_buffer_binding_size < 16 * 1024 * 1024
+    {
+        return None;
+    }
+    Some(
+        limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size)) as usize,
+    )
+}
+
+pub fn cpu_texture(device: &Device, size: UVec2) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some("CPU video"),
+        size: Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: hero_mip_level_count(size.x, size.y),
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: SRGB,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+pub fn write_cpu_mips(queue: &Queue, texture: &Texture, mut bytes: &[u8]) {
+    for mip_level in 0..texture.mip_level_count() {
+        let size = texture
+            .size()
+            .mip_level_size(mip_level, TextureDimension::D2);
+        let (pixels, rest) = bytes.split_at((size.width * size.height * 4) as usize);
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                mip_level,
+                ..texture.as_image_copy()
+            },
+            pixels,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(size.width * 4),
+                ..Default::default()
+            },
+            size,
+        );
+        bytes = rest;
+    }
+}
+
 fn texture(device: &Device, size: UVec2, layers: u32) -> Texture {
     device.create_texture(&TextureDescriptor {
         label: Some("video"),
@@ -370,6 +435,26 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_video_adapters_never_need_a_storage_or_srgb_reinterpretation_view() {
+        let flags = DownlevelFlags::all();
+        let storage = TextureUsages::STORAGE_BINDING;
+        let mut limits = Limits::default();
+        assert_eq!(
+            storage_limit(flags, storage, &limits),
+            Some(limits.max_storage_buffer_binding_size as usize)
+        );
+        for missing in [
+            DownlevelFlags::VIEW_FORMATS,
+            DownlevelFlags::COMPUTE_SHADERS,
+        ] {
+            assert!(storage_limit(flags - missing, storage, &limits).is_none());
+        }
+        assert!(storage_limit(flags, TextureUsages::TEXTURE_BINDING, &limits).is_none());
+        limits.max_storage_textures_per_shader_stage = 0;
+        assert!(storage_limit(flags, storage, &limits).is_none());
+    }
 
     #[test]
     fn video_shader_validates_and_has_matching_uniform_layout() {
