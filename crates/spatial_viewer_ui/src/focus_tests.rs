@@ -976,8 +976,6 @@ fn discover_opened_from_the_page_list_has_its_arrows() {
     app.insert_resource(panel)
         .init_resource::<Turned>()
         .init_resource::<crate::DiscoverInWorld>()
-        .init_resource::<crate::UiInputCapture>()
-        .add_systems(PreUpdate, crate::update_ui_input_capture)
         .add_systems(
             Update,
             (
