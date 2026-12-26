@@ -81,6 +81,7 @@ mod broken_files;
 mod camera_look;
 mod catalog_load;
 mod catalog_session;
+mod change_log;
 mod cli;
 mod kind_tile;
 mod label_font;
@@ -290,6 +291,9 @@ struct ExplorerScene {
     projection: std::sync::Arc<spatial_api::ProjectionPage>,
     bounds: Bounds3,
     image_points: Vec<BillboardPoint>,
+    /// Those of `image_points` that moved or took another shape since they
+    /// were laid out ([`Self::folder_generation`]).
+    changed_pictures: change_log::ChangeLog,
     client: SpatialApiClient,
     projection_limit: usize,
     /// The folders `image_points` were laid out with. The folder state may
@@ -890,6 +894,7 @@ fn build_app(
             projection: projection.into(),
             bounds,
             image_points,
+            changed_pictures: default(),
             client,
             projection_limit: args.limit,
             folders: FolderScene::default(),

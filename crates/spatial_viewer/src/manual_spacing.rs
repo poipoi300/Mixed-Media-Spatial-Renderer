@@ -1898,7 +1898,17 @@ fn move_point(
                 point.position = position;
             }
         }
+        stores.scene.changed_pictures.note(image_id);
     }
+}
+
+/// Moves a picture as a drag of it does.
+#[cfg(test)]
+pub(crate) fn move_picture_for_test(
+    In((image_id, position)): In<(usize, Vec3)>,
+    mut stores: SelectionDragStores,
+) {
+    move_point(image_id, position, &mut stores, None);
 }
 
 /// Moves a folder by `delta` with everything in it: the folders nested in

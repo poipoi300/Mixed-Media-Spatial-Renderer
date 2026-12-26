@@ -173,6 +173,11 @@ impl ImageMorph {
         Some(run.items[*run.item_of.get(&image_id)?].half_extent)
     }
 
+    /// Another one whenever [`Self::half_extent_of`] an item may be.
+    pub(crate) fn sizes_revision(&self) -> Option<(u64, u64)> {
+        self.run.as_ref().map(|run| run.fit_revision())
+    }
+
     pub(crate) fn is_offered(&self) -> bool {
         self.offered
     }

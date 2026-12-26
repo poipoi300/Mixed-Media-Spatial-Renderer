@@ -124,6 +124,7 @@ pub(crate) fn empty_scene() -> ExplorerScene {
             max_extent: 1.0,
         },
         image_points: Vec::new(),
+        changed_pictures: default(),
         client: SpatialApiClient::new("http://127.0.0.1:8765"),
         projection_limit: 0,
         folders: FolderScene::default(),

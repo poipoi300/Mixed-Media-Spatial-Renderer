@@ -800,6 +800,7 @@ impl SceneReloadQueries<'_, '_> {
             let point = slots
                 .point(&scene.projection, id)
                 .expect("indexed projection point");
+            scene.changed_pictures.note(id);
             let drawn = &mut scene.image_points[slot];
             let previous = drawn.clone();
             drawn.update_projection_metadata(point);

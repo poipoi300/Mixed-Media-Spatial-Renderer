@@ -55,6 +55,7 @@ use bevy::{
 use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings};
 
 use crate::{
+    change_log::ChangeLog,
     hover_growth::HoverGrowth,
     image_loading::{BillboardPoint, MediaBillboard},
     image_morph::ImageMorph,
@@ -1705,6 +1706,7 @@ pub struct BaseBillboardAtlas {
     mid_tile_slots: Vec<u32>,
     /// Exact mirror of the GPU `array<GpuBaseInstance>` buffer.
     gpu_instances: Vec<GpuBaseInstance>,
+    reshaped: ChangeLog,
 
     // --- O(1) Tier-0 Base atlas tile free-list allocator ---
     /// Reverse lookup `tile_slot -> instance_slot` (`INVALID_TILE_SLOT` when free).
@@ -1778,6 +1780,7 @@ impl Default for BaseBillboardAtlas {
             mid_tile_owner: Vec::new(),
             mid_free_tile_slots: Vec::new(),
             mid_resident_tile_count: 0,
+            reshaped: ChangeLog::default(),
             dirty_slots: Vec::new(),
             dirty_bits: Vec::new(),
             moved_this_frame: Vec::new(),
@@ -2158,6 +2161,22 @@ impl BaseBillboardAtlas {
                 "chunk {c_idx} alpha_tiled_count drift"
             );
         }
+    }
+
+    /// Gives a picture the shape its tile turned out to have.
+    fn reshape(&mut self, slot_idx: usize, source_size: UVec2) {
+        let half_extents = half_extents_from_size(Some(source_size));
+        let instance = &mut self.gpu_instances[slot_idx];
+        if instance.half_extents != half_extents {
+            instance.half_extents = half_extents;
+            self.reshaped.note(self.image_ids[slot_idx]);
+        }
+    }
+
+    /// The pictures whose tile gave them another shape
+    /// ([`Self::half_extents_of`]).
+    pub(crate) fn reshaped(&self) -> &ChangeLog {
+        &self.reshaped
     }
 
     /// Half the size of a picture, as a share of the cube it stands in.
@@ -3008,9 +3027,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_BASE;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].tile_slot = tile_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_TILE);
         self.gpu_instances[slot_idx].set_avg_rgb([
@@ -3256,9 +3274,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_MID;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].mid_tile_slot = mid_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_MID);
         if self.tile_slots[slot_idx] == INVALID_TILE_SLOT {
@@ -4686,6 +4703,17 @@ mod tests {
             }
             assert!(atlas.is_tile_visible_on_base(1));
             atlas
+        }
+    }
+
+    impl BaseBillboardAtlas {
+        /// Installs another tile for the picture of [`Self::showing_picture_at`]
+        /// in place of the one it has.
+        pub(crate) fn replace_tile_for_test(&mut self, source_size: UVec2) {
+            let tile = test_tile(source_size.x, source_size.y, false);
+            let mut bridge = BaseAtlasRenderBridge::default();
+            let mut tiers = BillboardTierStore::default();
+            self.install_tile(1, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
         }
     }
 

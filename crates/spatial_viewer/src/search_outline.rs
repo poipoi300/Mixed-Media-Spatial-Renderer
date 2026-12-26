@@ -37,9 +37,10 @@ use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
 use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings, ControlPanelState};
 
 use crate::base_atlas::BaseBillboardAtlas;
+use crate::change_log::ChangeLog;
 use crate::folders::{FolderKey, FolderShell};
 use crate::hover_growth::{resting_picture, HoverGrowth};
-use crate::image_loading::{ImageLoadingState, MediaBillboard};
+use crate::image_loading::MediaBillboard;
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::ImagePointIndex;
 use crate::point_cloud::ViewBounds;
@@ -59,9 +60,9 @@ const OVERLAY_SORT_BIAS: f32 = 1.0e5;
 const CURRENT_PLACE: usize = 0;
 /// Pictures get room in the buffer for this many at a time.
 const PICTURE_ROOM_STEP: usize = 1024;
-/// While atlas tiles arrive, which may tell the shape of a picture better
-/// than the catalog does, this many pictures are looked at again in a frame.
-const RESHAPED_IN_A_FRAME: usize = 2048;
+/// Places to be sent this close to one another go in one write, with those
+/// between them.
+const PLACES_JOINED: usize = 16;
 
 pub(crate) struct SearchOutlinePlugin;
 
@@ -112,6 +113,13 @@ impl Outlined {
             shown: 1.0,
             half_size: (size * 0.5).to_array(),
             is_cube: 1.0,
+        }
+    }
+
+    fn grown(self, factor: f32) -> Self {
+        Self {
+            half_size: self.half_size.map(|half| half * factor),
+            ..self
         }
     }
 }
@@ -209,25 +217,24 @@ struct SearchOutlines {
     room: Room,
     /// What the buffer holds.
     drawn: Vec<Outlined>,
-    /// The same with every match where it rests: what a place goes back to
-    /// when nothing moves its match any more.
+    /// The same with every match where it rests, at its own size: what a place
+    /// goes back to when nothing moves or grows its match any more.
     at_rest: Vec<Outlined>,
     /// Which places a picture, or a folder's cube, has.
     pictures: HashMap<usize, usize>,
     folders: HashMap<FolderKey, usize>,
-    /// The pictures in the order of their places.
-    in_order: Vec<usize>,
-    /// The next of them to look at again, and how many are left to.
-    to_reshape: (usize, usize),
-    /// How many tiles the atlas had when that was last begun.
-    tiles: (usize, usize),
     /// The place of the current match among the others.
     current: Option<usize>,
     /// Places that do not hold what is at rest there.
     moved: Vec<usize>,
     seen: Option<SeenScene>,
+    /// How far each of [`Shown::changes`] was read.
+    read: [u64; 3],
     /// The places the renderer has yet to be sent.
-    unsent: Option<Range<usize>>,
+    unsent: Vec<usize>,
+    /// How many times a match was looked up since a test last asked.
+    #[cfg(test)]
+    looked_up: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -262,15 +269,15 @@ impl Room {
     }
 }
 
-/// What the places at rest were worked out from, where change detection does
-/// not tell.
+/// What has every match looked at again when it changes. What changes about
+/// one picture at a time is in [`Shown::changes`].
 #[derive(Clone, Copy, PartialEq)]
 struct SeenScene {
     layout: u64,
-    morphed: bool,
-    points: u64,
-    /// Pictures are on their way through a morph or a simulation.
-    moving: bool,
+    /// Every picture is on its way through a morph.
+    morphing: bool,
+    /// `None` while no morph shows the pictures.
+    morphed_sizes: Option<(u64, u64)>,
 }
 
 /// Everything that decides where a match is drawn, and how large.
@@ -278,7 +285,6 @@ struct SeenScene {
 struct Shown<'w, 's> {
     scene: Res<'w, ExplorerScene>,
     index: Res<'w, ImagePointIndex>,
-    loading: Res<'w, ImageLoadingState>,
     morph: Res<'w, ImageMorph>,
     simulation: Option<Res<'w, Simulation>>,
     atlas: Option<Res<'w, BaseBillboardAtlas>>,
@@ -291,23 +297,23 @@ impl Shown<'_, '_> {
     fn seen(&self) -> SeenScene {
         SeenScene {
             layout: self.scene.folder_generation,
-            morphed: self.morph.is_displacing(),
-            points: self.loading.points_revision(),
-            moving: self.morph.is_unsettled(&self.scene)
-                || self
-                    .simulation
-                    .as_deref()
-                    .is_some_and(Simulation::is_displacing),
+            morphing: self.morph.is_unsettled(&self.scene),
+            morphed_sizes: self.morph.sizes_revision(),
         }
     }
 
-    fn tiles(&self) -> (usize, usize) {
-        self.atlas.as_deref().map_or((0, 0), |atlas| {
-            (atlas.resident_tile_count(), atlas.mid_resident_tile_count())
-        })
+    /// The pictures moved in the scene, moved by the simulation, and given
+    /// another shape by their tiles.
+    fn changes(&self) -> [Option<&ChangeLog>; 3] {
+        [
+            Some(&self.scene.changed_pictures),
+            self.simulation.as_deref().map(Simulation::moved),
+            self.atlas.as_deref().map(BaseBillboardAtlas::reshaped),
+        ]
     }
 
-    /// The picture where it rests, if the scene shows it full size.
+    /// The picture where it rests, at its own size, if the scene shows it full
+    /// size.
     fn picture(&self, image_id: usize) -> Option<Outlined> {
         let point = self.scene.image_points.get(self.index.get(image_id)?)?;
         if point.scale < 1.0 && !self.morph.is_displacing() {
@@ -321,7 +327,6 @@ impl Shown<'_, '_> {
             self.simulation.as_deref(),
             self.atlas.as_deref(),
         )?;
-        let half = half * self.growth.factor(image_id);
         Some(Outlined::picture(center, half))
     }
 
@@ -360,7 +365,6 @@ impl SearchOutlines {
     /// room that takes.
     fn assign_places(&mut self, search: &SearchState, shown: &Shown) -> Room {
         self.pictures.clear();
-        self.in_order.clear();
         self.folders.clear();
         let mut current = None;
         for (at, found) in search.matches().iter().enumerate() {
@@ -372,10 +376,8 @@ impl SearchOutlines {
                 current = Some((picture, found));
             }
             if let Some(id) = picture {
-                self.pictures.entry(id).or_insert_with(|| {
-                    self.in_order.push(id);
-                    self.in_order.len() - 1
-                });
+                let next = self.pictures.len();
+                self.pictures.entry(id).or_insert(next);
             } else if let Some(key) = shown.folder_around(found) {
                 let next = self.folders.len();
                 self.folders.entry(key).or_insert(next);
@@ -410,39 +412,63 @@ impl SearchOutlines {
             self.at_rest[place] = shown.folder(key).unwrap_or_default();
         }
         self.moved = (CURRENT_PLACE + 1..self.room.len()).collect();
-        self.tiles = shown.tiles();
-        self.to_reshape = (0, 0);
+        #[cfg(test)]
+        {
+            self.looked_up += self.pictures.len() + self.folders.len();
+        }
     }
 
-    /// Looks at the pictures again a few at a time, from when the atlas has
-    /// other tiles until all have been.
-    fn reshape(&mut self, shown: &Shown) {
-        let tiles = shown.tiles();
-        if self.tiles != tiles {
-            self.tiles = tiles;
-            self.to_reshape.1 = self.in_order.len();
+    /// Works out again where the pictures that changed rest, or everything
+    /// when it is not known which did.
+    fn follow_changes(&mut self, shown: &Shown) {
+        let changes = shown.changes();
+        let read = std::mem::replace(
+            &mut self.read,
+            changes.map(|log| log.map_or(0, ChangeLog::end)),
+        );
+        for (log, read) in changes.into_iter().zip(read) {
+            let Some(log) = log else {
+                continue;
+            };
+            let Some(changed) = log.since(read) else {
+                self.rest(shown);
+                return;
+            };
+            for id in changed {
+                if let Some(&place) = self.pictures.get(id) {
+                    self.at_rest[place] = shown.picture(*id).unwrap_or_default();
+                    self.moved.push(place);
+                    #[cfg(test)]
+                    {
+                        self.looked_up += 1;
+                    }
+                }
+            }
         }
-        let (mut next, left) = self.to_reshape;
-        let now = left.min(RESHAPED_IN_A_FRAME);
-        for _ in 0..now {
-            let place = self.room.picture_places().start + next;
-            self.at_rest[place] = shown.picture(self.in_order[next]).unwrap_or_default();
-            self.moved.push(place);
-            next = (next + 1) % self.in_order.len();
-        }
-        self.to_reshape = (next, left - now);
     }
 
     /// Puts `outlined` in a place of the buffer.
     fn put(&mut self, place: usize, outlined: Outlined) {
-        if self.drawn[place] == outlined {
-            return;
+        if self.drawn[place] != outlined {
+            self.drawn[place] = outlined;
+            self.unsent.push(place);
         }
-        self.drawn[place] = outlined;
-        self.unsent = Some(match self.unsent.take() {
-            Some(range) => range.start.min(place)..range.end.max(place + 1),
-            None => place..place + 1,
-        });
+    }
+
+    /// The places to send, as few writes of not much more than those.
+    fn take_unsent(&mut self) -> Vec<Range<usize>> {
+        let mut places = std::mem::take(&mut self.unsent);
+        places.sort_unstable();
+        let mut writes: Vec<Range<usize>> = Vec::new();
+        for place in places {
+            match writes.last_mut() {
+                Some(write) if place < write.end + PLACES_JOINED => {
+                    write.end = write.end.max(place + 1);
+                }
+                _ => writes.push(place..place + 1),
+            }
+        }
+        writes
     }
 
     /// Follows what is drawn elsewhere than it rests, or at another size:
@@ -459,10 +485,13 @@ impl SearchOutlines {
         // The hovered picture may be one that only an atlas tile shows.
         for id in shown.growth.pictures() {
             if let Some(&place) = self.pictures.get(&id) {
-                if let Some(grown) = shown.picture(id) {
-                    moved.entry(place).or_insert(grown);
-                }
+                let grown = self.at_rest[place].grown(shown.growth.factor(id));
+                moved.entry(place).or_insert(grown);
             }
+        }
+        #[cfg(test)]
+        {
+            self.looked_up += moved.len();
         }
         for (shell, transform) in &shown.shells {
             if let Some(&place) = self.folders.get(shell.key()) {
@@ -513,8 +542,10 @@ fn sync_search_outlines(
     let seen = shown.seen();
     let before = outlines.seen.replace(seen);
     let same_matches = !search.is_changed()
-        && before
-            .is_some_and(|before| (before.layout, before.morphed) == (seen.layout, seen.morphed));
+        && before.is_some_and(|before| {
+            let is_morphed = |seen: SeenScene| seen.morphed_sizes.is_some();
+            before.layout == seen.layout && is_morphed(before) == is_morphed(seen)
+        });
     if !same_matches {
         let room = outlines.assign_places(&search, &shown);
         if outlines.parts.is_none() || room != outlines.room {
@@ -527,10 +558,11 @@ fn sync_search_outlines(
             );
         }
     }
-    if !same_matches || before != Some(seen) || seen.moving || shown.scene.is_changed() {
+    if !same_matches || before != Some(seen) || seen.morphing {
         outlines.rest(&shown);
+        outlines.read = shown.changes().map(|log| log.map_or(0, ChangeLog::end));
     } else {
-        outlines.reshape(&shown);
+        outlines.follow_changes(&shown);
     }
     outlines.follow(&shown);
 
@@ -613,7 +645,7 @@ impl SearchOutlines {
             room,
             drawn: vec![Outlined::default(); room.len()],
             moved: Vec::new(),
-            unsent: None,
+            unsent: Vec::new(),
             ..laid_out
         };
 
@@ -785,10 +817,10 @@ fn extract_writes(mut main_world: ResMut<MainWorld>, mut pending: ResMut<Pending
             ..default()
         };
     }
-    if outlines.unsent.is_none() {
+    if outlines.unsent.is_empty() {
         return;
     }
-    if let Some(places) = outlines.unsent.take() {
+    for places in outlines.take_unsent() {
         let contents = outlines.drawn[places.clone()].to_vec();
         pending.writes.push((places.start, contents));
     }
@@ -816,7 +848,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::folders::{lay_out_points, FolderScene, FolderViewState, ManualArrangement};
     use crate::image_loading::make_test_resident;
+    use crate::manual_spacing::move_picture_for_test;
     use crate::test_fixtures;
+    use bevy::ecs::system::RunSystemOnce;
 
     /// Everything the outlines need besides a scene.
     pub(crate) fn add_outlines(app: &mut App) {
@@ -851,10 +885,16 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// How many places were written since this was last asked.
-    fn sent(app: &mut App) -> usize {
+    /// The writes since this was last asked, by how many places each has.
+    fn sent(app: &mut App) -> Vec<usize> {
         let mut outlines = app.world_mut().resource_mut::<SearchOutlines>();
-        outlines.unsent.take().map_or(0, |places| places.len())
+        outlines.take_unsent().iter().map(Range::len).collect()
+    }
+
+    /// How many matches were looked up since this was last asked.
+    fn looked_up(app: &mut App) -> usize {
+        let mut outlines = app.world_mut().resource_mut::<SearchOutlines>();
+        std::mem::take(&mut outlines.looked_up)
     }
 
     fn line_entities(app: &mut App) -> usize {
@@ -886,7 +926,7 @@ pub(crate) mod tests {
         search_pictures(&mut app, 1..=PICTURES);
         app.update();
         assert_eq!(line_entities(&mut app), 2);
-        assert!(sent(&mut app) >= PICTURES);
+        assert!(sent(&mut app).iter().sum::<usize>() >= PICTURES);
         let framed_now = framed(&app);
         assert_eq!(framed_now.len(), PICTURES);
         let cube = crate::BILLBOARD_WORLD_SIZE;
@@ -900,7 +940,7 @@ pub(crate) mod tests {
         // A still scene sends nothing, and one picture on the move, or grown
         // under the pointer, only itself.
         test_fixtures::advance_frames(&mut app, 3);
-        assert_eq!(sent(&mut app), 0);
+        assert!(sent(&mut app).is_empty());
         let point = app.world().resource::<ExplorerScene>().image_points[201].clone();
         let (loaded, _) = make_test_resident(app.world_mut(), point);
         app.update();
@@ -908,7 +948,7 @@ pub(crate) mod tests {
         *app.world_mut().get_mut::<Transform>(loaded).unwrap() =
             Transform::from_xyz(7.0, 8.0, 9.0).with_scale(Vec3::splat(1.1));
         app.update();
-        assert_eq!(sent(&mut app), 1);
+        assert_eq!(sent(&mut app), [1]);
         let (center, half) = framed(&app)[&202];
         assert_eq!(center, Vec3::new(7.0, 8.0, 9.0));
         assert!(half.distance(Vec2::new(0.55, 0.309_375) * cube) < 1e-4);
@@ -938,36 +978,6 @@ pub(crate) mod tests {
             .world()
             .resource::<Assets<ShaderStorageBuffer>>()
             .is_empty());
-    }
-
-    #[test]
-    fn a_tile_corrects_the_shape_of_its_picture_without_a_look_at_all_at_once() {
-        const PICTURES: usize = RESHAPED_IN_A_FRAME * 2 + 10;
-        let mut app =
-            test_fixtures::scene_app_with(test_fixtures::scene_of(PICTURES, |_, point| {
-                point.source_size = Some(UVec2::new(1600, 800));
-            }));
-        add_outlines(&mut app);
-        // The picture with a tile is the last to be looked at.
-        search_pictures(&mut app, (1..=PICTURES).rev());
-        app.update();
-        let cube = crate::BILLBOARD_WORLD_SIZE;
-        let height = |app: &App| framed(app)[&1].1.y / cube;
-        assert_eq!(height(&app), 0.25);
-        sent(&mut app);
-
-        app.insert_resource(BaseBillboardAtlas::showing_picture_at(
-            Vec3::ZERO,
-            cube,
-            false,
-        ));
-        for left in [RESHAPED_IN_A_FRAME + 10, 10, 0] {
-            app.update();
-            let outlines = app.world().resource::<SearchOutlines>();
-            assert_eq!(outlines.to_reshape.1, left);
-            assert_eq!(height(&app), if left == 0 { 0.5 } else { 0.25 });
-        }
-        assert_eq!(sent(&mut app), 1);
     }
 
     #[test]
@@ -1038,5 +1048,100 @@ pub(crate) mod tests {
             );
             assert_eq!(outlines.drawn[CURRENT_PLACE], Outlined::default());
         }
+    }
+
+    #[test]
+    fn with_forty_thousand_matches_only_those_that_change_are_looked_at_and_sent() {
+        const PICTURES: usize = 40_000;
+        let scene = test_fixtures::scene_of(PICTURES, |index, point| {
+            point.position = Vec3::new((index % 200) as f32, (index / 200) as f32, 0.0) * 5.0;
+        });
+        let bodies = Simulation::at_rest_for_test(&scene.image_points);
+        let mut app = test_fixtures::scene_app_with(scene);
+        add_outlines(&mut app);
+        app.insert_resource(bodies);
+        let matches = (1..=PICTURES).map(|id| Match::Image {
+            id,
+            in_folder: None,
+        });
+        // The last match is the current one.
+        app.insert_resource(SearchState::found(matches.collect(), Some(PICTURES - 1)));
+        app.update();
+        assert_eq!(looked_up(&mut app), PICTURES);
+        sent(&mut app);
+
+        // Bodies at rest.
+        test_fixtures::advance_frames(&mut app, 3);
+        assert_eq!((looked_up(&mut app), sent(&mut app)), (0, vec![]));
+
+        // One picture dragged. A body stays where the simulation has it.
+        app.insert_resource(Simulation::default());
+        test_fixtures::advance_frames(&mut app, 2);
+        looked_up(&mut app);
+        sent(&mut app);
+        for step in 1..=3 {
+            let to = Vec3::new(1.0, 2.0, step as f32);
+            app.world_mut()
+                .run_system_once_with(move_picture_for_test, (202, to))
+                .unwrap();
+            app.update();
+            assert_eq!((looked_up(&mut app), sent(&mut app)), (1, vec![1]));
+            assert_eq!(framed(&app)[&202].0, to);
+        }
+
+        // The current match grows, at the far end of the buffer from the
+        // place it has as the current one.
+        for factor in [1.05, 1.1, 1.15] {
+            app.insert_resource(HoverGrowth::grown(PICTURES, factor, true));
+            app.update();
+            assert_eq!((looked_up(&mut app), sent(&mut app)), (1, vec![1, 1]));
+        }
+    }
+
+    #[test]
+    fn a_match_found_while_it_is_grown_shrinks_back_to_its_own_size() {
+        let mut app = test_fixtures::scene_app_with(test_fixtures::scene_of(1, |_, _| {}));
+        add_outlines(&mut app);
+        let own = app.world().resource::<ExplorerScene>().billboard_world_size * 0.5;
+        app.insert_resource(HoverGrowth::grown(1, 1.15, true));
+        search_pictures(&mut app, [1]);
+        app.update();
+        let grown = framed(&app)[&1].1;
+        assert!((grown.max_element() / own - 1.15).abs() < 1e-5, "{grown}");
+        app.insert_resource(HoverGrowth::default());
+        app.update();
+        assert_eq!(framed(&app)[&1].1.max_element(), own);
+    }
+
+    #[test]
+    fn a_tile_that_replaces_another_gives_its_picture_its_own_shape() {
+        let mut app = test_fixtures::scene_app_with(test_fixtures::scene_of(1, |_, _| {}));
+        add_outlines(&mut app);
+        let size = app.world().resource::<ExplorerScene>().billboard_world_size;
+        app.insert_resource(BaseBillboardAtlas::showing_picture_at(
+            Vec3::ZERO,
+            size,
+            false,
+        ));
+        let tile = |app: &mut App, source_size| {
+            let mut atlas = app.world_mut().resource_mut::<BaseBillboardAtlas>();
+            atlas.replace_tile_for_test(source_size);
+            app.update();
+            framed(app)[&1].1
+        };
+        search_pictures(&mut app, [1]);
+        assert_eq!(tile(&mut app, UVec2::splat(1024)), Vec2::splat(size * 0.5));
+        let wide = tile(&mut app, UVec2::new(1600, 800));
+        assert_eq!(wide, Vec2::new(0.5, 0.25) * size);
+    }
+
+    #[test]
+    fn writes_join_only_places_close_to_one_another() {
+        let mut outlines = SearchOutlines {
+            unsent: vec![900, 3, 0, 5, 3, 901],
+            ..default()
+        };
+        assert_eq!(outlines.take_unsent(), [0..6, 900..902]);
+        assert!(outlines.take_unsent().is_empty());
     }
 }

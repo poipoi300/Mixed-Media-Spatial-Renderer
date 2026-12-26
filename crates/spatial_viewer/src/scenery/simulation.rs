@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{
     base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas},
+    change_log::ChangeLog,
     folders::{face_camera, FolderKey, FolderScene, RetiringBillboard},
     image_loading::{content_half_extents, BillboardPoint, ImageLoadingState, MediaBillboard},
     image_morph::ImageMorph,
@@ -54,6 +55,8 @@ pub(crate) struct Simulation {
     /// Last displayed world position of loose bodies, to skip redundant display
     /// updates when a body has settled.
     last_placed: HashMap<usize, Vec3>,
+    /// The billboards displayed somewhere else than before.
+    moved: ChangeLog,
     /// Live world position of every billboard contained inside a physics folder
     /// (both closed-folder previews and open-folder members).
     contained_positions: HashMap<usize, Vec3>,
@@ -131,6 +134,23 @@ impl Simulation {
 
     pub(crate) fn is_displacing(&self) -> bool {
         !self.bodies.is_empty()
+    }
+
+    /// The billboards it moved, or let go back to where the layout has them.
+    pub(crate) fn moved(&self) -> &ChangeLog {
+        &self.moved
+    }
+
+    /// Every one of `points` afloat and at rest.
+    #[cfg(test)]
+    pub(crate) fn at_rest_for_test(points: &[BillboardPoint]) -> Self {
+        let mut simulation = Self::default();
+        for (slot, point) in points.iter().enumerate() {
+            let body = Body::new(point.image_id, point.position, Vec2::ONE);
+            simulation.bodies.push(body);
+            simulation.image_slots.insert(point.image_id, slot);
+        }
+        simulation
     }
 
     pub(crate) fn is_burning_image(&self, id: usize) -> bool {
@@ -793,6 +813,7 @@ pub(super) fn simulate(
                 .filter(|p| p.image_id == *old_id)
             {
                 display.place(*old_id, p.position, !morphing, &camera);
+                sim.moved.note(*old_id);
             }
         }
         if !running && !removed.is_empty() && !morphing {
@@ -837,6 +858,7 @@ pub(super) fn simulate(
                 if moved {
                     display.place(id, body.position, true, &camera);
                     sim.last_placed.insert(id, body.position);
+                    sim.moved.note(id);
                 }
             }
         }
@@ -849,6 +871,7 @@ pub(super) fn simulate(
             if moved {
                 display.place(id, pos, true, &camera);
                 sim.last_placed.insert(id, pos);
+                sim.moved.note(id);
             }
         }
     }
