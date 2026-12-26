@@ -126,9 +126,9 @@ struct VideoFrameUpload {
 
 /// The frames extracted this frame, written before materials are prepared.
 #[derive(Resource, Default)]
-struct ExtractedVideoFrames {
+pub(crate) struct ExtractedVideoFrames {
     frames: Vec<VideoFrameUpload>,
-    workspace_bytes: usize,
+    pub(crate) workspace_bytes: usize,
 }
 
 pub struct VideoTexturePlugin;

@@ -362,8 +362,7 @@ undo or redo.
   see inside dense clusters.
 - **Billboards** shows texture counts and controls **Texture VRAM**, **Disk
   cache**, **Facing axis**, grid snapping, hover growth and coordinates.
-  **Texture sharpness** starts at 50%. Raise it for distant detail or lower
-  it if edges shimmer. At 0% the viewer uses unbiased mip sampling. In scored
+  Picture detail follows the display resolution automatically. In scored
   views, **Match highlighting** controls outlines and dimming. At 0% the
   ranking stays in effect with the highlighting off.
 - **Folders** shows folder counts and offers **Open all** and **Close all**.
@@ -429,7 +428,15 @@ The [three image tiers](docs/design.md#billboard-texture-tiers-and-sharpness)
 share the **Texture VRAM** budget. **Base** uses 128×128 tiles, **Mid** uses
 512×512 tiles and **Hero** uses the source resolution up to the texture
 limit. The viewer uses BC1 for Base and BC7 for Mid and Hero on supported
-GPUs, with an RGBA8 fallback. Only Base tiles use the disk tile cache.
+GPUs, with an RGBA8 fallback. Only Base tiles use the 512 MiB disk tile cache.
+An older saved limit of 128 MiB becomes 512 MiB and keeps the existing tiles.
+
+The Billboards panel shows live GPU use against the limit. Video, preview
+images, window captures, splats and upload buffers also consume this space.
+The next line shows view targets and additional driver costs including DLSS.
+The initial limit is half the available GPU budget when reported by Vulkan,
+or 6 GiB otherwise. Moving the slider saves your choice. Pass
+`--texture-budget-mib` to override it for one run.
 
 **Pause → Settings → Graphics** shows the active GPU and lighting mode.
 Adjust **Render scale**, **Raster shadow maps** and **Solari ray-traced
@@ -518,10 +525,10 @@ To start in a spiral with **Shapes** enabled, pass
 | `--api-token-file PATH` | Read the launch token from a private file |
 | `--control ID=VALUE` | Set an initial server control. Repeat for multiple controls |
 | `--limit COUNT` | Limit projected points per page (default 10,000). Spatial Host pages larger catalogs around the camera |
-| `--texture-budget-mib MIB` | Set the billboard texture budget (default 6,144 MiB) |
+| `--texture-budget-mib MIB` | Override the saved or automatic texture budget for this run |
 | `--session-vram-budget-mib MIB` | Set an additional texture ceiling for streaming sessions |
 | `--tile-cache MODE` | Cache base tiles on disk (`on`, the default) or stream them in memory (`off`) |
-| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 128 MiB, 0 disables it) |
+| `--tile-cache-mib MIB` | Set the disk cache size from 16 to 1,024 MiB (default 512 MiB, 0 disables it) |
 | `--image-concurrency COUNT` | Set the number of local decode workers (default 12) |
 | `--max-texture-side PX` | Cap texture dimensions (default 0 keeps source resolution up to the GPU limit) |
 | `--max-video-fps FPS` | Limit playback frame rate (default 60) |

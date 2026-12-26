@@ -78,10 +78,8 @@ pub struct ViewerArgs {
     /// reported once the panel arrives.
     pub controls: ControlValues,
     pub limit: usize,
-    /// VRAM ceiling in MiB for resident billboard textures. Replaces a count
-    /// cap: catalog images differ ~100x in size, so a count cannot bound the
-    /// memory that actually runs out.
-    pub texture_budget_mib: u32,
+    /// Override the saved or automatic texture budget in MiB for one launch.
+    pub texture_budget_mib: Option<u32>,
     /// Optional extra VRAM ceiling in MiB for session streams. When unset,
     /// session mode follows `texture_budget_mib` and the Billboards slider
     /// until the server requests a temporary shared-GPU yield.
@@ -93,7 +91,7 @@ pub struct ViewerArgs {
     /// `None` = remembered `media_settings.json` choice, default on).
     pub tile_cache_enabled: Option<bool>,
     /// Optional override for the Tier-0 tile disk cache cap in MiB (`None` =
-    /// remembered setting, default 128 MiB).
+    /// remembered setting, default 512 MiB).
     pub tile_cache_budget_mib: Option<u32>,
     /// Ceiling on video playback rate; a slower source plays at its native
     /// rate. Decoded frames are uncompressed, so memory and upload cost grow
@@ -199,7 +197,7 @@ impl ViewerArgs {
             api_token: None,
             controls: ControlValues::new(),
             limit: 10_000,
-            texture_budget_mib: spatial_viewer_ui::DEFAULT_TEXTURE_BUDGET_MIB,
+            texture_budget_mib: None,
             session_vram_budget_mib: None,
             image_concurrency: 12,
             // Source resolution. Sizing every image down cost a visible
@@ -244,7 +242,7 @@ impl ViewerArgs {
                 "--control" => control_assignments.push(required_value(&flag, args.next())?),
                 "--limit" => parsed.limit = parse_value(&flag, args.next())?,
                 "--texture-budget-mib" => {
-                    parsed.texture_budget_mib = parse_value(&flag, args.next())?
+                    parsed.texture_budget_mib = Some(parse_value(&flag, args.next())?)
                 }
                 "--session-vram-budget-mib" => {
                     parsed.session_vram_budget_mib = Some(parse_value(&flag, args.next())?)
@@ -588,13 +586,13 @@ OPTIONS:
                           exist is up to the API; open the View pill to see them
     --limit <COUNT>       Maximum projected points to load [default: 10000]
     --texture-budget-mib <MIB>
-                          VRAM ceiling for resident billboard textures [default: 6144].
+                          Texture ceiling [default: saved or half available VRAM].
                           Adjustable at runtime from the Billboards panel
     --tile-cache <on|off> Enable or disable the bounded single-file BC1+zstd base tile
                           disk cache [default: on; off uses RAM-only streaming]
     --tile-cache-mib <MIB>
                           Size cap for the single-file base tile disk cache in MiB
-                          [default: 128; 0 disables disk caching, range 16..=1024]
+                          [default: 512; 0 disables disk caching, range 16..=1024]
     --session-vram-budget-mib <MIB>
                           Optional extra texture VRAM ceiling for session streams;
                           unset follows --texture-budget-mib and the Billboards slider
@@ -792,7 +790,7 @@ mod tests {
     fn session_ceiling_is_independent_of_the_slider() {
         let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.session_vram_budget_mib, None);
-        assert_eq!(defaults.texture_budget_mib, 6144);
+        assert_eq!(defaults.texture_budget_mib, None);
         assert_eq!(defaults.renderer, RendererKind::Billboards);
         assert_eq!(defaults.dlss, DlssQuality::Off);
         assert_eq!(defaults.dlss_feature, DlssFeature::SuperResolution);
@@ -805,7 +803,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(custom.session_vram_budget_mib, Some(0));
-        assert_eq!(custom.texture_budget_mib, 1024);
+        assert_eq!(custom.texture_budget_mib, Some(1024));
         let capped = parse(&["--session-vram-budget-mib", "512"]).unwrap();
         assert_eq!(capped.session_vram_budget_mib, Some(512));
     }

@@ -96,11 +96,55 @@ pub const MAX_MID_TILES_RGBA8: usize = 768;
 /// Minimum Mid working-set capacity required to activate Tier-1 Mid (auto-off
 /// on tiny budgets / tight RGBA8 fallback so Hero is never starved).
 pub const MIN_MID_TILES_TO_ENABLE: usize = 256;
-/// Live `Texture VRAM` slider settle delay before resizing GPU `Texture2DArray`
-/// layers (bypassed immediately for GPU yield `budget == 0` or Mid disable).
-pub const BUDGET_SLIDER_DEBOUNCE_SECS: f64 = 0.45;
-/// Bounded demand-driven Mid layer growth steps (`85–170 MiB` increments).
-const MID_GROWTH_LAYER_STEPS: &[u32] = &[4, 8, 16, 24, 32, 40, 48];
+/// Only a user edit waits for the slider to settle. Session policy and
+/// device allocations are applied separately to the settled limit.
+#[derive(Default)]
+pub(crate) struct TextureLimit {
+    pub(crate) applied: Option<usize>,
+    pending: Option<(usize, f64)>,
+}
+
+impl TextureLimit {
+    pub(crate) fn update(&mut self, requested: usize, now: Option<f64>) {
+        if let (Some(applied), Some(now)) = (self.applied, now) {
+            if requested != 0 && applied != requested {
+                match self.pending {
+                    Some((value, start)) if value == requested => {
+                        if now - start < 0.45 {
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.pending = Some((requested, now));
+                        return;
+                    }
+                }
+            }
+        }
+        self.pending = None;
+        self.applied = Some(requested);
+    }
+}
+
+/// Grow by half the current array, starting with two layers. A copy keeps
+/// the old array live, so only spend the measured headroom left after it.
+fn next_mid_layers(
+    current: u32,
+    cap: u32,
+    bytes_per_layer: usize,
+    room: Option<usize>,
+) -> Result<u32, usize> {
+    let target = (current + current.div_ceil(2).max(2)).min(cap);
+    if let Some(bytes) = room {
+        let available = (bytes / bytes_per_layer).saturating_sub(current as usize);
+        if available <= current as usize {
+            return Err((current + target) as usize * bytes_per_layer);
+        }
+        return Ok(available.min(target as usize) as u32);
+    }
+    Ok(target)
+}
+
 /// Maximum Tier-0 tile uploads flushed to the GPU in one frame (~2.7 MiB/frame
 /// at 10.7 KiB/tile — hydrates 9k cached tiles in ~0.6s at 60Hz / ~0.15s at
 /// 240Hz without spiking frame staging bandwidth).
@@ -796,7 +840,7 @@ struct TierGpuTextureState {
 }
 
 #[derive(Resource, Default)]
-struct BaseAtlasGpuState {
+pub(crate) struct BaseAtlasGpuState {
     base: TierGpuTextureState,
     mid: TierGpuTextureState,
     allocated_instances: u32,
@@ -807,6 +851,26 @@ struct BaseAtlasGpuState {
 }
 
 impl BaseAtlasGpuState {
+    pub(crate) fn picture_bytes(&self) -> usize {
+        let mut bytes = self.allocated_instances as usize * std::mem::size_of::<GpuBaseInstance>();
+        for tier in [&self.base, &self.mid] {
+            if tier.allocated_layer_side == tier.allocated_tile_side {
+                // A released array is replaced by a one-tile placeholder.
+                continue;
+            }
+            let Some(format) = tier.allocated_format else {
+                continue;
+            };
+            for mip in 0..tier.allocated_mip_levels {
+                let side = tier.allocated_layer_side >> mip;
+                bytes += format.row_bytes(side)
+                    * format.row_count(side)
+                    * tier.allocated_layers as usize;
+            }
+        }
+        bytes
+    }
+
     fn staging_ring_total_bytes(&self) -> u64 {
         self.staging_ring
             .iter()
@@ -959,7 +1023,7 @@ fn create_atlas_texture(
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
         mipmap_filter: FilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: 16,
         ..default()
     });
     (
@@ -1390,7 +1454,7 @@ fn prepare_base_atlas_gpu(
                 .as_ref()
                 .is_none_or(|(_, cap)| *cap < needed);
             if need_realloc {
-                let cap = needed.next_power_of_two().max(64 * 1024);
+                let cap = needed.next_multiple_of(256 * 1024);
                 let buf = render_device.create_buffer(&BufferDescriptor {
                     label: Some("billboard_atlas_tile_staging"),
                     size: cap,
@@ -1676,11 +1740,9 @@ pub struct BaseBillboardAtlas {
     /// [`BASE_FLAG_SCORE_DIMMED`] (`1.0` when score highlighting is inactive).
     score_dim_factor: f32,
 
-    // --- Live slider resize debounce state ---
+    // Last partition applied to the GPU arrays.
     last_applied_budget_bytes: Option<usize>,
     last_applied_hero_side_cap: u32,
-    last_applied_was_override: bool,
-    pending_budget_change: Option<(usize, f64)>,
     /// Temporary reservation (`next_step_layers * mid_bytes_per_layer`) while
     /// Mid waits 1 frame for Hero to trim headroom before growing without
     /// transiently exceeding `total_budget_bytes`.
@@ -1757,8 +1819,6 @@ impl Default for BaseBillboardAtlas {
             score_dim_factor: 1.0,
             last_applied_budget_bytes: None,
             last_applied_hero_side_cap: 0,
-            last_applied_was_override: false,
-            pending_budget_change: None,
             mid_growth_pending_bytes: 0,
             mid_growth_wait_frames: 0,
             image_ids: Vec::new(),
@@ -1962,35 +2022,6 @@ impl BaseBillboardAtlas {
             mid_reserved_bytes,
             inst_bytes,
         )
-    }
-
-    /// Returns the total texture VRAM budget that Hero should partition against
-    /// on the current frame. Mirrors the live 450 ms slider debounce applied to
-    /// Base and Mid so dragging the slider shrinks all three tiers together
-    /// instead of evicting Hero down to 0 and reloading 450 ms later, while
-    /// immediately honoring GPU yield (`0`), session policy overrides, and
-    /// `max_texture_side` changes.
-    pub fn effective_total_budget_bytes(
-        &self,
-        raw_total_budget_bytes: usize,
-        effective_hero_side_cap: u32,
-        immediate_override: bool,
-    ) -> usize {
-        if !self.active
-            || self.gpu_instances.is_empty()
-            || immediate_override
-            || self.last_applied_was_override
-            || raw_total_budget_bytes == 0
-            || effective_hero_side_cap != self.last_applied_hero_side_cap
-        {
-            return raw_total_budget_bytes;
-        }
-        if self.pending_budget_change.is_some() {
-            return self
-                .last_applied_budget_bytes
-                .unwrap_or(raw_total_budget_bytes);
-        }
-        raw_total_budget_bytes
     }
 
     pub fn clear_mid_growth_wait(&mut self) {
@@ -2443,10 +2474,8 @@ impl BaseBillboardAtlas {
         self.moved_bits.clear();
         self.moved_last_frame.clear();
         self.prev_camera = None;
-        self.pending_budget_change = None;
         self.last_applied_budget_bytes = Some(total_budget_bytes);
         self.last_applied_hero_side_cap = effective_hero_side_cap;
-        self.last_applied_was_override = false;
         self.mid_growth_pending_bytes = 0;
         self.mid_growth_wait_frames = 0;
 
@@ -2485,8 +2514,8 @@ impl BaseBillboardAtlas {
 
         // Size instance buffer before computing VRAM partitions so Base/Mid
         // caps account for the actual rebuilt instance buffer footprint.
-        let required_cap = (count as u32).next_power_of_two().max(256);
-        if required_cap > self.allocated_instance_capacity {
+        let required_cap = (count as u32).next_multiple_of(256);
+        if required_cap != self.allocated_instance_capacity {
             self.allocated_instance_capacity = required_cap;
             bridge.pending_instance_capacity = Some(required_cap);
             Self::touch_materials(bridge, materials);
@@ -3037,8 +3066,7 @@ impl BaseBillboardAtlas {
         evicted_id
     }
 
-    /// Demand-driven bounded growth for Tier-1 Mid (`4 -> 8 -> 16 -> 24 -> 32`
-    /// layers, clamped to `mid_max_layers_cap`) when Mid needs a free slot.
+    /// Grow Mid only when there are no remaining slots.
     ///
     /// Returns:
     /// - `Ok(true)`: Mid grew on GPU and pushed new free slots.
@@ -3055,26 +3083,12 @@ impl BaseBillboardAtlas {
         if !self.active || self.mid_allocated_layers >= self.mid_max_layers_cap {
             return Ok(false);
         }
-        let next_step = MID_GROWTH_LAYER_STEPS
-            .iter()
-            .copied()
-            .find(|&s| s > self.mid_allocated_layers)
-            .unwrap_or(self.mid_max_layers_cap);
-        let target_layers = next_step.min(self.mid_max_layers_cap);
-        if target_layers <= self.mid_allocated_layers {
-            return Ok(false);
-        }
-        let old_vram = self.mid_allocated_layers as usize * self.mid_bytes_per_layer();
-        let next_vram = target_layers as usize * self.mid_bytes_per_layer();
-        // RenderApp allocates `target_layers` while `old_layers` still exists
-        // for the GPU-to-GPU layer copy, so transient peak VRAM during growth
-        // is `old_vram + next_vram` (when `old_layers == 0`, `old_vram == 0`).
-        let transient_peak_vram = old_vram.saturating_add(next_vram);
-        if let Some(limit) = max_mid_total_vram_bytes {
-            if transient_peak_vram > limit {
-                return Err(transient_peak_vram);
-            }
-        }
+        let target_layers = next_mid_layers(
+            self.mid_allocated_layers,
+            self.mid_max_layers_cap,
+            self.mid_bytes_per_layer(),
+            max_mid_total_vram_bytes,
+        )?;
         let old_layers = self.mid_allocated_layers;
         let per_layer = self.mid_tiles_per_layer().max(1);
         let old_slots = self.mid_tile_owner.len();
@@ -3515,8 +3529,6 @@ impl BaseBillboardAtlas {
         let res = self.enforce_budget_tiered(
             total_budget_bytes,
             0,
-            false,
-            None,
             None,
             Vec3::ZERO,
             bridge,
@@ -3528,10 +3540,8 @@ impl BaseBillboardAtlas {
     }
 
     /// Dynamically enforces Base and Mid VRAM budgets:
-    /// - Live slider budget changes are debounced by [`BUDGET_SLIDER_DEBOUNCE_SECS`]
-    ///   when `now_secs` is `Some(_)`, EXCEPT immediate execution for GPU yield
-    ///   (`total_budget_bytes == 0`), session-driven policy overrides
-    ///   (`immediate_override == true`), or Mid disable (`effective_hero_side_cap <= 512`).
+    /// - Receives the settled user limit after subtracting measured use
+    ///   by other producers and applying any immediate session ceiling.
     /// - Recomputes the VRAM partition AFTER Base resizes so shrinking Base
     ///   immediately unlocks Mid capacity instead of sticking at `0`.
     /// - Shrinking layers scores ALL resident tiles globally across ALL layers
@@ -3542,8 +3552,6 @@ impl BaseBillboardAtlas {
         &mut self,
         total_budget_bytes: usize,
         effective_hero_side_cap: u32,
-        immediate_override: bool,
-        now_secs: Option<f64>,
         view: Option<&ClassifierView<'_>>,
         camera_pos: Vec3,
         bridge: &mut BaseAtlasRenderBridge,
@@ -3556,54 +3564,13 @@ impl BaseBillboardAtlas {
             return AtlasBudgetEnforcement::default();
         }
 
-        let mid_disabled_now = total_budget_bytes == 0
-            || (effective_hero_side_cap > 0 && effective_hero_side_cap <= MID_TILE_SIDE);
-        let immediate = now_secs.is_none()
-            || immediate_override
-            || self.last_applied_was_override
-            || total_budget_bytes == 0
-            || (mid_disabled_now && (self.mid_allocated_layers > 0 || self.mid_max_layers_cap > 0))
-            || effective_hero_side_cap != self.last_applied_hero_side_cap
-            || self.last_applied_budget_bytes.is_none();
-
-        if !immediate {
-            let now = now_secs.unwrap();
-            if self.last_applied_budget_bytes == Some(total_budget_bytes) {
-                self.pending_budget_change = None;
-                return AtlasBudgetEnforcement::default();
-            }
-            match self.pending_budget_change {
-                Some((pending_bytes, started_at)) if pending_bytes == total_budget_bytes => {
-                    if now - started_at < BUDGET_SLIDER_DEBOUNCE_SECS {
-                        return AtlasBudgetEnforcement::default();
-                    }
-                }
-                _ => {
-                    self.pending_budget_change = Some((total_budget_bytes, now));
-                    return AtlasBudgetEnforcement::default();
-                }
-            }
+        if self.last_applied_budget_bytes == Some(total_budget_bytes)
+            && self.last_applied_hero_side_cap == effective_hero_side_cap
+        {
+            return AtlasBudgetEnforcement::default();
         }
-        let budget_shrunk = total_budget_bytes == 0
-            || self
-                .last_applied_budget_bytes
-                .is_some_and(|prev| total_budget_bytes < prev);
-        let budget_or_cap_changed = self.last_applied_budget_bytes != Some(total_budget_bytes)
-            || self.last_applied_hero_side_cap != effective_hero_side_cap;
-        self.pending_budget_change = None;
         self.last_applied_budget_bytes = Some(total_budget_bytes);
         self.last_applied_hero_side_cap = effective_hero_side_cap;
-        self.last_applied_was_override = immediate_override;
-        if budget_shrunk && bridge.staging_ring_bytes() > 0 {
-            bridge.queue_staging_release();
-        }
-        // Preserve `mid_growth_pending_bytes` across no-op frames with an
-        // unchanged budget/cap (e.g. steady session ceiling) so Hero honors the
-        // growth reservation before Mid retries.
-        if budget_or_cap_changed {
-            self.mid_growth_pending_bytes = 0;
-            self.mid_growth_wait_frames = 0;
-        }
 
         let base_partition =
             self.partition_budgets(total_budget_bytes, count, effective_hero_side_cap);
@@ -3665,6 +3632,11 @@ impl BaseBillboardAtlas {
             0
         };
         self.mid_max_layers_cap = next_mid_cap;
+        // A small staging allocation can change the picture budget without
+        // changing the growth plan. Keep its reservation until the copy.
+        if next_mid_cap != prev_mid_cap {
+            self.clear_mid_growth_wait();
+        }
         if next_mid_cap > prev_mid_cap {
             result.mid_grew = true;
         }
@@ -5446,7 +5418,7 @@ mod tests {
         assert_eq!(atlas.mid_allocated_tile_capacity(), 0);
         assert!(atlas.mid_max_tile_capacity() >= 320);
 
-        // Installing first Mid tile grows Mid 0 -> 4 layers (256 tiles) on demand.
+        // Installing first Mid tile grows Mid 0 -> 2 layers (128 tiles) on demand.
         let mk_mid = |has_alpha: bool| EncodedMidTile {
             source_size: UVec2::splat(1024),
             avg_rgba: [120, 120, 120, 255],
@@ -5467,9 +5439,9 @@ mod tests {
             &mut tiers,
         );
         assert_eq!(res, MidInstallOutcome::Installed { evicted: None });
-        assert_eq!(atlas.mid_allocated_tile_capacity(), 256);
+        assert_eq!(atlas.mid_allocated_tile_capacity(), 128);
 
-        // Install 280 tiles total so Mid grows 4 -> 8 layers (512 tiles).
+        // Install 280 tiles total so Mid grows 2 -> 4 -> 6 layers (384 tiles).
         for id in 1..280 {
             let res = atlas.install_mid_tile_with_victim(
                 id,
@@ -5490,10 +5462,10 @@ mod tests {
             );
         }
         assert_eq!(atlas.mid_resident_tile_count(), 280);
-        assert_eq!(atlas.mid_allocated_tile_capacity(), 512);
+        assert_eq!(atlas.mid_allocated_tile_capacity(), 384);
 
         // Mark id=0 (in layer 0!) as Hero-covered so global shrink MUST evict id=0
-        // BEFORE high-value visible tiles sitting in truncated layers 4..7!
+        // BEFORE high-value visible tiles sitting in truncated layers 4..5!
         tiers.set_resident_hero(0, true, Some(4 * 1024 * 1024));
         // Move id=279 very close to the camera so it MUST survive shrink from layer 4 -> layer 0..3!
         atlas.set_position(279, Vec3::new(0.0, 0.0, -5.0), None);
@@ -5515,11 +5487,11 @@ mod tests {
         };
 
         // First establish baseline applied budget at t = 10.0.
+        let mut limit = TextureLimit::default();
+        limit.update(6 * gib, Some(10.0));
         let _ = atlas.enforce_budget_tiered(
-            6 * gib,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.0),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5531,11 +5503,11 @@ mod tests {
         // Live slider shrink to 400 MiB (~4 Mid layers = 256 tiles < 280 resident)
         // at t = 10.1 (within 450 ms debounce -> deferred!).
         let target_shrink_budget = 400 * 1024 * 1024usize;
+        limit.update(target_shrink_budget, Some(10.1));
+        assert_eq!(limit.applied, Some(6 * gib));
         let enf_debounced = atlas.enforce_budget_tiered(
-            target_shrink_budget,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.1),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5548,24 +5520,11 @@ mod tests {
             "slider resize must debounce for 450 ms"
         );
         assert_eq!(atlas.mid_resident_tile_count(), 280);
-        // Symmetric debounce: Hero budget stays on 6 GiB until debounce settles,
-        // while session override or GPU yield bypasses immediately!
-        assert_eq!(
-            atlas.effective_total_budget_bytes(target_shrink_budget, 0, false),
-            6 * gib
-        );
-        assert_eq!(
-            atlas.effective_total_budget_bytes(target_shrink_budget, 0, true),
-            target_shrink_budget
-        );
-        assert_eq!(atlas.effective_total_budget_bytes(0, 0, false), 0);
-
         // After >= 450 ms settle (t = 10.6), shrink applies globally across all layers!
+        limit.update(target_shrink_budget, Some(10.6));
         let enf_applied = atlas.enforce_budget_tiered(
-            target_shrink_budget,
+            limit.applied.unwrap(),
             0,
-            false,
-            Some(10.6),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5587,8 +5546,6 @@ mod tests {
         let enf_cap = atlas.enforce_budget_tiered(
             target_shrink_budget,
             512,
-            false,
-            Some(10.65),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -5890,8 +5847,6 @@ mod tests {
         let _ = atlas.enforce_budget_tiered(
             gib,
             0,
-            true,
-            Some(1.0),
             None,
             Vec3::ZERO,
             &mut bridge,
@@ -5999,7 +5954,7 @@ mod tests {
             mips: vec![fill; MID_TILE_BC7_BYTES],
         };
 
-        // Fill 257 Mid tiles so Mid grows 0 -> 4 -> 8 layers. Simulate RenderApp
+        // Fill 257 Mid tiles so Mid grows 0 -> 2 -> 4 -> 6 layers. Simulate RenderApp
         // draining earlier uploads so high-layer survivor id=256 is GPU-backed!
         for id in 0..257 {
             let res = atlas.install_mid_tile_with_victim(
@@ -6054,12 +6009,10 @@ mod tests {
             motion_rate: 0.0,
         };
 
-        // Shrink 8 -> 4 Mid layers (400 MiB).
+        // Shrink 6 -> 4 Mid layers (400 MiB).
         let enf = atlas.enforce_budget_tiered(
             400 * 1024 * 1024,
             0,
-            true,
-            Some(1.0),
             Some(&view),
             Vec3::ZERO,
             &mut bridge,
@@ -6134,6 +6087,21 @@ mod tests {
     }
 
     #[test]
+    fn mid_growth_is_proportional_and_respects_the_copy_peak() {
+        let mut layers = 0;
+        let mut copies = 0;
+        while layers < 32 {
+            layers = next_mid_layers(layers, 32, 100, Some(6400)).unwrap();
+            copies += 1;
+        }
+        assert_eq!(copies, 7);
+        assert_eq!(next_mid_layers(0, 32, 100, Some(199)), Ok(1));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3500)), Ok(19));
+        assert_eq!(next_mid_layers(16, 32, 100, Some(3299)), Err(4000));
+        assert_eq!(next_mid_layers(30, 32, 100, None), Ok(32));
+    }
+
+    #[test]
     fn mid_piggyback_never_grows_growth_respects_vram_ceiling_and_retiring_bytes_sum_per_gen() {
         let mut world = World::new();
         let mut meshes = Assets::<Mesh>::default();
@@ -6202,7 +6170,7 @@ mod tests {
 
         // Normal Mid growth blocked by VRAM ceiling returns `WaitingForGrowthHeadroom`
         // without allocating or overshooting, and sets `mid_growth_pending_bytes`!
-        let step_bytes = 4 * atlas.mid_bytes_per_layer();
+        let step_bytes = 2 * atlas.mid_bytes_per_layer();
         let blocked = atlas.install_mid_tile_with_victim(
             0,
             mk_mid(),
@@ -6212,7 +6180,7 @@ mod tests {
             None,
             true,
             false,
-            Some(step_bytes - 1),
+            Some(step_bytes / 2 - 1),
             &mut tiers,
         );
         assert!(matches!(
@@ -6222,13 +6190,11 @@ mod tests {
         assert_eq!(atlas.mid_allocated_vram_bytes(), 0);
         assert_eq!(atlas.mid_growth_pending_bytes(), step_bytes);
 
-        // No-op `enforce_budget_tiered` with unchanged budget & `immediate_override = true`
+        // No-op `enforce_budget_tiered` with unchanged budget
         // MUST preserve `mid_growth_pending_bytes` so Hero honors the reservation!
         let _ = atlas.enforce_budget_tiered(
             6 * gib,
             0,
-            true,
-            None,
             None,
             Vec3::ZERO,
             &mut bridge,
@@ -6260,9 +6226,9 @@ mod tests {
         assert_eq!(atlas.mid_growth_pending_bytes(), 0);
         assert!(atlas.mid_has_allocated_free_slot());
 
-        // Second growth step (`4 -> 8` layers) MUST charge transient copy peak
-        // `old_vram (4L) + next_vram (8L) = 12L`, not just `8L`!
-        for id in 1..256 {
+        // Second growth step (`2 -> 4` layers) MUST charge transient copy peak
+        // `old_vram (2L) + next_vram (4L) = 6L`, not just `4L`!
+        for id in 1..128 {
             assert_eq!(
                 atlas.install_mid_tile_with_victim(
                     id,
@@ -6280,25 +6246,25 @@ mod tests {
             );
         }
         assert!(!atlas.mid_has_allocated_free_slot());
-        let next_8l = 8 * atlas.mid_bytes_per_layer();
-        let peak_4_plus_8 = step_bytes + next_8l;
-        // Headroom of `8L` alone is NOT enough because old `4L` coexists during copy!
+        let next_4l = 4 * atlas.mid_bytes_per_layer();
+        let peak_2_plus_4 = step_bytes + next_4l;
+        // Headroom of `4L` alone is NOT enough because old `2L` coexists during copy!
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::WaitForHeroTrim
         );
-        assert_eq!(atlas.mid_growth_pending_bytes(), peak_4_plus_8);
+        assert_eq!(atlas.mid_growth_pending_bytes(), peak_2_plus_4);
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
@@ -6306,26 +6272,26 @@ mod tests {
         );
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(next_8l),
+                Some(next_4l),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::WaitExhaustedUseEviction
         );
-        // With full `4L + 8L` transient peak headroom, growth succeeds!
+        // With full `2L + 4L` transient peak headroom, growth succeeds!
         assert_eq!(
             atlas.prepare_mid_slot_headroom(
-                256,
+                128,
                 true,
-                Some(peak_4_plus_8),
+                Some(peak_2_plus_4),
                 &mut bridge,
                 Some(&mut materials),
             ),
             MidHeadroomResult::Ready
         );
-        assert_eq!(atlas.mid_allocated_vram_bytes(), next_8l);
+        assert_eq!(atlas.mid_allocated_vram_bytes(), next_4l);
 
         // Per-generation retiring VRAM bytes: concurrent Base + Mid releases SUM,
         // and applying gen 1 never clobbers gen 2!
@@ -6415,7 +6381,7 @@ mod tests {
             bc7: true,
             mips: vec![0u8; MID_TILE_BC7_BYTES],
         };
-        // Fill 260 Mid tiles so Mid grows 0 -> 4 -> 8 layers (tile 256..259 in layer 4).
+        // Fill 260 Mid tiles so Mid grows 0 -> 2 -> 4 -> 6 layers (tile 256..259 in layer 4).
         for id in 0..260 {
             assert_eq!(
                 atlas.install_mid_tile_with_victim(
@@ -6437,7 +6403,7 @@ mod tests {
         bridge.pending_mid_atlas_alloc = None;
 
         // Folder closes leaving only 100 points including high-layer ids 256..259,
-        // shrinking Mid from 8 layers -> 2 layers (128 slots) with preserve_tiles = true!
+        // shrinking Mid from 6 layers -> 2 layers (128 slots) with preserve_tiles = true!
         let subset: Vec<BillboardPoint> = points[200..300].to_vec();
         tiers.rebuild_for_points(&subset, false, |_| 4 * 1024 * 1024);
         {

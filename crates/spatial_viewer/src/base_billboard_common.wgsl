@@ -221,14 +221,14 @@ fn compute_base_atlas_sample(
     let eff_dx = duv_dx * grad_scale;
     let eff_dy = duv_dy * grad_scale;
 
-    // Anisotropic mip footprint clamped to anisotropy_clamp = 4 (log2(4) = 2.0).
+    // Anisotropic mip footprint clamped to anisotropy_clamp = 16 (log2(16) = 4.0).
     let len_x = length(eff_dx);
     let len_y = length(eff_dy);
     let max_grad = max(len_x, len_y);
     let min_grad = min(len_x, len_y);
     let aniso_mip = clamp(
         max(
-            log2(max(max_grad * tile_side, 1e-6)) - 2.0,
+            log2(max(max_grad * tile_side, 1e-6)) - 4.0,
             log2(max(min_grad * tile_side, 1e-6)),
         ),
         0.0,
@@ -238,7 +238,7 @@ fn compute_base_atlas_sample(
     let half_texel = 0.5 / coarse_px;
     let min_inset = 0.5 / tile_side;
     // Sum half the anisotropic gradient footprint AND half a coarse texel so
-    // outer bilinear taps of off-center 4x anisotropic samples stay strictly
+    // outer bilinear taps of off-center 16x anisotropic samples stay strictly
     // inside the tile border with zero neighbor bleed.
     let inset_x = clamp(0.5 * max(abs(eff_dx.x), abs(eff_dy.x)) + half_texel, min_inset, 0.49);
     let inset_y = clamp(0.5 * max(abs(eff_dx.y), abs(eff_dy.y)) + half_texel, min_inset, 0.49);

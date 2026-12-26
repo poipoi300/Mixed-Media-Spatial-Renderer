@@ -300,6 +300,7 @@ struct ExplorerScene {
     /// relayouts. Scenery physics & fires key off this so toggling folders
     /// never resets simulation time or extinguishes fires.
     catalog_generation: u64,
+    /// CLI value, or zero to select the saved or automatic budget once the device is ready.
     texture_budget_mib: u32,
     image_concurrency: usize,
     max_texture_side: u32,
@@ -695,21 +696,14 @@ fn build_app(
             println!("  {}", describe_source(entry, None).replace('\n', " | "));
         }
     }
-    if let Some(session) = &session {
-        let (bytes, _) = session.gpu_policy(args.texture_budget_mib as usize * 1024 * 1024);
-        println!(
-            "Session texture VRAM ceiling: {} MiB",
-            bytes / (1024 * 1024)
-        );
-    }
     let texture_side = if args.max_texture_side == 0 {
         "source".to_owned()
     } else {
         format!("{} px max", args.max_texture_side)
     };
     println!(
-        "Media loading: {} MiB texture VRAM budget, {} local decode workers, {texture_side} resolution, billboard size {:.2}",
-        args.texture_budget_mib, args.image_concurrency, BILLBOARD_WORLD_SIZE
+        "Media loading: {} local decode workers, {texture_side} resolution, billboard size {:.2}",
+        args.image_concurrency, BILLBOARD_WORLD_SIZE
     );
 
     // Video playback streams on threads of its own (see `ffmpeg_pipe`), so
@@ -892,7 +886,9 @@ fn build_app(
             folders: FolderScene::default(),
             folder_generation: 0,
             catalog_generation: 0,
-            texture_budget_mib: args.texture_budget_mib,
+            texture_budget_mib: args
+                .texture_budget_mib
+                .map_or(0, |mib| mib.max(spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB)),
             image_concurrency: args.image_concurrency,
             max_texture_side: args.max_texture_side,
             billboard_world_size: BILLBOARD_WORLD_SIZE,
@@ -1032,7 +1028,13 @@ fn build_app(
         .init_resource::<benchmark::BenchmarkRun>()
         .add_systems(
             Startup,
-            (setup_scene, disable_camera_msaa, setup_audio_playback).chain(),
+            (
+                resolve_texture_budget,
+                setup_scene,
+                disable_camera_msaa,
+                setup_audio_playback,
+            )
+                .chain(),
         )
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
@@ -1503,6 +1505,19 @@ fn detect_billboard_texture_encoding(device: Option<&RenderDevice>) -> Billboard
     }
 }
 
+// Resolve once, before scene setup reads video positions from the same
+// settings resource and creates the initial atlas and session budgets.
+fn resolve_texture_budget(
+    mut scene: ResMut<ExplorerScene>,
+    mut settings: ResMut<MediaSettings>,
+    device: Option<Res<RenderDevice>>,
+) {
+    scene.texture_budget_mib = settings.launch_texture_budget(
+        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
+        || graphics::memory::default_budget_mib(device.as_deref()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
@@ -1598,7 +1613,8 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    let slider_budget = scene.texture_budget_mib as usize * 1024 * 1024;
+    let texture_budget_mib = scene.texture_budget_mib;
+    let slider_budget = texture_budget_mib as usize * 1024 * 1024;
     let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
         slider_budget,
@@ -1613,6 +1629,10 @@ fn setup_scene(
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
+    info!(
+        "Texture budget {texture_budget_mib} MiB, session limit {} MiB",
+        effective_budget >> 20
+    );
     let loading_uploads_paused = loading.uploads_paused();
     let any_scored = loading.any_scored();
     let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
@@ -1656,16 +1676,9 @@ fn setup_scene(
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
         counters_open: media_settings.counters_open(),
-        texture_sharpness: media_settings.texture_sharpness(),
         tile_cache_enabled,
         tile_cache_budget_mib,
-        ..BillboardControls::new(
-            scene.texture_budget_mib.clamp(
-                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
-                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
-            ),
-            scene.max_texture_side,
-        )
+        ..BillboardControls::new(texture_budget_mib, scene.max_texture_side)
     });
     let mut base_loader = if in_memory_only {
         BaseTileLoader::in_memory(scene.image_concurrency)
@@ -2070,6 +2083,7 @@ fn apply_experimental_camera_pipeline_on_spawn(
 
 #[derive(SystemParam)]
 struct ExperimentalSyncInputs<'w, 's> {
+    billboards: Option<Res<'w, BillboardControls>>,
     splat_capability: Res<'w, splat::SplatCapability>,
     splat_stats: Res<'w, splat::SplatStats>,
     dlss_state: Res<'w, splat::dlss::DlssState>,
@@ -2218,6 +2232,19 @@ fn sync_experimental_settings(
         );
     }
 
+    // The splat pool is one indivisible allocation. Evicting individual
+    // sidecars cannot make it smaller. Avoid allocating it over the limit.
+    if experimental.splats_active()
+        && inputs.billboards.as_deref().is_some_and(|controls| {
+            splat_settings.residency_bytes() > controls.texture_budget_bytes()
+        })
+    {
+        experimental.gaussian_splats = false;
+        notices.post(format!(
+            "Gaussian splats need at least {} MiB of Texture VRAM. Using billboards.",
+            splat_settings.residency_bytes().div_ceil(1 << 20)
+        ));
+    }
     let mut want_splats = experimental.splats_active();
     let window_size = inputs
         .windows
@@ -2931,13 +2958,28 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
-/// Hero's standard material and both atlas passes read the scene view's mip
-/// bias. Updating it after UI input also sharpens already resident textures.
+/// Spatial scaling already changes the texture derivatives. Only a temporal
+/// reconstruction can resolve detail above the rendered pixel grid.
+fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
+    let output = config.output_size;
+    let ratio = if config.view_upscaling && output.x > 0 {
+        state.render_size(output).x.max(1) as f32 / output.x as f32
+    } else {
+        1.0
+    };
+    // A moving 2:1 upscale resolves more fine strokes with one further
+    // mip of detail. Native frames shimmer with that extra bias. Taper it
+    // out at smaller upscales and leave DLAA and layer-only DLSS alone.
+    let bias = ratio.min(1.0).log2();
+    bias + bias.max(-1.0)
+}
+
 fn sync_billboard_mip_bias(
-    controls: Res<BillboardControls>,
+    config: Res<splat::dlss::DlssConfig>,
+    state: Res<splat::dlss::DlssState>,
     mut cameras: Query<&mut MipBias, With<FlyCamera>>,
 ) {
-    let bias = -controls.texture_sharpness();
+    let bias = billboard_mip_bias(&config, &state);
     for mut current in &mut cameras {
         if current.0 != bias {
             current.0 = bias;
@@ -4636,27 +4678,28 @@ mod tests {
         }
     }
 
-    /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
     #[test]
-    fn texture_sharpness_updates_only_the_scene_camera_live() {
-        let mut app = crate::test_fixtures::bare_app();
-        app.insert_resource(BillboardControls::new(512, 0))
-            .add_systems(PostUpdate, sync_billboard_mip_bias);
-        let scene = app
-            .world_mut()
-            .spawn(crate::test_fixtures::fly_camera())
-            .id();
-        let other = app.world_mut().spawn(MipBias(0.25)).id();
-        app.update();
-        assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -0.5);
-
-        for sharpness in [0.0, 0.75, 1.0, 0.0] {
-            app.world_mut()
-                .resource_mut::<BillboardControls>()
-                .texture_sharpness = sharpness;
-            app.update();
-            assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -sharpness);
-            assert_eq!(app.world().get::<MipBias>(other).unwrap().0, 0.25);
+    fn billboard_detail_tracks_only_active_whole_view_upscaling() {
+        use splat::dlss::{DlssConfig, DlssResolutions, DlssState};
+        for percent in [50, 75, 100, 150] {
+            let size = UVec2::new(1600, 1000) * percent / 100;
+            let mut config = DlssConfig {
+                output_size: size,
+                view_upscaling: true,
+                ..default()
+            };
+            let active = DlssState::active_only(DlssResolutions {
+                render: size / 2,
+                upscaled: size,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            });
+            assert_eq!(billboard_mip_bias(&config, &DlssState::OFF), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), -2.0);
+            config.view_upscaling = false;
+            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            config.view_upscaling = true;
+            config.output_size = size * 2;
+            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
         }
     }
 

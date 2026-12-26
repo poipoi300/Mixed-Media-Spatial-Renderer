@@ -329,6 +329,14 @@ impl SplatSettings {
         u64::from(self.gaussian_capacity) * spatial_splat::BYTES_PER_GAUSSIAN as u64
     }
 
+    /// Lower bound for the fixed-capacity allocations made together when
+    /// activating splats. Per-pixel targets are reported separately.
+    pub(crate) fn residency_bytes(&self) -> usize {
+        self.gaussian_buffer_bytes().next_multiple_of(4) as usize
+            + self.billboard_capacity as usize * std::mem::size_of::<BillboardInstance>()
+            + self.max_points as usize * std::mem::size_of::<u32>()
+    }
+
     /// Sizes the gaussian buffer to a VRAM budget in MiB, leaving the other
     /// buffers' fixed cost out of the way.
     pub fn with_budget_mib(mut self, budget_mib: u32) -> Self {
@@ -814,7 +822,7 @@ struct SplatBindGroups {
 
 /// Render-world GPU state.
 #[derive(Resource)]
-struct SplatRenderResources {
+pub(crate) struct SplatRenderResources {
     buffers: SplatBuffers,
     bind_groups: Option<SplatBindGroups>,
     color_texture: Handle<Image>,
@@ -833,6 +841,14 @@ struct SplatRenderResources {
     /// Which history textures the current bind group was built against, so a
     /// swap rebuilds it.
     history_color_texture: Handle<Image>,
+}
+
+impl SplatRenderResources {
+    /// The per-pixel accumulation buffer is a render target even though
+    /// compute shaders address it as storage.
+    pub(crate) fn target_bytes(&self) -> usize {
+        self.buffers.image.size() as usize
+    }
 }
 
 /// Concurrent sidecar reads.
@@ -2014,6 +2030,13 @@ mod tests {
     fn removing_an_absent_image_is_not_an_error() {
         let mut residency = residency(100);
         assert!(!residency.remove(42));
+    }
+
+    #[test]
+    fn splat_residency_includes_the_work_list_and_instances() {
+        let settings = SplatSettings::default().with_budget_mib(512);
+        assert!(settings.residency_bytes() > (512 << 20) + 4 * settings.max_points as usize);
+        assert!(settings.residency_bytes() < 1024 << 20);
     }
 
     #[test]

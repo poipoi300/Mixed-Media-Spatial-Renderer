@@ -141,9 +141,16 @@ guard rather than a routine path.
 
 The resident set is bounded by a **VRAM byte budget**, not an image count — catalog
 images differ ~100x in size, so a count cannot bound the memory that actually runs out.
-It is the "Texture VRAM" slider in the Billboards panel (also `--texture-budget-mib`,
-default 6144). Eviction is unchanged: the worst-placed billboard goes first, and the
-last resident is never evicted. GPU transfers are byte-budgeted per frame, and
+The Billboards panel shows the limit and current use. At render cleanup the
+viewer reads wgpu allocation counters for textures, buffers and acceleration
+structures. It reports active view attachments separately along with any
+additional process usage. Linux NVIDIA builds read the selected GPU's
+per-process NVML counter to include native DLSS allocations. Vulkan heap
+usage is the fallback and may omit allocations made outside Vulkan.
+Non-picture allocations reduce the space available to the three picture
+tiers. The lowest-value pictures leave first, including the last one if
+necessary. Transfers and GPU retirement can span multiple frames. GPU
+transfers are byte-budgeted per frame, and
 coordinate labels are rasterized lazily only while their display option is enabled.
 
 ### Billboard texture tiers and sharpness
@@ -195,12 +202,13 @@ what's resident, decode time, camera motion, and available memory.
   the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
 
-The **Texture sharpness** slider sets the scene camera's mip bias from 0 to
-−1 in 0.05 steps, with −0.5 at the default 50%. Hero reads the bias through
-`StandardMaterial`. The Base and Mid shaders multiply both UV derivatives by
-`exp2(bias)` before computing the atlas edge inset and sampling. This keeps
-the color and alpha-mask passes in sync. Adjusting the slider takes effect
-on resident textures without re-encoding them or changing the tier budgets.
+Spatial render scale leaves the mip bias at zero. Whole-view DLSS uses
+log₂(render/output) for the resolution it reconstructs, with a second
+log₂ term adding up to one more mip of detail at 2×.
+Hero reads that bias
+through `StandardMaterial`. Base and Mid scale both UV derivatives by
+`exp2(bias)` before edge inset and sampling in both color and alpha-mask
+passes. All three tiers use trilinear filtering with 16× anisotropy.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 
@@ -209,7 +217,7 @@ Tier-0 tiles are cached by default in a single bounded binary pack file
 (`base_tiles_v1.pack` in the user's cache directory) storing zstd-compressed BC1 tiles
 (~9–10 KiB per photographic tile, CRC32-verified with crash-safe appends, advisory lock so
 secondary instances open read-only, atomic compaction, and content-stamp invalidation on
-file size, mtime, and `media_rev`). The default cap is **128 MiB** (adjustable in the
+file size, mtime, and `media_rev`). The default cap is **512 MiB** (adjustable in the
 Billboards panel from `16..1024 MiB` or via `--tile-cache-mib`), evicting previous-session entries LRU to a
 90% low-water mark and demoting gracefully to RAM-only mode if the active session's
 working set fills the cap so disk writes never thrash. Users can switch to pure RAM-only

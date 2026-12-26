@@ -570,7 +570,10 @@ following protocol methods:
 
 The viewer opens a rootless session on startup when the server offers it.
 The Billboards panel sets the active texture VRAM budget (`--texture-budget-mib`,
-6144 MiB by default). When `--session-vram-budget-mib` is passed, session mode
+overrides the saved slider value for one launch). The automatic limit is half
+the available Vulkan device memory rounded down to 256 MiB steps and clamped
+to 512–24576 MiB, with 6144 MiB as the fallback when unavailable.
+When `--session-vram-budget-mib` is passed, session mode
 also caps the budget at that ceiling.
 A shared-device activity request can temporarily lower this ceiling to zero.
 The viewer reports its actual ceiling and acknowledges the request after
