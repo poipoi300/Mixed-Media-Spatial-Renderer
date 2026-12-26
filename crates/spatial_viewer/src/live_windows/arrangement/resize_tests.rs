@@ -164,3 +164,65 @@ fn resizing_a_docked_window_is_one_undo_step() {
     );
     assert!(!app.world().resource::<ArrangementHistory>().can_undo());
 }
+
+#[test]
+fn adopting_during_a_drag_does_not_swallow_the_resize() {
+    let (mut app, root) = fixture(false);
+    resize(&mut app, root, UVec2::new(750, 300), true);
+    app.world_mut()
+        .resource_mut::<WindowArrangement>()
+        .adopt_this_frame();
+    app.update();
+    resize(&mut app, root, UVec2::new(800, 300), false);
+    undo(&mut app);
+    assert_eq!(
+        app.world()
+            .get::<LiveWindow>(root)
+            .unwrap()
+            .pending
+            .unwrap()
+            .size,
+        START
+    );
+}
+
+#[test]
+fn a_late_window_reply_does_not_swallow_discover_undo() {
+    use crate::window_frame::{FrameContent, FramedSurfaceGeometry, FRAME_PIXEL};
+    let (mut app, window) = fixture(false);
+    let original = app.world().resource::<ViewSettings>().discover_size;
+    let root = app.world_mut().spawn(DiscoverGalleryBillboard).id();
+    WindowFrame::attach(
+        &mut app.world_mut().commands(),
+        root,
+        &default(),
+        FramedSurfaceGeometry::from_pixel_size(original, FRAME_PIXEL),
+        Some(default()),
+        FrameContent::Client,
+    );
+    app.world_mut().flush();
+    app.update();
+    resize(&mut app, root, original + UVec2::splat(100), true);
+    app.world()
+        .get::<LiveWindow>(window)
+        .unwrap()
+        .capture
+        .deliver_for_tests(640, 360);
+    app.update();
+    resize(&mut app, root, original + UVec2::splat(200), false);
+    undo(&mut app);
+    assert!(app
+        .world()
+        .get::<LiveWindow>(window)
+        .unwrap()
+        .pending
+        .is_none());
+    assert_eq!(
+        app.world().resource::<ViewSettings>().discover_size,
+        original
+    );
+    assert_eq!(
+        *app.world().get::<Transform>(root).unwrap(),
+        Transform::IDENTITY
+    );
+}

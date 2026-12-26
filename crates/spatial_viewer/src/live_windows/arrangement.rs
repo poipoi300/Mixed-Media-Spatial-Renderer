@@ -137,44 +137,71 @@ pub(super) fn track_window_arrangement(
     windows: Query<(Entity, &LiveWindow, &Transform)>,
     screens: Query<(&LiveScreen, &Transform)>,
     frames: Query<&WindowFrame>,
-    gallery: Query<&Transform, With<DiscoverGalleryBillboard>>,
+    gallery: Query<(&Transform, &WindowFrame), With<DiscoverGalleryBillboard>>,
     settings: Res<ViewSettings>,
 ) {
-    if frames.iter().any(|frame| frame.resizing) {
-        return;
-    }
+    // Keep only the item being dragged at its last settled pose. An
+    // unrelated app may close or reply meanwhile, and its adoption must
+    // be consumed now, before the user's button-up.
     let screen = screens.iter().next();
     let members: &[Entity] = screen.map_or(&[], |(screen, _)| &screen.members);
     let mut placed: Vec<PlacedWindow> = windows
         .iter()
-        .map(|(entity, window, pose)| PlacedWindow {
-            id: window.id,
-            process_id: window.process_id,
-            title: window.title.clone(),
-            size: window
-                .pending
-                .map_or(window.frame_size, |pending| pending.size),
-            anchor: match members.iter().position(|member| *member == entity) {
-                Some(slot) => WindowAnchor::Docked(slot),
-                None => {
-                    // Keep the intended pose even when the client hasn't
-                    // committed the requested size at button-up.
-                    let pose = window
-                        .pending
-                        .map_or(*pose, |pending| pending.pose(window.frame_size, *pose));
-                    WindowAnchor::Pinned(pose)
+        .map(|(entity, window, pose)| {
+            if frames.get(entity).is_ok_and(|frame| frame.resizing) {
+                if let Some(previous) = arrangement
+                    .current
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window.id)
+                {
+                    return previous.clone();
                 }
-            },
+            }
+            PlacedWindow {
+                id: window.id,
+                process_id: window.process_id,
+                title: window.title.clone(),
+                size: window
+                    .pending
+                    .map_or(window.frame_size, |pending| pending.size),
+                anchor: match members.iter().position(|member| *member == entity) {
+                    Some(slot) => WindowAnchor::Docked(slot),
+                    None => {
+                        // Keep the intended pose even when the client hasn't
+                        // committed the requested size at button-up.
+                        let pose = window
+                            .pending
+                            .map_or(*pose, |pending| pending.pose(window.frame_size, *pose));
+                        WindowAnchor::Pinned(pose)
+                    }
+                },
+            }
         })
         .collect();
     placed.sort_by_key(|window| window.id);
+    let gallery_pose = gallery.single().ok().and_then(|(pose, frame)| {
+        if frame.resizing {
+            arrangement.current.gallery_pose
+        } else {
+            Some(*pose)
+        }
+    });
+    let screen = if members
+        .iter()
+        .any(|&id| frames.get(id).is_ok_and(|frame| frame.resizing))
+    {
+        arrangement.current.screen
+    } else {
+        screen
+            .filter(|(screen, _)| !screen.members.is_empty())
+            .map(|(_, pose)| *pose)
+    };
     arrangement.record(WindowArrangementSnapshot {
         windows: placed,
         gallery_size: settings.discover_size,
-        gallery_pose: gallery.single().ok().copied(),
-        screen: screen
-            .filter(|(screen, _)| !screen.members.is_empty())
-            .map(|(_, pose)| *pose),
+        gallery_pose,
+        screen,
     });
 }
 
