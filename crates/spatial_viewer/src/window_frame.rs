@@ -43,6 +43,7 @@ impl Plugin for WindowFramePlugin {
 }
 
 #[derive(Component)]
+#[require(Transform, Visibility)]
 pub(crate) struct WindowFrame {
     pub(crate) geometry: FramedSurfaceGeometry,
     pub(crate) limits: Option<ResizeLimits>,
@@ -421,6 +422,8 @@ mod tests {
                 (),
             );
             app.world_mut().flush();
+            assert!(app.world().get::<GlobalTransform>(root).is_some());
+            assert!(app.world().get::<InheritedVisibility>(root).is_some());
             app.world_mut()
                 .get_mut::<WindowFrame>(root)
                 .unwrap()
