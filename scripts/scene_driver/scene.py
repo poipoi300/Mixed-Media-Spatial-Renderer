@@ -64,6 +64,7 @@ CHECKS = {"check", "reachable", "sharp", "readable", "whole", "unchanged", "chan
 EVERY_STEP = {"why"}
 FIXTURE = {
     "pictures", "videos", "seconds", "folders", "items", "review", "window", "theme", "camera",
+    "settings",
 }  # fmt: skip
 
 

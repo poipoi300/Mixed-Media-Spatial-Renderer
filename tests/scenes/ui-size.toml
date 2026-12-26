@@ -1,0 +1,113 @@
+title = "A larger interface: the pointer still hits what it points at, also in the world"
+size = [1920, 1080]
+
+[fixture]
+pictures = 6
+review = 6
+window = "Notes"
+settings = { ui_size_percent = 150 }
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "picture:harbour.png"
+
+[[steps]]
+check = "selection.pictures == ['harbour.png']"
+why = "A click selects the picture under it"
+
+[[steps]]
+click = "PauseMenu"
+
+[[steps]]
+click = "Windows"
+
+[[steps]]
+click = "SessionCommandEdit"
+
+[[steps]]
+type = "fixture-window"
+
+[[steps]]
+click = "Launch ahead"
+
+[[steps]]
+wait = "shown('window:Notes')"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "window"
+
+[[steps]]
+click = "window:Notes"
+
+[[steps]]
+wait = "len(app.clicks) == 1"
+
+[[steps]]
+check = "distance(app.clicks[0], [360, 240]) < 1.5"
+why = "The click arrives where the pointer was: the middle of a 720x480 window"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [-300, 120]
+
+[[steps]]
+capture = "window-dragged"
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+remember = "before"
+
+[[steps]]
+look = [260, -120]
+from = [1500, 700]
+
+[[steps]]
+check = "distance(camera.at, before.camera.at) < 0.001 and camera.yaw != before.camera.yaw"
+why = "A right-drag looks around"
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover images"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "discover"
+
+[[steps]]
+whole = "discover"
+why = "It opens entirely in view"
+
+[[steps]]
+drag = "discover-bar"
+by = [-200, 60]
+
+[[steps]]
+capture = "discover-dragged"
+
+[[steps]]
+check = "distance(center('discover-bar'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+click = "PauseResume"
+
+[[steps]]
+wait = "not shown('discover')"
+frames = 120
+why = "A key of the panel in the world takes the press that is on it"

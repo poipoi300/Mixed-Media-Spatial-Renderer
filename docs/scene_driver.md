@@ -70,9 +70,9 @@ sharp = "picture:harbour.png"
 The `[fixture]` table takes `pictures`, `videos` (with their length in
 `seconds`), `folders` (`{ trip = 5 }`), `items` (fills the catalog up to this
 many), `review` (pictures waiting in Discover), `window` (the title of a small
-application that `fixture-window` starts from the Windows page), `theme` (the
-contents of `theme.json`) and `camera` (as `--camera`). Everything is drawn
-from `seed`, so it is the same on every run.
+application that `fixture-window` starts from the Windows page), `theme` and
+`settings` (what `theme.json` and `media_settings.json` hold) and `camera` (as
+`--camera`). Everything is drawn from `seed`, so it is the same on every run.
 
 ### Naming things
 

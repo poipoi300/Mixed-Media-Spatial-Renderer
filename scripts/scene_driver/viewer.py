@@ -128,6 +128,8 @@ def start(
     (config / "last_sources.json").write_text(json.dumps(sources))
     if "theme" in asked:
         (config / "theme.json").write_text(json.dumps(asked["theme"]))
+    if "settings" in asked:
+        (config / "media_settings.json").write_text(json.dumps(asked["settings"]))
     if "window" in asked:
         _install_window(sandbox, str(asked["window"]))
 
