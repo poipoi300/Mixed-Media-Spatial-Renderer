@@ -179,7 +179,12 @@ impl Dragged {
 
 #[test]
 fn looking_around_moves_nothing_that_is_dragged() {
-    for dragged in Dragged::ALL {
+    // After a look the cursor is where the viewer put it, or the system has
+    // left it somewhere else.
+    for (dragged, is_put) in Dragged::ALL
+        .map(|dragged| [(dragged, true), (dragged, false)])
+        .concat()
+    {
         let mut view = view_with_draggers();
         dragged.place(&mut view);
         view.button(Action::Select, true);
@@ -217,12 +222,18 @@ fn looking_around_moves_nothing_that_is_dragged() {
         // From wherever the cursor is now, it goes on.
         let world = view.app.world_mut();
         let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
-        let cursor = windows.single(world).unwrap().cursor_position().unwrap();
-        let again = drag(&mut view, cursor) - after;
-        assert!(
-            (0.7..1.4).contains(&(again / step)),
-            "{dragged:?} went {again} on, and {step} before"
-        );
+        let put = windows.single(world).unwrap().cursor_position().unwrap();
+        let mut cursor = if is_put { put } else { Vec2::new(150.0, 600.0) };
+        let mut now = after;
+        for _ in 0..2 {
+            let again = drag(&mut view, cursor) - now;
+            assert!(
+                (0.7..1.4).contains(&(again / step)),
+                "{dragged:?} went {again} on, and {step} before; cursor put: {is_put}"
+            );
+            cursor = view.cursor;
+            now += again;
+        }
     }
 }
 

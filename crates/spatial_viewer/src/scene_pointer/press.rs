@@ -73,9 +73,9 @@ pub(super) struct Press {
     cursor: Option<Vec2>,
     /// That place, from the window's cursor.
     offset: Vec2,
-    /// A look-drag has had the cursor since.
+    /// A look-drag has had the cursor since the system last told its place.
     adrift: bool,
-    /// Where that left the cursor.
+    /// Where the viewer put the cursor then.
     left_at: Option<Vec2>,
 }
 
@@ -168,12 +168,17 @@ impl Press {
         self.cursor.map(|cursor| cursor - self.offset)
     }
 
-    /// Follows the window's cursor for a frame. After a look-drag, which
-    /// leaves the cursor somewhere else and the view turned, the pointer goes
-    /// on as if it were still on what it holds.
+    /// Follows the window's cursor for a frame in which the mouse `moved` it.
+    /// After a look-drag, which leaves the cursor somewhere else and the view
+    /// turned, the pointer goes on as if it were still on what it holds.
+    ///
+    /// Not every system lets the viewer put its cursor somewhere. Only what
+    /// it says of the cursor next tells where that is, so until then the
+    /// pointer stays.
     pub(super) fn follow(
         &mut self,
         cursor: Option<Vec2>,
+        moved: Vec2,
         surfaces: &Query<&GlobalTransform>,
         on_window: impl Fn(Vec3) -> Option<Vec2>,
         aim_at: impl Fn(Vec2) -> Aim,
@@ -195,13 +200,13 @@ impl Press {
                 }
                 _ => self.cursor,
             };
-            let left_at = self.left_at.take().unwrap_or(cursor);
             // Behind the viewer, it is out of reach until they turn back.
             let Some(spot) = spot else {
                 return;
             };
-            self.offset = spot - left_at;
-            self.adrift = false;
+            self.adrift = self.left_at == Some(cursor);
+            let moved = if self.adrift { Vec2::ZERO } else { moved };
+            self.offset = spot + moved - cursor;
         }
         self.cursor = Some(cursor + self.offset);
         self.aim = aim_at(cursor + self.offset);

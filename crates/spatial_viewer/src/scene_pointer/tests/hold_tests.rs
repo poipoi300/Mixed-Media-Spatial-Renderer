@@ -280,7 +280,12 @@ fn a_frame_is_moved_and_resized_within_one_frame() {
 fn a_held_edge_waits_while_the_user_looks_around() {
     let geometry = a_window();
     let pose = Transform::from_xyz(0.0, -geometry.bar_drop, -FAR);
-    for (edge, strip) in geometry.edges(ResizeLimits::default()) {
+    // After a look the cursor is where the viewer put it, or the system has
+    // left it somewhere else.
+    let edges = geometry.edges(ResizeLimits::default());
+    for ((edge, strip), left_at) in
+        edges.flat_map(|edge| [None, Some(Vec2::new(150.0, 600.0))].map(|left_at| (edge, left_at)))
+    {
         let mut live = flown(Transform::IDENTITY);
         spawn_frame(&mut live, geometry, pose);
         let (select, look) = (live.input(Action::Select), live.input(Action::Look));
@@ -318,6 +323,9 @@ fn a_held_edge_waits_while_the_user_looks_around() {
 
         // From the spot it holds, wherever the look left the cursor.
         let on = shown(&mut live, 90.0) - shown(&mut live, 40.0);
+        if let Some(left_at) = left_at {
+            live.view.point_at(left_at);
+        }
         let cursor = live.cursor();
         live.move_to(cursor + on);
         live.turn(select, false);

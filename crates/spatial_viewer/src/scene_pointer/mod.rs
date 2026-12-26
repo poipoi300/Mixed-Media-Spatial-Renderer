@@ -680,7 +680,8 @@ fn aim_scene_pointer(
             } else {
                 host_cursor
             };
-            press.follow(cursor, &surfaces, on_window, aim_at);
+            let moved = view.right_drag.pointer_motion();
+            press.follow(cursor, moved, &surfaces, on_window, aim_at);
         }
     }
 

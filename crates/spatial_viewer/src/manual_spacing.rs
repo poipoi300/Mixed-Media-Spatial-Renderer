@@ -3648,7 +3648,10 @@ mod tests {
         );
 
         // Next left-drag frame after look-drag ends: grabbed bar point tracks the new cursor ray 1:1.
-        let next_cursor = restored_cursor + Vec2::new(140.0, -60.0);
+        let on = Vec2::new(140.0, -60.0);
+        let next_cursor = restored_cursor + on;
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseMotion { delta: on }));
         app.world_mut()
             .get_mut::<Window>(window_entity)
             .unwrap()
@@ -4139,7 +4142,10 @@ mod tests {
             );
 
             // 4. Next left-drag frame after unlock/restore tracks the grabbed bar point 1:1.
-            let next_cursor = restored_pos + Vec2::new(110.0, -55.0);
+            let on = Vec2::new(110.0, -55.0);
+            let next_cursor = restored_pos + on;
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion { delta: on }));
             app.world_mut()
                 .get_mut::<Window>(window_entity)
                 .unwrap()

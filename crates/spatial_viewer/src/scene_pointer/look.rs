@@ -32,8 +32,9 @@ pub(crate) struct RightDragCursorState {
     held_back_travel: f32,
     /// This frame's motion that turns the view.
     look_delta: Vec2,
-    /// How far the mouse moved the pointer this frame.
+    /// How far the mouse moved the pointer this frame, and where to.
     pointer_travel: f32,
+    pointer_motion: Vec2,
     /// The pointer's place and motion are the view's this frame.
     has_pointer: bool,
     /// The threshold was crossed: the cursor is hidden and pinned to the
@@ -60,6 +61,7 @@ impl Default for RightDragCursorState {
             held_back_travel: 0.0,
             look_delta: Vec2::ZERO,
             pointer_travel: 0.0,
+            pointer_motion: Vec2::ZERO,
             has_pointer: false,
             dragging: false,
             pending_cursor_restore: None,
@@ -103,6 +105,11 @@ impl RightDragCursorState {
         self.pointer_travel
     }
 
+    /// Where the mouse moved the pointer this frame.
+    pub(super) fn pointer_motion(&self) -> Vec2 {
+        self.pointer_motion
+    }
+
     #[cfg(test)]
     pub(crate) fn set_defer_cursor_restore_for_test(&mut self, defer: bool) {
         self.defer_cursor_restore = defer;
@@ -139,7 +146,11 @@ pub(crate) fn manage_right_drag_cursor(
     state.look_delta = Vec2::ZERO;
     state.is_undecided = false;
     state.has_pointer = state.dragging || state.pending_cursor_restore.is_some();
-    state.pointer_travel = if state.has_pointer { 0.0 } else { length };
+    (state.pointer_travel, state.pointer_motion) = if state.has_pointer {
+        (0.0, Vec2::ZERO)
+    } else {
+        (length, delta)
+    };
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
@@ -164,6 +175,7 @@ pub(crate) fn manage_right_drag_cursor(
             return;
         }
         state.pointer_travel = 0.0;
+        state.pointer_motion = Vec2::ZERO;
         state.held_back += delta;
         state.held_back_length += length;
         state.held_back_travel = if pointer.holds() {
@@ -212,6 +224,7 @@ pub(crate) fn manage_right_drag_cursor(
     } else if !menu_open {
         // A click, not a look.
         state.pointer_travel += state.held_back_travel;
+        state.pointer_motion += state.held_back;
         right_clicks.write(WorldRightClick);
     }
 }
