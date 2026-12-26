@@ -2087,19 +2087,33 @@ mod discovery_tests {
     }
     #[test]
     fn site_fixture_joins_accept_and_connection_threads_on_drop() {
-        let site = Site::new(|_| ok("hi"));
+        let (answering, answers) = std::sync::mpsc::channel();
+        let answered = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&answered);
+        let site = Site::new(move |_| {
+            answering.send(()).unwrap();
+            // Long enough that a drop which does not wait is over by then.
+            std::thread::sleep(Duration::from_millis(300));
+            done.store(true, Ordering::Release);
+            ok("hi")
+        });
         let exited = Arc::clone(&site.exited);
         let mut client = TcpStream::connect(site.addr).unwrap();
         client
             .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
-        let mut buf = [0u8; 64];
-        let _ = client.read(&mut buf).unwrap();
+        answers
+            .recv_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
         assert!(!exited.load(Ordering::Acquire));
         drop(site);
         assert!(
+            answered.load(Ordering::Acquire),
+            "Site::drop must join the threads that are answering"
+        );
+        assert!(
             exited.load(Ordering::Acquire),
-            "Site::drop must shut down and join its accept and worker threads"
+            "Site::drop must join its accept thread"
         );
     }
     fn request_path(socket: &mut TcpStream) -> Option<String> {

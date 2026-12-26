@@ -1593,6 +1593,14 @@ mod tests {
         // by Transport::PUBLIC regardless of Cargo features.
         let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         let cancel = CancelToken::default();
+        let localhost = Url::parse("http://localhost/image.png").unwrap();
+        let err = Transport::PUBLIC
+            .resolve(&localhost, &cancel, deadline)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Non-public network destination"),
+            "the system's own lookup is filtered too: {err:#}"
+        );
         for addr in ["127.0.0.1:80", "[::1]:80"] {
             let resolved: SocketAddr = addr.parse().unwrap();
             let err = Transport::PUBLIC
