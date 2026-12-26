@@ -11,11 +11,34 @@ use crate::media_decode::{
 use crate::media_probe::{MediaProbe, VideoStreamInfo};
 use crate::video_frame::Frame;
 
+const READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Keep up to half a second available without queuing more than 64 MiB
 /// per decoder at its probed size. A single large frame can always pass.
 fn read_ahead_frames(fps: f32, frame_bytes: Option<usize>) -> usize {
-    let by_bytes = frame_bytes.map_or(1, |bytes| 64 * 1024 * 1024 / bytes.max(1));
+    let by_bytes = frame_bytes.map_or(1, |bytes| READ_AHEAD_BYTES / bytes.max(1));
     ((fps * 0.5).ceil() as usize).min(by_bytes).clamp(1, 30)
+}
+
+/// The probe only describes the first frame. Count the actual bytes after
+/// conversion and mip generation. Only the decoder can wait for space.
+/// Dropping the player disconnects the return channel and wakes it.
+struct QueueBytes {
+    used: std::cell::Cell<usize>,
+    returned: crossbeam_channel::Receiver<usize>,
+}
+
+impl QueueBytes {
+    fn reserve(&self, bytes: usize) {
+        let mut used = self.used.get() - self.returned.try_iter().sum::<usize>();
+        while used > 0 && used + bytes > READ_AHEAD_BYTES {
+            let Ok(released) = self.returned.recv() else {
+                return;
+            };
+            used -= released;
+        }
+        self.used.set(used + bytes);
+    }
 }
 
 /// A playhead this far past the last frame a stream decoded is reached
@@ -84,6 +107,7 @@ struct ActiveVideoPlayback {
 struct FrameStream {
     decoder: FfmpegStream<Frame>,
     native: bool,
+    release: Option<crossbeam_channel::Sender<usize>>,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
@@ -98,6 +122,7 @@ impl FrameStream {
         Self {
             decoder: records,
             native: false,
+            release: None,
             start_frame_index,
             next_frame_index: start_frame_index,
             pending: None,
@@ -129,6 +154,9 @@ impl FrameStream {
                 None if self.end.is_some() => return false,
                 None => match self.decoder.records.try_recv() {
                     Ok(StreamItem::Record(rgba)) => {
+                        if let Some(release) = &self.release {
+                            let _ = release.send(rgba.bytes.len());
+                        }
                         let index = self.next_frame_index;
                         self.next_frame_index += 1;
                         (index, rgba)
@@ -432,6 +460,11 @@ impl ActiveVideoPlayback {
         let planes = native.map(|n| n.planes).unwrap_or_default();
         let layout = crate::video_frame::Layout::new(planes, side, probed, limit);
         let bytes = planes.len(probed);
+        let (release, returned) = crossbeam_channel::unbounded();
+        let queue = QueueBytes {
+            used: Default::default(),
+            returned,
+        };
         match crate::video_frame::spawn(
             format!("video-{image_id}"),
             video_stream_arguments(
@@ -463,12 +496,14 @@ impl ActiveVideoPlayback {
                         .pixels;
                     frame.cpu_mips = true;
                 }
+                queue.reserve(frame.bytes.len());
                 frame
             },
         ) {
             Ok(records) => {
                 let mut stream = FrameStream::new(records, start_frame_index);
                 stream.native = native.is_some();
+                stream.release = Some(release);
                 self.stream = Some(stream);
             }
             Err(error) => {
@@ -635,6 +670,32 @@ mod tests {
 
     fn timing(state: &VideoPlaybackState) -> VideoTiming {
         state.active[&VIDEO].timing.expect("probed")
+    }
+
+    #[test]
+    fn video_queue_counts_actual_bytes_after_a_resolution_change() {
+        let (release, returned) = crossbeam_channel::unbounded();
+        let queue = QueueBytes {
+            used: Default::default(),
+            returned,
+        };
+        queue.reserve(32);
+        queue.reserve(64);
+        release.send(32).unwrap();
+        queue.reserve(128);
+        assert_eq!(queue.used.get(), 64 + 128);
+        let large = 2 * READ_AHEAD_BYTES;
+        let done = std::thread::spawn(move || {
+            queue.reserve(large);
+            assert_eq!(queue.used.get(), large);
+            queue.reserve(large);
+            queue.used.get()
+        });
+        release.send(64).unwrap();
+        release.send(128).unwrap();
+        // Cancelling a stream must release a blocked reader.
+        drop(release);
+        assert_eq!(done.join().unwrap(), large);
     }
 
     #[test]
