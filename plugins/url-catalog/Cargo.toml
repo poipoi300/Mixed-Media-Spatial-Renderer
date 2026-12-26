@@ -9,6 +9,12 @@ rust-version.workspace = true
 name = "spatial_plugin_url_catalog"
 path = "src/lib.rs"
 
+[features]
+# Allows 127.0.0.1 loopback HTTP fixtures in downstream integration tests
+# without re-compiling crawler.rs into another crate. Never enabled in
+# production builds.
+test-loopback = []
+
 [[bin]]
 name = "spatial-plugin-url-catalog"
 path = "src/main.rs"

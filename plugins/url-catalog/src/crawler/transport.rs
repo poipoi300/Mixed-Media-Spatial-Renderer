@@ -1,9 +1,9 @@
 //! The crawl's only way onto the network: anonymous, public addresses only,
 //! and closed as soon as the host cancels.
+use crate::runtime;
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Client, Url};
 use spatial_api::{CrawlBudget, CrawlUsage};
-use spatial_plugin_url_catalog::runtime;
 use spatial_sdk::CancelToken;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -56,7 +56,7 @@ pub(super) fn public(ip: IpAddr) -> bool {
 }
 
 fn allowed(ip: IpAddr) -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     if ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return true;
     }

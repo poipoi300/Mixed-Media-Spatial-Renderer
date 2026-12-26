@@ -20,11 +20,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-// The host's tests compile this file in place, where only a path relative to
-// it finds its modules.
-#[path = "crawler/pages.rs"]
 mod pages;
-#[path = "crawler/transport.rs"]
 pub(crate) mod transport;
 use pages::{Cursor, Page, KEPT_PAGES};
 use transport::{abandonable, check_url, deadline, download, download_until, resolve, PARSERS};
@@ -67,7 +63,7 @@ impl Default for CrawlerTools {
 }
 
 impl CrawlerTools {
-    pub fn from_settings(settings: &spatial_plugin_url_catalog::PluginSettings) -> Self {
+    pub fn from_settings(settings: &crate::PluginSettings) -> Self {
         Self {
             gallery_dl_path: settings.gallery_dl_path.clone(),
             yt_dlp_path: settings.yt_dlp_path.clone(),
@@ -84,11 +80,11 @@ impl CrawlerTools {
 /// crawler command from live URL Catalog plugin settings.
 #[derive(Default)]
 pub struct Crawler {
-    plugin: Option<spatial_plugin_url_catalog::UrlCatalogPlugin>,
+    plugin: Option<crate::UrlCatalogPlugin>,
 }
 
 impl Crawler {
-    pub fn with_plugin(plugin: spatial_plugin_url_catalog::UrlCatalogPlugin) -> Self {
+    pub fn with_plugin(plugin: crate::UrlCatalogPlugin) -> Self {
         Self {
             plugin: Some(plugin),
         }
@@ -103,7 +99,7 @@ impl Crawler {
 }
 
 fn schema(id: &str, alias: &str) -> SourceSchema {
-    let mut schema = spatial_plugin_url_catalog::schema::web_source_schema(id, alias);
+    let mut schema = crate::schema::web_source_schema(id, alias);
     schema.description =
         "Crawl public pages anonymously using gallery-dl, yt-dlp, direct HTML, or a custom command. Use {query} for search terms and * for page numbers. Without *, direct HTML follows \"next page\" links.".into();
     schema.uses_browser_cookies = false;
@@ -2307,7 +2303,7 @@ mod discovery_tests {
             all_reply.usage.bytes
         );
 
-        let plugin = spatial_plugin_url_catalog::UrlCatalogPlugin::new();
+        let plugin = crate::UrlCatalogPlugin::new();
         let configured = Crawler::with_plugin(plugin);
         let from_settings = configured.tools();
         assert_eq!(from_settings.gallery_dl_path, PathBuf::from("gallery-dl"));

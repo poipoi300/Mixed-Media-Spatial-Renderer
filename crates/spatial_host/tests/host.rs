@@ -3279,11 +3279,6 @@ return spatial.enricher {
     );
 }
 
-// Compile the real provider in test mode so the local HTTP fixture is the
-// only exception to its public-address policy.
-#[cfg(unix)]
-#[path = "../../../plugins/url-catalog/src/crawler.rs"]
-mod fixture_crawler;
 #[cfg(unix)]
 mod discovery {
     use super::*;
@@ -3319,7 +3314,7 @@ mod discovery {
             if ctx.plugin_id().ends_with("broken-gallery") {
                 anyhow::bail!("Schema unavailable")
             }
-            fixture_crawler::Crawler::default().schema(ctx, cancel)
+            spatial_plugin_url_catalog::crawler::Crawler::default().schema(ctx, cancel)
         }
         fn validate(
             &self,
@@ -3330,7 +3325,7 @@ mod discovery {
             if p.config.contains_key("crash") {
                 std::process::exit(1)
             }
-            let mut result = fixture_crawler::validate(p.config);
+            let mut result = spatial_plugin_url_catalog::crawler::validate(p.config);
             result
                 .normalized
                 .insert("opaque".into(), ControlValue::Text("provider-owned".into()));
@@ -3368,7 +3363,7 @@ mod discovery {
                 page.usage.candidates = 0;
                 return Ok(page);
             }
-            fixture_crawler::enumerate(p, cancel)
+            spatial_plugin_url_catalog::crawler::enumerate(p, cancel)
         }
         fn fetch(
             &self,
@@ -3379,7 +3374,7 @@ mod discovery {
             assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
             anyhow::ensure!(!p.pool.config.contains_key("broken_fetch"), "No usage here");
             let wait = p.pool.config.contains_key("wait_after_keep");
-            let reply = fixture_crawler::fetch(ctx.data_dir(), p, cancel)?;
+            let reply = spatial_plugin_url_catalog::crawler::fetch(ctx.data_dir(), p, cancel)?;
             if wait {
                 fs::write(ctx.data_dir().join("kept"), b"kept")?;
                 while !cancel.is_cancelled() {
