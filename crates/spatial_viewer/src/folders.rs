@@ -1752,11 +1752,13 @@ pub(crate) fn apply_folder_requests(
 pub(crate) fn record_arrangement_history(
     selection: Res<SelectionState>,
     task: Res<CatalogLoadTask>,
-    windows: Res<WindowArrangement>,
+    mut windows: ResMut<WindowArrangement>,
     mut history: ResMut<ArrangementHistory>,
 ) {
-    if !selection.pressing() {
-        history.record(&task.arrangement(), &windows);
+    if selection.pressing() {
+        history.adopt(&mut windows);
+    } else {
+        history.record(&task.arrangement(), &mut windows);
     }
 }
 

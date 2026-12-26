@@ -34,7 +34,9 @@ use crate::window_frame::{
     FrameContent, FramePart, FramedSurfaceGeometry, WindowFrame, OUTLINE_DEPTH,
 };
 use crate::BILLBOARD_WORLD_SIZE;
-pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
+pub(crate) use arrangement::{
+    track_window_arrangement, WindowArrangement, WindowArrangementSnapshot,
+};
 pub(crate) use input::LivePassthrough;
 use menu::LiveWindowMenuCommand;
 
@@ -93,8 +95,7 @@ impl Plugin for LiveWindowsPlugin {
                     style_live_window_chrome,
                     publish_keyboard_focus,
                     // Last, to see every change this frame made.
-                    arrangement::track_window_arrangement
-                        .after(crate::discover_world::resize_gallery),
+                    track_window_arrangement.before(crate::folders::record_arrangement_history),
                 )
                     .chain()
                     // Reads the keyboard as actions, so after this frame's
@@ -338,7 +339,7 @@ fn show_live_window_frames(
         if let Some(end) = window.capture.ended() {
             info!("live window {:?} ended: {end:?}", window.title);
             remove_window(entity, &mut commands, &mut screens, &mut keyboard);
-            arrangement.adopt_this_frame();
+            arrangement.adopt_window(window.id);
             continue;
         }
         let limits = window.capture.resize_limits();
@@ -366,7 +367,7 @@ fn show_live_window_frames(
                         >= std::time::Duration::from_millis(500))
             {
                 window.pending = None;
-                arrangement.adopt_this_frame();
+                arrangement.adopt_window(window.id);
             }
         }
         let Some(frame) = frame else {
@@ -400,7 +401,7 @@ fn show_live_window_frames(
                 }
             }
             if !chrome.resizing {
-                arrangement.adopt_this_frame();
+                arrangement.adopt_window(window.id);
             }
             window.frame_size = size;
             chrome.geometry = next;

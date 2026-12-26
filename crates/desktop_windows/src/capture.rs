@@ -92,6 +92,10 @@ impl WindowCapture {
         }
     }
 
+    pub fn close_for_tests(&self) {
+        self.mailbox.end(CaptureEnd::WindowClosed);
+    }
+
     pub fn deliver_for_tests(&self, width: u32, height: u32) {
         self.mailbox
             .deliver(width, height, vec![0; width as usize * height as usize * 4]);

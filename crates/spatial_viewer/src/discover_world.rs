@@ -157,7 +157,7 @@ impl Plugin for DiscoverWorldPlugin {
                 (
                     resize_gallery,
                     sync_discover_ui_surface,
-                    sync_gallery_billboard,
+                    sync_gallery_billboard.before(crate::live_windows::track_window_arrangement),
                     cancel_minimize_on_lift,
                     face_discover_cards,
                     drain_world_commands,
