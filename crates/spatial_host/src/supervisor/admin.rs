@@ -1,3 +1,6 @@
+//! Owns administrative plugin mutations: enable/disable, restart,
+//! live settings reconfiguration, lockfile publication, and plugin apply.
+
 use std::collections::VecDeque;
 use std::time::Instant;
 

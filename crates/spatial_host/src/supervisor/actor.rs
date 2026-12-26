@@ -1,3 +1,6 @@
+//! Owns the supervisor actor state, main event loop, command dispatch,
+//! viewer-module validation, and per-worker log ring buffer.
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};

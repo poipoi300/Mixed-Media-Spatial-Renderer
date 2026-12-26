@@ -1,3 +1,5 @@
+//! Owns shared Unix test fixtures for driving supervisor actor unit tests.
+
 use std::fs;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;

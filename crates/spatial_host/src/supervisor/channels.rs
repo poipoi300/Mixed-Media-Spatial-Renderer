@@ -1,3 +1,6 @@
+//! Owns cross-plugin pub/sub channel delivery, rate limits, and
+//! bounce-window cycle guards.
+
 use std::time::{Duration, Instant};
 
 use serde_json::json;

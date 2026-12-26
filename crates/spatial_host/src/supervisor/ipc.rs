@@ -1,3 +1,6 @@
+//! Owns outbound plugin call queueing, pumping, bounded packet buffering,
+//! request cancellation, and transport connection handshakes.
+
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;

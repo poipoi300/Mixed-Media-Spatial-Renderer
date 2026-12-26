@@ -1,3 +1,6 @@
+//! Owns periodic plugin health-check cadence, missed-check tracking,
+//! and late-response recovery.
+
 use std::time::{Duration, SystemTime};
 
 use crate::registry::MissedHealth;

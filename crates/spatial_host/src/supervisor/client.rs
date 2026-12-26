@@ -1,3 +1,6 @@
+//! Owns the public `Supervisor` handle, call options, pending-call futures,
+//! action watches, and event/failure types exposed to the rest of the host.
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};

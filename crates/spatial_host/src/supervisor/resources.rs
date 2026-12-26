@@ -1,3 +1,6 @@
+//! Owns the bridge between the host resource scheduler broker and plugin
+//! resource RPCs (`acquire`, `update`, `renew`, `release`, `query`, `pause`, `reclaim`).
+
 use std::time::Instant;
 
 use serde_json::{json, Value};

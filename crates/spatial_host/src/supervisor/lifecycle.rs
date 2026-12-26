@@ -1,3 +1,6 @@
+//! Owns the worker lifecycle state machine: periodic ticks, process launch,
+//! slow-start timeout backoff, hung-cancellation restarts, and crash-loop resets.
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

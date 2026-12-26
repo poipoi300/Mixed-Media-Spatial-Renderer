@@ -1,3 +1,6 @@
+//! Owns per-call file read grants and anti-TOCTOU file-stamp checks for
+//! `host.read_item` RPCs.
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;

@@ -1,3 +1,6 @@
+//! Owns session event broadcasts, GPU yield handshakes, and credit-based
+//! source item streaming between workers and sessions.
+
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc;
 use std::time::Instant;

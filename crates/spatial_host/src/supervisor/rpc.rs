@@ -1,3 +1,6 @@
+//! Owns inbound JSON-RPC message routing for plugin responses, host RPC
+//! requests, and plugin notifications.
+
 use std::sync::Arc;
 use std::time::Instant;
 

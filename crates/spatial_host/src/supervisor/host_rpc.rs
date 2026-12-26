@@ -1,3 +1,6 @@
+//! Owns permission-checked catalog and session host RPCs invoked by plugins
+//! (`host.unproject`, session point mutations, local source approval, snapshots).
+
 use std::thread;
 
 use serde_json::Value;
