@@ -958,13 +958,8 @@ fn decode_video_still_attempts(
 /// and decodes forward only from there; the first frame out is the start
 /// frame.
 ///
-/// Measured on 1080p 10-bit HEVC, a hardware decoder with two decode threads
-/// and a single-threaded filter graph spends about 0.1 CPU-seconds per
-/// second of video, against about 0.16 for the best software setting and 0.35
-/// for ffmpeg's default thread counts, whose threading overhead dominates
-/// once many videos play at once. `auto` picks whatever decoder the machine
-/// has and falls back to software for codecs it cannot handle.
-///
+/// Native planes pass through the graph on one thread. Give swscale
+/// several rows at once when the decoder has to supply RGBA instead.
 /// Subtitles are drawn by libass at the source resolution, before the frame
 /// is scaled down, so they look as they do in a player (see
 /// [`subtitle_filters`]).
@@ -992,6 +987,11 @@ pub fn video_stream_arguments(
     arguments.extend(["-map".into(), video_map.into()]);
     // Resampling to the playback rate before anything else means frames the
     // playback rate drops are never drawn on or scaled.
+    let threads = if output_filter.contains("format=rgba") {
+        crate::video_frame::RGBA_THREADS
+    } else {
+        "1"
+    };
     let mut filters = vec![format!("fps={}", timing.fps())];
     filters.extend(subtitle_filters(source, start_seconds));
     filters.push(output_filter);
@@ -1001,7 +1001,7 @@ pub fn video_stream_arguments(
             "-sn".to_owned(),
             "-dn".to_owned(),
             "-filter_threads".to_owned(),
-            "1".to_owned(),
+            threads.to_owned(),
             "-vf".to_owned(),
             filters.join(","),
         ]
@@ -1212,7 +1212,7 @@ fn decode_rgba_video_frame(
         .args(["-map", "0:V:0", "-frames:v", "1", "-c:v", "pam"])
         .args([
             "-filter_threads",
-            "1",
+            crate::video_frame::RGBA_THREADS,
             "-vf",
             &crate::video_frame::poster_filter(side),
         ])
@@ -4748,6 +4748,9 @@ mod tests {
                 .map(|argument| argument.to_string_lossy().into_owned())
                 .collect();
         assert!(arguments.windows(2).any(|pair| pair == ["-map", "0:0"]));
+        assert!(arguments
+            .windows(2)
+            .any(|pair| pair == ["-filter_threads", "4"]));
         assert!(arguments
             .windows(2)
             .any(|pair| pair == crate::video_frame::passthrough_args()));

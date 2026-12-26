@@ -48,6 +48,7 @@ impl Native {
 }
 
 /// Match the shader's chroma interpolation wherever CPU consumers need RGBA.
+pub const RGBA_THREADS: &str = "4";
 pub const CHROMA_FILTER: &str = "bilinear+full_chroma_int+accurate_rnd";
 pub const OUTPUT: [&str; 13] = [
     "-sws_flags",

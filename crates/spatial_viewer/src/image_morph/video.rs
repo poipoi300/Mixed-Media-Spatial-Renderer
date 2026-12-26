@@ -101,7 +101,7 @@ impl Clip {
             "-sn".into(),
             "-dn".into(),
             "-filter_threads".into(),
-            "1".into(),
+            crate::video_frame::RGBA_THREADS.into(),
             "-vf".into(),
             format!("settb=1/1000000,{}", layout.filter(None)).into(),
             self.passthrough[0].into(),
