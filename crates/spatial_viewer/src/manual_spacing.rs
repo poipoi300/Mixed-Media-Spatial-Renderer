@@ -2342,14 +2342,16 @@ pub(crate) fn offer_translate_gizmo(
     gizmo: Option<Res<TranslateGizmo>>,
     selection: Option<Res<SelectionState>>,
 ) {
-    let (Some((ray_origin, ray_direction)), Some(gizmo), Some(selection)) =
-        (offers.ray(), gizmo, selection)
-    else {
+    let (Some(gizmo), Some(selection)) = (gizmo, selection) else {
         return;
     };
     if gizmo.root.is_none() || selection.is_empty() {
         return;
     }
+    offers.keep_held(|held| matches!(held, PointerTarget::TranslateGizmo(_)));
+    let Some((ray_origin, ray_direction)) = offers.ray() else {
+        return;
+    };
     let axis = hit_translate_gizmo_axis(gizmo.origin, gizmo.scale, ray_origin, ray_direction);
     if let Some(axis) = axis {
         offers.offer(

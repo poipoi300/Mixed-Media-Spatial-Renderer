@@ -288,6 +288,9 @@ pub(crate) struct PointerOffers {
     ray: Option<Ray3d>,
     offered: Vec<(PointerLayer, PointerHit)>,
     claim: Option<PointerHit>,
+    /// What a press holds, until whoever offers it tells that it is still
+    /// there.
+    held: Option<PointerTarget>,
     /// The surface an open menu is on: only its content can have the pointer.
     menu_on: Option<Entity>,
 }
@@ -307,6 +310,13 @@ impl PointerOffers {
 
     pub(crate) fn offer(&mut self, layer: PointerLayer, hit: PointerHit) {
         self.offered.push((layer, hit));
+    }
+
+    /// Lets a press go on holding its target where that `is_there` to be
+    /// pointed at, wherever the pointer is by now. Whoever makes offers says
+    /// so of its own targets, or the press ends.
+    pub(crate) fn keep_held(&mut self, is_there: impl FnOnce(&PointerTarget) -> bool) {
+        self.held.take_if(|held| is_there(held));
     }
 
     /// Takes the pointer whatever is under it, for a target that holds it by
@@ -665,6 +675,7 @@ fn aim_scene_pointer(
     offers.ray = None;
     offers.offered.clear();
     offers.claim = None;
+    offers.held = None;
     offers.menu_on = None;
     let (Ok((window, options)), Ok((camera, drawn_from, pose))) =
         (view.window.single(), view.camera.single())
@@ -719,6 +730,11 @@ fn aim_scene_pointer(
         pointer.take_away();
         return;
     }
+    let held = pointer
+        .press
+        .as_ref()
+        .and_then(|press| press.owner.target());
+    offers.held = held.map(|hit| hit.target.clone());
     let menu_open = capture.is_some_and(|capture| capture.context_menu_open);
     offers.menu_on = menu_open.then(|| open_menus.all_on()).flatten();
     // The interface finds what is under the pointer from the window's
@@ -798,6 +814,8 @@ fn resolve_scene_pointer(
         pointer.last_click = None;
     }
     match &mut pointer.press {
+        // It is hidden or gone, and nothing is left to follow the pointer.
+        Some(press) if offers.held.is_some() => press.let_go(),
         Some(press) => {
             let travelled = right_drag.pointer_travel();
             press.go_on(&input, travelled, &pointer.wheel, &pointer.view);

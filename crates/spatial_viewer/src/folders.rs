@@ -722,26 +722,30 @@ fn is_unmapped_group_key(key: &str) -> bool {
 impl FolderScene {
     /// One closed, empty folder: a cube of `side` around `center`.
     pub(crate) fn closed_cube(key: FolderKey, center: Vec3, side: f32) -> Self {
-        Self {
-            by_key: HashMap::from([(key.clone(), 0)]),
-            folders: vec![Folder {
-                key,
-                open: false,
-                visible: true,
-                parent: None,
-                home: center,
-                center,
-                size: Vec3::splat(side),
-                members: Vec::new(),
-                previews: Vec::new(),
-                image_count: 0,
-                shared_coordinates: default(),
-                custom_name: None,
-                tag_override: None,
-                cells: default(),
-            }],
-            ..default()
-        }
+        let mut scene = Self::default();
+        scene.add_closed_cube(key, center, side);
+        scene
+    }
+
+    /// As [`Self::closed_cube`], among the others.
+    pub(crate) fn add_closed_cube(&mut self, key: FolderKey, center: Vec3, side: f32) {
+        self.by_key.insert(key.clone(), self.folders.len());
+        self.folders.push(Folder {
+            key,
+            open: false,
+            visible: true,
+            parent: None,
+            home: center,
+            center,
+            size: Vec3::splat(side),
+            members: Vec::new(),
+            previews: Vec::new(),
+            image_count: 0,
+            shared_coordinates: default(),
+            custom_name: None,
+            tag_override: None,
+            cells: default(),
+        });
     }
 }
 

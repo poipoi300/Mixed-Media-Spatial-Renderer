@@ -6,7 +6,7 @@ use super::*;
 use crate::catalog_load::CatalogLoadTask;
 use crate::discover_world::{gallery_geometry, DISCOVER_UI_LOGICAL_SIZE};
 use crate::hover_growth::HoverGrowth;
-use crate::manual_spacing::{handle_selection_and_drag, Placeable};
+use crate::manual_spacing::{handle_selection_and_drag, ImagePointIndex, Placeable};
 use crate::test_fixtures::key;
 use crate::window_frame::{
     FrameContent, FrameResize, FramedSurfaceGeometry, WindowFrame, WindowFramePlugin, FRAME_PIXEL,
@@ -402,6 +402,21 @@ impl InHand {
             }
         }
     }
+
+    /// Takes it out of what the pointer can be on.
+    fn hide(&mut self) {
+        let held = self.held;
+        let world = self.world();
+        match held {
+            Held::LoadedPicture | Held::AtlasPicture => {
+                world.insert_resource(ImagePointIndex::default());
+            }
+            Held::Window | Held::DiscoverPanel => {
+                let mut shown = world.query_filtered::<&mut InheritedVisibility, With<Placeable>>();
+                *shown.single_mut(world).unwrap() = InheritedVisibility::HIDDEN;
+            }
+        }
+    }
 }
 
 /// 100 km from the origin a coordinate is told to 8 mm.
@@ -494,6 +509,32 @@ fn what_shrinks_in_the_hand_stays_under_the_pointer() {
             hand.resize(1.0 - 0.02 * step as f32);
             hand.assert_held(&format!("{step} times smaller"));
         }
+    }
+}
+
+#[test]
+fn a_hold_ends_when_what_it_holds_is_hidden() {
+    for held in Held::ALL {
+        let mut hand = InHand::grab(held, Transform::IDENTITY, 1.0);
+        hand.point(Vec2::new(-70.0, 40.0));
+        hand.assert_held("dragged");
+        hand.hide();
+        hand.live.frames(|_| {});
+        let pointer = hand.live.view.app.world().resource::<ScenePointer>();
+        assert!(pointer.ended() && !pointer.clicked(), "{held:?}");
+        let left = held.pose(&mut hand.live);
+        for _ in 0..3 {
+            hand.point(Vec2::new(40.0, 0.0));
+            hand.fly(|view| view.translation.x += 0.3);
+            hand.live.frames(|_| {});
+        }
+        assert_eq!(
+            held.pose(&mut hand.live).translation,
+            left.translation,
+            "{held:?}"
+        );
+        let selection = hand.world().resource::<SelectionState>();
+        assert!(!selection.holds_item(), "{held:?}");
     }
 }
 

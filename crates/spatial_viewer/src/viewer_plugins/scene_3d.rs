@@ -1031,14 +1031,22 @@ pub(crate) fn offer_plugin_primitives(
     state: Res<PluginScene3dState>,
     mut offers: ResMut<PointerOffers>,
 ) {
-    let Some((ray_origin, ray_dir)) = offers.ray() else {
-        return;
-    };
     let suspended = plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref());
     // Hidden since then, they are still not drawn the frame that ends.
     if suspended || state.hidden_by_suspension {
         return;
     }
+    offers.keep_held(|held| match held {
+        PointerTarget::PluginPrimitive {
+            module_key,
+            prim_id,
+        } => (state.modules.get(module_key))
+            .is_some_and(|record| record.interactive.iter().any(|it| it.prim_id == *prim_id)),
+        _ => false,
+    });
+    let Some((ray_origin, ray_dir)) = offers.ray() else {
+        return;
+    };
     let nearest = state
         .modules
         .iter()

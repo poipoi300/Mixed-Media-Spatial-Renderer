@@ -10,11 +10,12 @@ use spatial_viewer_ui::{Action, AnimationSettings, BillboardControls};
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::folder_labels::{place_folder_handles, FolderHandleKind, FolderHandles, FolderTag};
 use crate::folders::{
-    animate_folder_shells, sync_folder_shells, update_billboard_hover, DropTargets, FolderScene,
+    animate_folder_shells, sync_folder_shells, update_billboard_hover, DropTargets,
     FolderShellAssets,
 };
+use crate::image_loading::BillboardPoint;
 use crate::image_morph::ImageMorph;
-use crate::manual_spacing::{SelectionState, TranslateGizmo};
+use crate::manual_spacing::{ImagePointIndex, SelectionState, TranslateGizmo};
 use crate::test_fixtures::{
     collect_rs_files, mask_comments_and_strings, mouse_button, scroll, set_primary_cursor,
     test_code_ranges,
@@ -158,6 +159,7 @@ impl View {
         match kind {
             Kind::LoadedPicture => {
                 let point = crate::test_fixtures::point(7, at);
+                add_to_scene(world, &point);
                 let (entity, _) = crate::image_loading::make_test_resident(world, point);
                 world
                     .entity_mut(entity)
@@ -165,6 +167,7 @@ impl View {
                 (PointerTarget::Picture(7), Region::Content)
             }
             Kind::BaseTile | Kind::MidTile => {
+                add_to_scene(world, &crate::test_fixtures::point(1, at));
                 world.insert_resource(BaseBillboardAtlas::showing_picture_at(
                     at,
                     BILLBOARD_WORLD_SIZE,
@@ -174,14 +177,15 @@ impl View {
             }
             Kind::MorphedPicture => {
                 let points = [crate::test_fixtures::point(1, at)];
+                add_to_scene(world, &points[0]);
                 world.insert_resource(ImageMorph::displacing(&points, Transform::IDENTITY));
                 (PointerTarget::Picture(1), Region::Content)
             }
             Kind::FolderCube => {
                 let key = FolderKey::group("cube");
                 let center = at + toward * 1.5;
-                world.resource_mut::<ExplorerScene>().folders =
-                    FolderScene::closed_cube(key.clone(), center, 3.0);
+                let mut scene = world.resource_mut::<ExplorerScene>();
+                scene.folders.add_closed_cube(key.clone(), center, 3.0);
                 (PointerTarget::Folder(key), Region::Content)
             }
             Kind::FolderTag | Kind::FolderClose => {
@@ -191,6 +195,10 @@ impl View {
                     ("close", FolderHandleKind::Close, Region::Control)
                 };
                 let key = FolderKey::group(name);
+                // Its cube is behind the viewer.
+                let behind = ray.origin - toward * 100.0;
+                let mut scene = world.resource_mut::<ExplorerScene>();
+                scene.folders.add_closed_cube(key.clone(), behind, 3.0);
                 world
                     .resource_mut::<FolderHandles>()
                     .place(key.clone(), handle, at, 2.0);
@@ -324,6 +332,13 @@ impl View {
     }
 }
 
+fn add_to_scene(world: &mut World, point: &BillboardPoint) {
+    let mut scene = world.resource_mut::<ExplorerScene>();
+    scene.image_points.push(point.clone());
+    let index = ImagePointIndex::new(&scene.image_points);
+    world.insert_resource(index);
+}
+
 fn spawn_surface(world: &mut World, surface: PointerSurface, pose: Transform) -> Entity {
     world
         .spawn((
@@ -445,6 +460,13 @@ fn the_interface_is_over_everything_in_the_scene() {
             view.frame();
             view.capture(|capture| interface(capture, true));
             assert_eq!(spot(view.frame().owner()), Some(under.clone()));
+            let capture = view.app.world().resource::<UiInputCapture>();
+            if kind == Kind::PluginPrimitive && capture.context_menu_open {
+                // An open menu hides what plugins draw, held or not.
+                let pointer = view.app.world().resource::<ScenePointer>();
+                assert!(pointer.ended() && !pointer.clicked());
+                continue;
+            }
             assert_eq!(view.right_click(), Some(PointerOwner::Interface));
             view.button(Action::Select, false);
             assert_eq!(spot(view.frame().owner()), Some(under));
