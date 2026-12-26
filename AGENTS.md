@@ -47,6 +47,10 @@ clippy (name checks to run only those). In a fresh worktree it can take over ten
 minutes and 20 GB of memory, so run it in the background under a memory cap. If
 CI's tests fail but these pass, repeat them with `--cargo-test`.
 
+Before handing over a change to the 3D scene, run its matching scene with
+`python3 scripts/drive.py <scene>` ([scene driver](docs/scene_driver.md)) and
+look at the captures.
+
 ## Input rules
 
 - Never capture right click (`Action::Look` / `MouseButton::Right`) in UI
