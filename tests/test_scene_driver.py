@@ -268,7 +268,6 @@ class SceneFileTests(unittest.TestCase):
 
 
 @needs_numpy
-@needs_numpy
 class SettleTests(unittest.TestCase):
     """What a view waits for before it counts as settled."""
 
@@ -302,6 +301,7 @@ class SettleTests(unittest.TestCase):
         self.assertEqual(self._frames_until_settled([late] * 40), self._frames_until_settled([shown] * 40))
 
 
+@needs_numpy
 class CheckTests(unittest.TestCase):
     """Each check accepts a good picture and refuses the fault it is for."""
 
