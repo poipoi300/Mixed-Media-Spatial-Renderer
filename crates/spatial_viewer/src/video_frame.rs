@@ -355,23 +355,31 @@ pub fn input_chroma(chroma: Chroma) -> String {
 pub fn output_filter(native: Option<&Native>, chroma: Chroma) -> String {
     let filter = match native {
         Some(native) => format!("scale=iw:ih:{}", native.output),
-        None => poster_filter(chroma),
+        None => rgba_filter(chroma),
     };
     format!("{filter},showinfo=checksum=0")
+}
+
+/// One step, for frames that have to keep up with playback.
+fn rgba_filter(chroma: Chroma) -> String {
+    format!(
+        "scale=iw:ih:flags={CHROMA_FILTER}{},format=rgba",
+        input_chroma(chroma)
+    )
 }
 
 /// Going straight to RGBA, FFmpeg 6.1 blends two chroma rows evenly or not at
 /// all, which is wrong for a sample between them. Bringing chroma to full
 /// size first blends them exactly in every version; 16 bits keep that exact.
+/// It takes tens of milliseconds for a 4K frame, so playback goes without.
 pub fn poster_filter(chroma: Chroma) -> String {
-    let scale = format!("scale=iw:ih:flags={CHROMA_FILTER}");
     let full_chroma = chroma.map_or_else(String::new, |_| {
         format!(
-            "{scale}{},format=yuv444p16le|yuva444p16le,",
+            "scale=iw:ih:flags={CHROMA_FILTER}{},format=yuv444p16le|yuva444p16le,",
             input_chroma(chroma)
         )
     });
-    format!("{full_chroma}{scale},format=rgba")
+    full_chroma + &rgba_filter(None)
 }
 
 #[derive(Debug)]
@@ -628,7 +636,9 @@ mod tests {
             assert_eq!(chroma, Some(expected));
             let native = Native::new("yuv420p", "left", "tv", "bt709", chroma).unwrap();
             assert_eq!(native.planes.origin, expected.map(|c| c as f32 / 256.));
-            assert!(poster_filter(chroma).contains(&input_chroma(chroma)));
+            for filter in [poster_filter(chroma), rgba_filter(chroma)] {
+                assert!(filter.contains(&input_chroma(chroma)));
+            }
         }
         assert_eq!(origin(UVec2::new(321, 181), 90.), Some([128, 0]));
         assert_eq!(
