@@ -70,6 +70,12 @@ impl Plugin for LiveWindowsPlugin {
                     input::claim_held_pointer.in_set(ScenePointerSystems::Offer),
                     (
                         input::follow_scene_pointer,
+                        // Who has the keyboard is settled before anyone reads
+                        // this frame's keys: the windows next, and the viewer
+                        // in `Update`.
+                        input::hold_input_while_looking,
+                        keyboard::follow_keyboard_focus,
+                        publish_keyboard_focus,
                         input::forward_host_input_to_session,
                     )
                         .chain()
@@ -89,11 +95,9 @@ impl Plugin for LiveWindowsPlugin {
                     resize_live_windows,
                     input::route_live_window_right_clicks,
                     placement::follow_placeable_moves,
-                    keyboard::follow_keyboard_focus,
                     placement::layout_live_screens,
                     pace_live_windows,
                     style_live_window_chrome,
-                    publish_keyboard_focus,
                     // Last, to see every change this frame made.
                     track_window_arrangement.before(crate::folders::record_arrangement_history),
                 )

@@ -28,8 +28,7 @@ use desktop_windows::{
     ScanCode, WindowId,
 };
 use spatial_viewer_ui::{
-    Action, ContextMenu, ControlInput, InputFrames, PauseMenuState, TextEntry, UiInputCapture,
-    ViewerNotices,
+    ContextMenu, InputFrames, PauseMenuState, TextEntry, UiInputCapture, ViewerNotices,
 };
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
@@ -302,6 +301,22 @@ pub(super) fn deliver_passthrough_input(
     }
 }
 
+/// Gives the input to the viewer from the press of the button that looks
+/// around to its release, before anyone reads this frame's keys.
+pub(super) fn hold_input_while_looking(
+    mut passthrough: ResMut<LivePassthrough>,
+    right_drag: Res<RightDragCursorState>,
+) {
+    let looking = right_drag.is_held();
+    if looking == passthrough.host_holds_input {
+        return;
+    }
+    if let Some(session) = passthrough.session() {
+        session.set_host_holds_input(looking);
+        passthrough.host_holds_input = looking;
+    }
+}
+
 /// Forwards host pointer buttons, wheel, and keyboard input directly to
 /// built-in Wayland session windows when the host keeps pointer hit-testing.
 /// On Windows (and for outer click-through windows) the backend ignores these
@@ -446,7 +461,6 @@ fn mouse_button(button: PointerButton) -> MouseButton {
 /// click on it is held for it, and goes through once the view lets it.
 pub(super) fn aim_live_window_pointer(
     mut passthrough: ResMut<LivePassthrough>,
-    input: ControlInput,
     pointer: Res<ScenePointer>,
     pause_menu: Res<PauseMenuState>,
     capture: Res<UiInputCapture>,
@@ -479,11 +493,7 @@ pub(super) fn aim_live_window_pointer(
     let modal_open =
         spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture));
     let menus_open = modal_open || capture.context_menu_open;
-    let looking = input.pressed(Action::Look) && !modal_open;
-    if looking != passthrough.host_holds_input {
-        session.set_host_holds_input(looking);
-        passthrough.host_holds_input = looking;
-    }
+    let looking = passthrough.host_holds_input && !modal_open;
     let kept = passthrough.aimed.filter(|_| session.window_holds_pointer());
     let free = in_front
         && !session.holding_back()
@@ -563,6 +573,109 @@ mod tests {
         assert!(!takes_keyboard_back(PointerButton::Secondary));
         assert!(takes_keyboard_back(PointerButton::Primary));
         assert!(takes_keyboard_back(PointerButton::Middle));
+    }
+
+    /// Whoever has the keyboard, in every frame: a key pressed while looking
+    /// around flies the camera, and after that types into the window.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_goes_to_the_window_or_to_the_viewer_and_never_to_both() {
+        use bevy::ecs::system::RunSystemOnce;
+        use spatial_viewer_ui::{update_typing_focus, Action, ControlInput};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins((
+            bevy::input::InputPlugin,
+            crate::scene_pointer::ScenePointerPlugin,
+            crate::live_windows::LiveWindowsPlugin,
+        ))
+        .init_resource::<spatial_viewer_ui::WindowKeyboardFocus>()
+        .init_resource::<spatial_viewer_ui::WindowPicker>()
+        .init_resource::<spatial_viewer_ui::BindingEditor>()
+        .init_resource::<spatial_viewer_ui::DiscoverInWorld>()
+        .add_message::<crate::window_frame::FrameResize>()
+        .add_systems(Update, update_typing_focus);
+        let host =
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
+        let (session, id) = Passthrough::for_tests();
+        app.insert_resource(LivePassthrough {
+            session: Some(session),
+            ..default()
+        });
+        app.world_mut().spawn(LiveWindow {
+            id,
+            process_id: 1,
+            title: "an editor".to_owned(),
+            capture: desktop_windows::WindowCapture::for_tests(),
+            pacing: desktop_windows::FramePacing::Native,
+            frame_size: UVec2::splat(100),
+            pending: None,
+            material: default(),
+            content: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        let send = |app: &mut App, event: WindowEvent| {
+            app.world_mut().write_message(event);
+        };
+        let key = |pressed| {
+            WindowEvent::from(KeyboardInput {
+                key_code: KeyCode::KeyW,
+                logical_key: Key::Unidentified(NativeKey::Unidentified),
+                state: if pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                text: None,
+                repeat: false,
+                window: host,
+            })
+        };
+        let look = |state| {
+            WindowEvent::from(MouseButtonInput {
+                button: MouseButton::Right,
+                state,
+                window: host,
+            })
+        };
+        // Who has the key in each frame until all is told.
+        let who = |app: &mut App| {
+            let mut frames = Vec::new();
+            loop {
+                app.update();
+                let flies = |input: ControlInput| input.pressed(Action::MoveForward);
+                let flies = app.world_mut().run_system_once(flies).unwrap();
+                let passthrough = app.world().resource::<LivePassthrough>();
+                let session = passthrough.session().unwrap();
+                let types = !session.keys_in_window_for_tests().is_empty();
+                frames.push(match (types, flies) {
+                    (true, true) => "both",
+                    (true, false) => "window",
+                    (false, true) => "viewer",
+                    (false, false) => "",
+                });
+                if !app.world().resource::<InputFrames>().is_waiting() {
+                    return frames;
+                }
+            }
+        };
+        send(&mut app, key(true));
+        assert_eq!(who(&mut app), ["window"]);
+        send(&mut app, key(false));
+        send(&mut app, look(ButtonState::Pressed));
+        send(&mut app, key(true));
+        assert_eq!(who(&mut app), ["", "viewer"]);
+        send(&mut app, key(false));
+        send(&mut app, look(ButtonState::Released));
+        send(&mut app, key(true));
+        assert_eq!(who(&mut app), ["", "", "window"]);
+        // One held as the user starts looking around flies the camera, and
+        // one held as they stop is nobody's until it is pressed again.
+        send(&mut app, look(ButtonState::Pressed));
+        assert_eq!(who(&mut app), ["viewer"]);
+        send(&mut app, look(ButtonState::Released));
+        assert_eq!(who(&mut app), [""]);
     }
 
     #[test]

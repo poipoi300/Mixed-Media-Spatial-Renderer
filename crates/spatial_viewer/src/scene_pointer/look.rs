@@ -75,6 +75,12 @@ impl RightDragCursorState {
         self.dragging
     }
 
+    /// The button that looks around is down over the live scene, whether it
+    /// has turned the view yet or not.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// The pointer's place and motion are the view's this frame: it is being
     /// dragged around, up to and including the frame that puts the cursor
     /// back.
