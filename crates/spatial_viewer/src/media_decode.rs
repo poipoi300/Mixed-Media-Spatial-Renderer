@@ -971,7 +971,8 @@ pub fn video_stream_arguments(
     source: &VideoSource,
     timing: VideoTiming,
     start_frame_index: u64,
-    output_filter: String,
+    native: Option<&crate::video_frame::Native>,
+    chroma: crate::video_frame::Chroma,
 ) -> Vec<OsString> {
     let start_seconds = timing.frame_seconds(start_frame_index);
     let mut arguments: Vec<OsString> = [
@@ -991,14 +992,14 @@ pub fn video_stream_arguments(
     arguments.extend(["-map".into(), video_map.into()]);
     // Resampling to the playback rate before anything else means frames the
     // playback rate drops are never drawn on or scaled.
-    let threads = if output_filter.contains("format=rgba") {
+    let threads = if native.is_none() {
         crate::video_frame::RGBA_THREADS
     } else {
         "1"
     };
     let mut filters = vec![format!("fps={}", timing.fps())];
     filters.extend(subtitle_filters(source, start_seconds));
-    filters.push(output_filter);
+    filters.push(crate::video_frame::output_filter(native, chroma));
     arguments.extend(
         [
             "-an".to_owned(),
@@ -4752,11 +4753,10 @@ mod tests {
                 file_start_seconds: 0.25,
             }),
         };
-        let arguments: Vec<String> =
-            video_stream_arguments(&source, timing, 40, "format=rgba".into())
-                .into_iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect();
+        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40, None, None)
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
         assert!(arguments.windows(2).any(|pair| pair == ["-map", "0:0"]));
         assert!(arguments
             .windows(2)
