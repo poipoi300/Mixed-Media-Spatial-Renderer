@@ -2948,7 +2948,10 @@ fn billboard_mip_bias(
     } else {
         1.0
     };
-    (scale * ratio).log2()
+    // A moving 2:1 upscale resolves more fine strokes with one further
+    // mip of detail. Native frames shimmer with that extra bias. Taper it
+    // out at smaller upscales and leave DLAA and layer-only DLSS alone.
+    (scale * ratio).log2() + ratio.log2().clamp(-1.0, 0.0)
 }
 
 fn sync_billboard_mip_bias(
@@ -4665,8 +4668,8 @@ mod tests {
             feature: spatial_viewer_ui::DlssFeature::SuperResolution,
         });
         let native = billboard_mip_bias(1.0, &config, &DlssState::OFF);
-        assert_eq!(billboard_mip_bias(1.0, &config, &active), native - 1.0);
-        assert_eq!(billboard_mip_bias(0.5, &config, &active), native - 2.0);
+        assert_eq!(billboard_mip_bias(1.0, &config, &active), native - 2.0);
+        assert_eq!(billboard_mip_bias(0.5, &config, &active), native - 3.0);
         config.view_upscaling = false;
         assert_eq!(billboard_mip_bias(1.0, &config, &active), native);
         config.view_upscaling = true;

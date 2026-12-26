@@ -5118,6 +5118,8 @@ mod tests {
 
     #[test]
     fn large_sub_2x_rgba_downscale_has_bounded_scratch() {
-        assert!(spatial_api::resample::resample_ring_scratch_bytes(6000, 4000, 3540, 2360) < 16 << 20);
+        assert!(
+            spatial_api::resample::resample_ring_scratch_bytes(6000, 4000, 3540, 2360) < 16 << 20
+        );
     }
 }
