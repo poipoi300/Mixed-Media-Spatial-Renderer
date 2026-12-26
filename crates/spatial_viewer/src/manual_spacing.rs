@@ -130,14 +130,6 @@ const WORLD_AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 /// Render layer for the gizmo and its overlay camera (0 is the scene, 1 the
 /// corner axis gizmo, 2 the presentation quad).
 const TRANSLATE_GIZMO_RENDER_LAYER: usize = 3;
-/// Width of the rim a placeable's highlight leaves visible around it, in
-/// world units (the rim a picture's highlight has).
-const PLACEABLE_HIGHLIGHT_RIM: f32 = crate::BILLBOARD_WORLD_SIZE * HIGHLIGHT_RIM_FRACTION;
-/// How far behind a placeable's plane its highlight sits: behind what the
-/// item draws just behind itself (a window's focus outline), in front of
-/// what holds it (the screen's panel).
-const PLACEABLE_HIGHLIGHT_DEPTH: f32 = 0.006;
-
 /// A world item the selection tools take whole: a press on a
 /// [`Region::Handle`] of its [`PointerSurface`](crate::scene_pointer) selects
 /// it as one on a picture does, drags, the gizmo and the wheel move it, and it
@@ -686,12 +678,11 @@ impl TranslateGizmo {
 #[derive(Component)]
 pub struct SelectionHighlight;
 
-/// Highlight entities keyed by image id and by placeable, plus the one
+/// Highlight entities keyed by image id, plus the one
 /// mesh/material every highlight quad shares.
 #[derive(Resource, Default)]
 pub struct SelectionHighlights {
     by_image_id: HashMap<usize, Entity>,
-    by_placeable: HashMap<Entity, Entity>,
     mesh: Option<Handle<Mesh>>,
     material: Option<Handle<StandardMaterial>>,
 }
@@ -2465,10 +2456,10 @@ fn axis_screen_mapping(
 }
 
 /// Keeps one highlight quad parented under every selected, loaded billboard
-/// and every selected placeable: spawns quads for newly selected or freshly
+/// and spawns quads for newly selected or freshly
 /// (re)loaded billboards, drops them on deselection, and forgets entries
 /// whose quad died with an evicted billboard so a later reload gets its
-/// highlight back. A highlight follows changes to the picture or placeable
+/// highlight back. A highlight follows changes to the picture
 /// bounds.
 pub fn sync_selection_highlights(
     mut commands: Commands,
@@ -2478,20 +2469,9 @@ pub fn sync_selection_highlights(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     billboards: Query<(Entity, &MediaBillboard)>,
-    placeables: Query<&Placeable, Without<crate::window_frame::WindowFrame>>,
     live_highlights: Query<(), With<SelectionHighlight>>,
     mut highlight_transforms: Query<&mut Transform, With<SelectionHighlight>>,
 ) {
-    sync_placeable_highlights(
-        &mut commands,
-        &selection,
-        &mut highlights,
-        &mut meshes,
-        &mut materials,
-        &placeables,
-        &live_highlights,
-        &mut highlight_transforms,
-    );
     if selection.selected.is_empty() && highlights.by_image_id.is_empty() {
         return;
     }
@@ -2545,66 +2525,6 @@ pub fn sync_selection_highlights(
             .id();
         highlights.by_image_id.insert(billboard.image_id, highlight);
     }
-}
-
-fn sync_placeable_highlights(
-    commands: &mut Commands,
-    selection: &SelectionState,
-    highlights: &mut SelectionHighlights,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    placeables: &Query<&Placeable, Without<crate::window_frame::WindowFrame>>,
-    live_highlights: &Query<(), With<SelectionHighlight>>,
-    highlight_transforms: &mut Query<&mut Transform, With<SelectionHighlight>>,
-) {
-    if selection.placeables.is_empty() && highlights.by_placeable.is_empty() {
-        return;
-    }
-    highlights
-        .by_placeable
-        .retain(|_, highlight| live_highlights.contains(*highlight));
-    let deselected: Vec<Entity> = highlights
-        .by_placeable
-        .keys()
-        .filter(|entity| !selection.placeables.contains(entity))
-        .copied()
-        .collect();
-    for entity in deselected {
-        if let Some(highlight) = highlights.by_placeable.remove(&entity) {
-            commands.entity(highlight).despawn();
-        }
-    }
-    for &entity in &selection.placeables {
-        let Ok(placeable) = placeables.get(entity) else {
-            continue;
-        };
-        let pose = placeable_highlight_pose(placeable);
-        if let Some(&highlight) = highlights.by_placeable.get(&entity) {
-            if let Ok(mut transform) = highlight_transforms.get_mut(highlight) {
-                transform.set_if_neq(pose);
-            }
-            continue;
-        }
-        let (mesh, material) = highlights.shared_assets(meshes, materials);
-        let highlight = commands
-            .spawn((
-                Mesh3d(mesh),
-                MeshMaterial3d(material),
-                pose,
-                SelectionHighlight,
-                ChildOf(entity),
-                Name::new("selection highlight"),
-            ))
-            .id();
-        highlights.by_placeable.insert(entity, highlight);
-    }
-}
-
-/// A placeable's highlight: its bounds grown by the rim, just behind it.
-fn placeable_highlight_pose(placeable: &Placeable) -> Transform {
-    let size = placeable.bounds.size() + Vec2::splat(PLACEABLE_HIGHLIGHT_RIM);
-    Transform::from_translation(placeable.bounds.center().extend(-PLACEABLE_HIGHLIGHT_DEPTH))
-        .with_scale(size.extend(1.0))
 }
 
 #[cfg(test)]
@@ -2753,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placeable_and_its_highlight_cover_its_bounds() {
+    fn a_placeable_center_and_corners_follow_its_pose() {
         let placeable = Placeable {
             bounds: Rect::new(-3.0, -0.25, 3.0, 4.0),
             facing: HeldFacing::Viewer,
@@ -2763,9 +2683,6 @@ mod tests {
         let corners = placeable.world_corners(&pose);
         assert!(corners.contains(&Vec3::new(7.0, -0.25, 0.0)));
         assert!(corners.contains(&Vec3::new(13.0, 4.0, 0.0)));
-        let highlight = placeable_highlight_pose(&placeable);
-        assert!(highlight.translation.z < 0.0, "the highlight sits behind");
-        assert!(highlight.scale.x > placeable.bounds.width());
     }
 
     fn selected_ids(selection: &SelectionState) -> Vec<usize> {

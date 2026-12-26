@@ -96,7 +96,7 @@ Every window has an **anchor**:
 
 - **Docked**: in a slot on a screen, a flat panel that lays out its windows
   in a row. The first window docked creates the screen in front of the
-  camera.
+  camera. Drag its key to move the entire row.
 - **Pinned**: free at a spot in the world.
 - *Later*: following the view, as a heads-up panel.
 
@@ -282,5 +282,5 @@ Limits on Wayland:
 - Remembering windows across restarts. Window ids do not survive a
   restart, so slots will be keyed by executable and title and reattach when
   the application is running again.
-- Several screens, and moving or resizing the screen itself.
+- Several screens and resizing the screen independently of its windows.
 - macOS and X11 backends.
