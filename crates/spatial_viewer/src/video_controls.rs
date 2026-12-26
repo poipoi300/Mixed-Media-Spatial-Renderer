@@ -1563,13 +1563,22 @@ mod tests {
         let Some(fixtures) = rotation_fixtures() else {
             return;
         };
-        // At the yellow/blue boundary, replicating chroma gives [250, 254, 1].
-        // Rotating already-converted pixels also moves the chroma by half
-        // a sample and gives [218, 219, 255] for the second case.
-        for (rotation, x, y, rgb) in [(0, 87, 20, [218, 219, 255]), (90, 20, 232, [238, 241, 114])]
-        {
+        // Rotate the same boundary sample with the picture, including
+        // orientation signalled only on the first decoded frame.
+        for (rotation, x, y) in [
+            ("0", 87, 20),
+            ("90", 20, 232),
+            ("180", 232, 159),
+            ("270", 159, 87),
+            ("sei-90", 20, 232),
+            ("sei-270", 159, 87),
+        ] {
+            let rgb = [218, 219, 255];
             let path = fixtures.join(format!("video-{rotation}.mp4"));
-            let poster = crate::media_decode::single_video_preview(&path, 320).unwrap();
+            let (info, _, _) = crate::media_probe::probe_video_target(&path).unwrap();
+            let video = info.video.unwrap();
+            let poster =
+                crate::media_decode::single_video_preview(&path, 320, video.chroma).unwrap();
             let index = poster.stride() * y + x * 4;
             for (actual, expected) in poster.rgba[index..index + 3].iter().zip(rgb) {
                 assert!(

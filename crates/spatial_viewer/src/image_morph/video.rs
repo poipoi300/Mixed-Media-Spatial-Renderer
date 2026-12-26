@@ -44,10 +44,11 @@ type Frames = FfmpegStream<Frame>;
 
 /// These are samples for the mosaic solver, never a displayed picture.
 /// Reduce them before the pipe, including every skipped frame after a seek.
-fn sample_filter() -> String {
+fn sample_filter(chroma: crate::video_frame::Chroma) -> String {
+    let input = crate::video_frame::input_chroma(chroma);
     let ratio = format!("min(1,{SIDE}/max(iw,ih))");
     format!(
-        "settb=1/1000000,scale=w='max(1,round(iw*{ratio}))':h='max(1,round(ih*{ratio}))':flags=lanczos+accurate_rnd+full_chroma_int,format=rgba,showinfo=checksum=0"
+        "settb=1/1000000,scale=w='max(1,round(iw*{ratio}))':h='max(1,round(ih*{ratio}))':flags=lanczos+accurate_rnd+full_chroma_int{input},format=rgba,showinfo=checksum=0"
     )
 }
 
@@ -112,7 +113,7 @@ impl Clip {
             "-filter_threads".into(),
             crate::video_frame::RGBA_THREADS.into(),
             "-vf".into(),
-            sample_filter().into(),
+            sample_filter(self.info.video.as_ref().and_then(|v| v.chroma)).into(),
             self.passthrough[0].into(),
             self.passthrough[1].into(),
         ]);
@@ -640,7 +641,7 @@ mod tests {
                     "-frames:v",
                     "1",
                     "-vf",
-                    &sample_filter(),
+                    &sample_filter(None),
                     "-f",
                     "rawvideo",
                     "pipe:1",

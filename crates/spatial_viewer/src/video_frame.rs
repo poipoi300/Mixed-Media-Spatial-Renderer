@@ -31,7 +31,13 @@ pub struct Native {
 }
 
 impl Native {
-    pub fn new(fmt: &str, location: &str, range: &str, space: &str) -> Option<Self> {
+    pub fn new(
+        fmt: &str,
+        location: &str,
+        range: &str,
+        space: &str,
+        chroma: Chroma,
+    ) -> Option<Self> {
         let mut planes = Planes::parse(fmt, location)?;
         if planes.bytes == 0 || !planes.color(range, space) {
             return None;
@@ -42,10 +48,14 @@ impl Native {
             _ => "bt601",
         };
         let range = if planes.full == 1 { "pc" } else { "tv" };
-        let [x, y] = planes.origin.map(|c| (256. * c) as u32);
+        if let Some(origin) = chroma {
+            planes.origin = origin.map(|c| c as f32 / 256.);
+        }
+        let [x, y] = planes.origin.map(|c| (256. * c) as i32);
+        let input = input_chroma(chroma);
         // Pin the *output* colorimetry only. swscale passes matching
         // frames through, including 10-bit and interleaved formats.
-        let output = format!("out_color_matrix={matrix}:out_range={range}:out_h_chr_pos={x}:out_v_chr_pos={y},format={fmt}");
+        let output = format!("out_color_matrix={matrix}:out_range={range}:out_h_chr_pos={x}:out_v_chr_pos={y}{input},format={fmt}");
         Some(Self { planes, output })
     }
 }
@@ -230,16 +240,47 @@ impl Layout {
     }
 }
 
-pub fn output_filter(native: Option<&Native>) -> String {
+/// Position of the first chroma sample, in 1/256 luma pixel units, when
+/// autorotation changes the grid but FFmpeg keeps the coded location tag.
+pub type Chroma = Option<[i32; 2]>;
+
+pub fn rotated_chroma(fmt: &str, location: &str, size: UVec2, angle: Option<f64>) -> Chroma {
+    if !fmt.contains("420") && !matches!(fmt, "nv12" | "p010le") {
+        return None;
+    }
+    let [x, y] = Planes::parse("yuv420p", location)?
+        .origin
+        .map(|c| (c * 256.) as i32);
+    // On an odd axis the last chroma sample starts on the final luma
+    // pixel. On an even axis a one-pixel offset remains after reflection.
+    let reflect = |n: u32, c: i32| (n.saturating_sub(1) % 2) as i32 * 256 - c;
+    match (angle?.round() as i32).rem_euclid(360) {
+        90 => Some([y, reflect(size.x, x)]),
+        180 => Some([reflect(size.x, x), reflect(size.y, y)]),
+        270 => Some([reflect(size.y, y), x]),
+        _ => None,
+    }
+}
+
+pub fn input_chroma(chroma: Chroma) -> String {
+    chroma.map_or_else(String::new, |[x, y]| {
+        format!(":in_h_chr_pos={x}:in_v_chr_pos={y}")
+    })
+}
+
+pub fn output_filter(native: Option<&Native>, chroma: Chroma) -> String {
     let filter = match native {
         Some(native) => format!("scale=iw:ih:{}", native.output),
-        None => poster_filter(),
+        None => poster_filter(chroma),
     };
     format!("{filter},showinfo=checksum=0")
 }
 
-pub fn poster_filter() -> String {
-    format!("scale=iw:ih:flags={CHROMA_FILTER},format=rgba")
+pub fn poster_filter(chroma: Chroma) -> String {
+    format!(
+        "scale=iw:ih:flags={CHROMA_FILTER}{},format=rgba",
+        input_chroma(chroma)
+    )
 }
 
 #[derive(Debug)]
@@ -375,7 +416,7 @@ mod tests {
         assert!(!rgba.fits(large));
         assert!(!rgba.can_read(UVec2::splat(u32::MAX)));
         assert_eq!(
-            poster_filter(),
+            poster_filter(None),
             format!("scale=iw:ih:flags={CHROMA_FILTER},format=rgba")
         );
         let layout = Layout::new(Planes::default(), 1, UVec2::ONE, 16);
@@ -419,8 +460,8 @@ mod tests {
 
     #[test]
     fn pinned_stream_ignores_midstream_color_and_pixel_format_changes() {
-        let native = Native::new("yuv420p", "left", "tv", "smpte170m").unwrap();
-        let filter = output_filter(Some(&native));
+        let native = Native::new("yuv420p", "left", "tv", "smpte170m", None).unwrap();
+        let filter = output_filter(Some(&native), None);
         assert!(filter.contains("out_color_matrix=bt601:out_range=tv"));
         assert!(filter.ends_with(",format=yuv420p,showinfo=checksum=0"));
         let (tx, rx) = bounded(2);
@@ -441,33 +482,47 @@ mod tests {
 
     #[test]
     fn native_matrices_include_smpte240m_and_reject_unhandled_colorimetry() {
-        let native = Native::new("p010le", "left", "pc", "smpte240m").unwrap();
+        let native = Native::new("p010le", "left", "pc", "smpte240m", None).unwrap();
         assert_eq!(
             (native.planes.kr, native.planes.kb, native.planes.full),
             (0.212, 0.087, 1)
         );
         for matrix in ["bt2020c", "fcc"] {
-            assert!(Native::new("yuv422p", "center", "tv", matrix).is_none());
+            assert!(Native::new("yuv422p", "center", "tv", matrix, None).is_none());
         }
+    }
+
+    #[test]
+    fn video_chroma_rotates_with_the_luma_grid() {
+        let origin = |size, angle| rotated_chroma("yuv420p", "left", size, Some(angle));
+        let size = UVec2::new(320, 180);
+        for (angle, expected) in [(90., [128, 256]), (180., [256, 128]), (-90., [128, 0])] {
+            let chroma = origin(size, angle);
+            assert_eq!(chroma, Some(expected));
+            let native = Native::new("yuv420p", "left", "tv", "bt709", chroma).unwrap();
+            assert_eq!(native.planes.origin, expected.map(|c| c as f32 / 256.));
+            assert!(poster_filter(chroma).contains(&input_chroma(chroma)));
+        }
+        assert_eq!(origin(UVec2::new(321, 181), 90.), Some([128, 0]));
     }
 
     #[test]
     fn untagged_video_uses_the_ffmpeg_yuv_defaults() {
         for matrix in ["", "unknown", "unspecified"] {
-            let native = Native::new("yuv420p", "left", "", matrix).unwrap();
+            let native = Native::new("yuv420p", "left", "", matrix, None).unwrap();
             assert_eq!(
                 native,
-                Native::new("yuv420p", "left", "tv", "smpte170m").unwrap()
+                Native::new("yuv420p", "left", "tv", "smpte170m", None).unwrap()
             );
             assert_eq!(
-                Native::new("yuvj420p", "left", "", matrix)
+                Native::new("yuvj420p", "left", "", matrix, None)
                     .unwrap()
                     .planes
                     .full,
                 1
             );
             assert_eq!(
-                Native::new("yuv420p", "left", "pc", matrix)
+                Native::new("yuv420p", "left", "pc", matrix, None)
                     .unwrap()
                     .planes
                     .full,

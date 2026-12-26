@@ -89,6 +89,7 @@ pub struct VideoStreamInfo {
     pub frame_rate: Option<f32>,
     /// Only streams with a supported opaque format and matrix travel as planes.
     pub native: Option<crate::video_frame::Native>,
+    pub chroma: crate::video_frame::Chroma,
 }
 
 /// One sound or subtitle track.
@@ -365,19 +366,24 @@ fn probe_stream(
 
 /// A local target must release the file picker even if ffprobe hangs.
 pub(crate) fn probe_video_target(path: &Path) -> Result<(MediaInfo, f32, VideoStart)> {
-    let mut command = Command::new("ffprobe");
-    let entries = probe_entries();
-    command
-        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
-        .args(MediaLocation::SingleVideo(path.to_owned(), VideoStart::default()).input_arguments());
-    let output = crate::ffmpeg_pipe::run_command_bounded(
-        command,
-        1024 * 1024,
+    probe_video_file(
+        path,
         std::time::Instant::now() + crate::media_decode::VIDEO_STILL_TIMEOUT,
     )
-    .context("Could not probe the video with ffprobe")?;
+}
+
+pub(crate) fn probe_video_file(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<(MediaInfo, f32, VideoStart)> {
+    let command = probe_command(&MediaLocation::SingleVideo(
+        path.to_owned(),
+        VideoStart::default(),
+    ));
+    let output = crate::ffmpeg_pipe::run_command_bounded(command, 1024 * 1024, deadline)
+        .context("Could not probe the video with ffprobe")?;
     anyhow::ensure!(output.status.success(), "ffprobe failed: {}", output.stderr);
-    let report: ProbeReport = serde_json::from_slice(&output.stdout)?;
+    let report = ProbeReport::read(&output.stdout)?;
     let stream = report
         .streams
         .iter()
@@ -421,6 +427,7 @@ fn displayed_pixel_aspect(stream: &ProbeStream) -> f32 {
 fn probe_entries() -> String {
     format!(
         "stream=index,codec_type,codec_name,pix_fmt,color_range,color_space,chroma_location,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
+         :frame=stream_index:frame_side_data=rotation,displaymatrix\
          :stream_tags=language,title,alpha_mode\
          :stream_disposition=default,attached_pic\
          :{}\
@@ -429,13 +436,28 @@ fn probe_entries() -> String {
     )
 }
 
+fn probe_command(location: &MediaLocation) -> Command {
+    let entries = probe_entries();
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            &entries,
+            "-of",
+            "json",
+        ])
+        .args(location.input_arguments());
+    command
+}
+
 fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
     // Cache the installed FFmpeg's output options off the viewer thread.
     crate::video_frame::passthrough_args();
-    let entries = probe_entries();
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
-        .args(location.input_arguments())
+    let output = probe_command(location)
         .output()
         .context("failed to start ffprobe from PATH")?;
     if !output.status.success() {
@@ -445,7 +467,7 @@ fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
         );
     }
     let report: ProbeReport =
-        serde_json::from_slice(&output.stdout).context("ffprobe wrote unreadable JSON")?;
+        ProbeReport::read(&output.stdout).context("ffprobe wrote unreadable JSON")?;
     Ok(media_info_from_report(report))
 }
 
@@ -467,6 +489,7 @@ fn probe_image(path: &Path) -> Result<MediaInfo> {
             frame_rate: None,
             // Only playback asks.
             native: None,
+            chroma: None,
         })
     });
     Ok(MediaInfo {
@@ -501,13 +524,22 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     stream.height.unwrap_or(0),
                     rotation,
                 );
+                let fmt = stream.pix_fmt.as_deref().unwrap_or_default();
+                let location = stream.chroma_location.as_deref().unwrap_or("center");
+                let chroma = crate::video_frame::rotated_chroma(
+                    fmt,
+                    location,
+                    UVec2::new(stream.width.unwrap_or(0), stream.height.unwrap_or(0)),
+                    rotation,
+                );
                 // VP8 and VP9 have their alpha on the side, and say so in a tag.
                 let native = if stream.tags.alpha_mode.is_none() {
                     crate::video_frame::Native::new(
-                        stream.pix_fmt.as_deref().unwrap_or_default(),
-                        stream.chroma_location.as_deref().unwrap_or("center"),
+                        fmt,
+                        location,
                         stream.color_range.as_deref().unwrap_or_default(),
                         stream.color_space.as_deref().unwrap_or_default(),
+                        chroma,
                     )
                 } else {
                     None
@@ -519,6 +551,7 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     height,
                     frame_rate,
                     native,
+                    chroma,
                 });
                 continue;
             }
@@ -591,9 +624,38 @@ fn language_name(code: &str) -> String {
 #[derive(Deserialize)]
 struct ProbeReport {
     #[serde(default)]
+    frames: Vec<ProbeFrame>,
+    #[serde(default)]
     streams: Vec<ProbeStream>,
     #[serde(default)]
     format: ProbeFormat,
+}
+
+#[derive(Deserialize)]
+struct ProbeFrame {
+    stream_index: usize,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
+}
+
+impl ProbeReport {
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let mut report: Self = serde_json::from_slice(bytes)?;
+        // H.264 display orientation SEI can exist only on the decoded
+        // picture. ffprobe reads a single packet for that case.
+        for frame in report.frames.drain(..) {
+            if spatial_api::display_matrix_rotation(&frame.side_data_list).is_some() {
+                if let Some(stream) = report
+                    .streams
+                    .iter_mut()
+                    .find(|s| s.index == frame.stream_index)
+                {
+                    stream.side_data_list = frame.side_data_list;
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[derive(Deserialize)]

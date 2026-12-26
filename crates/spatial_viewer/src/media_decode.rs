@@ -902,13 +902,17 @@ fn decode_video_still_with(
     max_texture_side: u32,
 ) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
+    let started = Instant::now();
+    let chroma = crate::media_probe::probe_video_file(path, started + timeout)
+        .ok()
+        .and_then(|(info, _, _)| info.video?.chroma);
     decode_video_still_attempts(
         path,
         time_seconds,
         timeout,
-        Instant::now(),
+        started,
         |seek_seconds, deadline| {
-            decode_rgba_video_frame(program, path, side, seek_seconds, deadline, &[])
+            decode_rgba_video_frame(program, path, side, seek_seconds, deadline, &[], chroma)
         },
     )
 }
@@ -1177,7 +1181,11 @@ const SINGLE_VIDEO_OPTIONS: [&str; 4] = [
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg,mpegts,mpeg,flv,asf",
 ];
 
-pub(crate) fn single_video_preview(path: &Path, side: u32) -> Result<DecodedImage> {
+pub(crate) fn single_video_preview(
+    path: &Path,
+    side: u32,
+    chroma: crate::video_frame::Chroma,
+) -> Result<DecodedImage> {
     let side = video_decode_side(side);
     let frame = decode_rgba_video_frame(
         OsStr::new("ffmpeg"),
@@ -1186,6 +1194,7 @@ pub(crate) fn single_video_preview(path: &Path, side: u32) -> Result<DecodedImag
         None,
         Instant::now() + VIDEO_STILL_TIMEOUT,
         &SINGLE_VIDEO_OPTIONS,
+        chroma,
     )?;
     Ok(frame)
 }
@@ -1199,6 +1208,7 @@ fn decode_rgba_video_frame(
     input_seek_seconds: Option<f32>,
     deadline: Instant,
     input_options: &[&str],
+    chroma: crate::video_frame::Chroma,
 ) -> Result<DecodedImage> {
     let mut command = Command::new(program);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
@@ -1214,7 +1224,7 @@ fn decode_rgba_video_frame(
             "-filter_threads",
             crate::video_frame::RGBA_THREADS,
             "-vf",
-            &crate::video_frame::poster_filter(),
+            &crate::video_frame::poster_filter(chroma),
         ])
         .args(["-sws_flags", crate::video_frame::CHROMA_FILTER])
         .args(["-an", "-f", "image2pipe", "-pix_fmt", "rgba", "pipe:1"]);

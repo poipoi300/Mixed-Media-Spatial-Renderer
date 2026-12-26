@@ -1215,7 +1215,7 @@ file movie.mp4
     .unwrap();
     assert!(crate::media_probe::probe_video_target(&movie).is_ok());
     assert!(crate::media_probe::probe_video_target(&list).is_err());
-    assert!(crate::media_decode::single_video_preview(&list, 128).is_err());
+    assert!(crate::media_decode::single_video_preview(&list, 128, None).is_err());
 }
 
 #[test]
