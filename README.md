@@ -122,8 +122,8 @@ python3 scripts/launch_viewer.py host --no-build
    [`docs/screenshots`](docs/screenshots) to load the two images above.
    For a plugin source, pick a **Source type**, fill in its fields and
    choose **Add source**.
-3. Choose **Load selected sources**. You can **Stop loading** while a scan
-   runs or **Use current catalog** to return to the open scene.
+3. Choose **Load these sources**. You can **Stop loading** while a scan
+   runs or **Keep the open catalog** to return to the open scene.
 4. Under **Catalog → View → Layout**, try **Grid**, **Shapes** or
    **Dimensions**. Right-drag to look around, move with `W A S D`, and
    press `F` to fit the whole scene.
@@ -207,7 +207,7 @@ and search. Older daemons default to PCA and may lack support for mixes.
 ### URL catalogs
 
 For a sample catalog, choose **Catalog → Sources → Web URL → Animal demo**,
-then **Add source** and **Load selected sources**. Only an explicit load
+then **Add source** and **Load these sources**. Only an explicit load
 starts or resumes the download. The demo searches DuckDuckGo Images for
 35 different animals, with up to 35 results each and a target of 1,000
 distinct photos. It keeps small images unchanged and resizes larger ones
@@ -218,7 +218,7 @@ it in the temporary Chrome or Edge window. The demo uses a fresh profile.
 To import a web page, choose **Catalog → Sources → Web URL → Web page**.
 If **Web URL** is missing, enable **URL Catalog** in **Pause → Plugins**.
 Enter a page address in **URL**, press `Enter` or choose **Add source**,
-then **Load selected sources**. Each source keeps its own options.
+then **Load these sources**. Each source keeps its own options.
 
 **Browser cookies** starts at **Plugin default**, which uses
 [Zen](https://zen-browser.app/) until you change it. Choose **Signed out
@@ -378,9 +378,9 @@ delete it, or override its tag visibility. Deleting a folder moves its
 contents up one level and leaves the files on disk.
 
 The viewer saves arrangements and the camera's position, direction and base
-speed per view. **Catalog → Sources → Reset layout (as first opened)**
-restores the initial arrangement and camera with all folders closed.
-**Undo** brings back your arrangement. To stop restoring the camera, turn off
+speed per view. **Catalog → Reset layout** restores the initial arrangement
+and camera with all folders closed. **Undo** brings back your arrangement.
+To stop restoring the camera, turn off
 **Remember camera position per catalog** in **Pause → Settings → Session**.
 
 ### Live windows

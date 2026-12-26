@@ -37,7 +37,7 @@ use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
     NavigationSettings, NavigationTargets, PauseMenuState, PendingSubmit, StartMenuState,
-    ViewSettings,
+    ViewSettings, ViewerNotices,
 };
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
@@ -1022,7 +1022,7 @@ pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCl
 }
 
 /// First-frame hook: if the previous session saved catalog sources, put
-/// them in the start menu and request a load exactly as "Load selected"
+/// them in the start menu and request a load exactly as "Load these sources"
 /// would, so the window opens on the last-used catalog without blocking
 /// startup.
 pub(crate) fn restore_last_catalog(
@@ -1123,7 +1123,7 @@ pub(crate) fn handle_start_menu_requests(
     catalog_load_task.sources_to_remember = (!automatic).then(|| start_menu.sources.clone());
 
     // Catalog reload + projection are blocking HTTP calls that can take
-    // seconds; running them inline froze the whole app on "Load selected".
+    // seconds; running them inline froze the whole app on "Load these sources".
     let client = scene.client.clone();
     // A fresh load starts from the controls the server holds or was sent,
     // so reloading a catalog keeps the view the user set up; unapplied
@@ -1211,6 +1211,7 @@ pub(crate) fn reset_catalog_layout(
     mut folder_view: ResMut<FolderViewState>,
     mut selection: ResMut<SelectionState>,
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
+    mut notices: ResMut<ViewerNotices>,
 ) {
     if !start_menu.take_reset_layout_request() {
         return;
@@ -1219,9 +1220,7 @@ pub(crate) fn reset_catalog_layout(
     folder_view.reset_to_first_open();
     selection.clear();
     initial_player_placement.reset(None);
-    start_menu.set_status(
-        "Layout reset as the catalog first opened. Undo brings back what you arranged.",
-    );
+    notices.post("Layout reset as the catalog first opened. Undo brings back what you arranged.");
 }
 
 pub(crate) fn poll_folder_pick_task(

@@ -774,7 +774,7 @@ pub(crate) fn spawn_source_list(parent: &mut ChildSpawnerCommands) {
         parent,
         &[
             (ViewerUiButton::StartAddFolder, "Add folder"),
-            (ViewerUiButton::StartClearFolders, "Clear all sources"),
+            (ViewerUiButton::StartClearFolders, "Remove all"),
         ],
         KeyRow::Raised,
     );
@@ -1105,7 +1105,7 @@ pub(crate) fn source_form_text(
         ViewerUiText::SourcesSummary => {
             let count = start_menu.sources.len();
             if count == 0 {
-                "No sources selected".to_owned()
+                "No sources yet".to_owned()
             } else if count > SOURCE_ROWS {
                 format!("+{} more sources", count - SOURCE_ROWS)
             } else {

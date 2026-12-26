@@ -110,7 +110,6 @@ const SCREENS: &[Screen] = &[
             Footer::Viewer(ViewerUiButton::StartLoadFolders),
             Footer::Viewer(ViewerUiButton::StartStopLoad),
             Footer::Viewer(ViewerUiButton::StartUseCurrentCatalog),
-            Footer::Viewer(ViewerUiButton::StartResetLayout),
         ],
     },
 ];

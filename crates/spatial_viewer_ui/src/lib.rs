@@ -2134,7 +2134,7 @@ impl Default for StartMenuState {
         Self {
             rootless: false,
             sources: Vec::new(),
-            status: "Select sources, or use the current catalog.".to_owned(),
+            status: "Add sources to the list, then load them.".to_owned(),
             loading: false,
             picking_folder: false,
             add_folder_requested: false,
@@ -2205,7 +2205,7 @@ impl StartMenuState {
     }
 
     /// Queues a catalog load of the current roots, same as pressing
-    /// "Load selected".
+    /// "Load these sources".
     pub fn request_load(&mut self) {
         self.load_requested = true;
     }
@@ -4332,15 +4332,11 @@ fn spawn_start_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
                 spawn_key_row(
                     menu,
                     &[
-                        (ViewerUiButton::StartLoadFolders, "Load selected sources"),
+                        (ViewerUiButton::StartLoadFolders, "Load these sources"),
                         (ViewerUiButton::StartStopLoad, "Stop loading"),
                         (
                             ViewerUiButton::StartUseCurrentCatalog,
-                            "Use current catalog",
-                        ),
-                        (
-                            ViewerUiButton::StartResetLayout,
-                            "Reset layout (as first opened)",
+                            "Keep the open catalog",
                         ),
                     ],
                     KeyRow::Raised,

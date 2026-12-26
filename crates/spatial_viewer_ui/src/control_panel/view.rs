@@ -22,6 +22,7 @@ use crate::choice_control::{
     choice_form, option_measure, spawn_combo_filter_row, spawn_combo_row, ChoiceForm, ComboHead,
     ComboPopup, ComboRow, ComboSource, DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
 };
+use crate::hover_tip::HoverTip;
 use crate::hud_chrome::{spawn_expand_arrow, ExpandArrowTarget};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, ColumnLevel, DotMatrix,
@@ -345,13 +346,17 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-/// The key that opens the catalog's sources, at the top of the open panel
-/// whatever the server's widgets are.
+/// The keys that act on the whole catalog, at the top of the open panel
+/// whatever the server's widgets are: its sources, Discover, and putting its
+/// layout back.
 fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
     expanded
         .spawn(Node {
             width: Val::Percent(100.0),
             flex_shrink: 0.0,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: Val::Px(ROW_GAP),
+            row_gap: Val::Px(ROW_GAP),
             ..default()
         })
         .with_children(|row| {
@@ -374,6 +379,15 @@ fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
                 key.spawn((Text::new("Sources"), HudKeyLabel));
             });
             crate::discovery_panel::spawn_entry(row);
+            row.spawn((
+                key_node(false),
+                HudKey::flat(),
+                ViewerUiButton::StartResetLayout,
+                HoverTip::new(
+                    "Arrange everything as when this catalog first opened. Undo brings back your arrangement.",
+                ),
+            ))
+            .with_child((Text::new("Reset layout"), HudKeyLabel));
         });
 }
 
