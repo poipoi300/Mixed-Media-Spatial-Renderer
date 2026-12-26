@@ -1562,13 +1562,20 @@ mod tests {
         let Some(fixtures) = rotation_fixtures() else {
             return;
         };
-        let poster =
-            crate::media_decode::single_video_preview(&fixtures.join("video-0.mp4"), 320).unwrap();
-        // At the yellow/blue boundary, left-sited 4:2:0 interpolates to
-        // [218, 219, 255]. Replicating each sample gives [250, 254, 1].
-        let index = poster.stride() * 20 + 87 * 4;
-        for (actual, expected) in poster.rgba[index..index + 3].iter().zip([218, 219, 255]) {
-            assert!(actual.abs_diff(expected) <= 2, "{actual} vs {expected}");
+        // At the yellow/blue boundary, replicating chroma gives [250, 254, 1].
+        // Rotating already-converted pixels also moves the chroma by half
+        // a sample and gives [218, 219, 255] for the second case.
+        for (rotation, x, y, rgb) in [(0, 87, 20, [218, 219, 255]), (90, 20, 232, [238, 241, 114])]
+        {
+            let path = fixtures.join(format!("video-{rotation}.mp4"));
+            let poster = crate::media_decode::single_video_preview(&path, 320).unwrap();
+            let index = poster.stride() * y + x * 4;
+            for (actual, expected) in poster.rgba[index..index + 3].iter().zip(rgb) {
+                assert!(
+                    actual.abs_diff(expected) <= 2,
+                    "{rotation}: {actual} vs {expected}"
+                );
+            }
         }
     }
 

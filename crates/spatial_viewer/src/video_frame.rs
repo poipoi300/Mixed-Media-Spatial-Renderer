@@ -24,7 +24,7 @@ pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Native {
     pub planes: Planes,
-    pub filter: String,
+    output: String,
 }
 
 impl Native {
@@ -42,8 +42,8 @@ impl Native {
         let [x, y] = planes.origin.map(|c| (256. * c) as u32);
         // Pin the *output* colorimetry only. swscale passes matching
         // frames through, including 10-bit and interleaved formats.
-        let filter = format!("scale=iw:ih:out_color_matrix={matrix}:out_range={range}:out_h_chr_pos={x}:out_v_chr_pos={y},format={fmt},showinfo=checksum=0");
-        Some(Self { planes, filter })
+        let output = format!("out_color_matrix={matrix}:out_range={range}:out_h_chr_pos={x}:out_v_chr_pos={y},format={fmt}");
+        Some(Self { planes, output })
     }
 }
 
@@ -220,21 +220,26 @@ impl Layout {
         format!("scale=w='if({too_large},{width},iw)':h='if({too_large},{height},ih)'")
     }
 
+    fn rgba_filter(self) -> String {
+        // Explicit conversion keeps FFmpeg from moving format=rgba ahead
+        // of autorotation, which would shift subsampled chroma at edges.
+        format!(
+            "scale=iw:ih:flags={CHROMA_FILTER},format=rgba,{}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba",
+            self.scale()
+        )
+    }
+
     pub fn filter(self, native: Option<&Native>) -> String {
-        let scale = self.scale();
-        match native {
-            Some(native)=>native.filter.replacen("scale=iw:ih",&scale,1),
-            None=>format!("format=rgba,{scale}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba,showinfo=checksum=0")
-        }
+        let output = match native {
+            Some(native) => format!("{}:{}", self.scale(), native.output),
+            None => self.rgba_filter(),
+        };
+        format!("{output},showinfo=checksum=0")
     }
 }
 
 pub fn poster_filter(side: u32) -> String {
-    let layout = Layout::new(Planes::default(), side, UVec2::ZERO, MAX_FRAME_BYTES);
-    format!(
-        "format=rgba,{}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba",
-        layout.scale()
-    )
+    Layout::new(Planes::default(), side, UVec2::ZERO, MAX_FRAME_BYTES).rgba_filter()
 }
 
 #[derive(Debug)]
@@ -409,12 +414,10 @@ mod tests {
     #[test]
     fn pinned_stream_ignores_midstream_color_and_pixel_format_changes() {
         let native = Native::new("yuv420p", "left", "tv", "smpte170m").unwrap();
-        assert!(native
-            .filter
-            .contains("out_color_matrix=bt601:out_range=tv"));
-        assert!(native
-            .filter
-            .ends_with(",format=yuv420p,showinfo=checksum=0"));
+        let filter =
+            Layout::new(native.planes, 1024, UVec2::ONE, MAX_FRAME_BYTES).filter(Some(&native));
+        assert!(filter.contains("out_color_matrix=bt601:out_range=tv"));
+        assert!(filter.ends_with(",format=yuv420p,showinfo=checksum=0"));
         let (tx, rx) = bounded(2);
         let log = concat!(
             "[Parsed_showinfo_1 @ 0x12] n: 0 pts: 0 fmt:yuv420p s:64x48 i:P\n",
