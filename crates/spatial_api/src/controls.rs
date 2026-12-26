@@ -1334,6 +1334,15 @@ pub struct ControlPanel {
         deserialize_with = "deserialize_lenient_theme"
     )]
     pub theme: Option<ThemeSpec>,
+    /// Values the server keeps for controls it has no use for now, and so
+    /// leaves out of `widgets`: how to treat items without a position while
+    /// every item has one. A session opened later has to start from them too.
+    #[serde(
+        default,
+        skip_serializing_if = "ControlValues::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub withheld: ControlValues,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub widgets: Vec<ControlWidget>,
 }
@@ -1374,11 +1383,16 @@ impl ControlPanel {
 
     /// The server's own values for every control that has one, used to seed
     /// the viewer's value map when a panel first arrives.
+    /// Every value the server holds: those shown, and those of the controls it
+    /// leaves out for now.
     pub fn values(&self) -> ControlValues {
-        self.walk()
-            .into_iter()
-            .filter_map(|(widget, _)| widget.value().map(|value| (widget.id().to_owned(), value)))
-            .collect()
+        let mut values = self.withheld.clone();
+        values.extend(
+            self.walk().into_iter().filter_map(|(widget, _)| {
+                widget.value().map(|value| (widget.id().to_owned(), value))
+            }),
+        );
+        values
     }
 
     pub fn find(&self, control_id: &str) -> Option<&ControlWidget> {

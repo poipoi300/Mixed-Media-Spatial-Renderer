@@ -501,7 +501,7 @@ impl ControlPanelState {
     pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
         self.committed = panel.values();
         for (control_id, value) in std::mem::take(&mut self.pending_initial_values) {
-            if panel.find(&control_id).is_some() {
+            if panel.find(&control_id).is_some() || panel.withheld.contains_key(&control_id) {
                 self.committed.insert(control_id, value);
             } else {
                 self.pending_initial_values.insert(control_id, value);
@@ -3391,6 +3391,26 @@ mod tests {
             vec!["typo::seed".to_owned()],
             "a plugin the server does not show cannot be waited for"
         );
+    #[test]
+    fn a_value_outlives_the_time_its_control_is_not_offered() {
+        let id = "__unmapped".to_owned();
+        let hide = ControlValue::Text("hide".to_owned());
+        let mut state = ControlPanelState::new(ControlValues::from([(id.clone(), hide.clone())]));
+        let withholding = || ControlPanel {
+            withheld: ControlValues::from([(id.clone(), hide.clone())]),
+            ..sample_panel(1)
+        };
+        for load in ["the first", "a reload", "a new session"] {
+            state.apply_panel(withholding(), 10, 10);
+            assert!(state.take_unknown_initial_controls().is_empty(), "{load}");
+            assert_eq!(state.submitted_values().get(&id), Some(&hide), "{load}");
+            if load == "a reload" {
+                state = ControlPanelState::new(state.submitted_values());
+            }
+        }
+        assert_eq!(state.panel().values().get(&id), Some(&hide));
+    }
+
         assert_eq!(state.submitted_values()["shapes::seed"], text("mine"));
         assert!(!state.submitted_values().contains_key("typo::seed"));
 
@@ -5750,6 +5770,7 @@ mod tests {
                 persist: Default::default(),
             }],
         };
+            withheld: ControlValues::new(),
         state.apply_panel(panel, 1200, 1200);
         state.pill_expanded = true;
         state.toggle_dropdown("x");
@@ -5861,6 +5882,7 @@ mod tests {
         let mut buttons = world.query::<(Entity, &ControlWidgetButton)>();
         let rects: Vec<(String, Rect)> = buttons
             .iter(world)
+            withheld: ControlValues::new(),
             .filter(|(_, b)| b.action == ControlAction::ToggleDropdown)
             .map(|(entity, b)| (b.control_id.clone(), outer_rect(world, entity)))
             .collect();
@@ -5972,6 +5994,7 @@ mod tests {
             detail: detail.map(str::to_owned),
         }
     }
+            withheld: ControlValues::new(),
 
     #[test]
     fn dropdown_rows_drop_the_cut_description_for_a_tooltip_marker() {

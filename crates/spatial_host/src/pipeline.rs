@@ -11189,6 +11189,14 @@ supports_unproject = true
             .insert(composer::LAYOUT.into(), ControlValue::Text(GRID.into()));
         let grid_scene = pipeline.scene().unwrap();
         assert!(grid_scene.panel.typed.find(UNMAPPED).is_none());
+        // What was chosen before goes along, so no later session loses it.
+        assert!(grid_scene.panel.typed.withheld.is_empty());
+        let hide = ControlValue::Text("hide".into());
+        pipeline.values.insert(UNMAPPED.into(), hide.clone());
+        let kept = pipeline.scene().unwrap().panel;
+        assert_eq!(kept.typed.values().get(UNMAPPED), Some(&hide));
+        assert_eq!(kept.wire()["withheld"][UNMAPPED], json!("hide"));
+        pipeline.values.remove(UNMAPPED);
         assert_eq!(
             grid_scene.view_key.view_values.get(UNMAPPED),
             Some(&ControlValue::Text("dock".into()))
