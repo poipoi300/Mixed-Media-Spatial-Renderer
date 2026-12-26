@@ -260,8 +260,14 @@ impl LookAngles {
                 roll: 0.0,
             };
         }
-        let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
-        Self { yaw, pitch, roll }
+        // Close to straight up or down single precision loses degrees of yaw
+        // and roll.
+        let (yaw, pitch, roll) = rotation.as_dquat().normalize().to_euler(EulerRot::YXZ);
+        Self {
+            yaw: yaw as f32,
+            pitch: pitch as f32,
+            roll: roll as f32,
+        }
     }
 
     pub(crate) fn rotation(self) -> Quat {
@@ -331,7 +337,7 @@ mod tests {
     fn angles_give_back_the_rotation_they_came_from() {
         for rotation in rotations() {
             let back = LookAngles::of(rotation).rotation();
-            assert!(angle_between(rotation, back) < 2e-3, "{rotation:?}");
+            assert!(angle_between(rotation, back) < 2e-5, "{rotation:?}");
         }
     }
 

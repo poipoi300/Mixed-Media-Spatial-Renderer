@@ -5,6 +5,8 @@
 //! argument errors identical whether or not a render backend or the API is
 //! reachable.
 
+use std::f32::consts::FRAC_PI_2;
+
 use anyhow::{bail, Context, Result};
 use bevy::math::Quat;
 #[cfg(test)]
@@ -18,7 +20,7 @@ use spatial_viewer_ui::{
     MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
-use crate::camera_look::LookAngles;
+use crate::camera_look::{LookAngles, MAX_CAMERA_PITCH};
 use crate::catalog_load::CameraPin;
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
 
@@ -514,7 +516,8 @@ pub(crate) fn camera_argument(position: [f32; 3], rotation: Quat) -> String {
     let [x, y, z] = position;
     let LookAngles { yaw, pitch, roll } = LookAngles::of(rotation);
     let (yaw, pitch) = (yaw.to_degrees(), pitch.to_degrees());
-    if roll == 0.0 {
+    // Without a roll, `--camera` stops at the pitch limit.
+    if roll == 0.0 && pitch.abs() <= MAX_CAMERA_PITCH.to_degrees() {
         format!("{x},{y},{z},{yaw},{pitch}")
     } else {
         format!("{x},{y},{z},{yaw},{pitch},{}", roll.to_degrees())
@@ -522,7 +525,8 @@ pub(crate) fn camera_argument(position: [f32; 3], rotation: Quat) -> String {
 }
 
 /// `X,Y,Z,YAW,PITCH[,ROLL]`: a position relative to the layout origin and
-/// look angles in degrees.
+/// look angles in degrees. Without a roll, the pitch stops where a level
+/// camera's look-drag does.
 fn parse_camera(raw: &str) -> Result<CameraPin> {
     let usage = "--camera takes X,Y,Z,YAW,PITCH[,ROLL]: a position and angles in degrees";
     let values = raw
@@ -530,9 +534,10 @@ fn parse_camera(raw: &str) -> Result<CameraPin> {
         .map(|part| part.trim().parse::<f32>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!("{usage}: {error} in '{raw}'"))?;
-    let (x, y, z, yaw, pitch, roll) = match values[..] {
-        [x, y, z, yaw, pitch] => (x, y, z, yaw, pitch, 0.0),
-        [x, y, z, yaw, pitch, roll] => (x, y, z, yaw, pitch, roll),
+    let (x, y, z, yaw, pitch, roll, limit) = match values[..] {
+        [x, y, z, yaw, pitch] => (x, y, z, yaw, pitch, 0.0, MAX_CAMERA_PITCH),
+        // Past straight up the view would be upside down.
+        [x, y, z, yaw, pitch, roll] => (x, y, z, yaw, pitch, roll, FRAC_PI_2),
         _ => bail!("{usage}; got {} values in '{raw}'", values.len()),
     };
     if !values.iter().all(|value| value.is_finite()) {
@@ -540,8 +545,7 @@ fn parse_camera(raw: &str) -> Result<CameraPin> {
     }
     let angles = LookAngles {
         yaw: yaw.to_radians(),
-        // Past straight up the view would be upside down.
-        pitch: pitch.clamp(-90.0, 90.0).to_radians(),
+        pitch: pitch.to_radians().clamp(-limit, limit),
         roll: roll.to_radians(),
     };
     Ok(CameraPin {
@@ -732,23 +736,36 @@ mod tests {
             assert!(parse(&["--camera", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--camera"]).is_err());
-        let past_up = parse_camera("0,0,0,0,120").unwrap();
-        assert!((past_up.rotation * Vec3::NEG_Z).distance(Vec3::Y) < 1e-5);
+        for (degrees, radians) in [(90.0, MAX_CAMERA_PITCH), (-84.8, -MAX_CAMERA_PITCH)] {
+            let pin = parse_camera(&format!("0,0,0,0,{degrees}")).unwrap();
+            assert!((LookAngles::of(pin.rotation).pitch - radians).abs() < 1e-5);
+        }
+        let straight_up = parse_camera("0,0,0,0,120,0").unwrap();
+        assert!((straight_up.rotation * Vec3::NEG_Z).distance(Vec3::Y) < 1e-5);
     }
 
     #[test]
     fn a_logged_pose_is_a_camera_argument_for_the_same_pose() {
-        for (position, yaw, pitch, roll) in [
-            ([21.184984, -9.533243, 0.1], 1.2, -0.4, 0.0),
-            ([0.0, 1.0, 2.0], -3.0, 1.48, 0.0),
-            ([0.0, 1.0, 2.0], -3.0, 1.55, -2.0),
+        let position = [21.184984, -9.533243, 0.1];
+        let angles = |yaw, pitch, roll| LookAngles { yaw, pitch, roll }.rotation();
+        for (rotation, values) in [
+            (angles(1.2, -0.4, 0.0), 5),
+            (angles(-3.0, 1.47, 0.0), 5),
+            // Past the limit of a pose without roll.
+            (angles(-3.0, 1.52, 0.0), 6),
+            (angles(0.4, -FRAC_PI_2, 0.0), 6),
+            (angles(-3.0, 1.55, -2.0), 6),
+            (
+                Quat::from_xyzw(0.18574499, -0.682276, 0.6822756, 0.18573748).normalize(),
+                6,
+            ),
         ] {
-            let rotation = LookAngles { yaw, pitch, roll }.rotation();
             let argument = camera_argument(position, rotation);
-            assert_eq!(argument.split(',').count(), if roll == 0.0 { 5 } else { 6 });
+            assert_eq!(argument.split(',').count(), values, "{argument}");
             let pin = parse_camera(&argument).unwrap();
             assert_eq!(pin.position, position);
-            assert!(crate::camera_look::angle_between(pin.rotation, rotation) < 1e-3);
+            let off = crate::camera_look::angle_between(pin.rotation, rotation);
+            assert!(off < 2e-5, "{argument} is off by {off}");
         }
     }
 

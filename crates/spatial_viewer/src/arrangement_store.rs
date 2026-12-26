@@ -1565,6 +1565,21 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_camera_reads_back_to_the_same_view_near_the_poles() {
+        for rotation in [
+            Quat::from_xyzw(0.18574499, -0.682276, 0.6822756, 0.18573748).normalize(),
+            Quat::from_rotation_y(0.4) * Quat::from_rotation_x(1.57) * Quat::from_rotation_z(2.0),
+            Quat::from_rotation_y(0.4) * Quat::from_rotation_x(1e-4 - std::f32::consts::FRAC_PI_2),
+        ] {
+            let saved = SavedCamera::new(Vec3::ZERO, rotation, 1.0);
+            let text = serde_json::to_string(&saved).expect("encodes");
+            let read: SavedCamera = serde_json::from_str(&text).expect("decodes");
+            let off = crate::camera_look::angle_between(read.rotation(), rotation);
+            assert!(off < 2e-5, "{text} is off by {off}");
+        }
+    }
+
+    #[test]
     fn view_keys_ignore_root_order() {
         let values = ControlValues::new();
         assert_eq!(
