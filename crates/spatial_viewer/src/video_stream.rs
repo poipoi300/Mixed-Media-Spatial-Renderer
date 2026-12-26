@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
 use bevy::prelude::*;
 use crossbeam_channel::TryRecvError;
@@ -87,8 +84,8 @@ struct FrameStream {
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
     next_frame_index: u64,
-    /// At most two frames: a deferred upload and the first frame not yet due.
-    pending: VecDeque<(u64, Frame)>,
+    /// The first decoded frame not yet due.
+    pending: Option<(u64, Frame)>,
     end: Option<StreamEnd>,
 }
 
@@ -98,7 +95,7 @@ impl FrameStream {
             decoder: records,
             start_frame_index,
             next_frame_index: start_frame_index,
-            pending: VecDeque::new(),
+            pending: None,
             end: None,
         }
     }
@@ -114,7 +111,7 @@ impl FrameStream {
     /// The earliest frame this stream can still show.
     fn earliest_frame_index(&self) -> u64 {
         self.pending
-            .front()
+            .as_ref()
             .map_or(self.next_frame_index, |(index, _)| *index)
     }
 
@@ -122,7 +119,7 @@ impl FrameStream {
     /// the first one past it. Returns whether the stream's end was read.
     fn read_to(&mut self, target: u64, due: &mut Option<(u64, Frame)>) -> bool {
         loop {
-            let frame = match self.pending.pop_front() {
+            let frame = match self.pending.take() {
                 Some(frame) => frame,
                 None if self.end.is_some() => return false,
                 None => match self.decoder.records.try_recv() {
@@ -145,7 +142,7 @@ impl FrameStream {
                 },
             };
             if frame.0 > target {
-                self.pending.push_front(frame);
+                self.pending = Some(frame);
                 return false;
             }
             *due = Some(frame);
@@ -228,6 +225,21 @@ impl VideoPlaybackState {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_test_frame(&mut self, image_id: usize) {
+        self.activate(image_id, "unreadable.mp4", 1024);
+        let active = self.active.get_mut(&image_id).unwrap();
+        active.timing = Some(VideoTiming::new(Some(60.), 60.));
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.send(StreamItem::Record(Frame::rgba(
+            UVec2::splat(1024),
+            vec![255; 4 * 1024 * 1024],
+        )))
+        .unwrap();
+        tx.send(StreamItem::End(StreamEnd::Finished)).unwrap();
+        active.stream = Some(FrameStream::new(FfmpegStream::for_test(rx), 0));
+    }
+
     pub fn deactivate(&mut self, image_id: usize) {
         // Dropping the stream's receiver stops its ffmpeg process.
         self.active.remove(&image_id);
@@ -285,7 +297,6 @@ impl VideoPlaybackState {
         position: PlaybackPosition,
         probe: &MediaProbe,
         subtitles: Option<SubtitleBurn>,
-        admit: impl FnOnce(usize) -> bool,
     ) -> Option<Frame> {
         let max_fps = self.max_fps;
         let active = self.active.get_mut(&image_id)?;
@@ -310,7 +321,7 @@ impl VideoPlaybackState {
                 .is_some_and(|v| v.opaque);
             active.start_stream(image_id, timing, target, native);
         }
-        let image = active.read_stream_to(image_id, target, admit);
+        let image = active.read_stream_to(image_id, target);
         if active.broken
             || active
                 .stream
@@ -436,30 +447,18 @@ impl ActiveVideoPlayback {
     /// Advances the stream to `target` and returns the frame to show, if it
     /// changed. A stream that lands just past the target (the clock eased
     /// back) still shows its first frame rather than nothing.
-    fn read_stream_to(
-        &mut self,
-        image_id: usize,
-        target: u64,
-        admit: impl FnOnce(usize) -> bool,
-    ) -> Option<Frame> {
+    fn read_stream_to(&mut self, image_id: usize, target: u64) -> Option<Frame> {
         let stream = self.stream.as_mut()?;
         let mut due = None;
         let ended = stream.read_to(target, &mut due);
         if due.is_none() && self.applied_frame_index.is_none() {
-            due = stream.pending.pop_front();
+            due = stream.pending.take();
         }
         if ended {
             self.learn_from_stream_end(image_id);
         }
         let (frame_index, frame) = due?;
         if self.applied_frame_index == Some(frame_index) {
-            return None;
-        }
-        if !admit(frame.upload_bytes()) {
-            self.stream
-                .as_mut()?
-                .pending
-                .push_front((frame_index, frame));
             return None;
         }
         self.applied_frame_index = Some(frame_index);
@@ -568,7 +567,7 @@ mod tests {
 
     /// The frame lookup for a video whose timing is already settled.
     fn take(state: &mut VideoPlaybackState, position: PlaybackPosition) -> Option<Frame> {
-        state.take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None, |_| true)
+        state.take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None)
     }
 
     /// Gives the video a stream fed by the returned sender instead of
@@ -647,26 +646,6 @@ mod tests {
         active.choose_subtitles(Some(subtitles));
         assert_eq!(active.subtitles, Some(subtitles));
         assert!(active.stream.is_none() && active.applied_frame_index.is_none());
-    }
-
-    #[test]
-    fn deferred_upload_preserves_the_last_frame_and_clock() {
-        let mut state = state_with_probed_video(24.0);
-        let sender = attach_stream(&mut state, 0);
-        send_frames(&sender, 2);
-        sender.send(StreamItem::End(StreamEnd::Finished)).unwrap();
-        for t in [0., 1. / 24.] {
-            let position = at(t, false);
-            assert!(state
-                .take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None, |bytes| {
-                    assert_eq!(bytes, 8);
-                    false
-                })
-                .is_none());
-            assert!(!state.shows_frame_at(VIDEO, t));
-            assert!(take(&mut state, position).is_some());
-            assert!(state.shows_frame_at(VIDEO, t));
-        }
     }
 
     #[test]
@@ -794,7 +773,7 @@ mod tests {
                 .send(StreamItem::End(StreamEnd::Finished))
                 .expect("stream listening");
             let active = state.active.get_mut(&VIDEO).expect("registered");
-            active.read_stream_to(VIDEO, start, |_| true);
+            active.read_stream_to(VIDEO, start);
             assert_eq!(active.last_frame_index, Some(expected_last));
             assert!(!active.broken);
         }

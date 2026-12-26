@@ -1191,13 +1191,6 @@ pub(crate) fn remember_positions_on_exit(
     }
 }
 
-#[derive(SystemParam)]
-pub(crate) struct PlaybackUploads<'w, 's> {
-    frames: ResMut<'w, VideoFrameUploads>,
-    budget: Option<Res<'w, crate::image_loading::FrameUploadBudget>>,
-    next: Local<'s, usize>,
-}
-
 /// Writes each playing video's frame for its clock into its billboard's
 /// [`VideoFrameTexture`] (see [`crate::video_texture`]). The material is
 /// pointed at a new texture, along with the first frame written into it,
@@ -1212,7 +1205,7 @@ pub(crate) fn apply_video_playback_frame(
     mut billboard_query: Query<(Entity, &mut MediaBillboard, Option<&mut VideoFrameTexture>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut uploads: PlaybackUploads,
+    mut frame_uploads: ResMut<VideoFrameUploads>,
     mut loading: Option<ResMut<ImageLoadingState>>,
     mut tiers: ResMut<BillboardTierStore>,
     mut held_size: Local<Option<(usize, UVec2)>>,
@@ -1224,25 +1217,8 @@ pub(crate) fn apply_video_playback_frame(
     if controls.clocks.is_empty() {
         return;
     }
-    // Playback has its own paced allowance so a large poster cannot stall
-    // audio sync. Start at the first deferred stream next time and admit one
-    // oversized frame when necessary, just as the Hero loader does.
-    let limit = uploads.budget.as_deref().map_or(
-        crate::image_loading::BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
-        |b| b.limit_bytes(),
-    );
-    let mut uploaded = 0usize;
-    let mut deferred = None;
-    let mut active: Vec<_> = billboard_query
-        .iter()
-        .filter(|(_, billboard, _)| controls.clocks.contains_key(&billboard.image_id))
-        .map(|(entity, billboard, _)| (billboard.image_id, entity))
-        .collect();
-    active.sort_unstable_by_key(|(id, _)| id.wrapping_sub(*uploads.next));
-    for (image_id, entity) in active {
-        let Ok((_, mut billboard, frame_texture)) = billboard_query.get_mut(entity) else {
-            continue;
-        };
+    for (entity, mut billboard, frame_texture) in &mut billboard_query {
+        let image_id = billboard.image_id;
         if let Some((_, size)) = released.filter(|(released, _)| *released == image_id) {
             billboard.source_size = Some(size);
         }
@@ -1265,14 +1241,6 @@ pub(crate) fn apply_video_playback_frame(
             },
             probe,
             subtitles,
-            |bytes| {
-                if uploaded > 0 && uploaded.saturating_add(bytes) > limit {
-                    deferred.get_or_insert(image_id);
-                    return false;
-                }
-                uploaded += bytes;
-                true
-            },
         ) else {
             continue;
         };
@@ -1334,9 +1302,8 @@ pub(crate) fn apply_video_playback_frame(
                 billboard.source_size = Some(size);
             }
         }
-        uploads.frames.queue(&texture, frame);
+        frame_uploads.queue(&texture, frame);
     }
-    *uploads.next = deferred.unwrap_or_default();
 }
 
 /// Where the ray crosses `transform`'s local XY plane, in local coordinates.
@@ -1538,6 +1505,56 @@ mod tests {
             strip.transform.translation.y - STRIP_HEIGHT * 0.5 * strip.transform.scale.y;
         assert!((strip_bottom + picture_extents.y).abs() < 1e-4);
         assert!(strip.width * strip.transform.scale.x <= 2.0 * picture_extents.x + 1e-4);
+    }
+
+    #[test]
+    fn two_due_frames_over_the_poster_budget_both_reach_the_screen() {
+        use crate::image_loading::{BillboardSurfaceAssets, FrameUploadBudget};
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
+            bevy::tasks::TaskPoolBuilder::new().num_threads(2).build()
+        });
+        let (mut app, first) = app_playing("unreadable.mp4".into(), false, 10.);
+        app.init_resource::<FrameUploadBudget>();
+        let world = app.world_mut();
+        let key = world
+            .get::<MediaBillboard>(first)
+            .unwrap()
+            .settings_key
+            .clone();
+        let other = VIDEO + 1;
+        world
+            .resource_mut::<VideoControlsState>()
+            .start_clock(other, &key, Some(10.), 0.);
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let second = world
+            .spawn(MediaBillboard {
+                image_id: other,
+                point_key: None,
+                primary_rev: 0,
+                settings_key: key.clone(),
+                path: key,
+                is_video: true,
+                duration_seconds: Some(10.),
+                source_size: None,
+                texture_side: 1024,
+                surface_assets: BillboardSurfaceAssets {
+                    entity: None,
+                    material_handle: Some(material),
+                    texture_handle: None,
+                },
+            })
+            .id();
+        for id in [VIDEO, other] {
+            world
+                .resource_mut::<VideoPlaybackState>()
+                .queue_test_frame(id);
+        }
+        app.update();
+        for id in [first, second] {
+            assert!(app.world().get::<VideoFrameTexture>(id).is_some());
+        }
     }
 
     #[test]
