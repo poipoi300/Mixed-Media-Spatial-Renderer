@@ -31,9 +31,7 @@ use crate::hud_style::{
     floating_drop_shadow, Chassis, FontSettings, HudFonts, HudKey, HudKeyLabel, HudKeyPip,
     HudSegmented, HudTheme, HudToggle, TextRole,
 };
-use crate::kit::{
-    fixed_choice, segment_node, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize,
-};
+use crate::kit::{segment_node, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize};
 use crate::menu_style::{MenuInk, MenuText};
 use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
@@ -1893,9 +1891,11 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
         KeySize::Row,
         Node {
             display: Display::None,
+            // As wide as its row allows, whatever the value: the value is cut
+            // to the key.
+            flex_grow: 1.0,
             min_width: Val::Px(180.0),
             max_width: Val::Px(360.0),
-            flex_shrink: 0.0,
             ..default()
         },
         (keys.open, (keys.part)(FieldPart::Combo)),
@@ -1908,12 +1908,16 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
                 min_width: Val::Px(0.0),
                 min_height: Val::Px(KeySize::Row.height()),
                 align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
                 ..default()
             },
             (keys.part)(FieldPart::Fixed),
         ))
-        .with_child(fixed_choice(keys.choice_text));
+        // Nothing to press here, so a long value takes a second line.
+        .with_child((
+            Text::default(),
+            MenuText::body(MenuInk::PRIMARY),
+            keys.choice_text,
+        ));
 }
 
 /// Whether a menu key takes presses, and whether it shows as selected.

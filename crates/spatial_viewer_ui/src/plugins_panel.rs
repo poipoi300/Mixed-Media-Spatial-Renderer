@@ -2466,11 +2466,14 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                 },
                 ViewerUiText::PluginFieldLabel(field_index),
             ));
+            // What the label leaves, however wide the value in it is.
             row.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_width: Val::Px(180.0),
+                justify_content: JustifyContent::FlexEnd,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
-                min_width: Val::Px(0.0),
-                flex_shrink: 1.0,
                 ..default()
             })
             .with_children(|controls| {

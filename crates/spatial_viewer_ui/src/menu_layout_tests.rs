@@ -1180,7 +1180,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
 }
 
 #[test]
-fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
+fn long_text_in_source_and_plugin_fields_stays_clipped_inside_the_panel() {
     use crate::choice_control::FieldPart;
 
     let size = UVec2::new(960, 540);
@@ -1193,6 +1193,7 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
             if matches!(
                 panel,
                 ViewerUiPanel::SourceFieldPart(0, FieldPart::Well)
+                    | ViewerUiPanel::SourceFieldPart(1, FieldPart::Combo)
                     | ViewerUiPanel::PluginFieldPart(0, FieldPart::Well)
             ) {
                 node.display = Display::Flex;
@@ -1201,20 +1202,27 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
         for (mut text, kind) in world.query::<(&mut Text, &ViewerUiText)>().iter_mut(world) {
             if matches!(
                 kind,
-                ViewerUiText::SourceFieldValue(0) | ViewerUiText::PluginFieldValue(0)
+                ViewerUiText::SourceFieldValue(0)
+                    | ViewerUiText::SourceFieldChoice(1)
+                    | ViewerUiText::PluginFieldValue(0)
             ) {
                 text.0 = long_value.to_owned();
             }
         }
     }
 
-    for (name, screen, is_well) in [
+    for (name, screen, is_field) in [
         (
             "sources",
             ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
             (|panel: &ViewerUiPanel| {
                 matches!(panel, ViewerUiPanel::SourceFieldPart(0, FieldPart::Well))
             }) as fn(&ViewerUiPanel) -> bool,
+        ),
+        (
+            "sources, a choice",
+            ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
+            |panel| matches!(panel, ViewerUiPanel::SourceFieldPart(1, FieldPart::Combo)),
         ),
         (
             "plugins",
@@ -1232,22 +1240,103 @@ fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
             .find(|(_, panel)| same_panel(panel, &screen))
             .map(|(entity, _)| entity)
             .expect("screen chassis");
-        let well_entity = world
+        let field_entity = world
             .query::<(Entity, &ViewerUiPanel)>()
             .iter(world)
-            .find(|(_, panel)| is_well(panel))
+            .find(|(_, panel)| is_field(panel))
             .map(|(entity, _)| entity)
-            .expect("field well");
+            .expect("field");
         let panel_rect = rect(world, panel_entity);
-        let well_rect = rect(world, well_entity);
+        let field_rect = rect(world, field_entity);
         assert!(
-            well_rect.width() <= 260.0,
-            "{name}: well expanded with long text to {well_rect:?}"
+            field_rect.width() <= 260.0,
+            "{name}: field expanded with long text to {field_rect:?}"
         );
         assert!(
-            well_rect.max.x <= panel_rect.max.x + 0.5,
-            "{name}: well {well_rect:?} spilled outside panel {panel_rect:?}"
+            field_rect.max.x <= panel_rect.max.x + 0.5,
+            "{name}: field {field_rect:?} spilled outside panel {panel_rect:?}"
         );
+    }
+}
+
+/// Shows `value` in the first choice on the page `screen`, drawn as `part`;
+/// the part, and its text.
+fn show_choice(
+    app: &mut App,
+    screen: PauseScreen,
+    part: crate::choice_control::FieldPart,
+    value: &str,
+) -> (Entity, Entity) {
+    let world = app.world_mut();
+    let page = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .find(|(_, panel)| same_panel(panel, &ViewerUiPanel::PausePage(screen)))
+        .map(|(entity, _)| entity)
+        .expect("the page");
+    let shown = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .filter(|(_, panel)| match panel {
+            ViewerUiPanel::PluginFieldPart(0, kind) | ViewerUiPanel::SourceTypePart(kind) => {
+                *kind == part
+            }
+            _ => false,
+        })
+        .map(|(entity, _)| entity)
+        .find(|entity| inside(world, *entity, page))
+        .expect("the choice");
+    world.get_mut::<Node>(shown).expect("laid out").display = Display::Flex;
+    let text = world
+        .query_filtered::<Entity, (With<Text>, With<ViewerUiText>)>()
+        .iter(world)
+        .find(|text| inside(world, *text, shown))
+        .expect("its value");
+    world.get_mut::<Text>(text).expect("its value").0 = value.to_owned();
+    show(app, ViewerUiPanel::PausePage(screen));
+    (shown, text)
+}
+
+/// A choice with a single option is plain text, which a page never squeezes
+/// out: it shows whole, on more lines when it is long.
+#[test]
+fn the_only_option_of_a_choice_shows_whole() {
+    use crate::choice_control::FieldPart;
+
+    let mut app = layout_app(UVec2::new(960, 600));
+    for screen in [PauseScreen::Plugins, PauseScreen::CatalogOptions] {
+        for (value, least) in [
+            ("Folder", 30.0),
+            ("Web gallery with paginated search results", 150.0),
+        ] {
+            let (part, text) = show_choice(&mut app, screen, FieldPart::Fixed, value);
+            let world = app.world();
+            assert_eq!(world.get::<Text>(text).expect("its value").0, value);
+            let (shown, room) = (rect(world, text), rect(world, part));
+            assert!(
+                shown.width() >= least
+                    && shown.min.x >= room.min.x - 0.5
+                    && shown.max.x <= room.max.x + 0.5,
+                "{screen:?}: {value} at {shown:?} in {room:?}"
+            );
+        }
+    }
+}
+
+/// A dropdown key is as wide as its row allows, whatever it showed before.
+#[test]
+fn a_dropdown_key_keeps_its_width_whatever_its_value() {
+    use crate::choice_control::FieldPart;
+
+    let mut app = layout_app(UVec2::new(960, 600));
+    for screen in [PauseScreen::Plugins, PauseScreen::CatalogOptions] {
+        let long = "Hardware encoder on the second graphics card";
+        let widths = [long, "On", long].map(|value| {
+            let (key, _) = show_choice(&mut app, screen, FieldPart::Combo, value);
+            rect(app.world(), key).width()
+        });
+        assert!(widths[0] >= 180.0, "{screen:?}: {widths:?}");
+        assert_eq!(widths, [widths[0]; 3], "{screen:?}");
     }
 }
 

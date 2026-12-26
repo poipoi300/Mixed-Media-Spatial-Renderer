@@ -883,7 +883,7 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
 }
 
 /// Narrowest a field of the source form gets, beside its label.
-const FIELD_MIN_WIDTH: f32 = 160.0;
+const FIELD_MIN_WIDTH: f32 = 180.0;
 
 fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
     parent
