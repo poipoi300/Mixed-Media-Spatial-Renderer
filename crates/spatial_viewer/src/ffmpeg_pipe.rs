@@ -493,6 +493,8 @@ fn pump_records<T>(
             return;
         }
     }
+    // Release any frame metadata receiver before joining the stderr producer.
+    drop(into_record);
     let end = stream_end(owner, stderr_reader);
     let _ = sender.send(StreamItem::End(end));
 }

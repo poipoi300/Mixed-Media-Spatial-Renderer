@@ -14,7 +14,7 @@ default = ["solari", "dlss"]
 solari = ["bevy/bevy_solari"]
 # NVIDIA DLSS Super Resolution & Ray Reconstruction. Requires the NVIDIA DLSS
 # SDK, Vulkan headers, and clang at build time (see ../../DLSS.md).
-dlss = ["solari", "dep:ash", "dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
+dlss = ["solari", "dep:ash", "dep:dlss_wgpu", "dep:uuid"]
 
 [dependencies]
 ab_glyph = "0.2"
@@ -46,7 +46,7 @@ spatial_viewer_ui = { path = "../spatial_viewer_ui" }
 uuid = { version = "1", optional = true }
 # Matches the wgpu Bevy 0.18.1 resolves, so the device handed to
 # RenderCreation::Manual is the same type Bevy expects.
-wgpu = { version = "27", optional = true }
+wgpu = "27"
 # Match Bevy's adapter type even in builds without the DLSS device path.
 wgpu-types = { version = "27", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }

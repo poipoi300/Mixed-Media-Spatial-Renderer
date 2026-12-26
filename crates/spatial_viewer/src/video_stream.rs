@@ -1,21 +1,25 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+};
 
 use bevy::prelude::*;
 use crossbeam_channel::TryRecvError;
 
 use crate::ffmpeg_pipe::{FfmpegStream, StreamEnd, StreamItem};
 use crate::media_decode::{
-    video_decode_side, video_stream_arguments, DecodedImage, MediaLocation, SubtitleBurn,
-    VideoSource, VideoTiming, DEFAULT_MAX_VIDEO_FPS,
+    video_decode_side, video_stream_arguments, MediaLocation, SubtitleBurn, VideoSource,
+    VideoTiming, DEFAULT_MAX_VIDEO_FPS,
 };
 use crate::media_probe::MediaProbe;
+use crate::video_frame::Frame;
 
 /// Frames a stream decodes ahead of the playhead, in seconds of playback.
-/// Each frame is uncompressed RGBA (4 MiB at the 1024 px video side), so this
-/// is kept to what rides out a decoder briefly falling behind.
+/// Bound the number of uncompressed source frames as well as the duration.
+/// One 4K P010 frame already occupies almost 24 MiB.
 const VIDEO_READ_AHEAD_SECONDS: f32 = 0.5;
 const VIDEO_MIN_READ_AHEAD_FRAMES: usize = 2;
-const VIDEO_MAX_READ_AHEAD_FRAMES: usize = 30;
+const VIDEO_MAX_READ_AHEAD_FRAMES: usize = 4;
 /// A playhead this far past the last frame a stream decoded is reached
 /// sooner by restarting ffmpeg at it (one keyframe seek) than by decoding
 /// every frame up to it.
@@ -78,23 +82,23 @@ struct ActiveVideoPlayback {
 /// One running ffmpeg frame stream.
 #[derive(Debug)]
 struct FrameStream {
-    decoder: FfmpegStream<DecodedImage>,
+    decoder: FfmpegStream<Frame>,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
     next_frame_index: u64,
-    /// A frame read off the stream that is not due yet.
-    pending: Option<(u64, DecodedImage)>,
+    /// At most two frames: a deferred upload and the first frame not yet due.
+    pending: VecDeque<(u64, Frame)>,
     end: Option<StreamEnd>,
 }
 
 impl FrameStream {
-    fn new(records: FfmpegStream<DecodedImage>, start_frame_index: u64) -> Self {
+    fn new(records: FfmpegStream<Frame>, start_frame_index: u64) -> Self {
         Self {
             decoder: records,
             start_frame_index,
             next_frame_index: start_frame_index,
-            pending: None,
+            pending: VecDeque::new(),
             end: None,
         }
     }
@@ -110,19 +114,17 @@ impl FrameStream {
     /// The earliest frame this stream can still show.
     fn earliest_frame_index(&self) -> u64 {
         self.pending
-            .as_ref()
+            .front()
             .map_or(self.next_frame_index, |(index, _)| *index)
     }
 
     /// Reads frames up to `target`, keeping the latest one due and holding
     /// the first one past it. Returns whether the stream's end was read.
-    fn read_to(&mut self, target: u64, due: &mut Option<(u64, DecodedImage)>) -> bool {
-        if self.end.is_some() {
-            return false;
-        }
+    fn read_to(&mut self, target: u64, due: &mut Option<(u64, Frame)>) -> bool {
         loop {
-            let frame = match self.pending.take() {
+            let frame = match self.pending.pop_front() {
                 Some(frame) => frame,
+                None if self.end.is_some() => return false,
                 None => match self.decoder.records.try_recv() {
                     Ok(StreamItem::Record(rgba)) => {
                         let index = self.next_frame_index;
@@ -143,7 +145,7 @@ impl FrameStream {
                 },
             };
             if frame.0 > target {
-                self.pending = Some(frame);
+                self.pending.push_front(frame);
                 return false;
             }
             *due = Some(frame);
@@ -283,7 +285,8 @@ impl VideoPlaybackState {
         position: PlaybackPosition,
         probe: &MediaProbe,
         subtitles: Option<SubtitleBurn>,
-    ) -> Option<DecodedImage> {
+        admit: impl FnOnce(usize) -> bool,
+    ) -> Option<Frame> {
         let max_fps = self.max_fps;
         let active = self.active.get_mut(&image_id)?;
         let timing = active.resolve_timing(probe, max_fps)?;
@@ -301,9 +304,13 @@ impl VideoPlaybackState {
             return None;
         }
         if active.stream_must_restart(timing, target, position.advancing) {
-            active.start_stream(image_id, timing, target);
+            let native = probe
+                .info()
+                .and_then(|i| i.video.as_ref())
+                .is_some_and(|v| v.opaque);
+            active.start_stream(image_id, timing, target, native);
         }
-        let image = active.read_stream_to(image_id, target);
+        let image = active.read_stream_to(image_id, target, admit);
         if active.broken
             || active
                 .stream
@@ -388,7 +395,13 @@ impl ActiveVideoPlayback {
         }
     }
 
-    fn start_stream(&mut self, image_id: usize, timing: VideoTiming, start_frame_index: u64) {
+    fn start_stream(
+        &mut self,
+        image_id: usize,
+        timing: VideoTiming,
+        start_frame_index: u64,
+        native: bool,
+    ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
         let read_ahead_frames = ((timing.fps() * VIDEO_READ_AHEAD_SECONDS).ceil() as usize)
@@ -406,6 +419,7 @@ impl ActiveVideoPlayback {
                 },
                 timing,
                 start_frame_index,
+                native,
             ),
             side,
             read_ahead_frames,
@@ -422,22 +436,34 @@ impl ActiveVideoPlayback {
     /// Advances the stream to `target` and returns the frame to show, if it
     /// changed. A stream that lands just past the target (the clock eased
     /// back) still shows its first frame rather than nothing.
-    fn read_stream_to(&mut self, image_id: usize, target: u64) -> Option<DecodedImage> {
+    fn read_stream_to(
+        &mut self,
+        image_id: usize,
+        target: u64,
+        admit: impl FnOnce(usize) -> bool,
+    ) -> Option<Frame> {
         let stream = self.stream.as_mut()?;
         let mut due = None;
         let ended = stream.read_to(target, &mut due);
         if due.is_none() && self.applied_frame_index.is_none() {
-            due = stream.pending.take();
+            due = stream.pending.pop_front();
         }
         if ended {
             self.learn_from_stream_end(image_id);
         }
-        let (frame_index, rgba) = due?;
+        let (frame_index, frame) = due?;
         if self.applied_frame_index == Some(frame_index) {
             return None;
         }
+        if !admit(frame.bytes.len().next_multiple_of(4)) {
+            self.stream
+                .as_mut()?
+                .pending
+                .push_front((frame_index, frame));
+            return None;
+        }
         self.applied_frame_index = Some(frame_index);
-        Some(rgba)
+        Some(frame)
     }
 
     /// Records what a finished stream says about the file: where its frames
@@ -541,8 +567,8 @@ mod tests {
     }
 
     /// The frame lookup for a video whose timing is already settled.
-    fn take(state: &mut VideoPlaybackState, position: PlaybackPosition) -> Option<DecodedImage> {
-        state.take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None)
+    fn take(state: &mut VideoPlaybackState, position: PlaybackPosition) -> Option<Frame> {
+        state.take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None, |_| true)
     }
 
     /// Gives the video a stream fed by the returned sender instead of
@@ -550,7 +576,7 @@ mod tests {
     fn attach_stream(
         state: &mut VideoPlaybackState,
         start_frame_index: u64,
-    ) -> Sender<StreamItem<DecodedImage>> {
+    ) -> Sender<StreamItem<Frame>> {
         let (sender, records) = bounded(16);
         state.active.get_mut(&VIDEO).expect("registered").stream = Some(FrameStream::new(
             FfmpegStream::for_test(records),
@@ -559,10 +585,10 @@ mod tests {
         sender
     }
 
-    fn send_frames(sender: &Sender<StreamItem<DecodedImage>>, count: usize) {
+    fn send_frames(sender: &Sender<StreamItem<Frame>>, count: usize) {
         for _ in 0..count {
             sender
-                .send(StreamItem::Record(DecodedImage::full(1, vec![0; 4])))
+                .send(StreamItem::Record(Frame::rgba(UVec2::ONE, vec![0; 4])))
                 .expect("stream listening");
         }
     }
@@ -621,6 +647,26 @@ mod tests {
         active.choose_subtitles(Some(subtitles));
         assert_eq!(active.subtitles, Some(subtitles));
         assert!(active.stream.is_none() && active.applied_frame_index.is_none());
+    }
+
+    #[test]
+    fn deferred_upload_preserves_the_last_frame_and_clock() {
+        let mut state = state_with_probed_video(24.0);
+        let sender = attach_stream(&mut state, 0);
+        send_frames(&sender, 2);
+        sender.send(StreamItem::End(StreamEnd::Finished)).unwrap();
+        for t in [0., 1. / 24.] {
+            let position = at(t, false);
+            assert!(state
+                .take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None, |bytes| {
+                    assert_eq!(bytes, 4);
+                    false
+                })
+                .is_none());
+            assert!(!state.shows_frame_at(VIDEO, t));
+            assert!(take(&mut state, position).is_some());
+            assert!(state.shows_frame_at(VIDEO, t));
+        }
     }
 
     #[test]
@@ -748,7 +794,7 @@ mod tests {
                 .send(StreamItem::End(StreamEnd::Finished))
                 .expect("stream listening");
             let active = state.active.get_mut(&VIDEO).expect("registered");
-            active.read_stream_to(VIDEO, start);
+            active.read_stream_to(VIDEO, start, |_| true);
             assert_eq!(active.last_frame_index, Some(expected_last));
             assert!(!active.broken);
         }

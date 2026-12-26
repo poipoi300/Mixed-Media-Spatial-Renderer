@@ -129,7 +129,9 @@ impl Clip {
         let size = self.size;
         let pixel_aspect = self.pixel_aspect;
         let frames =
-            crate::video_frame::spawn("morph-video".into(), args, SIDE, 1, move |image, pts| {
+            crate::video_frame::spawn("morph-video".into(), args, SIDE, 1, move |frame, pts| {
+                let image =
+                    crate::media_decode::DecodedImage::video(frame.source, frame.bytes, SIDE);
                 let dimensions = image.content.size();
                 let aspect = if image.video_size == Some(size.yx()) && size.x != size.y {
                     pixel_aspect.recip()

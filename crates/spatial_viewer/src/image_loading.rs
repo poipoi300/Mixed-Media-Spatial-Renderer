@@ -318,7 +318,7 @@ pub fn pace_gpu_uploads(
     }
 }
 
-/// Largest square side a video frame is decoded to.
+/// Largest edge of a displayed video frame.
 ///
 /// Stills are decoded at source resolution, but a playing video replaces its
 /// frame at its playback rate, so spending a large upload on one would waste
@@ -1090,6 +1090,8 @@ pub struct ImageLoadingState {
     pub(crate) broken: BrokenFiles,
     completed: CompletedWork<ImageLoadResult>,
     decode_workers: Arc<AtomicUsize>,
+    /// Shared input and horizontal filter storage held by the video converter.
+    video_workspace: usize,
     /// Active post-Hero Mid piggyback tails still running on worker threads
     /// after Hero completion was pushed to `completed`, so scheduler admission
     /// and `yield_complete()` never under-count them.
@@ -1237,6 +1239,7 @@ struct UploadedBillboardSurface {
 /// Where a billboard's surface sits on its square, in texel coordinates.
 #[derive(Clone, Copy)]
 struct BillboardSurfaceLayout {
+    video: Option<UVec2>,
     x: u32,
     y: u32,
     width: u32,
@@ -1442,6 +1445,7 @@ impl ImageLoadingState {
             broken: BrokenFiles::default(),
             completed: CompletedWork::default(),
             decode_workers: Arc::default(),
+            video_workspace: 0,
             piggyback_tail_active: Arc::default(),
             effective_budget_override: None,
             gpu_yield: false,
@@ -1888,8 +1892,15 @@ impl ImageLoadingState {
         }
     }
 
+    pub(crate) fn set_video_workspace(&mut self, bytes: usize) {
+        if self.video_workspace != bytes {
+            self.video_workspace = bytes;
+            self.coverage_revision += 1;
+        }
+    }
+
     /// Updates a resident video billboard's tracked texture handle and VRAM
-    /// charge when live playback swaps the still image for its single-mip
+    /// charge when live playback swaps the still image for its mipmapped
     /// RGBA8 [`crate::video_texture::VideoFrameTexture`].
     pub(crate) fn update_resident_video_texture(
         &mut self,
@@ -1938,6 +1949,7 @@ impl ImageLoadingState {
             .map(|record| record.resident_bytes)
             .sum::<usize>()
             .saturating_add(self.pending_ready_raw_bytes())
+            .saturating_add(self.video_workspace)
     }
 
     /// Incremental budget bytes committed by staged `pending_ready` surfaces:
@@ -1969,6 +1981,7 @@ impl ImageLoadingState {
             .map(|record| record.resident_bytes)
             .sum::<usize>()
             .saturating_add(self.pending_ready_net_bytes())
+            .saturating_add(self.video_workspace)
     }
 
     #[cfg(test)]
@@ -4283,6 +4296,7 @@ pub fn receive_image_loads(
             if let Ok(decoded) = &mut completed.result {
                 if let Some(surface) = decoded.surface.take() {
                     let layout = BillboardSurfaceLayout {
+                        video: decoded.video_source_size,
                         x: surface.x,
                         y: surface.y,
                         width: surface.width,
@@ -6096,6 +6110,13 @@ const BILLBOARD_SURFACE_ALPHA_MODE: AlphaMode = AlphaMode::Mask(0.05);
 /// Places the surface's quad on the billboard's square, in texel
 /// coordinates.
 ///
+/// Fit the displayed aspect exactly, even if one texel of a very thin
+/// frame spans many source pixels. Both poster and playback use this.
+pub(crate) fn video_surface_transform(size: UVec2) -> Transform {
+    let scale = size.as_vec2() / size.max_element().max(1) as f32;
+    Transform::from_scale(scale.extend(1.0))
+}
+
 /// The surface covers only the image rectangle, not the whole square, so the
 /// letterbox margin is simply not drawn. Coordinates stay relative to the
 /// square so the placement is independent of how the image sits within it,
@@ -6105,6 +6126,9 @@ fn billboard_surface_transform(
     texture_side: u32,
     billboard_world_size: f32,
 ) -> Transform {
+    if let Some(size) = surface.video {
+        return video_surface_transform(size);
+    }
     let side = texture_side.max(1) as f32;
     let width_fraction = surface.width as f32 / side;
     let height_fraction = surface.height as f32 / side;
@@ -7021,6 +7045,7 @@ impl ImageLoadingState {
             let material_handle = materials.add(StandardMaterial::default());
             Some(UploadedBillboardSurface {
                 layout: BillboardSurfaceLayout {
+                    video: None,
                     x: 0,
                     y: 0,
                     width: decoded_width,
@@ -7188,6 +7213,7 @@ mod tests {
                 mesh,
                 UploadedBillboardSurface {
                     layout: BillboardSurfaceLayout {
+                        video: None,
                         x: 0,
                         y: 512,
                         width: 2048,
@@ -7263,6 +7289,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_odd_video_poster_and_playback_have_identical_center_and_aspect() {
+        for size in [
+            UVec2::new(641, 359),
+            UVec2::new(1, 16383),
+            UVec2::new(16383, 1),
+        ] {
+            let fitted = crate::media_decode::video_extent(size, 128);
+            let layout = BillboardSurfaceLayout {
+                video: Some(size),
+                x: (128 - fitted.x) / 2,
+                y: (128 - fitted.y) / 2,
+                width: fitted.x,
+                height: fitted.y,
+            };
+            let transform = billboard_surface_transform(layout, 128, 3.);
+            assert_eq!(transform, video_surface_transform(size));
+            assert_eq!(transform.translation, Vec3::ZERO);
+            assert_eq!(
+                transform.scale.truncate(),
+                size.as_vec2() / size.max_element() as f32
+            );
+        }
+    }
+
     /// A surface covering only part of the square must be centred on the
     /// image it came from, not on the square.
     #[test]
@@ -7271,6 +7322,7 @@ mod tests {
         // occupies a third of the billboard's width.
         let centre = billboard_surface_transform(
             BillboardSurfaceLayout {
+                video: None,
                 x: 1024,
                 y: 1024,
                 width: 1024,
@@ -7291,6 +7343,7 @@ mod tests {
         // billboard, i.e. -0.5 world units at world size 2.
         let left = billboard_surface_transform(
             BillboardSurfaceLayout {
+                video: None,
                 x: 0,
                 y: 0,
                 width: 1024,
@@ -8542,6 +8595,7 @@ mod tests {
             result: Err(LoadError::Stopped("Cancelled")),
             uploaded_surface: Some(UploadedBillboardSurface {
                 layout: BillboardSurfaceLayout {
+                    video: None,
                     x: 0,
                     y: 0,
                     width: 1,
@@ -10166,6 +10220,11 @@ mod tests {
             },
         );
         assert_eq!(state.committed_vram_bytes(), card_bytes as u64);
+
+        state.set_video_workspace(12345);
+        assert_eq!(state.committed_vram_bytes(), (card_bytes + 12345) as u64);
+        assert_eq!(state.committed_texture_bytes(), card_bytes + 12345);
+        state.set_video_workspace(0);
 
         // Resident promotion from 256x256 card to 1024x1024 Ready image includes net growth.
         let mut promoted = test_point(1, Vec3::Z);
@@ -12220,7 +12279,7 @@ mod tests {
             video.texture_bytes_capped(BillboardTextureFormat::Bc7, 1024),
             poster_bytes
         );
-        let playback_rgba_bytes = 1024 * 576 * 4;
+        let playback_rgba_bytes = BillboardTextureFormat::Rgba8.surface_bytes(576, 1024);
 
         let mut app = deferred_readiness_test_app(vec![video.clone()], 64 * 1024 * 1024);
         {

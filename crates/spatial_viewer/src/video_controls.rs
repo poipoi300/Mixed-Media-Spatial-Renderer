@@ -1191,6 +1191,13 @@ pub(crate) fn remember_positions_on_exit(
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct PlaybackUploads<'w, 's> {
+    frames: ResMut<'w, VideoFrameUploads>,
+    budget: Option<Res<'w, crate::image_loading::FrameUploadBudget>>,
+    next: Local<'s, usize>,
+}
+
 /// Writes each playing video's frame for its clock into its billboard's
 /// [`VideoFrameTexture`] (see [`crate::video_texture`]). The material is
 /// pointed at a new texture, along with the first frame written into it,
@@ -1205,7 +1212,7 @@ pub(crate) fn apply_video_playback_frame(
     mut billboard_query: Query<(Entity, &mut MediaBillboard, Option<&mut VideoFrameTexture>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    mut frame_uploads: ResMut<VideoFrameUploads>,
+    mut uploads: PlaybackUploads,
     mut loading: Option<ResMut<ImageLoadingState>>,
     mut tiers: ResMut<BillboardTierStore>,
     mut held_size: Local<Option<(usize, UVec2)>>,
@@ -1217,8 +1224,25 @@ pub(crate) fn apply_video_playback_frame(
     if controls.clocks.is_empty() {
         return;
     }
-    for (entity, mut billboard, frame_texture) in &mut billboard_query {
-        let image_id = billboard.image_id;
+    // Playback has its own paced allowance so a large poster cannot stall
+    // audio sync. Start at the first deferred stream next time and admit one
+    // oversized frame when necessary, just as the Hero loader does.
+    let limit = uploads.budget.as_deref().map_or(
+        crate::image_loading::BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+        |b| b.limit_bytes(),
+    );
+    let mut uploaded = 0usize;
+    let mut deferred = None;
+    let mut active: Vec<_> = billboard_query
+        .iter()
+        .filter(|(_, billboard, _)| controls.clocks.contains_key(&billboard.image_id))
+        .map(|(entity, billboard, _)| (billboard.image_id, entity))
+        .collect();
+    active.sort_unstable_by_key(|(id, _)| id.wrapping_sub(*uploads.next));
+    for (image_id, entity) in active {
+        let Ok((_, mut billboard, frame_texture)) = billboard_query.get_mut(entity) else {
+            continue;
+        };
         if let Some((_, size)) = released.filter(|(released, _)| *released == image_id) {
             billboard.source_size = Some(size);
         }
@@ -1241,11 +1265,19 @@ pub(crate) fn apply_video_playback_frame(
             },
             probe,
             subtitles,
+            |bytes| {
+                if uploaded > 0 && uploaded.saturating_add(bytes) > limit {
+                    deferred.get_or_insert(image_id);
+                    return false;
+                }
+                uploaded += bytes;
+                true
+            },
         ) else {
             continue;
         };
         let at_target = video_playback.shows_frame_at(image_id, clock.time_seconds);
-        let size = frame.content.size();
+        let size = frame.size;
         let assets = &mut billboard.surface_assets;
         let drawn_texture = frame_texture.and_then(|frame_texture| {
             let texture = assets.texture_handle.as_ref()?;
@@ -1275,13 +1307,13 @@ pub(crate) fn apply_video_playback_frame(
                 material.base_color_texture = Some(texture.clone());
                 assets.texture_handle = Some(texture.clone());
                 if let Some(surface) = assets.entity {
-                    let scale = size.as_vec2() / size.max_element() as f32;
                     commands
                         .entity(surface)
-                        .insert(Transform::from_scale(scale.extend(1.0)));
+                        .insert(crate::image_loading::video_surface_transform(frame.source));
                 }
                 commands.entity(entity).insert(frame_texture);
-                let frame_bytes = frame.rgba.len();
+                let frame_bytes = crate::media_decode::BillboardTextureFormat::Rgba8
+                    .surface_bytes(size.x, size.y);
                 if let Some(loading) = loading.as_deref_mut() {
                     loading.update_resident_video_texture(
                         image_id,
@@ -1294,7 +1326,7 @@ pub(crate) fn apply_video_playback_frame(
                 (texture, true)
             }
         };
-        let picture_size = refresh_geometry.then_some(frame.video_size.unwrap_or(size));
+        let picture_size = refresh_geometry.then_some(frame.source);
         if let Some(size) = picture_size {
             if dragged == Some(image_id) {
                 *held_size = Some((image_id, size));
@@ -1302,8 +1334,9 @@ pub(crate) fn apply_video_playback_frame(
                 billboard.source_size = Some(size);
             }
         }
-        frame_uploads.queue(&texture, frame);
+        uploads.frames.queue(&texture, frame);
     }
+    *uploads.next = deferred.unwrap_or_default();
 }
 
 /// Where the ray crosses `transform`'s local XY plane, in local coordinates.
@@ -1462,17 +1495,18 @@ mod tests {
     fn picture_in_frame(world: &World, billboard: Entity) -> (URect, u32) {
         let billboard = world.get::<MediaBillboard>(billboard).unwrap();
         let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
-        let (pixels, size) = world
+        let frame = world
             .resource::<VideoFrameUploads>()
-            .queued_pixels(texture)
+            .queued_frame(texture)
             .unwrap();
-        assert_eq!(pixels.len(), (size.x * size.y * 4) as usize);
+        let size = frame.size;
+        assert_eq!(frame.planes.len(frame.source), Some(frame.bytes.len()));
         let surface = world
             .get::<Transform>(billboard.surface_assets.entity.unwrap())
             .unwrap();
         assert_eq!(
             surface.scale.truncate(),
-            size.as_vec2() / size.max_element() as f32
+            frame.source.as_vec2() / frame.source.max_element() as f32
         );
         (URect::from_corners(UVec2::ZERO, size), size.max_element())
     }
@@ -1718,11 +1752,12 @@ mod tests {
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
                 assert_eq!(shown.source_size, Some(UVec2::new(128, 72)), "{seconds} s");
                 let size = picture_in_frame(world, billboard).0.size();
-                let (pixels, _) = world
+                let frame = world
                     .resource::<VideoFrameUploads>()
-                    .queued_pixels(shown.surface_assets.texture_handle.as_ref().unwrap())
+                    .queued_frame(shown.surface_assets.texture_handle.as_ref().unwrap())
                     .unwrap();
-                let rows = pixels
+                let rows = frame
+                    .bytes
                     .chunks_exact(size.x as usize * 4)
                     .filter(|row| row[3] != 0)
                     .count();

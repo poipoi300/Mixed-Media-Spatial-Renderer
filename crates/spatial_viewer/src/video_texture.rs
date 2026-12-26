@@ -22,20 +22,16 @@ use bevy::{
     render::{
         erased_render_asset::prepare_erased_assets,
         render_asset::{prepare_assets, RenderAssets},
-        render_resource::{
-            Extent3d, Origin3d, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-            TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-            TextureViewDescriptor,
-        },
         renderer::{RenderDevice, RenderQueue},
-        texture::{DefaultImageSampler, GpuImage},
+        texture::GpuImage,
         MainWorld, Render, RenderApp, RenderSystems,
     },
 };
 
-use crate::media_decode::DecodedImage;
-
-const VIDEO_FRAME_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+use crate::{
+    video_frame::Frame,
+    video_gpu::{self, Converter},
+};
 
 /// Which texture a video billboard's frames are written into, on the
 /// billboard's entity. It does not keep the texture alive: the billboard's
@@ -92,20 +88,17 @@ pub struct VideoFrameUploads {
 
 impl VideoFrameUploads {
     #[cfg(test)]
-    pub(crate) fn queued_pixels(&self, texture: &Handle<Image>) -> Option<(&[u8], UVec2)> {
-        self.frames
-            .get(&texture.id())
-            .map(|frame| (frame.rgba.as_slice(), frame.size))
+    pub(crate) fn queued_frame(&self, texture: &Handle<Image>) -> Option<&Frame> {
+        self.frames.get(&texture.id()).map(|upload| &upload.frame)
     }
 
     /// Queues `frame` to be written into `texture`, which must have been
     /// reserved for frames of its size (see [`VideoFrameTexture::is`]).
-    pub fn queue(&mut self, texture: &Handle<Image>, frame: DecodedImage) {
-        let size = frame.content.size();
+    pub fn queue(&mut self, texture: &Handle<Image>, frame: Frame) {
         assert_eq!(
-            frame.rgba.len(),
-            size.x as usize * size.y as usize * 4,
-            "a video frame must be a whole RGBA rectangle"
+            frame.planes.len(frame.source),
+            Some(frame.bytes.len()),
+            "incomplete video frame"
         );
         self.frames.insert(
             texture.id(),
@@ -113,8 +106,7 @@ impl VideoFrameUploads {
                 // Kept strong until written, so the texture cannot be freed
                 // between queueing and writing.
                 handle: texture.clone(),
-                size,
-                rgba: frame.rgba,
+                frame,
             },
         );
     }
@@ -122,14 +114,14 @@ impl VideoFrameUploads {
 
 struct VideoFrameUpload {
     handle: Handle<Image>,
-    size: UVec2,
-    rgba: Vec<u8>,
+    frame: Frame,
 }
 
 /// The frames extracted this frame, written before materials are prepared.
 #[derive(Resource, Default)]
 struct ExtractedVideoFrames {
     frames: Vec<VideoFrameUpload>,
+    workspace_bytes: usize,
 }
 
 pub struct VideoTexturePlugin;
@@ -157,6 +149,11 @@ fn extract_video_frames(
     mut main_world: ResMut<MainWorld>,
     mut extracted: ResMut<ExtractedVideoFrames>,
 ) {
+    if let Some(mut loading) =
+        main_world.get_resource_mut::<crate::image_loading::ImageLoadingState>()
+    {
+        loading.set_video_workspace(extracted.workspace_bytes);
+    }
     let mut uploads = main_world.resource_mut::<VideoFrameUploads>();
     extracted
         .frames
@@ -168,71 +165,62 @@ fn write_video_frames(
     mut gpu_images: ResMut<RenderAssets<GpuImage>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
-    default_sampler: Res<DefaultImageSampler>,
+    mut converter: Local<Option<Converter>>,
 ) {
-    for upload in extracted.frames.drain(..) {
-        let extent = Extent3d {
-            width: upload.size.x,
-            height: upload.size.y,
-            depth_or_array_layers: 1,
-        };
-        let id = upload.handle.id();
-        if let Some(gpu_image) = gpu_images.get(id) {
-            render_queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &gpu_image.texture,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: TextureAspect::All,
-                },
-                &upload.rgba,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.size.x * 4),
-                    rows_per_image: Some(upload.size.y),
-                },
-                extent,
-            );
-            continue;
-        }
-        let texture = render_device.create_texture_with_data(
-            &render_queue,
-            &TextureDescriptor {
-                label: Some("video_frame"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: VIDEO_FRAME_FORMAT,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            TextureDataOrder::default(),
-            &upload.rgba,
-        );
-        let texture_view = texture.create_view(&TextureViewDescriptor::default());
-        gpu_images.insert(
-            id,
-            GpuImage {
-                texture,
-                texture_view,
-                texture_format: VIDEO_FRAME_FORMAT,
-                texture_view_format: None,
-                sampler: (**default_sampler).clone(),
-                size: extent,
-                mip_level_count: 1,
-                had_data: true,
-            },
-        );
+    if let Some(converter) = converter.as_mut() {
+        converter
+            .plans
+            .retain(|id, _| gpu_images.get(*id).is_some());
     }
+    if extracted.frames.is_empty() {
+        if converter.as_ref().is_some_and(|c| c.plans.is_empty()) {
+            *converter = None;
+            extracted.workspace_bytes = 0;
+        }
+        return;
+    }
+    let device = render_device.wgpu_device();
+    let converter = converter.get_or_insert_with(|| Converter::new(device));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    for upload in extracted.frames.drain(..) {
+        let id = upload.handle.id();
+        if gpu_images.get(id).is_none() {
+            let texture = video_gpu::texture(device, upload.frame.size);
+            let texture_view = video_gpu::sampled(&texture, None);
+            let sampler = render_device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                anisotropy_clamp: 16,
+                ..default()
+            });
+            gpu_images.insert(
+                id,
+                GpuImage {
+                    size: texture.size(),
+                    mip_level_count: texture.mip_level_count(),
+                    texture_format: texture.format(),
+                    texture_view_format: Some(video_gpu::SRGB),
+                    texture: texture.into(),
+                    texture_view: texture_view.into(),
+                    sampler,
+                    had_data: true,
+                },
+            );
+        }
+        let image = gpu_images.get(id).unwrap();
+        converter.encode(device, &mut encoder, id, &upload.frame, &image.texture);
+    }
+    render_queue.submit([encoder.finish()]);
+    extracted.workspace_bytes = converter.workspace_bytes();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn frame(side: u32, value: u8) -> DecodedImage {
-        DecodedImage::full(side, vec![value; (side * side * 4) as usize])
+    fn frame(side: u32, value: u8) -> Frame {
+        Frame::rgba(UVec2::splat(side), vec![value; (side * side * 4) as usize])
     }
 
     #[test]
@@ -271,15 +259,15 @@ mod tests {
         uploads.queue(&texture, frame(2, 3));
 
         assert_eq!(uploads.frames.len(), 2);
-        assert_eq!(uploads.frames[&texture.id()].rgba[0], 3);
-        assert_eq!(uploads.frames[&other.id()].rgba[0], 2);
+        assert_eq!(uploads.frames[&texture.id()].frame.bytes[0], 3);
+        assert_eq!(uploads.frames[&other.id()].frame.bytes[0], 2);
     }
 
     #[test]
-    #[should_panic(expected = "a video frame must be a whole RGBA rectangle")]
+    #[should_panic(expected = "incomplete video frame")]
     fn a_frame_short_of_its_side_is_refused() {
         let images = Assets::<Image>::default();
         let (_, texture) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
-        VideoFrameUploads::default().queue(&texture, DecodedImage::full(2, vec![0; 8]));
+        VideoFrameUploads::default().queue(&texture, Frame::rgba(UVec2::splat(2), vec![0; 8]));
     }
 }

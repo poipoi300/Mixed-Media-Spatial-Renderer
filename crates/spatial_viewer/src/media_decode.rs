@@ -972,6 +972,7 @@ pub fn video_stream_arguments(
     source: &VideoSource,
     timing: VideoTiming,
     start_frame_index: u64,
+    native: bool,
 ) -> Vec<OsString> {
     let start_seconds = timing.frame_seconds(start_frame_index);
     let mut arguments: Vec<OsString> = [
@@ -993,7 +994,16 @@ pub fn video_stream_arguments(
     // playback rate drops are never drawn on or scaled.
     let mut filters = vec![format!("fps={}", timing.fps())];
     filters.extend(subtitle_filters(source, start_seconds));
-    filters.push(crate::video_frame::FRAME_FILTER.to_owned());
+    // Never negotiate away source alpha. The morph solver and streams
+    // without reliable format metadata require the RGBA decode too.
+    filters.push(
+        if native {
+            crate::video_frame::NATIVE_FILTER
+        } else {
+            crate::video_frame::FRAME_FILTER
+        }
+        .to_owned(),
+    );
     arguments.extend(
         [
             "-an".to_owned(),
@@ -4735,7 +4745,7 @@ mod tests {
                 file_start_seconds: 0.25,
             }),
         };
-        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40)
+        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40, true)
             .into_iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -5231,13 +5241,12 @@ mod tests {
     }
 
     #[test]
-    fn video_poster_non_multiple_of_4_normalizes_for_bc7_full_mip_layout() {
-        assert_eq!(video_decode_side(66), 66);
+    fn unaligned_square_normalizes_for_bc7_full_mip_layout() {
         let raw_rgba = vec![180u8; 66 * 66 * 4];
         let decoded = DecodedImage::full(66, raw_rgba);
 
         let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
-        let surface = encoded.surface.expect("aligned BC7 video poster surface");
+        let surface = encoded.surface.expect("aligned BC7 surface");
 
         assert_eq!(encoded.side, 68);
         assert_eq!(surface.x, 0);
