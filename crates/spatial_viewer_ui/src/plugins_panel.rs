@@ -34,8 +34,9 @@ use crate::kit::{
     SwitchSize, TipWhenCut,
 };
 use crate::menu_style::{
-    chevron, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, spawn_small_key_content,
-    KeyRow, MenuInk, MenuScrollBody, MenuText, WELL_ROW_HEIGHT,
+    chevron, color_status_lines, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
+    spawn_small_key_content, KeyRow, MenuInk, MenuScrollBody, MenuText, StatusInkQuery, StatusLine,
+    WELL_ROW_HEIGHT,
 };
 use crate::pause_window::spawn_page;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -1024,7 +1025,7 @@ pub struct PluginsPanel {
     page: usize,
     loaded: bool,
     error: Option<String>,
-    status: String,
+    status: StatusLine,
     busy: bool,
     question: Option<Question>,
     /// The plugin whose settings or log are open, on whichever page it is:
@@ -1379,7 +1380,7 @@ impl PluginsPanel {
     /// session to be refreshed.
     fn show_change(&mut self, list: PluginsListResponse, message: String) {
         self.show_list(list);
-        self.status = message;
+        self.status = message.into();
         self.refresh_projection = true;
     }
 
@@ -1416,7 +1417,7 @@ impl PluginsPanel {
             Some(id) => {
                 self.problems.insert(id.to_owned(), message);
             }
-            None => self.status = message,
+            None => self.status = StatusLine::error(message),
         }
     }
 
@@ -1529,7 +1530,7 @@ impl PluginsPanel {
         if let Some(id) = request.plugin_id() {
             self.problems.remove(id);
         }
-        self.status.clear();
+        self.status = StatusLine::default();
         self.awaited = Some(request.clone());
         self.requests.push_back(request);
     }
@@ -1681,36 +1682,44 @@ impl PluginsPanel {
         lines.join("\n")
     }
 
-    /// The line above the list.
+    /// What the line above the list says.
     pub fn status_line(&self) -> String {
+        self.shown_status().text
+    }
+
+    /// The line above the list.
+    fn shown_status(&self) -> StatusLine {
         if !self.connected {
-            return "Not connected to a server.".to_owned();
+            return "Not connected to a server.".into();
         }
         if self.support == Support::Unsupported {
-            return "This server does not offer plugins.".to_owned();
+            return "This server does not offer plugins.".into();
         }
         if let Some(error) = &self.error {
-            return format!("Plugins unavailable: {error}");
+            return StatusLine::error(format!("Plugins unavailable: {error}"));
         }
         if !self.loaded {
-            return "Loading plugins...".to_owned();
+            return "Loading plugins...".into();
         }
         let summary = match self.plugins.len() {
             0 => "No plugins found.".to_owned(),
             count => format!("{count} plugins"),
         };
-        let doing = match &self.awaited {
+        let doing: StatusLine = match &self.awaited {
             Some(PluginsRequest::Resolve { spec, .. }) if !spec.is_empty() => {
-                format!("Resolving {spec}...")
+                format!("Resolving {spec}...").into()
             }
-            Some(PluginsRequest::Resolve { .. }) => "Checking for updates...".to_owned(),
-            Some(PluginsRequest::Rollback) => "Rolling back...".to_owned(),
+            Some(PluginsRequest::Resolve { .. }) => "Checking for updates...".into(),
+            Some(PluginsRequest::Rollback) => "Rolling back...".into(),
             _ => self.status.clone(),
         };
-        if doing.is_empty() {
-            summary
+        if doing.text.is_empty() {
+            summary.into()
         } else {
-            format!("{summary}. {doing}")
+            StatusLine {
+                text: format!("{summary}. {}", doing.text),
+                ..doing
+            }
         }
     }
 
@@ -1842,7 +1851,7 @@ impl PluginsPanel {
         }
         if response.nodes.is_empty() && response.preflight_errors.is_empty() {
             self.updates.clear();
-            self.status = "Everything is up to date.".to_owned();
+            self.status = "Everything is up to date.".into();
             return;
         }
         let newer = response
@@ -1947,7 +1956,7 @@ impl PluginsPanel {
             }
             PluginInstallEvent::Error { message } => {
                 progress.outcome = Some(Err(message));
-                self.status = "The install failed; nothing was changed.".to_owned();
+                self.status = StatusLine::error("The install failed; nothing was changed.");
             }
             PluginInstallEvent::Heartbeat | PluginInstallEvent::Unknown => {}
         }
@@ -1961,7 +1970,7 @@ impl PluginsPanel {
             .filter(|progress| !progress.finished())
         {
             progress.outcome = Some(Err(message.into()));
-            self.status = "The install was interrupted; check the plugin list.".to_owned();
+            self.status = StatusLine::error("The install was interrupted; check the plugin list.");
             self.request_list();
         }
     }
@@ -3271,6 +3280,7 @@ pub fn update_plugins_text(
     mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
     mut fields: Query<&mut TextFieldViewport>,
+    mut inks: StatusInkQuery,
 ) {
     let open = pause_menu
         .as_deref()
@@ -3287,6 +3297,10 @@ pub fn update_plugins_text(
     *initialized = true;
     *was_open = true;
 
+    let status = panel.shown_status();
+    color_status_lines(&mut inks, |kind| {
+        matches!(kind, ViewerUiText::PluginsStatus).then_some(&status)
+    });
     let config = panel.open_config();
     let question = panel.row_question();
     let log = log_text(&panel);
@@ -3296,7 +3310,7 @@ pub fn update_plugins_text(
     });
     for (mut text, kind) in &mut text_query {
         match *kind {
-            ViewerUiText::PluginsStatus => set_text_if_neq(&mut text, panel.status_line()),
+            ViewerUiText::PluginsStatus => set_text_if_neq(&mut text, &status.text),
             ViewerUiText::PluginsPageLabel => {
                 set_text_if_neq(
                     &mut text,
@@ -4716,6 +4730,7 @@ mod tests {
         assert!(panel.take_projection_refresh());
         assert_eq!(panel.take_requests(), vec![PluginsRequest::List]);
         assert!(panel.status_line().ends_with("Plugins installed."));
+        assert!(!panel.shown_status().is_error);
         panel.dismiss_install();
         assert!(panel.install().is_none());
     }
@@ -5592,6 +5607,7 @@ mod tests {
         assert_eq!(panel.take_requests(), std::slice::from_ref(&check));
         panel.fail(&check, "offline");
         assert!(panel.status_line().ends_with("offline"));
+        assert!(panel.shown_status().is_error);
         assert_eq!(panel.row_note(&panel.plugins[0]), None);
 
         // A list asked for before it fails while it waits.

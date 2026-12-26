@@ -19,8 +19,8 @@ use spatial_viewer_ui::plugin_surfaces::{
 use spatial_viewer_ui::{
     tab_key_events, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState,
     FolderControls, MenuFocus, MenuInk, PluginDetail, PluginsPanel, SearchControls,
-    SessionHudState, SourcesForm, StartMenuState, TextEntry, TextEntryTarget, ViewerNotices,
-    WindowPicker, WindowPickerEntry,
+    SessionHudState, SourcesForm, StartMenuState, StatusLine, TextEntry, TextEntryTarget,
+    ViewerNotices, WindowPicker, WindowPickerEntry,
 };
 
 use super::GalleryPage;
@@ -74,7 +74,7 @@ impl Loaded<'_> {
         self.session.status = Some(format!("Reconnecting to the host: {LONG_ERROR}"));
         self.session.tasks = Some(tasks());
         self.start.sources = (0..14).map(source).collect();
-        self.start.status = LONG_ERROR.to_owned();
+        self.start.set_status(StatusLine::error(LONG_ERROR));
         self.start.loading = true;
         self.sources.set_connected(true);
         self.sources.show_schemas(vec![source_schema()]);
@@ -87,8 +87,10 @@ impl Loaded<'_> {
                 .collect(),
             "14 windows".to_owned(),
         );
-        self.picker
-            .set_session_state(true, format!("Session failed: {LONG_ERROR}"));
+        self.picker.set_session_state(
+            true,
+            StatusLine::error(format!("Session failed: {LONG_ERROR}")),
+        );
         if let Some(components) = self.components.as_mut() {
             components.rows = (0..spatial_viewer_ui::COMPONENT_ROWS)
                 .map(component)

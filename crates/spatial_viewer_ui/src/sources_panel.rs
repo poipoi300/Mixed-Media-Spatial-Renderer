@@ -30,7 +30,7 @@ use crate::hud_style::{Chassis, TextRole};
 use crate::kit::spawn_step_keys;
 use crate::menu_style::{
     spawn_key_row, spawn_menu_text, spawn_small_key, well_row, KeyRow, MenuInk, MenuText,
-    SMALL_KEY_HEIGHT,
+    StatusLine, SMALL_KEY_HEIGHT,
 };
 use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -141,7 +141,7 @@ pub struct SourcesForm {
     request_id: u64,
     editing_field: Option<usize>,
     validating: Option<ValidationTicket>,
-    status: String,
+    status: StatusLine,
     requests: VecDeque<SourcesRequest>,
     accepted: Vec<(ValidationTicket, SourceEntry)>,
 }
@@ -183,7 +183,7 @@ impl SourcesForm {
         self.selected = 0;
         self.fields.clear();
         self.editing_field = None;
-        self.status.clear();
+        self.status = StatusLine::default();
     }
     fn key(&self, plugin: &str) -> FormKey {
         FormKey {
@@ -291,7 +291,7 @@ impl SourcesForm {
             self.state = SchemaState::Failed;
             self.error = Some(message);
         } else {
-            self.status = message;
+            self.status = StatusLine::error(message);
         }
     }
 
@@ -337,7 +337,7 @@ impl SourcesForm {
         if let Some(id) = self.selected_plugin().map(str::to_owned) {
             self.remembered_plugin.insert(self.purpose, id);
         }
-        self.status.clear();
+        self.status = StatusLine::default();
         self.refresh_fields();
     }
 
@@ -507,7 +507,7 @@ impl SourcesForm {
         if edits.is_empty() {
             self.drafts.remove(&plugin);
         }
-        self.status.clear();
+        self.status = StatusLine::default();
     }
 
     /// A step key of the visible field `index`.
@@ -567,7 +567,7 @@ impl SourcesForm {
             return;
         }
         let Some(plugin_id) = self.selected_plugin().map(str::to_owned) else {
-            self.status = "Pick a source type first.".to_owned();
+            self.status = "Pick a source type first.".into();
             return;
         };
         let visible = self.visible_fields();
@@ -575,7 +575,7 @@ impl SourcesForm {
             .iter()
             .map(|field| (field.id.clone(), self.effective(field)))
             .collect();
-        self.status = "Checking...".to_owned();
+        self.status = "Checking...".into();
         self.request_id += 1;
         let ticket = ValidationTicket {
             key: self.key(&plugin_id),
@@ -604,9 +604,11 @@ impl SourcesForm {
         }
         self.validating = None;
         if !response.valid {
-            self.status = response
-                .error
-                .unwrap_or_else(|| "The host did not accept this source.".to_owned());
+            self.status = StatusLine::error(
+                response
+                    .error
+                    .unwrap_or_else(|| "The host did not accept this source.".to_owned()),
+            );
             return;
         }
         self.accepted.push((
@@ -622,7 +624,7 @@ impl SourcesForm {
         } else {
             "Source added."
         }
-        .to_owned();
+        .into();
         if let Some(edits) = self.drafts.get_mut(&ticket.key) {
             let text_ids: Vec<String> = self
                 .fields
@@ -670,18 +672,18 @@ impl SourcesForm {
     }
 
     /// The line under the form's keys.
-    pub fn status_line(&self) -> String {
+    pub(crate) fn shown_status(&self) -> StatusLine {
         if !self.connected {
-            return "Not connected to a server: only folders can be added.".to_owned();
+            return "Not connected to a server: only folders can be added.".into();
         }
         match self.state {
-            SchemaState::NotAsked | SchemaState::Loading => "Loading source types...".to_owned(),
-            SchemaState::Failed => format!(
+            SchemaState::NotAsked | SchemaState::Loading => "Loading source types...".into(),
+            SchemaState::Failed => StatusLine::error(format!(
                 "Source types unavailable: {}",
                 self.error.as_deref().unwrap_or("unknown error")
-            ),
+            )),
             SchemaState::Loaded if self.schemas.is_empty() => {
-                "This server offers no other source types.".to_owned()
+                "This server offers no other source types.".into()
             }
             SchemaState::Loaded => self.status.clone(),
         }
@@ -1082,7 +1084,7 @@ pub fn apply_source_typing(
     }
     for entry in form.take_accepted() {
         if !start_menu.add_source(entry) {
-            form.status = "That source is already listed.".to_owned();
+            form.status = "That source is already listed.".into();
         }
     }
 }
@@ -1147,7 +1149,7 @@ pub(crate) fn source_form_text(
             .map(|field| crate::truncate_ui_label(&choice_option_label(field, key), VALUE_CHARS))
             .unwrap_or_default(),
         ViewerUiText::SourceTypeDetail => form.type_detail(),
-        ViewerUiText::SourceFormStatus => form.status_line(),
+        ViewerUiText::SourceFormStatus => form.shown_status().text,
         ViewerUiText::SourceFieldLabel(index) => form
             .visible_fields()
             .get(index)
@@ -1701,7 +1703,8 @@ mod tests {
         form.request_schemas();
         assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
         form.fail("down");
-        assert!(form.status_line().contains("down"));
+        assert!(form.shown_status().text.contains("down"));
+        assert!(form.shown_status().is_error);
         form.request_schemas();
         assert_eq!(form.take_requests(), [SourcesRequest::Schemas]);
     }
@@ -1770,7 +1773,7 @@ mod tests {
             },
         );
         assert!(form.take_accepted().is_empty());
-        assert_eq!(form.status_line(), "Enter an address.");
+        assert_eq!(form.shown_status(), StatusLine::error("Enter an address."));
         assert!(!form.validating());
     }
 

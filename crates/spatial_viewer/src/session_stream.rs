@@ -34,8 +34,8 @@ use spatial_api::{
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardStats, ContextMenu, ContextMenuItem, ContextMenuModel,
     ContextMenuSection, ControlInput, ControlPanelState, NavigationSettings, NavigationTargets,
-    PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm, ViewSettings,
-    ViewerNotices,
+    PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm, StatusLine,
+    ViewSettings, ViewerNotices,
 };
 
 use crate::{
@@ -2115,7 +2115,11 @@ pub(crate) fn poll_session_stream(
             changes.snapshot.then_some("Loading catalog...")
         }
     });
-    if let Some(status) = status {
+    if let Some(text) = status {
+        let status = StatusLine {
+            text: text.to_owned(),
+            is_error: session.load_error.is_some(),
+        };
         if menu.start_menu.status != status {
             menu.start_menu.set_status(status);
         }

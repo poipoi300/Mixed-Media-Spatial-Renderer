@@ -500,7 +500,7 @@ fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
                     ))
                     .with_children(|row| {
                         row.spawn((
-                            text("error", PanelInk::new(TextRole::Label, PanelTone::Error)),
+                            text("Error", PanelInk::new(TextRole::Label, PanelTone::Error)),
                             TextLayout::new_with_no_wrap(),
                         ));
                         row.spawn((

@@ -121,6 +121,7 @@ pub struct HudInk {
 enum Ink {
     Label(LabelInk),
     Readout,
+    Error,
 }
 
 impl HudInk {
@@ -128,6 +129,14 @@ impl HudInk {
         Self {
             role,
             source: Ink::Label(ink),
+        }
+    }
+
+    /// The error status color, as on every page.
+    pub(crate) fn error(role: TextRole) -> Self {
+        Self {
+            role,
+            source: Ink::Error,
         }
     }
 
@@ -311,6 +320,7 @@ pub(crate) fn style_ink(
         ui_color(match spec.source {
             Ink::Label(ink) => ink.color(&theme),
             Ink::Readout => theme.meter.matrix.readout,
+            Ink::Error => theme.status.error,
         })
     };
     for (spec, mut font, mut ink) in &mut text {

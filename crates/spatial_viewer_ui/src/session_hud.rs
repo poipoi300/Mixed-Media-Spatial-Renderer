@@ -383,6 +383,25 @@ pub fn detail_is_complete(detail: &TaskProgressDetail) -> bool {
             && detail.done_bytes >= detail.total_bytes)
 }
 
+/// A finished detail line steps back behind those still running.
+fn detail_ink(detail: &TaskProgressDetail) -> HudInk {
+    let ink = if detail_is_complete(detail) {
+        LabelInk::Secondary
+    } else {
+        LabelInk::Primary
+    };
+    HudInk::new(TextRole::Label, ink)
+}
+
+/// Why a task failed is an error; why it waits is not.
+fn reason_ink(task: &TaskEntry) -> HudInk {
+    if task.state == TaskState::Failed {
+        HudInk::error(TextRole::Body)
+    } else {
+        HudInk::new(TextRole::Body, LabelInk::Secondary)
+    }
+}
+
 /// Formats a per-category detail line's right-hand stats (`size · speed · count`).
 pub fn format_detail_stats(detail: &TaskProgressDetail) -> String {
     let mut parts = Vec::with_capacity(3);
@@ -652,7 +671,7 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                 },
                 SessionPart::Bar,
                 SessionPart::BarFill,
-            ));
+            );
         });
 }
 
@@ -896,7 +915,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                     },
                     SessionPart::RowBar(row),
                     SessionPart::RowBarFill(row),
-                ));
+                );
                 for key in TASK_KEYS {
                     line.spawn((
                         Node {
@@ -1192,7 +1211,7 @@ pub fn update_session_hud(
         }
     }
     for (kind, mut text, ink) in &mut texts {
-        let mut detail_ink = None;
+        let mut next_ink = None;
         let value = match *kind {
             SessionText::ResourceHeader => state
                 .tasks
@@ -1207,6 +1226,7 @@ pub fn update_session_hud(
             SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
             SessionText::Reason(row) => tasks
                 .get(row)
+                .inspect(|task| next_ink = Some(reason_ink(task)))
                 .and_then(|task| task_reason_text(task, state.tasks.as_ref()))
                 .map(|reason| crate::truncate_ui_label(&reason, TASK_REASON_CHARS))
                 .unwrap_or_default(),
@@ -1226,11 +1246,7 @@ pub fn update_session_hud(
                 .get(row)
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
-                    detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Secondary
-                    } else {
-                        LabelInk::Primary
-                    });
+                    next_ink = Some(detail_ink(detail));
                     detail.label.clone()
                 })
                 .unwrap_or_default(),
@@ -1238,11 +1254,7 @@ pub fn update_session_hud(
                 .get(row)
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
-                    detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Secondary
-                    } else {
-                        LabelInk::Primary
-                    });
+                    next_ink = Some(detail_ink(detail));
                     format_detail_stats(detail)
                 })
                 .unwrap_or_default(),
@@ -1256,8 +1268,8 @@ pub fn update_session_hud(
         if text.0 != value {
             text.0 = value;
         }
-        if let (Some(target_ink), Some(mut hud_ink)) = (detail_ink, ink) {
-            hud_ink.set_if_neq(HudInk::new(TextRole::Label, target_ink));
+        if let (Some(next_ink), Some(mut ink)) = (next_ink, ink) {
+            ink.set_if_neq(next_ink);
         }
     }
     for (button, mut key, rendered) in &mut keys {
@@ -1907,6 +1919,31 @@ mod tests {
         app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(1, tasks));
         app.update();
         press(app, SessionHudButton::Pill);
+    }
+
+    #[test]
+    fn only_a_failed_tasks_reason_is_in_the_error_color() {
+        let mut app = hud_app();
+        let because = |id: &str, state| TaskEntry {
+            reason: Some("The host is gone".to_owned()),
+            ..entry(id, state, 1, 4, "gpu")
+        };
+        let tasks = vec![
+            because("failed", TaskState::Failed),
+            because("waits", TaskState::Waiting),
+        ];
+        open_with_tasks(&mut app, tasks);
+        let world = app.world_mut();
+        let mut texts = world.query::<(&SessionText, &HudInk)>();
+        for (row, ink) in [
+            (0, HudInk::error(TextRole::Body)),
+            (1, HudInk::new(TextRole::Body, LabelInk::Secondary)),
+        ] {
+            let shown = texts
+                .iter(world)
+                .find(|(text, _)| **text == SessionText::Reason(row));
+            assert_eq!(shown.map(|(_, ink)| *ink), Some(ink), "row {row}");
+        }
     }
 
     #[test]

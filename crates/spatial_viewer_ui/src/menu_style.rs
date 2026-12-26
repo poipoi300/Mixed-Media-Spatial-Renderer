@@ -197,6 +197,62 @@ impl MenuInk {
     }
 }
 
+/// What a page says about itself: how things stand, or what went wrong.
+/// Errors have the same color on every page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusLine {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl StatusLine {
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+
+    pub(crate) fn ink(&self) -> MenuInk {
+        if self.is_error {
+            MenuInk::Error
+        } else {
+            MenuInk::SECONDARY
+        }
+    }
+}
+
+impl From<String> for StatusLine {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            is_error: false,
+        }
+    }
+}
+
+impl From<&str> for StatusLine {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+pub(crate) type StatusInkQuery<'w, 's> =
+    Query<'w, 's, (&'static ViewerUiText, &'static mut MenuText)>;
+
+/// Colors each text `line_of` knows a status for by that status.
+pub(crate) fn color_status_lines<'a>(
+    texts: &mut StatusInkQuery,
+    line_of: impl Fn(ViewerUiText) -> Option<&'a StatusLine>,
+) {
+    for (kind, mut style) in texts {
+        if let Some(line) = line_of(*kind) {
+            let next = MenuText::new(style.role, line.ink());
+            style.set_if_neq(next);
+        }
+    }
+}
+
 /// A text node whose font follows its role under the theme, and whose color
 /// follows `ink` when it has one. Text another system colors takes no ink.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]

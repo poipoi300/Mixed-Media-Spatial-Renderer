@@ -60,7 +60,7 @@ mod menu_style;
 pub use menu_style::{
     apply_ui_cursor, spawn_chip, spawn_chip_with, spawn_menu_head_slots, spawn_segmented,
     spawn_segmented_with, spawn_slider_with_head, style_focus_rings, FocusRing, MenuInk,
-    MenuSlider, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
+    MenuSlider, MenuStylePlugin, MenuText, StatusLine, UiCursor, WheelCaptureArea,
 };
 mod notices;
 mod panel_shortcuts;
@@ -1041,7 +1041,7 @@ pub struct StartMenuState {
     /// The ordered sources the next load reads: local folders and whatever
     /// the host's source plugins describe.
     pub sources: Vec<SourceEntry>,
-    pub status: String,
+    pub status: StatusLine,
     /// A catalog load is running on a background thread. The options stay
     /// editable meanwhile: loading again replaces it, and stopping gives it
     /// up.
@@ -2124,7 +2124,7 @@ impl Default for StartMenuState {
         Self {
             rootless: false,
             sources: Vec::new(),
-            status: "Add sources to the list, then load them.".to_owned(),
+            status: "Add sources to the list, then load them.".into(),
             loading: false,
             picking_folder: false,
             add_folder_requested: false,
@@ -2184,7 +2184,7 @@ impl StartMenuState {
         self.rootless || !self.sources.is_empty()
     }
 
-    pub fn set_status(&mut self, status: impl Into<String>) {
+    pub fn set_status(&mut self, status: impl Into<StatusLine>) {
         self.status = status.into();
     }
 
@@ -3312,6 +3312,7 @@ pub fn update_start_text(
     mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
     mut fields: Query<&mut text_field_view::TextFieldViewport>,
+    mut inks: menu_style::StatusInkQuery,
 ) {
     let open = pause_menu
         .as_deref()
@@ -3342,9 +3343,15 @@ pub fn update_start_text(
             continue;
         }
         if let ViewerUiText::StartStatus = text_kind {
-            set_text_if_neq(&mut text, &start_menu.status);
+            set_text_if_neq(&mut text, &start_menu.status.text);
         }
     }
+    let form_status = form.shown_status();
+    menu_style::color_status_lines(&mut inks, |kind| match kind {
+        ViewerUiText::StartStatus => Some(&start_menu.status),
+        ViewerUiText::SourceFormStatus => Some(&form_status),
+        _ => None,
+    });
 }
 
 pub fn update_navigation_panels(
@@ -5141,6 +5148,34 @@ mod tests {
             assert_eq!(taken, works, "{sources} sources, rootless {rootless}");
         }
     }
+
+    #[test]
+    fn a_failure_on_the_sources_page_is_in_the_error_color() {
+        let mut app = App::new();
+        app.init_resource::<StartMenuState>()
+            .init_resource::<SourcesForm>()
+            .init_resource::<TextEntry>()
+            .add_systems(Update, update_start_text);
+        let line = app
+            .world_mut()
+            .spawn((
+                MenuText::body(MenuInk::SECONDARY),
+                ViewerUiText::StartStatus,
+            ))
+            .id();
+        for (status, ink) in [
+            (StatusLine::error("The host is gone"), MenuInk::Error),
+            ("Loading catalog...".into(), MenuInk::SECONDARY),
+        ] {
+            app.world_mut()
+                .resource_mut::<StartMenuState>()
+                .set_status(status.clone());
+            app.update();
+            assert_eq!(app.world().get::<Text>(line).unwrap().0, status.text);
+            assert_eq!(app.world().get::<MenuText>(line).unwrap().ink, Some(ink));
+        }
+    }
+
     #[test]
     fn update_viewer_ui_systems_run_without_query_conflicts() {
         let mut app = App::new();

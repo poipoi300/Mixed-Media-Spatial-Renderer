@@ -13,7 +13,9 @@ use desktop_windows::{
     CaptureIndicator, CaptureOptions, EmbeddedSessionInfo, Error, FramePacing, WindowCapture,
     WindowId, WindowInfo,
 };
-use spatial_viewer_ui::{ViewerNotices, WindowPicker, WindowPickerEntry, WindowPlacement};
+use spatial_viewer_ui::{
+    StatusLine, ViewerNotices, WindowPicker, WindowPickerEntry, WindowPlacement,
+};
 
 use super::arrangement::{Client, LiveRow, Place, RowStand, Stand, Wish};
 use super::{
@@ -179,7 +181,9 @@ pub(super) fn list_and_place_picked_windows(
                 picker.set_session_state(true, format_session_status(Some(&info)));
             }
             Err(error) => {
-                picker.set_status(format!("Could not start viewer session: {error}"));
+                picker.set_status(StatusLine::error(format!(
+                    "Could not start viewer session: {error}"
+                )));
             }
         }
     }
@@ -248,7 +252,7 @@ pub(super) fn list_and_place_picked_windows(
             }
             Err(error) => {
                 listed.0.clear();
-                picker.show(Vec::new(), error.to_string());
+                picker.show(Vec::new(), StatusLine::error(error.to_string()));
             }
         }
     }
@@ -323,7 +327,10 @@ pub(super) fn list_and_place_picked_windows(
         Ok(started) => started,
         Err(error) => {
             warn!("cannot capture {:?}: {error}", info.title);
-            picker.set_status(format!("Could not capture {}: {error}", info.title));
+            picker.set_status(StatusLine::error(format!(
+                "Could not capture {}: {error}",
+                info.title
+            )));
             return;
         }
     };

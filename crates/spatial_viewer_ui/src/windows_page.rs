@@ -8,8 +8,9 @@ use bevy::prelude::*;
 
 use crate::hud_style::{floating_drop_shadow, Chassis, HudKey, TextRole};
 use crate::menu_style::{
-    key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, well_row, KeyRow,
-    MenuInk, MenuScrollBody, MenuText, SMALL_KEY_HEIGHT,
+    color_status_lines, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
+    well_row, KeyRow, MenuInk, MenuScrollBody, MenuText, StatusInkQuery, StatusLine,
+    SMALL_KEY_HEIGHT,
 };
 use crate::pause_window::spawn_page;
 use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
@@ -42,11 +43,11 @@ pub enum WindowPlacement {
 #[derive(Resource, Default)]
 pub struct WindowPicker {
     entries: Vec<WindowPickerEntry>,
-    status: String,
+    status: StatusLine,
     list_requested: bool,
     placement_requested: Option<(usize, WindowPlacement)>,
     session_supported: bool,
-    session_status: String,
+    session_status: StatusLine,
     session_command: String,
     start_session_requested: bool,
     launch_requested: Option<(String, WindowPlacement)>,
@@ -54,21 +55,21 @@ pub struct WindowPicker {
 
 impl WindowPicker {
     /// Replaces the list, in the order placement requests refer to it.
-    pub fn show(&mut self, entries: Vec<WindowPickerEntry>, status: String) {
+    pub fn show(&mut self, entries: Vec<WindowPickerEntry>, status: impl Into<StatusLine>) {
         self.entries = entries;
-        self.status = status;
+        self.status = status.into();
     }
 
     /// Replaces the line above the list, keeping the list.
-    pub fn set_status(&mut self, status: String) {
-        self.status = status;
+    pub fn set_status(&mut self, status: impl Into<StatusLine>) {
+        self.status = status.into();
     }
 
     /// Configures whether the built-in unprivileged Wayland session bar is
     /// shown and its status line (for example its `WAYLAND_DISPLAY` socket).
-    pub fn set_session_state(&mut self, supported: bool, status: String) {
+    pub fn set_session_state(&mut self, supported: bool, status: impl Into<StatusLine>) {
         self.session_supported = supported;
-        self.session_status = status;
+        self.session_status = status.into();
     }
 
     /// The screen opened or asked for a fresh list.
@@ -329,6 +330,7 @@ pub fn update_window_picker_text(
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
+    mut inks: StatusInkQuery,
 ) {
     let open = pause_menu
         .as_deref()
@@ -343,20 +345,27 @@ pub fn update_window_picker_text(
     *initialized = true;
     *was_open = open;
 
+    if open {
+        color_status_lines(&mut inks, |kind| match kind {
+            ViewerUiText::WindowListStatus => Some(&picker.status),
+            ViewerUiText::WindowSessionStatus => Some(&picker.session_status),
+            _ => None,
+        });
+    }
     let editing_command = text_entry.before_text(TextEntryTarget::SessionCommand);
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
             ViewerUiText::WindowListStatus if open => {
                 let hidden = picker.entries.len().saturating_sub(WINDOW_PICKER_ROWS);
                 let value = if hidden > 0 {
-                    format!("{} (+{hidden} more not shown)", picker.status)
+                    format!("{} (+{hidden} more not shown)", picker.status.text)
                 } else {
-                    picker.status.clone()
+                    picker.status.text.clone()
                 };
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::WindowSessionStatus if open => {
-                set_text_if_neq(&mut text, &picker.session_status);
+                set_text_if_neq(&mut text, &picker.session_status.text);
             }
             ViewerUiText::WindowSessionCommandValue if open => {
                 let value = editing_command.unwrap_or(&picker.session_command);

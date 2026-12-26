@@ -37,7 +37,7 @@ use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardFacingSettings, BillboardStats,
     CameraMode, ControlPanelState, NavigationSettings, NavigationTargets, PauseMenuState,
-    PauseScreen, PendingSubmit, StartMenuState, ViewSettings, ViewerNotices,
+    PauseScreen, PendingSubmit, StartMenuState, StatusLine, ViewSettings, ViewerNotices,
 };
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
@@ -1307,10 +1307,12 @@ pub(crate) fn poll_folder_pick_task(
             start_menu.set_status("Folder added.");
         }
         Ok(FolderPickOutcome::Cancelled) => start_menu.set_status("No folder selected."),
-        Ok(FolderPickOutcome::Unavailable(message)) => start_menu.set_status(message),
+        Ok(FolderPickOutcome::Unavailable(message)) => {
+            start_menu.set_status(StatusLine::error(message));
+        }
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => {
-            start_menu.set_status("Folder dialog failed.");
+            start_menu.set_status(StatusLine::error("Folder dialog failed."));
         }
     }
     *pick_slot = None;
@@ -1473,7 +1475,7 @@ pub(crate) fn poll_catalog_load_task(
                 Some(seq) => controls.fail_submit(seq, error.clone()),
                 None => controls.set_request_error(error.clone()),
             }
-            menu.start_menu.set_status(error);
+            menu.start_menu.set_status(StatusLine::error(error));
         }
     }
 }
@@ -3192,7 +3194,7 @@ pub(crate) mod tests {
             vec!["/media/catalog"]
         );
         assert_eq!(
-            app.world().resource::<StartMenuState>().status,
+            app.world().resource::<StartMenuState>().status.text,
             "Folder added."
         );
         assert!(!app.world().resource::<StartMenuState>().picking_folder);
@@ -3213,7 +3215,7 @@ pub(crate) mod tests {
         sender.send(FolderPickOutcome::Cancelled).unwrap();
         app.update();
         assert_eq!(
-            app.world().resource::<StartMenuState>().status,
+            app.world().resource::<StartMenuState>().status.text,
             "No folder selected."
         );
         assert!(!app.world().resource::<StartMenuState>().picking_folder);
@@ -3235,7 +3237,7 @@ pub(crate) mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<StartMenuState>().status,
-            "No folder dialog available."
+            StatusLine::error("No folder dialog available.")
         );
         assert!(!app.world().resource::<StartMenuState>().picking_folder);
     }

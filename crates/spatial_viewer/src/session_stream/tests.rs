@@ -474,7 +474,7 @@ fn initial_baseline_keeps_stop_available_while_progressive_points_arrive() {
     );
     let menu = app.world().resource::<StartMenuState>();
     assert!(menu.loading);
-    assert_eq!(menu.status, "Fetching page 2");
+    assert_eq!(menu.status.text, "Fetching page 2");
 
     let mut settled = delta(1, 1);
     if let CatalogStreamEvent::Delta { complete, .. } = &mut settled {
@@ -510,7 +510,7 @@ fn source_error_stays_visible_when_the_load_settles() {
     app.update();
     let menu = app.world().resource::<StartMenuState>();
     assert!(!menu.loading);
-    assert_eq!(menu.status, "Fixture ingest failed");
+    assert_eq!(menu.status, StatusLine::error("Fixture ingest failed"));
 }
 
 #[test]
@@ -2144,7 +2144,7 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.connection_status, None);
     assert_eq!(
-        app.world().resource::<StartMenuState>().status,
+        app.world().resource::<StartMenuState>().status.text,
         "Session connected."
     );
 
