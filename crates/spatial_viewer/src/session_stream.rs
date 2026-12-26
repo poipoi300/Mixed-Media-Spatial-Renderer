@@ -634,28 +634,15 @@ impl SessionStreamTask {
         self.capabilities.contains(CAPABILITY_ROOTLESS)
     }
 
-    pub(crate) fn gpu_policy(&self, slider_budget: usize) -> (usize, bool) {
-        let normal = self
+    /// Keep the host ceiling independent of in-progress slider edits.
+    pub(crate) fn gpu_policy(&self) -> (Option<usize>, bool) {
+        let yielding = self.yielding();
+        let ceiling = self
             .safe_ceiling
-            .map_or(slider_budget, |ceiling| slider_budget.min(ceiling));
-        let budget = if self.yielding() {
-            self.server_budget
-                .map_or(normal, |target| target.min(normal))
-        } else {
-            normal
-        };
-        (budget, self.yielding())
-    }
-
-    /// True ONLY when the session actively constrains the GPU budget beyond
-    /// the user's UI slider (active GPU yield or a server ceiling below the
-    /// slider). False when echoing the slider unchanged so UI slider debounce
-    /// and Mid growth reservations are preserved during connected sessions.
-    pub(crate) fn gpu_policy_is_constrained(&self, slider_budget: usize) -> bool {
-        self.yielding()
-            || self
-                .safe_ceiling
-                .is_some_and(|ceiling| ceiling < slider_budget)
+            .into_iter()
+            .chain(self.server_budget.filter(|_| yielding))
+            .min();
+        (ceiling, yielding)
     }
 
     fn server_yield(&self) -> bool {
@@ -2159,10 +2146,9 @@ pub(crate) fn apply_session_gpu_policy(
     }
     session.lend_gpu_to_plugins = hud.as_deref().is_some_and(|hud| hud.lend_gpu_to_plugins);
     let slider_budget = controls.texture_budget_bytes();
-    let (budget, yielding) = session.gpu_policy(slider_budget);
-    let constrained = session.gpu_policy_is_constrained(slider_budget);
+    let (ceiling, yielding) = session.gpu_policy();
     let was_paused = loading.uploads_paused();
-    loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+    loading.apply_session_limit(ceiling, yielding, slider_budget);
     let is_paused = loading.uploads_paused();
     if is_paused {
         if let Some(bridge) = base_bridge.as_deref_mut() {

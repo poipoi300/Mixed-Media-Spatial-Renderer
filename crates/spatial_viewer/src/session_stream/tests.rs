@@ -618,7 +618,7 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.frame.as_ref().unwrap().epoch, 2);
     assert_eq!(session.last_activity_seq, 1);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
 
     let mut remove = delta(2, 1);
     if let CatalogStreamEvent::Delta {
@@ -1497,7 +1497,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
         !session.connected && session.frame.is_some()
     });
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.retry, 1);
     advance_until(&mut app, |app| {
         app.world()
@@ -1508,7 +1508,7 @@ fn transport_reconnect_echoes_last_frame_and_expiration_opens_a_fresh_session() 
     });
     let session = app.world().resource::<SessionStreamTask>();
     assert_eq!(session.last_activity_seq, 0);
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(
         app.world().resource::<ExplorerScene>().projection.points[0].image_id,
         9
@@ -1784,12 +1784,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     assert!(!report.yielded);
     assert!(!report.lend_gpu);
     assert!(!app.world().resource::<ImageLoadingState>().uploads_paused());
-    assert!(
-        !app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144))
-            .1
-    );
+    assert!(!app.world().resource::<SessionStreamTask>().gpu_policy().1);
     assert_eq!(
         app.world().resource::<WinitSettings>().focused_mode,
         WinitSettings::game().focused_mode
@@ -2113,10 +2108,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(1, 1, true, Some(0)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Transport disconnect holds the lowered ceiling until a new epoch connects.
@@ -2127,10 +2120,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
         .resource_mut::<StartMenuState>()
         .set_status("Session disconnected, reconnecting");
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (0, true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(0), true)
     );
 
     // Epoch 2 reconnects after the server finished work (no Activity follows):
@@ -2150,7 +2141,7 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     );
     app.update();
     let session = app.world().resource::<SessionStreamTask>();
-    assert_eq!(session.gpu_policy(mib_bytes(6144)), (mib_bytes(512), false));
+    assert_eq!(session.gpu_policy(), (Some(mib_bytes(512)), false));
     assert_eq!(session.connection_status, None);
     assert_eq!(
         app.world().resource::<StartMenuState>().status,
@@ -2163,10 +2154,8 @@ fn resumed_epoch_without_activity_restores_safe_ceiling_and_busy_epoch_reapplies
     send(&stream, activity(3, 1, true, Some(128)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(128), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(128)), true)
     );
 }
 
@@ -2196,35 +2185,23 @@ fn session_without_explicit_ceiling_follows_slider_and_yields_on_activity() {
     send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
-    );
-    assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(10_240)),
-        (mib_bytes(10_240), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 
     send(&stream, activity(1, 1, true, Some(512)));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(512), true)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (Some(mib_bytes(512)), true)
     );
 
     // Clean reconnect without busy activity restores the full slider budget.
     send(&stream, snapshot(2, 1, &[(1, [0.0; 3])]));
     app.update();
     assert_eq!(
-        app.world()
-            .resource::<SessionStreamTask>()
-            .gpu_policy(mib_bytes(6144)),
-        (mib_bytes(6144), false)
+        app.world().resource::<SessionStreamTask>().gpu_policy(),
+        (None, false)
     );
 }
 

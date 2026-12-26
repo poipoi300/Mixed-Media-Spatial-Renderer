@@ -1560,7 +1560,7 @@ fn setup_scene(
 ) {
     // DLSS can select the device before the file logger exists. Record the
     // final adapter here so a switch to an integrated GPU is visible in logs.
-    if let Some(adapter) = adapter {
+    if let Some(adapter) = adapter.as_deref() {
         info!(
             "Rendering on {} ({:?}, {:?}), driver {} {}",
             adapter.name, adapter.device_type, adapter.backend, adapter.driver, adapter.driver_info
@@ -1642,11 +1642,11 @@ fn setup_scene(
         scene.image_concurrency,
         scene.max_texture_side,
     );
+    loading.texture_backend = adapter.as_deref().map(|info| info.backend);
     loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
-        let (budget, yielding) = session.gpu_policy(slider_budget);
-        let constrained = session.gpu_policy_is_constrained(slider_budget);
-        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+        let (ceiling, yielding) = session.gpu_policy();
+        loading.apply_session_limit(ceiling, yielding, slider_budget);
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
