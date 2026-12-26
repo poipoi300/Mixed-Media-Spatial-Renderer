@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use bevy::text::TextLayoutInfo;
 
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
+use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, HudToggle, LabelInk, TextRole,
 };
@@ -101,9 +102,22 @@ pub(crate) fn spawn_readout_key(
     marker: impl Bundle,
     readout: impl Bundle,
 ) -> Entity {
+    spawn_key_with(parent, key, node, marker, |key| {
+        key.spawn(readout);
+    })
+}
+
+/// A key holding several parts, such as the line of a row that opens.
+pub(crate) fn spawn_key_with(
+    parent: &mut ChildSpawnerCommands,
+    key: HudKey,
+    node: Node,
+    marker: impl Bundle,
+    parts: impl FnOnce(&mut ChildSpawnerCommands),
+) -> Entity {
     parent
         .spawn((Button, node, key, marker))
-        .with_child(readout)
+        .with_children(parts)
         .id()
 }
 
@@ -177,6 +191,32 @@ impl FitText {
             room: TextRoom::Ancestor { levels, reserved },
             ..Self::to_node(role)
         }
+    }
+}
+
+/// Gives its node a tip with the whole of each [`FitText`] that is cut, of the
+/// node itself or right inside it, and none while all of them fit.
+#[derive(Component, Clone, Copy, Debug)]
+#[require(HoverTip)]
+pub(crate) struct TipWhenCut;
+
+pub(crate) fn tip_cut_texts(
+    changed: Query<(), Changed<FitText>>,
+    texts: Query<&FitText>,
+    mut nodes: Query<(Entity, Option<&Children>, &mut HoverTip), With<TipWhenCut>>,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    for (node, children, mut tip) in &mut nodes {
+        let inside = children.into_iter().flatten().copied();
+        let cut: Vec<&str> = std::iter::once(node)
+            .chain(inside)
+            .filter_map(|text| texts.get(text).ok())
+            .filter(|fit| fit.shown != fit.whole)
+            .map(|fit| fit.whole.as_str())
+            .collect();
+        tip.set_if_neq(HoverTip(cut.join("\n")));
     }
 }
 

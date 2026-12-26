@@ -448,7 +448,8 @@ exceeds its memory/surface limits, or traps at runtime:
    keyboard/text focus, and cancels any queued or in-flight backend HTTP or
    action calls so stale responses cannot arrive later.
 3. A HUD notice alerts the user that the module was quarantined.
-4. **Menu → Plugins** displays live per-module badges (`Loaded`, `Compiling`,
+4. **Menu → Plugins** says on the plugin's row that a module was quarantined
+   and why. The row opens to live per-module badges (`Loaded`, `Compiling`,
    `Quarantined`, `Disabled`), surface tags (`UI`, `3D`, `2D Canvas`), fault
    diagnostics, recent bounded sandbox log lines, and a **Reload module**
    button. Quarantined modules never auto-restart in a crash loop; clicking

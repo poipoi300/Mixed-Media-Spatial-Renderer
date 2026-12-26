@@ -701,6 +701,122 @@ fn spawn_billboard(
     });
 }
 
+/// Eleven plugins, as a viewer in daily use has, in every state one can be in.
+fn sample_plugins() -> Vec<PluginSummary> {
+    use PluginRole::{Action, Enricher, Layout, Source, Viewer};
+    use PluginStatus::{Building, Disabled, Error, Running};
+
+    let plugin =
+        |alias: &str, name: &str, version: &str, roles: &[PluginRole], status| PluginSummary {
+            id: format!("builtin:{alias}"),
+            alias: alias.into(),
+            name: name.into(),
+            version: version.into(),
+            description: String::new(),
+            runtime: PluginRuntimeKind::Rust,
+            roles: roles.to_vec(),
+            enabled: status != Disabled,
+            builtin: true,
+            status,
+            status_message: None,
+            not_responding: false,
+            dependencies: vec![],
+            dependents: vec![],
+            permissions: vec!["catalog:read".into()],
+            os_trusted: true,
+            config_panel: None,
+            can_rollback: false,
+            updatable: false,
+            bundled_override: false,
+            viewer_modules: vec![],
+        };
+    vec![
+        PluginSummary {
+            description: "PCA, UMAP, t-SNE & PaCMAP semantic layouts (日本語 / UTF-8)".into(),
+            status_message: Some("Ready · 4 samplers".into()),
+            ..plugin(
+                "embeddings",
+                "Embeddings",
+                "1.4.0",
+                &[Enricher, Layout],
+                Running,
+            )
+        },
+        PluginSummary {
+            description: "Paginated web galleries & pooled media fetches".into(),
+            status_message: Some(
+                "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".into(),
+            ),
+            not_responding: true,
+            permissions: vec!["network".into()],
+            ..plugin(
+                "url-catalog",
+                "URL Catalog",
+                "1.2.0",
+                &[Source, Action],
+                Running,
+            )
+        },
+        plugin("local-files", "Local files", "1.3.1", &[Source], Running),
+        plugin("shapes", "Shapes", "1.0.2", &[Layout], Running),
+        plugin(
+            "dimensions",
+            "Dimensions",
+            "1.1.0",
+            &[Enricher, Layout],
+            Running,
+        ),
+        plugin("folder-tree", "Folder tree", "0.9.4", &[Layout], Disabled),
+        PluginSummary {
+            id: "github.com/example/caption-search".into(),
+            builtin: false,
+            updatable: true,
+            status_message: Some("Compiling 212 of 340 crates".into()),
+            ..plugin(
+                "caption-search",
+                "Caption search",
+                "2.0.1",
+                &[Enricher],
+                Building,
+            )
+        },
+        PluginSummary {
+            id: "github.com/example/color-wheel".into(),
+            builtin: false,
+            updatable: true,
+            status_message: Some(
+                "The build failed: linker `cc` not found while building color-wheel 0.4.0".into(),
+            ),
+            ..plugin("color-wheel", "Color wheel", "0.4.0", &[Layout], Error)
+        },
+        plugin(
+            "duplicates",
+            "Duplicate finder",
+            "1.0.0",
+            &[Enricher, Action],
+            Running,
+        ),
+        PluginSummary {
+            runtime: PluginRuntimeKind::Wasm,
+            os_trusted: false,
+            permissions: vec!["viewer:ui".into()],
+            ..plugin(
+                "scenery-presets",
+                "Scenery presets",
+                "0.3.0",
+                &[Viewer],
+                Running,
+            )
+        },
+        PluginSummary {
+            id: "path:/home/user/src/timeline".into(),
+            builtin: false,
+            runtime: PluginRuntimeKind::Python,
+            ..plugin("timeline", "Timeline", "0.1.0", &[Layout], Disabled)
+        },
+    ]
+}
+
 fn seed_fixtures(
     commands: &mut Commands,
     panel: &mut Panel,
@@ -775,56 +891,7 @@ fn seed_fixtures(
     plugins_panel.set_supported(true);
     plugins_panel.set_connected(true);
     plugins_panel.show_list(PluginsListResponse {
-        plugins: vec![
-            PluginSummary {
-                id: "builtin:embeddings".into(),
-                alias: "embeddings".into(),
-                name: "Embeddings".into(),
-                version: "1.4.0".into(),
-                description: "PCA, UMAP, t-SNE & PaCMAP semantic layouts (日本語 / UTF-8)".into(),
-                runtime: PluginRuntimeKind::Rust,
-                roles: vec![PluginRole::Enricher, PluginRole::Layout],
-                enabled: true,
-                builtin: true,
-                status: PluginStatus::Running,
-                status_message: Some("Ready · 4 samplers".into()),
-                not_responding: false,
-                dependencies: vec![],
-                dependents: vec![],
-                permissions: vec!["catalog:read".into()],
-                os_trusted: true,
-                config_panel: None,
-                can_rollback: false,
-                updatable: false,
-                bundled_override: false,
-                viewer_modules: vec![],
-            },
-            PluginSummary {
-                id: "builtin:url-catalog".into(),
-                alias: "url-catalog".into(),
-                name: "URL Catalog".into(),
-                version: "1.2.0".into(),
-                description: "Paginated web galleries & pooled media fetches".into(),
-                runtime: PluginRuntimeKind::Rust,
-                roles: vec![PluginRole::Source, PluginRole::Action],
-                enabled: true,
-                builtin: true,
-                status: PluginStatus::Running,
-                status_message: Some(
-                    "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".into(),
-                ),
-                not_responding: true,
-                dependencies: vec![],
-                dependents: vec![],
-                permissions: vec!["network".into()],
-                os_trusted: true,
-                config_panel: None,
-                can_rollback: false,
-                updatable: false,
-                bundled_override: false,
-                viewer_modules: vec![],
-            },
-        ],
+        plugins: sample_plugins(),
         rollback_available: false,
     });
 

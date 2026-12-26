@@ -19,7 +19,7 @@ use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
     ControlPanelState, FolderControls, NavigationSettings, PauseMenuState, PauseScreen,
-    PerformanceMetrics, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    PerformanceMetrics, PluginsPanel, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -151,6 +151,8 @@ pub(crate) enum ExpandArrowTarget {
     Navigation,
     BillboardCounters,
     ControlGroup(String),
+    /// A row of the Plugins page.
+    PluginRow(usize),
 }
 
 /// Animated disclosure chevron: points right when collapsed (`progress = 0.0`)
@@ -354,13 +356,15 @@ fn sync_expand_arrows(
     control_panel: Option<Res<ControlPanelState>>,
     navigation: Option<Res<NavigationSettings>>,
     billboards: Option<Res<BillboardControls>>,
+    plugins: Option<Res<PluginsPanel>>,
     added: Query<(), Added<ExpandArrowTarget>>,
     mut initialized: Local<bool>,
     mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
 ) {
     let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
         || navigation.as_ref().is_some_and(|r| r.is_changed())
-        || billboards.as_ref().is_some_and(|r| r.is_changed());
+        || billboards.as_ref().is_some_and(|r| r.is_changed())
+        || plugins.as_ref().is_some_and(|r| r.is_changed());
     if *initialized && !any_changed && added.is_empty() {
         return;
     }
@@ -380,6 +384,9 @@ fn sync_expand_arrows(
             ExpandArrowTarget::ControlGroup(id) => control_panel
                 .as_deref()
                 .is_some_and(|state| !state.group_collapsed(id)),
+            ExpandArrowTarget::PluginRow(index) => plugins
+                .as_deref()
+                .is_some_and(|panel| panel.is_open(*index)),
         };
         if !arrow.initialized {
             arrow.expanded = expanded;

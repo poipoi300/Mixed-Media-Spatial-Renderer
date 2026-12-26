@@ -119,10 +119,10 @@ impl Loaded<'_> {
         } else {
             self.text_entry.cancel();
         }
+        plugins.cancel_question();
         if page == GalleryPage::PluginPlan {
+            plugins.begin_check_updates();
             plugins.show_plan(plan());
-        } else {
-            plugins.cancel_plan();
         }
     }
 

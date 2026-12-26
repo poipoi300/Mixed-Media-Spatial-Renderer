@@ -1,6 +1,8 @@
 //! The menus used from the keyboard, both with regions made up here and
 //! through the menu as it is. Every key arrives as a real keyboard event.
 
+mod plugins_page_tests;
+
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
