@@ -352,6 +352,8 @@ pub struct BillboardControls {
     /// User-bounded ceiling for the single-file BC1+zstd tile cache, in MiB.
     pub tile_cache_budget_mib: u32,
     pub billboards_pill_expanded: bool,
+    /// The pill's loading counters are unfolded.
+    pub counters_open: bool,
     pub show_coordinates: bool,
     /// Manually dragged billboards snap to the coordinate-spacing grid when
     /// the drag is released.
@@ -1035,6 +1037,8 @@ pub enum ViewerUiButton {
     SelectControlDropdownOption(usize),
     SetSliceDepthFromSlider,
     ToggleBillboardsPill,
+    /// Folds or unfolds the counters under the billboards pill's controls.
+    ToggleBillboardCounters,
     SetBillboardAxis(BillboardFacingAxis),
     ToggleBillboardCoordinates,
     ToggleBillboardGridSnap,
@@ -1198,7 +1202,6 @@ pub enum ViewerUiText {
     ControlDropdownTitle,
     ControlDropdownOption(usize),
     BillboardsSummary,
-    BillboardsDetails,
     BillboardCoordinatesMark,
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
@@ -1322,6 +1325,7 @@ pub enum ViewerUiPanel {
     ControlDropdownOptionInfo(usize),
     BillboardsPill,
     BillboardsExpanded,
+    BillboardCounters,
     BillboardScoreStrength,
     BillboardScoreStrengthFill,
     BillboardTextureSharpnessFill,
@@ -1823,6 +1827,7 @@ impl BillboardControls {
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             billboards_pill_expanded: false,
+            counters_open: false,
             show_coordinates: false,
             snap_to_grid: false,
             grow_on_hover: Self::DEFAULT_GROW_ON_HOVER,
@@ -2622,6 +2627,9 @@ pub fn handle_billboard_buttons(
         }
         match button {
             ViewerUiButton::ToggleBillboardsPill => billboard_controls.toggle_pill(),
+            ViewerUiButton::ToggleBillboardCounters => {
+                billboard_controls.counters_open = !billboard_controls.counters_open;
+            }
             ViewerUiButton::SetBillboardAxis(axis) => billboard_facing.axis = *axis,
             ViewerUiButton::ToggleBillboardCoordinates => {
                 billboard_controls.toggle_show_coordinates()
@@ -3114,6 +3122,9 @@ pub fn update_billboard_text(
             _ => {}
         }
     }
+    if !billboard_controls.counters_open {
+        return;
+    }
     let stats = &*billboard_stats;
     for (stat, mut text) in &mut stats_query {
         let value = match stat {
@@ -3436,6 +3447,13 @@ pub fn update_billboard_panels(
                     &mut node,
                     |node| &mut node.display,
                     display_if(billboard_controls.billboards_pill_expanded),
+                );
+            }
+            ViewerUiPanel::BillboardCounters => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(billboard_controls.counters_open),
                 );
             }
             ViewerUiPanel::BillboardScoreStrength => {
@@ -4508,7 +4526,6 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
             let (mut body, marker) = expanded_panel(ViewerUiPanel::BillboardsExpanded);
             body.row_gap = Val::Px(5.0);
             pill.spawn((body, marker)).with_children(|expanded| {
-                spawn_billboard_stats(expanded);
                 // Keep the percentage sliders together below the two columns of controls.
                 expanded
                     .spawn(Node {
@@ -4617,6 +4634,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             );
                         });
                     });
+                spawn_billboard_stats(expanded);
             });
         });
 }
@@ -4650,13 +4668,30 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
     };
     parent
         .spawn((
+            Button,
             Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(22.0),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+            ViewerUiButton::ToggleBillboardCounters,
+        ))
+        .with_children(|header| {
+            spawn_expand_arrow(header, ExpandArrowTarget::BillboardCounters);
+            header.spawn(kit::section_label("Counters"));
+        });
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
                 column_gap: Val::Px(14.0),
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 ..default()
             },
             Chassis::well(),
-            ViewerUiText::BillboardsDetails,
+            ViewerUiPanel::BillboardCounters,
         ))
         .with_children(|stats| {
             for (column, limit) in [(COUNTS, false), (ACTIVITY, true)] {
@@ -5463,6 +5498,86 @@ mod tests {
         app.update();
     }
 
+    /// The Billboards panel opens on its controls. The loading counters are
+    /// the last thing in it, folded away until their header is pressed.
+    #[test]
+    fn billboard_counters_follow_the_controls_and_start_folded() {
+        let mut app = App::new();
+        app.insert_resource(BillboardControls::new(1024, 0))
+            .init_resource::<BillboardFacingSettings>()
+            .init_resource::<BillboardStats>()
+            .init_resource::<ScoreHudState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands
+                    .spawn(Node::default())
+                    .with_children(spawn_billboards_pill);
+            })
+            .add_systems(
+                Update,
+                (
+                    handle_billboard_buttons,
+                    update_billboard_text,
+                    update_billboard_panels,
+                )
+                    .chain(),
+            );
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = true;
+        app.world_mut()
+            .resource_mut::<BillboardStats>()
+            .entity_count = 60;
+        app.update();
+
+        let world = app.world_mut();
+        let mut panels = world.query::<(Entity, &ViewerUiPanel, &Node)>();
+        let counters = panels
+            .iter(world)
+            .find(|(_, panel, _)| matches!(panel, ViewerUiPanel::BillboardCounters))
+            .map(|(entity, ..)| entity)
+            .expect("counters");
+        let body = world
+            .get::<ChildOf>(counters)
+            .expect("in the panel")
+            .parent();
+        let last = *world
+            .get::<Children>(body)
+            .expect("children")
+            .last()
+            .unwrap();
+        assert_eq!(last, counters, "nothing comes after the counters");
+        let header = world
+            .query::<(Entity, &ViewerUiButton)>()
+            .iter(world)
+            .find(|(_, button)| matches!(button, ViewerUiButton::ToggleBillboardCounters))
+            .map(|(entity, _)| entity)
+            .expect("header");
+        let entities = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query::<(&BillboardStat, &Text)>()
+                .iter(world)
+                .find(|(stat, _)| matches!(stat, BillboardStat::Entities))
+                .map(|(_, text)| text.0.clone())
+                .expect("entity count")
+        };
+        for (display, count) in [
+            (Display::None, ""),
+            (Display::Flex, "60"),
+            (Display::None, "60"),
+        ] {
+            assert_eq!(app.world().get::<Node>(counters).unwrap().display, display);
+            assert_eq!(entities(&mut app), count);
+            app.world_mut()
+                .entity_mut(header)
+                .insert(Interaction::Pressed);
+            app.update();
+            app.world_mut().entity_mut(header).insert(Interaction::None);
+            app.update();
+        }
+    }
+
     #[test]
     fn the_distance_fill_switch_starts_off_and_flips_the_setting() {
         assert!(!DebugSettings::default().show_distance_indicator);
@@ -6000,6 +6115,7 @@ mod tests {
     fn mid_atlas_stat_and_billboards_summary_reflect_three_tier_coverage() {
         let mut controls = BillboardControls::new(6144, 0);
         controls.billboards_pill_expanded = true;
+        controls.counters_open = true;
         let mut app = App::new();
         app.insert_resource(BillboardFacingSettings::default())
             .insert_resource(controls)
@@ -6525,9 +6641,9 @@ mod tests {
 
         // Transition edge (closed -> open): opening Billboards drawer populates updated
         // stats on frame 1 (zero 1-frame stale text), and closing hides it cleanly.
-        app.world_mut()
-            .resource_mut::<BillboardControls>()
-            .billboards_pill_expanded = true;
+        let mut controls = app.world_mut().resource_mut::<BillboardControls>();
+        controls.billboards_pill_expanded = true;
+        controls.counters_open = true;
         app.update();
         let loaded_text = app
             .world_mut()

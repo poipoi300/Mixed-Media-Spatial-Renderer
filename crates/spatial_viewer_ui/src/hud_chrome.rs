@@ -148,6 +148,7 @@ pub(crate) enum ExpandArrowTarget {
     ControlPanel,
     Navigation,
     Debug,
+    BillboardCounters,
     ControlGroup(String),
 }
 
@@ -352,13 +353,15 @@ fn sync_expand_arrows(
     control_panel: Option<Res<ControlPanelState>>,
     navigation: Option<Res<NavigationSettings>>,
     debug: Option<Res<DebugSettings>>,
+    billboards: Option<Res<BillboardControls>>,
     added: Query<(), Added<ExpandArrowTarget>>,
     mut initialized: Local<bool>,
     mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
 ) {
     let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
         || navigation.as_ref().is_some_and(|r| r.is_changed())
-        || debug.as_ref().is_some_and(|r| r.is_changed());
+        || debug.as_ref().is_some_and(|r| r.is_changed())
+        || billboards.as_ref().is_some_and(|r| r.is_changed());
     if *initialized && !any_changed && added.is_empty() {
         return;
     }
@@ -375,6 +378,9 @@ fn sync_expand_arrows(
             ExpandArrowTarget::Debug => debug
                 .as_deref()
                 .is_some_and(|settings| settings.debug_pill_expanded),
+            ExpandArrowTarget::BillboardCounters => billboards
+                .as_deref()
+                .is_some_and(|controls| controls.counters_open),
             ExpandArrowTarget::ControlGroup(id) => control_panel
                 .as_deref()
                 .is_some_and(|state| !state.group_collapsed(id)),

@@ -1645,6 +1645,7 @@ fn setup_scene(
         );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
+        counters_open: media_settings.counters_open(),
         texture_sharpness: media_settings.texture_sharpness(),
         tile_cache_enabled,
         tile_cache_budget_mib,
