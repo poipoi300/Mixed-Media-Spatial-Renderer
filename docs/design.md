@@ -20,9 +20,10 @@ The viewer renders through Vulkan by default. wgpu's DX12 backend removes the de
 (`COMMAND_ALLOCATOR_RESET`, then a frozen window) or exhausts its descriptor heap after
 sustained billboard streaming; set `WGPU_BACKEND=dx12` only to compare.
 
-The API streams catalog snapshots beginning with the first discovered media file;
-the camera starts at that coordinate while later snapshots update the coordinate
-space in place without moving the player or previously placed billboards again.
+The API streams catalog snapshots beginning with the first discovered media file. The
+camera starts straight in front of what has arrived, with all of it in view, and backs
+off as more does. Once the user moves it, later snapshots update the coordinate space in
+place without moving the player. They never move previously placed billboards again.
 Which image is decoded next is chosen by a weighted random draw rather than by a
 queue. Every point with no texture is scored by one utility: it falls with the fourth
 power of distance from the camera (or from where the camera is heading), and a point
@@ -484,8 +485,16 @@ Menus are used from the keyboard through one focus (`focus.rs` in
 `FocusRegion`, whose order says when Tab gets to it. Any button, switch, text
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
-focus and returns it when it closes. A control that reads the arrows itself, such
-as Discover's picture grid, carries `OwnKeys`.
+focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
+the focus starts there, so a second Enter agrees to nothing. A control that reads
+the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
+
+Each key press has one owner, decided when the key goes down and kept until it is
+let go (`input_bindings/router.rs`): a binding being captured, an option list, the
+text being typed, the focused control, or the shortcuts of the page or scene. Read
+shortcuts through `ControlInput` and typed text through `TextShortcutInput`, which
+follow that; a system that reads `ButtonInput<KeyCode>` itself would act on keys
+that belong to something else.
 
 `spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
 offline into `<id>.png`, a composite `sheet.png`, `index.html`, and

@@ -337,6 +337,10 @@ A rejection can also sit on a section (`sections[].error`), and
 `clear_drafts: true` tells the client to drop the rejected values instead of
 keeping them for correction.
 
+`panel.withheld` holds the values the server keeps for controls it does not
+show for now, such as how to treat items without a position while every item
+has one. Send them back with the others when opening a session.
+
 With `session_load_control`, `POST /catalog/cancel` takes
 `{"session_id": "..."}` and stops that session's load. Open a stream with
 `force_reload: true` to re-ingest the selected sources. Include the prior

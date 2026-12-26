@@ -1,92 +1,56 @@
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
-};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
-    CatalogStreamEvent, PluginRuntimeKind, PluginStatus, ProjectionRequest, SpatialApiClient,
+    CatalogStreamEvent, PluginRuntimeKind, PluginStatus, ProjectionRequest,
     ViewerModulesListResponse, ARTIFACT_SHA256_HEADER, AUTH_TOKEN_HEADER, CAPABILITY_PANEL_V2,
     CAPABILITY_REACTIVE_SESSIONS_V1, CAPABILITY_RESOURCE_SCHEDULER_V1,
     CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_VIEWER_PLUGINS_V1, MAX_VIEWER_ARTIFACT_BYTES,
 };
 use spatial_host::server::Host;
-use tiny_http::Server;
+use spatial_test_support::host::{ensure_workspace_bin, HostHarness};
 
 const TOKEN: &str = "viewer-plugins-test-token";
 const MINIMAP_ID: &str = "builtin:spatial-minimap";
 const INSPECTOR_ID: &str = "builtin:catalog-inspector";
 
-const MINIMAP_MANIFEST: &str = include_str!("../../../plugins/spatial-minimap/spatial-plugin.toml");
+const MINIMAP_MANIFEST: &str =
+    include_str!("../../../../plugins/spatial-minimap/spatial-plugin.toml");
 const MINIMAP_WASM: &[u8] =
-    include_bytes!("../../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
+    include_bytes!("../../../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
 const INSPECTOR_MANIFEST: &str =
-    include_str!("../../../plugins/catalog-inspector/spatial-plugin.toml");
+    include_str!("../../../../plugins/catalog-inspector/spatial-plugin.toml");
 const INSPECTOR_WASM: &[u8] =
-    include_bytes!("../../../plugins/catalog-inspector/viewer/catalog-lens.wasm");
+    include_bytes!("../../../../plugins/catalog-inspector/viewer/catalog-lens.wasm");
 
-struct Harness {
-    url: String,
-    client: Client,
-    api: SpatialApiClient,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
+struct Harness(HostHarness);
 
 impl Harness {
     fn new(state: &Path, plugins: Option<&Path>) -> Self {
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(50)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-        let url = format!("http://{address}");
-        Self {
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap(),
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            url,
-            server,
-            done,
-            thread: Some(thread),
-        }
-    }
-
-    fn authorized(&self, method: Method, path: &str) -> reqwest::blocking::RequestBuilder {
-        self.client
-            .request(method, format!("{}{path}", self.url))
-            .header(AUTH_TOKEN_HEADER, TOKEN)
+        Self(HostHarness::serve_arc(
+            TOKEN,
+            host,
+            Host::shutdown,
+            |host, request, address| {
+                let _ = host.handle(request, address);
+            },
+        ))
     }
 }
 
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
+impl Deref for Harness {
+    type Target = HostHarness;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -102,41 +66,11 @@ fn install_bundled_minimap(plugins_dir: &Path) {
 }
 
 fn ensure_inspector_binary() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let profile_dir = Path::new(env!("CARGO_BIN_EXE_spatial_host"))
-            .parent()
-            .unwrap();
-        let filename = format!(
-            "spatial-plugin-catalog-inspector{}",
-            std::env::consts::EXE_SUFFIX
-        );
-        let target = profile_dir.join(&filename);
-        if target.is_file() {
-            return target;
-        }
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "spatial-plugin-catalog-inspector",
-            ])
-            .arg("--target-dir")
-            .arg(profile_dir.parent().unwrap());
-        match profile_dir.file_name().unwrap().to_str().unwrap() {
-            "debug" => {}
-            profile => {
-                cargo.args(["--profile", profile]);
-            }
-        }
-        assert!(cargo.status().unwrap().success());
-        assert!(target.is_file());
-        target
-    })
-    .clone()
+    ensure_workspace_bin(
+        Path::new(env!("CARGO_BIN_EXE_spatial_host")),
+        "spatial-plugin-catalog-inspector",
+        "spatial-plugin-catalog-inspector",
+    )
 }
 
 fn install_bundled_inspector(plugins_dir: &Path) {
@@ -503,7 +437,7 @@ fn hybrid_catalog_inspector_scoped_proxy_enforces_allowlist_and_blocks_traversal
     harness.api.enable_plugin(INSPECTOR_ID).unwrap();
 
     // Wait for hybrid worker to reach Running while its viewer module is simultaneously listed.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         let plugins_list = harness.api.list_plugins().unwrap();
         let entry = plugins_list
@@ -699,13 +633,10 @@ mod unix_worker {
     }
 
     fn write_launcher(plugin_dir: &Path) {
-        let exe = std::env::current_exe().unwrap();
-        let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
-        spatial_test_support::write_script(
+        spatial_test_support::write_self_exec_launcher(
             plugin_dir.join("worker"),
-            &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact unix_worker::action_and_panel_worker --nocapture\n"
-            ),
+            "viewer_plugins::unix_worker::action_and_panel_worker",
+            "",
         );
     }
 
@@ -859,7 +790,7 @@ viewer_plugin_http = [
         let harness = Harness::new(&scratch.path().join("state"), Some(&plugins));
 
         // Wait for worker ready AND dynamic plugin.config_panel to populate PluginSummary.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         loop {
             let list = harness.api.list_plugins().unwrap();
             let demo = list

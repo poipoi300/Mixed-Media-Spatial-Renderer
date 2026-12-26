@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use spatial_theme::Theme;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::hud_style::{embedded_font_bytes, HudFonts, TextRole};
 
@@ -119,8 +120,10 @@ where
     }
 }
 
+/// Where `text` may be cut: between characters as people see them, which may be
+/// several code points each.
 fn char_boundaries(text: &str) -> Vec<usize> {
-    text.char_indices()
+    text.grapheme_indices(true)
         .map(|(idx, _)| idx)
         .chain(std::iter::once(text.len()))
         .collect()
@@ -467,6 +470,22 @@ fn font_metrics(family: &str) -> Option<Arc<TtfAdvanceTable>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_of_several_code_points_is_kept_or_dropped_whole() {
+        let whole = ["👩‍👩‍👧", "🇨🇦", "e\u{301}", "👍🏽"];
+        let text = whole.concat();
+        for mode in [EllipsisMode::End, EllipsisMode::Middle] {
+            for room in 1..=text.chars().count() {
+                let (shown, _) = ellipsize(&text, room as f32, 1.0, mode);
+                let kept = shown.replace(ELLIPSIS, "");
+                let left = whole
+                    .iter()
+                    .fold(kept, |left, one| left.replacen(one, "", 1));
+                assert_eq!(left, "", "{shown:?} holds part of a character");
+            }
+        }
+    }
 
     #[test]
     fn end_ellipsis_fits_within_budget_and_reports_truncation() {

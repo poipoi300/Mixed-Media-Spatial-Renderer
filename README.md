@@ -332,6 +332,7 @@ the horizon, except in *Free look*, which keeps the view turned as it is.
 | `Shift` + click or box | Add to the selection |
 | `Ctrl+A` | Select all visible images, closed folders and live windows |
 | `F` | Fit the selection to the screen, or everything with nothing selected. Double-tap always fits everything |
+| Double-click | Fly to a picture and fit it to the screen, as `F` does |
 | `Ctrl+Z` / `Ctrl+Shift+Z` or `Ctrl+Y` | Undo / redo an arrangement change |
 | `Delete` | Remove selected folders and live windows from the scene |
 | `K` / `J` / `L` | Play or pause / seek back 5 seconds / seek forward 5 seconds on the hovered video or selected videos |
@@ -348,12 +349,12 @@ slider, in finer steps with `Shift`, and `Home` and `End` take it to its ends.
 Typing filters an open list. Discover's own shortcuts use some of these keys:
 they work until you press `Tab`, and again after `Esc`.
 
-Right-click a billboard to see its dimensions, format and size, open the
-file, copy its path or add it to a new folder. A file that can't be opened has
-a **FAILED** card with the reason. Its menu has the full error, **Copy error**
-and **Try again**. The video menu also offers looping, speed, tracks, delays and
-**Save frame as PNG**. Right-click empty space to create a folder there,
-undo or redo.
+Right-click a billboard to see its dimensions, format and size, fit it to the
+view, open the file, copy its path or add it to a new folder. A file that
+can't be opened has a **FAILED** card with the reason. Its menu has the full
+error, **Copy error** and **Try again**. The video menu also offers looping,
+speed, tracks, delays and **Save frame as PNG**. Right-click empty space to
+create a folder there, undo or redo.
 
 ### Panels
 
@@ -374,9 +375,11 @@ undo or redo.
   cubes still take clicks and appear when selected or dragged over.
 - **Search** finds files and folders by name as you type. A scene folder is
   one match, fitted and selected without opening it. A folder on disk matches
-  the images in it. **Select shown** selects visible matches. **Next** or
-  `Enter` flies to the next match and **Previous** to the one before, opening
-  the folders they are in.
+  the images in it. Matches are outlined in the scene, and a closed folder for
+  those inside it. The match you are on has a heavier outline that shows
+  through whatever is in front of it. **Select shown** selects visible matches.
+  **Next** or `Enter` flies to the next match and **Previous** to the one
+  before, opening the folders they are in.
 - **Navigation** sets the base speed with a slider, which follows the mouse
   wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
   bearings.

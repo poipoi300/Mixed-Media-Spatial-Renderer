@@ -170,6 +170,10 @@ impl Crawl {
     pub fn deadline(&self) -> Instant {
         Instant::now() + self.remaining()
     }
+    #[cfg(test)]
+    pub(super) fn started(&self) -> Option<Instant> {
+        self.state.lock().unwrap().started
+    }
     /// Stops the run. Once this returns true nothing more is sent or staged
     /// and the run ends as cancelled. It returns false when the run had
     /// already ended otherwise.

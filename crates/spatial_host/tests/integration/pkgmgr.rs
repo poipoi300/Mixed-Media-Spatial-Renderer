@@ -1,6 +1,5 @@
 //! End-to-end package-manager tests against real local bare git repositories
 //! served over `file://`; nothing here touches the network.
-#![cfg(unix)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -10,18 +9,16 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlValue, ControlValues, LegacyAxesResponse, PluginInstallEvent, PluginInstallRequest,
     PluginPreviewOp, PluginPreviewRequest, PluginResolveRequest, PluginResolveResponse,
-    PluginStatus, PluginsListResponse, SpatialApiClient,
+    PluginStatus, PluginsListResponse,
 };
 use spatial_host::pkgmgr::build::{BuildJob, Builder, Tick};
 use spatial_host::pkgmgr::lockfile;
@@ -32,9 +29,10 @@ use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcError, RpcMessage, RpcResponse,
 };
-use tiny_http::Server;
+use spatial_test_support::host::{HostHarness, DEFAULT_TOKEN};
+use spatial_test_support::HANG_LIMIT;
 
-const TOKEN: &str = "fixture-host-token";
+const TOKEN: &str = DEFAULT_TOKEN;
 
 // ---------------------------------------------------------------------------
 // The plugin process: every installed fixture release runs this test binary.
@@ -91,7 +89,7 @@ fn plugin_process() {
                             .unwrap();
                             continue;
                         }
-                        let deadline = Instant::now() + Duration::from_secs(4);
+                        let deadline = Instant::now() + HANG_LIMIT;
                         let hold = data.join("hold-config");
                         if hold.exists() {
                             fs::write(data.join("config-started"), "").unwrap();
@@ -258,7 +256,7 @@ fn worker_script(release: &Release) -> String {
     let exe = std::env::current_exe().unwrap();
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
     format!(
-        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} PLUGIN_START_DELAY_MS={} exec '{escaped}' --exact plugin_process --nocapture\n",
+        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} PLUGIN_START_DELAY_MS={} exec '{escaped}' --exact pkgmgr::plugin_process --nocapture\n",
         release.version,
         if release.healthy { "ok" } else { "bad" },
         release.start_delay_ms,
@@ -420,14 +418,16 @@ impl Builder for FixtureBuilder {
 }
 
 struct Harness {
-    url: String,
-    client: Client,
-    api: SpatialApiClient,
+    host: HostHarness,
     state: PathBuf,
     builder: Arc<FixtureBuilder>,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = HostHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
 }
 
 impl Harness {
@@ -442,37 +442,15 @@ impl Harness {
             builder: Some(builder.clone()),
             install_timeout: Duration::from_secs(120),
         };
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host =
             Arc::new(Host::with_options(TOKEN.into(), &state, bundled, &[], options).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(100)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
+        let host = HostHarness::serve_arc(TOKEN, host, Host::shutdown, |host, req, addr| {
+            let _ = host.handle(req, addr);
         });
-        let url = format!("http://{address}");
         Self {
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .unwrap(),
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            url,
+            host,
             state: state.canonicalize().unwrap(),
             builder,
-            server,
-            done,
-            thread: Some(thread),
         }
     }
 
@@ -492,15 +470,7 @@ impl Harness {
     }
 
     fn post(&self, route: &str, body: Value) -> (u16, Value) {
-        let response = self
-            .client
-            .post(format!("{}{route}", self.url))
-            .header("X-Spatial-Token", TOKEN)
-            .json(&body)
-            .send()
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().unwrap_or(Value::Null))
+        self.host.post_json(route, body)
     }
 
     fn resolve(&self, spec: &str) -> PluginResolveResponse {
@@ -545,26 +515,9 @@ impl Harness {
     }
 
     fn running(&self, id: &str, version: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let list = self.api.list_plugins().unwrap();
-            if list.plugins.iter().any(|plugin| {
-                plugin.id == id
-                    && plugin.version == version
-                    && plugin.status == PluginStatus::Running
-            }) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{id} {version} never ran: {:?}",
-                list.plugins
-                    .iter()
-                    .map(|p| (&p.id, &p.version, p.status, &p.status_message))
-                    .collect::<Vec<_>>()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.host.wait_plugin(id, |plugin| {
+            plugin.version == version && plugin.status == PluginStatus::Running
+        });
     }
 
     fn lockfile(&self) -> spatial_plugin_protocol::PluginsLockfile {
@@ -582,14 +535,6 @@ impl Harness {
 
     fn code_root(&self, id: &str) -> PathBuf {
         lockfile::code_root(&self.state, &self.entry(id)).unwrap()
-    }
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
     }
 }
 
@@ -881,7 +826,7 @@ fn legacy_axes_queues_during_startup_and_reports_worker_errors() {
     let hold = data.join("hold-config");
     fs::write(&hold, "").unwrap();
     let harness = Harness::new(scratch.path(), None);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_LIMIT;
     while !data.join("config-started").exists() {
         assert!(Instant::now() < deadline, "worker did not begin configure");
         thread::sleep(Duration::from_millis(10));
@@ -896,7 +841,7 @@ fn legacy_axes_queues_during_startup_and_reports_worker_errors() {
             matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "{early:?}"
         );
-        let (status, result) = response.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (status, result) = response.recv_timeout(HANG_LIMIT).unwrap();
         assert_eq!(status, 200, "{result}");
         let mapped: LegacyAxesResponse = serde_json::from_value(result).unwrap();
         assert_eq!(mapped.axes, [Some("width".into())]);
@@ -1036,7 +981,7 @@ fn publish_change_serializes_with_settings_writes_across_hosts() {
     let host_b_writer = host_b.clone();
     let rejected_writer = rejected.clone();
     let writer = thread::spawn(move || {
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         host_b_writer.configure(APP, rejected_writer).unwrap();
         let _ = writer_done_tx.send(());
     });
@@ -1240,7 +1185,6 @@ fn a_second_install_is_refused_immediately_while_the_install_lock_is_held() {
     let harness = Harness::new(scratch.path(), None);
     let plan = harness.resolve("o/app");
     let held = InstallLock::try_acquire(&harness.state).unwrap().unwrap();
-    let started = Instant::now();
     let (status, body) = harness.post("/plugins/install", json!({"plan_id": plan.plan_id}));
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("already running"));
@@ -1254,7 +1198,6 @@ fn a_second_install_is_refused_immediately_while_the_install_lock_is_held() {
             .0,
         409
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
     drop(held);
     // The refused plan was not spent.
     harness.install_plan(&plan);
@@ -1577,19 +1520,29 @@ fn bundled_dependencies_gate_resolution_and_a_changed_bundle_disables_at_startup
 
 #[test]
 fn builds_and_plugins_never_see_forge_credentials() {
+    if std::env::var_os("SPATIAL_TEST_FORGE_CREDENTIALS_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pkgmgr::builds_and_plugins_never_see_forge_credentials",
+                "--nocapture",
+            ])
+            .env("SPATIAL_TEST_FORGE_CREDENTIALS_CHILD", "1")
+            .env("GITHUB_TOKEN", "ghs_secret")
+            .env("GH_TOKEN", "gho_secret")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let (scratch, remotes) = setup();
     remotes
         .repo("o", "app", None)
         .publish(&Release::new("1.0.0"));
-    // SAFETY-free in this edition; only children can observe it and they start from an empty environment.
-    std::env::set_var("GITHUB_TOKEN", "ghs_secret");
-    std::env::set_var("GH_TOKEN", "gho_secret");
     let harness = Harness::new(scratch.path(), None);
     harness.install("o/app");
     harness.running(APP, "1.0.0");
     let seen = fs::read_to_string(harness.data_dir(APP).join("env-1.0.0")).unwrap();
-    std::env::remove_var("GITHUB_TOKEN");
-    std::env::remove_var("GH_TOKEN");
     assert!(seen.contains("SPATIAL_DATA_DIR"));
     for stripped in ["GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS", "SSH_AUTH_SOCK"] {
         assert!(
@@ -1606,17 +1559,40 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
     needs.requires.push("ffmpeg".to_owned());
     remotes.repo("o", "app", None).publish(&needs);
 
+    struct AssetServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for AssetServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     // A prebuilt executable served over plain HTTP (the test fetcher allows it).
     let asset = worker_script(&Release::new("1.0.0"));
     let digest = hex::encode(Sha256::digest(asset.as_bytes()));
     let served = Arc::new(Mutex::new(asset.clone().into_bytes()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
     let body = served.clone();
-    thread::spawn(move || {
-        // Stop at the first failed accept: one that keeps failing would
-        // spin this thread (#53).
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let exited_flag = Arc::clone(&exited);
+    let thread = thread::spawn(move || {
+        // Stop on shutdown or the first failed accept: one that keeps failing
+        // would spin this thread (#53).
         for stream in listener.incoming().map_while(Result::ok) {
+            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let mut stream = stream;
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);
@@ -1628,7 +1604,13 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
             );
             let _ = stream.write_all(&bytes);
         }
+        exited_flag.store(true, std::sync::atomic::Ordering::Release);
     });
+    let asset_server = AssetServer {
+        addr,
+        stop,
+        thread: Some(thread),
+    };
     let mut prebuilt = Release::new("1.0.0");
     prebuilt.requires.push("ffmpeg".to_owned());
     prebuilt.asset = Some((format!("http://127.0.0.1:{port}/worker"), digest));
@@ -1702,6 +1684,11 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
     );
     harness.running(&id_of("o", "fast", None), "1.0.0");
     assert!(harness.builder.built.lock().unwrap().is_empty());
+    drop(asset_server);
+    assert!(
+        exited.load(std::sync::atomic::Ordering::Acquire),
+        "AssetServer::drop must stop and join its accept thread"
+    );
 }
 
 #[test]

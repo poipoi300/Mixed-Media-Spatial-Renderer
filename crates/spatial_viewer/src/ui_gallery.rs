@@ -47,8 +47,8 @@ use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
 use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
     BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState,
-    LayoutAudit, LayoutFault, MenuInk, PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState,
-    ViewerNotices,
+    LayoutAudit, LayoutFault, LayoutFaultKind, MenuInk, PauseMenuState, PauseScreen, PluginsPanel,
+    ScoreHudState, ViewerNotices,
 };
 
 use crate::image_loading::{BillboardSurfaceAssets, MediaBillboard};
@@ -551,12 +551,41 @@ fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
     exit.write(AppExit::Success);
 }
 
-/// Page and control or text of the faults that are known and not fixed yet.
-const KNOWN_FAULTS: &[(&str, &str)] = &[
+/// Page, kind, and control or text of the faults that are known and not fixed
+/// yet.
+const KNOWN_FAULTS: &[(&str, LayoutFaultKind, &str)] = &[
     // The drawer shrinks to fit under a long notice in a small window, and its
     // switches shrink with it.
-    ("loaded-billboards", "unnamed"),
-    ("loaded-billboard-matches", "unnamed"),
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Grow on hover",
+    ),
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Show coordinates",
+    ),
+    (
+        "loaded-billboards",
+        LayoutFaultKind::SmallTarget,
+        "Snap drag to grid",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Grow on hover",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Show coordinates",
+    ),
+    (
+        "loaded-billboard-matches",
+        LayoutFaultKind::SmallTarget,
+        "Snap drag to grid",
+    ),
 ];
 
 /// Writes down every fault, and fails on those nobody knows about.
@@ -564,9 +593,9 @@ fn write_audit(path: &Path, faults: &[(String, LayoutFault)]) -> Result<(), Stri
     let mut report = String::new();
     let mut unknown = String::new();
     for (page, fault) in faults {
-        let is_known = KNOWN_FAULTS
-            .iter()
-            .any(|(known_page, what)| known_page == page && fault.what.starts_with(what));
+        let is_known = KNOWN_FAULTS.iter().any(|&(known_page, kind, what)| {
+            known_page == page && kind == fault.kind && what == fault.what
+        });
         let mark = if is_known { "known" } else { "new" };
         report.push_str(&format!("{mark}  {page}  {fault}\n"));
         if !is_known {

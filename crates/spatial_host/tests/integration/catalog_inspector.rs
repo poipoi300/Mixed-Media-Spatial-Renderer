@@ -1,79 +1,42 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::blocking::RequestBuilder;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use spatial_api::{
-    CatalogStreamEvent, ControlValue, ProjectionRequest, SpatialApiClient, AUTH_TOKEN_HEADER,
-    CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT,
+    CatalogStreamEvent, ControlValue, ProjectionRequest, AUTH_TOKEN_HEADER, CAPABILITY_PANEL_V2,
+    CAPABILITY_SESSION_SETTLEMENT,
 };
 use spatial_plugin_protocol::{
     CanonicalPluginId, PluginManifest, PluginsConfig, MAX_CATALOG_SNAPSHOT_ITEMS,
 };
+use spatial_test_support::host::{ensure_workspace_bin, json_response, HostHarness};
 use tiny_http::Server;
 
 const INSPECTOR: &str = "builtin:catalog-inspector";
 const TOKEN: &str = "fixture-token";
-const MANIFEST: &str = include_str!("../../../plugins/catalog-inspector/spatial-plugin.toml");
+const MANIFEST: &str = include_str!("../../../../plugins/catalog-inspector/spatial-plugin.toml");
 
 fn ensure_inspector_binary() {
-    static READY: OnceLock<()> = OnceLock::new();
-    READY.get_or_init(|| {
-        let profile_dir = Path::new(env!("CARGO_BIN_EXE_spatial_host"))
-            .parent()
-            .unwrap();
-        let filename = format!(
-            "spatial-plugin-catalog-inspector{}",
-            std::env::consts::EXE_SUFFIX
-        );
-        if profile_dir.join(&filename).is_file() {
-            return;
-        }
-        // Cargo builds the integration test's own package binaries automatically.
-        // Build the separate bundled binary when this suite is the first build.
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "spatial-plugin-catalog-inspector",
-            ])
-            .arg("--target-dir")
-            .arg(profile_dir.parent().unwrap());
-        match profile_dir.file_name().unwrap().to_str().unwrap() {
-            "debug" => {}
-            profile => {
-                cargo.args(["--profile", profile]);
-            }
-        }
-        assert!(cargo.status().unwrap().success());
-        assert!(profile_dir.join(filename).is_file());
-    });
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+    ensure_workspace_bin(
+        Path::new(env!("CARGO_BIN_EXE_spatial_host")),
+        "spatial-plugin-catalog-inspector",
+        "spatial-plugin-catalog-inspector",
+    );
 }
 
 struct Harness {
-    _child: ChildGuard,
-    api: SpatialApiClient,
-    client: Client,
-    url: String,
+    host: HostHarness,
+}
+
+impl std::ops::Deref for Harness {
+    type Target = HostHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
 }
 
 impl Harness {
@@ -81,74 +44,30 @@ impl Harness {
         let plugin = root.join("plugins/catalog-inspector");
         fs::create_dir_all(&plugin).unwrap();
         fs::write(plugin.join("spatial-plugin.toml"), MANIFEST).unwrap();
-        let mut child = ChildGuard(
-            Command::new(env!("CARGO_BIN_EXE_spatial_host"))
-                .args([
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "0",
-                    "--token",
-                    TOKEN,
-                    "--state-dir",
-                ])
-                .arg(root.join("state"))
-                .arg("--plugins-dir")
-                .arg(root.join("plugins"))
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
+        let host = HostHarness::spawn_binary(
+            Path::new(env!("CARGO_BIN_EXE_spatial_host")),
+            &root.join("state"),
+            Some(&root.join("plugins")),
+            TOKEN,
+            &[],
         );
-        let stderr = child.0.stderr.take().unwrap();
-        let mut stderr = BufReader::new(stderr);
-        let mut banner = String::new();
-        stderr.read_line(&mut banner).unwrap();
-        let url = banner
-            .trim()
-            .strip_prefix("Spatial host listening on ")
-            .unwrap_or_else(|| {
-                panic!("unexpected spatial_host banner: {banner:?}");
-            })
-            .to_owned();
-        // Drain diagnostics while the child is running so it can always log.
-        thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-        Self {
-            _child: child,
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(12))
-                .build()
-                .unwrap(),
-            url,
-        }
+        Self { host }
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.client.request(method, format!("{}{path}", self.url))
+        self.host.request(method, path)
     }
 
     fn authorized(&self, method: Method, path: &str) -> RequestBuilder {
-        self.request(method, path).header(AUTH_TOKEN_HEADER, TOKEN)
+        self.host.authorized(method, path)
     }
 
     fn get(&self, path: &str) -> Value {
-        json_response(
-            self.authorized(Method::GET, path).send().unwrap(),
-            StatusCode::OK,
-        )
+        self.host.get_json(path)
     }
 
     fn get_when(&self, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            let body = self.get(path);
-            if ready(&body) {
-                return body;
-            }
-            assert!(Instant::now() < deadline, "{path} did not settle: {body}");
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.host.wait_json(path, ready)
     }
 
     fn enable(&self) {
@@ -200,13 +119,6 @@ impl Harness {
         assert_eq!(total, expected_total);
         session.unwrap()
     }
-}
-
-fn json_response(response: Response, status: StatusCode) -> Value {
-    let actual = response.status();
-    let body = response.text().unwrap();
-    assert_eq!(actual, status, "{body}");
-    serde_json::from_str(&body).unwrap()
 }
 
 fn media(root: &Path) -> PathBuf {
@@ -388,7 +300,7 @@ fn proxy_uses_first_configured_prefix_and_only_forwards_body_and_query() {
         .unwrap();
     let upstream = thread::spawn(move || {
         let mut request = stub
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(spatial_test_support::HANG_LIMIT)
             .unwrap()
             .expect("expected upstream request");
         assert_eq!(request.url(), "/first/deep/child?q=hello+world&q=again");
@@ -485,7 +397,7 @@ fn invalid_upstream_configuration_clears_rules_and_allows_reconfiguration() {
     let upstream = thread::spawn(move || {
         for _ in 0..2 {
             let request = stub
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
                 .unwrap()
                 .expect("upstream request");
             assert_eq!(request.url(), "/test");
@@ -610,7 +522,7 @@ http_routes = [{{prefix = "{route}", methods = ["GET"]}}]
         let executable = executable.to_str().unwrap().replace('\'', "'\"'\"'");
         spatial_test_support::write_script(
             dir.join("worker"),
-            &format!("#!/bin/sh\nexec '{executable}' --exact fixture::worker --nocapture\n"),
+            &format!("#!/bin/sh\nexec '{executable}' --exact catalog_inspector::fixture::worker --nocapture\n"),
         );
     }
 

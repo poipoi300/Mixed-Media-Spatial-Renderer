@@ -7113,7 +7113,6 @@ dependencies = [
  "spatial_test_support",
  "tempfile",
  "time",
- "tiny_http",
 ]
 
 [[package]]
@@ -7132,6 +7131,7 @@ dependencies = [
  "spatial_pca",
  "spatial_plugin_protocol",
  "spatial_sdk",
+ "spatial_test_support",
  "tempfile",
 ]
 
@@ -7146,6 +7146,7 @@ dependencies = [
  "sha2 0.11.1",
  "spatial_geometry",
  "spatial_sdk",
+ "spatial_test_support",
  "tempfile",
 ]
 
@@ -7317,7 +7318,13 @@ dependencies = [
 name = "spatial_test_support"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "spatial_api",
+ "spatial_plugin_protocol",
  "tempfile",
+ "tiny_http",
 ]
 
 [[package]]
@@ -7445,6 +7452,7 @@ dependencies = [
  "spatial_api",
  "spatial_theme",
  "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

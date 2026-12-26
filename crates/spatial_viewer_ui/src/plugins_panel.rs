@@ -23,7 +23,7 @@ use crate::choice_control::{
     spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
     MenuCombobox,
 };
-use crate::focus::FocusRegion;
+use crate::focus::{FocusRegion, SafeAnswer};
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
 use crate::kit::spawn_step_keys;
@@ -2140,7 +2140,11 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                     })
                     .with_children(|keys| {
                         spawn_plugin_key(keys, ViewerUiButton::PluginConfirm(row_index), "Confirm");
-                        spawn_plugin_key(keys, ViewerUiButton::PluginCancel(row_index), "Cancel");
+                        spawn_plugin_key(
+                            keys,
+                            (ViewerUiButton::PluginCancel(row_index), SafeAnswer),
+                            "Cancel",
+                        );
                     });
             });
         });
@@ -2210,7 +2214,11 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
                 })
                 .with_children(|keys| {
                     spawn_plugin_key(keys, ViewerUiButton::PluginRollbackConfirm, "Confirm");
-                    spawn_plugin_key(keys, ViewerUiButton::PluginRollbackCancel, "Cancel");
+                    spawn_plugin_key(
+                        keys,
+                        (ViewerUiButton::PluginRollbackCancel, SafeAnswer),
+                        "Cancel",
+                    );
                 });
         });
     });
@@ -2325,7 +2333,11 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
         })
         .with_children(|keys| {
             spawn_plugin_key(keys, ViewerUiButton::PluginPlanApprove, "Approve & Install");
-            spawn_plugin_key(keys, ViewerUiButton::PluginPlanCancel, "Cancel");
+            spawn_plugin_key(
+                keys,
+                (ViewerUiButton::PluginPlanCancel, SafeAnswer),
+                "Cancel",
+            );
         });
     });
 }
@@ -2364,7 +2376,7 @@ fn spawn_install_progress(body: &mut ChildSpawnerCommands) {
     });
 }
 
-fn spawn_plugin_key(parent: &mut ChildSpawnerCommands, button: ViewerUiButton, label: &str) {
+fn spawn_plugin_key(parent: &mut ChildSpawnerCommands, button: impl Bundle, label: &str) {
     spawn_key(
         parent,
         HudKey::raised(),

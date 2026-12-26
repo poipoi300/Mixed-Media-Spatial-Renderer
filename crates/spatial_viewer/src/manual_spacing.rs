@@ -76,6 +76,7 @@ use spatial_viewer_ui::{
 
 use crate::base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas};
 use crate::catalog_load::CatalogLoadTask;
+use crate::fit_view::double_clicked_picture;
 use crate::folders::{
     settle_drops, DropTargets, FolderKey, FolderScene, FolderShell, FolderViewState,
     ManualPlacement,
@@ -894,6 +895,7 @@ pub fn handle_selection_and_drag(
 
     if pointer.ended() {
         let selection = &mut *selection;
+        let flown_to = double_clicked_picture(&pointer, &stores.scene);
         if let Some(press) = selection.press.take() {
             if let PressKind::Box {
                 extend, dragging, ..
@@ -977,6 +979,10 @@ pub fn handle_selection_and_drag(
                     &mut stores.folder_view,
                 );
             }
+        }
+        // The second click does not undo the first.
+        if let Some(image_id) = flown_to {
+            selection.select_only_images([image_id]);
         }
         return;
     }
@@ -1892,7 +1898,17 @@ fn move_point(
                 point.position = position;
             }
         }
+        stores.scene.changed_pictures.note(image_id);
     }
+}
+
+/// Moves a picture as a drag of it does.
+#[cfg(test)]
+pub(crate) fn move_picture_for_test(
+    In((image_id, position)): In<(usize, Vec3)>,
+    mut stores: SelectionDragStores,
+) {
+    move_point(image_id, position, &mut stores, None);
 }
 
 /// Moves a folder by `delta` with everything in it: the folders nested in

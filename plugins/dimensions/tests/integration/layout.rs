@@ -409,7 +409,7 @@ fn packing_and_spacing_change_the_block_frame() {
 
 #[test]
 fn manifest_declares_the_dimensions_layout() {
-    let manifest = PluginManifest::parse_toml(include_str!("../spatial-plugin.toml")).unwrap();
+    let manifest = PluginManifest::parse_toml(include_str!("../../spatial-plugin.toml")).unwrap();
     assert_eq!(manifest.id, "dimensions");
     assert_eq!(manifest.entry, "spatial-plugin-dimensions");
     assert_eq!(manifest.layouts[0].id, "dimensions");
@@ -651,7 +651,10 @@ fn fractional_timestamps_use_local_calendar_days() {
     const CHILD: &str = "DIMENSIONS_LOCAL_DAY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "fractional_timestamps_use_local_calendar_days"])
+            .args([
+                "--exact",
+                "layout::fractional_timestamps_use_local_calendar_days",
+            ])
             .env(CHILD, "1")
             .env("TZ", "America/Toronto")
             .status()

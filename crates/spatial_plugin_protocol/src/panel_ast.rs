@@ -434,6 +434,7 @@ pub fn compose_plugin_sections(
         error: panel_error,
         clear_drafts,
         theme: None, // Themes stay owned by the viewer.
+        withheld: Default::default(),
         widgets,
     };
 

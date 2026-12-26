@@ -216,6 +216,11 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
+    /// Returns whether `plugin_id` currently has a waiter queued in the resource broker.
+    pub fn has_resource_waiter(&self, plugin_id: &str) -> bool {
+        self.inner.lock().unwrap().resources.has_waiter(plugin_id)
+    }
+
     /// Creates a deterministic, probe-free scheduler suitable for tests and default host setup.
     pub(crate) fn new(cpu_workers: usize) -> Self {
         Self::with_resources(cpu_workers, ResourceProbe::probe_free())

@@ -21,7 +21,7 @@ use crate::choice_control::{
 };
 use crate::context_menu::{ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection};
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
-use crate::focus::OwnKeys;
+use crate::focus::{MenuFocus, OwnKeys, RingInside};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
@@ -49,7 +49,7 @@ const FALLBACK_CONFIRM_SECS: f64 = 4.0;
 const MAX_PILLS_PER_TILE: usize = 3;
 /// Maximum interval between two clicks on the same Review tile to count as a
 /// double-click and pop the item out in front of the camera.
-const REVIEW_DOUBLE_CLICK_SECONDS: f64 = 0.5;
+pub const DOUBLE_CLICK_SECONDS: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -437,6 +437,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     ReviewGridRowsHost,
                     // The arrows go from picture to picture.
                     OwnKeys,
+                    RingInside,
                 ));
                 scroll.spawn((
                     Node {
@@ -1286,7 +1287,7 @@ pub(crate) fn handle_input(
                     // spawns a world billboard in front of the camera; in 2D overlay mode it
                     // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
-                        if prev_digest == &digest && now - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS {
+                        if prev_digest == &digest && now - *prev_t <= DOUBLE_CLICK_SECONDS {
                             panel.review.last_tile_click = None;
                             if in_world_active {
                                 let tile_rect = logical_rect(computed, transform);
@@ -1440,6 +1441,7 @@ pub(crate) fn handle_input(
                 };
                 let digest = panel.review.items[vis[next_ix]].digest.clone();
                 panel.review.focused_digest = Some(digest);
+                panel.review.reveals_focused = true;
             } else if let Some(ix) = cur_ix {
                 let digest = panel.review.items[vis[ix]].digest.clone();
                 if controls.just_pressed(Action::DiscoverToggleSelect) {
@@ -1722,7 +1724,8 @@ pub(crate) fn sync_grid_layout(
     pause: Res<PauseMenuState>,
     mut pool_meta: ResMut<ReviewGridPoolMeta>,
     grid_wrap_q: Query<(&ComputedNode, &TileGrid), With<ReviewGridViewport>>,
-    scroll_q: Query<(&ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
+    menu_focus: Option<Res<MenuFocus>>,
+    mut scroll_q: Query<(&mut ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
     parents: Query<&ChildOf>,
     rows_host_q: Query<(Entity, Option<&Children>), With<ReviewGridRowsHost>>,
     mut grid_q: ParamSet<(
@@ -1769,10 +1772,10 @@ pub(crate) fn sync_grid_layout(
     }
     // The preview rail scrolls independently above the still-visible grid.
     // Only the viewport containing these rows determines their virtual window.
-    if let Some((scroll, computed)) = parents
+    let body = parents
         .iter_ancestors(host)
-        .find_map(|entity| scroll_q.get(entity).ok())
-    {
+        .find(|entity| scroll_q.contains(*entity));
+    if let Some((scroll, computed)) = body.and_then(|body| scroll_q.get(body).ok()) {
         scroll_y = scroll.y;
         let s = computed.size() * computed.inverse_scale_factor();
         if s.x > 132.0 {
@@ -1784,7 +1787,6 @@ pub(crate) fn sync_grid_layout(
     }
     panel.review.grid_width = avail_w;
     panel.review.grid_height = view_h;
-    panel.review.grid_scroll_y = scroll_y;
 
     let visible = panel.review.visible_indices(sem, panel.shared_filters());
     let grid = TileGrid::new(eff_size.min_width(), TILE_GAP_PX);
@@ -1804,6 +1806,41 @@ pub(crate) fn sync_grid_layout(
         visible.len()
     };
     let layout = grid.fixed_layout(avail_w, grid_item_count);
+    if !show_skeletons && !visible.is_empty() {
+        let review = &panel.review;
+        let focused = review.focused_digest.as_deref().and_then(|digest| {
+            visible
+                .iter()
+                .position(|&item| review.items[item].digest == digest)
+        });
+        let is_entered = menu_focus.is_some_and(|focus| focus.is_inside(host));
+        if focused.is_none() && is_entered {
+            // The keyboard starts at the first picture in view.
+            let row = (scroll_y / layout.row_stride).ceil() as usize;
+            let first = (row * layout.columns).min(visible.len() - 1);
+            let digest = panel.review.items[visible[first]].digest.clone();
+            panel.review.focused_digest = Some(digest);
+        }
+        if let Some(index) = focused.filter(|_| panel.review.reveals_focused) {
+            let top = (index / layout.columns.max(1)) as f32 * layout.row_stride;
+            let farthest = (layout.total_height - view_h).max(0.0);
+            // Its gap shows with it, and in it the ring.
+            let shown = scroll_y
+                .min(top - TILE_GAP_PX)
+                .max(top + layout.row_height + TILE_GAP_PX - view_h)
+                .clamp(0.0, farthest);
+            if let Some((mut scroll, _)) = body.and_then(|body| scroll_q.get_mut(body).ok()) {
+                if shown != scroll_y {
+                    scroll.y = shown;
+                }
+            }
+            scroll_y = shown;
+        }
+    }
+    if panel.review.reveals_focused {
+        panel.review.reveals_focused = false;
+    }
+    panel.review.grid_scroll_y = scroll_y;
     let vwin = grid.virtual_window(&layout, grid_item_count, scroll_y, view_h);
 
     if !show_skeletons
@@ -1962,6 +1999,7 @@ pub(crate) fn sync_tiles_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    menu_focus: Option<Res<MenuFocus>>,
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
     pool_meta: Res<ReviewGridPoolMeta>,
@@ -2086,6 +2124,8 @@ pub(crate) fn sync_tiles_a(
     // Keep the focused digest for return to the grid. Its tooltip is drawn
     // above the whole window, so covered tiles must relinquish UI focus.
     let grid_active = !panel.preview_open();
+    // The arrows are the grid's until the keyboard is at another control.
+    let has_arrows = !menu_focus.is_some_and(|focus| focus.takes_keys());
 
     for (mut slot, mut node, mut border, mut focus, mut tip, interaction) in &mut tile_a.p1() {
         if skeleton_for_slot(slot.row, slot.col) {
@@ -2105,7 +2145,7 @@ pub(crate) fn sync_tiles_a(
             let hovered = grid_active
                 && (*interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col));
             slot_hovered.push((slot.row, slot.col, hovered, focused));
-            set!(focus.active = focused);
+            set!(focus.active = focused && has_arrows);
             if selected {
                 set!(node.border = UiRect::all(Val::Px(2.0)));
                 border.set_if_neq(BorderColor::all(sel_border));

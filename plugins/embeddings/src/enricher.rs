@@ -198,7 +198,7 @@ mod unix {
         } else {
             runtime
                 .daemon
-                .text(ctx, &query_scope, &texts, crate::layout::TEXT_WAIT)
+                .text(ctx, &query_scope, &texts, runtime.timings.text_wait)
                 .map(|mut vectors| vectors.pop())
         };
         query_scope.check()?;

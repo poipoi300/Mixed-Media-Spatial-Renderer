@@ -120,12 +120,15 @@ impl Plugin for MenuStylePlugin {
         app.init_resource::<UiCursor>()
             .init_resource::<ActiveMenuSlider>()
             .init_resource::<MenuFocus>()
+            .init_resource::<crate::KeyRouter>()
             .add_message::<bevy::input::keyboard::KeyboardInput>()
             .add_systems(
                 PreUpdate,
                 (sync_active_menu_slider, drive_menu_focus)
                     .chain()
                     .after(UiSystems::Focus)
+                    // Who has a key is settled before anything reads it.
+                    .before(crate::update_control_input_state)
                     .before(HudStateSystems),
             )
             .add_systems(
@@ -316,15 +319,29 @@ impl FocusRing {
     }
 }
 
-/// Updates [`Outline`] on every [`FocusRing`] from `theme.focus`.
+/// The outline a [`FocusRing`] leaves its control while it does not show.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(FocusRing)]
+pub struct RestingRim(pub Outline);
+
+type RingItem = (
+    Entity,
+    Ref<'static, FocusRing>,
+    Option<Ref<'static, RestingRim>>,
+    &'static mut Outline,
+);
+
+/// Draws the [`Outline`] of every [`FocusRing`]: the ring from `theme.focus`,
+/// or else the control's [`RestingRim`]. Nothing else writes an outline.
 pub fn style_focus_rings(
     theme: Res<HudTheme>,
     focus: Option<Res<MenuFocus>>,
-    mut rings: Query<(Entity, Ref<FocusRing>, &mut Outline)>,
+    mut rings: Query<RingItem>,
 ) {
     let all_changed = theme.is_changed() || focus.as_ref().is_some_and(|focus| focus.is_changed());
-    for (entity, ring, mut outline) in &mut rings {
-        if !all_changed && !ring.is_changed() {
+    for (entity, ring, rim, mut outline) in &mut rings {
+        let has_new_rim = rim.as_ref().is_some_and(|rim| rim.is_changed());
+        if !all_changed && !ring.is_changed() && !has_new_rim {
             continue;
         }
         let is_focused = focus.as_deref().is_some_and(|focus| focus.shows(entity));
@@ -335,11 +352,14 @@ pub fn style_focus_rings(
                 color: ui_color(theme.focus.ring),
             }
         } else {
-            Outline {
-                width: Val::Px(0.0),
-                offset: Val::Px(0.0),
-                color: Color::NONE,
-            }
+            rim.map_or(
+                Outline {
+                    width: Val::Px(0.0),
+                    offset: Val::Px(0.0),
+                    color: Color::NONE,
+                },
+                |rim| rim.0,
+            )
         };
         outline.set_if_neq(next);
     }
@@ -821,20 +841,7 @@ pub(crate) fn key_node() -> Node {
     KeySize::Page.node()
 }
 
-/// A key button carrying `marker`, labelled by the text bundle `label`,
-/// which takes the key's ink and font.
-pub(crate) fn spawn_key(
-    parent: &mut ChildSpawnerCommands,
-    key: HudKey,
-    node: Node,
-    marker: impl Bundle,
-    label: impl Bundle,
-) -> Entity {
-    parent
-        .spawn((Button, node, key, marker))
-        .with_child((label, HudKeyLabel))
-        .id()
-}
+pub(crate) use crate::kit::spawn_key;
 
 /// How a row of keys sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

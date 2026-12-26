@@ -365,6 +365,13 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
         id: "__host_panel".into(),
         sections,
     }];
+    if !input.has_unplaced {
+        let kept = input.values.get(UNMAPPED).cloned();
+        composed.panel.withheld = kept
+            .map(|value| (UNMAPPED.into(), value))
+            .into_iter()
+            .collect();
+    }
     composed.panel.revision = structural_revision(&composed.panel.widgets);
     // Unknown widget kinds survive in the wire AST and also participate in the structure key.
     use sha2::{Digest, Sha256};

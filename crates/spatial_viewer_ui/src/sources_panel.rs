@@ -1648,6 +1648,28 @@ mod tests {
     }
 
     #[test]
+    fn tab_keeps_a_typed_address_and_enter_adds_it() {
+        let mut form = ready_form();
+        let mut entry = TextEntry::default();
+        let type_address = |form: &mut SourcesForm, entry: &mut TextEntry| {
+            entry.begin(TextEntryTarget::SourceField, "example.com/a");
+            form.editing_field = Some(0);
+            // What `apply_source_typing` does as it is typed.
+            form.set_text_field(0, "example.com/a".to_owned());
+        };
+        type_address(&mut form, &mut entry);
+        entry.leave_with_tab();
+        finish_source_edit(&mut form, &mut entry);
+        assert!(form.take_requests().is_empty(), "Tab adds nothing");
+        assert_eq!(form.values()["url"].as_text(), "example.com/a");
+
+        type_address(&mut form, &mut entry);
+        entry.submit_for_test();
+        finish_source_edit(&mut form, &mut entry);
+        assert_eq!(form.take_requests().len(), 1);
+    }
+
+    #[test]
     fn paging_fields_show_only_once_the_address_has_a_star() {
         let mut form = ready_form();
         assert_eq!(visible_ids(&form), ["url", "search_depth"]);
