@@ -281,6 +281,59 @@ where
     }
 }
 
+type Pixel = [f32; 4];
+
+#[inline]
+fn accumulate(sum: &mut Pixel, pixel: Pixel, weight: f32) {
+    for c in 0..4 {
+        sum[c] += pixel[c] * weight;
+    }
+}
+
+// The row contract guarantees finite samples. Comparisons let LLVM use
+// packed min/max without having to preserve NaN handling for every tap.
+#[inline]
+fn minimum(a: Pixel, b: Pixel) -> Pixel {
+    std::array::from_fn(|i| if a[i] < b[i] { a[i] } else { b[i] })
+}
+
+#[inline]
+fn maximum(a: Pixel, b: Pixel) -> Pixel {
+    std::array::from_fn(|i| if a[i] > b[i] { a[i] } else { b[i] })
+}
+
+#[inline]
+fn horizontal(src: &[Pixel], weights: &[f32], span: &TapSpan) -> Pixel {
+    let mut sum = [0.0; 4];
+    for (&pixel, &weight) in src.iter().zip(weights) {
+        accumulate(&mut sum, pixel, weight);
+    }
+    let main = &src[span.main_start as usize..span.main_end as usize];
+    let mut lo = main[0];
+    let mut hi = main[0];
+    for &pixel in &main[1..] {
+        lo = minimum(lo, pixel);
+        hi = maximum(hi, pixel);
+    }
+    maximum(lo, minimum(hi, sum))
+}
+
+#[inline]
+fn encode_pixel(encoder: &SrgbEncoder, pixel: Pixel) -> [u8; 4] {
+    let [r, g, b, a] = pixel;
+    let a = a.clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        return [0; 4];
+    }
+    let inv = 1.0 / a;
+    [
+        encoder.encode(r * inv),
+        encoder.encode(g * inv),
+        encoder.encode(b * inv),
+        (a * 255.0 + 0.5) as u8,
+    ]
+}
+
 /// Non-generic core of the separable 2-pass Lanczos3 resampler so callers do
 /// not monomorphize the pixel loops into unoptimized test binaries.
 fn downsample_rows_linear_antiring_dyn(
@@ -334,27 +387,7 @@ fn downsample_rows_linear_antiring_dyn(
                         [h_span.weight_offset..h_span.weight_offset + h_span.len as usize];
                     let src_slice =
                         &src_row[h_span.start as usize..(h_span.start + h_span.len) as usize];
-                    let mut sum = [0.0f32; 4];
-                    for (px, &w) in src_slice.iter().zip(h_weights.iter()) {
-                        sum[0] += px[0] * w;
-                        sum[1] += px[1] * w;
-                        sum[2] += px[2] * w;
-                        sum[3] += px[3] * w;
-                    }
-                    let mut min_v = [f32::INFINITY; 4];
-                    let mut max_v = [f32::NEG_INFINITY; 4];
-                    for px in &src_slice[h_span.main_start as usize..h_span.main_end as usize] {
-                        for c in 0..4 {
-                            min_v[c] = min_v[c].min(px[c]);
-                            max_v[c] = max_v[c].max(px[c]);
-                        }
-                    }
-                    dst_row[dx] = [
-                        sum[0].clamp(min_v[0], max_v[0]),
-                        sum[1].clamp(min_v[1], max_v[1]),
-                        sum[2].clamp(min_v[2], max_v[2]),
-                        sum[3].clamp(min_v[3], max_v[3]),
-                    ];
+                    dst_row[dx] = horizontal(src_slice, h_weights, h_span);
                 }
             }
             loaded_until += 1;
@@ -374,42 +407,22 @@ fn downsample_rows_linear_antiring_dyn(
             if in_main {
                 for dx in 0..dst_w_usize {
                     let px = row[dx];
-                    let a = &mut acc[dx];
-                    let mn = &mut lo[dx];
-                    let mx = &mut hi[dx];
-                    for c in 0..4 {
-                        a[c] += px[c] * wy;
-                        mn[c] = mn[c].min(px[c]);
-                        mx[c] = mx[c].max(px[c]);
-                    }
+                    accumulate(&mut acc[dx], px, wy);
+                    lo[dx] = minimum(lo[dx], px);
+                    hi[dx] = maximum(hi[dx], px);
                 }
             } else {
-                for dx in 0..dst_w_usize {
-                    let px = row[dx];
-                    let a = &mut acc[dx];
-                    for c in 0..4 {
-                        a[c] += px[c] * wy;
-                    }
+                for (sum, &px) in acc.iter_mut().zip(row) {
+                    accumulate(sum, px, wy);
                 }
             }
         }
-
         let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
-        for dx in 0..dst_w_usize {
-            let clamped_a = acc[dx][3].clamp(lo[dx][3], hi[dx][3]).clamp(0.0, 1.0);
-            let o = dx * 4;
-            if clamped_a > 1e-6 {
-                let pr = acc[dx][0].clamp(lo[dx][0], hi[dx][0]);
-                let pg = acc[dx][1].clamp(lo[dx][1], hi[dx][1]);
-                let pb = acc[dx][2].clamp(lo[dx][2], hi[dx][2]);
-                let inv_a = 1.0 / clamped_a;
-                out_row[o] = encoder.encode(pr * inv_a);
-                out_row[o + 1] = encoder.encode(pg * inv_a);
-                out_row[o + 2] = encoder.encode(pb * inv_a);
-                out_row[o + 3] = (clamped_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            } else {
-                out_row[o..o + 4].fill(0);
-            }
+        for (dx, pixel) in out_row.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&encode_pixel(
+                encoder,
+                maximum(lo[dx], minimum(hi[dx], acc[dx])),
+            ));
         }
     }
 }
