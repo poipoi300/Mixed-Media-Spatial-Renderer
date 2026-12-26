@@ -325,6 +325,21 @@ impl FocusRing {
 #[require(FocusRing)]
 pub struct RestingRim(pub Outline);
 
+/// Whether the ring is on `entity`. There is one at a time, and the keyboard's
+/// is where the next key goes, so it wins over a `ring` that is active.
+pub(crate) fn is_ringed(
+    entity: Entity,
+    ring: Option<&FocusRing>,
+    focus: Option<&MenuFocus>,
+) -> bool {
+    let is_active = ring.is_some_and(|ring| ring.active);
+    match focus {
+        Some(focus) if focus.takes_keys() => focus.shows(entity),
+        Some(focus) => is_active || focus.shows(entity),
+        None => is_active,
+    }
+}
+
 type RingItem = (
     Entity,
     Ref<'static, FocusRing>,
@@ -346,13 +361,7 @@ pub fn style_focus_rings(
         if !all_changed && !ring.is_changed() && !has_new_rim {
             continue;
         }
-        // One ring at a time, and the keyboard's is where the next key goes.
-        let is_on = match focus.as_deref() {
-            Some(focus) if focus.takes_keys() => focus.shows(entity),
-            Some(focus) => ring.active || focus.shows(entity),
-            None => ring.active,
-        };
-        let next = if is_on {
+        let next = if is_ringed(entity, Some(&ring), focus.as_deref()) {
             Outline {
                 width: Val::Px(theme.focus.width_px),
                 offset: Val::Px(theme.focus.offset_px),
