@@ -77,6 +77,14 @@ type ViewAttachments<'a> = (
     Option<&'a ExtractedCamera>,
 );
 
+fn allocated_bytes(device: &RenderDevice) -> usize {
+    let hal = device.wgpu_device().get_internal_counters().hal;
+    let bytes = |c: &wgpu_types::InternalCounter| c.read().max(0) as usize;
+    bytes(&hal.texture_memory)
+        + bytes(&hal.buffer_memory)
+        + bytes(&hal.acceleration_structure_memory)
+}
+
 /// The device reports actual block sizes, including padding, every mip and
 /// layer, upload buffers and allocations whose handles have already gone away.
 /// Only named view attachments are exempt. Other new resources are charged by
@@ -91,11 +99,7 @@ fn record_allocations(
     mut seen: Local<std::collections::HashSet<bevy::render::render_resource::TextureId>>,
     mut driver: Local<Option<(Instant, usize)>>,
 ) {
-    let hal = device.wgpu_device().get_internal_counters().hal;
-    let bytes = |c: &wgpu_types::InternalCounter| c.read().max(0) as usize;
-    let allocated = bytes(&hal.texture_memory)
-        + bytes(&hal.buffer_memory)
-        + bytes(&hal.acceleration_structure_memory);
+    let allocated = allocated_bytes(&device);
     if allocated == 0 {
         return;
     }
@@ -243,6 +247,58 @@ mod tests {
         assert_eq!(snapshot.budget_for(800, 300), 500);
         assert_eq!(snapshot.budget_for(100, 300), 0);
         assert_eq!(snapshot.budget_for(800, 700), 800);
+    }
+
+    #[cfg(feature = "dlss")]
+    #[test]
+    #[ignore = "needs a Vulkan RTX device with VK_EXT_memory_budget and the DLSS SDK"]
+    fn large_picture_allocations_match_the_driver_and_retire() {
+        use bevy::render::settings::{Backends, RenderCreation};
+        use wgpu::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
+
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let (RenderCreation::Manual(resources), _) =
+            crate::splat::dlss::create_render_device(Backends::VULKAN)
+        else {
+            panic!("requires the RTX device");
+        };
+        let device = &resources.0;
+        let gpu = device.wgpu_device();
+        let sample = || {
+            gpu.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            (allocated_bytes(device), device_memory(device).unwrap().0)
+        };
+        let (before, driver_before) = sample();
+        let pictures: Vec<_> = (0..16)
+            .map(|_| {
+                gpu.create_texture(&TextureDescriptor {
+                    label: Some("picture allocation regression"),
+                    size: Extent3d {
+                        width: 4096,
+                        height: 3072,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 13,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Bc7RgbaUnormSrgb,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            })
+            .collect();
+        let (allocated, driver) = sample();
+        let delta = allocated - before;
+        let driver_delta = driver - driver_before;
+        // 16 MiB plus mip-tail alignment per picture. A doubled allocation
+        // would consume 32 MiB and halve the number of pictures that fit.
+        assert!((16 * (16 << 20)..16 * (18 << 20)).contains(&delta));
+        assert!(
+            delta.abs_diff(driver_delta) <= driver_delta / 20,
+            "{delta} vs {driver_delta}"
+        );
+        drop(pictures);
+        assert_eq!(sample().0, before);
     }
 
     #[test]
