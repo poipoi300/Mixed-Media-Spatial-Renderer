@@ -508,6 +508,59 @@ fn the_focused_control_is_scrolled_into_view() {
     assert_eq!(ringed(&mut app), Some(keys[0]));
 }
 
+/// As when a narrower window puts a page's columns below each other.
+#[test]
+fn what_is_used_stays_in_view_when_its_area_changes() {
+    for is_typed_in in [false, true] {
+        let mut app = bare_menu();
+        let mut keys = Vec::new();
+        let mut panel = menu_chassis(ViewerUiPanel::PauseWindow, 300.0);
+        panel.0.display = Display::Flex;
+        panel.0.height = Val::Px(700.0);
+        let panel = app.world_mut().spawn(panel).id();
+        app.world_mut()
+            .commands()
+            .entity(panel)
+            .with_children(|panel| {
+                spawn_menu_body(panel, MenuScrollBody::Page(PauseScreen::Settings), |body| {
+                    for _ in 0..20 {
+                        keys.push(body.spawn((key_node(), HudKey::raised())).id());
+                    }
+                });
+            });
+        app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::Settings;
+        app.update();
+        app.update();
+        let used = keys[18];
+        if is_typed_in {
+            click(&mut app, used);
+            app.world_mut()
+                .resource_mut::<TextEntry>()
+                .begin(TextEntryTarget::PluginField, "ab");
+        } else {
+            go_to(&mut app, KeyCode::Tab, keys[0]);
+            go_to(&mut app, KeyCode::ArrowDown, used);
+        }
+        for height in [200.0, 120.0, 400.0] {
+            app.world_mut().get_mut::<Node>(panel).unwrap().height = Val::Px(height);
+            for _ in 0..3 {
+                app.update();
+            }
+            let world = app.world_mut();
+            let body = world
+                .query_filtered::<Entity, With<ScrollPosition>>()
+                .iter(world)
+                .find(|area| inside(world, used, *area))
+                .expect("a scrolling body");
+            let (shown, view) = (rect(world, used), rect(world, body));
+            assert!(
+                shown.min.y >= view.min.y - 0.5 && shown.max.y <= view.max.y + 0.5,
+                "{shown:?} is out of {view:?} at {height}, typed in: {is_typed_in}"
+            );
+        }
+    }
+}
+
 #[test]
 fn flying_and_whatever_reads_the_keyboard_itself_keep_their_keys() {
     let mut app = bare_menu();

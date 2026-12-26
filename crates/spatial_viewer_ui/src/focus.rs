@@ -514,6 +514,17 @@ fn reveal(control: Entity, tree: &MenuTree, areas: &mut ScrollAreas) {
     }
 }
 
+/// A scroll area and its size.
+type SizedArea = (Entity, Vec2);
+
+/// The area `control` scrolls in.
+fn area_around(control: Entity, tree: &MenuTree, areas: &ScrollAreas) -> Option<SizedArea> {
+    tree.parents.iter_ancestors(control).find_map(|ancestor| {
+        let (_, style, node, _) = areas.get(ancestor).ok()?;
+        (style.overflow.y == OverflowAxis::Scroll).then_some((ancestor, node.size()))
+    })
+}
+
 /// Hands out this frame's keys, and moves the focus, presses the focused
 /// control and moves sliders with those the menus get. Runs once the pointer
 /// has been over the controls, and before anything reads what was pressed.
@@ -533,6 +544,7 @@ pub(crate) fn drive_menu_focus(
     mut interactions: Query<&mut Interaction>,
     rings_inside: Query<(), With<RingInside>>,
     mut areas: ScrollAreas,
+    mut last_area: Local<Option<(Entity, Option<SizedArea>)>>,
 ) {
     let mut focus = current.clone();
     // Let go on the control, as a click is. The pointer is elsewhere, so the
@@ -690,6 +702,15 @@ pub(crate) fn drive_menu_focus(
             reveal(spot.control, &tree, &mut areas);
         }
     }
+    // In a window of another size it may be somewhere else on its page.
+    let area = (focus.at).map(|spot| (spot.control, area_around(spot.control, &tree, &areas)));
+    let is_used = focus.is_shown || text_entry.as_deref().is_some_and(TextEntry::is_active);
+    if let (Some((was, before)), Some((control, now)), true) = (*last_area, area, is_used) {
+        if was == control && before != now {
+            reveal(control, &tree, &mut areas);
+        }
+    }
+    *last_area = area;
     current.set_if_neq(focus);
 }
 
