@@ -10,13 +10,13 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 /// [`find_program`], then the folders `uv tool install` puts programs in,
-/// which the `PATH` of a desktop session may lack.
+/// which the `PATH` of a desktop session may lack, then a source checkout.
 pub fn find_user_program(name: &str) -> Option<PathBuf> {
     find_program(name).or_else(|| {
-        first_program(
-            name,
-            user_program_folders(std::env::home_dir(), |variable| std::env::var_os(variable)),
-        )
+        let variable = |variable: &str| std::env::var_os(variable);
+        let mut folders = user_program_folders(std::env::home_dir(), variable);
+        folders.extend(checkout_folders(name, std::env::home_dir(), variable));
+        first_program(name, folders)
     })
 }
 
@@ -38,6 +38,25 @@ fn user_program_folders(
     ]
     .into_iter()
     .flatten()
+    .collect()
+}
+
+/// Where `uv sync` puts the program `name` in a checkout of its source: the one
+/// `<NAME>_DIR` gives, then the one in `~/src`. `scripts/launch_viewer.py` knows
+/// both.
+fn checkout_folders(
+    name: &str,
+    home: Option<PathBuf>,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let directory = format!("{}_DIR", name.to_uppercase().replace('-', "_"));
+    [
+        variable(&directory).map(PathBuf::from),
+        home.map(|home| home.join("src").join(name)),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|checkout| checkout.join(".venv").join("bin"))
     .collect()
 }
 
@@ -110,5 +129,20 @@ mod tests {
             }),
             ["/tools", "/data/bin", "/home/me/.local/bin"].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn a_checkout_is_the_one_its_variable_gives_then_the_one_in_src() {
+        let folders = |directory: Option<&str>| {
+            checkout_folders("media-index", Some("/home/me".into()), |name| {
+                directory
+                    .filter(|_| name == "MEDIA_INDEX_DIR")
+                    .map(OsString::from)
+            })
+        };
+        let in_src = PathBuf::from("/home/me/src/media-index/.venv/bin");
+        assert_eq!(folders(None), std::slice::from_ref(&in_src));
+        let named = PathBuf::from("/work/index/.venv/bin");
+        assert_eq!(folders(Some("/work/index")), [named, in_src]);
     }
 }

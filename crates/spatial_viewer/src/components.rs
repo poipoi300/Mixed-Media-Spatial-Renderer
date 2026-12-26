@@ -116,6 +116,8 @@ struct PluginSetting {
     plugin_id: &'static str,
     plugin_name: &'static str,
     setting: &'static str,
+    /// What the plugin's settings call it.
+    label: &'static str,
 }
 
 const FEWER_CODECS: &str =
@@ -233,6 +235,7 @@ static COMPONENTS: [Component; 2] = [
             plugin_id: "builtin:embeddings",
             plugin_name: "Embeddings",
             setting: "daemon_command",
+            label: "Daemon command",
         }),
     },
 ];
@@ -264,7 +267,8 @@ struct Machine {
 }
 
 /// Where a program is, given its full path or a name to look up in `PATH`. With
-/// `true`, also where uv puts programs, which `PATH` may lack.
+/// `true`, also where uv puts programs and in a checkout of its source, which
+/// `PATH` may lack.
 type FindProgram = dyn Fn(&str, bool) -> Option<PathBuf> + Send + Sync;
 
 impl Machine {
@@ -656,7 +660,7 @@ impl Components {
             Err(Way::Never(_)) => ("Not available", MenuInk::MUTED),
             Err(_) if state.has_failed => ("Install failed", MenuInk::Error),
             Err(_) if may_run => (NOT_FOUND, MenuInk::MUTED),
-            Err(_) => ("Not installed", MenuInk::Warning),
+            Err(_) => (NOT_INSTALLED, MenuInk::Warning),
         };
         let note = state.note.clone();
         let mut note = note.unwrap_or_else(|| Note::new(MenuInk::Info, ""));
@@ -718,6 +722,12 @@ impl Components {
         if status == NOT_FOUND {
             about =
                 format!("If you run it from a folder of your own, nothing is needed here. {about}");
+        } else if let (Some(setup), true) = (&component.setup, status == NOT_INSTALLED) {
+            about = format!(
+                "Already have it? Enter the full path of its {} program in Menu > Plugins > {} > \
+                 Settings, as the {}. {about}",
+                component.programs[0], setup.plugin_name, setup.label
+            );
         }
         if state.place.is_err() {
             offer(OpenPage, "Open web page");
@@ -757,6 +767,8 @@ impl Components {
 
 /// The status of a component that nobody said is missing.
 const NOT_FOUND: &str = "Not found";
+/// The status of one that the viewer, or a plugin that uses it, misses.
+const NOT_INSTALLED: &str = "Not installed";
 
 fn on_screen(menu: &PauseMenuState) -> bool {
     menu.paused && menu.screen == PauseScreen::Components
@@ -1535,6 +1547,10 @@ mod tests {
         let row = viewer.row(MEDIA_INDEX);
         assert_eq!(row.status, "Not installed");
         assert!(!row.about.contains(MAY_RUN));
+        let elsewhere =
+            "Already have it? Enter the full path of its media-index program in Menu > \
+                         Plugins > Embeddings > Settings, as the Daemon command.";
+        assert!(row.about.starts_with(elsewhere), "{}", row.about);
         viewer.show_panel("");
         assert_eq!(viewer.row(MEDIA_INDEX).status, "Not found");
         assert!(!viewer.get::<Components>().is_unanswered(MEDIA_INDEX));

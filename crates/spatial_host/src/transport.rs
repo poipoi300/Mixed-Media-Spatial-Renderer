@@ -27,8 +27,12 @@ const ENV_ALLOWLIST: &[&str] = &[
     "COMSPEC",
 ];
 
-const EMBEDDINGS_ENV_ALLOWLIST: &[&str] =
-    &["XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "MEDIA_INDEX_SOCKET"];
+const EMBEDDINGS_ENV_ALLOWLIST: &[&str] = &[
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "MEDIA_INDEX_SOCKET",
+    "MEDIA_INDEX_DIR",
+];
 
 fn worker_environment(plugin_id: &str) -> impl Iterator<Item = &'static str> {
     let is_embeddings = plugin_id == "builtin:embeddings";

@@ -142,6 +142,12 @@ install it and shows the exact command. Nothing runs until you press
 both at any time and looks for them again. Once media-index is installed, a
 button there lets the Embeddings plugin start it.
 
+A media-index you already have is used, not installed again. The viewer and the
+Embeddings plugin look in `PATH`, in uv's program folders, and in the `.venv` of
+a source checkout: the folder `MEDIA_INDEX_DIR` names, then `~/src/media-index`.
+For one anywhere else, enter the full path of its `media-index` program as the
+plugin's **Daemon command**.
+
 | Component | Windows | macOS | Linux |
 |---|---|---|---|
 | FFmpeg | winget | Homebrew | `pacman`, `apt-get`, `dnf` or `zypper`, after your system's password prompt |
