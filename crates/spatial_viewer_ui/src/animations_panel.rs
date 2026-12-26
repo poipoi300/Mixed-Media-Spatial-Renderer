@@ -6,15 +6,16 @@
 use std::collections::HashSet;
 
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
 
 use crate::menu_style::{
     menu_chassis, spawn_menu_body, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
+    ActiveMenuSlider,
 };
 use crate::{
-    set_button_color, set_disabled_button_color, set_disabled_switch, set_field, set_text_if_neq,
-    spawn_settings_slider, ButtonInteractionQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    dragged_sliders, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
+    set_text_if_neq, spawn_settings_slider, ButtonInteractionQuery, MenuSliderQuery,
+    PauseMenuState, PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -241,9 +242,10 @@ fn spawn_animation_trays(screen: &mut ChildSpawnerCommands) {
 /// "Disable animations" overrides take no input while it is on.
 pub fn handle_animation_buttons(
     mut settings: ResMut<AnimationSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    active_slider: Option<Res<ActiveMenuSlider>>,
+    sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
-    slider_query: Query<(&Interaction, &ViewerUiButton, &RelativeCursorPosition), With<Button>>,
 ) {
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
@@ -259,17 +261,14 @@ pub fn handle_animation_buttons(
             _ => {}
         }
     }
-    if settings.all_disabled || !mouse_buttons.pressed(MouseButton::Left) {
+    if settings.all_disabled {
         return;
     }
-    for (interaction, button, cursor_position) in &slider_query {
-        if *interaction != Interaction::Pressed
-            || !matches!(button, ViewerUiButton::SetAnimationScaleFromSlider)
-        {
-            continue;
-        }
-        if let Some(position) = crate::cursor_fraction(cursor_position) {
-            settings.set_duration_scale_from_slider(position.x);
+    for (button, fraction) in
+        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
+    {
+        if matches!(button, ViewerUiButton::SetAnimationScaleFromSlider) {
+            settings.set_duration_scale_from_slider(fraction);
         }
     }
 }
@@ -410,6 +409,7 @@ pub fn update_animation_button_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ui::RelativeCursorPosition;
 
     /// The animation scale slider reaches both ends of its range at its
     /// edges; Bevy's cursor position is centered on the slider.
@@ -427,6 +427,7 @@ mod tests {
                 Button,
                 Interaction::Pressed,
                 ViewerUiButton::SetAnimationScaleFromSlider,
+                crate::menu_style::MenuSlider::default(),
                 RelativeCursorPosition {
                     cursor_over: true,
                     normalized: Some(Vec2::new(x, 0.0)),

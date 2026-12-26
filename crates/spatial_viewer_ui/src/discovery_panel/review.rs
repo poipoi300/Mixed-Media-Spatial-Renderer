@@ -21,6 +21,7 @@ use crate::choice_control::{
 };
 use crate::context_menu::{ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection};
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
+use crate::focus::OwnKeys;
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
@@ -434,6 +435,8 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                         ..default()
                     },
                     ReviewGridRowsHost,
+                    // The arrows go from picture to picture.
+                    OwnKeys,
                 ));
                 scroll.spawn((
                     Node {

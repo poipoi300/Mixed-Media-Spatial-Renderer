@@ -33,17 +33,17 @@ enum Footer {
 }
 
 /// A pause screen: its name, panel and footer keys.
-struct Screen {
-    name: &'static str,
-    panel: ViewerUiPanel,
+pub(super) struct Screen {
+    pub(super) name: &'static str,
+    pub(super) panel: ViewerUiPanel,
     footer: &'static [Footer],
 }
 
-fn same<T>(a: &T, b: &T) -> bool {
+pub(super) fn same<T>(a: &T, b: &T) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-const SCREENS: &[Screen] = &[
+pub(super) const SCREENS: &[Screen] = &[
     Screen {
         name: "main",
         panel: ViewerUiPanel::PauseMain,
@@ -134,7 +134,7 @@ pub(super) fn layout_app(size: UVec2) -> App {
     app
 }
 
-fn layout_fixture() -> App {
+pub(super) fn layout_fixture() -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -162,7 +162,26 @@ fn layout_fixture() -> App {
     app
 }
 
-fn layout_camera(size: UVec2) -> Camera {
+/// What Bevy's own visibility pass does, which comes with its renderer.
+pub(super) fn inherit_visibility(
+    mut nodes: Query<(Entity, &mut InheritedVisibility)>,
+    own: Query<&Visibility>,
+    parents: Query<&ChildOf>,
+) {
+    for (entity, mut inherited) in &mut nodes {
+        let nearest = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .filter_map(|node| own.get(node).ok())
+            .find(|own| **own != Visibility::Inherited);
+        *inherited = if nearest == Some(&Visibility::Hidden) {
+            InheritedVisibility::HIDDEN
+        } else {
+            InheritedVisibility::VISIBLE
+        };
+    }
+}
+
+pub(super) fn layout_camera(size: UVec2) -> Camera {
     Camera {
         computed: ComputedCameraValues {
             target_info: Some(RenderTargetInfo {
@@ -239,7 +258,7 @@ fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
 
 /// Show `screen` the way the pause menu does, with every list row it can
 /// show filled in and every text written, so it is as tall as it gets.
-fn show(app: &mut App, screen: ViewerUiPanel) {
+pub(super) fn show(app: &mut App, screen: ViewerUiPanel) {
     let world = app.world_mut();
     let mut panels = world.query::<(&mut Node, &ViewerUiPanel)>();
     for (mut node, panel) in panels.iter_mut(world) {
@@ -285,7 +304,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
 }
 
 /// The laid-out rect of `entity`, in window pixels.
-fn rect(world: &World, entity: Entity) -> Rect {
+pub(super) fn rect(world: &World, entity: Entity) -> Rect {
     let node = world.get::<ComputedNode>(entity).expect("laid out");
     let center = world
         .get::<UiGlobalTransform>(entity)
@@ -295,7 +314,7 @@ fn rect(world: &World, entity: Entity) -> Rect {
 }
 
 /// Whether `entity` sits inside `ancestor`.
-fn inside(world: &World, entity: Entity, ancestor: Entity) -> bool {
+pub(super) fn inside(world: &World, entity: Entity, ancestor: Entity) -> bool {
     let mut current = entity;
     while let Some(parent) = world.get::<ChildOf>(current) {
         if parent.parent() == ancestor {

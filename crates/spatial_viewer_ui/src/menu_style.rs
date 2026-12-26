@@ -15,12 +15,13 @@ use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use spatial_theme::Theme;
 
 use crate::choice_control::{drawn_rect, logical_rect};
+use crate::focus::{drive_menu_focus, FocusRegion, MenuFocus};
 use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel,
     GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
-    HudLayoutSystems, HudSegment, HudSegmented, HudTheme, HudToggle, LabelInk, LampTone,
-    StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
+    HudLayoutSystems, HudSegment, HudSegmented, HudStateSystems, HudTheme, HudToggle, LabelInk,
+    LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
 use crate::kit::{self, KeySize, SwitchSize};
 use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
@@ -89,6 +90,16 @@ impl ActiveMenuSlider {
         }
     }
 
+    /// Puts `slider` at `fraction` for this frame, as a drag let go there does.
+    pub(crate) fn set_from_keys(&mut self, slider: Entity, fraction: f32) {
+        *self = Self {
+            entity: Some(slider),
+            released: true,
+            fraction: Some(fraction),
+            ..default()
+        };
+    }
+
     /// Reads the pointer along the track, to be called only while the slider
     /// is drawn: a hidden one keeps the value it was left at.
     fn follow(&mut self, cursor: Option<Vec2>) {
@@ -108,7 +119,15 @@ impl Plugin for MenuStylePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiCursor>()
             .init_resource::<ActiveMenuSlider>()
-            .add_systems(PreUpdate, sync_active_menu_slider.after(UiSystems::Focus))
+            .init_resource::<MenuFocus>()
+            .add_message::<bevy::input::keyboard::KeyboardInput>()
+            .add_systems(
+                PreUpdate,
+                (sync_active_menu_slider, drive_menu_focus)
+                    .chain()
+                    .after(UiSystems::Focus)
+                    .before(HudStateSystems),
+            )
             .add_systems(
                 Update,
                 (scroll_menu_bodies, crate::hover_tip::update_hover_tip),
@@ -265,6 +284,7 @@ pub(crate) type MenuPanel = (
     ViewerUiPanel,
     Interaction,
     FocusPolicy,
+    FocusRegion,
 );
 
 pub(crate) fn menu_chassis(panel: ViewerUiPanel, width: f32) -> MenuPanel {
@@ -275,12 +295,14 @@ pub(crate) fn menu_chassis(panel: ViewerUiPanel, width: f32) -> MenuPanel {
         panel,
         Interaction::default(),
         FocusPolicy::Block,
+        FocusRegion::page(),
     )
 }
 
 /// Keyboard-focus outline styled from `theme.focus` (`width_px`, `offset_px`,
-/// `ring`). Shown while `active` is `true` (keyboard focus, never pointer
-/// presses) and hidden otherwise.
+/// `ring`). Shown around the control the keyboard is at ([`MenuFocus`]), and
+/// while `active`, for what has the keyboard without it: a text box being
+/// typed into and the pictures Discover's own keys go through.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[require(Outline)]
 pub struct FocusRing {
@@ -294,13 +316,18 @@ impl FocusRing {
 }
 
 /// Updates [`Outline`] on every [`FocusRing`] from `theme.focus`.
-pub fn style_focus_rings(theme: Res<HudTheme>, mut rings: Query<(Ref<FocusRing>, &mut Outline)>) {
-    let theme_changed = theme.is_changed();
-    for (ring, mut outline) in &mut rings {
-        if !theme_changed && !ring.is_changed() {
+pub fn style_focus_rings(
+    theme: Res<HudTheme>,
+    focus: Option<Res<MenuFocus>>,
+    mut rings: Query<(Entity, Ref<FocusRing>, &mut Outline)>,
+) {
+    let all_changed = theme.is_changed() || focus.as_ref().is_some_and(|focus| focus.is_changed());
+    for (entity, ring, mut outline) in &mut rings {
+        if !all_changed && !ring.is_changed() {
             continue;
         }
-        let next = if ring.active {
+        let is_focused = focus.as_deref().is_some_and(|focus| focus.shows(entity));
+        let next = if ring.active || is_focused {
             Outline {
                 width: Val::Px(theme.focus.width_px),
                 offset: Val::Px(theme.focus.offset_px),
@@ -1158,7 +1185,7 @@ struct SliderCover;
 
 /// The LED display of a [`MenuSlider`].
 #[derive(Component, Clone, Copy, Debug, Default)]
-struct SliderDisplay;
+pub(crate) struct SliderDisplay;
 
 /// The hidden node whose width the settings systems set to the slider's
 /// value, as a percentage; the display shows that value.

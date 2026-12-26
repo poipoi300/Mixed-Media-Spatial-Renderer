@@ -259,6 +259,9 @@ pub fn field_hint(field: &ConfigField) -> String {
 pub struct ComboList {
     filter: TextEditBuffer,
     start: usize,
+    /// The option the arrows are at, among those that pass the filter. The
+    /// selected one until a key moves it.
+    highlight: Option<usize>,
 }
 
 impl Default for ComboList {
@@ -266,6 +269,7 @@ impl Default for ComboList {
         Self {
             filter: TextEditBuffer::new("", COMBO_FILTER_MAX_CHARS, false),
             start: 0,
+            highlight: None,
         }
     }
 }
@@ -286,9 +290,10 @@ impl ComboList {
         &mut self.filter
     }
 
-    /// Scrolls back to the top after a filter text change.
+    /// Back to the first match after a filter text change.
     pub(crate) fn reset_scroll(&mut self) {
         self.start = 0;
+        self.highlight = Some(0);
     }
 
     /// Index, among the filtered options, of the first row shown.
@@ -300,6 +305,7 @@ impl ComboList {
     pub fn reset(&mut self) {
         self.filter.reset("", COMBO_FILTER_MAX_CHARS, false);
         self.start = 0;
+        self.highlight = None;
     }
 
     /// Whether `option` passes the filter, by label or by value.
@@ -335,14 +341,14 @@ impl ComboList {
     /// Types `character` into the filter, back at the top of the list.
     pub fn push_char(&mut self, character: char) {
         if self.filter.insert_char(character) {
-            self.start = 0;
+            self.reset_scroll();
         }
     }
 
     /// Deletes the filter's last character, back at the top of the list.
     pub fn pop_char(&mut self) {
         self.filter.backspace();
-        self.start = 0;
+        self.reset_scroll();
     }
 
     /// Scrolls `rows` rows down (negative: up), within the filtered list.
@@ -367,6 +373,30 @@ impl ComboList {
         self.start = position
             .saturating_sub(COMBO_VISIBLE_ROWS / 2)
             .min(self.max_start(options));
+    }
+
+    /// Where the arrows are among the options that pass the filter.
+    fn highlighted(&self, options: &[ControlOption], selected: &str) -> Option<usize> {
+        let filtered = self.filtered(options);
+        let last = filtered.len().checked_sub(1)?;
+        let at = self
+            .highlight
+            .or_else(|| filtered.iter().position(|option| option.value == selected))
+            .unwrap_or(0);
+        Some(at.min(last))
+    }
+
+    /// Moves the arrows' place by `rows`, scrolling to keep it in view.
+    fn step_highlight(&mut self, rows: i32, options: &[ControlOption], selected: &str) {
+        let Some(at) = self.highlighted(options, selected) else {
+            return;
+        };
+        let last = self.filtered(options).len() - 1;
+        let next = at.saturating_add_signed(rows as isize).min(last);
+        self.highlight = Some(next);
+        self.start = self
+            .start
+            .clamp((next + 1).saturating_sub(COMBO_VISIBLE_ROWS), next);
     }
 
     fn max_start(&self, options: &[ControlOption]) -> usize {
@@ -1306,6 +1336,21 @@ impl MenuCombobox {
     /// Scrolls the list.
     pub fn scroll(&mut self, rows: i32) {
         self.list.scroll(rows, &self.choices.options);
+    }
+
+    /// Moves the arrows' place in the open list by `rows`.
+    pub(crate) fn step_highlight(&mut self, rows: i32) {
+        self.list
+            .step_highlight(rows, &self.choices.options, &self.choices.selected);
+    }
+
+    /// The visible row the arrows are at, unless the list is scrolled away
+    /// from it.
+    pub(crate) fn highlighted_row(&self) -> Option<usize> {
+        self.list
+            .highlighted(&self.choices.options, &self.choices.selected)?
+            .checked_sub(self.list.start)
+            .filter(|&row| row < COMBO_VISIBLE_ROWS)
     }
 
     /// The popup's heading line.

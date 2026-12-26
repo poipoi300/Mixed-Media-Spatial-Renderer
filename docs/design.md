@@ -471,6 +471,14 @@ advance table (bundled or dynamically loaded system font) and reserves wide
 (~1 em), emoji (~1.25 em), and zero-width combining advances for fallback
 characters.
 
+Menus are used from the keyboard through one focus (`focus.rs` in
+`spatial_viewer_ui`). A list, page or dialog takes part by carrying a
+`FocusRegion`, whose order says when Tab gets to it. Any button, switch, text
+box or slider spawned inside can then be reached and pressed: the press is the
+same `Interaction` a click makes, so a page handles it once. A dialog keeps the
+focus and returns it when it closes. A control that reads the arrows itself, such
+as Discover's picture grid, carries `OwnKeys`.
+
 `spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
 offline into `<id>.png`, a composite `sheet.png`, `index.html`, and
 `stamp.json` (keyed by a compile-time content hash embedded via `build.rs` over

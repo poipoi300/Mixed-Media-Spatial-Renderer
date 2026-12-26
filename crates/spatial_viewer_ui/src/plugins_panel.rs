@@ -23,6 +23,7 @@ use crate::choice_control::{
     spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
     MenuCombobox,
 };
+use crate::focus::FocusRegion;
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
 use crate::kit::spawn_step_keys;
@@ -1448,6 +1449,19 @@ impl PluginsPanel {
         self.plan = None;
     }
 
+    /// Escape answers the open question with its Cancel key. False when the
+    /// page asks nothing.
+    pub fn cancel_question(&mut self) -> bool {
+        let is_asking = self.confirm.is_some()
+            || self.uninstall.is_some()
+            || self.rollback.is_some()
+            || self.plan.is_some();
+        self.cancel_pending();
+        self.cancel_rollback();
+        self.cancel_plan();
+        is_asking
+    }
+
     pub fn install(&self) -> Option<&InstallProgress> {
         self.install.as_ref()
     }
@@ -2117,6 +2131,7 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                     ..default()
                 },
                 ViewerUiPanel::PluginConfirm(row_index),
+                FocusRegion::dialog(),
             ))
             .with_children(|confirm| {
                 confirm.spawn((
@@ -2186,6 +2201,7 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
                 ..default()
             },
             ViewerUiPanel::PluginRollbackPrompt,
+            FocusRegion::dialog(),
         ))
         .with_children(|prompt| {
             prompt.spawn((
@@ -2236,6 +2252,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
         },
         Chassis::tray(),
         ViewerUiPanel::PluginPlan,
+        FocusRegion::dialog(),
     ))
     .with_children(|plan| {
         plan.spawn(approval_text(

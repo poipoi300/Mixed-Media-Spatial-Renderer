@@ -331,6 +331,12 @@ pause camera look.
 | `Esc` | Leave a text field, clear the selection, open the pause menu or step back through menus |
 | `H` | Hide or show panels, the axis gizmo and video controls |
 
+In the menus, `Tab` and `Shift`+`Tab` go through the controls and the arrow
+keys go to the nearest one. `Enter` or `Space` presses it. `←` and `→` move a
+slider, in finer steps with `Shift`, and `Home` and `End` take it to its ends.
+Typing filters an open list. Discover's own shortcuts use some of these keys:
+they work until you press `Tab`, and again after `Esc`.
+
 Right-click a billboard to see its dimensions, format and size, open the
 file, copy its path or add it to a new folder. A file that can't be opened has
 a **FAILED** card with the reason. Its menu has the full error, **Copy error**

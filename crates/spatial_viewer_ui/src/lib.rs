@@ -19,6 +19,10 @@ pub use ellipsize::{
     measure_text_width_with_fonts, EllipsisMode,
 };
 mod experimental_panel;
+mod focus;
+#[cfg(test)]
+mod focus_tests;
+pub use focus::{FocusRegion, MenuFocus, OwnKeys};
 mod folder_panel;
 pub mod gallery_stamp;
 mod graphics;
@@ -2554,48 +2558,46 @@ pub fn handle_billboard_buttons(
     // A slider follows the held cursor (and release-frame motion) rather than
     // discrete presses, so it is read before the press-driven buttons below.
     let default_slider = menu_style::MenuSlider::default();
-    if mouse_buttons.pressed(MouseButton::Left) || mouse_buttons.just_released(MouseButton::Left) {
-        for (entity, interaction, slider, button, cursor_position) in &slider_query {
-            let Some(fraction) = menu_style::slider_drag_fraction(
-                entity,
-                interaction,
-                slider.unwrap_or(&default_slider),
-                cursor_position,
-                Some(&mouse_buttons),
-                active_slider.as_deref(),
-                None,
-            ) else {
-                continue;
-            };
-            // Both percentage sliders snap to 5% increments.
-            let stepped = || (fraction * 20.0).round() / 20.0;
-            match button {
-                ViewerUiButton::SetScoreStrengthFromSlider
-                    if scores.has_scores
-                        && billboard_controls.billboards_pill_expanded
-                        && fraction.is_finite() =>
-                {
-                    let strength = stepped();
-                    if billboard_controls.score_strength != strength {
-                        billboard_controls.score_strength = strength;
-                    }
+    for (entity, interaction, slider, button, cursor_position) in &slider_query {
+        let Some(fraction) = menu_style::slider_drag_fraction(
+            entity,
+            interaction,
+            slider.unwrap_or(&default_slider),
+            cursor_position,
+            Some(&mouse_buttons),
+            active_slider.as_deref(),
+            None,
+        ) else {
+            continue;
+        };
+        // Both percentage sliders snap to 5% increments.
+        let stepped = || (fraction * 20.0).round() / 20.0;
+        match button {
+            ViewerUiButton::SetScoreStrengthFromSlider
+                if scores.has_scores
+                    && billboard_controls.billboards_pill_expanded
+                    && fraction.is_finite() =>
+            {
+                let strength = stepped();
+                if billboard_controls.score_strength != strength {
+                    billboard_controls.score_strength = strength;
                 }
-                ViewerUiButton::SetTextureSharpnessFromSlider if fraction.is_finite() => {
-                    let sharpness = stepped();
-                    if billboard_controls.texture_sharpness != sharpness {
-                        billboard_controls.texture_sharpness = sharpness;
-                    }
-                }
-                ViewerUiButton::SetTextureBudgetFromSlider => {
-                    billboard_controls.set_texture_budget_from_slider(fraction);
-                }
-                ViewerUiButton::SetTileCacheBudgetFromSlider
-                    if billboard_controls.tile_cache_enabled =>
-                {
-                    billboard_controls.set_tile_cache_budget_from_slider(fraction);
-                }
-                _ => {}
             }
+            ViewerUiButton::SetTextureSharpnessFromSlider if fraction.is_finite() => {
+                let sharpness = stepped();
+                if billboard_controls.texture_sharpness != sharpness {
+                    billboard_controls.texture_sharpness = sharpness;
+                }
+            }
+            ViewerUiButton::SetTextureBudgetFromSlider => {
+                billboard_controls.set_texture_budget_from_slider(fraction);
+            }
+            ViewerUiButton::SetTileCacheBudgetFromSlider
+                if billboard_controls.tile_cache_enabled =>
+            {
+                billboard_controls.set_tile_cache_budget_from_slider(fraction);
+            }
+            _ => {}
         }
     }
 

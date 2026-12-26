@@ -227,7 +227,7 @@ pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
 
 /// Spawns the complete Discover modal (`ViewerUiPanel::Discover`).
 pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
-    let (mut panel_node, chassis, shadow, panel_id, interaction, focus_policy) =
+    let (mut panel_node, chassis, shadow, panel_id, interaction, focus_policy, region) =
         menu_chassis(ViewerUiPanel::Discover, MODAL_MAX_WIDTH);
     panel_node.height = Val::Px(MODAL_MAX_HEIGHT);
     panel_node.max_height = Val::Percent(100.0);
@@ -240,6 +240,7 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
             panel_id,
             interaction,
             focus_policy,
+            region.keeping_arrows(),
         ))
         .with_children(|menu| {
             // Anchor 1: Header (26 px): lamp, DISCOVER, workspace tabs, grille, job chip, ×.

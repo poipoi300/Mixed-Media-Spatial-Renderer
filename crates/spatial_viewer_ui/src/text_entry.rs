@@ -282,6 +282,33 @@ impl TextEntry {
         }
     }
 
+    /// Ends the edit because Tab goes on to the next control. What a form
+    /// takes on Enter is handed over; a box whose Enter starts something, such
+    /// as a search, keeps what was typed without starting it. False when the
+    /// box has its own use for Tab or is not on a menu.
+    pub(crate) fn leave_with_tab(&mut self) -> bool {
+        match self.editing {
+            Some(
+                TextEntryTarget::SourceField
+                | TextEntryTarget::PluginField
+                | TextEntryTarget::PluginSpec,
+            ) => self.submit(),
+            Some(
+                TextEntryTarget::ControlsFilter
+                | TextEntryTarget::SessionCommand
+                | TextEntryTarget::DiscoveryQuery,
+            ) => self.cancel(),
+            Some(
+                TextEntryTarget::FolderName
+                | TextEntryTarget::Search
+                | TextEntryTarget::PluginSurface
+                | TextEntryTarget::TargetPole(_),
+            )
+            | None => return false,
+        }
+        true
+    }
+
     /// Advances the idle timer for a focused [`TextEntryTarget::TargetPole`].
     /// When `TEXT_IDLE_COMMIT_SECS` have elapsed without a keystroke since the
     /// last edit, records the draft as submitted (keeping focus) and returns

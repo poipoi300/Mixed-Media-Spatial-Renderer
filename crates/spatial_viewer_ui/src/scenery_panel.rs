@@ -8,7 +8,6 @@
 //! from those each frame.
 
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
 use spatial_theme::Rgba;
 
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
@@ -18,16 +17,16 @@ use crate::kit::{segment_node, track_node, KeySize};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
     spawn_menu_key, spawn_menu_text, spawn_slider_with_head, spawn_small_key_content,
-    spawn_toggle_row, spawn_tray, well_row, KeyRow, MenuInk, MenuText,
+    spawn_toggle_row, spawn_tray, well_row, ActiveMenuSlider, KeyRow, MenuInk, MenuText,
 };
 use crate::scenery::{
     Background, Preset, SceneryRequest, ScenerySettings, SceneryStatus, SceneryTool, SceneryView,
     PRESETS,
 };
 use crate::{
-    cursor_fraction, display_if, set_button_color, set_disabled_switch, set_field,
-    ButtonInteractionQuery, PauseScreen, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, dragged_sliders, set_button_color, set_disabled_switch, set_field,
+    ButtonInteractionQuery, MenuSliderQuery, PauseScreen, UiButtonColorQuery, UiPanelQuery,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Width of the Scenery screen's panel.
@@ -753,9 +752,10 @@ fn handle_scenery_input(
     status: Res<SceneryStatus>,
     mut ui: ResMut<SceneryUi>,
     mut requests: MessageWriter<SceneryRequest>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    active_slider: Option<Res<ActiveMenuSlider>>,
     presses: ButtonInteractionQuery,
-    sliders: Query<(&Interaction, &ViewerUiButton, &RelativeCursorPosition), With<Button>>,
+    sliders: MenuSliderQuery,
 ) {
     for (interaction, pressed) in &presses {
         let (Interaction::Pressed, ViewerUiButton::Scenery(control)) = (interaction, *pressed)
@@ -775,22 +775,16 @@ fn handle_scenery_input(
         }
         scene.set_if_neq(next);
     }
-    if !mouse_buttons.pressed(MouseButton::Left) {
-        return;
-    }
-    for (interaction, held, cursor) in &sliders {
-        let (Interaction::Pressed, ViewerUiButton::Scenery(SceneryControl::Slider(dial))) =
-            (interaction, *held)
-        else {
+    for (button, fraction) in
+        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
+    {
+        let ViewerUiButton::Scenery(SceneryControl::Slider(dial)) = button else {
             continue;
         };
         if !control_enabled(SceneryControl::Slider(dial), &scene, &status) {
             continue;
         }
-        let Some(position) = cursor_fraction(cursor) else {
-            continue;
-        };
-        let value = dial.value_at(position.x);
+        let value = dial.value_at(fraction);
         if dial.get(&scene, ui.swatch) != value {
             dial.set(&mut scene, ui.swatch, value);
         }
@@ -978,6 +972,7 @@ mod tests {
     use crate::hud_style::HudToggle;
     use crate::menu_style::MenuSlider;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::ui::RelativeCursorPosition;
     use std::path::PathBuf;
 
     fn sky() -> ScenerySettings {
@@ -1241,6 +1236,7 @@ mod tests {
             Button,
             Interaction::Pressed,
             ViewerUiButton::Scenery(SceneryControl::Slider(Dial::Red)),
+            MenuSlider::default(),
             RelativeCursorPosition {
                 cursor_over: true,
                 normalized: Some(Vec2::new(0.5, 0.0)),

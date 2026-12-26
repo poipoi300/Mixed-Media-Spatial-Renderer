@@ -27,7 +27,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
 
-use crate::{ControlPanelState, TextEntry};
+use crate::{ControlPanelState, MenuFocus, TextEntry};
 
 /// How many bindings each action can have.
 pub const SLOT_COUNT: usize = 2;
@@ -57,6 +57,9 @@ pub struct TypingFocus {
     /// text entry): `PauseMenu` and `Step*` navigation stay readable while
     /// camera/world shortcuts stand down.
     plugin_keyboard: bool,
+    /// A menu control has the keyboard focus: the arrows, Enter and Space are
+    /// its, not Discover's.
+    menu_control: bool,
 }
 
 impl TypingFocus {
@@ -103,6 +106,7 @@ pub fn update_typing_focus(
     window_focus: Res<WindowKeyboardFocus>,
     plugin_focus: Option<Res<PluginKeyboardFocus>>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
+    menu_focus: Option<Res<MenuFocus>>,
     mut focus: ResMut<TypingFocus>,
 ) {
     let window_keyboard = window_focus.holder.is_some();
@@ -118,17 +122,98 @@ pub fn update_typing_focus(
     let typing = text_typing || window_keyboard || plugin_keyboard;
     let capturing = editor.holds_input();
     let text_entry_active = !window_keyboard && text_typing;
+    let menu_control = menu_focus.is_some_and(|focus| focus.takes_keys());
     if focus.typing != typing
+        || focus.menu_control != menu_control
         || focus.text_typing != text_entry_active
         || focus.capturing != capturing
         || focus.window_keyboard != window_keyboard
         || focus.plugin_keyboard != plugin_keyboard
     {
         focus.typing = typing;
+        focus.menu_control = menu_control;
         focus.text_typing = text_entry_active;
         focus.capturing = capturing;
         focus.window_keyboard = window_keyboard;
         focus.plugin_keyboard = plugin_keyboard;
+    }
+}
+
+/// A key that works the menus. These are the keys every desktop uses, and only
+/// an open menu reads them, so they are not among the bindings to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuKey {
+    Next,
+    Previous,
+    Up,
+    Down,
+    /// `fine` with Shift, for sliders.
+    Left {
+        fine: bool,
+    },
+    Right {
+        fine: bool,
+    },
+    First,
+    Last,
+    Enter,
+    Space,
+}
+
+impl MenuKey {
+    fn of(key: KeyCode, shift: bool) -> Option<Self> {
+        Some(match key {
+            KeyCode::Tab if shift => Self::Previous,
+            KeyCode::Tab => Self::Next,
+            KeyCode::ArrowUp => Self::Up,
+            KeyCode::ArrowDown => Self::Down,
+            KeyCode::ArrowLeft => Self::Left { fine: shift },
+            KeyCode::ArrowRight => Self::Right { fine: shift },
+            KeyCode::Home => Self::First,
+            KeyCode::End => Self::Last,
+            KeyCode::Enter | KeyCode::NumpadEnter => Self::Enter,
+            KeyCode::Space => Self::Space,
+            _ => return None,
+        })
+    }
+}
+
+/// This frame's [`MenuKey`]s, with the repeats of a held arrow or Tab.
+#[derive(SystemParam)]
+pub(crate) struct MenuKeys<'w, 's> {
+    events: MessageReader<'w, 's, KeyboardInput>,
+    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
+    focus: Option<Res<'w, TypingFocus>>,
+}
+
+impl MenuKeys<'_, '_> {
+    /// Nothing while a binding is being captured or a window or plugin panel
+    /// has the keyboard, or with Ctrl or Alt held.
+    pub(crate) fn read(&mut self) -> Vec<MenuKey> {
+        let held = self
+            .keys
+            .as_deref()
+            .map(Modifiers::held)
+            .unwrap_or_default();
+        let is_taken = self
+            .focus
+            .as_deref()
+            .is_some_and(|focus| focus.capturing || focus.window_keyboard || focus.plugin_keyboard);
+        let shift = held == Modifiers::SHIFT;
+        self.events
+            .read()
+            .filter(|event| event.state.is_pressed() && !is_taken)
+            .filter(|_| shift || held.is_empty())
+            .filter_map(|event| {
+                MenuKey::of(event.key_code, shift)
+                    .filter(|key| !event.repeat || !matches!(key, MenuKey::Enter | MenuKey::Space))
+            })
+            .collect()
+    }
+
+    /// Text is being typed, or an option list is open.
+    pub(crate) fn is_typing(&self) -> bool {
+        self.focus.as_deref().is_some_and(|focus| focus.text_typing)
     }
 }
 
@@ -552,6 +637,16 @@ pub enum ActionContext {
 }
 
 impl ActionContext {
+    fn is_discover(self) -> bool {
+        matches!(
+            self,
+            Self::Discovery
+                | Self::DiscoveryTarget
+                | Self::DiscoveryReview
+                | Self::DiscoveryPreview
+        )
+    }
+
     pub fn overlaps(self, other: Self) -> bool {
         match (self, other) {
             (Self::WindowKeyboard, other) | (other, Self::WindowKeyboard) => {
@@ -1691,9 +1786,16 @@ impl InputReading<'_> {
             action.reads_while_typing() || action.context() == ActionContext::TextEntry
         };
         let keys_stand_down = self.focus.typing && !reads_anyway;
+        let is_taken = |chord: Chord| {
+            let is_menu_key = self.focus.menu_control
+                && action.context().is_discover()
+                && chord.modifiers.is_within(Modifiers::SHIFT)
+                && matches!(chord.input, Input::Key(key) if MenuKey::of(key, false).is_some());
+            is_menu_key || (keys_stand_down && chord.input.is_keyboard())
+        };
         let held = Modifiers::held(self.keys);
         self.bindings.chords(action).any(|chord| {
-            !(keys_stand_down && chord.input.is_keyboard())
+            !is_taken(chord)
                 && (!chord.double_tap || self.taps.doubled(chord.input))
                 && self.input(chord.input, phase)
                 // Modifiers start a press; letting go of one first still
@@ -2241,7 +2343,8 @@ mod tests {
                     check(&path);
                     continue;
                 }
-                if path.extension().is_none_or(|ext| ext != "rs") {
+                // Tests press keys; they read none.
+                if name.ends_with("_tests.rs") || path.extension().is_none_or(|ext| ext != "rs") {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).expect("source file");

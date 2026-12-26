@@ -13,6 +13,7 @@ use super::state::{
     DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, Panel, PreviewTextureBank,
 };
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
+use crate::focus::FocusRegion;
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     ui_color, Chassis, EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, LabelInk,
@@ -195,6 +196,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         bevy::ui::FocusPolicy::Block,
         WheelCaptureArea,
         PreviewOverlayRoot,
+        FocusRegion::dialog().keeping_arrows(),
     ))
     .with_children(|lb| {
         // Left: image stage with Prev / Next chevrons.

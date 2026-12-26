@@ -57,12 +57,13 @@ use spatial_viewer_ui::{
     BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
     ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
     EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
-    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, NavigationRequest,
-    NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
-    PluginKeyboardFocus, PluginUiEvent, PluginUiEvents, RenderResolutionSettings, ScoreHudState,
-    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
-    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, MenuFocus,
+    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PauseScreen,
+    PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus, PluginUiEvent, PluginUiEvents,
+    PluginsPanel, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
+    SessionHudState, SourcesForm, StartMenuState, TextEntry, TextEntryTarget, TypingFocus,
+    UiInputCapture, ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS,
+    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 #[cfg(test)]
@@ -2754,8 +2755,8 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
 
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
-/// clears, then the selection clears, and only then does the pause menu open
-/// (or step back a level).
+/// clears, then the selection clears, then a question on the Plugins page is
+/// cancelled, and only then does the pause menu open (or step back a level).
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2771,6 +2772,8 @@ fn toggle_pause_menu(
     mut active_plugin_text: Option<ResMut<ActivePluginTextInput>>,
     mut plugin_ui_events: Option<ResMut<PluginUiEvents>>,
     mut discovery_panel: Option<ResMut<spatial_viewer_ui::discovery_panel::Panel>>,
+    plugins_panel: Option<ResMut<PluginsPanel>>,
+    menu_focus: Option<ResMut<MenuFocus>>,
     mut query: Query<&mut FlyCamera>,
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
@@ -2870,7 +2873,17 @@ fn toggle_pause_menu(
         return;
     }
     if pause_menu.discovering() && !pause_menu.paused {
-        pause_menu.close_discovery();
+        // Discover has shortcuts on the keys that work its controls, and gets
+        // them back first.
+        if !menu_focus.is_some_and(|mut focus| focus.leave()) {
+            pause_menu.close_discovery();
+        }
+        return;
+    }
+    if pause_menu.paused
+        && pause_menu.screen == PauseScreen::Plugins
+        && plugins_panel.is_some_and(|mut panel| panel.cancel_question())
+    {
         return;
     }
     if !pause_menu.paused
@@ -4340,6 +4353,52 @@ mod tests {
             let pause = app.world().resource::<PauseMenuState>();
             assert!(!pause.discovering());
             assert!(!pause.paused);
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_plugin_question_before_it_leaves_the_page() {
+        use spatial_api::PluginsListResponse;
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        let mut plugins = PluginsPanel::default();
+        plugins.set_supported(true);
+        plugins.set_connected(true);
+        plugins.show_list(PluginsListResponse {
+            plugins: vec![],
+            rollback_available: true,
+        });
+        plugins.begin_rollback();
+        plugins.resolve_rollback_preview(None);
+        app.insert_resource(plugins)
+            .insert_resource(PauseMenuState {
+                paused: true,
+                screen: PauseScreen::Plugins,
+                ..default()
+            })
+            .add_systems(Update, toggle_pause_menu);
+        let Input::Key(escape) = app
+            .world()
+            .resource::<ControlBindings>()
+            .chords(Action::PauseMenu)
+            .next()
+            .unwrap()
+            .input
+        else {
+            panic!("the default pause binding is a keyboard key");
+        };
+        for expected in [PauseScreen::Plugins, PauseScreen::Main] {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(escape);
+            app.update();
+            let world = app.world();
+            assert!(world
+                .resource::<PluginsPanel>()
+                .pending_rollback()
+                .is_none());
+            assert_eq!(world.resource::<PauseMenuState>().screen, expected);
         }
     }
 

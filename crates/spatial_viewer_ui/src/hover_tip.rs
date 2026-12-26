@@ -322,6 +322,7 @@ pub fn update_hover_tip(
     pause_menu: Option<Res<crate::PauseMenuState>>,
     in_world: Option<Res<crate::DiscoverInWorld>>,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
+    menu_focus: Option<Res<crate::MenuFocus>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     sources: HoverTipSourceQuery,
     surfaces: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<TipSurface>>,
@@ -400,7 +401,10 @@ pub fn update_hover_tip(
                         },
                     ));
                 }
-            } else if focus.is_some_and(|ring| ring.active)
+            } else if (focus.is_some_and(|ring| ring.active)
+                || menu_focus
+                    .as_deref()
+                    .is_some_and(|focus| focus.shows(entity)))
                 && best_focus
                     .as_ref()
                     .is_none_or(|(best_stack, ..)| stack >= *best_stack)

@@ -37,6 +37,7 @@ use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
 };
 use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
+use crate::focus::OwnKeys;
 use crate::hover_tip::{HoverTip, HoverTipAnchor};
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
@@ -420,6 +421,8 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
             HoverTip::default(),
             HoverTipAnchor::default(),
             TargetViewportContainer,
+            // The arrows turn the view.
+            OwnKeys,
         ))
         .with_children(|vp| {
             // 3D rendered perspective image.
