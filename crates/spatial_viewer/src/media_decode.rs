@@ -4822,7 +4822,7 @@ mod tests {
     fn decode_video_still_hanging_stand_in_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
             describe_process_state, is_process_gone, read_recorded_pids, run_with_watchdog,
-            wait_until_process_gone, write_script, PidFileCleanupGuard,
+            until_stand_in_ran, wait_until_process_gone, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_hang");
@@ -4840,19 +4840,17 @@ mod tests {
         let fake_video = dir.path().join("hang.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let started = Instant::now();
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_video_still hanging stand-in",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 1.0, 64)
-            },
-        )
-        .expect_err("hanging stand-in must return an error");
-        let elapsed = started.elapsed();
+        let (timeout, elapsed, error) = until_stand_in_ran(&[&pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            let started = Instant::now();
+            let error = run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still hanging stand-in",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 1.0, 64),
+            )
+            .expect_err("hanging stand-in must return an error");
+            (timeout, started.elapsed(), error)
+        });
 
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
@@ -4860,7 +4858,8 @@ mod tests {
         );
         let top_message = error.to_string();
         assert!(
-            top_message.contains("hang.mp4") && top_message.contains("0.8s"),
+            top_message.contains("hang.mp4")
+                && top_message.contains(&format!("{:.1}s", timeout.as_secs_f64())),
             "outermost error message must name file and timeout, got: {top_message}"
         );
         assert!(
@@ -4891,7 +4890,8 @@ mod tests {
     #[test]
     fn decode_video_still_skips_fallback_after_seek_timeout() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_one_attempt");
@@ -4913,17 +4913,15 @@ mod tests {
         let fake_video = dir.path().join("seek_hang.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_video_still seek timeout skip",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
-            },
-        )
-        .expect_err("hanging seek must return an error");
+        let error = until_stand_in_ran(&[&seek_pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still seek timeout skip",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 5.0, 64),
+            )
+            .expect_err("hanging seek must return an error")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
 
         assert!(
@@ -4937,7 +4935,8 @@ mod tests {
     #[test]
     fn decode_video_still_shares_budget_across_seek_failure_and_fallback() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_shared_budget");
@@ -4993,24 +4992,19 @@ mod tests {
             ),
         );
 
-        // A busy machine may take longer than the budget to start the script,
-        // which then records nothing: give it more until it has.
-        for budget in [300, 3_000, 30_000].map(Duration::from_millis) {
+        let error = until_stand_in_ran(&[&seek_pid_file, &fallback_pid_file], |budget| {
             let (script, video) = (script.clone(), fake_video.clone());
-            let error = run_with_watchdog(
+            run_with_watchdog(
                 crate::test_fixtures::TEST_HANG_TIMEOUT,
                 "decode_video_still shared budget",
                 move || decode_video_still_with(script.as_os_str(), budget, &video, 5.0, 64),
             )
-            .expect_err("hanging fallback must time out within shared budget");
-            assert!(
-                error.downcast_ref::<CommandTimedOut>().is_some(),
-                "expected CommandTimedOut, got: {error:#}"
-            );
-            if seek_pid_file.exists() && fallback_pid_file.exists() {
-                break;
-            }
-        }
+            .expect_err("hanging fallback must time out within shared budget")
+        });
+        assert!(
+            error.downcast_ref::<CommandTimedOut>().is_some(),
+            "expected CommandTimedOut, got: {error:#}"
+        );
 
         assert_single_pid_reaped(&seek_pid_file, "shared-budget seek attempt");
         assert_single_pid_reaped(&fallback_pid_file, "shared-budget fallback attempt");
@@ -5163,7 +5157,8 @@ mod tests {
     #[test]
     fn decode_video_still_times_out_on_endless_stdout_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_endless");
@@ -5181,17 +5176,15 @@ mod tests {
         let fake_video = dir.path().join("endless.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_video_still endless stdout",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
-            },
-        )
-        .expect_err("endless stdout must time out");
+        let error = until_stand_in_ran(&[&pid_file], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still endless stdout",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 0.0, 64),
+            )
+            .expect_err("endless stdout must time out")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
         assert_single_pid_reaped(&pid_file, "endless stdout");
     }
@@ -5200,7 +5193,8 @@ mod tests {
     #[test]
     fn decode_video_still_close_stdout_then_hang_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran, write_script,
+            PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_close_stdout");
@@ -5222,17 +5216,15 @@ mod tests {
         let fake_video = dir.path().join("close_stdout.mp4");
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(750);
-        let script_clone = script.clone();
-        let video_clone = fake_video.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_video_still close stdout then hang",
-            move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
-            },
-        )
-        .expect_err("stand-in hanging after closing stdout must time out");
+        let error = until_stand_in_ran(&[&pid_file, &closed_marker], |timeout| {
+            let (script, video) = (script.clone(), fake_video.clone());
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_video_still close stdout then hang",
+                move || decode_video_still_with(script.as_os_str(), timeout, &video, 0.0, 64),
+            )
+            .expect_err("stand-in hanging after closing stdout must time out")
+        });
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
         assert!(
             closed_marker.exists(),

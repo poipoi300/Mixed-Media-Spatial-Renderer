@@ -659,6 +659,24 @@ pub(crate) mod test_support {
         (script, cleanup)
     }
 
+    /// Runs `attempt` with a short time limit, and with longer ones for as
+    /// long as the stand-in left one of `marks` unwritten: on a busy machine
+    /// the limit can pass before the script gets to run.
+    #[cfg(unix)]
+    pub(crate) fn until_stand_in_ran<T>(
+        marks: &[&Path],
+        mut attempt: impl FnMut(Duration) -> T,
+    ) -> T {
+        let mut limit = Duration::from_millis(750);
+        loop {
+            let result = attempt(limit);
+            if limit > Duration::from_secs(20) || marks.iter().all(|mark| mark.exists()) {
+                return result;
+            }
+            limit *= 6;
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn read_recorded_pids(path: &Path) -> Vec<libc::pid_t> {
         fs::read_to_string(path)
@@ -859,14 +877,15 @@ mod tests {
             ),
         );
 
-        let timeout = Duration::from_millis(750);
-        let script_clone = script.clone();
-        let error = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "run_command_bounded close-stdout hang",
-            move || run_command_bounded(Command::new(&script_clone), 64, Instant::now() + timeout),
-        )
-        .expect_err("child hanging after closing stdout must time out");
+        let error = test_support::until_stand_in_ran(&[&pid_file, &closed_marker], |timeout| {
+            let script = script.clone();
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "run_command_bounded close-stdout hang",
+                move || run_command_bounded(Command::new(script), 64, Instant::now() + timeout),
+            )
+            .expect_err("child hanging after closing stdout must time out")
+        });
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"

@@ -14787,7 +14787,7 @@ mod tests {
     #[test]
     fn hanging_video_still_worker_completes_and_marks_billboard_failed() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, until_stand_in_ran, write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -14798,7 +14798,6 @@ mod tests {
 
         let pid_file = dir.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
         let video_path = dir.join("hang_loader.mp4");
         std::fs::write(&video_path, b"synthetic video").unwrap();
@@ -14808,31 +14807,37 @@ mod tests {
         point.path = video_arc.clone();
         point.display_face_path = Some(video_arc);
 
-        let mut state = ImageLoadingState::new(vec![point.clone()], 64 * 1024 * 1024, 2, 0);
-        state.ignore_receive_time_budget = true;
         let mut tiers = BillboardTierStore::default();
         tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
         tiers.set_hero_in_flight(point.image_id, true);
 
-        start_image_load_with_base_and_mid(
-            &mut state,
-            point.clone(),
-            64,
-            Some(1.0),
-            Vec::new(),
-            None,
-            None,
-            None,
-        );
-
-        let wait_deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
-        while state.decode_workers.load(AtomicOrdering::Acquire) > 0 || state.completed.is_empty() {
-            assert!(
-                Instant::now() < wait_deadline,
-                "image loader worker hung on hanging video still"
+        let (limit, mut state) = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let mut state = ImageLoadingState::new(vec![point.clone()], 64 * 1024 * 1024, 2, 0);
+            state.ignore_receive_time_budget = true;
+            start_image_load_with_base_and_mid(
+                &mut state,
+                point.clone(),
+                64,
+                Some(1.0),
+                Vec::new(),
+                None,
+                None,
+                None,
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+
+            let wait_deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
+            while state.decode_workers.load(AtomicOrdering::Acquire) > 0
+                || state.completed.is_empty()
+            {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "image loader worker hung on hanging video still"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (limit, state)
+        });
         assert_eq!(state.decode_workers.load(AtomicOrdering::Acquire), 0);
 
         // Inspect the queued completion message before feeding it through
@@ -14850,7 +14855,8 @@ mod tests {
             Ok(_) => panic!("hanging video still must not succeed"),
         };
         assert!(
-            err_message.contains("hang_loader.mp4") && err_message.contains("0.8s"),
+            err_message.contains("hang_loader.mp4")
+                && err_message.contains(&format!("{:.1}s", limit.as_secs_f64())),
             "image loader error message must name file and timeout, got: {err_message}"
         );
         state.completed.push_front(completion);
