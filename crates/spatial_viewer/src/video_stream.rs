@@ -8,15 +8,16 @@ use crate::media_decode::{
     video_decode_side, video_stream_arguments, MediaLocation, SubtitleBurn, VideoSource,
     VideoTiming, DEFAULT_MAX_VIDEO_FPS,
 };
-use crate::media_probe::MediaProbe;
+use crate::media_probe::{MediaProbe, VideoStreamInfo};
 use crate::video_frame::Frame;
 
-/// Frames a stream decodes ahead of the playhead, in seconds of playback.
-/// Bound the number of uncompressed source frames as well as the duration.
-/// One 4K P010 frame already occupies almost 24 MiB.
-const VIDEO_READ_AHEAD_SECONDS: f32 = 0.5;
-const VIDEO_MIN_READ_AHEAD_FRAMES: usize = 2;
-const VIDEO_MAX_READ_AHEAD_FRAMES: usize = 4;
+/// Keep up to half a second available without queuing more than 64 MiB
+/// per decoder at its probed size. A single large frame can always pass.
+fn read_ahead_frames(fps: f32, frame_bytes: Option<usize>) -> usize {
+    let by_bytes = frame_bytes.map_or(1, |bytes| 64 * 1024 * 1024 / bytes.max(1));
+    ((fps * 0.5).ceil() as usize).min(by_bytes).clamp(1, 30)
+}
+
 /// A playhead this far past the last frame a stream decoded is reached
 /// sooner by restarting ffmpeg at it (one keyframe seek) than by decoding
 /// every frame up to it.
@@ -315,11 +316,8 @@ impl VideoPlaybackState {
             return None;
         }
         if active.stream_must_restart(timing, target, position.advancing) {
-            let native = probe
-                .info()
-                .and_then(|i| i.video.as_ref())
-                .and_then(|v| v.native.as_ref());
-            active.start_stream(image_id, timing, target, native);
+            let video = probe.info().and_then(|i| i.video.as_ref());
+            active.start_stream(image_id, timing, target, video);
         }
         let image = active.read_stream_to(image_id, target);
         if active.broken
@@ -411,12 +409,13 @@ impl ActiveVideoPlayback {
         image_id: usize,
         timing: VideoTiming,
         start_frame_index: u64,
-        native: Option<&crate::video_frame::Native>,
+        video: Option<&VideoStreamInfo>,
     ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
-        let read_ahead_frames = ((timing.fps() * VIDEO_READ_AHEAD_SECONDS).ceil() as usize)
-            .clamp(VIDEO_MIN_READ_AHEAD_FRAMES, VIDEO_MAX_READ_AHEAD_FRAMES);
+        let native = video.and_then(|v| v.native.as_ref());
+        let planes = native.map(|f| f.planes).unwrap_or_default();
+        let bytes = video.and_then(|v| planes.len(UVec2::new(v.width, v.height)));
         match crate::video_frame::spawn(
             format!("video-{image_id}"),
             video_stream_arguments(
@@ -433,8 +432,8 @@ impl ActiveVideoPlayback {
                 native,
             ),
             side,
-            read_ahead_frames,
-            native.map(|format| format.planes).unwrap_or_default(),
+            read_ahead_frames(timing.fps(), bytes),
+            planes,
             |frame, _| frame,
         ) {
             Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
@@ -595,6 +594,15 @@ mod tests {
 
     fn timing(state: &VideoPlaybackState) -> VideoTiming {
         state.active[&VIDEO].timing.expect("probed")
+    }
+
+    #[test]
+    fn read_ahead_keeps_half_a_second_only_when_the_frames_fit() {
+        assert_eq!(read_ahead_frames(60., Some(256 * 144 * 4)), 30);
+        assert_eq!(read_ahead_frames(24., Some(1024 * 576 * 4)), 12);
+        assert_eq!(read_ahead_frames(60., Some(3840 * 2160 * 3)), 2);
+        assert_eq!(read_ahead_frames(60., Some(8192 * 4096 * 4)), 1);
+        assert_eq!(read_ahead_frames(60., None), 1);
     }
 
     #[test]
