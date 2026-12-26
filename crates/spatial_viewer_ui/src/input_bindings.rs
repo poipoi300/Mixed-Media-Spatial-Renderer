@@ -1488,16 +1488,35 @@ impl ControlBindings {
     /// rebound and `toggled` for the held actions made to toggle. What
     /// cannot apply (an action that cannot be rebound, a required one left
     /// unbound) keeps its default.
+    ///
+    /// A default that a later viewer added may be a chord the user already
+    /// gave another action. The user's stays, and the default is left out.
     pub fn with_saved(
         slots: impl IntoIterator<Item = (Action, Slots)>,
         toggled: impl IntoIterator<Item = Action>,
     ) -> Self {
         let mut bindings = Self::default();
+        let mut chosen = HashSet::new();
         for (action, saved) in slots {
             let unbound = saved.iter().all(Option::is_none);
             if action.rebindable() && !(unbound && action.required()) {
                 bindings.slots.insert(action, saved);
+                chosen.insert(action);
             }
+        }
+        for &action in Action::ALL {
+            if chosen.contains(&action) || action.required() {
+                continue;
+            }
+            let Some(mut slots) = action.default_slots() else {
+                continue;
+            };
+            for slot in &mut slots {
+                if slot.is_some_and(|chord| bindings.user_took(action, chord)) {
+                    *slot = None;
+                }
+            }
+            bindings.slots.insert(action, slots);
         }
         bindings.toggled = toggled
             .into_iter()
@@ -1586,12 +1605,39 @@ impl ControlBindings {
         *self = Self::default();
     }
 
-    /// The actions whose own slots differ from their defaults, with them.
+    /// What [`Self::with_saved`] needs to restore the slots: those that differ
+    /// from their defaults, and the defaults kept on a chord the user also
+    /// gave another action, which it would leave out.
     pub fn changed_slots(&self) -> impl Iterator<Item = (Action, Slots)> + '_ {
         Action::ALL.iter().filter_map(|&action| {
             let slots = *self.slots.get(&action)?;
-            (Some(slots) != action.default_slots()).then_some((action, slots))
+            let shared = |chord: &Chord| self.user_took(action, *chord);
+            let kept = Some(slots) == action.default_slots() && !slots.iter().flatten().any(shared);
+            (!kept).then_some((action, slots))
         })
+    }
+
+    /// Whether the user gave `chord` to another action, which `action` would
+    /// get in the way of.
+    fn user_took(&self, action: Action, chord: Chord) -> bool {
+        let owners = Action::ALL.iter().copied();
+        owners
+            .filter(|&other| other != action && other.shares_with().is_none())
+            .any(|other| {
+                self.chords(other).any(|bound| {
+                    !other.ships_with(bound) && Self::clash(action, chord, other, bound)
+                })
+            })
+    }
+
+    /// Whether `chord` for `first` and `other` for `second` are one press
+    /// that both answer to.
+    fn clash(first: Action, chord: Chord, second: Action, other: Chord) -> bool {
+        let in_the_world = first.context().meets_in_the_world(second.context());
+        (in_the_world || first.context().overlaps(second.context()))
+            && !(first.modifies_another() && second.modifies_another())
+            && chord.overlaps(other)
+            && !(in_the_world && first.ships_with(chord) && second.ships_with(other))
     }
 
     /// The held actions that toggle, in [`Action::ALL`] order.
@@ -1617,19 +1663,11 @@ impl ControlBindings {
         let mut conflicts = Vec::new();
         for (index, &first) in owners.iter().enumerate() {
             for &second in &owners[index + 1..] {
-                let in_the_world = first.context().meets_in_the_world(second.context());
-                if !(in_the_world || first.context().overlaps(second.context()))
-                    || (first.modifies_another() && second.modifies_another())
-                {
-                    continue;
-                }
                 for chord in self.chords(first) {
-                    if self.chords(second).any(|other| {
-                        chord.overlaps(other)
-                            && !(in_the_world
-                                && first.ships_with(chord)
-                                && second.ships_with(other))
-                    }) {
+                    if self
+                        .chords(second)
+                        .any(|other| Self::clash(first, chord, second, other))
+                    {
                         conflicts.push(BindingConflict {
                             chord,
                             actions: [first, second],
@@ -2503,13 +2541,13 @@ mod tests {
     fn saved_bindings_apply_where_they_can() {
         let bindings = ControlBindings::with_saved(
             [
-                (Action::MoveDown, [Some(key(KeyCode::KeyQ)), None]),
+                (Action::MoveDown, [Some(key(KeyCode::KeyU)), None]),
                 (Action::BoxSelect, [Some(key(KeyCode::KeyB)), None]),
                 (Action::PauseMenu, [None, None]),
             ],
             [Action::MoveFaster, Action::FitSelection],
         );
-        assert_eq!(bindings.label(Action::MoveDown), "Q (hold)");
+        assert_eq!(bindings.label(Action::MoveDown), "U (hold)");
         assert_eq!(bindings.label(Action::BoxSelect), "Left mouse drag");
         assert_eq!(bindings.label(Action::PauseMenu), "Esc");
         assert_eq!(bindings.hold_mode(Action::MoveFaster), HoldMode::Toggle);
@@ -2517,12 +2555,35 @@ mod tests {
         assert_eq!(bindings.hold_mode(Action::FitSelection), HoldMode::Hold);
         assert_eq!(
             bindings.changed_slots().collect::<Vec<_>>(),
-            vec![(Action::MoveDown, [Some(key(KeyCode::KeyQ)), None])]
+            vec![(Action::MoveDown, [Some(key(KeyCode::KeyU)), None])]
         );
         assert_eq!(
             bindings.toggled().collect::<Vec<_>>(),
             vec![Action::MoveFaster]
         );
+    }
+
+    /// A file from before Billboards had a key keeps Ctrl+B for what the user
+    /// put there. Keeping both on purpose, and emptying either, is remembered.
+    #[test]
+    fn a_new_default_never_takes_a_chord_the_user_saved() {
+        let ctrl_b = with(Modifiers::CTRL, KeyCode::KeyB);
+        let saved = [(Action::Undo, [Some(ctrl_b), None])];
+        let mut bindings = ControlBindings::with_saved(saved, []);
+        assert_eq!(bindings.label(Action::Undo), "Ctrl+B");
+        assert_eq!(bindings.label(Action::ToggleBillboards), "Unbound");
+        assert_eq!(bindings.label(Action::ToggleSearch), "Ctrl+F");
+        assert_eq!(bindings.conflicts(), vec![]);
+
+        let reload = |bindings: &ControlBindings| {
+            ControlBindings::with_saved(bindings.changed_slots(), bindings.toggled())
+        };
+        assert_eq!(reload(&bindings), bindings);
+        bindings.reset(Action::ToggleBillboards);
+        assert_eq!(bindings.label(Action::ToggleBillboards), "Ctrl+B");
+        assert_eq!(reload(&bindings), bindings);
+        bindings.reset(Action::Undo);
+        assert_eq!(bindings.changed_slots().count(), 0);
     }
 
     /// Keys are read through [`ControlInput`] alone, so every key the viewer
