@@ -366,16 +366,19 @@ pub(crate) struct ScenePointer {
 
 impl ScenePointer {
     /// Nothing in the scene has it, or did anything with it, this frame. A
-    /// press still held ends, as no click.
+    /// press still held ends where it was, as no click.
     fn take_away(&mut self) {
         self.owner = PointerOwner::Nobody;
         self.last_click = None;
         self.double_clicked = None;
         self.right_clicked = None;
         self.wheel.clear();
-        if let Some(press) = &mut self.press {
-            press.phase = PressPhase::Ended;
-            press.clicks = false;
+        match &mut self.press {
+            Some(press) => {
+                press.phase = PressPhase::Ended;
+                press.clicks = false;
+            }
+            None => self.aim = self.free,
         }
     }
 

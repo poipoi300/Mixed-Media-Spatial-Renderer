@@ -514,6 +514,28 @@ fn nothing_has_the_pointer_under_a_fullscreen_modal() {
 }
 
 #[test]
+fn the_pointer_is_still_told_where_it_is_under_a_fullscreen_modal() {
+    let mut view = View::over(&[Kind::Card]);
+    view.place(Kind::Card, NEAR);
+    let held_at = view.cursor;
+    view.button(Action::Select, true);
+    view.frame();
+    view.capture(|capture| capture.menu_open = true);
+    view.point_at(held_at + Vec2::X * 40.0);
+    // What was held stays where it was let go.
+    let pointer = view.frame();
+    assert!(pointer.ended());
+    assert_eq!(pointer.cursor(), Some(held_at));
+    for step in 2..4 {
+        let at = held_at + Vec2::X * 40.0 * step as f32;
+        view.point_at(at);
+        let pointer = view.frame();
+        assert_eq!(pointer.cursor(), Some(at));
+        assert_eq!(spot(pointer.owner()), None);
+    }
+}
+
+#[test]
 fn right_drag_looks_around_over_anything_also_while_it_is_held() {
     for kind in Kind::ALL {
         for held in [false, true] {
