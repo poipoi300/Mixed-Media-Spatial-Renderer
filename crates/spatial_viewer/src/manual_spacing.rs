@@ -1447,7 +1447,7 @@ pub fn handle_selection_and_drag(
                 || anchor != hold.anchor;
             // It is no click any more, and went along with a flight before.
             let is_taken = !is_click && !hold.dragging && (press.moved_any || pointer.drags());
-            if !goes && !is_taken && !(hold.dragging && settling) {
+            if !(goes || is_taken || hold.dragging && settling) {
                 return;
             }
             hold.anchor = anchor;
