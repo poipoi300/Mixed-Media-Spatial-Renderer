@@ -486,7 +486,8 @@ Menus are used from the keyboard through one focus (`focus.rs` in
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
 focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
-the focus starts there, so a second Enter agrees to nothing. A control that reads
+the focus starts there, with its ring on even when the pointer opened the dialog,
+so a second Enter agrees to nothing. A control that reads
 the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
 
 Each key press has one owner, decided when the key goes down and kept until it is

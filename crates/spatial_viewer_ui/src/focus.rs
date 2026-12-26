@@ -62,7 +62,8 @@ impl FocusRegion {
     }
 
     /// A question or a layer over a page: nothing outside it can be reached
-    /// while it shows. The focus starts at the control marked [`SafeAnswer`].
+    /// while it shows. The focus starts at the control marked [`SafeAnswer`],
+    /// and shows there even when the pointer opened it: Enter presses it.
     /// Without one the ring stays hidden, and Enter presses nothing until
     /// another key brings it up.
     pub const fn dialog() -> Self {
@@ -401,14 +402,14 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
                 return;
             }
             if top_region.modal {
-                start_dialog(focus, tree, top);
+                start_dialog(focus, tree, top, top_region);
                 return;
             }
             let controls = tree.controls_of(spot.region);
             let index = spot.index.min(controls.len().saturating_sub(1));
             focus.at = controls.get(index).copied();
         }
-        None if !focus.is_shown => {}
+        None if !focus.is_shown && !top_region.modal => {}
         left => {
             let opened_from = focus
                 .trail
@@ -423,7 +424,7 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
             } else {
                 focus.trail.extend(left);
                 if top_region.modal {
-                    start_dialog(focus, tree, top);
+                    start_dialog(focus, tree, top, top_region);
                 } else {
                     focus.at = tree.controls_of(top).first().copied();
                 }
@@ -433,10 +434,11 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
     }
 }
 
-/// Puts the focus of `dialog` where Enter agrees to nothing.
-fn start_dialog(focus: &mut MenuFocus, tree: &MenuTree, dialog: Entity) {
+/// Puts the focus of `dialog` where Enter agrees to nothing, and shows it
+/// there, unless Enter is the dialog's own until Tab is pressed.
+fn start_dialog(focus: &mut MenuFocus, tree: &MenuTree, dialog: Entity, region: FocusRegion) {
     let safe = tree.safe_answer(dialog);
-    focus.is_shown &= safe.is_some();
+    focus.is_shown = safe.is_some() && (focus.is_shown || !region.keeps_arrows);
     focus.is_unvisited = true;
     focus.at = safe.or_else(|| tree.controls_of(dialog).first().copied());
 }

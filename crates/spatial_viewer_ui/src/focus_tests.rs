@@ -1375,3 +1375,36 @@ fn a_control_off_for_a_moment_keeps_the_focus_and_takes_no_press() {
     tap(&mut app, KeyCode::Enter);
     assert_eq!(app.world().resource::<Presses>().0, [keys[0]]);
 }
+
+#[test]
+fn a_dialog_the_pointer_opened_shows_what_enter_presses() {
+    for keeps_arrows in [false, true] {
+        let mut app = bare_menu();
+        let (_, page) = column(&mut app, FocusRegion::page(), 0.0, 1);
+        let region = if keeps_arrows {
+            FocusRegion::dialog().keeping_arrows()
+        } else {
+            FocusRegion::dialog()
+        };
+        let (dialog, answers) = column(&mut app, region, 200.0, 2);
+        app.world_mut().entity_mut(answers[1]).insert(SafeAnswer);
+        app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::None;
+        app.update();
+        app.update();
+        click(&mut app, page[0]);
+        assert_eq!(ringed(&mut app), None);
+        app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::Flex;
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<Presses>().0.clear();
+        let shown = ringed(&mut app);
+        tap(&mut app, KeyCode::Enter);
+        // One with uses of its own for Enter presses nothing, and shows none.
+        let expected = (!keeps_arrows).then_some(answers[1]);
+        assert_eq!(shown, expected);
+        assert_eq!(
+            app.world().resource::<Presses>().0.first().copied(),
+            expected
+        );
+    }
+}
