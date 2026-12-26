@@ -603,3 +603,9 @@ mod tests {
         assert_eq!(out, src);
     }
 }
+
+#[cfg(test)]
+mod comparison;
+
+#[cfg(test)]
+mod reference;
