@@ -306,14 +306,6 @@ impl Playback {
         }
     }
 
-    pub fn duration(&self) -> f32 {
-        self.controls
-            .clock(CHANNEL)
-            .unwrap()
-            .end_seconds()
-            .unwrap_or(1.0)
-    }
-
     fn seek(&mut self, time: f32, generation: u64) -> Result<(), &'static str> {
         self.frames = self.clip.decode(time)?;
         self.generation = generation;

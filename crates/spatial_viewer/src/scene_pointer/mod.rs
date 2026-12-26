@@ -222,6 +222,7 @@ pub(crate) enum RegionShape {
 
 impl PointerSurface {
     /// One region over a unit quad, which its entity's scale sizes.
+    #[cfg(test)]
     pub(crate) fn quad(region: Region) -> Self {
         Self::default().with(
             region,

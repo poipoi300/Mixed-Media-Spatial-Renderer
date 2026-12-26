@@ -12,7 +12,6 @@ use crate::test_fixtures::{
     collect_rs_files, mask_comments_and_strings, mouse_button, scroll, set_primary_cursor,
     test_code_ranges,
 };
-use crate::video_strip::VideoStripPart;
 use crate::viewer_plugins::scene_3d::{offer_plugin_primitives, PluginScene3dState};
 use crate::{ExplorerScene, BILLBOARD_WORLD_SIZE};
 
@@ -188,7 +187,7 @@ impl View {
             }
             Kind::StripButton => surface(
                 world,
-                VideoStripPart::PlayPauseButton.pointer_surface(),
+                PointerSurface::quad(Region::Control),
                 Vec2::ZERO,
                 Region::Control,
             ),

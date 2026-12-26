@@ -7350,6 +7350,7 @@ dependencies = [
  "spatial_morph",
  "spatial_splat",
  "spatial_test_support",
+ "spatial_theme",
  "spatial_viewer_sandbox",
  "spatial_viewer_ui",
  "spirv",

@@ -234,8 +234,8 @@ use video_controls::{
 };
 use video_stream::VideoPlaybackState;
 use video_strip::{
-    handle_video_strip_input, layout_video_strip_parts, sync_video_strips,
-    update_video_strip_labels, VideoControlsFont, VideoStripAssets,
+    draw_strip_atlas, handle_video_strip_input, layout_video_strip_parts, sync_video_strips,
+    VideoStripAssets, VideoStripPlugin,
 };
 
 /// World size of a billboard, and so of the layout cube it sits in. Every
@@ -1018,6 +1018,7 @@ fn build_app(
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(scene_pointer::ScenePointerPlugin)
         .add_plugins(window_frame::WindowFramePlugin)
+        .add_plugins(VideoStripPlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1306,9 +1307,7 @@ fn build_app(
                         (
                             apply_billboard_visibility,
                             sync_video_strips,
-                            // Labels first: layout right-aligns each label
-                            // by its freshly rendered width.
-                            update_video_strip_labels,
+                            draw_strip_atlas,
                             layout_video_strip_parts,
                         )
                             .chain(),
@@ -1751,9 +1750,8 @@ fn setup_scene(
         &mut images,
         label_font.as_ref(),
     );
-    commands.insert_resource(BillboardLabelFont(label_font.clone()));
-    commands.insert_resource(VideoControlsFont(label_font));
-    commands.insert_resource(VideoStripAssets::new(&mut meshes, &mut materials));
+    commands.insert_resource(BillboardLabelFont(label_font));
+    commands.insert_resource(VideoStripAssets::new(&mut meshes));
     // Images keep their configured worker ceiling when no videos play; the
     // headroom is what simultaneous video playback may add on top.
     commands.insert_resource(DecodeBudget::new(scene.image_concurrency));
@@ -3528,6 +3526,8 @@ fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabe
 mod tests {
     use super::*;
     use crate::camera_look::{fly_camera_rotation, yaw_pitch_from_rotation};
+    use crate::video_strip::StripMaterial;
+    use spatial_viewer_ui::hud_style::{HudFonts, HudTheme};
     use spatial_viewer_ui::AxisGizmoFace;
 
     #[test]
@@ -3786,12 +3786,16 @@ mod tests {
         app.insert_resource(VideoControlsState::default());
         app.insert_resource(AudioPlaybackState::without_output());
         app.init_resource::<VideoPlaybackState>();
-        app.insert_resource(VideoControlsFont(None));
+        app.init_resource::<HudTheme>();
+        app.init_resource::<HudFonts>();
+        app.init_resource::<Assets<Font>>();
+        app.init_resource::<Assets<StripMaterial>>();
+        app.insert_resource(VideoStripAssets::new(&mut Assets::default()));
         app.add_systems(
             Update,
             (
                 advance_video_clocks,
-                update_video_strip_labels,
+                draw_strip_atlas,
                 layout_video_strip_parts,
             )
                 .chain(),
