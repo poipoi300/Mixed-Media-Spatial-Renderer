@@ -30,6 +30,7 @@ use crate::{
     scenery::{SceneryTime, Simulation},
     session_stream::SessionStreamTask,
     splat::{systems::SplatLoadQueue, SplatResidency},
+    state_log::StateLog,
     trajectories::TrajectoryPaths,
     ui_gallery::UiGalleryRun,
     video_controls::VideoControlsState,
@@ -160,6 +161,7 @@ fn pace(
     headless: Option<Res<HeadlessBenchmark>>,
     capture: Option<Res<HeadlessScreenshot>>,
     gallery: Option<Res<UiGalleryRun>>,
+    scripted: Option<Res<StateLog>>,
     screenshots: Query<(), With<Screenshot>>,
     mut pacing: ResMut<Pacing>,
     mut settings: ResMut<WinitSettings>,
@@ -169,6 +171,7 @@ fn pace(
         || headless.is_some()
         || capture.is_some()
         || gallery.is_some()
+        || scripted.is_some()
         || !screenshots.is_empty();
     let active = std::mem::take(&mut pacing.active) || full_speed;
     if active {
