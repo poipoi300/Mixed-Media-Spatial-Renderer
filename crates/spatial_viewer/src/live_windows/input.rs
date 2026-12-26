@@ -610,7 +610,7 @@ mod tests {
             pacing: desktop_windows::FramePacing::Native,
             frame_size: UVec2::splat(100),
             stand: super::super::Stand::here(Transform::default()),
-            asked: None,
+            asked: default(),
             material: default(),
             content: Entity::PLACEHOLDER,
         });
