@@ -153,6 +153,8 @@ struct LiveWindowBar;
 pub(crate) struct LiveScreen {
     members: Vec<Entity>,
     panel: Entity,
+    /// Hold this member in place during the next row layout.
+    resize_anchor: Option<(Entity, Vec3)>,
 }
 
 /// The screen's backdrop, sized by its layout.
@@ -344,6 +346,11 @@ fn show_live_window_frames(
             let next = window_geometry(size);
             if let Some((_, edge)) = window.pending {
                 *pose = chrome.geometry.resized_pose(&next, edge, *pose);
+                for mut screen in &mut screens {
+                    if screen.members.contains(&entity) {
+                        screen.resize_anchor = Some((entity, pose.translation));
+                    }
+                }
             }
             if !chrome.resizing {
                 arrangement.adopt_this_frame();

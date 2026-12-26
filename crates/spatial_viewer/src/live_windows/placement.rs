@@ -454,7 +454,11 @@ pub(super) fn spawn_screen(
             pose,
             Visibility::default(),
             Name::new("live window screen"),
-            LiveScreen { members, panel },
+            LiveScreen {
+                members,
+                panel,
+                resize_anchor: None,
+            },
         ))
         .add_child(panel);
     screen
@@ -565,6 +569,15 @@ pub(super) struct ScreenLayout {
     pub(super) panel_size: Vec2,
 }
 
+impl ScreenLayout {
+    /// Keep the dragged window's key where the edge calculation placed it.
+    /// Recenter the backdrop around the new row, moving its neighbours.
+    fn anchor(&self, screen: &mut Transform, index: usize, origin: Vec3) {
+        let offset = self.origins[index].extend(0.0);
+        screen.translation = origin - screen.rotation * (screen.scale * offset);
+    }
+}
+
 pub(super) fn screen_layout(windows: &[FramedSurfaceGeometry]) -> ScreenLayout {
     let gap = SCREEN_GAP_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
     let margin = SCREEN_MARGIN_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
@@ -616,11 +629,11 @@ type ScreenPanelTransforms<'w, 's> = Query<
 pub(super) fn layout_live_screens(
     mut commands: Commands,
     selection: Res<SelectionState>,
-    screens: Query<(Entity, &LiveScreen, &Transform), Without<LiveWindow>>,
+    mut screens: Query<(Entity, &mut LiveScreen, &mut Transform), Without<LiveWindow>>,
     mut windows: Query<(&LiveWindow, &mut Transform), Without<LiveScreen>>,
     mut panels: ScreenPanelTransforms,
 ) {
-    for (screen_entity, screen, screen_transform) in &screens {
+    for (screen_entity, mut screen, mut screen_transform) in &mut screens {
         if screen.members.is_empty() && !selection.pressing() {
             commands.entity(screen_entity).despawn();
             continue;
@@ -634,6 +647,11 @@ pub(super) fn layout_live_screens(
             })
             .unzip();
         let layout = screen_layout(&geometries);
+        if let Some((member, origin)) = screen.resize_anchor.take() {
+            if let Some(index) = members.iter().position(|id| *id == member) {
+                layout.anchor(&mut screen_transform, index, origin);
+            }
+        }
         for (member, origin) in members.into_iter().zip(&layout.origins) {
             if let Ok((_, mut transform)) = windows.get_mut(member) {
                 let placed = Transform {
@@ -678,6 +696,28 @@ mod tests {
         let row_right = second.x + short.footprint.x * 0.5;
         assert!((row_left + row_right).abs() < 1e-5);
         assert!(layout.panel_size.x > row_right - row_left);
+    }
+
+    #[test]
+    fn resizing_a_docked_window_keeps_the_far_edge_and_moves_its_neighbour() {
+        let old = window_geometry(UVec2::new(600, 400));
+        let new = window_geometry(UVec2::new(900, 400));
+        let mut screen = Transform::from_xyz(1., 2., 3.).with_rotation(Quat::from_rotation_y(0.72));
+        let before = screen_layout(&[old, old]);
+        let after = screen_layout(&[new, old]);
+        let first = screen * Transform::from_translation(before.origins[0].extend(0.));
+        let next = old.resized_pose(&new, IVec2::X, first);
+        let neighbour = screen.transform_point(before.origins[1].extend(0.));
+        after.anchor(&mut screen, 0, next.translation);
+        let fixed = first.transform_point(Vec3::NEG_X * old.content.x * 0.5);
+        let left =
+            screen.transform_point(after.origins[0].extend(0.) - Vec3::X * new.content.x * 0.5);
+        assert!(fixed.distance(left) < 1e-5);
+        let moved = screen.transform_point(after.origins[1].extend(0.)) - neighbour;
+        assert!(moved.abs_diff_eq(
+            screen.rotation * Vec3::X * (new.content.x - old.content.x),
+            1e-5
+        ));
     }
 
     #[test]
