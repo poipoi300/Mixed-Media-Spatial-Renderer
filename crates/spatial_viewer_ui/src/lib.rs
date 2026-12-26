@@ -45,6 +45,8 @@ pub use hud_frame::{
 pub use hud_style::FontSettings;
 mod input_bindings;
 mod kit;
+mod layout_audit;
+pub use layout_audit::{LayoutAudit, LayoutFault, LayoutFaultKind};
 mod look_crosshair;
 #[cfg(test)]
 mod menu_layout_tests;
