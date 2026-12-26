@@ -41,11 +41,19 @@ impl Drop for TargetOwner {
     }
 }
 
+#[derive(Default)]
+pub(super) struct TargetMetrics {
+    pub(super) lease_waiters: AtomicUsize,
+    pub(super) scores_finished: AtomicUsize,
+    pub(super) score_rpc_timeouts: AtomicUsize,
+}
+
 pub(super) struct Handle {
     supervisor: Supervisor,
     provider: String,
     open: TargetOpenParams,
     state: Mutex<State>,
+    metrics: Arc<TargetMetrics>,
     /// Set once the modal is gone. Only running jobs still use the target.
     closed: AtomicBool,
     _owner: TargetOwner,
@@ -177,10 +185,32 @@ impl Handle {
         Ok(())
     }
     fn ready(&self) -> Result<std::sync::MutexGuard<'_, State>> {
-        self.ready_for(None)
+        self.ready_for(None, None)
     }
-    fn ready_for(&self, crawl: Option<&crawl::Crawl>) -> Result<std::sync::MutexGuard<'_, State>> {
-        let mut state = self.state.lock().unwrap();
+    fn ready_for(
+        &self,
+        crawl: Option<&crawl::Crawl>,
+        waiters: Option<&AtomicUsize>,
+    ) -> Result<std::sync::MutexGuard<'_, State>> {
+        let mut state = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                struct WaiterGuard<'a>(&'a AtomicUsize);
+                impl Drop for WaiterGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                let _waiting = waiters.map(|count| {
+                    count.fetch_add(1, Ordering::AcqRel);
+                    WaiterGuard(count)
+                });
+                self.state.lock().unwrap()
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                panic!("target state lock poisoned: {poisoned}")
+            }
+        };
         if state.generation != provider(&self.supervisor, &self.provider)?.generation {
             self.restore(&mut state, crawl)?;
         }
@@ -212,6 +242,11 @@ impl Handle {
             loop {
                 ensure!(!stop(), "Discovery cancelled or timed out");
                 if let Some(reply) = call.try_result() {
+                    if method == TARGET_SCORE && matches!(reply, Err(Failure::TimedOut)) {
+                        self.metrics
+                            .score_rpc_timeouts
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
                     return Ok(reply?);
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -245,13 +280,20 @@ impl Lease {
     ) -> Result<Vec<CandidateScore>> {
         ensure!(candidates.len() <= 8, "Oversized scoring batch");
         ensure!(!stop(), "Discovery cancelled or timed out");
-        let mut state = self.handle.ready_for(Some(crawl))?;
+        let mut state = self.handle.ready_for(Some(crawl), None)?;
 
         let request = TargetScore {
             target_id: self.target.target_id.clone(),
             target_revision: self.accepted.revision,
             candidates,
         };
+        struct FinishedGuard<'a>(&'a AtomicUsize);
+        impl Drop for FinishedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        let _finished = FinishedGuard(&self.handle.metrics.scores_finished);
         let scores: Vec<CandidateScore> =
             self.handle
                 .call(&mut state, TARGET_SCORE, &request, Some(crawl), Some(stop))?;
@@ -268,7 +310,7 @@ impl Lease {
         Ok(scores)
     }
     pub fn check_available(&self, crawl: Option<&crawl::Crawl>) -> Result<()> {
-        drop(self.handle.ready_for(crawl)?);
+        drop(self.handle.ready_for(crawl, None)?);
         Ok(())
     }
 }
@@ -284,7 +326,7 @@ impl Discovery {
     }
     pub(super) fn lease(&self, session: &str, target: &TargetRunRef) -> Result<Lease> {
         let handle = self.handle(session, &target.target_id)?;
-        let mut state = handle.ready()?;
+        let mut state = handle.ready_for(None, Some(&self.target_metrics.lease_waiters))?;
         ensure!(
             state.recipe.revision == target.revision,
             "Stale target revision"
@@ -341,6 +383,7 @@ impl Discovery {
                 recipe: info.recipe.clone(),
                 leases: Default::default(),
             }),
+            metrics: Arc::clone(&self.target_metrics),
             closed: AtomicBool::new(false),
         };
         // Cleanup removes this session's entire map under the same lock.

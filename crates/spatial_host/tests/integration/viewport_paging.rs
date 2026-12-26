@@ -3,66 +3,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use spatial_api::{
     CatalogStreamEvent, ControlValue, ControlValues, ProjectionPoint, ProjectionRequest,
-    SpatialApiClient, ViewportRequest, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_VIEWPORT,
+    ViewportRequest, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_VIEWPORT,
 };
 use spatial_host::core_builtin::COLUMNS;
 use spatial_host::server::Host;
-use tiny_http::Server;
+use spatial_test_support::host::{HostHarness, StreamSession, DEFAULT_TOKEN};
+use spatial_test_support::HANG_LIMIT;
 
-const TOKEN: &str = "fixture-host-token";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00\x00\x00\x00\x00";
 /// Longer than the session's publication interval while nothing is ingesting.
 const SETTLE: Duration = Duration::from_millis(1500);
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = HANG_LIMIT;
 
-struct Harness {
-    api: SpatialApiClient,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Harness {
-    fn new(state: &Path, plugins: Option<&Path>) -> Self {
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
-        let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(100)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-        Self {
-            api: SpatialApiClient::new(format!("http://{address}")).with_token(TOKEN),
-            server,
-            done,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
-    }
+fn start_host(state: &Path, plugins: Option<&Path>) -> HostHarness {
+    let host = Arc::new(Host::new(DEFAULT_TOKEN.into(), state, plugins, &[]).unwrap());
+    HostHarness::serve_arc(DEFAULT_TOKEN, host, Host::shutdown, |host, req, addr| {
+        let _ = host.handle(req, addr);
+    })
 }
 
 /// Writes `count` images whose names sort in grid order.
@@ -114,7 +77,7 @@ fn nearest(
 
 /// The client's view of one session stream.
 struct View {
-    events: Receiver<CatalogStreamEvent>,
+    stream: StreamSession,
     session: String,
     epoch: u64,
     coord_revision: u64,
@@ -126,14 +89,9 @@ struct View {
 }
 
 impl View {
-    fn open(api: &SpatialApiClient, request: ProjectionRequest) -> Self {
-        let (tx, events) = mpsc::channel();
-        let api = api.clone();
-        thread::spawn(move || {
-            let _ = api.stream_catalog(&request, |event| tx.send(event).is_ok());
-        });
+    fn open(harness: &HostHarness, request: ProjectionRequest) -> Self {
         Self {
-            events,
+            stream: harness.open_stream(&request),
             session: String::new(),
             epoch: 0,
             coord_revision: 0,
@@ -207,7 +165,7 @@ impl View {
         let deadline = Instant::now() + WAIT;
         while !done(self) {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
+            match self.stream.receiver().recv_timeout(left) {
                 Ok(event) => self.apply(event),
                 Err(_) => panic!("timed out waiting for {what}: page {:?}", self.names()),
             }
@@ -218,7 +176,8 @@ impl View {
     fn drain(&mut self, duration: Duration) {
         let deadline = Instant::now() + duration;
         while let Ok(event) = self
-            .events
+            .stream
+            .receiver()
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             self.apply(event);
@@ -256,8 +215,8 @@ impl View {
 }
 
 /// Opens a grid session over `count` images and waits for its first page.
-fn grid_session(api: &SpatialApiClient, folder: &Path, count: usize, limit: usize) -> View {
-    let mut view = View::open(api, request(folder, limit));
+fn grid_session(harness: &HostHarness, folder: &Path, count: usize, limit: usize) -> View {
+    let mut view = View::open(harness, request(folder, limit));
     view.until("the first page", |view| {
         view.total == count && view.points.len() == limit
     });
@@ -267,7 +226,7 @@ fn grid_session(api: &SpatialApiClient, folder: &Path, count: usize, limit: usiz
 #[test]
 fn health_advertises_session_viewport() {
     let scratch = tempfile::tempdir().unwrap();
-    let harness = Harness::new(scratch.path(), None);
+    let harness = start_host(scratch.path(), None);
     let health = harness.api.health().unwrap();
     assert!(health
         .capabilities
@@ -279,8 +238,8 @@ fn health_advertises_session_viewport() {
 fn moving_the_camera_pages_nearby_items_in_by_delta() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
-    let harness = Harness::new(&scratch.path().join("state"), None);
-    let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let harness = start_host(&scratch.path().join("state"), None);
+    let mut view = grid_session(&harness, &folder, 24, 6);
     assert_eq!(view.names(), (0..6).map(name).collect());
     let (snapshots, revision) = (view.snapshots, view.coord_revision);
 
@@ -306,8 +265,8 @@ fn moving_the_camera_pages_nearby_items_in_by_delta() {
 fn jitter_at_the_page_boundary_adds_and_removes_nothing() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
-    let harness = Harness::new(&scratch.path().join("state"), None);
-    let mut view = grid_session(&harness.api, &folder, 24, 5);
+    let harness = start_host(&scratch.path().join("state"), None);
+    let mut view = grid_session(&harness, &folder, 24, 5);
     let snapshots = view.snapshots;
 
     // Between columns 10 and 11, items 9 and 21 trade the fifth slot as the
@@ -347,8 +306,8 @@ fn jitter_at_the_page_boundary_adds_and_removes_nothing() {
 fn stale_frames_do_not_page() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
-    let harness = Harness::new(&scratch.path().join("state"), None);
-    let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let harness = start_host(&scratch.path().join("state"), None);
+    let mut view = grid_session(&harness, &folder, 24, 6);
     let first = view.names();
     let camera = grid(23);
 
@@ -372,9 +331,9 @@ fn stale_frames_do_not_page() {
 fn a_new_coordinate_revision_waits_for_a_camera_report_in_that_revision() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
-    let harness = Harness::new(&scratch.path().join("state"), None);
+    let harness = start_host(&scratch.path().join("state"), None);
     let request = request(&folder, 6);
-    let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let mut view = grid_session(&harness, &folder, 24, 6);
     let first_six: BTreeSet<_> = (0..6).map(name).collect();
     let camera = grid(23);
     harness.api.viewport(&view.report(camera)).unwrap();
@@ -412,8 +371,8 @@ fn a_new_coordinate_revision_waits_for_a_camera_report_in_that_revision() {
 fn the_nearest_reported_point_stays_on_the_page() {
     let scratch = tempfile::tempdir().unwrap();
     let folder = media(scratch.path(), 24);
-    let harness = Harness::new(&scratch.path().join("state"), None);
-    let mut view = grid_session(&harness.api, &folder, 24, 6);
+    let harness = start_host(&scratch.path().join("state"), None);
+    let mut view = grid_session(&harness, &folder, 24, 6);
     let snapshots = view.snapshots;
 
     let camera = grid(23);
@@ -459,7 +418,7 @@ mod live_plugin {
         spatial_test_support::write_script(
             path.join("worker"),
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact viewport_paging::live_plugin::plugin_process --nocapture\n"
             ),
         );
     }
@@ -576,7 +535,7 @@ mod live_plugin {
                         .open(data.join("batches"))
                         .unwrap();
                     writeln!(log, "{}", names.join(" ")).unwrap();
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + WAIT;
                     while first && !data.join("release").exists() && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -606,12 +565,12 @@ mod live_plugin {
             "pager",
             "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
         );
-        let harness = Harness::new(&state, Some(&plugins));
+        let harness = start_host(&state, Some(&plugins));
         let request = request(&folder, 4).with_controls(
             ControlValues::from([(LAYOUT.into(), ControlValue::Text("pager::line".into()))]),
             None,
         );
-        let mut view = View::open(&harness.api, request);
+        let mut view = View::open(&harness, request);
         let line = |index: usize| [index as f32, 0.0, 0.0];
         view.until("the line layout", |view| {
             view.total == 16
@@ -649,12 +608,12 @@ mod live_plugin {
             "marked",
             "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
         );
-        let harness = Harness::new(&state, Some(&plugins));
+        let harness = start_host(&state, Some(&plugins));
         let request = request(&folder, 4).with_controls(
             ControlValues::from([(LAYOUT.into(), ControlValue::Text("marked::line".into()))]),
             None,
         );
-        let mut view = View::open(&harness.api, request);
+        let mut view = View::open(&harness, request);
         view.until("the marked line layout", |view| {
             view.points.contains_key("__query") && view.names() == (0..3).map(name).collect()
         });
@@ -682,12 +641,12 @@ mod live_plugin {
             "bulky",
             "[[layouts]]\nid = \"line\"\nlabel = \"Line\"\n",
         );
-        let harness = Harness::new(&state, Some(&plugins));
+        let harness = start_host(&state, Some(&plugins));
         let request = request(&folder, 4).with_controls(
             ControlValues::from([(LAYOUT.into(), ControlValue::Text("bulky::line".into()))]),
             None,
         );
-        let mut view = View::open(&harness.api, request);
+        let mut view = View::open(&harness, request);
         let line = |index: usize| [index as f32, 0.0, 0.0];
         view.until("the bulky line layout", |view| {
             view.total == 40
@@ -735,12 +694,12 @@ mod live_plugin {
         fs::create_dir_all(&data).unwrap();
         let reject_flag = data.join("reject_all");
         fs::write(&reject_flag, b"1").unwrap();
-        let harness = Harness::new(&state, Some(&plugins));
+        let harness = start_host(&state, Some(&plugins));
         let line_request = request(&folder, 4).with_controls(
             ControlValues::from([(LAYOUT.into(), ControlValue::Text("flaky_size::line".into()))]),
             None,
         );
-        let mut view = View::open(&harness.api, line_request);
+        let mut view = View::open(&harness, line_request);
         let read_limits = || {
             fs::read_to_string(data.join("limits"))
                 .unwrap_or_default()
@@ -807,9 +766,9 @@ mod live_plugin {
             "marker",
             "[[enrichers]]\nid = \"near\"\n[[enrichers.accepts]]\nmime = [\"image/*\"]\nrole = \"primary\"\n",
         );
-        let harness = Harness::new(&state, Some(&plugins));
+        let harness = start_host(&state, Some(&plugins));
         let data = data_dir(&state, "marker");
-        let mut view = grid_session(&harness.api, &folder, count, 6);
+        let mut view = grid_session(&harness, &folder, count, 6);
         let deadline = Instant::now() + WAIT;
         while !data.join("batches").exists() {
             assert!(Instant::now() < deadline, "no enrichment batch started");

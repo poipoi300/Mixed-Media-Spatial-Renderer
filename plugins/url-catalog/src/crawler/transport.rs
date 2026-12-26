@@ -1,9 +1,9 @@
 //! The crawl's only way onto the network: anonymous, public addresses only,
 //! and closed as soon as the host cancels.
+use crate::runtime;
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Client, Url};
 use spatial_api::{CrawlBudget, CrawlUsage};
-use spatial_plugin_url_catalog::runtime;
 use spatial_sdk::CancelToken;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -55,27 +55,169 @@ pub(super) fn public(ip: IpAddr) -> bool {
     }
 }
 
-fn allowed(ip: IpAddr) -> bool {
-    #[cfg(test)]
-    if ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-        return true;
+/// Transport policy controlling address filtering and connection lifetimes.
+/// Production entry points always use [`Transport::PUBLIC`], which forbids
+/// every non-public address (including loopback) regardless of Cargo features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transport {
+    allow_loopback: bool,
+    silence_timeout: Duration,
+    connection_idle: Duration,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self::PUBLIC
     }
-    public(ip)
+}
+
+impl Transport {
+    pub const PUBLIC: Self = Self {
+        allow_loopback: false,
+        silence_timeout: SILENCE_TIMEOUT,
+        connection_idle: CONNECTION_IDLE,
+    };
+
+    /// Loopback-capable transport for in-process test fixtures only.
+    pub const fn loopback_for_tests() -> Self {
+        Self {
+            allow_loopback: true,
+            silence_timeout: SILENCE_TIMEOUT,
+            connection_idle: CONNECTION_IDLE,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_timeouts(
+        mut self,
+        silence_timeout: Duration,
+        connection_idle: Duration,
+    ) -> Self {
+        self.silence_timeout = silence_timeout;
+        self.connection_idle = connection_idle;
+        self
+    }
+
+    pub(crate) fn allows(self, ip: IpAddr) -> bool {
+        if self.allow_loopback && ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+            return true;
+        }
+        public(ip)
+    }
+
+    pub(crate) fn check_url(self, url: &Url) -> Result<()> {
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.as_str().len() <= 8192,
+            "Expected anonymous HTTP(S) URL"
+        );
+        let host = url.host_str().unwrap().trim_end_matches('.');
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+            ensure!(self.allows(ip), "Non-public address");
+        } else if !self.allow_loopback
+            && (host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost"))
+        {
+            bail!("Non-public address");
+        }
+        Ok(())
+    }
+
+    /// Accepts a host's addresses only if every one of them is permitted by this
+    /// transport policy, so no choice among them can reach a forbidden network.
+    pub(crate) fn all_public(self, addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+        ensure!(
+            !addresses.is_empty() && addresses.iter().all(|a| self.allows(a.ip())),
+            "Non-public network destination"
+        );
+        Ok(addresses)
+    }
+
+    pub(crate) fn resolve(
+        self,
+        url: &Url,
+        cancel: &CancelToken,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>> {
+        self.resolve_with(url, cancel, deadline, |host| host.socket_addrs(|| None))
+    }
+
+    pub(crate) fn resolve_with(
+        self,
+        url: &Url,
+        cancel: &CancelToken,
+        deadline: Instant,
+        lookup: impl FnOnce(Url) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+    ) -> Result<Vec<SocketAddr>> {
+        let host = url.clone();
+        let addresses = abandonable(
+            &RESOLVERS,
+            cancel,
+            deadline.min(Instant::now() + DNS_TIMEOUT),
+            move || lookup(host),
+        )??;
+        self.all_public(addresses)
+    }
+
+    /// Downloads `url` until `deadline`, returning the final URL after redirects.
+    /// Every hop is checked, resolved and pinned like the first.
+    pub(crate) fn download_until(
+        self,
+        mut url: Url,
+        budget: CrawlBudget,
+        deadline: Instant,
+        cap: u64,
+        usage: &mut CrawlUsage,
+        cancel: &CancelToken,
+    ) -> Result<(Url, Vec<u8>)> {
+        let limit = cap.min(budget.bytes);
+        let silence_timeout = self.silence_timeout;
+        for _ in 0..=MAX_REDIRECTS {
+            cancel.check()?;
+            self.check_url(&url)?;
+            let addresses = self.resolve(&url, cancel, deadline)?;
+            let origin = Origin::new(&url, &addresses, self.connection_idle)?;
+            let client = CLIENTS.lock().unwrap().client(&origin)?;
+            let read = Arc::new(AtomicU64::new(0));
+            let transfer = {
+                let (url, read) = (url.clone(), Arc::clone(&read));
+                runtime::start(async move {
+                    transfer(client, url, limit, silence_timeout, &read).await
+                })?
+            };
+            let answer = wait_for(&transfer.outcome, cancel, deadline);
+            drop(transfer);
+            usage.bytes = usage.bytes.saturating_add(read.load(Ordering::Acquire));
+            if cancel.is_cancelled() {
+                CLIENTS.lock().unwrap().forget(&origin);
+            }
+            match answer?? {
+                Answer::Redirect(target) => url = target,
+                Answer::Body(body) => return Ok((url, body)),
+            }
+        }
+        bail!("Too many redirects")
+    }
+
+    /// Downloads `url`, and returns it with the address its redirects ended at.
+    /// Every hop is checked, resolved and pinned like the first.
+    pub(crate) fn download(
+        self,
+        url: Url,
+        budget: CrawlBudget,
+        cap: u64,
+        usage: &mut CrawlUsage,
+        cancel: &CancelToken,
+    ) -> Result<(Url, Vec<u8>)> {
+        self.download_until(url, budget, deadline(budget), cap, usage, cancel)
+    }
 }
 
 pub(crate) fn check_url(url: &Url) -> Result<()> {
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.as_str().len() <= 8192,
-        "Expected anonymous HTTP(S) URL"
-    );
-    if let Ok(ip) = url.host_str().unwrap().trim_matches(['[', ']']).parse() {
-        ensure!(allowed(ip), "Non-public address")
-    }
-    Ok(())
+    Transport::PUBLIC.check_url(url)
 }
 
 /// Threads for blocking work that nothing can interrupt. Abandoned work keeps
@@ -156,40 +298,16 @@ pub(super) fn abandonable<T: Send + 'static>(
     wait_for(&outcome, cancel, deadline)
 }
 
-/// Accepts a host's addresses only if every one of them is public, so that no
-/// choice among them can reach a private network.
-pub(super) fn all_public(addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
-    ensure!(
-        !addresses.is_empty() && addresses.iter().all(|a| allowed(a.ip())),
-        "Non-public network destination"
-    );
-    Ok(addresses)
-}
-
-pub(super) fn resolve(
-    url: &Url,
-    cancel: &CancelToken,
-    deadline: Instant,
-) -> Result<Vec<SocketAddr>> {
-    let host = url.clone();
-    let addresses = abandonable(
-        &RESOLVERS,
-        cancel,
-        deadline.min(Instant::now() + DNS_TIMEOUT),
-        move || host.socket_addrs(|| None),
-    )??;
-    all_public(addresses)
-}
-
-/// Clients are shared by requests to the same host, port and validated
-/// addresses. Every request resolves and validates its host again: an answer
-/// that changed names another client, and a client only ever connects to the
-/// addresses it was made for.
+/// Clients are shared by requests to the same host, port, validated addresses
+/// and idle-connection timeout. Every request resolves and validates its host
+/// again: an answer that changed names another client, and a client only ever
+/// connects to the addresses it was made for.
 #[derive(Clone, PartialEq)]
 struct Origin {
     host: String,
     port: u16,
     addresses: Vec<SocketAddr>,
+    connection_idle: Duration,
 }
 struct Pooled {
     origin: Origin,
@@ -201,13 +319,14 @@ struct Clients(Vec<Pooled>);
 static CLIENTS: Mutex<Clients> = Mutex::new(Clients(Vec::new()));
 
 impl Origin {
-    fn new(url: &Url, addresses: &[SocketAddr]) -> Result<Self> {
+    fn new(url: &Url, addresses: &[SocketAddr], connection_idle: Duration) -> Result<Self> {
         let mut origin = Self {
             host: url.host_str().context("Expected HTTP(S) URL")?.to_owned(),
             port: url
                 .port_or_known_default()
                 .context("Expected HTTP(S) URL")?,
             addresses: addresses.to_vec(),
+            connection_idle,
         };
         // Resolvers rotate the order of the same answer.
         origin.addresses.sort_unstable();
@@ -230,7 +349,7 @@ impl Clients {
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
-                    .pool_idle_timeout(CONNECTION_IDLE)
+                    .pool_idle_timeout(origin.connection_idle)
                     .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS)
                     .resolve_to_addrs(&origin.host, &origin.addresses)
                     .build()?,
@@ -283,8 +402,14 @@ impl Body {
 }
 
 /// One request and its answer, without following a redirect.
-async fn transfer(client: Client, url: Url, limit: u64, read: &AtomicU64) -> Result<Answer> {
-    let mut response = runtime::within(SILENCE_TIMEOUT, client.get(url.clone()).send()).await?;
+async fn transfer(
+    client: Client,
+    url: Url,
+    limit: u64,
+    silence_timeout: Duration,
+    read: &AtomicU64,
+) -> Result<Answer> {
+    let mut response = runtime::within(silence_timeout, client.get(url.clone()).send()).await?;
     if response.status().is_redirection() {
         let location = response
             .headers()
@@ -298,14 +423,18 @@ async fn transfer(client: Client, url: Url, limit: u64, read: &AtomicU64) -> Res
         "Body exceeds crawl budget"
     );
     let mut body = Body::new(limit);
-    while let Some(chunk) = runtime::within(SILENCE_TIMEOUT, response.chunk()).await? {
+    while let Some(chunk) = runtime::within(silence_timeout, response.chunk()).await? {
         body.push(&chunk, read)?;
     }
     Ok(Answer::Body(body.bytes))
 }
 
+pub(super) fn deadline_from(now: Instant, budget: CrawlBudget) -> Instant {
+    now + Duration::from_millis(budget.millis.min(120_000))
+}
+
 pub(super) fn deadline(budget: CrawlBudget) -> Instant {
-    Instant::now() + Duration::from_millis(budget.millis.min(120_000))
+    deadline_from(Instant::now(), budget)
 }
 
 enum Answer {
@@ -313,44 +442,8 @@ enum Answer {
     Body(Vec<u8>),
 }
 
-/// Downloads `url` until `deadline`, returning the final URL after redirects.
-/// Every hop is checked, resolved and pinned like the first.
-pub(super) fn download_until(
-    mut url: Url,
-    budget: CrawlBudget,
-    deadline: Instant,
-    cap: u64,
-    usage: &mut CrawlUsage,
-    cancel: &CancelToken,
-) -> Result<(Url, Vec<u8>)> {
-    let limit = cap.min(budget.bytes);
-    for _ in 0..=MAX_REDIRECTS {
-        cancel.check()?;
-        check_url(&url)?;
-        let addresses = resolve(&url, cancel, deadline)?;
-        let origin = Origin::new(&url, &addresses)?;
-        let client = CLIENTS.lock().unwrap().client(&origin)?;
-        let read = Arc::new(AtomicU64::new(0));
-        let transfer = {
-            let (url, read) = (url.clone(), Arc::clone(&read));
-            runtime::start(async move { transfer(client, url, limit, &read).await })?
-        };
-        let answer = wait_for(&transfer.outcome, cancel, deadline);
-        drop(transfer);
-        usage.bytes = usage.bytes.saturating_add(read.load(Ordering::Acquire));
-        if cancel.is_cancelled() {
-            CLIENTS.lock().unwrap().forget(&origin);
-        }
-        match answer?? {
-            Answer::Redirect(target) => url = target,
-            Answer::Body(body) => return Ok((url, body)),
-        }
-    }
-    bail!("Too many redirects")
-}
-
-/// Downloads `url`, and returns it with the address its redirects ended at.
-/// Every hop is checked, resolved and pinned like the first.
+/// Downloads `url` under [`Transport::PUBLIC`], returning the final URL after
+/// redirects. Every hop is checked, resolved and pinned like the first.
 pub(crate) fn download(
     url: Url,
     budget: CrawlBudget,
@@ -358,7 +451,7 @@ pub(crate) fn download(
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
 ) -> Result<(Url, Vec<u8>)> {
-    download_until(url, budget, deadline(budget), cap, usage, cancel)
+    Transport::PUBLIC.download(url, budget, cap, usage, cancel)
 }
 
 #[cfg(target_os = "linux")]
@@ -366,7 +459,7 @@ pub(super) const ISOLATED_PROXY_PORT: u16 = 31280;
 
 #[cfg(any(target_os = "linux", test))]
 mod guarded_proxy {
-    use super::{check_url, resolve, CONNECT_TIMEOUT, SILENCE_TIMEOUT};
+    use super::{Transport, CONNECT_TIMEOUT, SILENCE_TIMEOUT};
     use anyhow::{bail, ensure, Result};
     use reqwest::Url;
     use spatial_sdk::CancelToken;
@@ -465,6 +558,7 @@ mod guarded_proxy {
 
     struct ProxyState {
         self_addr: SocketAddr,
+        transport: Transport,
         shutdown: AtomicBool,
         budget: Arc<ByteBudget>,
         deadline: Instant,
@@ -497,6 +591,7 @@ mod guarded_proxy {
     impl GuardedProxy {
         pub fn start_with_listener(
             listener: TcpListener,
+            transport: Transport,
             budget: Arc<ByteBudget>,
             deadline: Instant,
             cancel: CancelToken,
@@ -505,6 +600,7 @@ mod guarded_proxy {
             listener.set_nonblocking(true)?;
             let state = Arc::new(ProxyState {
                 self_addr,
+                transport,
                 shutdown: AtomicBool::new(false),
                 budget,
                 deadline,
@@ -524,13 +620,23 @@ mod guarded_proxy {
         }
 
         #[cfg(test)]
-        pub fn start(
+        pub fn start_with_transport(
+            transport: Transport,
             budget: Arc<ByteBudget>,
             deadline: Instant,
             cancel: CancelToken,
         ) -> Result<Self> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
-            Self::start_with_listener(listener, budget, deadline, cancel)
+            Self::start_with_listener(listener, transport, budget, deadline, cancel)
+        }
+
+        #[cfg(test)]
+        pub fn start(
+            budget: Arc<ByteBudget>,
+            deadline: Instant,
+            cancel: CancelToken,
+        ) -> Result<Self> {
+            Self::start_with_transport(Transport::PUBLIC, budget, deadline, cancel)
         }
 
         #[cfg(test)]
@@ -655,8 +761,10 @@ mod guarded_proxy {
     }
 
     fn connect_validated(url: &Url, state: &ProxyState) -> Result<TcpStream> {
-        check_url(url)?;
-        let addresses = resolve(url, &state.cancel, state.deadline)?;
+        state.transport.check_url(url)?;
+        let addresses = state
+            .transport
+            .resolve(url, &state.cancel, state.deadline)?;
         let mut last_err = None;
         for addr in addresses {
             if addr == state.self_addr {
@@ -1464,11 +1572,47 @@ mod tests {
     #[test]
     fn one_private_answer_rejects_a_host() {
         let public: SocketAddr = "1.1.1.1:80".parse().unwrap();
-        assert_eq!(all_public(vec![public]).unwrap(), [public]);
-        for private in ["10.0.0.1:80", "[::ffff:10.0.0.1]:80", "[::1]:80"] {
-            assert!(all_public(vec![public, private.parse().unwrap()]).is_err());
+        assert_eq!(
+            Transport::PUBLIC.all_public(vec![public]).unwrap(),
+            [public]
+        );
+        for private in [
+            "127.0.0.1:80",
+            "10.0.0.1:80",
+            "[::ffff:127.0.0.1]:80",
+            "[::ffff:10.0.0.1]:80",
+            "[::1]:80",
+        ] {
+            assert!(Transport::PUBLIC
+                .all_public(vec![public, private.parse().unwrap()])
+                .is_err());
         }
-        assert!(all_public(vec![]).is_err());
+        assert!(Transport::PUBLIC.all_public(vec![]).is_err());
+
+        // A domain name whose DNS answer resolves to loopback must be rejected
+        // by Transport::PUBLIC regardless of Cargo features.
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
+        let cancel = CancelToken::default();
+        let localhost = Url::parse("http://localhost/image.png").unwrap();
+        let err = Transport::PUBLIC
+            .resolve(&localhost, &cancel, deadline)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Non-public network destination"),
+            "the system's own lookup is filtered too: {err:#}"
+        );
+        for addr in ["127.0.0.1:80", "[::1]:80"] {
+            let resolved: SocketAddr = addr.parse().unwrap();
+            let err = Transport::PUBLIC
+                .resolve_with(
+                    &Url::parse("http://loopback-name.example/image.png").unwrap(),
+                    &cancel,
+                    deadline,
+                    move |_| Ok(vec![resolved]),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("Non-public"), "{addr}: {err}");
+        }
     }
 
     #[test]
@@ -1477,7 +1621,7 @@ mod tests {
         let [a, b] = ["1.1.1.1:80", "1.0.0.1:80"].map(|raw| raw.parse::<SocketAddr>().unwrap());
         let url = Url::parse("http://example.org/x").unwrap();
         let mut client = |url: &Url, addresses: &[SocketAddr]| {
-            let origin = Origin::new(url, addresses).unwrap();
+            let origin = Origin::new(url, addresses, CONNECTION_IDLE).unwrap();
             clients.client(&origin).unwrap();
             clients.0.len()
         };
@@ -1498,7 +1642,7 @@ mod tests {
         assert_eq!(clients.0.len(), MAX_CLIENTS);
         assert_eq!(clients.0[0].origin.port, 1000);
 
-        let origin = Origin::new(&url, &[a]).unwrap();
+        let origin = Origin::new(&url, &[a], CONNECTION_IDLE).unwrap();
         let future = Instant::now() + CLIENT_IDLE * 2;
         clients.evict_idle_at(future);
         assert!(clients.0.is_empty());
@@ -1511,50 +1655,68 @@ mod tests {
     #[test]
     fn a_stalled_wait_ends_on_cancel_and_on_its_deadline() {
         static STALLED: Workers = Workers::new(2);
-        let stall = || std::thread::sleep(Duration::from_secs(2));
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = Instant::now() + spatial_test_support::HANG_LIMIT;
+        let (started1_tx, started1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
         let cancel = CancelToken::default();
         let canceller = cancel.clone();
-        let started = Instant::now();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+        let cancel_thread = std::thread::spawn(move || {
+            started1_rx
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
+                .unwrap();
             canceller.cancel();
         });
-        let error = abandonable(&STALLED, &cancel, far, stall).unwrap_err();
+        let error = abandonable(&STALLED, &cancel, far, move || {
+            let _ = started1_tx.send(());
+            let _ = release1_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
+        })
+        .unwrap_err();
+        cancel_thread.join().unwrap();
         assert!(error.downcast_ref::<spatial_sdk::RpcFailure>().is_some());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(STALLED.busy.load(Ordering::Acquire), 1);
 
-        let started = Instant::now();
-        let soon = started + Duration::from_millis(50);
-        let error = abandonable(&STALLED, &CancelToken::default(), soon, stall).unwrap_err();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let soon = Instant::now() + Duration::from_millis(50);
+        let error = abandonable(&STALLED, &CancelToken::default(), soon, move || {
+            let _ = release2_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
+        })
+        .unwrap_err();
         assert_eq!(error.to_string(), "Crawl timed out");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(STALLED.busy.load(Ordering::Acquire), 2);
 
         // Both abandoned threads still hold their places: no third one starts
-        // until the first ends.
+        // until one ends.
         let soon = Instant::now() + Duration::from_millis(50);
         let error = abandonable(&STALLED, &CancelToken::default(), soon, || ()).unwrap_err();
         assert_eq!(error.to_string(), "Crawl timed out");
         assert_eq!(STALLED.busy.load(Ordering::Acquire), 2);
+
+        let _ = release1_tx.send(());
+        let _ = release2_tx.send(());
         abandonable(&STALLED, &CancelToken::default(), far, || ()).unwrap();
     }
 
     #[test]
     fn guarded_proxy_blocks_private_targets_and_charges_allowed_bytes() {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         let budget = Arc::new(ByteBudget::new(64 * 1024));
-        let proxy =
+        let public_proxy =
             GuardedProxy::start(Arc::clone(&budget), deadline, CancelToken::default()).unwrap();
-        let proxy_addr = proxy.url().trim_start_matches("http://");
+        let public_addr = public_proxy.url().trim_start_matches("http://");
 
-        // Private HTTP and HTTPS CONNECT targets are rejected with 403.
+        // Public proxy rejects private and loopback targets (including 127.0.0.1,
+        // localhost, and ::1) with 403.
         for request in [
+            "GET http://127.0.0.1/secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET http://localhost/secret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET http://[::1]/secret HTTP/1.1\r\nHost: [::1]\r\n\r\n",
             "GET http://10.0.0.1/secret HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
             "GET http://169.254.169.254/latest/meta-data HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+            "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
             "CONNECT 10.0.0.1:443 HTTP/1.1\r\nHost: 10.0.0.1:443\r\n\r\n",
             "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
         ] {
-            let mut stream = TcpStream::connect(proxy_addr).unwrap();
+            let mut stream = TcpStream::connect(public_addr).unwrap();
             stream.write_all(request.as_bytes()).unwrap();
             let mut reply = String::new();
             stream.read_to_string(&mut reply).unwrap();
@@ -1565,15 +1727,25 @@ mod tests {
         }
 
         // Write methods are refused (read-only discovery proxy).
-        let mut post_stream = TcpStream::connect(proxy_addr).unwrap();
+        let mut post_stream = TcpStream::connect(public_addr).unwrap();
         post_stream
             .write_all(b"POST http://1.1.1.1/upload HTTP/1.1\r\nHost: 1.1.1.1\r\n\r\n")
             .unwrap();
         let mut post_reply = String::new();
         post_stream.read_to_string(&mut post_reply).unwrap();
         assert!(post_reply.starts_with("HTTP/1.1 405"));
+        assert_eq!(public_proxy.finish(), 0);
 
-        // Allowed target (loopback under cfg(test)) forwards without Cookie and charges bytes.
+        // Explicitly constructed loopback fixture proxy forwards without Cookie and charges bytes.
+        let loop_budget = Arc::new(ByteBudget::new(64 * 1024));
+        let proxy = GuardedProxy::start_with_transport(
+            Transport::loopback_for_tests(),
+            Arc::clone(&loop_budget),
+            deadline,
+            CancelToken::default(),
+        )
+        .unwrap();
+        let proxy_addr = proxy.url().trim_start_matches("http://");
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1600,7 +1772,7 @@ mod tests {
         assert!(proxy.bytes_used() >= 5);
         let seen_req = server.join().unwrap();
         assert!(!seen_req.to_ascii_lowercase().contains("cookie:"));
-        assert_eq!(proxy.finish(), budget.used());
+        assert_eq!(proxy.finish(), loop_budget.used());
     }
 
     #[test]

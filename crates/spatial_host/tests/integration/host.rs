@@ -1,13 +1,10 @@
 use std::fs;
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
 #[cfg(unix)]
@@ -19,58 +16,41 @@ use spatial_api::{
 #[cfg(unix)]
 use spatial_host::composer::{filter_id, HIGHLIGHT, LAYOUT};
 use spatial_host::server::Host;
-use tiny_http::Server;
+use spatial_test_support::host::HostHarness;
+use spatial_test_support::{recv_within, wait_until_or_report, HANG_LIMIT};
 
 const TOKEN: &str = "fixture-host-token";
 
 struct Harness {
-    pub url: String,
-    pub client: Client,
-    pub api: SpatialApiClient,
-    server: Arc<Server>,
-    done: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    inner: HostHarness,
+    #[cfg(unix)]
+    host: Arc<Host>,
 }
 
 impl Harness {
     fn new(state: &Path, plugins: Option<&Path>) -> Self {
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let address = server.server_addr().to_ip().unwrap();
         let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
-        let done = Arc::new(AtomicBool::new(false));
-        let listening = server.clone();
-        let stop = done.clone();
-        let thread = thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = listening.recv_timeout(Duration::from_millis(100)) {
-                    let host = host.clone();
-                    thread::spawn(move || {
-                        let _ = host.handle(request, address);
-                    });
-                }
-            }
-        });
-        let url = format!("http://{address}");
+        let inner = HostHarness::serve_arc(
+            TOKEN,
+            Arc::clone(&host),
+            Host::shutdown,
+            |host, request, address| {
+                let _ = host.handle(request, address);
+            },
+        );
         Self {
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap(),
-            api: SpatialApiClient::new(&url).with_token(TOKEN),
-            url,
-            server,
-            done,
-            thread: Some(thread),
+            inner,
+            #[cfg(unix)]
+            host,
         }
     }
 }
 
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        self.server.unblock();
-        self.thread.take().unwrap().join().unwrap();
+impl Deref for Harness {
+    type Target = HostHarness;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 
@@ -157,7 +137,7 @@ fn single_file_and_invalid_legacy_roots_are_accounted_for_on_the_stream() {
     let canonical_image = image.canonicalize().unwrap();
     let mut warning = false;
     let mut available = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_LIMIT;
     harness
         .api
         .stream_catalog(&request, |event| {
@@ -529,7 +509,7 @@ fn off_page_growth_publishes_total_without_replacing_the_full_page() {
     let mut request = projection().with_roots(vec![folder.to_string_lossy().into_owned()]);
     request.limit = 1;
     let initial = full_frame(&harness.api, &request, 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_LIMIT;
     let mut saw_total = false;
     let mut baseline = false;
     harness
@@ -577,7 +557,7 @@ fn off_page_growth_publishes_total_without_replacing_the_full_page() {
 type Frame = (String, u64, u64, spatial_api::ProjectionPage);
 
 fn full_frame(api: &SpatialApiClient, request: &ProjectionRequest, count: usize) -> Frame {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_LIMIT;
     let mut frame: Option<Frame> = None;
     api.stream_catalog(request, |event| {
         match event {
@@ -656,7 +636,7 @@ mod live_plugin {
         spatial_test_support::write_script(
             path,
             &format!(
-                "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
+                "#!/bin/sh\nexec '{escaped}' --exact host::live_plugin::plugin_process --nocapture\n"
             ),
         );
     }
@@ -702,7 +682,7 @@ mod live_plugin {
         let mut x = 41.0;
         if params.offset == 2 && data.join("block-offset-layout").exists() {
             fs::write(data.join("layout-blocked"), "").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HANG_LIMIT;
             while !data.join("release-layout").exists() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -836,8 +816,23 @@ mod live_plugin {
             match request.method.as_str() {
                 PLUGIN_HELLO => {
                     if alias == "sluggish" {
-                        // Healthy, but slow to answer, as on a machine with a stalled disk.
-                        thread::sleep(SLUGGISH_HELLO);
+                        // Refuse to answer the first two starts so the supervisor
+                        // exercises slow-start timeout doubling regardless of CPU speed.
+                        let attempts_file = data.join("attempts");
+                        let attempt = fs::read_to_string(&attempts_file)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .unwrap_or(0)
+                            + 1;
+                        fs::write(&attempts_file, attempt.to_string()).unwrap();
+                        if attempt <= 2 {
+                            while read_frame(&mut socket, Some(&budget))
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            {}
+                            break;
+                        }
                     }
                     reply(
                         &mut socket,
@@ -1371,7 +1366,7 @@ effects = ["set_action_state"]
                 .with_sources(vec![
                     spatial_api::UrlCatalog::new("https://example.test").to_source_entry()
                 ]);
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + HANG_LIMIT;
             let mut session = None;
             let mut job = None;
             let mut updates = Vec::new();
@@ -1599,7 +1594,7 @@ label = "Demo"
         let scratch = tempfile::tempdir().unwrap();
         let (harness, request) = source_fixture(scratch.path(), "media");
         let mut target = None;
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -1715,7 +1710,7 @@ label = "Demo"
                     }
                     "status" => json!({"indexing":{"state":"idle"}}),
                     "index_folders" if sliced => {
-                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        wait.recv_timeout(HANG_LIMIT).unwrap();
                         indexed = true;
                         json!({"state":"idle","indexed":2,"remaining":0})
                     }
@@ -1757,7 +1752,7 @@ label = "Demo"
         );
         let mut release = Some(release);
         let mut complete = false;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -1793,7 +1788,7 @@ label = "Demo"
                 )]),
                 None,
             );
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + HANG_LIMIT;
             let mut complete = false;
             harness
                 .api
@@ -1818,7 +1813,7 @@ label = "Demo"
         let (harness, request) = source_fixture(scratch.path(), "fail");
         let mut seen = Vec::new();
         let mut session = None;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -1892,7 +1887,7 @@ label = "Demo"
         let scratch = tempfile::tempdir().unwrap();
         let (harness, request) = source_fixture(scratch.path(), "hold");
         let mut session = None;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -1943,7 +1938,7 @@ label = "Demo"
             let mut session = None;
             let mut complete = false;
             let mut found = false;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HANG_LIMIT;
             harness
                 .api
                 .stream_catalog(request, |event| {
@@ -2061,7 +2056,7 @@ label = "Rows"
                 .unwrap()
                 .path();
             fs::write(data.join("fail-layout"), mode).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HANG_LIMIT;
             loop {
                 let list = harness.api.list_plugins().unwrap();
                 let plugin = list
@@ -2087,7 +2082,7 @@ label = "Rows"
             let mut switched = false;
             let mut settled = false;
             let mut ingested = false;
-            let deadline = Instant::now() + Duration::from_secs(7);
+            let deadline = Instant::now() + HANG_LIMIT;
             harness
                 .api
                 .stream_catalog(&request, |event| {
@@ -2191,7 +2186,7 @@ label = "Rows"
             .unwrap()
             .unwrap()
             .path();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_LIMIT;
         let mut initial = None;
         harness
             .api
@@ -2230,7 +2225,7 @@ label = "Rows"
             .unwrap();
         fs::write(data.join("hold-layout"), b"hold").unwrap();
         assert_eq!(unsafe { libc::kill(old_pid, libc::SIGKILL) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         while fs::read_to_string(data.join("pid")).unwrap_or_default() == old_pid.to_string()
             && Instant::now() < deadline
         {
@@ -2246,7 +2241,7 @@ label = "Rows"
         let mut replayed = false;
         let revision = original.media_rev;
         let image_id = original.image_id;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&reconnected, |event| {
@@ -2323,7 +2318,7 @@ role = "primary"
                 None,
             );
         let mut seen = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -2448,7 +2443,7 @@ role = "primary"
         let mut frame = None;
         let mut filtered = false;
         let mut refilled = false;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -2504,7 +2499,7 @@ role = "primary"
                     older.offset = 2;
                     submit(&older);
                     let blocked = data.join("layout-blocked");
-                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let deadline = Instant::now() + HANG_LIMIT;
                     while !blocked.exists() && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -2536,8 +2531,6 @@ role = "primary"
         );
     }
 
-    const SLUGGISH_HELLO: Duration = Duration::from_millis(400);
-
     #[test]
     fn a_slow_start_is_retried_with_more_time_and_never_disables_the_plugin() {
         let scratch = tempfile::tempdir().unwrap();
@@ -2545,13 +2538,14 @@ role = "primary"
         let plugins = scratch.path().join("plugins");
         manifest(&plugins, "sluggish", "");
         executable(&plugins, "sluggish");
-        // Shorter than the plugin needs at first: 150, then 300, then 600 ms.
+        // Attempts 1 and 2 stay silent and time out (250 ms, then 500 ms);
+        // attempt 3 answers immediately with a 1 s (doubling up to 4 s) budget.
         let options = SupervisorOptions {
-            startup_timeout: Duration::from_millis(150),
+            startup_timeout: Duration::from_millis(250),
         };
         let supervisor =
             Supervisor::start_with_options(&state, Some(&plugins), &[], options).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + HANG_LIMIT;
         let plugin = loop {
             let list = supervisor.list().unwrap();
             let plugin = list
@@ -2591,7 +2585,7 @@ role = "primary"
     }
 
     fn request_yield(supervisor: &Supervisor, seq: u64) {
-        let timeout = Duration::from_secs(3);
+        let timeout = HANG_LIMIT;
         supervisor
             .call(
                 "builtin:yield-check",
@@ -2621,7 +2615,7 @@ role = "primary"
     }
 
     fn wait_for_yield_ack(ack: &Path, seq: u64) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_LIMIT;
         while fs::read_to_string(ack)
             .ok()
             .and_then(|text| text.parse().ok())
@@ -2644,17 +2638,17 @@ role = "primary"
                 "builtin:yield-check",
                 "test.request_yield",
                 &json!({}),
-                Duration::from_secs(2),
+                HANG_LIMIT,
             )
             .unwrap()
-            .wait::<Value>(Duration::from_secs(2))
+            .wait::<Value>(HANG_LIMIT)
             .unwrap();
         let start = projection().with_client_capabilities(vec![
             CAPABILITY_PANEL_V2.into(),
             spatial_api::CAPABILITY_TASK_QUEUE.into(),
         ]);
         let mut stream = std::io::BufReader::new(sessions.stream(start).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + HANG_LIMIT;
         while Instant::now() < deadline {
             let mut line = String::new();
             stream.read_line(&mut line).unwrap();
@@ -2740,7 +2734,7 @@ role = "primary"
         let capture = |request: &ProjectionRequest| {
             let mut frame = None;
             let mut activity = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HANG_LIMIT;
             harness
                 .api
                 .stream_catalog(request, |event| {
@@ -2840,7 +2834,7 @@ id = "editor"
         let mut frame = None;
         let mut phase = 0;
         let mut acknowledged = false;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANG_LIMIT;
         harness
             .api
             .stream_catalog(&request, |event| {
@@ -3000,7 +2994,7 @@ id = "editor"
             .unwrap();
         assert_eq!(phase, 3);
         assert!(acknowledged);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HANG_LIMIT;
         for id in ["alpha", "beta"] {
             let id = spatial_plugin_protocol::CanonicalPluginId::builtin(id).unwrap();
             let path = state.join("plugins").join(id.short_hash()).join("ack");
@@ -3049,7 +3043,7 @@ id = "editor"
                     },
                 )
                 .unwrap();
-            call.wait::<Value>(Duration::from_secs(5)).unwrap()
+            call.wait::<Value>(HANG_LIMIT).unwrap()
         };
         assert_eq!(invoke(12, 0, file.clone(), 12)["bytes"], "approved bytes");
         assert_eq!(invoke(12, 0, file.clone(), 11)["error"], -32001);
@@ -3088,7 +3082,6 @@ fn tcp_auth_requires_the_first_frame_to_be_the_correct_notification() {
 #[cfg(unix)]
 #[test]
 fn sigterm_flushes_warm_catalog_cache_for_short_session() {
-    use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
     let scratch = tempfile::tempdir().unwrap();
@@ -3108,51 +3101,21 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
     let image = media.join("short-session.png");
     fs::write(&image, &png).unwrap();
 
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let spawn_host = |state: &Path, token_file: &Path, plugins: Option<&Path>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spatial_host"));
         command
             .args(["--host", "127.0.0.1", "--port", "0", "--state-dir"])
             .arg(state)
             .arg("--write-token-file")
-            .arg(token_file);
+            .arg(token_file)
+            .stdout(Stdio::null());
         if let Some(plugins) = plugins {
             command.arg("--plugins-dir").arg(plugins);
         }
-        let mut child = ChildGuard(
-            command
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
-        let (banner_tx, banner_rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut line = String::new();
-            let _ = stderr.read_line(&mut line);
-            let _ = banner_tx.send((line, stderr));
-        });
-        let (line, stderr) = banner_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("spatial_host printed listening banner within 10s");
-        let url = line
-            .trim()
-            .strip_prefix("Spatial host listening on ")
-            .unwrap_or_else(|| panic!("unexpected spatial_host banner: {line:?}"))
-            .to_owned();
-        let token = fs::read_to_string(token_file).unwrap().trim().to_owned();
-        (child, url, token, stderr)
+        HostHarness::spawn_command_with_token_file(command, token_file)
     };
 
-    let (mut child, url, token, _stderr) = spawn_host(&state, &token_file, None);
+    let mut host1 = spawn_host(&state, &token_file, None);
     let request = ProjectionRequest::new(100)
         .with_roots(vec![media.to_string_lossy().into_owned()])
         .with_client_capabilities(vec![CAPABILITY_PANEL_V2.to_owned()]);
@@ -3160,8 +3123,8 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
     // Keep the NDJSON stream open while SIGTERM arrives so we verify shutdown
     // flushes sessions even while a handler thread still holds an Arc<Host>.
     let (probed_tx, probed_rx) = std::sync::mpsc::channel();
-    let stream_url = url.clone();
-    let stream_token = token.clone();
+    let stream_url = host1.url.clone();
+    let stream_token = host1.token.clone();
     let stream_req = request.clone();
     let stream_thread = thread::spawn(move || {
         let api = SpatialApiClient::new(&stream_url).with_token(&stream_token);
@@ -3185,9 +3148,7 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
         });
     });
 
-    probed_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("host probed PNG dimensions within 10s");
+    recv_within(&probed_rx, "host probed PNG dimensions");
 
     let cache_files = || -> Vec<std::path::PathBuf> {
         fs::read_dir(state.join("cache"))
@@ -3207,17 +3168,18 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
         "warm cache should not yet have been written before the 30s save interval"
     );
 
-    let rc = unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) };
+    let child1 = host1.child_mut().unwrap();
+    let rc = unsafe { libc::kill(child1.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "send SIGTERM to spatial_host");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "spatial_host ignored SIGTERM");
-        thread::sleep(Duration::from_millis(25));
-    };
+    let status = wait_until_or_report(
+        "spatial_host exited on SIGTERM",
+        Duration::from_millis(25),
+        || match child1.try_wait().unwrap() {
+            Some(status) => Ok(status),
+            None => Err("still running".into()),
+        },
+    );
     assert!(status.success(), "expected clean exit on SIGTERM: {status}");
     let _ = stream_thread.join();
 
@@ -3227,10 +3189,9 @@ fn sigterm_flushes_warm_catalog_cache_for_short_session() {
     assert!(raw.contains("137") && raw.contains("89"), "{raw}");
 
     // Relaunch and confirm the first snapshot restores the flushed dimensions.
-    let (_child2, url2, token2, _stderr2) = spawn_host(&state, &token_file, None);
-    let api2 = SpatialApiClient::new(&url2).with_token(&token2);
+    let host2 = spawn_host(&state, &token_file, None);
     let mut restored_on_first = None;
-    let _ = api2.stream_catalog(&request, |event| {
+    let _ = host2.api.stream_catalog(&request, |event| {
         if let CatalogStreamEvent::Snapshot { projection, .. } = event {
             restored_on_first = projection
                 .points
@@ -3282,44 +3243,40 @@ return spatial.enricher {
 "#,
     )
     .unwrap();
-    let (mut finite_child, finite_url, finite_token, _finite_stderr) =
-        spawn_host(&finite_state, &finite_token_file, Some(&plugins));
-    let poll_url = format!("{finite_url}/plugins/builtin%3Aslow/logs");
-    let poll_token = finite_token.clone();
+    let mut finite_host = spawn_host(&finite_state, &finite_token_file, Some(&plugins));
+    let finite_api = finite_host.api.clone();
     let finite_req = request.clone();
     let projection_thread = thread::spawn(move || {
-        let api = SpatialApiClient::new(&finite_url).with_token(&finite_token);
-        let _ = api.projection(&finite_req);
+        let _ = finite_api.projection(&finite_req);
     });
     // `enrich.batch` starts only after `core.probe` has recorded image dimensions.
-    let http = Client::builder().no_proxy().build().unwrap();
-    let enrich_deadline = Instant::now() + Duration::from_secs(10);
-    let matched_log = loop {
-        let body = http
-            .get(&poll_url)
-            .header(spatial_api::AUTH_TOKEN_HEADER, &poll_token)
-            .send()
-            .and_then(|response| response.text())
-            .unwrap_or_default();
-        if body.contains("enrich-started:137") {
-            break body;
-        }
-        assert!(
-            Instant::now() < enrich_deadline,
-            "finite /projection worker never entered enrich.batch: {body}"
-        );
-        thread::sleep(Duration::from_millis(25));
-    };
-    let rc = unsafe { libc::kill(finite_child.0.id() as libc::pid_t, libc::SIGTERM) };
+    let matched_log = wait_until_or_report(
+        "finite /projection worker entered enrich.batch",
+        Duration::from_millis(25),
+        || {
+            let body = finite_host
+                .authorized(Method::GET, "/plugins/builtin%3Aslow/logs")
+                .send()
+                .and_then(|response| response.text())
+                .unwrap_or_default();
+            if body.contains("enrich-started:137") {
+                Ok(body)
+            } else {
+                Err(body)
+            }
+        },
+    );
+    let finite_child = finite_host.child_mut().unwrap();
+    let rc = unsafe { libc::kill(finite_child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "send SIGTERM to spatial_host during /projection");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = finite_child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "spatial_host hung on SIGTERM");
-        thread::sleep(Duration::from_millis(25));
-    };
+    let status = wait_until_or_report(
+        "spatial_host exited on SIGTERM during /projection",
+        Duration::from_millis(25),
+        || match finite_child.try_wait().unwrap() {
+            Some(status) => Ok(status),
+            None => Err("still running".into()),
+        },
+    );
     assert!(status.success(), "expected clean exit on SIGTERM: {status}");
     let _ = projection_thread.join();
     let finite_saved: Vec<_> = fs::read_dir(finite_state.join("cache"))
@@ -3345,17 +3302,13 @@ return spatial.enricher {
     );
 }
 
-// Compile the real provider in test mode so the local HTTP fixture is the
-// only exception to its public-address policy.
-#[cfg(unix)]
-#[path = "../../../plugins/url-catalog/src/crawler.rs"]
-mod fixture_crawler;
 #[cfg(unix)]
 mod discovery {
     use super::*;
     use anyhow::Context;
     use spatial_api::*;
     use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
+    use tiny_http::Server;
 
     /// The longest a test waits for a plugin to start or for something a job
     /// will do. A job stops within its time budget (120 s by default), so
@@ -3384,18 +3337,19 @@ mod discovery {
             if ctx.plugin_id().ends_with("broken-gallery") {
                 anyhow::bail!("Schema unavailable")
             }
-            fixture_crawler::Crawler::default().schema(ctx, cancel)
+            spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture().schema(ctx, cancel)
         }
         fn validate(
             &self,
-            _: &PluginContext,
-            _: &CancelToken,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
             p: CrawlerValidateParams,
         ) -> anyhow::Result<CrawlerValidateResult> {
             if p.config.contains_key("crash") {
                 std::process::exit(1)
             }
-            let mut result = fixture_crawler::validate(p.config);
+            let mut result = spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .validate(ctx, cancel, p)?;
             result
                 .normalized
                 .insert("opaque".into(), ControlValue::Text("provider-owned".into()));
@@ -3403,7 +3357,7 @@ mod discovery {
         }
         fn enumerate(
             &self,
-            _: &PluginContext,
+            ctx: &PluginContext,
             cancel: &CancelToken,
             p: CrawlerEnumerateParams,
         ) -> anyhow::Result<CrawlerEnumerateResult> {
@@ -3433,7 +3387,20 @@ mod discovery {
                 page.usage.candidates = 0;
                 return Ok(page);
             }
-            fixture_crawler::enumerate(p, cancel)
+            if !p.preview_only {
+                anyhow::ensure!(
+                    p.pool
+                        .config
+                        .get("crawler")
+                        .map(ControlValue::as_text)
+                        .as_deref()
+                        == Some("html"),
+                    "host test fixtures must choose crawler = \"html\" explicitly, got {:?}",
+                    p.pool.config.get("crawler")
+                );
+            }
+            spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .enumerate(ctx, cancel, p)
         }
         fn fetch(
             &self,
@@ -3444,7 +3411,8 @@ mod discovery {
             assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
             anyhow::ensure!(!p.pool.config.contains_key("broken_fetch"), "No usage here");
             let wait = p.pool.config.contains_key("wait_after_keep");
-            let reply = fixture_crawler::fetch(ctx.data_dir(), p, cancel)?;
+            let reply = spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .fetch(ctx, cancel, p)?;
             if wait {
                 fs::write(ctx.data_dir().join("kept"), b"kept")?;
                 while !cancel.is_cancelled() {
@@ -3635,7 +3603,7 @@ mod discovery {
         spatial_test_support::write_script(
             launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display()
             ),
         );
@@ -3775,13 +3743,25 @@ mod discovery {
             p: TargetScore,
         ) -> anyhow::Result<Vec<CandidateScore>> {
             if p.target_revision == 21 {
-                fs::write(ctx.data_dir().join("score-occupied"), b"")?;
+                let dir = ctx.data_dir();
+                fs::write(dir.join("score-occupied"), b"")?;
                 let deadline = Instant::now() + JOB_BOUND;
-                while !ctx.data_dir().join("release-score").exists() && Instant::now() < deadline {
-                    cancel.check()?;
+                let outcome = loop {
+                    if dir.join("release-score").exists() {
+                        break "released";
+                    }
+                    if cancel.check().is_err() {
+                        break "cancelled";
+                    }
+                    if Instant::now() >= deadline {
+                        break "timeout";
+                    }
                     thread::sleep(Duration::from_millis(10));
-                }
-                anyhow::bail!("score probe ended");
+                };
+                let tmp = dir.join("score-outcome.tmp");
+                fs::write(&tmp, outcome)?;
+                let _ = fs::rename(&tmp, dir.join("score-outcome"));
+                anyhow::bail!("score probe ended: {outcome}");
             }
             let lock = self.0.lock().unwrap();
             let recipe = lock.get(&p.target_revision).expect("lease or replay");
@@ -4139,7 +4119,7 @@ label = "Map""#,
         spatial_test_support::write_script(
             &launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
         );
@@ -4201,6 +4181,7 @@ label = "Map""#,
                 entry_id: "test".into(),
                 config: ControlValues::from([
                     ("url".into(), ControlValue::Text(url)),
+                    ("crawler".into(), ControlValue::Text("html".into())),
                     ("min_short_side".into(), ControlValue::Number(8.)),
                     ("min_megapixels".into(), ControlValue::Number(0.)),
                 ]),
@@ -4838,7 +4819,7 @@ label = "Map""#,
         spatial_test_support::write_script(
             &launcher,
             &format!(
-                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                "#!/bin/sh\nexec '{}' --exact host::discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
         );
@@ -5370,28 +5351,47 @@ label = "Map""#,
                 })
             })
         };
-        thread::sleep(Duration::from_millis(40));
+        // Wait until the second Start is actually blocked waiting on the
+        // target state lock held by scoring (no fixed sleep).
+        spatial_test_support::wait_until("second Start blocked on target lease", || {
+            h.host.discovery_lease_waiters() > 0
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = {
             let api = api.clone();
             let id = id.clone();
+            let task_id = task.task_id.clone();
             thread::spawn(move || {
                 tx.send(api.control_task(&TaskControlRequest {
                     session_id: id,
-                    task_id: task.task_id,
+                    task_id,
                     action: TaskControlAction::Cancel,
                 }))
                 .unwrap();
             })
         };
-        let before_release = rx.recv_timeout(Duration::from_millis(450));
+        let before_release = recv_within(&rx, "cancel during blocked ranked start");
+        let done = job(api, &id, &task.task_id);
         fs::write(score.with_file_name("release-score"), b"").unwrap();
         let _ = second.join().unwrap();
         cancel.join().unwrap();
         let _ = api.cancel_catalog(&id);
         assert!(
-            matches!(before_release, Ok(Ok(()))),
+            before_release.is_ok(),
             "cancel waited for the score while a second Start awaited the target lease: {before_release:?}"
+        );
+        assert_eq!(
+            h.host.discovery_score_rpc_timeouts(),
+            0,
+            "cancel only ran after the scoring RPC timed out"
+        );
+        assert!(
+            done.cancelled,
+            "discovery job was not cancelled before scoring ended: {done:?}"
+        );
+        assert_eq!(
+            done.skipped, 0,
+            "scoring ended before cancellation took effect: {done:?}"
         );
     }
     #[test]
@@ -5467,13 +5467,29 @@ label = "Map""#,
                 .unwrap();
             })
         };
-        let before_release = rx.recv_timeout(Duration::from_millis(450));
+        let before_release = recv_within(&rx, "empty-fit_id cancel");
+        let score_outcome = score.with_file_name("score-outcome");
+        let scores_finished_before_release = h.host.discovery_scores_finished();
+        let outcome_before_release = fs::read_to_string(&score_outcome).ok();
         fs::write(score.with_file_name("release-score"), b"").unwrap();
         cancel_fit.join().unwrap();
+        let final_outcome = spatial_test_support::wait_for("score probe outcome", || {
+            fs::read_to_string(&score_outcome).ok()
+        });
         let _ = api.cancel_catalog(&id);
-        let reply = before_release
-            .expect("empty-fit_id cancel waited for the scoring lock")
-            .expect("empty-fit_id cancel failed");
+        let reply = before_release.expect("empty-fit_id cancel failed");
+        assert_eq!(
+            scores_finished_before_release, 0,
+            "empty-fit_id cancel waited until the scoring call finished"
+        );
+        assert!(
+            outcome_before_release.is_none(),
+            "empty-fit_id cancel waited until scoring exited ({outcome_before_release:?})"
+        );
+        assert_eq!(
+            final_outcome, "released",
+            "scoring call did not remain active until explicit release: {final_outcome}"
+        );
         assert_eq!(reply.target_id, target_id);
         assert!(reply.fit.is_none());
     }
@@ -5551,7 +5567,13 @@ label = "Map""#,
     }
     /// Opens a catalog whose only source can be crawled.
     fn crawlable_catalog(scratch: &Path, api: &SpatialApiClient, url: &str) -> String {
-        let mut source = pool(url.into()).entry;
+        crawlable_catalog_source(scratch, api, pool(url.into()).entry)
+    }
+    fn crawlable_catalog_source(
+        scratch: &Path,
+        api: &SpatialApiClient,
+        mut source: SourceEntry,
+    ) -> String {
         source.entry_id = "source".into();
         let (tx, sessions) = std::sync::mpsc::channel();
         let request = projection()
@@ -5598,13 +5620,16 @@ label = "Map""#,
         let (scratch, h, id, rx) = fixture();
         let api = &h.api;
         let url = "https://gallery.example/night/{query}";
+        // Non-crawling summary test: omit `crawler` to exercise the default `"all"` label.
+        let mut default_pool = pool(url.into());
+        default_pool.entry.config.remove("crawler");
         let saved = api
             .discovery_pools(&SavePools {
                 filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: Some(vec![pool(url.into())]),
+                pools: Some(vec![default_pool.clone()]),
             })
             .unwrap();
         let row = &saved.pools[0];
@@ -5613,7 +5638,7 @@ label = "Map""#,
         assert_eq!(row.summary, "follows \"next page\" links · all");
         assert!(row.uses_query && row.provider_available);
         // The same source in a catalog is described the same way.
-        let catalog = crawlable_catalog(scratch.path(), api, url);
+        let catalog = crawlable_catalog_source(scratch.path(), api, default_pool.entry);
         let rows = api.discovery_state(&catalog).unwrap().pools;
         assert_eq!(rows.len(), 2, "{rows:?}");
         let derived = &rows[1];

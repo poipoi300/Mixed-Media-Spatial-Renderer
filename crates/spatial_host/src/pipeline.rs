@@ -899,6 +899,17 @@ impl Pipeline {
         std::mem::take(&mut self.reactive_scene_dirty)
     }
 
+    pub(crate) fn set_dwell_manual_debounce(&mut self, debounce: Duration) {
+        self.dwell_gate.set_manual_debounce(debounce);
+    }
+
+    pub(crate) fn dwell_plugin_state(&self, plugin_id: &str) -> (bool, usize) {
+        (
+            self.dwell_gate.has_plugin(plugin_id),
+            self.dwell_gate.plugin_in_flight(plugin_id),
+        )
+    }
+
     pub(crate) fn current_sources(&self) -> Vec<SourceEntry> {
         self.entries.clone()
     }
@@ -7424,7 +7435,7 @@ mod tests {
     use spatial_plugin_protocol::FacetValue;
 
     fn drain_probe(pipeline: &mut Pipeline) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         pipeline.poll_probe();
         while pipeline.image_probes.is_busy()
             || !pipeline.probe_pending.is_empty()
@@ -8320,7 +8331,7 @@ label = "Example"
         assert!(Arc::ptr_eq(&scene, &second.cached_scene().unwrap()));
         let now = Instant::now();
         second.start_scan();
-        let deadline = now + Duration::from_secs(2);
+        let deadline = now + spatial_test_support::HANG_LIMIT;
         while second.scan.is_some() {
             second.poll_scan(Instant::now());
             assert!(Instant::now() < deadline);
