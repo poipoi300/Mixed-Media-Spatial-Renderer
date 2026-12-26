@@ -1635,8 +1635,10 @@ impl PluginsPanel {
     /// What about `plugin` needs the user: the last thing asked of it failed,
     /// it or one of its viewer modules is in trouble, or it has an update.
     fn row_note(&self, plugin: &PluginSummary) -> Option<(String, MenuInk)> {
-        let error =
-            |text: &str| Some((flatten_untrusted_line(text, MESSAGE_CHARS), MenuInk::Error));
+        let error = |text: &str| {
+            let text = flatten_untrusted_line(text, MESSAGE_CHARS);
+            (!text.is_empty()).then_some((text, MenuInk::Error))
+        };
         if let Some(problem) = self.problems.get(&plugin.id) {
             return error(problem);
         }
@@ -1645,7 +1647,10 @@ impl PluginsPanel {
             // Without the state word the host puts before a missed check.
             let word = format!("{}: ", status_label(plugin));
             let said = message.strip_prefix(&word).map(capitalized);
-            return error(said.as_deref().unwrap_or(message));
+            let note = error(said.as_deref().unwrap_or(message));
+            if note.is_some() {
+                return note;
+            }
         }
         let stopped = plugin.viewer_modules.iter().find(|module| {
             self.viewer_module_status(plugin, module) == ViewerModuleRuntimeStatus::Quarantined
@@ -2404,7 +2409,11 @@ fn facts_line(plugin: &PluginSummary) -> String {
     } else {
         format!("{} ({})", plugin.id, plugin.alias)
     };
-    format!("{id} · version {} · {}", plugin.version, badges(plugin))
+    let version = plugin.version.trim();
+    if version.is_empty() {
+        return format!("{id} · {}", badges(plugin));
+    }
+    format!("{id} · version {version} · {}", badges(plugin))
 }
 
 pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
@@ -5688,5 +5697,32 @@ mod tests {
         show(&mut app, with_config(plugin("a", true)));
         typing(&mut app);
         assert_eq!(show(&mut app, plugin("a", true)), (None, false));
+    }
+
+    #[test]
+    fn an_empty_version_leaves_no_gap() {
+        let mut odd = plugin("a", true);
+        odd.version = " ".to_owned();
+        assert_eq!(
+            facts_line(&odd),
+            "a (alias) \u{b7} rust \u{b7} source \u{b7} layout"
+        );
+    }
+
+    #[test]
+    fn a_failing_plugin_that_says_nothing_still_shows_its_update() {
+        let mut silent = plugin("github.com/o/app", true);
+        silent.status = PluginStatus::Error;
+        for nothing in ["   ", "Error: "] {
+            silent.status_message = Some(nothing.to_owned());
+            let mut panel = ready(vec![silent.clone()]);
+            panel.updates.insert(silent.id.clone(), "2.0.0".to_owned());
+            let note = panel.row_note(&panel.plugins[0]).map(|(note, _)| note);
+            assert_eq!(note.as_deref(), Some("Update 2.0.0 available"));
+            assert_eq!(
+                panel.row_message(&panel.plugins[0]),
+                "Update 2.0.0 available"
+            );
+        }
     }
 }
