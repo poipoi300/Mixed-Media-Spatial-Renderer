@@ -360,24 +360,21 @@ fn the_focus_stays_on_its_row_through_every_action() {
     assert_eq!(ringed_key(&mut app), Some(("restart", 1)), "while it runs");
     // It takes no second press meanwhile.
     tap(&mut app, KeyCode::Enter);
-    let restarts = requests(&mut app);
-    assert_eq!(
-        restarts,
-        [PluginsRequest::Restart {
-            plugin_id: id.clone()
-        }]
-    );
-    let answer = |app: &mut App, plugins: Vec<PluginSummary>| {
+    let restart = PluginsRequest::Restart {
+        plugin_id: id.clone(),
+    };
+    assert_eq!(requests(&mut app), std::slice::from_ref(&restart));
+    let answer = |app: &mut App, request: PluginsRequest, plugins: Vec<PluginSummary>| {
         let list = PluginsListResponse {
             plugins,
             rollback_available: false,
         };
         app.world_mut()
             .resource_mut::<PluginsPanel>()
-            .changed(list, "Done.");
+            .changed(&request, list);
         settle(app);
     };
-    answer(&mut app, (0..4).map(plugin).collect());
+    answer(&mut app, restart, (0..4).map(plugin).collect());
     assert_eq!(
         ringed_key(&mut app),
         Some(("restart", 1)),
@@ -395,7 +392,11 @@ fn the_focus_stays_on_its_row_through_every_action() {
     let mut plugins: Vec<PluginSummary> = (0..4).map(plugin).collect();
     plugins[1].enabled = false;
     plugins[1].status = PluginStatus::Disabled;
-    answer(&mut app, plugins);
+    let disable = PluginsRequest::Disable {
+        plugin_id: id.clone(),
+        cascade: false,
+    };
+    answer(&mut app, disable, plugins);
     assert_eq!(ringed(&mut app), Some(switch));
 
     // Uninstall asks, starting at Cancel, and leaves its row behind.
@@ -411,10 +412,10 @@ fn the_focus_stays_on_its_row_through_every_action() {
     tab_to(&mut app, confirm);
     requests(&mut app);
     tap(&mut app, KeyCode::Enter);
-    let uninstalls = requests(&mut app);
-    assert_eq!(uninstalls, [PluginsRequest::Uninstall { plugin_id: id }]);
+    let uninstall = PluginsRequest::Uninstall { plugin_id: id };
+    assert_eq!(requests(&mut app), std::slice::from_ref(&uninstall));
     assert_eq!(ringed_key(&mut app), Some(("uninstall", 1)));
-    answer(&mut app, [0, 2, 3].map(plugin).to_vec());
+    answer(&mut app, uninstall, [0, 2, 3].map(plugin).to_vec());
     assert_eq!(ringed_key(&mut app), Some(("uninstall", 1)));
 }
 
@@ -464,4 +465,155 @@ fn uninstall_stands_apart_from_every_other_key() {
             );
         }
     }
+}
+
+/// More than one page of plugins; the first has settings.
+fn two_pages() -> Vec<PluginSummary> {
+    let mut plugins: Vec<PluginSummary> = (0..17).map(plugin).collect();
+    plugins[0].config_panel = long_plugin(0).config_panel;
+    plugins
+}
+
+fn page_step(app: &mut App, step: crate::Step) -> Entity {
+    let wanted = format!("{:?}", ViewerUiButton::PluginsPage(step));
+    let world = app.world_mut();
+    world
+        .query_filtered::<(Entity, &ViewerUiButton), With<Button>>()
+        .iter(world)
+        .find_map(|(entity, button)| (format!("{button:?}") == wanted).then_some(entity))
+        .unwrap()
+}
+
+/// Whether `panel` and everything it is in shows.
+fn is_shown(app: &mut App, wanted: fn(&ViewerUiPanel) -> bool) -> bool {
+    let world = app.world_mut();
+    let mut next = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .find_map(|(entity, panel)| wanted(panel).then_some(entity));
+    while let Some(entity) = next {
+        let node = world.get::<Node>(entity);
+        if node.is_some_and(|node| node.display == Display::None) {
+            return false;
+        }
+        next = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    }
+    true
+}
+
+#[test]
+fn a_form_or_log_stays_on_the_page_of_its_plugin() {
+    let is_detail = |panel: &ViewerUiPanel| matches!(panel, ViewerUiPanel::PluginDetail);
+    let mut app = page(SIZE, 1.0, two_pages());
+    let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
+    panel.toggle_detail(0, PluginDetail::Config);
+    panel.press_field_choice(1, 0);
+    assert!(panel.config_edited());
+    settle(&mut app);
+    assert!(is_shown(&mut app, is_detail));
+
+    let turn = |app: &mut App, step| {
+        let key = page_step(app, step);
+        click(app, key);
+        settle(app);
+    };
+    turn(&mut app, crate::Step::Higher);
+    app.world_mut()
+        .resource_mut::<PluginsPanel>()
+        .toggle_open(0);
+    settle(&mut app);
+    requests(&mut app);
+    assert!(!is_shown(&mut app, is_detail));
+    let save = button(&mut app, ViewerUiButton::PluginSaveConfig);
+    click(&mut app, save);
+    assert_eq!(requests(&mut app), []);
+
+    // Back on its page it is as it was.
+    turn(&mut app, crate::Step::Lower);
+    assert!(is_shown(&mut app, is_detail));
+    let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
+    assert!(panel.config_edited());
+
+    // A log on the other page asks for nothing.
+    panel.toggle_detail(0, PluginDetail::Logs);
+    turn(&mut app, crate::Step::Higher);
+    requests(&mut app);
+    app.world_mut()
+        .resource_mut::<PluginsPanel>()
+        .tick(1e9, true);
+    assert_eq!(requests(&mut app), []);
+}
+
+#[test]
+fn a_dimmed_key_takes_no_click() {
+    let mut plugins: Vec<PluginSummary> = (0..3).map(plugin).collect();
+    plugins[0].viewer_modules = vec![spatial_api::ViewerModuleSummary {
+        id: "panel".to_owned(),
+        label: "Panel".to_owned(),
+        surfaces: Vec::new(),
+        error: None,
+    }];
+    let mut app = page(SIZE, 1.0, plugins);
+    let id = plugin(2).id;
+    let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
+    panel.toggle_open(0);
+    panel.begin_uninstall(2);
+    panel.resolve_uninstall(&id, vec![], None);
+    settle(&mut app);
+    requests(&mut app);
+    let is_untouched = |app: &mut App, pressed: ViewerUiButton| {
+        let pressed_key = key(app, pressed);
+        click(app, pressed_key);
+        settle(app);
+        assert_eq!(requests(app), [], "{pressed:?}");
+        let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
+        assert_eq!(panel.take_commands(), [], "{pressed:?}");
+        assert!(panel.pending_uninstall().is_some(), "{pressed:?}");
+    };
+    for pressed in [
+        ViewerUiButton::PluginReloadViewerModule(0),
+        ViewerUiButton::PluginRestart(0),
+        ViewerUiButton::PluginSwitch(0),
+        ViewerUiButton::PluginUninstall(0),
+    ] {
+        is_untouched(&mut app, pressed);
+    }
+    app.world_mut()
+        .resource_mut::<PluginsPanel>()
+        .set_connected(false);
+    settle(&mut app);
+    is_untouched(&mut app, ViewerUiButton::PluginConfirm(2));
+}
+
+#[test]
+fn turning_the_page_keeps_the_focus_on_the_key_that_turns_it() {
+    let mut app = page(SIZE, 1.0, two_pages());
+    for step in [crate::Step::Higher, crate::Step::Lower] {
+        let turn = page_step(&mut app, step);
+        tab_to(&mut app, turn);
+        tap(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert_eq!(ringed(&mut app), Some(turn), "{step:?}");
+    }
+}
+
+#[test]
+fn a_built_in_that_goes_keeps_the_focus_and_shows_no_key_it_had_not() {
+    let builtin = |index| PluginSummary {
+        id: format!("builtin:p{index}"),
+        builtin: true,
+        ..plugin(index)
+    };
+    let mut app = page(SIZE, 1.0, (0..4).map(builtin).collect());
+    app.world_mut()
+        .resource_mut::<PluginsPanel>()
+        .toggle_open(1);
+    settle(&mut app);
+    let restart = key(&mut app, ViewerUiButton::PluginRestart(1));
+    tab_to(&mut app, restart);
+    show_list(&mut app, [0, 2, 3].map(builtin).to_vec());
+    assert_eq!(ringed_key(&mut app), Some(("restart", 1)));
+    let uninstall = key(&mut app, ViewerUiButton::PluginUninstall(1));
+    let node = app.world().get::<Node>(uninstall).unwrap();
+    assert_eq!(node.display, Display::None);
 }

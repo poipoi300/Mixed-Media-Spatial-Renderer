@@ -221,6 +221,60 @@ pub enum PluginsRequest {
     Rollback,
 }
 
+impl PluginsRequest {
+    /// The plugin it is for, unless it is for all of them or a new one.
+    pub fn plugin_id(&self) -> Option<&str> {
+        match self {
+            Self::Preview { plugin_id, .. }
+            | Self::Enable { plugin_id }
+            | Self::Disable { plugin_id, .. }
+            | Self::Restart { plugin_id }
+            | Self::Configure { plugin_id, .. }
+            | Self::Logs { plugin_id }
+            | Self::Uninstall { plugin_id } => Some(plugin_id),
+            Self::List
+            | Self::PreviewPlan { .. }
+            | Self::PreviewRollback
+            | Self::Resolve { .. }
+            | Self::Install { .. }
+            | Self::Rollback => None,
+        }
+    }
+
+    /// It changes nothing: its answer opens a question.
+    fn is_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Preview { .. } | Self::PreviewRollback | Self::Resolve { .. }
+        )
+    }
+
+    /// The state word of its plugin's row until it is answered.
+    fn row_word(&self) -> &'static str {
+        match self {
+            Self::Enable { .. } => "Enabling",
+            Self::Disable { .. } => "Disabling",
+            Self::Restart { .. } => "Restarting",
+            Self::Uninstall { .. } => "Uninstalling",
+            Self::Configure { .. } => "Saving",
+            _ => "Checking",
+        }
+    }
+
+    /// What the line above the list says once the host made the change.
+    fn done(&self) -> String {
+        match self {
+            Self::Enable { plugin_id } => format!("Enabled {plugin_id}."),
+            Self::Disable { plugin_id, .. } => format!("Disabled {plugin_id}."),
+            Self::Restart { plugin_id } => format!("Restarted {plugin_id}."),
+            Self::Uninstall { plugin_id } => format!("Uninstalled {plugin_id}."),
+            Self::Configure { .. } => "Settings saved.".to_owned(),
+            Self::Rollback => "Rolled back to the previous plugin set.".to_owned(),
+            _ => String::new(),
+        }
+    }
+}
+
 /// Whether the host answers for plugins at all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Support {
@@ -381,12 +435,21 @@ impl PlanReview {
         &nodes[first..nodes.len().min(first + PLAN_ROWS)]
     }
 
+    fn can_step_page(&self, step: Step) -> bool {
+        match step {
+            Step::Higher => self.page() + 1 < self.page_count(),
+            Step::Lower => self.page() > 0,
+        }
+    }
+
     /// Moves to the next or previous page, staying within the plan.
     pub fn step_page(&mut self, step: Step) {
-        self.page = match step {
-            Step::Higher => (self.page() + 1).min(self.page_count() - 1),
-            Step::Lower => self.page().saturating_sub(1),
-        };
+        if self.can_step_page(step) {
+            self.page = match step {
+                Step::Higher => self.page() + 1,
+                Step::Lower => self.page() - 1,
+            };
+        }
     }
 
     /// Which nodes are on show out of how many, or nothing when one page
@@ -651,6 +714,26 @@ impl PendingRollback {
     }
 }
 
+/// What waits for the user's word. The page asks one thing at a time.
+#[derive(Clone, Debug, PartialEq)]
+enum Question {
+    Toggle(PendingToggle),
+    Uninstall(PendingUninstall),
+    Rollback(PendingRollback),
+    Plan(PlanReview),
+}
+
+impl Question {
+    /// The plugin whose row asks it.
+    fn plugin_id(&self) -> Option<&str> {
+        match self {
+            Self::Toggle(pending) => Some(&pending.plugin_id),
+            Self::Uninstall(pending) => Some(&pending.plugin_id),
+            Self::Rollback(_) | Self::Plan(_) => None,
+        }
+    }
+}
+
 /// Whether the package manager can remove `plugin`: GitHub installs and
 /// installed updates of built-ins.
 pub fn can_uninstall(plugin: &PluginSummary) -> bool {
@@ -698,6 +781,27 @@ pub struct ConfigField {
     pub submit_on_enter: bool,
     /// What the host holds.
     pub saved: ControlValue,
+}
+
+impl ConfigField {
+    /// Whether `value` can still be set here.
+    fn takes(&self, value: &ControlValue) -> bool {
+        !self.disabled
+            && match (&self.kind, value) {
+                (FieldKind::Toggle, ControlValue::Bool(_))
+                | (FieldKind::Text, ControlValue::Text(_)) => true,
+                (FieldKind::Choice(options), ControlValue::Text(value)) => {
+                    options.iter().any(|option| option.value == *value)
+                }
+                (
+                    FieldKind::Number {
+                        minimum, maximum, ..
+                    },
+                    ControlValue::Number(value),
+                ) => (*minimum..=*maximum).contains(value),
+                _ => false,
+            }
+    }
 }
 
 /// The editable controls of `panel`, in order. Containers, buttons and
@@ -877,28 +981,6 @@ pub enum PluginRowPart {
 #[derive(Component)]
 struct PluginDetailSlot(usize);
 
-/// A change to a plugin the host was asked for and has not answered yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PluginChange {
-    Enable,
-    Disable,
-    Restart,
-    Uninstall,
-    Configure,
-}
-
-impl PluginChange {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Enable => "Enabling",
-            Self::Disable => "Disabling",
-            Self::Restart => "Restarting",
-            Self::Uninstall => "Uninstalling",
-            Self::Configure => "Saving",
-        }
-    }
-}
-
 /// How a key of the page shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Offer {
@@ -929,13 +1011,13 @@ pub struct PluginsPanel {
     plugins: Vec<PluginSummary>,
     /// The page is open.
     is_on_show: bool,
-    /// The id and name of the plugin of each row, over all pages. A plugin
-    /// that goes while the page is open leaves its row there.
-    rows: Vec<(String, String)>,
+    /// The plugin of each row, over all pages. One that goes while the page is
+    /// open leaves its row there, as it last was.
+    rows: Vec<PluginSummary>,
     /// The plugins whose rows are open.
     open: BTreeSet<String>,
-    /// The change the host is making.
-    running: Option<(String, PluginChange)>,
+    /// The change or check the host has not answered yet. One at a time.
+    awaited: Option<PluginsRequest>,
     /// Why the last thing asked of a plugin failed.
     problems: BTreeMap<String, String>,
     /// The newer versions the last check found.
@@ -945,9 +1027,9 @@ pub struct PluginsPanel {
     error: Option<String>,
     status: String,
     busy: bool,
-    confirm: Option<PendingToggle>,
-    /// A preview is out for this plugin; its keys wait.
-    previewing: Option<String>,
+    question: Option<Question>,
+    /// The plugin whose settings or log are open, on whichever page it is:
+    /// [`Self::drawer`] says where they show.
     detail: Option<(String, PluginDetail)>,
     /// Edits not saved yet, by plugin: only the fields that differ.
     drafts: BTreeMap<String, ControlValues>,
@@ -963,11 +1045,7 @@ pub struct PluginsPanel {
     /// The GitHub specifier or local path typed in the install bar.
     spec: String,
     rollback_available: bool,
-    plan: Option<PlanReview>,
     install: Option<InstallProgress>,
-    uninstall: Option<PendingUninstall>,
-    rollback: Option<PendingRollback>,
-    rollback_previewing: bool,
 }
 
 impl PluginsPanel {
@@ -985,9 +1063,7 @@ impl PluginsPanel {
         self.connected = connected;
         if !connected {
             // What was asked for gets no answer.
-            self.running = None;
-            self.previewing = None;
-            self.rollback_previewing = false;
+            self.awaited = None;
         }
     }
 
@@ -1072,7 +1148,7 @@ impl PluginsPanel {
     /// (preferring the first quarantined module, else the first declared
     /// viewer module).
     pub fn reload_viewer_module(&mut self, index: usize) {
-        if !self.actionable() || self.confirm.is_some() || self.previewing.is_some() {
+        if !self.can_act() {
             return;
         }
         let Some(plugin) = self
@@ -1208,23 +1284,37 @@ impl PluginsPanel {
     /// The page closed, or gave way to another one.
     fn end_visit(&mut self) {
         self.is_on_show = false;
-        self.cancel_question();
+        self.withdraw(|_| true);
+    }
+
+    /// Closes the question that `is_over`, given the plugin it is about, and
+    /// lets go of the check that would open it.
+    fn withdraw(&mut self, is_over: impl Fn(Option<&str>) -> bool) {
+        self.question
+            .take_if(|question| is_over(question.plugin_id()));
+        self.awaited
+            .take_if(|request| request.is_check() && is_over(request.plugin_id()));
     }
 
     /// Gives each plugin without a row one, after the others.
     fn list_rows(&mut self) {
         for plugin in &self.plugins {
-            match self.rows.iter_mut().find(|(id, _)| *id == plugin.id) {
-                Some((_, name)) => name.clone_from(&plugin.name),
-                None => self.rows.push((plugin.id.clone(), plugin.name.clone())),
+            match self.rows.iter_mut().find(|row| row.id == plugin.id) {
+                Some(row) => row.clone_from(plugin),
+                None => self.rows.push(plugin.clone()),
             }
         }
         self.page = self.page.min(self.page_count() - 1);
     }
 
     /// The host's answer to a list request, or to a change, which answers
-    /// with the list as it is now.
+    /// with the list as it is now. Whatever was about something no longer in
+    /// it goes.
     pub fn show_list(&mut self, list: PluginsListResponse) {
+        let typed_in = self.editing_field.and_then(|index| {
+            let (_, mut fields) = self.open_config()?;
+            (index < fields.len()).then(|| fields.swap_remove(index).id)
+        });
         self.plugins = list.plugins;
         if !self.is_on_show {
             self.rows.clear();
@@ -1233,67 +1323,101 @@ impl PluginsPanel {
         self.rollback_available = list.rollback_available;
         self.loaded = true;
         self.error = None;
-        let known: Vec<&str> = self
-            .plugins
-            .iter()
-            .map(|plugin| plugin.id.as_str())
-            .collect();
-        self.drafts.retain(|id, _| known.contains(&id.as_str()));
-        self.logs.retain(|id, _| known.contains(&id.as_str()));
-        self.problems.retain(|id, _| known.contains(&id.as_str()));
-        self.updates.retain(|id, version| {
-            let mut plugins = self.plugins.iter();
-            plugins.any(|plugin| plugin.id == *id && plugin.version != *version)
-        });
-        let enabled_ids: Vec<&str> = self
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.enabled)
-            .map(|plugin| plugin.id.as_str())
-            .collect();
+
+        let listed = |id: &str| self.plugins.iter().find(|plugin| plugin.id == id);
+        self.logs.retain(|id, _| listed(id).is_some());
+        self.problems.retain(|id, _| listed(id).is_some());
+        self.updates
+            .retain(|id, version| listed(id).is_some_and(|plugin| plugin.version != *version));
         self.viewer_module_states
-            .retain(|(id, _), _| enabled_ids.contains(&id.as_str()));
-        if self
-            .detail
-            .as_ref()
-            .is_some_and(|(id, _)| !known.contains(&id.as_str()))
-        {
-            self.detail = None;
-            self.editing_field = None;
-        }
+            .retain(|(id, _), _| listed(id).is_some_and(|plugin| plugin.enabled));
+        self.drafts.retain(|id, draft| {
+            let settings = listed(id).and_then(|plugin| plugin.config_panel.as_ref());
+            let fields = settings.map(config_fields).unwrap_or_default();
+            draft.retain(|field_id, value| {
+                let field = fields.iter().find(|field| field.id == *field_id);
+                field.is_some_and(|field| field.takes(value) && field.saved != *value)
+            });
+            !draft.is_empty()
+        });
+        self.detail.take_if(|(id, kind)| match kind {
+            PluginDetail::Config => listed(id).is_none_or(|plugin| plugin.config_panel.is_none()),
+            PluginDetail::Logs => listed(id).is_none(),
+        });
+        self.question.take_if(|question| match question {
+            Question::Toggle(pending) => {
+                listed(&pending.plugin_id).is_none_or(|plugin| plugin.enabled == pending.enable)
+            }
+            Question::Uninstall(pending) => !listed(&pending.plugin_id).is_some_and(can_uninstall),
+            Question::Rollback(_) => !self.rollback_available,
+            Question::Plan(_) => false,
+        });
+        self.awaited.take_if(|request| {
+            request.is_check() && request.plugin_id().is_some_and(|id| listed(id).is_none())
+        });
+        self.editing_field = typed_in.and_then(|id| {
+            let (_, fields) = self.open_config()?;
+            let is_it = |field: &ConfigField| {
+                field.id == id && field.kind == FieldKind::Text && !field.disabled
+            };
+            fields.iter().position(is_it)
+        });
     }
 
-    /// A change the host accepted: shows the list it answered with, says
-    /// what happened and asks for the session to be refreshed.
-    pub fn changed(&mut self, list: PluginsListResponse, message: impl Into<String>) {
+    /// The host made the change `request` asked for, and answered with the
+    /// list as it is now.
+    pub fn changed(&mut self, request: &PluginsRequest, list: PluginsListResponse) {
+        self.awaited.take_if(|awaited| awaited == request);
+        if let PluginsRequest::Configure { plugin_id, values } = request {
+            if let Some(draft) = self.drafts.get_mut(plugin_id) {
+                draft.retain(|field, value| values.get(field) != Some(value));
+            }
+        }
+        self.show_change(list, request.done());
+    }
+
+    /// Shows the list a change left, says what happened and asks for the
+    /// session to be refreshed.
+    fn show_change(&mut self, list: PluginsListResponse, message: String) {
         self.show_list(list);
-        self.status = message.into();
-        self.confirm = None;
-        self.uninstall = None;
-        self.rollback = None;
-        self.running = None;
-        self.previewing = None;
-        self.rollback_previewing = false;
+        self.status = message;
         self.refresh_projection = true;
     }
 
-    /// A request failed. Before the first list this makes the screen
-    /// unavailable; afterwards the row of the plugin it was for says so, or
-    /// else the line above the list.
-    pub fn fail(&mut self, message: impl Into<String>) {
+    /// `request` failed. Its plugin's row says so, or else the line above the
+    /// list; before the first list, the screen is unavailable. A check nobody
+    /// waits for any more fails unnoticed.
+    pub fn fail(&mut self, request: &PluginsRequest, message: impl Into<String>) {
         let message = message.into();
-        let changing = self.running.take().map(|(id, _)| id);
-        let about = self.previewing.take().or(changing);
-        self.rollback_previewing = false;
-        if let Some(plan) = &mut self.plan {
-            plan.previewing = false;
+        let was_awaited = self.awaited.take_if(|awaited| awaited == request).is_some();
+        if request.is_check() && !was_awaited {
+            return;
         }
-        match about {
-            Some(id) if self.loaded => {
-                self.problems.insert(id, message);
+        let message = match request {
+            PluginsRequest::PreviewPlan { plan_id, .. } => {
+                let loss = format!("Could not check saved arrangements ({message})");
+                return self.resolve_plan_preview(plan_id, Some(loss));
             }
-            _ if self.loaded => self.status = message,
-            _ => self.error = Some(message),
+            PluginsRequest::Logs { plugin_id } => {
+                let line = format!("Could not read the log: {message}");
+                return self.set_logs(plugin_id, vec![line]);
+            }
+            PluginsRequest::Install { .. } => {
+                self.install_interrupted(message.clone());
+                message
+            }
+            PluginsRequest::Preview { plugin_id, .. } => {
+                format!("Could not check {plugin_id}: {message}")
+            }
+            PluginsRequest::PreviewRollback => format!("Could not check the rollback: {message}"),
+            _ => message,
+        };
+        match request.plugin_id() {
+            _ if !self.loaded => self.error = Some(message),
+            Some(id) => {
+                self.problems.insert(id.to_owned(), message);
+            }
+            None => self.status = message,
         }
     }
 
@@ -1302,7 +1426,10 @@ impl PluginsPanel {
     }
 
     pub fn confirmation(&self) -> Option<&PendingToggle> {
-        self.confirm.as_ref()
+        match &self.question {
+            Some(Question::Toggle(pending)) => Some(pending),
+            _ => None,
+        }
     }
 
     pub fn detail(&self) -> Option<&(String, PluginDetail)> {
@@ -1320,44 +1447,74 @@ impl PluginsPanel {
         }
     }
 
+    /// Shows another page. A question about a plugin stays behind with its row.
     fn step_page(&mut self, step: Step) {
         if self.can_step_page(step) {
             self.page = match step {
                 Step::Lower => self.page - 1,
                 Step::Higher => self.page + 1,
             };
+            self.editing_field = None;
+            self.withdraw(|plugin_id| plugin_id.is_some());
         }
     }
 
-    /// The id and name of the plugin of row `index` of the page on show.
-    fn row(&self, index: usize) -> Option<&(String, String)> {
+    /// The plugin of row `index` of the page on show, as it last was.
+    fn row(&self, index: usize) -> Option<&PluginSummary> {
         self.rows.get(self.page * PLUGIN_ROWS + index)
     }
 
     /// The plugin of row `index`, unless it is gone.
     fn plugin_at(&self, index: usize) -> Option<&PluginSummary> {
-        let (id, _) = self.row(index)?;
-        self.plugins.iter().find(|plugin| plugin.id == *id)
+        let row = self.row(index)?;
+        self.plugins.iter().find(|plugin| plugin.id == row.id)
     }
 
-    /// Whether row `index` is of the plugin `id`.
-    fn is_row_of(&self, index: usize, id: &str) -> bool {
-        self.row(index).is_some_and(|(row, _)| row == id)
+    /// The row of the plugin `id`, unless it is on another page.
+    fn slot_of(&self, id: &str) -> Option<usize> {
+        (0..PLUGIN_ROWS).find(|index| self.row(*index).is_some_and(|row| row.id == id))
     }
 
+    /// The settings or log on show: the row they are in, their plugin and
+    /// which of the two. Everything that shows them or acts on them asks here.
+    fn drawer(&self) -> Option<(usize, &PluginSummary, PluginDetail)> {
+        let (id, kind) = self.detail.as_ref()?;
+        let slot = self.slot_of(id)?;
+        Some((slot, self.plugin_at(slot)?, *kind))
+    }
+
+    /// The row that asks the open question, and its words.
+    fn row_question(&self) -> Option<(usize, String)> {
+        let question = self.question.as_ref()?;
+        let text = match question {
+            Question::Toggle(pending) => pending.text(),
+            Question::Uninstall(pending) => pending.text(),
+            Question::Rollback(_) | Question::Plan(_) => return None,
+        };
+        Some((self.slot_of(question.plugin_id()?)?, text))
+    }
+
+    /// The host is there and has answered everything asked of it.
     fn actionable(&self) -> bool {
-        self.connected && self.support == Support::Supported && !self.busy && self.running.is_none()
+        self.connected && self.support == Support::Supported && !self.busy && self.awaited.is_none()
+    }
+
+    /// Whether something new can be started: nothing runs and nothing is
+    /// asked.
+    fn can_act(&self) -> bool {
+        let is_installing = self.install.as_ref().is_some_and(|it| !it.finished());
+        self.actionable() && self.question.is_none() && !is_installing
     }
 
     /// Whether row `index` is open.
     pub fn is_open(&self, index: usize) -> bool {
         self.row(index)
-            .is_some_and(|(id, _)| self.open.contains(id))
+            .is_some_and(|plugin| self.open.contains(&plugin.id))
     }
 
     /// Opens or closes row `index`, and with it the form or log in it.
     pub fn toggle_open(&mut self, index: usize) {
-        let Some((id, _)) = self.row(index).cloned() else {
+        let Some(id) = self.row(index).map(|plugin| plugin.id.clone()) else {
             return;
         };
         if !self.open.remove(&id) {
@@ -1368,77 +1525,93 @@ impl PluginsPanel {
         }
     }
 
-    /// Asks the host for `change`.
-    fn start(&mut self, plugin_id: String, change: PluginChange, request: PluginsRequest) {
-        self.problems.remove(&plugin_id);
+    /// Asks the host for a change, or for what one would do.
+    fn ask(&mut self, request: PluginsRequest) {
+        if let Some(id) = request.plugin_id() {
+            self.problems.remove(id);
+        }
         self.status.clear();
-        self.running = Some((plugin_id, change));
+        self.awaited = Some(request.clone());
         self.requests.push_back(request);
     }
 
-    /// How `button` of the page shows, for those that come and go.
+    /// How `button` of the page shows, for those that come and go or are off
+    /// at times. A press on one that is not ready does nothing.
     fn offer(&self, button: ViewerUiButton) -> Option<Offer> {
-        let can_change = self.actionable()
-            && self.confirm.is_none()
-            && self.uninstall.is_none()
-            && self.previewing.is_none();
-        let offered = |index: usize, applies: fn(&PluginSummary) -> bool, is_ready: bool| {
-            if self.plugin_at(index).is_some_and(applies) {
-                Offer::ready_if(is_ready)
+        // The row of a plugin that is gone keeps the keys it had, or the focus
+        // would jump to another plugin's.
+        let on_row = |index: usize, applies: fn(&PluginSummary) -> bool, is_ready: bool| {
+            if self.row(index).is_some_and(applies) {
+                Offer::ready_if(is_ready && self.plugin_at(index).is_some())
             } else {
                 Offer::Hidden
             }
         };
         Some(match button {
-            // They stay on the row of a plugin that is gone, or the focus would
-            // jump to another plugin's keys.
-            ViewerUiButton::PluginSwitch(index) | ViewerUiButton::PluginUninstall(index)
-                if self.plugin_at(index).is_none() =>
-            {
-                Offer::Waiting
+            ViewerUiButton::PluginsRefresh => {
+                Offer::ready_if(self.connected && self.support == Support::Supported)
             }
-            ViewerUiButton::PluginSwitch(index) => offered(index, |_| true, can_change),
+            ViewerUiButton::PluginsPage(step) => Offer::ready_if(self.can_step_page(step)),
+            ViewerUiButton::PluginSwitch(index) => on_row(index, |_| true, self.can_act()),
             ViewerUiButton::PluginToggleConfig(index) => {
-                offered(index, |plugin| plugin.config_panel.is_some(), true)
+                on_row(index, |plugin| plugin.config_panel.is_some(), true)
             }
-            ViewerUiButton::PluginToggleLogs(index) => offered(index, |_| true, true),
+            ViewerUiButton::PluginToggleLogs(index) => on_row(index, |_| true, true),
             ViewerUiButton::PluginRestart(index) => {
-                offered(index, |plugin| plugin.enabled, can_change)
+                on_row(index, |plugin| plugin.enabled, self.can_act())
             }
-            ViewerUiButton::PluginReloadViewerModule(index) => offered(
+            ViewerUiButton::PluginReloadViewerModule(index) => on_row(
                 index,
                 |plugin| plugin.enabled && !plugin.viewer_modules.is_empty(),
-                can_change,
+                self.can_act(),
             ),
-            ViewerUiButton::PluginUninstall(index) => {
-                offered(index, can_uninstall, self.flow_idle())
-            }
+            ViewerUiButton::PluginUninstall(index) => on_row(index, can_uninstall, self.can_act()),
             ViewerUiButton::PluginConfirm(_)
-                if (self.uninstall.as_ref()).is_some_and(PendingUninstall::blocked) =>
+                if (self.pending_uninstall()).is_some_and(PendingUninstall::blocked) =>
             {
                 Offer::Hidden
             }
-            ViewerUiButton::PluginConfirm(_) => Offer::Ready,
+            ViewerUiButton::PluginConfirm(_) | ViewerUiButton::PluginRollbackConfirm => {
+                Offer::ready_if(self.actionable())
+            }
             ViewerUiButton::PluginResolve if self.spec.is_empty() => Offer::Off,
             ViewerUiButton::PluginRollback if !self.rollback_available => Offer::Off,
             ViewerUiButton::PluginResolve
             | ViewerUiButton::PluginCheckUpdates
-            | ViewerUiButton::PluginRollback => Offer::ready_if(self.flow_idle()),
+            | ViewerUiButton::PluginRollback => Offer::ready_if(self.can_act()),
+            ViewerUiButton::PluginPlanApprove => {
+                let is_approvable = self.plan().is_some_and(PlanReview::approvable);
+                Offer::ready_if(self.actionable() && is_approvable)
+            }
+            ViewerUiButton::PluginPlanPage(step) => {
+                Offer::ready_if(self.plan().is_some_and(|plan| plan.can_step_page(step)))
+            }
+            ViewerUiButton::PluginInstallDismiss => {
+                Offer::ready_if(self.install.as_ref().is_some_and(InstallProgress::finished))
+            }
             ViewerUiButton::PluginSaveConfig => {
-                Offer::ready_if(self.actionable() && self.config_edited())
+                Offer::ready_if(self.can_act() && self.config_edited())
             }
             ViewerUiButton::PluginResetConfig => Offer::ready_if(self.config_edited()),
             _ => return None,
         })
     }
 
+    /// What the host has not answered yet about `plugin`.
+    fn awaited_for(&self, plugin: &PluginSummary) -> Option<&PluginsRequest> {
+        self.awaited
+            .as_ref()
+            .filter(|request| request.plugin_id() == Some(&plugin.id))
+    }
+
     /// Whether the switch of row `index` is on, or about to be.
     fn is_switched_on(&self, index: usize) -> bool {
-        match &self.running {
-            Some((id, PluginChange::Enable)) if self.is_row_of(index, id) => true,
-            Some((id, PluginChange::Disable)) if self.is_row_of(index, id) => false,
-            _ => self.plugin_at(index).is_some_and(|plugin| plugin.enabled),
-        }
+        self.plugin_at(index)
+            .is_some_and(|plugin| match self.awaited_for(plugin) {
+                Some(PluginsRequest::Enable { .. }) => true,
+                Some(PluginsRequest::Disable { .. }) => false,
+                _ => plugin.enabled,
+            })
     }
 
     /// The state word of row `index`: what is being done to its plugin, or
@@ -1447,11 +1620,8 @@ impl PluginsPanel {
         let Some(plugin) = self.plugin_at(index) else {
             return ("Removed", MenuInk::MUTED);
         };
-        if let Some((_, change)) = self.running.as_ref().filter(|(id, _)| *id == plugin.id) {
-            return (change.label(), MenuInk::SECONDARY);
-        }
-        if self.previewing.as_ref() == Some(&plugin.id) {
-            return ("Checking", MenuInk::SECONDARY);
+        if let Some(request) = self.awaited_for(plugin) {
+            return (request.row_word(), MenuInk::SECONDARY);
         }
         let is_compiling = plugin.viewer_modules.iter().any(|module| {
             self.viewer_module_status(plugin, module) == ViewerModuleRuntimeStatus::Compiling
@@ -1525,21 +1695,25 @@ impl PluginsPanel {
             0 => "No plugins found.".to_owned(),
             count => format!("{count} plugins"),
         };
-        if self.status.is_empty() {
+        let doing = match &self.awaited {
+            Some(PluginsRequest::Resolve { spec, .. }) if !spec.is_empty() => {
+                format!("Resolving {spec}...")
+            }
+            Some(PluginsRequest::Resolve { .. }) => "Checking for updates...".to_owned(),
+            Some(PluginsRequest::Rollback) => "Rolling back...".to_owned(),
+            _ => self.status.clone(),
+        };
+        if doing.is_empty() {
             summary
         } else {
-            format!("{summary}. {}", self.status)
+            format!("{summary}. {doing}")
         }
     }
 
     /// The Enable or Disable key of row `index`: asks the host what the
     /// change would reach before it happens.
     pub fn begin_toggle(&mut self, index: usize, enable: bool) {
-        if !self.actionable()
-            || self.confirm.is_some()
-            || self.uninstall.is_some()
-            || self.previewing.is_some()
-        {
+        if !self.can_act() {
             return;
         }
         let Some(plugin) = self.plugin_at(index) else {
@@ -1548,18 +1722,8 @@ impl PluginsPanel {
         if plugin.enabled == enable {
             return;
         }
-        let plugin_id = plugin.id.clone();
-        self.previewing = Some(plugin_id.clone());
-        self.problems.remove(&plugin_id);
-        self.status = String::new();
-        self.requests.push_back(PluginsRequest::Preview {
-            plugin_id,
-            op: if enable {
-                PluginPreviewOp::Enable
-            } else {
-                PluginPreviewOp::Disable
-            },
-        });
+        let request = toggle_preview(&plugin.id, enable);
+        self.ask(request);
     }
 
     /// The host's preview of a switch arrived. A change that reaches other
@@ -1573,11 +1737,13 @@ impl PluginsPanel {
         dependents: Vec<String>,
         arrangement_loss: Option<String>,
     ) {
-        if self.previewing.as_deref() != Some(plugin_id) {
+        let asked = toggle_preview(plugin_id, enable);
+        if self.awaited.take_if(|request| *request == asked).is_none() {
             return;
         }
-        self.previewing = None;
-        let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id == plugin_id) else {
+        let Some(plugin) =
+            (self.plugins.iter()).find(|plugin| plugin.id == plugin_id && plugin.enabled != enable)
+        else {
             return;
         };
         let viewer_permissions: Vec<String> = plugin
@@ -1591,7 +1757,7 @@ impl PluginsPanel {
             self.start_toggle(plugin_id.to_owned(), enable, false);
             return;
         }
-        self.confirm = Some(PendingToggle {
+        self.question = Some(Question::Toggle(PendingToggle {
             plugin_id: plugin_id.to_owned(),
             name: plugin.name.clone(),
             enable,
@@ -1600,40 +1766,34 @@ impl PluginsPanel {
             runtime: Some(plugin.runtime),
             os_trusted: plugin.os_trusted,
             viewer_permissions,
-        });
+        }));
     }
 
     fn start_toggle(&mut self, plugin_id: String, enable: bool, cascade: bool) {
-        let id = plugin_id.clone();
-        if enable {
-            let request = PluginsRequest::Enable { plugin_id };
-            self.start(id, PluginChange::Enable, request);
+        self.ask(if enable {
+            PluginsRequest::Enable { plugin_id }
         } else {
-            let request = PluginsRequest::Disable { plugin_id, cascade };
-            self.start(id, PluginChange::Disable, request);
-        }
+            PluginsRequest::Disable { plugin_id, cascade }
+        });
     }
 
-    /// Confirm: the switch or uninstall goes ahead, taking the plugins a
-    /// switch reaches along.
+    /// Confirm: the switch, uninstall or rollback goes ahead, taking the
+    /// plugins a switch reaches along.
     pub fn confirm_pending(&mut self) {
-        if let Some(pending) = self.uninstall.take_if(|pending| !pending.blocked()) {
-            let plugin_id = pending.plugin_id;
-            self.start(
-                plugin_id.clone(),
-                PluginChange::Uninstall,
-                PluginsRequest::Uninstall { plugin_id },
-            );
+        if !self.actionable() {
             return;
         }
-        if let Some(pending) = self.confirm.take() {
-            self.start_toggle(pending.plugin_id, pending.enable, true);
+        match self.question.take() {
+            Some(Question::Toggle(pending)) => {
+                self.start_toggle(pending.plugin_id, pending.enable, true);
+            }
+            Some(Question::Uninstall(pending)) if !pending.blocked() => {
+                let plugin_id = pending.plugin_id;
+                self.ask(PluginsRequest::Uninstall { plugin_id });
+            }
+            Some(Question::Rollback(_)) => self.ask(PluginsRequest::Rollback),
+            unanswered => self.question = unanswered,
         }
-    }
-
-    pub fn cancel_pending(&mut self) {
-        self.confirm = None;
-        self.uninstall = None;
     }
 
     pub fn spec(&self) -> &str {
@@ -1649,47 +1809,34 @@ impl PluginsPanel {
         self.spec = spec.trim().to_owned();
     }
 
-    fn flow_idle(&self) -> bool {
-        self.actionable()
-            && self.confirm.is_none()
-            && self.uninstall.is_none()
-            && self.previewing.is_none()
-            && self.plan.is_none()
-            && self.install.is_none()
-            && self.rollback.is_none()
-            && !self.rollback_previewing
-    }
-
     /// The Resolve key: asks the host what installing the typed plugin needs.
     pub fn begin_resolve(&mut self) {
-        if !self.flow_idle() || self.spec.is_empty() {
-            return;
+        if self.can_act() && !self.spec.is_empty() {
+            self.ask(PluginsRequest::Resolve {
+                spec: self.spec.clone(),
+                update_all: false,
+            });
         }
-        self.status = format!("Resolving {}...", self.spec);
-        self.requests.push_back(PluginsRequest::Resolve {
-            spec: self.spec.clone(),
-            update_all: false,
-        });
     }
 
     /// The Check updates key: resolves every installed plugin's newest release.
     pub fn begin_check_updates(&mut self) {
-        if !self.flow_idle() {
-            return;
+        if self.can_act() {
+            self.ask(PluginsRequest::Resolve {
+                spec: String::new(),
+                update_all: true,
+            });
         }
-        self.status = "Checking for updates...".to_owned();
-        self.requests.push_back(PluginsRequest::Resolve {
-            spec: String::new(),
-            update_all: true,
-        });
     }
 
     /// The host's plan arrived. Updates are first checked against saved
     /// arrangements; nothing installs before the user approves.
     pub fn show_plan(&mut self, response: PluginResolveResponse) {
-        self.status = String::new();
+        let is_answer = |request: &mut _| matches!(request, PluginsRequest::Resolve { .. });
+        if self.awaited.take_if(is_answer).is_none() {
+            return;
+        }
         if response.nodes.is_empty() && response.preflight_errors.is_empty() {
-            self.plan = None;
             self.updates.clear();
             self.status = "Everything is up to date.".to_owned();
             return;
@@ -1715,66 +1862,57 @@ impl PluginsPanel {
                 plugin_ids: updated,
             });
         }
-        self.plan = Some(PlanReview {
+        self.question = Some(Question::Plan(PlanReview {
             response,
             arrangement_loss: None,
             previewing,
             page: 0,
-        });
+        }));
     }
 
     /// What the plan does to saved arrangements, worded by the viewer.
     pub fn resolve_plan_preview(&mut self, plan_id: &str, arrangement_loss: Option<String>) {
-        if let Some(plan) = self
-            .plan
-            .as_mut()
-            .filter(|plan| plan.response.plan_id == plan_id)
-        {
-            plan.arrangement_loss = arrangement_loss;
-            plan.previewing = false;
+        if let Some(Question::Plan(plan)) = &mut self.question {
+            if plan.response.plan_id == plan_id {
+                plan.arrangement_loss = arrangement_loss;
+                plan.previewing = false;
+            }
         }
     }
 
     pub fn plan(&self) -> Option<&PlanReview> {
-        self.plan.as_ref()
+        match &self.question {
+            Some(Question::Plan(plan)) => Some(plan),
+            _ => None,
+        }
     }
 
     /// Approve & Install: spends the plan and starts the streamed install.
     pub fn approve_plan(&mut self) {
-        if !self.actionable() || self.install.is_some() {
+        if !self.actionable() {
             return;
         }
-        let Some(plan) = self.plan.take_if(|plan| plan.approvable()) else {
-            return;
-        };
-        self.install = Some(InstallProgress::default());
-        self.requests.push_back(PluginsRequest::Install {
-            plan_id: plan.response.plan_id,
-        });
+        match self.question.take() {
+            Some(Question::Plan(plan)) if plan.approvable() => {
+                self.install = Some(InstallProgress::default());
+                self.requests.push_back(PluginsRequest::Install {
+                    plan_id: plan.response.plan_id,
+                });
+            }
+            unanswered => self.question = unanswered,
+        }
     }
 
     /// Shows another page of the plan's nodes.
     pub fn step_plan_page(&mut self, step: Step) {
-        if let Some(plan) = &mut self.plan {
+        if let Some(Question::Plan(plan)) = &mut self.question {
             plan.step_page(step);
         }
     }
 
-    pub fn cancel_plan(&mut self) {
-        self.plan = None;
-    }
-
-    /// Escape answers the open question with its Cancel key. False when the
-    /// page asks nothing.
+    /// Cancel, as Escape does. False when the page asks nothing.
     pub fn cancel_question(&mut self) -> bool {
-        let is_asking = self.confirm.is_some()
-            || self.uninstall.is_some()
-            || self.rollback.is_some()
-            || self.plan.is_some();
-        self.cancel_pending();
-        self.cancel_rollback();
-        self.cancel_plan();
-        is_asking
+        self.question.take().is_some()
     }
 
     pub fn install(&self) -> Option<&InstallProgress> {
@@ -1800,7 +1938,7 @@ impl PluginsPanel {
                     plugins,
                     rollback_available: true,
                 };
-                self.changed(list, "Plugins installed.");
+                self.show_change(list, "Plugins installed.".to_owned());
                 self.request_list();
             }
             PluginInstallEvent::Error { message } => {
@@ -1834,20 +1972,13 @@ impl PluginsPanel {
     /// The Uninstall key of row `index`: asks the host what depends on the
     /// plugin before anything is offered.
     pub fn begin_uninstall(&mut self, index: usize) {
-        if !self.flow_idle() {
+        if !self.can_act() {
             return;
         }
-        let Some(plugin) = self.plugin_at(index).filter(|plugin| can_uninstall(plugin)) else {
-            return;
-        };
-        let plugin_id = plugin.id.clone();
-        self.previewing = Some(plugin_id.clone());
-        self.problems.remove(&plugin_id);
-        self.status = String::new();
-        self.requests.push_back(PluginsRequest::Preview {
-            plugin_id,
-            op: PluginPreviewOp::Uninstall,
-        });
+        if let Some(plugin) = self.plugin_at(index).filter(|plugin| can_uninstall(plugin)) {
+            let request = uninstall_preview(&plugin.id);
+            self.ask(request);
+        }
     }
 
     /// The host's uninstall preview arrived. Dependents block it outright;
@@ -1858,24 +1989,27 @@ impl PluginsPanel {
         blocked_by: Vec<String>,
         arrangement_loss: Option<String>,
     ) {
-        if self.previewing.as_deref() != Some(plugin_id) {
+        let asked = uninstall_preview(plugin_id);
+        if self.awaited.take_if(|request| *request == asked).is_none() {
             return;
         }
-        self.previewing = None;
         let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id == plugin_id) else {
             return;
         };
-        self.uninstall = Some(PendingUninstall {
+        self.question = Some(Question::Uninstall(PendingUninstall {
             plugin_id: plugin_id.to_owned(),
             name: plugin.name.clone(),
             blocked_by,
             arrangement_loss,
             bundled_override: plugin.bundled_override,
-        });
+        }));
     }
 
     pub fn pending_uninstall(&self) -> Option<&PendingUninstall> {
-        self.uninstall.as_ref()
+        match &self.question {
+            Some(Question::Uninstall(pending)) => Some(pending),
+            _ => None,
+        }
     }
 
     pub fn rollback_available(&self) -> bool {
@@ -1884,46 +2018,32 @@ impl PluginsPanel {
 
     /// The Rollback key: asks what the earlier plugin set would change.
     pub fn begin_rollback(&mut self) {
-        if !self.flow_idle() || !self.rollback_available {
-            return;
+        if self.can_act() && self.rollback_available {
+            self.ask(PluginsRequest::PreviewRollback);
         }
-        self.rollback_previewing = true;
-        self.status = String::new();
-        self.requests.push_back(PluginsRequest::PreviewRollback);
     }
 
     pub fn resolve_rollback_preview(&mut self, arrangement_loss: Option<String>) {
-        if self.rollback_previewing {
-            self.rollback_previewing = false;
-            self.rollback = Some(PendingRollback { arrangement_loss });
+        let is_answer = |request: &mut _| *request == PluginsRequest::PreviewRollback;
+        if self.awaited.take_if(is_answer).is_some() {
+            self.question = Some(Question::Rollback(PendingRollback { arrangement_loss }));
         }
     }
 
     pub fn pending_rollback(&self) -> Option<&PendingRollback> {
-        self.rollback.as_ref()
-    }
-
-    pub fn confirm_rollback(&mut self) {
-        if self.actionable() && self.rollback.take().is_some() {
-            self.requests.push_back(PluginsRequest::Rollback);
+        match &self.question {
+            Some(Question::Rollback(pending)) => Some(pending),
+            _ => None,
         }
     }
 
-    pub fn cancel_rollback(&mut self) {
-        self.rollback = None;
-    }
-
     pub fn restart(&mut self, index: usize) {
-        if !self.actionable() {
+        if !self.can_act() {
             return;
         }
         if let Some(plugin) = self.plugin_at(index).filter(|plugin| plugin.enabled) {
             let plugin_id = plugin.id.clone();
-            self.start(
-                plugin_id.clone(),
-                PluginChange::Restart,
-                PluginsRequest::Restart { plugin_id },
-            );
+            self.ask(PluginsRequest::Restart { plugin_id });
         }
     }
 
@@ -1954,14 +2074,14 @@ impl PluginsPanel {
 
     /// Whether row `index` shows its form or log of `kind`.
     fn shows_detail(&self, index: usize, kind: PluginDetail) -> bool {
-        (self.detail.as_ref()).is_some_and(|(id, open)| *open == kind && self.is_row_of(index, id))
+        (self.drawer()).is_some_and(|(slot, _, open)| slot == index && open == kind)
     }
 
     /// The log's Refresh key.
     pub fn refresh_logs(&mut self) {
-        if let Some((id, PluginDetail::Logs)) = &self.detail {
+        if let Some((_, plugin, PluginDetail::Logs)) = self.drawer() {
             let request = PluginsRequest::Logs {
-                plugin_id: id.clone(),
+                plugin_id: plugin.id.clone(),
             };
             if !self.requests.contains(&request) {
                 self.requests.push_back(request);
@@ -1976,10 +2096,8 @@ impl PluginsPanel {
 
     /// While a log is open, asks for new lines at most every few seconds.
     pub fn tick(&mut self, now: f64, menu_open: bool) {
-        let Some((id, PluginDetail::Logs)) = &self.detail else {
-            return;
-        };
-        if !menu_open || !self.connected {
+        let is_log = matches!(self.drawer(), Some((_, _, PluginDetail::Logs)));
+        if !is_log || !menu_open || !self.connected {
             return;
         }
         if self
@@ -1987,21 +2105,15 @@ impl PluginsPanel {
             .is_none_or(|asked| now - asked >= LOG_REFRESH_SECONDS)
         {
             self.log_asked_at = Some(now);
-            let request = PluginsRequest::Logs {
-                plugin_id: id.clone(),
-            };
-            if !self.requests.contains(&request) {
-                self.requests.push_back(request);
-            }
+            self.refresh_logs();
         }
     }
 
     /// The settings of the plugin whose form is open.
     fn open_config(&self) -> Option<(&PluginSummary, Vec<ConfigField>)> {
-        let (id, PluginDetail::Config) = self.detail.as_ref()? else {
+        let (_, plugin, PluginDetail::Config) = self.drawer()? else {
             return None;
         };
-        let plugin = self.plugins.iter().find(|plugin| &plugin.id == id)?;
         let fields = config_fields(plugin.config_panel.as_ref()?);
         Some((plugin, fields))
     }
@@ -2110,14 +2222,13 @@ impl PluginsPanel {
 
     /// Whether the open form holds edits not saved yet.
     pub fn config_edited(&self) -> bool {
-        self.detail
-            .as_ref()
-            .is_some_and(|(id, _)| self.drafts.contains_key(id))
+        self.drawer()
+            .is_some_and(|(_, plugin, _)| self.drafts.contains_key(&plugin.id))
     }
 
     /// The form's Save key: sends every field, edited or not.
     pub fn save_config(&mut self) {
-        if !self.actionable() || !self.config_edited() {
+        if !self.can_act() || !self.config_edited() {
             return;
         }
         let Some((plugin, fields)) = self.open_config() else {
@@ -2128,29 +2239,35 @@ impl PluginsPanel {
             .iter()
             .map(|field| (field.id.clone(), self.effective(&plugin_id, field)))
             .collect();
-        self.start(
-            plugin_id.clone(),
-            PluginChange::Configure,
-            PluginsRequest::Configure { plugin_id, values },
-        );
+        self.ask(PluginsRequest::Configure { plugin_id, values });
     }
 
     /// The form's Reset key: drops the edits.
     pub fn reset_config(&mut self) {
-        if let Some((id, _)) = &self.detail {
-            self.drafts.remove(id);
+        if let Some(id) = self.drawer().map(|(_, plugin, _)| plugin.id.clone()) {
+            self.drafts.remove(&id);
         }
         self.editing_field = None;
     }
+}
 
-    fn drop_saved_draft(&mut self, plugin_id: &str) {
-        self.drafts.remove(plugin_id);
+/// Asks what turning the plugin on or off would reach.
+fn toggle_preview(plugin_id: &str, enable: bool) -> PluginsRequest {
+    PluginsRequest::Preview {
+        plugin_id: plugin_id.to_owned(),
+        op: if enable {
+            PluginPreviewOp::Enable
+        } else {
+            PluginPreviewOp::Disable
+        },
     }
+}
 
-    /// The host accepted the form: its edits are now the saved values.
-    pub fn config_saved(&mut self, plugin_id: &str, list: PluginsListResponse) {
-        self.drop_saved_draft(plugin_id);
-        self.changed(list, "Settings saved.");
+/// Asks what uninstalling the plugin would reach.
+fn uninstall_preview(plugin_id: &str) -> PluginsRequest {
+    PluginsRequest::Preview {
+        plugin_id: plugin_id.to_owned(),
+        op: PluginPreviewOp::Uninstall,
     }
 }
 
@@ -3022,7 +3139,9 @@ pub fn handle_plugins_buttons(
         panel.set_spec(typed);
     }
     for (interaction, button) in &interaction_query {
-        if *interaction != Interaction::Pressed {
+        if *interaction != Interaction::Pressed
+            || (panel.offer(*button)).is_some_and(|offer| offer != Offer::Ready)
+        {
             continue;
         }
         match *button {
@@ -3040,8 +3159,14 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginToggleLogs(index) => {
                 panel.toggle_detail(index, PluginDetail::Logs);
             }
-            ViewerUiButton::PluginConfirm(_) => panel.confirm_pending(),
-            ViewerUiButton::PluginCancel(_) => panel.cancel_pending(),
+            ViewerUiButton::PluginConfirm(_) | ViewerUiButton::PluginRollbackConfirm => {
+                panel.confirm_pending();
+            }
+            ViewerUiButton::PluginCancel(_)
+            | ViewerUiButton::PluginRollbackCancel
+            | ViewerUiButton::PluginPlanCancel => {
+                panel.cancel_question();
+            }
             ViewerUiButton::PluginFieldStep(field_index, step) => {
                 panel.step_field(field_index, step);
             }
@@ -3078,25 +3203,20 @@ pub fn handle_plugins_buttons(
                     text_entry.begin(TextEntryTarget::PluginSpec, &current);
                 }
             }
-            ViewerUiButton::PluginResolve => {
-                // A press that ends the edit may land before its text does.
-                if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginSpec) {
-                    panel.set_spec(typed);
-                }
-                panel.begin_resolve();
-            }
+            ViewerUiButton::PluginResolve => panel.begin_resolve(),
             ViewerUiButton::PluginCheckUpdates => panel.begin_check_updates(),
             ViewerUiButton::PluginRollback => panel.begin_rollback(),
-            ViewerUiButton::PluginRollbackConfirm => panel.confirm_rollback(),
-            ViewerUiButton::PluginRollbackCancel => panel.cancel_rollback(),
             ViewerUiButton::PluginPlanApprove => panel.approve_plan(),
-            ViewerUiButton::PluginPlanCancel => panel.cancel_plan(),
             ViewerUiButton::PluginPlanPage(step) => panel.step_plan_page(step),
             ViewerUiButton::PluginInstallDismiss => panel.dismiss_install(),
             ViewerUiButton::PluginUninstall(index) => panel.begin_uninstall(index),
             ViewerUiButton::PluginReloadViewerModule(index) => panel.reload_viewer_module(index),
             _ => {}
         }
+    }
+    // The setting being typed is no longer on show.
+    if panel.editing_field.is_none() && text_entry.editing() == Some(TextEntryTarget::PluginField) {
+        text_entry.cancel();
     }
 }
 
@@ -3131,7 +3251,7 @@ pub fn tick_plugins_panel(
     mut panel: ResMut<PluginsPanel>,
 ) {
     let open = pause_menu.shows(PauseScreen::Plugins);
-    if matches!(panel.detail, Some((_, PluginDetail::Logs))) {
+    if matches!(panel.drawer(), Some((_, _, PluginDetail::Logs))) {
         panel.tick(time.elapsed_secs_f64(), open);
     }
 }
@@ -3162,6 +3282,7 @@ pub fn update_plugins_text(
     *was_open = true;
 
     let config = panel.open_config();
+    let question = panel.row_question();
     let log = log_text(&panel);
     set_field_hints(&mut fields, |binding| match (binding, &config) {
         (TextFieldBinding::PluginField(index), Some((_, form))) => form.get(*index).map(field_hint),
@@ -3177,7 +3298,7 @@ pub fn update_plugins_text(
                 );
             }
             ViewerUiText::PluginRowTitle(index) => {
-                let name = panel.row(index).map_or("", |(_, name)| name);
+                let name = panel.row(index).map_or("", |plugin| &plugin.name);
                 set_text_if_neq(&mut text, name);
             }
             ViewerUiText::PluginRowVersion(index) => {
@@ -3212,21 +3333,8 @@ pub fn update_plugins_text(
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginConfirmText(index) => {
-                let here = |id: &str| panel.is_row_of(index, id);
-                let value = panel
-                    .confirm
-                    .as_ref()
-                    .filter(|pending| here(&pending.plugin_id))
-                    .map(PendingToggle::text)
-                    .or_else(|| {
-                        panel
-                            .uninstall
-                            .as_ref()
-                            .filter(|pending| here(&pending.plugin_id))
-                            .map(PendingUninstall::text)
-                    })
-                    .unwrap_or_default();
-                set_text_if_neq(&mut text, value);
+                let here = question.as_ref().filter(|(slot, _)| *slot == index);
+                set_text_if_neq(&mut text, here.map_or("", |(_, words)| words));
             }
             ViewerUiText::PluginSpecValue => {
                 let value =
@@ -3239,48 +3347,30 @@ pub fn update_plugins_text(
             }
             ViewerUiText::PluginRollbackText => {
                 let value = panel
-                    .rollback
-                    .as_ref()
+                    .pending_rollback()
                     .map(PendingRollback::text)
                     .unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanSummary => {
-                let value = panel
-                    .plan
-                    .as_ref()
-                    .map(PlanReview::summary)
-                    .unwrap_or_default();
+                let value = panel.plan().map(PlanReview::summary).unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanDisclosure => {
-                let value = panel
-                    .plan
-                    .as_ref()
-                    .map(PlanReview::disclosure)
-                    .unwrap_or_default();
+                let value = panel.plan().map(PlanReview::disclosure).unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanPreflight => {
-                let value = panel
-                    .plan
-                    .as_ref()
-                    .map(PlanReview::preflight)
-                    .unwrap_or_default();
+                let value = panel.plan().map(PlanReview::preflight).unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanLoss => {
-                let value = panel
-                    .plan
-                    .as_ref()
-                    .map(PlanReview::loss)
-                    .unwrap_or_default();
+                let value = panel.plan().map(PlanReview::loss).unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanMore => {
                 let value = panel
-                    .plan
-                    .as_ref()
+                    .plan()
                     .map(PlanReview::paging_text)
                     .unwrap_or_default();
                 set_text_if_neq(&mut text, value);
@@ -3314,12 +3404,12 @@ pub fn update_plugins_text(
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginDetailTitle => {
-                let value = match panel.detail {
-                    Some((_, PluginDetail::Config)) if panel.config_edited() => {
+                let value = match panel.drawer() {
+                    Some((_, _, PluginDetail::Config)) if panel.config_edited() => {
                         "Settings (unsaved changes)"
                     }
-                    Some((_, PluginDetail::Config)) => "Settings",
-                    Some((_, PluginDetail::Logs)) => "Log",
+                    Some((_, _, PluginDetail::Config)) => "Settings",
+                    Some((_, _, PluginDetail::Logs)) => "Log",
                     None => "",
                 };
                 set_text_if_neq(&mut text, value);
@@ -3400,8 +3490,7 @@ pub fn update_plugins_text(
 }
 
 fn plan_node(panel: &PluginsPanel, index: usize) -> Option<&PluginInstallPlanNode> {
-    let plan = panel.plan.as_ref()?;
-    plan.page_nodes().get(index)
+    panel.plan()?.page_nodes().get(index)
 }
 
 /// Colors what each row says of its plugin's state.
@@ -3433,15 +3522,19 @@ fn style_plugin_status(
 fn place_plugin_detail(
     mut commands: Commands,
     panel: Res<PluginsPanel>,
-    slots: Query<(Entity, &PluginDetailSlot)>,
+    slots: Query<(Entity, Ref<PluginDetailSlot>)>,
     details: Query<(Entity, &ViewerUiPanel, &ChildOf)>,
 ) {
-    let Some((id, _)) = panel.detail.as_ref().filter(|_| panel.is_changed()) else {
+    let Some((open, ..)) = panel.drawer() else {
         return;
     };
-    let Some((slot, _)) = (slots.iter()).find(|(_, slot)| panel.is_row_of(slot.0, id)) else {
+    let is_here = |slot: &PluginDetailSlot| slot.0 == open;
+    let Some((slot, marker)) = slots.iter().find(|(_, slot)| is_here(slot)) else {
         return;
     };
+    if !panel.is_changed() && !marker.is_added() {
+        return;
+    }
     for (detail, kind, parent) in &details {
         if matches!(kind, ViewerUiPanel::PluginDetail) && parent.parent() != slot {
             commands.entity(detail).insert(ChildOf(slot));
@@ -3479,7 +3572,7 @@ fn show_plugin_keys(
 /// The newest lines of the open log (merging host worker logs with any
 /// viewer-module fault diagnostics and sandbox logs), or why there are none.
 fn log_text(panel: &PluginsPanel) -> String {
-    let Some((id, PluginDetail::Logs)) = &panel.detail else {
+    let Some((_, PluginSummary { id, .. }, PluginDetail::Logs)) = panel.drawer() else {
         return String::new();
     };
     let mut viewer_lines = Vec::new();
@@ -3538,7 +3631,8 @@ pub fn update_plugins_panels(
 
     let config = panel.open_config();
     let field_count = config.as_ref().map_or(0, |(_, fields)| fields.len());
-    let detail = panel.detail.as_ref().map(|(_, kind)| *kind);
+    let detail = panel.drawer().map(|(_, _, kind)| kind);
+    let asking = panel.row_question().map(|(slot, _)| slot);
     for (mut node, kind) in &mut panel_query {
         match *kind {
             ViewerUiPanel::PluginRow(index) => {
@@ -3572,21 +3666,8 @@ pub fn update_plugins_panels(
                 );
             }
             ViewerUiPanel::PluginConfirm(index) => {
-                let here = |id: &str| panel.is_row_of(index, id);
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(
-                        panel
-                            .confirm
-                            .as_ref()
-                            .is_some_and(|pending| here(&pending.plugin_id))
-                            || panel
-                                .uninstall
-                                .as_ref()
-                                .is_some_and(|pending| here(&pending.plugin_id)),
-                    ),
-                );
+                let shown = display_if(asking == Some(index));
+                set_field(&mut node, |node| &mut node.display, shown);
             }
             ViewerUiPanel::PluginInstallBar => {
                 set_field(
@@ -3601,14 +3682,14 @@ pub fn update_plugins_panels(
                 set_field(
                     &mut node,
                     |node| &mut node.display,
-                    display_if(panel.rollback.is_some()),
+                    display_if(panel.pending_rollback().is_some()),
                 );
             }
             ViewerUiPanel::PluginPlan => {
                 set_field(
                     &mut node,
                     |node| &mut node.display,
-                    display_if(panel.plan.is_some()),
+                    display_if(panel.plan().is_some()),
                 );
             }
             ViewerUiPanel::PluginPlanNode(index) => {
@@ -3622,12 +3703,7 @@ pub fn update_plugins_panels(
                 set_field(
                     &mut node,
                     |node| &mut node.display,
-                    display_if(
-                        panel
-                            .plan
-                            .as_ref()
-                            .is_some_and(|plan| plan.page_count() > 1),
-                    ),
+                    display_if(panel.plan().is_some_and(|plan| plan.page_count() > 1)),
                 );
             }
             ViewerUiPanel::PluginInstallProgress => {
@@ -3710,56 +3786,12 @@ pub fn update_plugins_button_colors(
             continue;
         }
         match *button {
-            ViewerUiButton::PluginsRefresh => {
-                if panel.connected && panel.support == Support::Supported {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginsPage(step) => {
-                if panel.can_step_page(step) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
             ViewerUiButton::PluginOpen(_)
             | ViewerUiButton::PluginCancel(_)
-            | ViewerUiButton::PluginSpecEdit => set_button_color(color, false, interaction),
-            ViewerUiButton::PluginRollbackConfirm | ViewerUiButton::PluginRollbackCancel => {
-                set_button_color(color, false, interaction);
-            }
-            ViewerUiButton::PluginPlanApprove => {
-                if panel.actionable() && panel.plan.as_ref().is_some_and(PlanReview::approvable) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginPlanCancel => set_button_color(color, false, interaction),
-            ViewerUiButton::PluginPlanPage(step) => {
-                let can_step = panel.plan.as_ref().is_some_and(|plan| match step {
-                    Step::Lower => plan.page() > 0,
-                    Step::Higher => plan.page() + 1 < plan.page_count(),
-                });
-                if can_step {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginInstallDismiss => {
-                if panel
-                    .install
-                    .as_ref()
-                    .is_some_and(InstallProgress::finished)
-                {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
+            | ViewerUiButton::PluginSpecEdit
+            | ViewerUiButton::PluginRollbackCancel
+            | ViewerUiButton::PluginPlanCancel
+            | ViewerUiButton::PluginRefreshLogs => set_button_color(color, false, interaction),
             ViewerUiButton::PluginFieldEdit(index) | ViewerUiButton::PluginFieldOpen(index) => {
                 let editable = config_open
                     .as_ref()
@@ -3796,7 +3828,6 @@ pub fn update_plugins_button_colors(
                     set_disabled_switch(color, active);
                 }
             }
-            ViewerUiButton::PluginRefreshLogs => set_button_color(color, false, interaction),
             _ => {}
         }
     }
@@ -3951,6 +3982,19 @@ mod tests {
         panel
     }
 
+    fn restart(id: &str) -> PluginsRequest {
+        PluginsRequest::Restart {
+            plugin_id: id.to_owned(),
+        }
+    }
+
+    /// Resolves to `response`, as Check updates does.
+    fn show_plan(panel: &mut PluginsPanel, response: PluginResolveResponse) {
+        panel.begin_check_updates();
+        panel.take_requests();
+        panel.show_plan(response);
+    }
+
     fn list(plugins: Vec<PluginSummary>) -> PluginsListResponse {
         PluginsListResponse {
             plugins,
@@ -3967,7 +4011,7 @@ mod tests {
         assert_eq!(panel.status_line(), "This server does not offer plugins.");
         panel.set_supported(true);
         assert_eq!(panel.status_line(), "Loading plugins...");
-        panel.fail("404 Not Found");
+        panel.fail(&PluginsRequest::List, "404 Not Found");
         assert_eq!(panel.status_line(), "Plugins unavailable: 404 Not Found");
         panel.show_list(list(vec![]));
         assert_eq!(panel.status_line(), "No plugins found.");
@@ -3975,8 +4019,8 @@ mod tests {
             (0..12).map(|n| plugin(&format!("p{n}"), true)).collect(),
         ));
         assert_eq!(panel.status_line(), "12 plugins");
-        panel.fail("Restart failed");
-        assert!(panel.status_line().ends_with("Restart failed"));
+        panel.fail(&PluginsRequest::List, "timed out");
+        assert!(panel.status_line().ends_with("timed out"));
     }
 
     #[test]
@@ -4046,14 +4090,12 @@ mod tests {
             "{text}"
         );
         panel.confirm_pending();
-        assert_eq!(
-            panel.take_requests(),
-            vec![PluginsRequest::Disable {
-                plugin_id: "a".to_owned(),
-                cascade: true
-            }]
-        );
-        panel.fail("it is needed");
+        let disable = PluginsRequest::Disable {
+            plugin_id: "a".to_owned(),
+            cascade: true,
+        };
+        assert_eq!(panel.take_requests(), std::slice::from_ref(&disable));
+        panel.fail(&disable, "it is needed");
 
         panel.begin_toggle(0, false);
         panel.take_requests();
@@ -4064,7 +4106,7 @@ mod tests {
             Some("1 saved arrangements (0 cameras) won't carry over".to_owned()),
         );
         assert!(panel.confirmation().is_some());
-        panel.cancel_pending();
+        panel.cancel_question();
         assert!(panel.confirmation().is_none());
         assert!(panel.take_requests().is_empty());
     }
@@ -4088,8 +4130,8 @@ mod tests {
         panel.begin_toggle(0, true);
         assert!(panel.take_requests().is_empty());
         panel.changed(
+            &restart("b"),
             list(vec![plugin("a", false), plugin("b", true)]),
-            "Restarted b.",
         );
         // Enabling an enabled plugin does nothing.
         panel.begin_toggle(1, true);
@@ -4114,7 +4156,11 @@ mod tests {
     fn a_change_shows_the_new_list_and_asks_for_a_session_refresh() {
         let mut panel = ready(vec![plugin("a", true)]);
         assert!(!panel.take_projection_refresh());
-        panel.changed(list(vec![plugin("a", false)]), "Disabled a.");
+        let disable = PluginsRequest::Disable {
+            plugin_id: "a".to_owned(),
+            cascade: false,
+        };
+        panel.changed(&disable, list(vec![plugin("a", false)]));
         assert!(!panel.plugins()[0].enabled);
         assert!(panel.status_line().ends_with("Disabled a."));
         assert!(panel.take_projection_refresh());
@@ -4150,19 +4196,17 @@ mod tests {
         panel.press_field_choice(0, 0);
         panel.set_text_field(3, "two".to_owned());
         panel.save_config();
-        assert_eq!(
-            panel.take_requests(),
-            vec![PluginsRequest::Configure {
-                plugin_id: "a".to_owned(),
-                values: ControlValues::from([
-                    ("verbose".to_owned(), ControlValue::Bool(true)),
-                    ("depth".to_owned(), ControlValue::Number(2.0)),
-                    ("mode".to_owned(), ControlValue::Text("fast".to_owned())),
-                    ("name".to_owned(), ControlValue::Text("two".to_owned())),
-                ])
-            }]
-        );
-        panel.config_saved("a", list(vec![with_config(plugin("a", true))]));
+        let save = PluginsRequest::Configure {
+            plugin_id: "a".to_owned(),
+            values: ControlValues::from([
+                ("verbose".to_owned(), ControlValue::Bool(true)),
+                ("depth".to_owned(), ControlValue::Number(2.0)),
+                ("mode".to_owned(), ControlValue::Text("fast".to_owned())),
+                ("name".to_owned(), ControlValue::Text("two".to_owned())),
+            ]),
+        };
+        assert_eq!(panel.take_requests(), std::slice::from_ref(&save));
+        panel.changed(&save, list(vec![with_config(plugin("a", true))]));
         assert!(!panel.config_edited());
         assert!(panel.take_projection_refresh());
     }
@@ -4373,7 +4417,7 @@ mod tests {
         panel.request_list();
         panel.request_list();
         assert_eq!(panel.take_requests(), vec![PluginsRequest::List]);
-        panel.fail("connection refused");
+        panel.fail(&PluginsRequest::List, "connection refused");
         assert_eq!(
             panel.status_line(),
             "Plugins unavailable: connection refused"
@@ -4425,13 +4469,12 @@ mod tests {
         panel.set_spec("  owner/repo//tools/one@1.2.0 ".to_owned());
         assert_eq!(panel.spec(), "owner/repo//tools/one@1.2.0");
         panel.begin_resolve();
-        assert_eq!(
-            panel.take_requests(),
-            vec![PluginsRequest::Resolve {
-                spec: "owner/repo//tools/one@1.2.0".to_owned(),
-                update_all: false
-            }]
-        );
+        let resolve = PluginsRequest::Resolve {
+            spec: "owner/repo//tools/one@1.2.0".to_owned(),
+            update_all: false,
+        };
+        assert_eq!(panel.take_requests(), std::slice::from_ref(&resolve));
+        panel.fail(&resolve, "not found");
         panel.begin_check_updates();
         assert_eq!(
             panel.take_requests(),
@@ -4461,7 +4504,7 @@ mod tests {
         sandboxed.runtime = PluginRuntimeKind::Luau;
         sandboxed.os_trusted = false;
         sandboxed.permissions.clear();
-        panel.show_plan(plan(vec![updated.clone(), sandboxed.clone()]));
+        show_plan(&mut panel, plan(vec![updated.clone(), sandboxed.clone()]));
         let review = panel.plan().expect("a plan is waiting").clone();
         assert!(
             review.previewing,
@@ -4531,7 +4574,7 @@ mod tests {
             })
             .collect();
         let mut panel = ready(vec![]);
-        panel.show_plan(plan(nodes.clone()));
+        show_plan(&mut panel, plan(nodes.clone()));
 
         let mut seen = Vec::new();
         let mut pages = 0;
@@ -4576,7 +4619,8 @@ mod tests {
         panel.step_plan_page(Step::Lower);
         panel.step_plan_page(Step::Lower);
         assert_eq!(panel.plan().unwrap().page(), 0);
-        panel.show_plan(plan(nodes[..3].to_vec()));
+        panel.cancel_question();
+        show_plan(&mut panel, plan(nodes[..3].to_vec()));
         assert_eq!(panel.plan().unwrap().paging_text(), "");
     }
 
@@ -4588,7 +4632,7 @@ mod tests {
         lua.os_trusted = false;
         let mut response = plan(vec![lua]);
         response.disclosure = String::new();
-        panel.show_plan(response);
+        show_plan(&mut panel, response);
         let review = panel.plan().unwrap();
         assert_eq!(review.disclosure(), "");
         assert!(
@@ -4604,7 +4648,7 @@ mod tests {
         let mut blocked = plan(vec![node("github.com/o/app", "1.0.0")]);
         blocked.preflight_errors =
             vec!["github.com/o/app needs `cargo` on PATH. Install Rust.".to_owned()];
-        panel.show_plan(blocked);
+        show_plan(&mut panel, blocked);
         let review = panel.plan().unwrap();
         assert!(!review.approvable());
         assert!(review
@@ -4613,14 +4657,14 @@ mod tests {
         panel.approve_plan();
         assert!(panel.take_requests().is_empty());
         assert!(panel.install().is_none());
-        panel.cancel_plan();
+        panel.cancel_question();
         assert!(panel.plan().is_none());
     }
 
     #[test]
     fn nothing_to_change_says_so_instead_of_asking_for_approval() {
         let mut panel = ready(vec![]);
-        panel.show_plan(plan(Vec::new()));
+        show_plan(&mut panel, plan(Vec::new()));
         assert!(panel.plan().is_none());
         assert!(panel.status_line().ends_with("Everything is up to date."));
     }
@@ -4628,7 +4672,7 @@ mod tests {
     #[test]
     fn approving_spends_the_plan_and_streams_progress_to_the_end() {
         let mut panel = ready(vec![]);
-        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        show_plan(&mut panel, plan(vec![node("github.com/o/app", "1.0.0")]));
         panel.approve_plan();
         assert_eq!(
             panel.take_requests(),
@@ -4673,7 +4717,7 @@ mod tests {
     #[test]
     fn a_failed_or_broken_install_says_what_happened() {
         let mut panel = ready(vec![]);
-        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        show_plan(&mut panel, plan(vec![node("github.com/o/app", "1.0.0")]));
         panel.approve_plan();
         panel.take_requests();
         panel.install_event(PluginInstallEvent::Error {
@@ -4687,7 +4731,7 @@ mod tests {
         assert!(panel.status_line().contains("nothing was changed"));
         panel.dismiss_install();
 
-        panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+        show_plan(&mut panel, plan(vec![node("github.com/o/app", "1.0.0")]));
         panel.approve_plan();
         panel.take_requests();
         panel.install_interrupted("connection reset");
@@ -4796,7 +4840,7 @@ mod tests {
             "Confirm does nothing while blocked"
         );
         assert!(panel.pending_uninstall().is_some());
-        panel.cancel_pending();
+        panel.cancel_question();
         assert!(panel.pending_uninstall().is_none());
     }
 
@@ -4827,7 +4871,10 @@ mod tests {
                 plugin_id: "github.com/o/app".to_owned()
             }]
         );
-        panel.changed(list(vec![]), "Uninstalled github.com/o/app.");
+        let uninstall = PluginsRequest::Uninstall {
+            plugin_id: "github.com/o/app".to_owned(),
+        };
+        panel.changed(&uninstall, list(vec![]));
         assert!(panel.pending_uninstall().is_none());
     }
 
@@ -4852,15 +4899,15 @@ mod tests {
         );
         assert!(text.contains("won't carry over"), "{text}");
         assert!(panel.take_requests().is_empty());
-        panel.cancel_rollback();
+        panel.cancel_question();
         assert!(panel.pending_rollback().is_none());
 
         panel.begin_rollback();
         panel.take_requests();
         panel.resolve_rollback_preview(None);
-        panel.confirm_rollback();
+        panel.confirm_pending();
         assert_eq!(panel.take_requests(), vec![PluginsRequest::Rollback]);
-        panel.changed(list(vec![]), "Rolled back to the previous plugin set.");
+        panel.changed(&PluginsRequest::Rollback, list(vec![]));
         assert!(panel.pending_rollback().is_none());
         assert!(panel.take_projection_refresh());
     }
@@ -5028,7 +5075,7 @@ mod tests {
             offers(&panel),
             [("Switch", false), ("Logs", true), ("Restart", false)]
         );
-        panel.fail("the port is taken");
+        panel.fail(&restart("a"), "the port is taken");
         assert_eq!(panel.row_state(0).0, "Running");
         let note = |panel: &PluginsPanel| panel.row_note(&panel.plugins[0]);
         assert_eq!(note(&panel).unwrap().0, "the port is taken");
@@ -5055,8 +5102,8 @@ mod tests {
         let mut update = node("github.com/o/app", "2.0.0");
         update.is_update = true;
         update.previous_version = Some("1.0.0".to_owned());
-        panel.show_plan(plan(vec![update]));
-        panel.cancel_plan();
+        show_plan(&mut panel, plan(vec![update]));
+        panel.cancel_question();
         let note = panel.row_note(&panel.plugins[0]).unwrap();
         assert_eq!(note, ("Update 2.0.0 available".to_owned(), MenuInk::Info));
 
@@ -5081,7 +5128,7 @@ mod tests {
             panel.begin_uninstall(0);
             panel.resolve_uninstall("github.com/o/dep", blocked_by, None);
             assert_eq!(panel.offer(ViewerUiButton::PluginConfirm(0)), Some(offer));
-            panel.cancel_pending();
+            panel.cancel_question();
         }
     }
 
@@ -5365,7 +5412,7 @@ mod tests {
             panel.take_commands().is_empty(),
             "pending confirmation must block reload_viewer_module"
         );
-        panel.cancel_pending();
+        panel.cancel_question();
 
         // Disabled plugin always reports Disabled status and show_list prunes its cached state.
         let mut disabled = wasm_plugin;
@@ -5403,7 +5450,7 @@ mod tests {
                 .resource_mut::<PauseMenuState>()
                 .open_page(PauseScreen::Plugins);
             let mut panel = ready(vec![]);
-            panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+            show_plan(&mut panel, plan(vec![node("github.com/o/app", "1.0.0")]));
             app.insert_resource(panel);
             app.update();
             assert!(app.world().resource::<PluginsPanel>().plan().is_some());
@@ -5412,5 +5459,234 @@ mod tests {
             app.update();
             assert!(app.world().resource::<PluginsPanel>().plan().is_none());
         }
+    }
+
+    /// The page as the app runs it, showing `panel`.
+    fn page_of(panel: PluginsPanel) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<TextEntry>()
+            .add_plugins(PluginsPanelPlugin)
+            .insert_resource(panel);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_page(PauseScreen::Plugins);
+        app.update();
+        app
+    }
+
+    /// An answer that comes after the page closed opens no question for the
+    /// next visit to find.
+    #[test]
+    fn a_question_answered_after_the_page_closed_is_not_asked() {
+        type Step = fn(&mut PluginsPanel);
+        let flows: [(&str, Step, Step); 4] = [
+            (
+                "uninstall",
+                |panel| panel.begin_uninstall(0),
+                |panel| panel.resolve_uninstall("github.com/o/app", vec![], None),
+            ),
+            (
+                "switch",
+                |panel| panel.begin_toggle(0, false),
+                |panel| {
+                    let reached = vec!["b".to_owned()];
+                    panel.resolve_preview("github.com/o/app", false, reached, None);
+                },
+            ),
+            ("updates", PluginsPanel::begin_check_updates, |panel| {
+                panel.show_plan(plan(vec![node("github.com/o/new", "1.0.0")]));
+            }),
+            ("rollback", PluginsPanel::begin_rollback, |panel| {
+                panel.resolve_rollback_preview(None);
+            }),
+        ];
+        for (name, ask, answer) in flows {
+            let mut panel = ready(vec![]);
+            panel.show_list(PluginsListResponse {
+                plugins: vec![github("github.com/o/app")],
+                rollback_available: true,
+            });
+            let mut app = page_of(panel);
+            ask(&mut app.world_mut().resource_mut::<PluginsPanel>());
+            let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+            menu.open_page(PauseScreen::Settings);
+            app.update();
+            answer(&mut app.world_mut().resource_mut::<PluginsPanel>());
+            let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+            menu.open_page(PauseScreen::Plugins);
+            app.update();
+            let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
+            assert!(!panel.cancel_question(), "{name}");
+            assert_eq!(panel.status_line(), "1 plugins", "{name}");
+            assert!(offers(&panel).iter().all(|(_, ready)| *ready), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_question_goes_with_its_row_and_with_what_it_asks_about() {
+        let many = || {
+            (0..PLUGIN_ROWS + 1)
+                .map(|index| github(&format!("github.com/o/app{index}")))
+                .collect::<Vec<_>>()
+        };
+        let is_free = |panel: &PluginsPanel| {
+            panel.pending_uninstall().is_none()
+                && panel.confirmation().is_none()
+                && panel.offer(ViewerUiButton::PluginSwitch(0)) == Some(Offer::Ready)
+        };
+        let asking = || {
+            let mut panel = ready(many());
+            panel.begin_uninstall(0);
+            panel.resolve_uninstall("github.com/o/app0", vec![], None);
+            assert!(!is_free(&panel));
+            panel
+        };
+        let mut panel = asking();
+        panel.step_page(Step::Higher);
+        assert!(is_free(&panel), "its row is on the other page");
+
+        // Asked on this page, answered on the other one.
+        panel.step_page(Step::Lower);
+        panel.begin_uninstall(0);
+        panel.step_page(Step::Higher);
+        panel.resolve_uninstall("github.com/o/app0", vec![], None);
+        assert!(is_free(&panel), "answered on the other page");
+
+        let mut panel = asking();
+        panel.show_list(list(many().split_off(1)));
+        assert!(panel.pending_uninstall().is_none(), "its plugin is gone");
+
+        let mut panel = ready(many());
+        panel.begin_toggle(1, false);
+        panel.resolve_preview(
+            "github.com/o/app1",
+            false,
+            vec!["github.com/o/app2".to_owned()],
+            None,
+        );
+        assert!(panel.confirmation().is_some());
+        let mut plugins = many();
+        plugins[1].enabled = false;
+        panel.show_list(list(plugins));
+        assert!(is_free(&panel), "the switch is already there");
+    }
+
+    #[test]
+    fn a_failure_is_told_of_what_failed_and_of_nothing_else() {
+        // One thing at a time, a check of all updates too.
+        let mut panel = ready(vec![plugin("a", true)]);
+        panel.begin_check_updates();
+        panel.begin_toggle(0, false);
+        let check = PluginsRequest::Resolve {
+            spec: String::new(),
+            update_all: true,
+        };
+        assert_eq!(panel.take_requests(), std::slice::from_ref(&check));
+        panel.fail(&check, "offline");
+        assert!(panel.status_line().ends_with("offline"));
+        assert_eq!(panel.row_note(&panel.plugins[0]), None);
+
+        // A list asked for before it fails while it waits.
+        panel.begin_toggle(0, false);
+        panel.fail(&PluginsRequest::List, "offline");
+        assert_eq!(panel.row_state(0).0, "Checking");
+        assert_eq!(panel.row_note(&panel.plugins[0]), None);
+        panel.resolve_preview("a", false, vec![], None);
+        assert_eq!(panel.row_state(0).0, "Disabling");
+    }
+
+    #[test]
+    fn a_new_list_drops_the_edits_that_no_longer_fit_and_a_form_without_settings() {
+        let edited = || {
+            let mut panel = ready(vec![with_config(plugin("a", true))]);
+            panel.toggle_detail(0, PluginDetail::Config);
+            panel.press_field_choice(2, 1);
+            assert!(panel.config_edited());
+            panel
+        };
+        type Change = fn(&mut Vec<ControlWidget>);
+        let with = |change: Change| {
+            let mut summary = with_config(plugin("a", true));
+            change(&mut summary.config_panel.as_mut().unwrap().widgets);
+            list(vec![summary])
+        };
+        let mut panel = edited();
+        panel.show_list(with(|_| {}));
+        assert!(panel.config_edited(), "nothing changed");
+
+        let changes: [(&str, Change); 4] = [
+            ("the setting is gone", |widgets| {
+                widgets.remove(2);
+            }),
+            ("its option is gone", |widgets| {
+                if let ControlWidget::Select { options, .. } = &mut widgets[2] {
+                    options.truncate(1);
+                }
+            }),
+            ("it is saved already", |widgets| {
+                if let ControlWidget::Select { value, .. } = &mut widgets[2] {
+                    *value = "slow".to_owned();
+                }
+            }),
+            ("it is another kind", |widgets| {
+                let mut toggle = widgets[0].clone();
+                if let ControlWidget::Toggle { id, .. } = &mut toggle {
+                    *id = "mode".to_owned();
+                }
+                widgets[2] = toggle;
+            }),
+        ];
+        for (why, change) in changes {
+            let mut panel = edited();
+            panel.show_list(with(change));
+            assert!(!panel.config_edited(), "{why}");
+            assert!(panel.detail().is_some(), "{why}");
+        }
+
+        let mut panel = edited();
+        panel.show_list(list(vec![plugin("a", true)]));
+        assert!(panel.detail().is_none());
+        assert!(panel.is_open(0), "its row stays open");
+    }
+
+    /// What is typed goes to its own setting, or nowhere.
+    #[test]
+    fn a_setting_being_typed_is_followed_and_let_go_of_when_it_is_gone() {
+        let mut panel = ready(vec![with_config(plugin("a", true))]);
+        panel.toggle_detail(0, PluginDetail::Config);
+        let mut app = page_of(panel);
+        let typing = |app: &mut App| {
+            app.world_mut()
+                .resource_scope(|world, mut panel: Mut<PluginsPanel>| {
+                    begin_text_edit(&mut panel, &mut world.resource_mut::<TextEntry>(), 3);
+                });
+            app.update();
+            assert!(app.world().resource::<TextEntry>().editing().is_some());
+        };
+        let show = |app: &mut App, summary: PluginSummary| {
+            app.world_mut()
+                .resource_mut::<PluginsPanel>()
+                .show_list(list(vec![summary]));
+            app.update();
+            let world = app.world();
+            (
+                world.resource::<PluginsPanel>().editing_field_index(),
+                world.resource::<TextEntry>().editing().is_some(),
+            )
+        };
+        typing(&mut app);
+        let mut fewer = with_config(plugin("a", true));
+        let widgets = &mut fewer.config_panel.as_mut().unwrap().widgets;
+        widgets.remove(0);
+        assert_eq!(show(&mut app, fewer.clone()), (Some(2), true));
+        let widgets = &mut fewer.config_panel.as_mut().unwrap().widgets;
+        widgets.pop();
+        assert_eq!(show(&mut app, fewer), (None, false));
+
+        show(&mut app, with_config(plugin("a", true)));
+        typing(&mut app);
+        assert_eq!(show(&mut app, plugin("a", true)), (None, false));
     }
 }
