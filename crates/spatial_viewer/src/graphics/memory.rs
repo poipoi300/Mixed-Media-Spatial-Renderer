@@ -32,12 +32,20 @@ pub(crate) struct Allocation {
 }
 
 impl Allocation {
-    fn split(allocated: usize, targets: usize, driver: usize, pictures: usize) -> Self {
+    fn split(
+        allocated: usize,
+        targets: usize,
+        driver: usize,
+        pictures: usize,
+        video_workspace: usize,
+    ) -> Self {
         let used = allocated.saturating_sub(targets);
         Self {
             used,
             fixed: allocated.max(driver) - used,
-            pictures,
+            // The scheduler reserves the converter buffers and spare array
+            // layers alongside Hero textures. Credit them exactly once.
+            pictures: pictures.saturating_add(video_workspace),
         }
     }
 
@@ -193,6 +201,7 @@ fn record_allocations(
     device: Res<RenderDevice>,
     ledger: Res<TextureLedger>,
     heroes: Res<HeroImages>,
+    video: Option<Res<crate::video_texture::ExtractedVideoFrames>>,
     atlas: Option<Res<crate::base_atlas::BaseAtlasGpuState>>,
     views: Query<ViewAttachments<'_>>,
     images: Res<RenderAssets<GpuImage>>,
@@ -278,7 +287,13 @@ fn record_allocations(
     // Native DLSS and driver allocations live outside wgpu. Cache only the
     // difference so an eviction immediately reduces the displayed total.
     let total = allocated + driver.refresh(&device);
-    *ledger.0.lock().unwrap() = Some(Allocation::split(allocated, targets, total, pictures));
+    *ledger.0.lock().unwrap() = Some(Allocation::split(
+        allocated,
+        targets,
+        total,
+        pictures,
+        video.as_deref().map_or(0, |v| v.workspace_bytes),
+    ));
 }
 
 /// Vulkan exposes this process's usage and its available budget per heap.
@@ -341,8 +356,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_video_workspace_is_charged_once_alongside_hero_layers() {
+        let hero_layers = 300;
+        let workspace = 120;
+        let other = 80;
+        let allocated = hero_layers + workspace + other;
+        let snapshot = Allocation::split(allocated, 0, allocated, hero_layers, workspace);
+        let available = snapshot.budget_for(allocated, snapshot.pictures);
+        assert_eq!(available, hero_layers + workspace);
+        assert_eq!(snapshot.used, allocated);
+    }
+
+    #[test]
     fn unknown_texture_upload_and_retiring_bytes_reduce_picture_room_once() {
-        let snapshot = Allocation::split(700, 100, 850, 400);
+        let snapshot = Allocation::split(700, 100, 850, 400, 0);
         assert_eq!(
             snapshot,
             Allocation {
