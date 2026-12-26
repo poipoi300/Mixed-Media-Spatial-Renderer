@@ -84,16 +84,26 @@ fn an_ignored_resize_cannot_shift_a_later_move_or_undo() {
         .get::<LiveWindow>(root)
         .unwrap()
         .pending
+        .unwrap()
+        .waiting_since
         .is_none());
     let placed = &app.world().resource::<WindowArrangement>().current.windows[0];
     assert_eq!(placed.size, START);
     assert_eq!(placed.anchor, WindowAnchor::Pinned(Transform::IDENTITY));
+    app.world_mut()
+        .write_message(crate::manual_spacing::PlaceableMoved::Lifted(root));
     app.world_mut()
         .get_mut::<Transform>(root)
         .unwrap()
         .translation
         .x += 2.;
     app.update();
+    assert!(app
+        .world()
+        .get::<LiveWindow>(root)
+        .unwrap()
+        .pending
+        .is_none());
     undo(&mut app);
     assert_eq!(
         *app.world().get::<Transform>(root).unwrap(),
@@ -355,4 +365,67 @@ fn a_close_and_a_gallery_open_do_not_take_a_held_move_with_them() {
         app.world().get::<Transform>(panel).unwrap().translation,
         Vec3::new(2., 3., 4.)
     );
+}
+
+#[test]
+fn a_reply_after_history_settles_still_keeps_the_opposite_edge() {
+    let (mut app, root) = fixture(false);
+    let requested = UVec2::new(753, 300);
+    resize(&mut app, root, requested, false);
+    for _ in 0..7 {
+        app.update();
+    }
+    assert_eq!(
+        app.world().resource::<WindowArrangement>().current.windows[0].size,
+        START
+    );
+    deliver(&mut app, root, requested);
+    let pose = app.world().get::<Transform>(root).unwrap();
+    let shift = (requested.x - START.x) as f32 * super::super::WINDOW_PIXEL_WORLD_SIZE * 0.5;
+    assert!((pose.translation.x - shift).abs() < 1e-5);
+}
+
+#[test]
+fn redo_supersedes_a_late_undo_even_if_the_old_image_is_still_visible() {
+    let (mut app, root) = fixture(false);
+    let larger = UVec2::new(800, 300);
+    resize(&mut app, root, larger, false);
+    deliver(&mut app, root, larger);
+    undo(&mut app);
+    for _ in 0..7 {
+        app.update();
+    }
+    let pending = app
+        .world()
+        .get::<LiveWindow>(root)
+        .unwrap()
+        .pending
+        .unwrap();
+    assert_eq!(pending.size, START);
+    assert!(pending.waiting_since.is_none());
+    app.world_mut()
+        .resource_scope(|world, mut history: Mut<ArrangementHistory>| {
+            assert!(history.redo(
+                &mut ManualArrangement::default(),
+                &mut world.resource_mut::<WindowArrangement>()
+            ));
+        });
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<LiveWindow>(root)
+            .unwrap()
+            .pending
+            .unwrap()
+            .size,
+        larger
+    );
+    deliver(&mut app, root, START);
+    deliver(&mut app, root, larger);
+    assert!(app
+        .world()
+        .get::<LiveWindow>(root)
+        .unwrap()
+        .pending
+        .is_none());
 }

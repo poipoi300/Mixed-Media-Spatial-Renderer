@@ -203,20 +203,20 @@ pub(crate) fn track_window_arrangement(
                     return previous.clone();
                 }
             }
+            let prediction = window
+                .pending
+                .filter(|request| request.waiting_since.is_some());
             PlacedWindow {
                 id: window.id,
                 process_id: window.process_id,
                 title: window.title.clone(),
-                size: window
-                    .pending
-                    .map_or(window.frame_size, |pending| pending.size),
+                size: prediction.map_or(window.frame_size, |pending| pending.size),
                 anchor: match members.iter().position(|member| *member == entity) {
                     Some(slot) => WindowAnchor::Docked(slot),
                     None => {
                         // Keep the intended pose even when the client hasn't
                         // committed the requested size at button-up.
-                        let pose = window
-                            .pending
+                        let pose = prediction
                             .map_or(*pose, |pending| pending.pose(window.frame_size, *pose));
                         WindowAnchor::Pinned(pose)
                     }
@@ -405,7 +405,7 @@ pub(super) fn restore_window_arrangement(
                     // it against the request in flight, not the stale image.
                     Ok(size) => {
                         window.pending = Some(super::PendingResize {
-                            last_change: clock.elapsed(),
+                            waiting_since: Some(clock.elapsed()),
                             size: UVec2::from_array(size),
                             edge: None,
                         })

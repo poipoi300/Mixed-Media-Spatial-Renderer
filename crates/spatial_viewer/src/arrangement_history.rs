@@ -153,13 +153,14 @@ impl ArrangementHistory {
         let Some(target) = from.pop() else {
             return false;
         };
-        if let Some(current) = self.current.take() {
-            to.push(current);
-        }
-        arrangement.restore(&target.arrangement);
-        if *windows.snapshot() != target.windows {
+        let current = self.current.take().expect("recorded before stepping");
+        // Redo may name the size still on display while an unanswered
+        // undo is in flight. Send it again to supersede that request.
+        if *windows.snapshot() != target.windows || current.same_as(&target) {
             windows.request_restore(target.windows.clone());
         }
+        to.push(current);
+        arrangement.restore(&target.arrangement);
         // The windows' revision moves on once they are put back, and
         // `record` takes the result as it is.
         self.current = Some(ArrangedState {

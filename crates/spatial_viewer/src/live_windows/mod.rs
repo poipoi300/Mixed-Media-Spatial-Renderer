@@ -144,7 +144,9 @@ pub(crate) struct LiveWindow {
 
 #[derive(Clone, Copy)]
 struct PendingResize {
-    last_change: std::time::Duration,
+    // None once history accepts the displayed size. A paused capture can
+    // still deliver the requested frame much later.
+    waiting_since: Option<std::time::Duration>,
     size: UVec2,
     // Undo supplies the final pose itself. Only a drag needs anchoring.
     edge: Option<IVec2>,
@@ -302,7 +304,7 @@ fn resize_live_windows(
         {
             Ok(size) => {
                 window.pending = Some(PendingResize {
-                    last_change: clock.elapsed(),
+                    waiting_since: Some(clock.elapsed()),
                     size: UVec2::from_array(size),
                     edge: Some(request.edge),
                 })
@@ -320,6 +322,7 @@ fn resize_live_windows(
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
 fn show_live_window_frames(
+    mut moves: MessageReader<crate::manual_spacing::PlaceableMoved>,
     clock: Res<Time<Real>>,
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
@@ -335,6 +338,13 @@ fn show_live_window_frames(
     mut keyboard: ResMut<keyboard::LiveWindowKeyboard>,
     mut arrangement: ResMut<WindowArrangement>,
 ) {
+    for event in moves.read() {
+        if let crate::manual_spacing::PlaceableMoved::Lifted(entity) = *event {
+            if let Ok((_, mut window, ..)) = windows.get_mut(entity) {
+                window.pending = None;
+            }
+        }
+    }
     for (entity, mut window, mut chrome, mut placeable, mut pose) in &mut windows {
         if let Some(end) = window.capture.ended() {
             info!("live window {:?} ended: {end:?}", window.title);
@@ -355,19 +365,21 @@ fn show_live_window_frames(
         // on the last image even when the client has stopped painting.
         let edge = window.pending.and_then(|pending| pending.edge);
         if let Some(pending) = &mut window.pending {
-            if changed {
-                pending.last_change = clock.elapsed();
-            }
             let answered = frame.as_ref().is_some_and(|f| {
                 size == pending.size || f.configured_size == Some(pending.size.to_array())
             });
-            if !chrome.resizing
-                && (answered
-                    || clock.elapsed() - pending.last_change
-                        >= std::time::Duration::from_millis(500))
-            {
+            if !chrome.resizing && answered {
                 window.pending = None;
                 arrangement.adopt_window(window.id);
+            } else if let Some(since) = pending.waiting_since {
+                if changed {
+                    pending.waiting_since = Some(clock.elapsed());
+                } else if !chrome.resizing
+                    && clock.elapsed() - since >= std::time::Duration::from_millis(500)
+                {
+                    pending.waiting_since = None;
+                    arrangement.adopt_window(window.id);
+                }
             }
         }
         let Some(frame) = frame else {
@@ -489,13 +501,13 @@ mod tests {
         let pose = Transform::from_xyz(1.0, 2.0, 3.0);
         let restore = PendingResize {
             size: before,
-            last_change: default(),
+            waiting_since: Some(default()),
             edge: None,
         };
         assert_eq!(restore.pose(after, pose), pose);
         let drag = PendingResize {
             size: before,
-            last_change: default(),
+            waiting_since: Some(default()),
             edge: Some(IVec2::X),
         };
         assert_ne!(drag.pose(after, pose), pose);
