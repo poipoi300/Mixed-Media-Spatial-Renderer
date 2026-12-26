@@ -389,7 +389,9 @@ pub(super) fn forward_host_input_to_session(
         };
         let pressed = event.state.is_pressed();
         if pressed && viewer_has_pointer {
-            if matches!(session.foreground(), Foreground::Window(id) if id.is_embedded()) {
+            let window_has_keyboard =
+                matches!(session.foreground(), Foreground::Window(id) if id.is_embedded());
+            if window_has_keyboard && takes_keyboard_back(button) {
                 session.take_foreground();
             }
             continue;
@@ -427,6 +429,13 @@ pub(super) fn forward_host_input_to_session(
             session.forward_host_key(code, pressed);
         }
     }
+}
+
+/// Whether pressing `button` on something of the viewer's own takes the
+/// keyboard back from a window. The buttons that are the viewer's over the
+/// window as well do not: looking around starts anywhere, and typing goes on.
+fn takes_keyboard_back(button: PointerButton) -> bool {
+    !VIEWER_BUTTONS.contains(&button)
 }
 
 fn pointer_button(button: MouseButton) -> Option<PointerButton> {
@@ -584,6 +593,13 @@ mod tests {
         let m = projection.host_from_frame;
         let [x, y, w] = m.map(|row| row[0] * frame[0] + row[1] * frame[1] + row[2]);
         [x / w, y / w]
+    }
+
+    #[test]
+    fn looking_around_leaves_the_keyboard_with_the_window() {
+        assert!(!takes_keyboard_back(PointerButton::Secondary));
+        assert!(takes_keyboard_back(PointerButton::Primary));
+        assert!(takes_keyboard_back(PointerButton::Middle));
     }
 
     #[test]
