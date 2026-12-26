@@ -239,7 +239,9 @@ impl Converter {
         bytes
     }
 
-    /// Reuse holes before allocating. Never reserve layers speculatively.
+    /// Keep a single stream exact. When more streams of the same size
+    /// arrive on different ticks, grow in groups so they can still share
+    /// dispatches. Spare layers are charged in workspace_bytes.
     pub fn allocate(
         &mut self,
         device: &Device,
@@ -250,7 +252,9 @@ impl Converter {
         for group in missing.chunk_by(|a, b| a.1 == b.1) {
             let size = group[0].1;
             let mut items = group.iter();
+            let mut existing = 0;
             for array in self.arrays.iter_mut().filter(|a| a.size == size) {
+                existing += array.layers.len();
                 for (layer, slot) in array.layers.iter_mut().enumerate() {
                     if slot.is_none() {
                         let Some(&(id, _)) = items.next() else { break };
@@ -267,15 +271,15 @@ impl Converter {
                 crate::media_decode::BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y);
             let capacity = (16 * 1024 * 1024 / bytes).clamp(1, 64);
             for chunk in items.as_slice().chunks(capacity) {
-                let texture = texture(device, size, chunk.len() as u32);
-                let layers = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(id, _))| {
-                        publish(id, &texture, i as u32);
-                        Some(id)
-                    })
-                    .collect();
+                // Fourfold growth keeps 60 staggered previews in four
+                // arrays (1 + 3 + 12 + 48), even with a cold start.
+                let count = chunk.len().max((3 * existing).min(capacity));
+                let texture = texture(device, size, count as u32);
+                let mut layers = vec![None; count];
+                for (i, &(id, _)) in chunk.iter().enumerate() {
+                    publish(id, &texture, i as u32);
+                    layers[i] = Some(id);
+                }
                 self.arrays.push(Array {
                     texture,
                     size,
@@ -666,6 +670,27 @@ mod tests {
                 .unwrap();
             assert!(max <= 2, "{fmt}: maximum error {max}");
         }
+    }
+
+    #[test]
+    fn staggered_video_previews_share_dispatches_and_charge_spare_layers() {
+        let Some((device, _queue)) = headless_device() else {
+            return;
+        };
+        let mut converter = Converter::new(&device);
+        let empty = converter.workspace_bytes();
+        let size = UVec2::new(256, 144);
+        let images = bevy::prelude::Assets::<Image>::default();
+        let handles = [(); 60].map(|_| images.reserve_handle());
+        for (index, handle) in handles.iter().enumerate() {
+            converter.allocate(&device, &mut [(handle.id(), size)], |_, _, _| {});
+            if index == 0 {
+                assert_eq!(converter.workspace_bytes(), empty);
+            }
+        }
+        assert_eq!(converter.arrays.len(), 4);
+        let bytes = crate::media_decode::BillboardTextureFormat::Rgba8.surface_bytes(256, 144);
+        assert_eq!(converter.workspace_bytes(), empty + 4 * bytes);
     }
 
     #[test]
