@@ -146,7 +146,8 @@ impl Planes {
             "bt709" => (0.2126, 0.0722),
             "bt2020nc" => (0.2627, 0.0593),
             "smpte240m" => (0.212, 0.087),
-            "bt470bg" | "smpte170m" | "bt601" => (0.299, 0.114),
+            // Match swscale's default for untagged YUV, including x264.
+            "bt470bg" | "smpte170m" | "bt601" | "" | "unknown" | "unspecified" => (0.299, 0.114),
             _ => return false,
         };
         true
@@ -441,8 +442,33 @@ mod tests {
             (native.planes.kr, native.planes.kb, native.planes.full),
             (0.212, 0.087, 1)
         );
-        for matrix in ["bt2020c", "fcc", "unknown", ""] {
+        for matrix in ["bt2020c", "fcc"] {
             assert!(Native::new("yuv422p", "center", "tv", matrix).is_none());
+        }
+    }
+
+    #[test]
+    fn untagged_video_uses_the_ffmpeg_yuv_defaults() {
+        for matrix in ["", "unknown", "unspecified"] {
+            let native = Native::new("yuv420p", "left", "", matrix).unwrap();
+            assert_eq!(
+                native,
+                Native::new("yuv420p", "left", "tv", "smpte170m").unwrap()
+            );
+            assert_eq!(
+                Native::new("yuvj420p", "left", "", matrix)
+                    .unwrap()
+                    .planes
+                    .full,
+                1
+            );
+            assert_eq!(
+                Native::new("yuv420p", "left", "pc", matrix)
+                    .unwrap()
+                    .planes
+                    .full,
+                1
+            );
         }
     }
 
