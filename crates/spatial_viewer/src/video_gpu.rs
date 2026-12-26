@@ -7,7 +7,13 @@ use crate::{
 };
 use bevy::math::UVec2;
 use bevy::prelude::{AssetId, Image};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+};
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
     *,
@@ -147,7 +153,19 @@ pub struct Converter {
     input: Buffer,
     scratch: Buffer,
     arrays: Vec<Array>,
+    staging: Vec<Staging>,
 }
+
+/// Return a staging buffer to the pool only after the GPU has finished
+/// reading it. Pending buffers count towards the workspace as well.
+struct Staging {
+    buffer: Buffer,
+    state: Arc<AtomicU8>,
+}
+
+const IN_FLIGHT: u8 = 0;
+const MAPPED: u8 = 1;
+const FAILED: u8 = 2;
 
 struct Plan {
     source: UVec2,
@@ -184,6 +202,7 @@ impl Converter {
             input: buffer(device, 4),
             scratch: buffer(device, 16),
             arrays: Vec::new(),
+            staging: Vec::new(),
         }
     }
 
@@ -206,6 +225,11 @@ impl Converter {
         // Each live layer is charged by the billboard. Empty layers still
         // occupy VRAM until reused or the last billboard releases the array.
         let mut bytes = (self.input.size() + self.scratch.size()) as usize;
+        bytes += self
+            .staging
+            .iter()
+            .map(|s| s.buffer.size() as usize)
+            .sum::<usize>();
         for array in &self.arrays {
             let unused = array.layers.iter().filter(|id| id.is_none()).count();
             bytes += unused
@@ -292,6 +316,9 @@ impl Converter {
                 }
             }
         }
+        // Unused slots are surplus after a change of size or stream count.
+        self.staging
+            .retain(|s| s.state.load(Ordering::Acquire) == IN_FLIGHT);
     }
 
     fn encode_batch(
@@ -304,14 +331,31 @@ impl Converter {
     ) {
         let frame = batch[0].1;
         let stride = frame.upload_bytes();
-        let input = device.create_buffer(&BufferDescriptor {
-            label: Some("video planes"),
-            size: (stride * batch.len()) as u64,
-            usage: BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
+        let length = (stride * batch.len()) as u64;
+        let slot = self
+            .staging
+            .iter()
+            .filter(|s| s.buffer.size() >= length && s.state.load(Ordering::Acquire) == MAPPED)
+            .min_by_key(|s| s.buffer.size());
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                self.staging.push(Staging {
+                    buffer: device.create_buffer(&BufferDescriptor {
+                        label: Some("video staging"),
+                        size: length,
+                        usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+                        mapped_at_creation: true,
+                    }),
+                    state: Arc::new(AtomicU8::new(MAPPED)),
+                });
+                self.staging.last().unwrap()
+            }
+        };
+        slot.state.store(IN_FLIGHT, Ordering::Release);
+        let input = &slot.buffer;
         {
-            let mut mapped = input.slice(..).get_mapped_range_mut();
+            let mut mapped = input.slice(..length).get_mapped_range_mut();
             for ((layer, frame), dest) in batch.iter().zip(mapped.chunks_exact_mut(stride)) {
                 dest[..4].copy_from_slice(&layer.to_le_bytes());
                 dest[4..4 + frame.bytes.len()].copy_from_slice(&frame.bytes);
@@ -321,7 +365,7 @@ impl Converter {
         // Reuse both buffers in command order. Queue writes would overwrite
         // preceding batches with the last one's bytes before submission.
         for (slot, len) in [
-            (&mut self.input, input.size()),
+            (&mut self.input, length),
             (&mut self.scratch, (scratch * batch.len()) as u64),
         ] {
             if slot.size() < len {
@@ -331,7 +375,14 @@ impl Converter {
                 }
             }
         }
-        encoder.copy_buffer_to_buffer(&input, 0, &self.input, 0, input.size());
+        encoder.copy_buffer_to_buffer(input, 0, &self.input, 0, length);
+        let state = slot.state.clone();
+        encoder.map_buffer_on_submit(input, MapMode::Write, .., move |result| {
+            state.store(
+                if result.is_ok() { MAPPED } else { FAILED },
+                Ordering::Release,
+            );
+        });
         let array = &self.arrays[index];
         if array
             .plan
@@ -557,6 +608,17 @@ mod tests {
             &[0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255]
         );
 
+        let workspace = converter.workspace_bytes();
+        assert_eq!(converter.staging.len(), 2);
+        let mut next = device.create_command_encoder(&Default::default());
+        converter.encode(
+            &device,
+            &mut next,
+            &HashMap::from([(a, &red), (b, &green), (c, &blue)]),
+        );
+        assert_eq!(converter.staging.len(), 1);
+        assert!(converter.workspace_bytes() < workspace);
+        queue.submit([next.finish()]);
         let workspace = converter.workspace_bytes();
         converter.retain(|id| id != b);
         assert_eq!(
