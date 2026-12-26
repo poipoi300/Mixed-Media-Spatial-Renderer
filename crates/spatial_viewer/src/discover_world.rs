@@ -3212,6 +3212,9 @@ mod tests {
             );
             let placeable = world.get::<Placeable>(card).expect("card placeable");
             let surface = world.get::<PointerSurface>(card).expect("its regions");
+            // The resolver's card-over-picture and card-over-strip pairs
+            // exercise this region at the centre of the card.
+            assert_eq!(surface.region_at(Vec2::ZERO), Some(Region::Handle));
             assert_eq!(
                 surface.rect_of(Region::Handle).unwrap().size(),
                 half_extents * 2.0
