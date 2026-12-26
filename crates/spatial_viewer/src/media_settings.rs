@@ -239,8 +239,15 @@ struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_font: Option<String>,
     /// The interface's size in percent, on top of the desktop's scale.
+    #[serde(deserialize_with = "any_percent")]
     ui_size_percent: u16,
     videos: BTreeMap<String, VideoFileSettings>,
+}
+
+/// Takes any number, which [`UiSize::new`] brings to a size there is. One typed
+/// into the file by hand must not cost the user every other setting.
+fn any_percent<'de, D: serde::Deserializer<'de>>(file: D) -> Result<u16, D::Error> {
+    Ok(f64::deserialize(file)?.round() as u16)
 }
 
 /// [`DiscoverUiMode`] as the file holds it.
@@ -1181,6 +1188,23 @@ mod tests {
         let encoded = serde_json::to_string(&saved).expect("encodes");
         assert!(!encoded.contains("ui_font"));
         assert_eq!(saved.ui_size_percent, 100);
+    }
+
+    #[test]
+    fn any_number_in_the_file_is_a_ui_size() {
+        for (written, percent) in [
+            ("150", 150),
+            ("112.5", 115),
+            ("999999", 200),
+            ("0", 75),
+            ("-40", 75),
+        ] {
+            let file = format!(r#"{{"master_volume": 0.25, "ui_size_percent": {written}}}"#);
+            let saved: SettingsFile = serde_json::from_str(&file).expect(written);
+            assert_eq!(saved.master_volume, 0.25);
+            let size = UiSize::new(f32::from(saved.ui_size_percent));
+            assert_eq!(size.percent(), percent, "{written}");
+        }
     }
 
     #[test]
