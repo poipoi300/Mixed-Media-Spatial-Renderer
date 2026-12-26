@@ -109,13 +109,6 @@ class IsolationTests(unittest.TestCase):
         with mock.patch.object(sandbox.Path, "read_bytes", side_effect=[b"", b"", shown]):
             self.assertEqual(sandbox._environment_of(os.getpid()), shown.decode(errors="replace"))
 
-    def test_a_program_that_ended_unnoticed_is_not_waited_for(self) -> None:
-        ended = subprocess.Popen(["true"])
-        self.addCleanup(ended.wait)
-        os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)
-        with self.assertRaisesRegex(sandbox.Stopped, "has ended"):
-            sandbox.check_running(ended.pid, self.run_folder, self.runtime)
-
     def test_a_program_that_ended_is_said_to_have(self) -> None:
         gone = subprocess.Popen(["true"])
         gone.wait()

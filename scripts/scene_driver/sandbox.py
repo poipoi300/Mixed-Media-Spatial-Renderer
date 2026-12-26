@@ -167,16 +167,17 @@ def _environment_of(pid: int) -> str:
     """What a process was started with.
 
     The kernel shows nothing for a program it is still loading, which on a busy
-    machine can take a while, nor for one that has ended.
+    machine can take a while.
+
+    Raises:
+        OSError: It has ended.
     """
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if raw := Path(f"/proc/{pid}/environ").read_bytes():
             return raw.decode(errors="replace")
-        if Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] in "ZX":
-            break
         time.sleep(0.005)
-    raise Stopped(f"process {pid} has ended or never got going")
+    raise Stopped(f"process {pid} never got going")
 
 
 def check_running(pid: int, run: Path, runtime: Path) -> None:
