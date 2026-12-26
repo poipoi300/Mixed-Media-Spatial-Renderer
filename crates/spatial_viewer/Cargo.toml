@@ -49,7 +49,9 @@ uuid = { version = "1", optional = true }
 wgpu = "27"
 # Match Bevy's adapter type even in builds without the DLSS device path.
 wgpu-types = { version = "27", default-features = false }
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# What `image` reads GIFs with: tells where a frame is before it is decoded.
+gif = "0.14"
 # BC1/BC7 block compression for billboard textures: the GPU samples BC7 at
 # 1 byte/px for near Hero surfaces and BC1 at 0.5 byte/px for the instanced
 # Tier-0 base atlas. Ships prebuilt ISPC static libraries, so no ISPC

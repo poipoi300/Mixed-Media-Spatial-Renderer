@@ -35,7 +35,7 @@ use spatial_viewer_ui::PauseMenuState;
 use crate::billboard_menu;
 use crate::image_loading::ImageLoadingState;
 use crate::media_decode::{
-    billboard_surface_to_bevy_image, hero_mip_level_count, BillboardSurface,
+    billboard_surface_to_bevy_image, gif_first_frame, hero_mip_level_count, BillboardSurface,
     BillboardTextureEncoding, BillboardTextureFormat,
 };
 use crate::session_stream::{apply_session_gpu_policy, report_session_viewport};
@@ -1222,6 +1222,12 @@ fn codec_decode_phase_bytes(
             }
             base.max(decoded_bytes.saturating_add(input.saturating_mul(2)))
         }
+        // The first frame, which may be larger than the canvas, is decoded
+        // apart, in color indices and then in RGBA, and laid on it.
+        Some(image::ImageFormat::Gif) => {
+            let frame = gif_first_frame(bytes).map_or(UVec2::ZERO, |frame| frame.size());
+            base.saturating_add(u64::from(frame.x) * u64::from(frame.y) * 5)
+        }
         _ => base,
     }
 }
@@ -1261,6 +1267,9 @@ fn check_decode_budget_header(
     drop(decoder);
     if w == 0 || h == 0 {
         return Err(OriginalReadError::Other("Image has zero dimensions".into()));
+    }
+    if format == Some(image::ImageFormat::Gif) {
+        gif_first_frame(bytes).map_err(|e| OriginalReadError::Other(e.to_string()))?;
     }
     let max_dim = if max_texture_dim == 0 {
         DEFAULT_MAX_TEXTURE_DIMENSION
@@ -3652,6 +3661,38 @@ mod tests {
         );
         assert_eq!(loader.active_thumb_workers, 1);
         assert_eq!(loader.active_original_workers, 1);
+    }
+
+    /// The GIF of `canvas` pixels a side up to its first frame's pixels, for
+    /// a frame of `frame` pixels a side starting at `left`.
+    fn gif_header(canvas: u16, left: u16, frame: u16) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend([canvas, canvas].map(u16::to_le_bytes).concat());
+        gif.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255, b',']);
+        gif.extend([left, 0, frame, frame].map(u16::to_le_bytes).concat());
+        gif.extend([0, 2, 0, b';']);
+        gif
+    }
+
+    #[test]
+    fn a_gif_is_budgeted_by_its_first_frame_s_own_size() {
+        let budget = |canvas, left, frame| {
+            check_decode_budget_header(&gif_header(canvas, left, frame), 8192)
+        };
+        // Canvas, frame in RGBA, and the frame's color indices.
+        let fits = budget(64, 0, 640).expect("a small picture");
+        assert_eq!(
+            fits.decode_phase_bytes - DECODER_WORK_OVERHEAD_BYTES,
+            64 * 64 * 4 + 640 * 640 * 5
+        );
+        assert!(matches!(
+            budget(64, 0, 8000),
+            Err(OriginalReadError::TooLarge(_))
+        ));
+        assert!(matches!(
+            budget(64, 64, 8),
+            Err(OriginalReadError::Other(_))
+        ));
     }
 
     #[test]

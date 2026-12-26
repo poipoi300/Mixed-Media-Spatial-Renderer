@@ -4310,6 +4310,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -7333,6 +7335,7 @@ dependencies = [
  "dirs",
  "dlss_wgpu",
  "futures-lite",
+ "gif",
  "image 0.25.10",
  "intel_tex_2",
  "libc",

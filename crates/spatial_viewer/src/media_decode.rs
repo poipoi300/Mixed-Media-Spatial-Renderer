@@ -16,6 +16,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+use image::error::{DecodingError, ImageError};
 #[cfg(test)]
 use image::Rgba;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
@@ -864,6 +865,8 @@ pub(crate) fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Met
 /// and opaque PNGs, `Rgba8` for images with alpha) so callers can avoid an
 /// unnecessary 48-168 MiB `to_rgba8()` allocation and `munmap` TLB shootdown.
 ///
+/// An animated image gives its first frame, laid out on the image's canvas.
+///
 /// Opens the path without following symlinks or blocking on special files
 /// (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point/device guards on Windows)
 /// and enforces [`MAX_IMAGE_FILE_BYTES`] before and during the read.
@@ -894,7 +897,7 @@ pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
             MAX_IMAGE_FILE_BYTES
         );
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(&bytes[..]))
         .with_guessed_format()
         .with_context(|| format!("failed to detect image format for {}", path.display()))?;
     if reader.format().is_none() {
@@ -902,9 +905,36 @@ pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
             reader.set_format(format);
         }
     }
-    reader
-        .decode()
-        .with_context(|| format!("failed to decode image {}", path.display()))
+    let image = match reader.format() {
+        Some(ImageFormat::Gif) => gif_first_frame(&bytes).and_then(|_| reader.decode()),
+        _ => reader.decode(),
+    };
+    image.with_context(|| format!("failed to decode image {}", path.display()))
+}
+
+/// Where the first frame of the GIF in `bytes` is on its canvas, read before
+/// any pixel is. It may stick out, where the picture is cut off, but one that
+/// is wholly outside or has no size is an error: nothing would show.
+///
+/// What it leaves of the canvas is transparent, not the background color the
+/// file may name, which browsers ignore too.
+pub(crate) fn gif_first_frame(bytes: &[u8]) -> Result<URect, ImageError> {
+    let broken = |cause: Box<dyn std::error::Error + Send + Sync>| {
+        ImageError::Decoding(DecodingError::new(ImageFormat::Gif.into(), cause))
+    };
+    let mut decoder = gif::Decoder::new(bytes).map_err(|error| broken(error.into()))?;
+    let canvas = URect::new(0, 0, decoder.width().into(), decoder.height().into());
+    let frame = decoder
+        .next_frame_info()
+        .map_err(|error| broken(error.into()))?
+        .ok_or_else(|| broken("the GIF has no picture".into()))?;
+    let corner = UVec2::new(frame.left.into(), frame.top.into());
+    let size = UVec2::new(frame.width.into(), frame.height.into());
+    let frame = URect::from_corners(corner, corner + size);
+    if canvas.intersect(frame).is_empty() {
+        return Err(broken("the GIF's first picture is off its canvas".into()));
+    }
+    Ok(frame)
 }
 
 /// Splits a decode into its two expensive halves so a caller can check for
@@ -4877,6 +4907,104 @@ mod tests {
             error.to_string().contains("exceeds"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// A GIF whose first frame is smaller than its canvas and has a hole.
+    fn write_test_gif(path: &Path) {
+        const PALETTE: [u8; 9] = [200, 10, 20, 0, 0, 0, 30, 40, 250];
+        let mut encoder =
+            gif::Encoder::new(File::create(path).unwrap(), 5, 4, &PALETTE).expect("gif header");
+        for (left, buffer) in [(1, vec![0, 1, 2, 0, 1, 2]), (0, vec![2; 6])] {
+            encoder
+                .write_frame(&gif::Frame {
+                    left,
+                    top: 1,
+                    width: 3,
+                    height: 2,
+                    transparent: Some(1),
+                    dispose: gif::DisposalMethod::Previous,
+                    buffer: buffer.into(),
+                    ..Default::default()
+                })
+                .expect("gif frame");
+        }
+    }
+
+    #[test]
+    fn a_gif_shows_its_first_frame_in_its_place_on_the_canvas() {
+        let dir = TempDirGuard::new("spatial_viewer_open_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let image = open_image_dynamic(&path).expect("GIF decodes").into_rgba8();
+        assert_eq!(image.dimensions(), (5, 4));
+        let (red, blue) = ([200, 10, 20, 255], [30, 40, 250, 255]);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            match (x, y) {
+                (1, 1 | 2) => assert_eq!(pixel.0, red, "{x},{y}"),
+                (3, 1 | 2) => assert_eq!(pixel.0, blue, "{x},{y}"),
+                // Around the frame, and through the hole in it.
+                _ => assert_eq!(pixel.0[3], 0, "{x},{y}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_gif_is_an_error() {
+        let dir = TempDirGuard::new("spatial_viewer_broken_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let whole = std::fs::read(&path).unwrap();
+        let first_frame = 13 + 4 * 3 + 8 + 10;
+        let mut no_size = whole.clone();
+        no_size[6..10].fill(0);
+        // The first frame claims more pixels than any image may have.
+        let mut huge_frame = whole.clone();
+        let descriptor = 13 + 4 * 3 + 8;
+        assert_eq!(huge_frame[descriptor], b',');
+        huge_frame[descriptor + 5..descriptor + 9].fill(0xff);
+        for (name, bytes) in [
+            ("header", &whole[..10]),
+            ("no frame", &whole[..13 + 4 * 3]),
+            ("cut in the frame", &whole[..first_frame + 2]),
+            ("no size", &no_size),
+            ("huge frame", &huge_frame),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = open_image_dynamic(&path).expect_err(name);
+            assert!(
+                error.chain().any(|cause| cause.is::<ImageError>()),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
+    /// Moves and sizes the first frame of [`write_test_gif`]'s picture.
+    fn place_first_frame(gif: &mut [u8], left: u16, width: u16) {
+        let descriptor = 13 + 4 * 3 + 8;
+        assert_eq!(gif[descriptor], b',');
+        gif[descriptor + 1..descriptor + 3].copy_from_slice(&left.to_le_bytes());
+        gif[descriptor + 5..descriptor + 7].copy_from_slice(&width.to_le_bytes());
+    }
+
+    #[test]
+    fn a_gif_whose_first_frame_misses_its_canvas_is_an_error() {
+        let dir = TempDirGuard::new("spatial_viewer_missing_gif");
+        let path = dir.path().join("moving.gif");
+        write_test_gif(&path);
+        let mut gif = std::fs::read(&path).unwrap();
+        for (left, width) in [(5, 3), (900, 3), (1, 0)] {
+            place_first_frame(&mut gif, left, width);
+            std::fs::write(&path, &gif).unwrap();
+            let error = open_image_dynamic(&path).expect_err("nothing of it shows");
+            assert!(error.chain().any(|cause| cause.is::<ImageError>()));
+        }
+        // One that only sticks out is cut off there, as browsers do.
+        place_first_frame(&mut gif, 4, 3);
+        std::fs::write(&path, &gif).unwrap();
+        let image = open_image_dynamic(&path).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (5, 4));
+        assert_eq!(image.get_pixel(4, 1).0, [200, 10, 20, 255]);
+        assert_eq!(image.get_pixel(3, 1).0[3], 0);
     }
 
     #[cfg(unix)]

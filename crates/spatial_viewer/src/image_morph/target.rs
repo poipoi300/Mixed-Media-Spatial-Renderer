@@ -161,7 +161,7 @@ pub(super) fn read_file(file: &Path) -> Result<ChosenTarget, String> {
         .to_ascii_lowercase();
     let mut target = match extension.as_str() {
         "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "ogv" => read_video(file, None)?,
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" => read_image(file)?,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => read_image(file)?,
         _ => read_image(file).or_else(|_| read_video(file, None))?,
     };
     target.folder = file.parent().map(Path::to_path_buf);

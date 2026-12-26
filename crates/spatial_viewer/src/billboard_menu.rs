@@ -2101,14 +2101,14 @@ fn an_image_menu_shows_its_details_as_a_video_menu_does_and_why_it_is_broken() {
     );
 
     // The type the explanation names is not unknown below it.
-    let moving = folder.path().join("moving.gif");
-    std::fs::write(&moving, b"GIF89a\x01\0\x01\0\0\0\0;").unwrap();
-    let error = crate::media_decode::open_image_dynamic(&moving).unwrap_err();
-    let problem = FileProblem::new(&error, &moving, crate::broken_files::FileRole::Image);
-    let rows = info_rows(&moving, Some(&problem));
-    assert!(rows[0].0.contains("GIF"));
+    let scan = folder.path().join("scan.tiff");
+    std::fs::write(&scan, b"II*\0\x08\0\0\0").unwrap();
+    let error = crate::media_decode::open_image_dynamic(&scan).unwrap_err();
+    let problem = FileProblem::new(&error, &scan, crate::broken_files::FileRole::Image);
+    let rows = info_rows(&scan, Some(&problem));
+    assert!(rows[0].0.contains("TIFF"));
     assert_eq!(
         rows[rows.len() - 2..],
-        [row("Picture", "GIF"), row("Size", "14 B")]
+        [row("Picture", "TIFF"), row("Size", "8 B")]
     );
 }

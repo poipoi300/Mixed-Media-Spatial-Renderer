@@ -312,9 +312,15 @@ async fn pick_via_portal_async(
             ashpd::desktop::file_chooser::FileFilter::new("Images")
         };
         request = request.filter(
-            ["image/png", "image/jpeg", "image/webp", "image/bmp"]
-                .into_iter()
-                .fold(filter, |filter, mimetype| filter.mimetype(mimetype)),
+            [
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/bmp",
+                "image/gif",
+            ]
+            .into_iter()
+            .fold(filter, |filter, mimetype| filter.mimetype(mimetype)),
         );
     }
     if let Some(dir) = initial_directory {
@@ -395,10 +401,10 @@ Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.OpenFileDialog
 if ($env:SPATIAL_VIEWER_PICKER_KIND -eq 'morph') {
     $dialog.Title = 'Choose an image or video'
-    $dialog.Filter = 'Images and videos|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.avi;*.m4v;*.mp4;*.mkv;*.mov;*.ogv;*.webm|All files|*.*'
+    $dialog.Filter = 'Images and videos|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.avi;*.m4v;*.mp4;*.mkv;*.mov;*.ogv;*.webm|All files|*.*'
 } else {
     $dialog.Title = 'Choose an image'
-    $dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files|*.*'
+    $dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif|All files|*.*'
 }
 if ($env:SPATIAL_VIEWER_PICKER_START) {
     $dialog.InitialDirectory = $env:SPATIAL_VIEWER_PICKER_START
