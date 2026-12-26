@@ -2023,5 +2023,25 @@ mod tests {
             )
         });
         assert_eq!(clicks.count(), 1);
+
+        // Its plugin takes it away, which ends the drag.
+        for record in state.modules.values_mut() {
+            record.interactive.clear();
+        }
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            app.update();
+            let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+            ends.extend(
+                state
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|(_, event)| match event {
+                        PluginEvent::ScenePrimDrag { is_final, .. } => Some(is_final),
+                        _ => None,
+                    }),
+            );
+        }
+        assert_eq!(ends, [true]);
     }
 }

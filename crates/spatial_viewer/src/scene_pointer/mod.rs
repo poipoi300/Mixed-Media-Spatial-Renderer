@@ -72,7 +72,7 @@ use crate::{cursor_to_render_target_position, FlyCamera};
 
 pub(crate) use look::{manage_right_drag_cursor, view_center, RightDragCursorState};
 pub(crate) use offers::{nearest_picture_hit, BillboardHit};
-use press::{Aim, Press, PressInput, PressPhase};
+use press::{Aim, Clicked, Press, PressInput, PressPhase};
 
 /// Raw mouse motion (device pixels) a press must gather before it is a drag;
 /// below this it is a click.
@@ -357,7 +357,7 @@ pub(crate) struct ScenePointer {
     press: Option<Press>,
     /// The last click on something in the scene, and when its press came,
     /// while a second one would make it a double-click.
-    last_click: Option<(PointerTarget, f64)>,
+    last_click: Option<(Clicked, f64)>,
     double_clicked: Option<PointerTarget>,
     right_clicked: Option<PointerOwner>,
     /// This frame's wheel events, in notches, upward positive.
@@ -497,14 +497,14 @@ impl ScenePointer {
     fn follow_clicks(&mut self) {
         let previous = self.last_click.take();
         let click = self.press.as_ref().and_then(Press::plain_click);
-        let Some((target, since)) = click else {
+        let Some((on, since)) = click else {
             return;
         };
-        if previous.is_some_and(|(on, first)| on == target && since - first <= DOUBLE_CLICK_SECONDS)
-        {
-            self.double_clicked = Some(target);
+        let is_second = |(first_on, first)| first_on == on && since - first <= DOUBLE_CLICK_SECONDS;
+        if previous.is_some_and(is_second) {
+            self.double_clicked = Some(on.0);
         } else {
-            self.last_click = Some((target, since));
+            self.last_click = Some((on, since));
         }
     }
 
@@ -711,13 +711,16 @@ fn aim_scene_pointer(
     };
     pointer.free = cursor.map_or_else(Aim::default, aim_at);
     if let Some(press) = &mut pointer.press {
+        let shown_at = |from, point| {
+            let viewport = camera.world_to_viewport(from, point).ok()?;
+            Some(viewport / size.as_vec2() * window.size())
+        };
         if view.right_drag.has_pointer() {
-            press.drift(host_cursor, view.right_drag.began_at(), &surfaces);
+            let looked_from = view.right_drag.began_at();
+            let in_view = |direction| shown_at(&GlobalTransform::IDENTITY, direction);
+            press.drift(host_cursor, looked_from, &surfaces, in_view);
         } else {
-            let on_window = |point| {
-                let viewport = camera.world_to_viewport(drawn_from, point).ok()?;
-                Some(viewport / size.as_vec2() * window.size())
-            };
+            let on_window = |point| shown_at(drawn_from, point);
             let cursor = if view.right_drag.is_undecided() {
                 press.followed()
             } else {
@@ -812,8 +815,8 @@ fn resolve_scene_pointer(
         None => owner_among(&place, |_| true),
     };
 
-    // Turned between two clicks, it is no part of a double-click either.
-    if !pointer.wheel.is_empty() {
+    // Between two clicks, either makes them no double-click.
+    if !pointer.wheel.is_empty() || right_clicked {
         pointer.last_click = None;
     }
     match &mut pointer.press {

@@ -162,11 +162,12 @@ pub(crate) fn manage_right_drag_cursor(
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
-    if let Some(restore_pos) = state.pending_cursor_restore.take() {
-        window.set_cursor_position(Some(restore_pos));
-    }
     let menu_open =
         spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), ui_capture.as_deref());
+    // In a menu that opened meanwhile, the cursor is the user's again.
+    if let Some(restore_pos) = state.pending_cursor_restore.take().filter(|_| !menu_open) {
+        window.set_cursor_position(Some(restore_pos));
+    }
     let center = view_center(&window);
 
     let Some(held) = state.held else {
@@ -218,6 +219,9 @@ pub(crate) fn manage_right_drag_cursor(
         // What is held stayed at its place in the view, so the cursor goes
         // back onto it.
         let restore_pos = pointer.press.as_ref().and_then(Press::returns_to);
+        // The window may have shrunk, and what is held be out of it.
+        let last = (window.size() - Vec2::ONE).max(Vec2::ZERO);
+        let restore_pos = restore_pos.map(|place| place.clamp(Vec2::ZERO, last));
         if state.defer_cursor_restore {
             // On Windows, Bevy applies cursor position before grab mode in the
             // same frame, so an off-center drag anchor waits one frame until

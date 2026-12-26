@@ -218,11 +218,7 @@ impl CameraFixture {
     /// `clip_from_view` matching the current projection (for cursor ray tests).
     pub(crate) fn with_viewport(mut self, physical_size: UVec2) -> Self {
         let mut camera = self.camera.take().unwrap_or_default();
-        camera.computed.target_info = Some(RenderTargetInfo {
-            physical_size,
-            scale_factor: 1.0,
-        });
-        camera.computed.clip_from_view = self.projection.get_clip_from_view();
+        show_view_on(&mut camera, &self.projection, physical_size);
         self.camera = Some(camera);
         self
     }
@@ -239,6 +235,15 @@ impl CameraFixture {
         }
         entity.id()
     }
+}
+
+/// Computes what Bevy does for a `camera` that draws on `physical_size` pixels.
+pub(crate) fn show_view_on(camera: &mut Camera, projection: &Projection, physical_size: UVec2) {
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size,
+        scale_factor: 1.0,
+    });
+    camera.computed.clip_from_view = projection.get_clip_from_view();
 }
 
 /// Builds a [`Window`] with logical/physical `size` and optional cursor position.

@@ -7,7 +7,7 @@ use crate::catalog_load::CatalogLoadTask;
 use crate::discover_world::{gallery_geometry, DISCOVER_UI_LOGICAL_SIZE};
 use crate::hover_growth::HoverGrowth;
 use crate::manual_spacing::{handle_selection_and_drag, ImagePointIndex, Placeable};
-use crate::test_fixtures::key;
+use crate::test_fixtures::{key, show_view_on};
 use crate::window_frame::{
     FrameContent, FrameResize, FramedSurfaceGeometry, WindowFrame, WindowFramePlugin, FRAME_PIXEL,
 };
@@ -16,7 +16,9 @@ use bevy::input::mouse::MouseMotion;
 use bevy::window::CursorMoved;
 use desktop_windows::ResizeLimits;
 use spatial_viewer_ui::hud_style::HudTheme;
-use spatial_viewer_ui::{AxisGizmoState, CameraMode, Input};
+use spatial_viewer_ui::{
+    AxisGizmoState, BillboardFacingAxis, BillboardFacingSettings, CameraMode, Input,
+};
 
 /// A view from `pose`, turned and rolled by the viewer's own controls.
 fn flown(pose: Transform) -> Live {
@@ -536,6 +538,194 @@ fn a_hold_ends_when_what_it_holds_is_hidden() {
         let selection = hand.world().resource::<SelectionState>();
         assert!(!selection.holds_item(), "{held:?}");
     }
+}
+
+/// It is always drawn facing the viewer, about its axis. Near the poles of that
+/// no place has the spot under the pointer, and it is as near as it can be.
+#[test]
+fn a_picture_that_turns_about_one_axis_stays_under_the_pointer() {
+    let (far, size) = (FAR, BILLBOARD_WORLD_SIZE);
+    for (axis, pole) in [
+        (BillboardFacingAxis::X, Vec3::X),
+        (BillboardFacingAxis::Y, Vec3::Y),
+        (BillboardFacingAxis::Z, Vec3::Z),
+    ] {
+        for (pole, off, roll) in [(pole, 0.3_f32, 0.0), (-pole, 0.3, 0.9), (pole, 1.4, -0.4)] {
+            // Looking at a picture that is `off` from straight along the axis.
+            let away = pole.any_orthonormal_vector();
+            let ahead = pole * off.cos() + away * off.sin();
+            let mut view = Transform::from_xyz(1.0, 2.0, 3.0).looking_to(ahead, away);
+            view.rotate_local_z(roll);
+            let mut live = flown(view);
+            let world = live.view.app.world_mut();
+            world.insert_resource(BillboardFacingSettings { axis });
+            spawn_picture(world, view.translation + ahead * far, true);
+            let spot = Vec3::new(0.3, 0.2, 0.0) * size;
+            let shown = |live: &mut Live| {
+                let pose = picture_pose(live.view.app.world_mut());
+                on_screen(live, pose.transform_point(spot))
+            };
+            let start = shown(&mut live);
+            live.move_to(start);
+            live.frames(|_| {});
+            let select = live.input(Action::Select);
+            live.turn(select, true);
+            live.frames(|_| {});
+            let selection = live.view.app.world().resource::<SelectionState>();
+            assert!(selection.holds_item(), "{axis:?}, {off} off");
+            let pose = picture_pose(live.view.app.world_mut());
+            let depth = pose.transform_point(spot).distance(view.translation);
+
+            // Toward the pole, over it, and back.
+            let over = if off < 1.0 {
+                on_screen(&mut live, view.translation + pole * far)
+            } else {
+                start + Vec2::new(200.0, 100.0)
+            };
+            for step in (0..=24).chain((0..24).rev()) {
+                let to = start.lerp(over, step as f32 / 20.0);
+                live.move_to(to);
+                live.frames(|_| {});
+                let beside = shown(&mut live).distance(to);
+                let ray = live.view.app.world().resource::<ScenePointer>().ray();
+                let across = ray.unwrap().1.reject_from(pole).length() * depth;
+                let pixels =
+                    View::SIZE.y as f32 * 0.5 / (std::f32::consts::FRAC_PI_8.tan() * depth);
+                let lacks = (spot.x - across * 0.9).max(0.0) * pixels * 1.2;
+                assert!(
+                    beside < 0.5 + lacks,
+                    "{axis:?}, {off} off, step {step}: {beside} pixels and not {lacks}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_is_grabbed_while_the_view_turns() {
+    let geometry = a_window();
+    let mut live = flown(Transform::IDENTITY);
+    let (edge, strip) = geometry
+        .edges(ResizeLimits::default())
+        .find(|(edge, _)| *edge == IVec2::X)
+        .unwrap();
+    // Under the crosshair once the view has turned a little.
+    let look = live.input(Action::Look);
+    live.turn(look, true);
+    live.send(MouseMotion {
+        delta: Vec2::new(5.0, 0.0),
+    });
+    live.frames(|_| {});
+    let (view, _) = camera(&mut live);
+    let place = Vec3::NEG_Z * FAR - strip.center().extend(0.0);
+    spawn_frame(
+        &mut live,
+        geometry,
+        view * Transform::from_translation(place),
+    );
+    live.frames(|_| {});
+
+    let mut asked = MessageCursor::default();
+    let select = live.input(Action::Select);
+    live.turn(select, true);
+    live.frames(|_| {});
+    live.turn(look, false);
+    live.frames(|_| {});
+    live.frames(|_| {});
+    assert_eq!(asked_for(&live, &mut asked), [], "it is where it was");
+    let pixels = View::SIZE.y as f32 * 0.5 / (std::f32::consts::FRAC_PI_8.tan() * FAR);
+    let to = live.cursor() + Vec2::X * 80.0 * FRAME_PIXEL * pixels;
+    live.move_to(to);
+    live.turn(select, false);
+    live.frames(|_| {});
+    let size = geometry.pixels + UVec2::X * 80;
+    let last = asked_for(&live, &mut asked);
+    assert_eq!(last.last(), Some(&(edge, size, false)), "{last:?}");
+}
+
+#[test]
+fn an_edge_that_is_hidden_is_let_go_of() {
+    let geometry = a_window();
+    let mut live = flown(Transform::IDENTITY);
+    let (_, strip) = geometry.edges(ResizeLimits::default()).next().unwrap();
+    let place = Vec3::NEG_Z * FAR - strip.center().extend(0.0);
+    let root = spawn_frame(&mut live, geometry, Transform::from_translation(place));
+    live.move_to(View::SIZE.as_vec2() * 0.5);
+    live.frames(|_| {});
+    let mut asked = MessageCursor::default();
+    let select = live.input(Action::Select);
+    live.turn(select, true);
+    let to = live.cursor() + Vec2::splat(-40.0);
+    live.move_to(to);
+    live.frames(|_| {});
+    let dragging = |asked: Vec<(IVec2, UVec2, bool)>| asked.iter().filter(|it| it.2).count();
+    assert_eq!(dragging(asked_for(&live, &mut asked)), 1);
+    let world = live.view.app.world_mut();
+    world.entity_mut(root).insert(InheritedVisibility::HIDDEN);
+    for _ in 0..6 {
+        let to = live.cursor() + Vec2::splat(-20.0);
+        live.move_to(to);
+        live.frames(|_| {});
+    }
+    assert_eq!(dragging(asked_for(&live, &mut asked)), 0);
+}
+
+#[test]
+fn a_window_that_shrinks_during_a_look_keeps_the_cursor_and_what_is_held() {
+    for held in Held::ALL {
+        let mut hand = InHand::grab(held, Transform::IDENTITY, 1.0);
+        hand.point(Vec2::new(400.0, 300.0));
+        hand.assert_held("dragged");
+        let look = hand.live.input(Action::Look);
+        hand.live.turn(look, true);
+        hand.live.send(MouseMotion {
+            delta: Vec2::new(20.0, 0.0),
+        });
+        hand.live.frames(|_| {});
+        let before = hand.seen_spot();
+
+        // Too narrow for what is held.
+        let size = UVec2::new(320, 300);
+        let world = hand.world();
+        let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        let mut window = windows.single_mut(world).unwrap();
+        window.resolution.set_physical_resolution(size.x, size.y);
+        let mut cameras = world.query_filtered::<&mut Camera, With<FlyCamera>>();
+        let projection = Projection::Perspective(PerspectiveProjection {
+            aspect_ratio: size.x as f32 / size.y as f32,
+            ..default()
+        });
+        show_view_on(&mut cameras.single_mut(world).unwrap(), &projection, size);
+        hand.live.frames(|_| {});
+        hand.live.turn(look, false);
+        hand.live.frames(|_| {});
+        hand.live.frames(|_| {});
+
+        let cursor = hand.live.cursor();
+        assert!(cursor.cmplt(size.as_vec2()).all(), "{held:?}: {cursor}");
+        let moved = hand.seen_spot().distance(before);
+        assert!(moved < 0.01, "{held:?} moved by {moved} in the view");
+    }
+}
+
+/// Windows puts the cursor back a frame after the look.
+#[test]
+fn the_cursor_does_not_return_into_a_menu() {
+    let mut hand = InHand::grab(Held::LoadedPicture, Transform::IDENTITY, 1.0);
+    let mut state = hand.world().resource_mut::<RightDragCursorState>();
+    state.set_defer_cursor_restore_for_test(true);
+    let look = hand.live.input(Action::Look);
+    hand.live.turn(look, true);
+    hand.live.send(MouseMotion {
+        delta: Vec2::new(20.0, 0.0),
+    });
+    hand.live.frames(|_| {});
+    hand.live.view.capture(|capture| capture.menu_open = true);
+    hand.live.frames(|_| {});
+    let in_menu = Vec2::new(100.0, 100.0);
+    hand.live.view.point_at(in_menu);
+    hand.live.frames(|_| {});
+    assert_eq!(hand.live.cursor(), in_menu);
 }
 
 /// Anything that can happen while the button is down.
