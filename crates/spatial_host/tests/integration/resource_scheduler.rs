@@ -212,9 +212,9 @@ gpu = true
             );
         }
 
-        fn wait_reply(&self, id: u64, timeout: Duration) -> Value {
+        fn wait_reply(&self, id: u64) -> Value {
             let path = self.data_dir.join(format!("reply-{id}.json"));
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             while Instant::now() < deadline {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Ok(value) = serde_json::from_slice(&bytes) {
@@ -229,9 +229,9 @@ gpu = true
             );
         }
 
-        fn wait_event(&self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> Value {
+        fn wait_event(&self, pred: impl Fn(&Value) -> bool) -> Value {
             let path = self.data_dir.join("events.jsonl");
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             while Instant::now() < deadline {
                 if let Ok(content) = fs::read_to_string(&path) {
                     for line in content.lines() {
@@ -283,7 +283,11 @@ gpu = true
                         let mut sock = cmd_writer.lock().unwrap();
                         let _ = write_json_rpc(
                             &mut *sock,
-                            &RpcMessage::Request(RpcRequest::new(id, method, params)),
+                            &RpcMessage::Request(RpcRequest::new(id, method.clone(), params)),
+                        );
+                        append_event(
+                            &cmd_dir,
+                            &json!({"event": "sent", "id": id, "method": method}),
                         );
                     }
                 } else {
@@ -403,7 +407,7 @@ gpu = true
         let mut b = WorkerDriver::new(&state, "builtin:worker_b");
 
         // Verify host_capabilities passed in plugin.hello.
-        let hello_a = a.wait_event(Duration::from_secs(3), |e| e["event"] == "hello");
+        let hello_a = a.wait_event(|e| e["event"] == "hello");
         let host_caps = hello_a["params"]["host_capabilities"]
             .as_array()
             .expect("host_capabilities array");
@@ -421,8 +425,7 @@ gpu = true
             }),
         );
         let res_a: ResourceAcquireResult =
-            serde_json::from_value(a.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(a.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_a.status, ResourceAcquireStatus::Granted);
         let lease_a1 = res_a.lease_id.unwrap();
 
@@ -430,11 +433,7 @@ gpu = true
             HOST_RESOURCE_RELEASE,
             json!({"lease_id": lease_a1, "retained_vram_mib": 4000, "retained_ram_mib": 0}),
         );
-        assert!(
-            a.wait_reply(id, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(a.wait_reply(id)["result"]["released"].as_bool().unwrap());
 
         // B requests 5000 MiB (4000 retained + 5000 > 7680) -> Stage 1 reclaims A's idle cache.
         let id = b.send_rpc(
@@ -446,10 +445,9 @@ gpu = true
                 "label": "b-after-reclaim",
             }),
         );
-        a.wait_event(Duration::from_secs(5), |e| e["event"] == "reclaim");
+        a.wait_event(|e| e["event"] == "reclaim");
         let res_b1: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_b1.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b1.reclaimed.iter().any(|p| p == "builtin:worker_a"),
@@ -459,11 +457,7 @@ gpu = true
         let lease_b1 = res_b1.lease_id.unwrap();
 
         let id = b.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_b1}));
-        assert!(
-            b.wait_reply(id, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(b.wait_reply(id)["result"]["released"].as_bool().unwrap());
 
         // --- Stage 2: Priority preemption (pause background victim, auto-resume after release) ---
         let id = a.send_rpc(
@@ -476,8 +470,7 @@ gpu = true
             }),
         );
         let res_a2: ResourceAcquireResult =
-            serde_json::from_value(a.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(a.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_a2.status, ResourceAcquireStatus::Granted);
         let lease_a2 = res_a2.lease_id.unwrap();
 
@@ -490,10 +483,9 @@ gpu = true
                 "label": "b-active-job",
             }),
         );
-        a.wait_event(Duration::from_secs(5), |e| e["event"] == "pause");
+        a.wait_event(|e| e["event"] == "pause");
         let res_b2: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(id)["result"].clone()).unwrap();
         assert_eq!(res_b2.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b2.preempted.iter().any(|p| p == "builtin:worker_a"),
@@ -520,11 +512,7 @@ gpu = true
             HOST_RESOURCE_RENEW,
             json!({"lease_id": lease_b2, "ttl_ms": 60_000}),
         );
-        assert!(
-            b.wait_reply(renew_id, Duration::from_secs(5))["result"]["ok"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(b.wait_reply(renew_id)["result"]["ok"].as_bool().unwrap());
         let upd_id = b.send_rpc(
             HOST_RESOURCE_UPDATE,
             json!({
@@ -533,33 +521,24 @@ gpu = true
             }),
         );
         let upd_res: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(upd_id, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(upd_id)["result"].clone()).unwrap();
         assert_eq!(upd_res.status, ResourceAcquireStatus::Granted);
         let snap_rpc_id = b.send_rpc("host.resource_snapshot", json!({}));
-        let snap_rpc: ResourceQueryResult = serde_json::from_value(
-            b.wait_reply(snap_rpc_id, Duration::from_secs(5))["result"].clone(),
-        )
-        .unwrap();
+        let snap_rpc: ResourceQueryResult =
+            serde_json::from_value(b.wait_reply(snap_rpc_id)["result"].clone()).unwrap();
         assert_eq!(snap_rpc.snapshot.gpu_vram_total_mib, Some(8192));
 
         // Releasing B automatically resumes A via plugin.resource_resume.
         let rel_b2 = b.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_b2}));
-        assert!(
-            b.wait_reply(rel_b2, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
-        a.wait_event(Duration::from_secs(5), |e| {
-            e["event"] == "notification" && e["method"] == PLUGIN_RESOURCE_RESUME
-        });
+        assert!(b.wait_reply(rel_b2)["result"]["released"]
+            .as_bool()
+            .unwrap());
+        a.wait_event(|e| e["event"] == "notification" && e["method"] == PLUGIN_RESOURCE_RESUME);
 
         let rel_a2 = a.send_rpc(HOST_RESOURCE_RELEASE, json!({"lease_id": lease_a2}));
-        assert!(
-            a.wait_reply(rel_a2, Duration::from_secs(5))["result"]["released"]
-                .as_bool()
-                .unwrap()
-        );
+        assert!(a.wait_reply(rel_a2)["result"]["released"]
+            .as_bool()
+            .unwrap());
 
         // --- Stage 3: Viewer yield + viewer_load-before-acknowledge ordering + Resource HUD ---
         let api_for_stream = harness.api.clone();
@@ -586,7 +565,7 @@ gpu = true
 
         // Wait for Snapshot to capture session_id, stream_epoch, coord_revision.
         let (session_id, stream_epoch, coord_revision) = {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let ev = event_rx
@@ -621,7 +600,7 @@ gpu = true
             .unwrap();
 
         // Wait until GET /resources sees viewer_vram_mib == 4096.
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         loop {
             let res: ResourceQueryResult = harness.api.fetch_resources_as().unwrap();
             if res.snapshot.viewer_vram_mib == 4096 {
@@ -650,7 +629,7 @@ gpu = true
 
         // Wait for Activity stream event carrying yield seq, evict_to_mib, and HUD resources.
         let (yield_seq, evict_to_mib) = {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let ev = event_rx
@@ -695,8 +674,7 @@ gpu = true
             .unwrap();
 
         let res_b3: ResourceAcquireResult =
-            serde_json::from_value(b.wait_reply(acq_b3, Duration::from_secs(5))["result"].clone())
-                .unwrap();
+            serde_json::from_value(b.wait_reply(acq_b3)["result"].clone()).unwrap();
         assert_eq!(res_b3.status, ResourceAcquireStatus::Granted);
         assert!(
             res_b3.viewer_yielded,
@@ -748,10 +726,8 @@ gpu = true
                 "label": "holder-lease",
             }),
         );
-        let res_h: ResourceAcquireResult = serde_json::from_value(
-            holder.wait_reply(acq_h, Duration::from_secs(5))["result"].clone(),
-        )
-        .unwrap();
+        let res_h: ResourceAcquireResult =
+            serde_json::from_value(holder.wait_reply(acq_h)["result"].clone()).unwrap();
         assert_eq!(res_h.status, ResourceAcquireStatus::Granted);
 
         // Waiter asks for 5000 MiB (6000 + 5000 > 7680) and blocks in the waiter queue.
@@ -762,19 +738,17 @@ gpu = true
                 "priority": "active",
                 "yieldable": false,
                 "label": "waiter-lease",
-                "wait_timeout_ms": 10_000,
+                "wait_timeout_ms": 60_000,
             }),
         );
 
-        // Give waiter a brief beat to register in the broker queue, then crash holder!
-        thread::sleep(Duration::from_millis(120));
+        // Wait until waiter has sent its acquire RPC, then crash holder!
+        waiter.wait_event(|e| e["event"] == "sent" && e["id"] == acq_w);
         holder.crash();
 
         // Supervisor reset() calls evict_plugin_resources -> waiter is granted immediately!
-        let res_w: ResourceAcquireResult = serde_json::from_value(
-            waiter.wait_reply(acq_w, Duration::from_secs(6))["result"].clone(),
-        )
-        .unwrap();
+        let res_w: ResourceAcquireResult =
+            serde_json::from_value(waiter.wait_reply(acq_w)["result"].clone()).unwrap();
         assert_eq!(res_w.status, ResourceAcquireStatus::Granted);
 
         let snap: ResourceQueryResult = harness.api.fetch_resources_as().unwrap();

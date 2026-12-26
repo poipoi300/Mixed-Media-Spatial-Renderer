@@ -191,9 +191,9 @@ impl WorkerDriver {
         );
     }
 
-    fn wait_reply(&self, id: u64, timeout: Duration) -> Value {
+    fn wait_reply(&self, id: u64) -> Value {
         let path = self.data_dir.join(format!("reply-{id}.json"));
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + HANG_LIMIT;
         while Instant::now() < deadline {
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(value) = serde_json::from_slice(&bytes) {
@@ -219,8 +219,8 @@ impl WorkerDriver {
             .collect()
     }
 
-    fn wait_event(&self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + timeout;
+    fn wait_event(&self, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + HANG_LIMIT;
         while Instant::now() < deadline {
             for ev in self.events() {
                 if pred(&ev) {
@@ -485,7 +485,7 @@ fn reactive_worker() {
                         let hold_stop = Arc::clone(&stop);
                         let req_id = req.id;
                         thread::spawn(move || {
-                            let deadline = Instant::now() + Duration::from_secs(15);
+                            let deadline = Instant::now() + HANG_LIMIT;
                             while !hold_stop.load(Ordering::Acquire)
                                 && !hold_dir.join("release-unproject").exists()
                                 && Instant::now() < deadline
@@ -674,7 +674,7 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
             "include_facets": true,
         }),
     );
-    let reply = reader.wait_reply(id, Duration::from_secs(6));
+    let reply = reader.wait_reply(id);
     assert!(reply["error"].is_null(), "unexpected error: {reply}");
     let unproj: LayoutUnprojectResult = serde_json::from_value(reply["result"].clone()).unwrap();
     assert_eq!(unproj.layout_id, "dimensions::dimensions");
@@ -706,7 +706,7 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
             "include_facets": true,
         }),
     );
-    let reply2 = restricted.wait_reply(id2, Duration::from_secs(6));
+    let reply2 = restricted.wait_reply(id2);
     assert!(reply2["error"].is_null(), "unexpected error: {reply2}");
     let unproj2: LayoutUnprojectResult = serde_json::from_value(reply2["result"].clone()).unwrap();
     assert!(!unproj2.neighbors.is_empty());
@@ -728,7 +728,7 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
             "k": 3,
         }),
     );
-    let reply3 = reader.wait_reply(id3, Duration::from_secs(5));
+    let reply3 = reader.wait_reply(id3);
     assert_eq!(
         reply3["error"]["code"].as_i64(),
         Some(RpcError::STALE_COORD_REVISION),
@@ -770,7 +770,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
     let stream = harness.open_stream(&req);
 
     let seq_drv = WorkerDriver::new(&state, "builtin:seq_layout");
-    let proj_ev = seq_drv.wait_event(Duration::from_secs(8), |e| e["event"] == "layout_project");
+    let proj_ev = seq_drv.wait_event(|e| e["event"] == "layout_project");
     let seq_seen = proj_ev["params"]["projection_seq"].as_u64().unwrap_or(0);
     assert!(
         seq_seen >= 1,
@@ -815,13 +815,12 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
             "k": 2,
         }),
     );
-    let reply = caller.wait_reply(id, Duration::from_secs(5));
+    let reply = caller.wait_reply(id);
     assert!(
         reply["error"].is_null(),
         "unexpected unproject error: {reply}"
     );
-    let unproj_ev =
-        seq_drv.wait_event(Duration::from_secs(5), |e| e["event"] == "layout_unproject");
+    let unproj_ev = seq_drv.wait_event(|e| e["event"] == "layout_unproject");
     assert!(
         unproj_ev["params"]["frame_id"]
             .as_str()
@@ -1017,7 +1016,7 @@ fn embeddings_projection_seq_and_layout_unproject_e2e() {
             "include_embedding": true,
         }),
     );
-    let emb_reply = emb_caller.wait_reply(unproj_id, Duration::from_secs(8));
+    let emb_reply = emb_caller.wait_reply(unproj_id);
     assert!(
         emb_reply["error"].is_null(),
         "embeddings host.unproject failed: {emb_reply}"
@@ -1095,7 +1094,7 @@ session_points = true
     let stream = harness.open_stream(&req);
 
     let mut agent = WorkerDriver::new(&state, "builtin:agent");
-    let open_ev = agent.wait_event(Duration::from_secs(8), |e| e["event"] == "session_open");
+    let open_ev = agent.wait_event(|e| e["event"] == "session_open");
     let session_id = open_ev["params"]["session_id"].as_str().unwrap().to_owned();
 
     let Placed {
@@ -1146,9 +1145,8 @@ session_points = true
         })
         .unwrap();
 
-    let vp_dwell = agent.wait_event(Duration::from_secs(6), |e| {
-        e["event"] == "viewport_event" && e["params"]["trigger"] == "dwell"
-    });
+    let vp_dwell =
+        agent.wait_event(|e| e["event"] == "viewport_event" && e["params"]["trigger"] == "dwell");
     assert_eq!(
         vp_dwell["params"]["coord_revision"].as_u64(),
         Some(coord_revision)
@@ -1202,9 +1200,8 @@ session_points = true
             ..ViewportRequest::default()
         })
         .unwrap();
-    let vp_manual = agent.wait_event(Duration::from_secs(6), |e| {
-        e["event"] == "viewport_event" && e["params"]["trigger"] == "manual"
-    });
+    let vp_manual =
+        agent.wait_event(|e| e["event"] == "viewport_event" && e["params"]["trigger"] == "manual");
     assert_eq!(vp_manual["params"]["trigger"], "manual");
 
     // 4. POST /tasks/control targeting `agent:job-vp-1` routes to reactive.task_control!
@@ -1216,9 +1213,7 @@ session_points = true
             action: TaskControlAction::Cancel,
         })
         .unwrap();
-    let tc_ev = agent.wait_event(Duration::from_secs(5), |e| {
-        e["event"] == "reactive_task_control"
-    });
+    let tc_ev = agent.wait_event(|e| e["event"] == "reactive_task_control");
     assert_eq!(tc_ev["params"]["task_id"], "agent:job-vp-1");
     assert_eq!(tc_ev["params"]["action"], "cancel");
 
@@ -1252,9 +1247,7 @@ session_points = true
         .with_submit_seq(1)
         .with_client_capabilities(vec![CAPABILITY_PANEL_V2.into()]);
     let _ = harness.api.session_projection_reply(&submit_req).unwrap();
-    let ctrl_ev = agent.wait_event(Duration::from_secs(6), |e| {
-        e["event"] == "reactive_controls"
-    });
+    let ctrl_ev = agent.wait_event(|e| e["event"] == "reactive_controls");
     assert_eq!(
         ctrl_ev["params"]["control_values"]["prompt"],
         "cyberpunk skyline"
@@ -1352,7 +1345,7 @@ session_points = true
             }],
         }),
     );
-    let r1 = agent.wait_reply(id1, Duration::from_secs(5));
+    let r1 = agent.wait_reply(id1);
     assert!(r1["error"].is_null(), "upsert queued failed: {r1}");
     let receipt1: SessionPointsUpsertResult = serde_json::from_value(r1["result"].clone()).unwrap();
     assert_eq!(receipt1.accepted.len(), 1);
@@ -1385,7 +1378,7 @@ session_points = true
             }],
         }),
     );
-    let r2 = agent.wait_reply(id2, Duration::from_secs(5));
+    let r2 = agent.wait_reply(id2);
     assert!(r2["error"].is_null(), "upsert generating failed: {r2}");
     stream.wait_event(|ev| {
         if let CatalogStreamEvent::Delta { upserts, .. } = ev {
@@ -1425,7 +1418,7 @@ session_points = true
             }],
         }),
     );
-    let r3 = agent.wait_reply(id3, Duration::from_secs(5));
+    let r3 = agent.wait_reply(id3);
     assert!(r3["error"].is_null(), "promote ready failed: {r3}");
     let receipt3: SessionPointsUpsertResult = serde_json::from_value(r3["result"].clone()).unwrap();
     assert_eq!(receipt3.accepted[0].point_key, slot1_key);
@@ -1437,10 +1430,8 @@ session_points = true
         HOST_SESSION_POINTS_REMOVE,
         json!({"session_id": session_id, "local_ids": ["slot-1"]}),
     );
-    let rem_ready_res: SessionPointsRemoveResult = serde_json::from_value(
-        agent.wait_reply(rem_ready, Duration::from_secs(5))["result"].clone(),
-    )
-    .unwrap();
+    let rem_ready_res: SessionPointsRemoveResult =
+        serde_json::from_value(agent.wait_reply(rem_ready)["result"].clone()).unwrap();
     assert!(
         rem_ready_res.removed.is_empty(),
         "promoted Ready item must never be removed: {rem_ready_res:?}"
@@ -1459,7 +1450,7 @@ session_points = true
             }],
         }),
     );
-    let r4 = agent.wait_reply(id4, Duration::from_secs(5));
+    let r4 = agent.wait_reply(id4);
     assert!(r4["error"].is_null(), "upsert slot-temp failed: {r4}");
 
     let rem_tmp = agent.send_rpc(
@@ -1467,8 +1458,7 @@ session_points = true
         json!({"session_id": session_id, "local_ids": ["slot-temp"]}),
     );
     let rem_tmp_res: SessionPointsRemoveResult =
-        serde_json::from_value(agent.wait_reply(rem_tmp, Duration::from_secs(5))["result"].clone())
-            .unwrap();
+        serde_json::from_value(agent.wait_reply(rem_tmp)["result"].clone()).unwrap();
     assert_eq!(rem_tmp_res.removed, vec!["slot-temp"]);
 }
 
@@ -1514,14 +1504,13 @@ fn channel_publish_routes_to_subscribers_blocks_self_and_validates_payload() {
             "payload": {"prompt": "warm sunset"},
         }),
     );
-    let reply = pub_drv.wait_reply(id, Duration::from_secs(5));
+    let reply = pub_drv.wait_reply(id);
     assert!(reply["error"].is_null(), "publish failed: {reply}");
     let res: ChannelPublishResult = serde_json::from_value(reply["result"].clone()).unwrap();
     assert_eq!(res.delivered, 1);
 
-    let ev = sub_drv.wait_event(Duration::from_secs(5), |e| {
-        e["event"] == "notification" && e["method"] == PLUGIN_CHANNEL_EVENT
-    });
+    let ev =
+        sub_drv.wait_event(|e| e["event"] == "notification" && e["method"] == PLUGIN_CHANNEL_EVENT);
     assert_eq!(ev["params"]["channel"], "style.prompt");
     assert_eq!(ev["params"]["publisher_plugin_id"], "builtin:publisher");
     assert_eq!(ev["params"]["payload"]["prompt"], "warm sunset");
@@ -1551,7 +1540,7 @@ fn channel_publish_routes_to_subscribers_blocks_self_and_validates_payload() {
             "payload": {},
         }),
     );
-    assert!(pub_drv.wait_reply(bad_slug, Duration::from_secs(5))["error"].is_object());
+    assert!(pub_drv.wait_reply(bad_slug)["error"].is_object());
 
     // Oversized payload (> 64 KiB) is rejected.
     let huge = "x".repeat(70 * 1024);
@@ -1563,7 +1552,7 @@ fn channel_publish_routes_to_subscribers_blocks_self_and_validates_payload() {
             "payload": {"blob": huge},
         }),
     );
-    assert!(pub_drv.wait_reply(too_big, Duration::from_secs(5))["error"].is_object());
+    assert!(pub_drv.wait_reply(too_big)["error"].is_object());
 }
 
 #[test]
@@ -1642,7 +1631,7 @@ manage_local_sources = true
             "watch": true,
         }),
     );
-    let bad_path_reply = agent.wait_reply(bad_path_id, Duration::from_secs(5));
+    let bad_path_reply = agent.wait_reply(bad_path_id);
     assert_eq!(
         bad_path_reply["error"]["code"].as_i64(),
         Some(RpcError::INVALID_SOURCE_PATH),
@@ -1684,7 +1673,7 @@ manage_local_sources = true
             decision: SourceApprovalDecision::Deny,
         })
         .unwrap();
-    let deny_reply = agent.wait_reply(deny_id, Duration::from_secs(5));
+    let deny_reply = agent.wait_reply(deny_id);
     assert_eq!(
         deny_reply["error"]["code"].as_i64(),
         Some(RpcError::PERMISSION_DENIED),
@@ -1718,7 +1707,7 @@ manage_local_sources = true
         })
         .unwrap();
 
-    let allow_reply = agent.wait_reply(allow_id, Duration::from_secs(6));
+    let allow_reply = agent.wait_reply(allow_id);
     assert!(
         allow_reply["error"].is_null(),
         "allow failed: {allow_reply}"
@@ -1875,7 +1864,7 @@ manage_local_sources = true
             decision: SourceApprovalDecision::AllowOnce,
         })
         .unwrap();
-    let ensure_reply = agent.wait_reply(ensure_id, Duration::from_secs(6));
+    let ensure_reply = agent.wait_reply(ensure_id);
     assert!(
         ensure_reply["error"].is_null(),
         "ensure failed: {ensure_reply}"
@@ -1897,7 +1886,7 @@ manage_local_sources = true
             }],
         }),
     );
-    let q_reply = agent.wait_reply(q_id, Duration::from_secs(5));
+    let q_reply = agent.wait_reply(q_id);
     assert!(
         q_reply["error"].is_null(),
         "queued upsert failed: {q_reply}"
@@ -1923,7 +1912,7 @@ manage_local_sources = true
             }],
         }),
     );
-    let p_reply = agent.wait_reply(p_id, Duration::from_secs(5));
+    let p_reply = agent.wait_reply(p_id);
     assert!(p_reply["error"].is_null(), "promote failed: {p_reply}");
     let p_receipt: SessionPointsUpsertResult =
         serde_json::from_value(p_reply["result"].clone()).unwrap();
@@ -2071,7 +2060,7 @@ manage_local_sources = true
                     "include_facets": true,
                 }),
             );
-            let unproj_reply = agent.wait_reply(unproj_id, Duration::from_secs(6));
+            let unproj_reply = agent.wait_reply(unproj_id);
             if unproj_reply["error"].is_null() {
                 break serde_json::from_value(unproj_reply["result"].clone()).unwrap();
             }
@@ -2184,7 +2173,7 @@ manage_local_sources = true
                 decision: SourceApprovalDecision::AllowAlways,
             })
             .unwrap();
-        let reply = agent.wait_reply(id, Duration::from_secs(5));
+        let reply = agent.wait_reply(id);
         assert!(reply["error"].is_null(), "AllowAlways failed: {reply}");
 
         // 2 strikes on deny_dir in Session 1.
@@ -2213,7 +2202,7 @@ manage_local_sources = true
                 })
                 .unwrap();
             assert_eq!(
-                agent.wait_reply(d_id, Duration::from_secs(5))["error"]["code"].as_i64(),
+                agent.wait_reply(d_id)["error"]["code"].as_i64(),
                 Some(RpcError::PERMISSION_DENIED)
             );
         }
@@ -2231,7 +2220,7 @@ manage_local_sources = true
                 "watch": true,
             }),
         );
-        let auto_reply = agent.wait_reply(auto_id, Duration::from_secs(5));
+        let auto_reply = agent.wait_reply(auto_id);
         assert!(
             auto_reply["error"].is_null(),
             "AllowAlways must auto-approve in Session 2 without prompting: {auto_reply}"
@@ -2261,7 +2250,7 @@ manage_local_sources = true
             })
             .unwrap();
         assert_eq!(
-            agent.wait_reply(d3_id, Duration::from_secs(5))["error"]["code"].as_i64(),
+            agent.wait_reply(d3_id)["error"]["code"].as_i64(),
             Some(RpcError::PERMISSION_DENIED)
         );
     }
@@ -2278,7 +2267,7 @@ manage_local_sources = true
                 "watch": true,
             }),
         );
-        let d4_reply = agent.wait_reply(d4_id, Duration::from_secs(5));
+        let d4_reply = agent.wait_reply(d4_id);
         assert_eq!(
             d4_reply["error"]["code"].as_i64(),
             Some(RpcError::PERMISSION_DENIED),
@@ -2382,7 +2371,7 @@ catalog_read = true
             "k": 1,
         }),
     );
-    let u_reply = agent.wait_reply(u_id, Duration::from_secs(5));
+    let u_reply = agent.wait_reply(u_id);
     assert_eq!(
         u_reply["error"]["code"].as_i64(),
         Some(RpcError::UNPROJECT_UNSUPPORTED),
@@ -2441,9 +2430,7 @@ catalog_read = true
         } => (sid, stream_epoch, coord_revision),
         _ => unreachable!(),
     };
-    agent.wait_event(Duration::from_secs(6), |e| {
-        e["event"] == "session_open" && e["params"]["session_id"] == sid_b
-    });
+    agent.wait_event(|e| e["event"] == "session_open" && e["params"]["session_id"] == sid_b);
     // Wait briefly so reactive.session_open response is processed and DwellGate registers cap_agent.
     thread::sleep(Duration::from_millis(80));
 
@@ -2477,9 +2464,7 @@ catalog_read = true
     // Release the held unprojects (they reply with an error, triggering Manual fallback + completion)
     // so in_flight returns to 0 and a subsequent Manual trigger dispatches a 3rd unproject!
     fs::write(hold_drv.data_dir.join("release-unproject"), "").unwrap();
-    agent.wait_event(Duration::from_secs(5), |e| {
-        e["event"] == "viewport_event" && e["params"]["session_id"] == sid_b
-    });
+    agent.wait_event(|e| e["event"] == "viewport_event" && e["params"]["session_id"] == sid_b);
     thread::sleep(Duration::from_millis(300));
     fs::remove_file(hold_drv.data_dir.join("release-unproject")).unwrap();
     fs::remove_file(hold_drv.data_dir.join("fail-unproject")).unwrap();
@@ -2496,7 +2481,7 @@ catalog_read = true
         }),
     );
     // Wait until hold_layout receives the 3rd layout.unproject (so it is definitely in flight!).
-    hold_drv.wait_event(Duration::from_secs(5), |_| {
+    hold_drv.wait_event(|_| {
         hold_drv
             .events()
             .iter()
@@ -2505,7 +2490,7 @@ catalog_read = true
             >= 3
     });
     harness.host.shutdown();
-    let cancel_reply = agent.wait_reply(cancel_rpc, Duration::from_secs(5));
+    let cancel_reply = agent.wait_reply(cancel_rpc);
     assert_eq!(
         cancel_reply["error"]["code"].as_i64(),
         Some(RpcError::CANCELLED),

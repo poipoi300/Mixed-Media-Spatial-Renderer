@@ -535,7 +535,7 @@ mod live_plugin {
                         .open(data.join("batches"))
                         .unwrap();
                     writeln!(log, "{}", names.join(" ")).unwrap();
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + WAIT;
                     while first && !data.join("release").exists() && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(10));
                     }

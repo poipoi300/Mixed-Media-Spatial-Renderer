@@ -437,7 +437,7 @@ fn hybrid_catalog_inspector_scoped_proxy_enforces_allowlist_and_blocks_traversal
     harness.api.enable_plugin(INSPECTOR_ID).unwrap();
 
     // Wait for hybrid worker to reach Running while its viewer module is simultaneously listed.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         let plugins_list = harness.api.list_plugins().unwrap();
         let entry = plugins_list
@@ -790,7 +790,7 @@ viewer_plugin_http = [
         let harness = Harness::new(&scratch.path().join("state"), Some(&plugins));
 
         // Wait for worker ready AND dynamic plugin.config_panel to populate PluginSummary.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         loop {
             let list = harness.api.list_plugins().unwrap();
             let demo = list

@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::blocking::RequestBuilder;
@@ -301,7 +300,7 @@ fn proxy_uses_first_configured_prefix_and_only_forwards_body_and_query() {
         .unwrap();
     let upstream = thread::spawn(move || {
         let mut request = stub
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(spatial_test_support::HANG_LIMIT)
             .unwrap()
             .expect("expected upstream request");
         assert_eq!(request.url(), "/first/deep/child?q=hello+world&q=again");
@@ -398,7 +397,7 @@ fn invalid_upstream_configuration_clears_rules_and_allows_reconfiguration() {
     let upstream = thread::spawn(move || {
         for _ in 0..2 {
             let request = stub
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
                 .unwrap()
                 .expect("upstream request");
             assert_eq!(request.url(), "/test");

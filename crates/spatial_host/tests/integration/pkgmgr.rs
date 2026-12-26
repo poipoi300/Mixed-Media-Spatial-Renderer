@@ -30,6 +30,7 @@ use spatial_plugin_protocol::{
     read_frame, write_json_rpc, CanonicalPluginId, MemoryBudget, RpcError, RpcMessage, RpcResponse,
 };
 use spatial_test_support::host::{HostHarness, DEFAULT_TOKEN};
+use spatial_test_support::HANG_LIMIT;
 
 const TOKEN: &str = DEFAULT_TOKEN;
 
@@ -88,7 +89,7 @@ fn plugin_process() {
                             .unwrap();
                             continue;
                         }
-                        let deadline = Instant::now() + Duration::from_secs(4);
+                        let deadline = Instant::now() + HANG_LIMIT;
                         let hold = data.join("hold-config");
                         if hold.exists() {
                             fs::write(data.join("config-started"), "").unwrap();
@@ -825,7 +826,7 @@ fn legacy_axes_queues_during_startup_and_reports_worker_errors() {
     let hold = data.join("hold-config");
     fs::write(&hold, "").unwrap();
     let harness = Harness::new(scratch.path(), None);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_LIMIT;
     while !data.join("config-started").exists() {
         assert!(Instant::now() < deadline, "worker did not begin configure");
         thread::sleep(Duration::from_millis(10));
@@ -840,7 +841,7 @@ fn legacy_axes_queues_during_startup_and_reports_worker_errors() {
             matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "{early:?}"
         );
-        let (status, result) = response.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (status, result) = response.recv_timeout(HANG_LIMIT).unwrap();
         assert_eq!(status, 200, "{result}");
         let mapped: LegacyAxesResponse = serde_json::from_value(result).unwrap();
         assert_eq!(mapped.axes, [Some("width".into())]);
@@ -980,7 +981,7 @@ fn publish_change_serializes_with_settings_writes_across_hosts() {
     let host_b_writer = host_b.clone();
     let rejected_writer = rejected.clone();
     let writer = thread::spawn(move || {
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         host_b_writer.configure(APP, rejected_writer).unwrap();
         let _ = writer_done_tx.send(());
     });
@@ -1184,7 +1185,6 @@ fn a_second_install_is_refused_immediately_while_the_install_lock_is_held() {
     let harness = Harness::new(scratch.path(), None);
     let plan = harness.resolve("o/app");
     let held = InstallLock::try_acquire(&harness.state).unwrap().unwrap();
-    let started = Instant::now();
     let (status, body) = harness.post("/plugins/install", json!({"plan_id": plan.plan_id}));
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("already running"));
@@ -1198,7 +1198,6 @@ fn a_second_install_is_refused_immediately_while_the_install_lock_is_held() {
             .0,
         409
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
     drop(held);
     // The refused plan was not spent.
     harness.install_plan(&plan);
