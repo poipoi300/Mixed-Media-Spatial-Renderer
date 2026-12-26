@@ -5,8 +5,9 @@
 //!
 //! 1. Nobody, while a fullscreen modal is open or the pointer is elsewhere.
 //! 2. Whoever got the press still held, wherever the pointer went since, up
-//!    to and including the frame of its release. Looking around with the
-//!    right button leaves the pointer where that press has it.
+//!    to and including the frame of its release, or until what it is on is
+//!    hidden or gone. Looking around with the right button leaves the pointer
+//!    where that press has it.
 //! 3. The interface: a HUD panel, or an open context menu. A menu of the
 //!    Discover panel in the world is on that panel, so the panel's content
 //!    has the pointer for it, and the rest of the scene stays quiet.
@@ -35,14 +36,16 @@
 //! behind it, and its owner asks [`ScenePointer::on`] about it. Its
 //! [`Region::Handle`] moves it, when it is a
 //! [`Placeable`](crate::manual_spacing::Placeable) as well. Anything else
-//! offers itself from a system in [`ScenePointerSystems::Offer`].
+//! offers itself from a system in [`ScenePointerSystems::Offer`], which also
+//! tells whether what a press holds is still there
+//! ([`PointerOffers::keep_held`]).
 //!
 //! # When
 //!
-//! In `PreUpdate`, once the interface and this frame's input are settled, so
-//! every system of `Update` sees the same answer. The ray goes through the
-//! camera and every pose as they were last drawn, which is what the user
-//! points at.
+//! In `PreUpdate`, once the interface, this frame's input and the keys that
+//! open menus are settled, so every system of `Update` sees the same answer.
+//! The ray goes through the camera and every pose as they were last drawn,
+//! which is what the user points at.
 
 mod look;
 mod offers;
