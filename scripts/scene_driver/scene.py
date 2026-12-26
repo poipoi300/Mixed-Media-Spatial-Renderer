@@ -532,6 +532,7 @@ class Player:
     def settle(self, only_view: bool = False) -> None:
         """Waits until everything has loaded and nothing moves any more.
 
+        A paused video has settled once its picture is the one for its time.
         `only_view` leaves out what is still loading for later: pictures out
         of view, and sharper copies of those in view.
         """
@@ -543,14 +544,16 @@ class Player:
             sections = self.state.sections
             loading = sections["loading"]
             loaded = loading["missing"] == 0 if only_view else loading["quiet"]
-            ready = loading["placed"] and loaded and not sections["camera"]["flying"]
+            decoded = all(video["playing"] or video["current"] for video in sections["videos"].values())
+            ready = loading["placed"] and loaded and decoded and not sections["camera"]["flying"]
             view = [sections["camera"], sections["things"], sections["buttons"]]
             still = still + 1 if ready and view == last else 0
             last = view
             return still >= STILL_FRAMES
 
         if not self.state.until(settled):
-            raise StepFailed(f"the view never settled: {self.state.sections['loading']}")
+            late = {name: self.state.sections[name] for name in ("loading", "videos")}
+            raise StepFailed(f"the view never settled: {late}")
 
     def capture(self, name: str, count: int = 1) -> None:
         # The frame on screen may be one the viewer drew before its last

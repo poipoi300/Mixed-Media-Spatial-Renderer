@@ -106,7 +106,7 @@ something else is under the pointer. `force = true` skips that.
 | `fly = "w"` | `until` or `frames` | Holds the keys; `w+space` holds two |
 | `key = "ctrl+z"`, `type = "text"` | | Presses keys |
 | `wait = "..."` | `frames` | Waits until a condition holds |
-| `settle = true` | | Waits until everything loaded and nothing moves; `"view"` leaves out what still loads for later |
+| `settle = true` | | Waits until everything loaded, nothing moves and a paused video shows the frame for its time; `"view"` leaves out what still loads for later |
 | `remember = "before"` | | Keeps the state, for later conditions |
 | `capture = "name"` | `frames` | Takes a picture, or several consecutive frames |
 
@@ -169,6 +169,9 @@ Two options exist for the driver, and are off without it:
   it back, so a script acts on the viewer only through its window.
 - `--clock-step MILLISECONDS` moves the clock this far each frame, which waits
   for the graphics pipelines it needs, so what is in the log is also drawn.
+
+A video has `seconds`, `playing`, and `current` once its picture is the one for
+its `seconds`: after a jump that takes as long as decoding it does.
 
 At most 64 pictures are listed, the nearest ones in view; `loading.in_view`
 counts them all and `loading.missing` those without a texture. New kinds of

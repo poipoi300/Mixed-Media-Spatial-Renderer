@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -267,6 +268,40 @@ class SceneFileTests(unittest.TestCase):
 
 
 @needs_numpy
+@needs_numpy
+class SettleTests(unittest.TestCase):
+    """What a view waits for before it counts as settled."""
+
+    def _frames_until_settled(self, videos: list[dict[str, object]]) -> int:
+        state = mock.Mock(sections={
+            "loading": {"quiet": True, "placed": True, "missing": 0},
+            "camera": {"flying": False}, "things": [], "buttons": [],
+        })  # fmt: skip
+        asked = 0
+
+        def until(holds: Callable[[], bool]) -> bool:
+            nonlocal asked
+            for asked, video in enumerate(videos, 1):
+                state.sections["videos"] = {"clip.mp4": video}
+                if holds():
+                    return True
+            return False
+
+        state.until = until
+        scene.Player(None, None, state, None, Path()).settle()
+        return asked
+
+    def test_a_paused_video_that_still_shows_the_moment_before_a_jump_is_waited_for(self) -> None:
+        shown = {"seconds": 15.0, "playing": False, "current": True}
+        late = shown | {"current": False}
+        self.assertEqual(self._frames_until_settled([late] * 20 + [shown] * 20), 20 + scene.STILL_FRAMES)
+
+    def test_a_playing_video_is_not(self) -> None:
+        shown = {"seconds": 1.0, "playing": False, "current": True}
+        late = {"seconds": 1.0, "playing": True, "current": False}
+        self.assertEqual(self._frames_until_settled([late] * 40), self._frames_until_settled([shown] * 40))
+
+
 class CheckTests(unittest.TestCase):
     """Each check accepts a good picture and refuses the fault it is for."""
 
