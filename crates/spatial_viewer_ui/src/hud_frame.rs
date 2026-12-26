@@ -16,6 +16,14 @@ use crate::{PauseMenuState, UiInputCapture, ViewerUiPanel};
 
 pub(crate) const WHEEL_LINE_PIXELS: f32 = 28.0;
 
+/// How far `wheel` turned upward, in notches; trackpads report pixels.
+pub fn wheel_notches(wheel: &MouseWheel) -> f32 {
+    match wheel.unit {
+        MouseScrollUnit::Line => wheel.y,
+        MouseScrollUnit::Pixel => wheel.y / WHEEL_LINE_PIXELS,
+    }
+}
+
 /// The top-right pill column, kept above the axis gizmo.
 #[derive(Component)]
 pub struct HudRightColumn;

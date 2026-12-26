@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use bevy::ecs::schedule::ExecutorKind;
+use bevy::input::mouse::MouseScrollUnit;
 
 use super::*;
 use crate::base_atlas::BaseBillboardAtlas;
@@ -668,6 +669,26 @@ fn a_held_surface_gives_the_place_on_its_plane_past_its_edges() {
     // The look-drag has the cursor, so the place stays.
     crate::test_fixtures::start_looking(&mut view.app);
     assert_eq!(view.frame().on(card).unwrap().local, local);
+}
+
+#[test]
+fn a_trackpad_s_pixels_add_up_to_notches() {
+    let mut view = View::over(&[]);
+    for (unit, y, notches) in [
+        (MouseScrollUnit::Line, 2.0, 2.0),
+        (MouseScrollUnit::Pixel, 56.0, 2.0),
+        (MouseScrollUnit::Pixel, -7.0, -0.25),
+    ] {
+        view.app.world_mut().write_message(MouseWheel {
+            unit,
+            x: 0.0,
+            y,
+            window: Entity::PLACEHOLDER,
+        });
+        let pointer = view.frame();
+        assert_eq!(pointer.wheel(), notches, "{y} in {unit:?}");
+        assert_eq!(pointer.free_wheel(), [notches]);
+    }
 }
 
 /// Reads of the pointer that are for the resolver alone.

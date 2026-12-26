@@ -700,7 +700,8 @@ fn resolve_scene_pointer(
     let pointer = &mut *pointer;
     let travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
     pointer.wheel.clear();
-    pointer.wheel.extend(wheel.read().map(|wheel| wheel.y));
+    let notches = wheel.read().map(spatial_viewer_ui::wheel_notches);
+    pointer.wheel.extend(notches);
     let right_clicked = right_clicks.read().count() > 0;
     pointer.right_clicked = None;
     if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture.as_deref()) {

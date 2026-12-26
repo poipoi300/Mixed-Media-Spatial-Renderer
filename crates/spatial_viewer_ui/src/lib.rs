@@ -40,8 +40,8 @@ mod hud_frame;
 pub mod hud_style;
 pub use hud_frame::{
     fit_hud_right_column, hud_dock_rect, hud_gizmo_rect, hud_right_column_max_height,
-    hud_safe_frame, pause_menu_captures_input, HudRightColumn, HUD_GIZMO_MAX, HUD_INSET,
-    HUD_MAX_ASPECT,
+    hud_safe_frame, pause_menu_captures_input, wheel_notches, HudRightColumn, HUD_GIZMO_MAX,
+    HUD_INSET, HUD_MAX_ASPECT,
 };
 pub use hud_style::FontSettings;
 mod input_bindings;

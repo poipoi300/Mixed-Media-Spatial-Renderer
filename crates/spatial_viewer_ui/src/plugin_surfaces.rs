@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::ui::widget::NodeImageMode;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
@@ -2018,13 +2018,7 @@ pub fn handle_plugin_ui_interactions(
 ) {
     let has_right_click = right_clicks.read().count() > 0
         && !capture.as_deref().is_some_and(|cap| cap.context_menu_open);
-    let wheel_delta: f32 = wheel
-        .read()
-        .map(|ev| match ev.unit {
-            MouseScrollUnit::Line => ev.y,
-            MouseScrollUnit::Pixel => ev.y / 28.0,
-        })
-        .sum();
+    let wheel_delta: f32 = wheel.read().map(crate::wheel_notches).sum();
 
     if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
         if let Some(cap) = capture.as_deref_mut() {
@@ -4054,6 +4048,7 @@ fn format_slider_value(value: f32, unit: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::input::mouse::MouseScrollUnit;
     use spatial_theme::ThemeRegistry;
 
     fn test_app() -> App {
