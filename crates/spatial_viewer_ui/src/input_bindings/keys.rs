@@ -107,6 +107,28 @@ pub(super) const BINDABLE_KEYS: &[(KeyCode, &str)] = &[
     (KeyCode::AltRight, "Right Alt"),
 ];
 
+/// What a text box does with a key pressed without a modifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextUse {
+    /// Types a character, unless a modifier makes it a command.
+    Types,
+    /// Moves the caret, deletes, ends the edit, or changes what others type.
+    Edits,
+    None,
+}
+
+pub(super) fn text_use(key: KeyCode) -> TextUse {
+    use KeyCode::*;
+    match key {
+        F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | Insert | PageUp
+        | PageDown => TextUse::None,
+        ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End | Backspace | Delete | Tab
+        | Enter | NumpadEnter | Escape | CapsLock | ShiftLeft | ShiftRight | ControlLeft
+        | ControlRight | AltLeft | AltRight => TextUse::Edits,
+        _ => TextUse::Types,
+    }
+}
+
 /// The key that ends a capture without binding anything.
 pub(super) const CANCEL_KEY: KeyCode = KeyCode::Escape;
 /// The key that empties the slot being captured.

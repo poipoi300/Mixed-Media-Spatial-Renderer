@@ -29,6 +29,7 @@ use bevy::input::ButtonState;
 use bevy::prelude::*;
 
 use crate::{ControlPanelState, MenuFocus, TextEntry};
+use keys::TextUse;
 
 /// How many bindings each action can have.
 pub const SLOT_COUNT: usize = 2;
@@ -884,7 +885,7 @@ actions! {
 
 impl Action {
     /// The keys that open and close a panel. They answer while text is typed
-    /// too, as long as they are chords that type nothing.
+    /// too, as long as the press types nothing.
     pub(crate) const PANEL_KEYS: [Self; 5] = [
         Self::ToggleSearch,
         Self::ToggleDiscover,
@@ -1940,12 +1941,20 @@ impl InputReading<'_> {
         };
         let keys_stand_down = self.focus.typing && !reads_anyway;
         let held = Modifiers::held(self.keys);
-        // Ctrl with a key types nothing, but Ctrl+Alt is AltGr, which does.
+        // A panel key may be pressed while typing, if the press types nothing.
         let types_nothing = |chord: Chord| {
+            let Input::Key(key) = chord.input else {
+                return false;
+            };
             self.focus.text_typing
                 && Action::PANEL_KEYS.contains(&action)
-                && chord.modifiers.contains(Modifier::Ctrl)
-                && (chord.modifiers.contains(Modifier::Alt) || !held.contains(Modifier::Alt))
+                && match keys::text_use(key) {
+                    TextUse::None => true,
+                    TextUse::Edits => false,
+                    TextUse::Types => {
+                        TextModifierState::default().blocks_character_input(Some(self.keys))
+                    }
+                }
         };
         let is_taken = |chord: Chord| {
             let is_menu_key = self.focus.menu_control
@@ -2574,6 +2583,52 @@ mod tests {
             bindings.toggled().collect::<Vec<_>>(),
             vec![Action::MoveFaster]
         );
+    }
+
+    /// Rebound, a panel key still closes the box it opened, unless the press
+    /// belongs to the text: AltGr is Ctrl+Alt on some keyboards.
+    #[test]
+    fn a_rebound_panel_key_answers_while_typing_only_if_it_types_nothing() {
+        use KeyCode::{AltLeft, AltRight, ControlLeft};
+        let ctrl_alt = Modifiers::CTRL.with(Modifier::Alt);
+        let alt = Modifiers::NONE.with(Modifier::Alt);
+        let cases: [(Modifiers, KeyCode, &[KeyCode], bool); 8] = [
+            (Modifiers::NONE, KeyCode::F8, &[], true),
+            (Modifiers::NONE, KeyCode::PageUp, &[], true),
+            (Modifiers::NONE, KeyCode::KeyJ, &[], false),
+            (Modifiers::NONE, KeyCode::Home, &[], false),
+            (alt, KeyCode::KeyJ, &[AltLeft], true),
+            (alt, KeyCode::KeyJ, &[AltRight], false),
+            (ctrl_alt, KeyCode::KeyJ, &[ControlLeft, AltRight], false),
+            (ctrl_alt, KeyCode::F8, &[ControlLeft, AltRight], true),
+        ];
+        for (modifiers, key, held, expected) in cases {
+            let chord = with(modifiers, key);
+            let mut bindings = ControlBindings::default();
+            bindings
+                .set_slot(Action::ToggleSearch, 0, Some(chord))
+                .unwrap();
+            let mut pressed = ButtonInput::default();
+            held.iter().for_each(|&modifier| pressed.press(modifier));
+            pressed.press(key);
+            for typing in [true, false] {
+                let focus = TypingFocus {
+                    typing,
+                    text_typing: typing,
+                    ..default()
+                };
+                let answers = InputReading {
+                    bindings: &bindings,
+                    keys: &pressed,
+                    mouse: &ButtonInput::default(),
+                    focus: &focus,
+                    taps: &InputTaps::default(),
+                    modal_open: false,
+                }
+                .action(Action::ToggleSearch, Phase::JustPressed);
+                assert_eq!(answers, expected || !typing, "{} {held:?}", chord.name());
+            }
+        }
     }
 
     /// Ctrl with the right button would take the press from the camera look.
