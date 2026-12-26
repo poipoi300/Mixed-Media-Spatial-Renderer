@@ -1181,9 +1181,9 @@ pub(crate) fn handle_plugin_3d_interactions(
             ));
             state.active_drag = Some(drag);
         }
-        return;
     }
 
+    // Never both in one frame.
     let clicked = [
         (pointer.pressed(), PointerButton::Primary),
         (pointer.right_clicked(), PointerButton::Secondary),
@@ -1986,7 +1986,34 @@ mod tests {
             app.update();
             assert!(reported(&app), "a dragged primitive has the pointer");
         }
-        let state = app.world().resource::<PluginScene3dState>();
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
         assert!(state.active_drag.is_some());
+
+        // A right-click meanwhile is told as well, and the drag goes on.
+        state.drain_events();
+        let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Look);
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
+            app.update();
+        }
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+        assert!(state.active_drag.is_some());
+        let events = state.drain_events();
+        let clicks = events.iter().filter(|(_, event)| {
+            matches!(
+                event,
+                PluginEvent::ScenePrimClick {
+                    prim_id: 7,
+                    button: PointerButton::Secondary,
+                    ..
+                }
+            )
+        });
+        assert_eq!(clicks.count(), 1);
     }
 }
