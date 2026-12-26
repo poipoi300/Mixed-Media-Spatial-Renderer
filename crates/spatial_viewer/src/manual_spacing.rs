@@ -967,9 +967,6 @@ pub fn handle_selection_and_drag(
     let selection = &mut *selection;
 
     if let Some(owner) = pointer.pressed() {
-        let Ok((_, _, camera_transform)) = queries.camera.single() else {
-            return;
-        };
         let extend = input.pressed(Action::AddToSelection);
         let hit = match owner {
             PointerOwner::Nobody | PointerOwner::Interface => return,
@@ -1051,7 +1048,7 @@ pub fn handle_selection_and_drag(
             dragging: false,
             anchor_ray: view_ray,
             last_ray: view_ray,
-            last_view: *camera_transform,
+            last_view: *pointer.view(),
         }));
         return;
     }

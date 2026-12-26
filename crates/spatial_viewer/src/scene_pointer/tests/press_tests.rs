@@ -942,6 +942,53 @@ fn the_first_pixels_of_a_right_drag_go_to_what_is_held_or_to_the_view() {
     }
 }
 
+/// Turns the view as the user looks around, in `Update` as the viewer does.
+fn turn_by_look(
+    look: Res<RightDragCursorState>,
+    mut cameras: Query<&mut Transform, With<FlyCamera>>,
+) {
+    for mut camera in &mut cameras {
+        camera.rotate_y(-0.002 * look.look_delta().x);
+    }
+}
+
+#[test]
+fn what_is_grabbed_while_looking_around_stays_where_it_was_grabbed() {
+    let mut view = view_with_draggers();
+    view.app
+        .add_systems(Update, turn_by_look.before(handle_selection_and_drag))
+        .add_plugins(TransformPlugin);
+    let mut live = Live::of(view);
+    let (select, look) = (live.input(Action::Select), live.input(Action::Look));
+    live.turn(look, true);
+    live.move_to(ASIDE + Vec2::X * 10.0);
+    live.frames(|_| {});
+    // Under the crosshair, and grabbed while the view turns.
+    let pose = |live: &mut Live| {
+        let world = live.view.app.world_mut();
+        let mut cameras = world.query_filtered::<&Transform, With<FlyCamera>>();
+        *cameras.single(world).unwrap()
+    };
+    let at = pose(&mut live).transform_point(Vec3::NEG_Z * NEAR);
+    spawn_placeable(&mut live.view, at);
+    live.frames(|_| {});
+    live.send(MouseMotion {
+        delta: Vec2::X * 60.0,
+    });
+    live.turn(select, true);
+    live.send(MouseMotion {
+        delta: Vec2::X * 60.0,
+    });
+    live.frames(|_| {});
+    for _ in 0..3 {
+        live.frames(|_| {});
+        let seen = pose(&mut live).compute_affine().inverse();
+        let place = item_at(&mut live.view);
+        let place = seen.transform_point3(place).normalize();
+        assert!(place.abs_diff_eq(Vec3::NEG_Z, 1e-3), "it is at {place}");
+    }
+}
+
 #[test]
 fn a_drag_ends_and_settles_also_when_something_else_takes_the_pointer() {
     let ways_out: [fn(&mut View); 2] = [

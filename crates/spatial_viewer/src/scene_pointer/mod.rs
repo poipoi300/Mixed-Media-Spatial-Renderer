@@ -406,6 +406,12 @@ impl ScenePointer {
         Some((camera.translation, camera.rotation * self.view_ray()?))
     }
 
+    /// The camera's pose the ray goes through the scene from: as last drawn,
+    /// before anything turned it this frame.
+    pub(crate) fn view(&self) -> &Transform {
+        &self.view
+    }
+
     pub(crate) fn owner(&self) -> &PointerOwner {
         &self.owner
     }
