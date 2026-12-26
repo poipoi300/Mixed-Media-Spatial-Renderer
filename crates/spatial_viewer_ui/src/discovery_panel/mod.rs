@@ -173,6 +173,7 @@ impl Plugin for DiscoverPanelPlugin {
                     )
                         .chain(),
                     (
+                        pools::place_right_column,
                         pools::sync_layout_a,
                         pools::sync_layout_b,
                         pools::sync_pool_rows,

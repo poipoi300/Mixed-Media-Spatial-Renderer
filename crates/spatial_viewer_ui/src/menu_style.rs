@@ -535,7 +535,7 @@ struct MenuScrollContent;
 
 /// Shows which part of a menu body is in view, while it scrolls.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuScrollBar {
+pub(crate) enum MenuScrollBar {
     Track,
     Thumb,
 }

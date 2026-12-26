@@ -49,6 +49,13 @@ const POOLS_EMPTY_HINT: &str =
 #[derive(Component)]
 pub struct PoolsWorkspaceRoot;
 
+/// What the scrolling bodies of the left and the right column hold.
+#[derive(Component)]
+pub(crate) struct PoolsColumns {
+    left: Entity,
+    right: Entity,
+}
+
 #[derive(Component)]
 pub struct PoolsLeftCol;
 
@@ -242,6 +249,8 @@ pub struct PoolsFooterPrimaryLabel;
 // ---------------------------------------------------------------------------
 
 pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
+    let mut left_content = Entity::PLACEHOLDER;
+    let mut right_content = Entity::PLACEHOLDER;
     body.spawn((
         Node {
             display: Display::None,
@@ -250,15 +259,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             min_width: Val::Px(0.0),
             min_height: Val::Px(0.0),
             column_gap: Val::Px(12.0),
-            row_gap: Val::Px(10.0),
             flex_direction: FlexDirection::Row,
             ..default()
         },
-        ScrollPosition::default(),
         PoolsWorkspaceRoot,
     ))
     .with_children(|ws| {
-        // Left column: Crawl pools tray (flex 1.25 regular; top in compact).
+        // Left column: Crawl pools tray (flex 1.25 regular; the only column in compact).
         ws.spawn((
             Node {
                 flex_grow: 1.25,
@@ -273,11 +280,12 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         ))
         .with_children(|left| {
             spawn_menu_body(left, MenuScrollBody::Discover, |scroll| {
+                left_content = scroll.target_entity();
                 spawn_pools_tray(scroll);
             });
         });
 
-        // Right column: Search for + Run tray (flex 1, max 560 px regular; below in compact).
+        // Right column: Search for + Run tray (flex 1, max 560 px regular; hidden in compact).
         ws.spawn((
             Node {
                 flex_grow: 1.0,
@@ -293,10 +301,15 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         ))
         .with_children(|right| {
             spawn_menu_body(right, MenuScrollBody::Discover, |scroll| {
+                right_content = scroll.target_entity();
                 spawn_search_tray(scroll);
                 spawn_run_tray(scroll);
             });
         });
+    })
+    .insert(PoolsColumns {
+        left: left_content,
+        right: right_content,
     });
 }
 
@@ -1368,13 +1381,36 @@ pub fn request_start_search(panel: &mut Panel) {
 // Sync / Display
 // ---------------------------------------------------------------------------
 
+/// A narrow window has one column: Search and Run go below the pools, so
+/// that one bar scrolls all of it (§3.2).
+pub(crate) fn place_right_column(
+    mut commands: Commands,
+    panel: Res<Panel>,
+    columns: Query<&PoolsColumns>,
+    search: Query<(Entity, &ChildOf), With<SearchTrayRoot>>,
+    run: Query<Entity, With<RunTrayRoot>>,
+) {
+    let (Ok(columns), Ok((search, column)), Ok(run)) =
+        (columns.single(), search.single(), run.single())
+    else {
+        return;
+    };
+    let wanted = if panel.compact {
+        columns.left
+    } else {
+        columns.right
+    };
+    if column.parent() != wanted {
+        commands.entity(wanted).add_children(&[search, run]);
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_layout_a(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     mut layout_a: ParamSet<(
         Query<&mut Node, With<PoolsWorkspaceRoot>>,
-        Query<&mut Node, With<PoolsLeftCol>>,
         Query<&mut Node, With<PoolsRightCol>>,
         Query<&mut Node, With<PoolsTrayRoot>>,
         Query<&mut Node, With<RunTrayRoot>>,
@@ -1399,69 +1435,23 @@ pub(crate) fn sync_layout_a(
     *was_shown = true;
     for mut node in &mut layout_a.p0() {
         set!(node.display = Display::Flex);
-        let dir = if panel.compact {
-            FlexDirection::Column
-        } else {
-            FlexDirection::Row
-        };
-        set!(node.flex_direction = dir);
-        let overflow = if panel.compact {
-            Overflow::scroll_y()
-        } else {
-            Overflow::DEFAULT
-        };
-        set!(node.overflow = overflow);
     }
 
     let compact = panel.compact;
-    // Regular: 2 columns side-by-side filling body height. Compact: Pools above Search & Run (§3.2).
     for mut node in &mut layout_a.p1() {
-        if compact {
-            set!(node.flex_grow = 0.0);
-            set!(node.flex_shrink = 0.0);
-            set!(node.flex_basis = Val::Auto);
-            set!(node.height = Val::Auto);
-            set!(node.min_height = Val::Auto);
-            set!(node.width = Val::Percent(100.0));
-        } else {
-            set!(node.flex_grow = 1.25);
-            set!(node.flex_shrink = 1.0);
-            set!(node.flex_basis = Val::Px(0.0));
-            set!(node.height = Val::Percent(100.0));
-            set!(node.min_height = Val::Px(0.0));
-            set!(node.width = Val::Auto);
-        }
+        set!(node.display = display_if(!compact));
     }
     for mut node in &mut layout_a.p2() {
-        if compact {
-            set!(node.flex_grow = 0.0);
-            set!(node.flex_shrink = 0.0);
-            set!(node.flex_basis = Val::Auto);
-            set!(node.max_width = Val::Percent(100.0));
-            set!(node.height = Val::Auto);
-            set!(node.min_height = Val::Auto);
-            set!(node.width = Val::Percent(100.0));
-        } else {
-            set!(node.flex_grow = 1.0);
-            set!(node.flex_shrink = 1.0);
-            set!(node.flex_basis = Val::Px(0.0));
-            set!(node.max_width = Val::Px(560.0));
-            set!(node.height = Val::Percent(100.0));
-            set!(node.min_height = Val::Px(0.0));
-            set!(node.width = Val::Auto);
-        }
+        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
+        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
     for mut node in &mut layout_a.p3() {
         set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
         set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
-    for mut node in &mut layout_a.p4() {
-        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
-        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
-    }
 
     let total_pools = panel.pools.pools.len();
-    for mut node in &mut layout_a.p5() {
+    for mut node in &mut layout_a.p4() {
         // Hidden at 0 pools (drawer open by itself, nothing to close to, §7.1).
         set!(node.display = display_if(total_pools > 0));
     }

@@ -1367,12 +1367,14 @@ mod discover_layout_tests {
     };
 
     use crate::choice_control::{DiscoverComboState, MenuCombobox};
+    use crate::control_panel::PanelFill;
     use crate::discovery_panel::math::{safe_rect, CameraSnapshot, POLE_ANCHOR_RADIUS};
     use crate::discovery_panel::pools::{
         PoolsAddDrawer, PoolsAddToggleButton, PoolsFooterAgainButton, PoolsFooterPrimaryButton,
-        PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterSummary, PoolsRightCol,
+        PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterRankToggle, PoolsFooterSummary,
         PoolsSharedFilterKind, PoolsSharedFilterSlider, PoolsSharedFilterValue,
-        PoolsSharedFiltersTrack, PoolsTrayRoot,
+        PoolsSharedFiltersTrack, PoolsTrayRoot, RunMessageText, RunMeter, RunTrayRoot,
+        SearchTrayRoot,
     };
     use crate::discovery_panel::preview::{
         PreviewCompactScoreRow, PreviewOpenAppButton, PreviewOverlayRoot, PreviewRail,
@@ -1393,8 +1395,9 @@ mod discover_layout_tests {
         DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize,
         SceneSeedSelection, TargetPhase,
     };
-    use crate::hud_style::{HudInteraction, HudKey};
+    use crate::hud_style::{DotMatrix, HudInteraction, HudKey, HudToggle};
     use crate::input_bindings::{ControlBindings, ControlInputState};
+    use crate::menu_style::{MenuInk, MenuScrollBar, MenuScrollBody, MenuText};
     use crate::{
         update_pause_panels, update_start_panels, update_start_text, ControlPanelState,
         SourcesForm, TextEntry,
@@ -2027,6 +2030,77 @@ mod discover_layout_tests {
         }
     }
 
+    /// The page's scrolling body around `entity`, and whether its bar shows.
+    fn scrolling_body(world: &mut World, entity: Entity) -> (Entity, bool) {
+        let mut parents = world.query::<&ChildOf>();
+        let body = parents
+            .query(world)
+            .iter_ancestors(entity)
+            .find(|node| world.get::<MenuScrollBody>(*node).is_some())
+            .expect("inside a scrolling body");
+        let frame = world.get::<ChildOf>(body).unwrap().parent();
+        let shows_bar = world.get::<Children>(frame).unwrap().iter().any(|part| {
+            world.get::<MenuScrollBar>(part).is_some()
+                && world.get::<Node>(part).unwrap().display == Display::Flex
+        });
+        (body, shows_bar)
+    }
+
+    #[test]
+    fn discover_pools_scrolls_as_one_under_a_bar_when_narrow() {
+        let mut app = discover_app(UVec2::new(960, 600), 1.0);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = (0..8)
+                .map(|index| sample_pool(&format!("p{index}"), false, true, false))
+                .collect();
+        }
+        settle(&mut app);
+        // Nothing here works out what is visible, and hidden bodies are left
+        // as they are.
+        let world = app.world_mut();
+        for mut visibility in world.query::<&mut InheritedVisibility>().iter_mut(world) {
+            *visibility = InheritedVisibility::VISIBLE;
+        }
+        settle(&mut app);
+        let world = app.world_mut();
+        let trays = [
+            world
+                .query_filtered::<Entity, With<PoolsTrayRoot>>()
+                .single(world)
+                .unwrap(),
+            world
+                .query_filtered::<Entity, With<SearchTrayRoot>>()
+                .single(world)
+                .unwrap(),
+            world
+                .query_filtered::<Entity, With<RunTrayRoot>>()
+                .single(world)
+                .unwrap(),
+        ];
+        let [pools, search, run] = trays.map(|tray| scrolling_body(world, tray));
+        assert_eq!((pools, search), (search, run), "one body holds all");
+        assert!(pools.1, "it is cut short, and its bar says so");
+
+        // In a wide window Search and Run have a column of their own again.
+        world.resource_mut::<Panel>().compact = false;
+        let mut windows = world.query::<&mut Window>();
+        windows
+            .single_mut(world)
+            .unwrap()
+            .resolution
+            .set(1600.0, 1000.0);
+        settle(&mut app);
+        let world = app.world_mut();
+        let [pools, search, run] = trays.map(|tray| scrolling_body(world, tray).0);
+        assert_eq!(search, run);
+        assert_ne!(pools, search);
+    }
     #[test]
     fn discover_pools_zero_drawer_compact_order_mid_run_review_and_zero_end() {
         let mut app = discover_app(UVec2::new(960, 540), 1.0);
@@ -2066,7 +2140,7 @@ mod discover_layout_tests {
                 .single(world)
                 .unwrap();
             let right_e = world
-                .query_filtered::<Entity, With<PoolsRightCol>>()
+                .query_filtered::<Entity, With<SearchTrayRoot>>()
                 .single(world)
                 .unwrap();
             let pr = logical_rect(world, pools_e);
