@@ -21,19 +21,28 @@ use spatial_test_support::{recv_within, wait_until_or_report, HANG_LIMIT};
 
 const TOKEN: &str = "fixture-host-token";
 
-struct Harness(HostHarness);
+struct Harness {
+    inner: HostHarness,
+    #[cfg(unix)]
+    host: Arc<Host>,
+}
 
 impl Harness {
     fn new(state: &Path, plugins: Option<&Path>) -> Self {
         let host = Arc::new(Host::new(TOKEN.into(), state, plugins, &[]).unwrap());
-        Self(HostHarness::serve_arc(
+        let inner = HostHarness::serve_arc(
             TOKEN,
-            host,
+            Arc::clone(&host),
             Host::shutdown,
             |host, request, address| {
                 let _ = host.handle(request, address);
             },
-        ))
+        );
+        Self {
+            inner,
+            #[cfg(unix)]
+            host,
+        }
     }
 }
 
@@ -41,7 +50,7 @@ impl Deref for Harness {
     type Target = HostHarness;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -3328,18 +3337,19 @@ mod discovery {
             if ctx.plugin_id().ends_with("broken-gallery") {
                 anyhow::bail!("Schema unavailable")
             }
-            spatial_plugin_url_catalog::crawler::Crawler::default().schema(ctx, cancel)
+            spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture().schema(ctx, cancel)
         }
         fn validate(
             &self,
-            _: &PluginContext,
-            _: &CancelToken,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
             p: CrawlerValidateParams,
         ) -> anyhow::Result<CrawlerValidateResult> {
             if p.config.contains_key("crash") {
                 std::process::exit(1)
             }
-            let mut result = spatial_plugin_url_catalog::crawler::validate(p.config);
+            let mut result = spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .validate(ctx, cancel, p)?;
             result
                 .normalized
                 .insert("opaque".into(), ControlValue::Text("provider-owned".into()));
@@ -3347,7 +3357,7 @@ mod discovery {
         }
         fn enumerate(
             &self,
-            _: &PluginContext,
+            ctx: &PluginContext,
             cancel: &CancelToken,
             p: CrawlerEnumerateParams,
         ) -> anyhow::Result<CrawlerEnumerateResult> {
@@ -3377,7 +3387,20 @@ mod discovery {
                 page.usage.candidates = 0;
                 return Ok(page);
             }
-            spatial_plugin_url_catalog::crawler::enumerate(p, cancel)
+            if !p.preview_only {
+                anyhow::ensure!(
+                    p.pool
+                        .config
+                        .get("crawler")
+                        .map(ControlValue::as_text)
+                        .as_deref()
+                        == Some("html"),
+                    "host test fixtures must choose crawler = \"html\" explicitly, got {:?}",
+                    p.pool.config.get("crawler")
+                );
+            }
+            spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .enumerate(ctx, cancel, p)
         }
         fn fetch(
             &self,
@@ -3388,7 +3411,8 @@ mod discovery {
             assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
             anyhow::ensure!(!p.pool.config.contains_key("broken_fetch"), "No usage here");
             let wait = p.pool.config.contains_key("wait_after_keep");
-            let reply = spatial_plugin_url_catalog::crawler::fetch(ctx.data_dir(), p, cancel)?;
+            let reply = spatial_plugin_url_catalog::crawler::Crawler::for_loopback_fixture()
+                .fetch(ctx, cancel, p)?;
             if wait {
                 fs::write(ctx.data_dir().join("kept"), b"kept")?;
                 while !cancel.is_cancelled() {
@@ -3719,13 +3743,25 @@ mod discovery {
             p: TargetScore,
         ) -> anyhow::Result<Vec<CandidateScore>> {
             if p.target_revision == 21 {
-                fs::write(ctx.data_dir().join("score-occupied"), b"")?;
+                let dir = ctx.data_dir();
+                fs::write(dir.join("score-occupied"), b"")?;
                 let deadline = Instant::now() + JOB_BOUND;
-                while !ctx.data_dir().join("release-score").exists() && Instant::now() < deadline {
-                    cancel.check()?;
+                let outcome = loop {
+                    if dir.join("release-score").exists() {
+                        break "released";
+                    }
+                    if cancel.check().is_err() {
+                        break "cancelled";
+                    }
+                    if Instant::now() >= deadline {
+                        break "timeout";
+                    }
                     thread::sleep(Duration::from_millis(10));
-                }
-                anyhow::bail!("score probe ended");
+                };
+                let tmp = dir.join("score-outcome.tmp");
+                fs::write(&tmp, outcome)?;
+                let _ = fs::rename(&tmp, dir.join("score-outcome"));
+                anyhow::bail!("score probe ended: {outcome}");
             }
             let lock = self.0.lock().unwrap();
             let recipe = lock.get(&p.target_revision).expect("lease or replay");
@@ -4145,6 +4181,7 @@ label = "Map""#,
                 entry_id: "test".into(),
                 config: ControlValues::from([
                     ("url".into(), ControlValue::Text(url)),
+                    ("crawler".into(), ControlValue::Text("html".into())),
                     ("min_short_side".into(), ControlValue::Number(8.)),
                     ("min_megapixels".into(), ControlValue::Number(0.)),
                 ]),
@@ -5314,28 +5351,47 @@ label = "Map""#,
                 })
             })
         };
-        thread::sleep(Duration::from_millis(40));
+        // Wait until the second Start is actually blocked waiting on the
+        // target state lock held by scoring (no fixed sleep).
+        spatial_test_support::wait_until("second Start blocked on target lease", || {
+            h.host.discovery_lease_waiters() > 0
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = {
             let api = api.clone();
             let id = id.clone();
+            let task_id = task.task_id.clone();
             thread::spawn(move || {
                 tx.send(api.control_task(&TaskControlRequest {
                     session_id: id,
-                    task_id: task.task_id,
+                    task_id,
                     action: TaskControlAction::Cancel,
                 }))
                 .unwrap();
             })
         };
-        let before_release = rx.recv_timeout(HANG_LIMIT);
+        let before_release = recv_within(&rx, "cancel during blocked ranked start");
+        let done = job(api, &id, &task.task_id);
         fs::write(score.with_file_name("release-score"), b"").unwrap();
         let _ = second.join().unwrap();
         cancel.join().unwrap();
         let _ = api.cancel_catalog(&id);
         assert!(
-            matches!(before_release, Ok(Ok(()))),
+            before_release.is_ok(),
             "cancel waited for the score while a second Start awaited the target lease: {before_release:?}"
+        );
+        assert_eq!(
+            h.host.discovery_score_rpc_timeouts(),
+            0,
+            "cancel only ran after the scoring RPC timed out"
+        );
+        assert!(
+            done.cancelled,
+            "discovery job was not cancelled before scoring ended: {done:?}"
+        );
+        assert_eq!(
+            done.skipped, 0,
+            "scoring ended before cancellation took effect: {done:?}"
         );
     }
     #[test]
@@ -5411,13 +5467,29 @@ label = "Map""#,
                 .unwrap();
             })
         };
-        let before_release = rx.recv_timeout(HANG_LIMIT);
+        let before_release = recv_within(&rx, "empty-fit_id cancel");
+        let score_outcome = score.with_file_name("score-outcome");
+        let scores_finished_before_release = h.host.discovery_scores_finished();
+        let outcome_before_release = fs::read_to_string(&score_outcome).ok();
         fs::write(score.with_file_name("release-score"), b"").unwrap();
         cancel_fit.join().unwrap();
+        let final_outcome = spatial_test_support::wait_for("score probe outcome", || {
+            fs::read_to_string(&score_outcome).ok()
+        });
         let _ = api.cancel_catalog(&id);
-        let reply = before_release
-            .expect("empty-fit_id cancel waited for the scoring lock")
-            .expect("empty-fit_id cancel failed");
+        let reply = before_release.expect("empty-fit_id cancel failed");
+        assert_eq!(
+            scores_finished_before_release, 0,
+            "empty-fit_id cancel waited until the scoring call finished"
+        );
+        assert!(
+            outcome_before_release.is_none(),
+            "empty-fit_id cancel waited until scoring exited ({outcome_before_release:?})"
+        );
+        assert_eq!(
+            final_outcome, "released",
+            "scoring call did not remain active until explicit release: {final_outcome}"
+        );
         assert_eq!(reply.target_id, target_id);
         assert!(reply.fit.is_none());
     }
@@ -5495,7 +5567,13 @@ label = "Map""#,
     }
     /// Opens a catalog whose only source can be crawled.
     fn crawlable_catalog(scratch: &Path, api: &SpatialApiClient, url: &str) -> String {
-        let mut source = pool(url.into()).entry;
+        crawlable_catalog_source(scratch, api, pool(url.into()).entry)
+    }
+    fn crawlable_catalog_source(
+        scratch: &Path,
+        api: &SpatialApiClient,
+        mut source: SourceEntry,
+    ) -> String {
         source.entry_id = "source".into();
         let (tx, sessions) = std::sync::mpsc::channel();
         let request = projection()
@@ -5542,13 +5620,16 @@ label = "Map""#,
         let (scratch, h, id, rx) = fixture();
         let api = &h.api;
         let url = "https://gallery.example/night/{query}";
+        // Non-crawling summary test: omit `crawler` to exercise the default `"all"` label.
+        let mut default_pool = pool(url.into());
+        default_pool.entry.config.remove("crawler");
         let saved = api
             .discovery_pools(&SavePools {
                 filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: Some(vec![pool(url.into())]),
+                pools: Some(vec![default_pool.clone()]),
             })
             .unwrap();
         let row = &saved.pools[0];
@@ -5557,7 +5638,7 @@ label = "Map""#,
         assert_eq!(row.summary, "follows \"next page\" links · all");
         assert!(row.uses_query && row.provider_available);
         // The same source in a catalog is described the same way.
-        let catalog = crawlable_catalog(scratch.path(), api, url);
+        let catalog = crawlable_catalog_source(scratch.path(), api, default_pool.entry);
         let rows = api.discovery_state(&catalog).unwrap().pools;
         assert_eq!(rows.len(), 2, "{rows:?}");
         let derived = &rows[1];

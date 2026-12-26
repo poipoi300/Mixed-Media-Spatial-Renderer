@@ -23,7 +23,7 @@ use std::{
 mod pages;
 pub(crate) mod transport;
 use pages::{Cursor, Page, KEPT_PAGES};
-use transport::{abandonable, check_url, deadline, download, download_until, resolve, PARSERS};
+use transport::{abandonable, Transport, PARSERS};
 #[cfg(any(target_os = "linux", test))]
 use transport::{ByteBudget, GuardedProxy};
 
@@ -43,8 +43,6 @@ pub struct CrawlerTools {
     pub yt_dlp_path: PathBuf,
     pub custom_crawler_command: Option<String>,
     #[cfg(test)]
-    pub allow_loopback_external: bool,
-    #[cfg(test)]
     pub allow_unsandboxed_in_tests: bool,
 }
 
@@ -54,8 +52,6 @@ impl Default for CrawlerTools {
             gallery_dl_path: PathBuf::from("gallery-dl"),
             yt_dlp_path: PathBuf::from("yt-dlp"),
             custom_crawler_command: None,
-            #[cfg(test)]
-            allow_loopback_external: false,
             #[cfg(test)]
             allow_unsandboxed_in_tests: false,
         }
@@ -69,8 +65,6 @@ impl CrawlerTools {
             yt_dlp_path: settings.yt_dlp_path.clone(),
             custom_crawler_command: settings.custom_crawler_command.clone(),
             #[cfg(test)]
-            allow_loopback_external: false,
-            #[cfg(test)]
             allow_unsandboxed_in_tests: false,
         }
     }
@@ -78,15 +72,40 @@ impl CrawlerTools {
 
 /// Crawler handler that optionally reads executable paths and the approved custom
 /// crawler command from live URL Catalog plugin settings.
-#[derive(Default)]
 pub struct Crawler {
     plugin: Option<crate::UrlCatalogPlugin>,
+    transport: Transport,
+    allow_external: bool,
+}
+
+impl Default for Crawler {
+    fn default() -> Self {
+        Self {
+            plugin: None,
+            transport: Transport::PUBLIC,
+            allow_external: true,
+        }
+    }
 }
 
 impl Crawler {
     pub fn with_plugin(plugin: crate::UrlCatalogPlugin) -> Self {
         Self {
             plugin: Some(plugin),
+            transport: Transport::PUBLIC,
+            allow_external: true,
+        }
+    }
+
+    /// Constructs a crawler for in-process integration fixtures that permits
+    /// IPv4 loopback (`127.0.0.1`) and never launches external extractor
+    /// programs. Never used by the plugin's normal entry points.
+    #[doc(hidden)]
+    pub fn for_loopback_fixture() -> Self {
+        Self {
+            plugin: None,
+            transport: Transport::loopback_for_tests(),
+            allow_external: false,
         }
     }
 
@@ -150,7 +169,7 @@ fn schema(id: &str, alias: &str) -> SourceSchema {
     schema.numeric_presets.clear();
     schema
 }
-fn check_raw(raw: &str) -> Result<()> {
+fn check_raw(raw: &str, transport: Transport) -> Result<()> {
     let (_, rest) = raw.split_once("://").context("Expected HTTP(S) URL")?;
     ensure!(
         !rest
@@ -161,7 +180,7 @@ fn check_raw(raw: &str) -> Result<()> {
             && !raw.contains('\\'),
         "User information is forbidden"
     );
-    check_url(&Url::parse(raw)?)
+    transport.check_url(&Url::parse(raw)?)
 }
 fn num(config: &ControlValues, key: &str, default: f64) -> Result<f64> {
     let Some(v) = config.get(key) else {
@@ -192,7 +211,7 @@ fn page_numbers(config: &ControlValues, template: &str) -> Result<Vec<u32>> {
         .take(if is_numbered(template) { 30 } else { 1 })
         .collect())
 }
-fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
+fn expand(config: &ControlValues, query: &str, transport: Transport) -> Result<Vec<String>> {
     let template = url_template(config)?;
     ensure!(
         template.len() <= 8192 && query.len() <= 2048,
@@ -225,7 +244,7 @@ fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
         "Dot segments are not allowed in a path"
     );
     let base = Url::parse(&template.replace("{query}", "term").replace('*', "1"))?;
-    check_url(&base)?;
+    transport.check_url(&base)?;
     let mut encoded = String::new();
     for b in query.trim().bytes() {
         if b.is_ascii_alphanumeric() || b"-_~".contains(&b) {
@@ -241,7 +260,7 @@ fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
         .map(|n| {
             let url = template.replace('*', &n.to_string());
             let expanded = Url::parse(&url)?;
-            check_url(&expanded)?;
+            transport.check_url(&expanded)?;
             ensure!(
                 expanded.scheme() == base.scheme()
                     && expanded.host() == base.host()
@@ -377,9 +396,13 @@ fn summarize(config: &ControlValues, tools: &CrawlerTools) -> Result<String> {
 pub fn validate(config: ControlValues) -> CrawlerValidateResult {
     validate_with_tools(config, &CrawlerTools::default())
 }
-pub fn validate_with_tools(
+pub fn validate_with_tools(config: ControlValues, tools: &CrawlerTools) -> CrawlerValidateResult {
+    validate_with_transport(config, tools, Transport::PUBLIC)
+}
+fn validate_with_transport(
     mut config: ControlValues,
     tools: &CrawlerTools,
+    transport: Transport,
 ) -> CrawlerValidateResult {
     let display_identity = url_template(&config).unwrap_or_default();
     let summary = (|| {
@@ -396,7 +419,7 @@ pub fn validate_with_tools(
         if source == "custom" {
             let _ = custom_crawler_tokens(tools)?;
         }
-        expand(&config, "search")?;
+        expand(&config, "search", transport)?;
         config.insert("url".into(), ControlValue::Text(display_identity.clone()));
         summarize(&config, tools)
     })();
@@ -550,7 +573,7 @@ struct ExternalOutput {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn extract_checked_urls(stdout: &[u8], truncated: bool) -> Vec<String> {
+fn extract_checked_urls(stdout: &[u8], truncated: bool, transport: Transport) -> Vec<String> {
     // Drop a truncated trailing fragment so a cut-off line is never parsed as a URL.
     let usable = if truncated {
         match stdout.iter().rposition(|&b| b == b'\n') {
@@ -570,7 +593,7 @@ fn extract_checked_urls(stdout: &[u8], truncated: bool) -> Vec<String> {
         let Ok(parsed) = Url::parse(candidate) else {
             continue;
         };
-        if check_url(&parsed).is_err() {
+        if transport.check_url(&parsed).is_err() {
             continue;
         }
         let normalized = parsed.to_string();
@@ -649,12 +672,18 @@ fn run_external_extractor(
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
     tools: &CrawlerTools,
+    transport: Transport,
+    allow_external: bool,
     pass_proxy_flag: bool,
     append_page_arg: bool,
 ) -> Result<ExternalOutput> {
     cancel.check()?;
-    check_url(page_url)?;
-    resolve(page_url, cancel, deadline)?;
+    ensure!(
+        allow_external,
+        "External crawler execution is disabled in loopback fixtures"
+    );
+    transport.check_url(page_url)?;
+    transport.resolve(page_url, cancel, deadline)?;
     #[cfg(any(target_os = "linux", test))]
     let budget = Arc::new(ByteBudget::new(byte_cap));
 
@@ -700,6 +729,7 @@ fn run_external_extractor(
         };
         let proxy = match GuardedProxy::start_with_listener(
             listener,
+            transport,
             Arc::clone(&budget),
             deadline,
             cancel.clone(),
@@ -711,12 +741,17 @@ fn run_external_extractor(
                 return Err(err);
             }
         };
-        return run_external_process(child, proxy, budget, deadline, usage, cancel);
+        return run_external_process(child, proxy, budget, deadline, usage, cancel, transport);
     }
 
     #[cfg(test)]
     if tools.allow_unsandboxed_in_tests {
-        let proxy = GuardedProxy::start(Arc::clone(&budget), deadline, cancel.clone())?;
+        let proxy = GuardedProxy::start_with_transport(
+            transport,
+            Arc::clone(&budget),
+            deadline,
+            cancel.clone(),
+        )?;
         let proxy_url = proxy.url().to_owned();
         configure_extractor_command(
             &mut command,
@@ -733,7 +768,7 @@ fn run_external_extractor(
             }
             Err(err) => return Err(err.into()),
         };
-        return run_external_process(child, proxy, budget, deadline, usage, cancel);
+        return run_external_process(child, proxy, budget, deadline, usage, cancel, transport);
     }
 
     let _ = (
@@ -757,6 +792,7 @@ fn run_external_process(
     deadline: Instant,
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
+    transport: Transport,
 ) -> Result<ExternalOutput> {
     let pid = child.id();
     let cap_hit = Arc::new(AtomicBool::new(false));
@@ -921,7 +957,7 @@ fn run_external_process(
         .to_owned();
     Ok(ExternalOutput {
         bytes: total_bytes,
-        urls: extract_checked_urls(&stdout, truncated || killed_for_cap),
+        urls: extract_checked_urls(&stdout, truncated || killed_for_cap, transport),
         succeeded: status.success() || killed_for_cap,
         missing: false,
         sandbox_unavailable: false,
@@ -1010,23 +1046,7 @@ fn custom_command(tokens: &[String], url: &Url) -> Command {
     cmd
 }
 
-fn skip_default_external_for_test_loopback(url: &Url, tools: &CrawlerTools) -> bool {
-    #[cfg(test)]
-    {
-        if !tools.allow_loopback_external
-            && url.host_str().and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-            }) == Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-        {
-            return true;
-        }
-    }
-    let _ = (url, tools);
-    false
-}
-
+#[allow(clippy::too_many_arguments)]
 fn read_html_page(
     cursor: &Cursor,
     url: &Url,
@@ -1035,12 +1055,13 @@ fn read_html_page(
     deadline: Instant,
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
+    transport: Transport,
 ) -> Result<Page> {
     let (answered, gallery) = if is_direct_image_url(url) || is_direct_video_url(url) {
         (url.clone(), only_media(url))
     } else {
         let mut html_usage = CrawlUsage::default();
-        let downloaded = download_until(
+        let downloaded = transport.download_until(
             url.clone(),
             budget,
             deadline,
@@ -1070,7 +1091,7 @@ fn read_html_page(
             .originals
             .into_iter()
             .chain(gallery.videos.into_iter().filter(is_direct_video_url))
-            .filter(|url| check_url(url).is_ok())
+            .filter(|url| transport.check_url(url).is_ok())
             .map(String::from)
             .collect(),
         next: if let Some(count) = numbered_pages {
@@ -1142,6 +1163,8 @@ fn run_named_external(
         usage,
         ctx.cancel,
         ctx.tools,
+        ctx.transport,
+        ctx.allow_external,
         spec.pass_proxy_flag,
         spec.append_page_arg,
     )?;
@@ -1154,8 +1177,7 @@ fn run_named_external(
     )
 }
 
-fn sub_deadline_for_step(overall: Instant, remaining_steps: u32) -> Instant {
-    let now = Instant::now();
+fn sub_deadline_for_step(now: Instant, overall: Instant, remaining_steps: u32) -> Instant {
     let left = overall.saturating_duration_since(now);
     if remaining_steps <= 1 || left <= Duration::from_millis(600) {
         overall
@@ -1167,6 +1189,8 @@ fn sub_deadline_for_step(overall: Instant, remaining_steps: u32) -> Instant {
 struct PageReadCtx<'a> {
     config: &'a ControlValues,
     tools: &'a CrawlerTools,
+    transport: Transport,
+    allow_external: bool,
     budget: CrawlBudget,
     cancel: &'a CancelToken,
 }
@@ -1179,8 +1203,28 @@ fn read_page(
     ctx: &PageReadCtx<'_>,
     usage: &mut CrawlUsage,
 ) -> Result<Page> {
+    read_page_with_clock(
+        cursor,
+        url,
+        numbered_pages,
+        ctx,
+        usage,
+        &Instant::now,
+        |_, _, _| {},
+    )
+}
+
+fn read_page_with_clock(
+    cursor: &Cursor,
+    url: &Url,
+    numbered_pages: Option<usize>,
+    ctx: &PageReadCtx<'_>,
+    usage: &mut CrawlUsage,
+    now: &dyn Fn() -> Instant,
+    mut on_step: impl FnMut(&str, Instant, u64),
+) -> Result<Page> {
     let source = crawler_source(ctx.config)?;
-    let dl = deadline(ctx.budget);
+    let dl = transport::deadline_from(now(), ctx.budget);
     let external_limit = ctx.budget.candidates.clamp(1, DEFAULT_EXTERNAL_LIMIT);
     let min_video_short_side = DiscoveryFilters::from_config(ctx.config).video_short_side;
     let numbered_next = || numbered_pages.and_then(|count| cursor.numbered_successor(count));
@@ -1194,6 +1238,7 @@ fn read_page(
             dl,
             usage,
             ctx.cancel,
+            ctx.transport,
         ),
         "gallery-dl" => run_named_external(
             NamedExternal {
@@ -1259,59 +1304,78 @@ fn read_page(
                     dl,
                     usage,
                     ctx.cancel,
+                    ctx.transport,
                 );
             }
             let mut originals = Vec::new();
             let mut seen = HashSet::new();
-            if !skip_default_external_for_test_loopback(url, ctx.tools) {
-                let steps = [
-                    (gallery_dl_command(ctx.tools, external_limit, true), 3u32),
-                    (
-                        yt_dlp_command(ctx.tools, external_limit, min_video_short_side, true),
-                        2u32,
-                    ),
-                ];
-                for (command, remaining_steps) in steps {
-                    let remaining_bytes = ctx.budget.bytes.saturating_sub(usage.bytes);
-                    if remaining_bytes == 0 || Instant::now() >= dl {
-                        break;
-                    }
-                    let step_dl = sub_deadline_for_step(dl, remaining_steps);
-                    match run_external_extractor(
-                        command,
-                        url,
-                        remaining_bytes,
-                        step_dl,
-                        usage,
-                        ctx.cancel,
-                        ctx.tools,
-                        true,
-                        true,
-                    ) {
-                        Ok(output) => {
-                            if output.sandbox_unavailable {
-                                break;
-                            }
-                            merge_unique(&mut originals, &mut seen, output.urls);
+            ensure!(
+                ctx.allow_external,
+                "External crawler execution is disabled in loopback fixtures"
+            );
+            let steps = [
+                (
+                    "gallery-dl",
+                    gallery_dl_command(ctx.tools, external_limit, true),
+                    3u32,
+                ),
+                (
+                    "yt-dlp",
+                    yt_dlp_command(ctx.tools, external_limit, min_video_short_side, true),
+                    2u32,
+                ),
+            ];
+            for (step_name, command, remaining_steps) in steps {
+                let remaining_bytes = ctx.budget.bytes.saturating_sub(usage.bytes);
+                let current = now();
+                if remaining_bytes == 0 || current >= dl {
+                    break;
+                }
+                let step_dl = sub_deadline_for_step(current, dl, remaining_steps);
+                on_step(step_name, step_dl, remaining_bytes);
+                match run_external_extractor(
+                    command,
+                    url,
+                    remaining_bytes,
+                    step_dl,
+                    usage,
+                    ctx.cancel,
+                    ctx.tools,
+                    ctx.transport,
+                    ctx.allow_external,
+                    true,
+                    true,
+                ) {
+                    Ok(output) => {
+                        if output.sandbox_unavailable {
+                            break;
                         }
-                        Err(err) if ctx.cancel.is_cancelled() => return Err(err),
-                        Err(_) => {}
+                        merge_unique(&mut originals, &mut seen, output.urls);
                     }
+                    Err(err) if ctx.cancel.is_cancelled() => return Err(err),
+                    Err(_) => {}
                 }
             }
             let remaining_budget = CrawlBudget {
                 bytes: ctx.budget.bytes.saturating_sub(usage.bytes),
                 ..ctx.budget
             };
-            match read_html_page(
-                cursor,
-                url,
-                numbered_pages,
-                remaining_budget,
-                dl,
-                usage,
-                ctx.cancel,
-            ) {
+            on_step("html", dl, remaining_budget.bytes);
+            let html_result = if now() >= dl {
+                Err(anyhow::anyhow!("Crawl timed out"))
+            } else {
+                read_html_page(
+                    cursor,
+                    url,
+                    numbered_pages,
+                    remaining_budget,
+                    dl,
+                    usage,
+                    ctx.cancel,
+                    ctx.transport,
+                )
+            };
+            match html_result {
                 Ok(html_page) => {
                     merge_unique(&mut originals, &mut seen, html_page.originals);
                     Ok(Page {
@@ -1377,7 +1441,16 @@ pub fn enumerate_with_tools(
     tools: &CrawlerTools,
     cancel: &CancelToken,
 ) -> Result<CrawlerEnumerateResult> {
-    let resolved_urls = expand(&p.pool.config, &p.query)?;
+    enumerate_with_transport(p, tools, Transport::PUBLIC, true, cancel)
+}
+fn enumerate_with_transport(
+    p: CrawlerEnumerateParams,
+    tools: &CrawlerTools,
+    transport: Transport,
+    allow_external: bool,
+    cancel: &CancelToken,
+) -> Result<CrawlerEnumerateResult> {
+    let resolved_urls = expand(&p.pool.config, &p.query, transport)?;
     let numbered = is_numbered(&url_template(&p.pool.config)?);
     let mut result = CrawlerEnumerateResult {
         pages_total: numbered.then_some(resolved_urls.len() as u32),
@@ -1409,6 +1482,8 @@ pub fn enumerate_with_tools(
         let read_ctx = PageReadCtx {
             config: &p.pool.config,
             tools,
+            transport,
+            allow_external,
             budget: p.budget,
             cancel,
         };
@@ -1455,6 +1530,14 @@ pub fn fetch(
     p: CrawlerFetchParams,
     cancel: &CancelToken,
 ) -> Result<CrawlerFetchResult> {
+    fetch_with_transport(dir, p, Transport::PUBLIC, cancel)
+}
+fn fetch_with_transport(
+    dir: &Path,
+    p: CrawlerFetchParams,
+    transport: Transport,
+    cancel: &CancelToken,
+) -> Result<CrawlerFetchResult> {
     let original = p.variant == FetchVariant::Original;
     let raw = if original {
         &p.candidate.url
@@ -1463,8 +1546,8 @@ pub fn fetch(
     };
     let mut usage = CrawlUsage::default();
     let result = (|| {
-        check_raw(raw)?;
-        download(
+        check_raw(raw, transport)?;
+        transport.download(
             Url::parse(raw)?,
             p.budget,
             if original {
@@ -1557,7 +1640,11 @@ impl CrawlerHandler for Crawler {
         p: CrawlerValidateParams,
     ) -> Result<CrawlerValidateResult> {
         cancel.check()?;
-        Ok(validate_with_tools(p.config, &self.tools()))
+        Ok(validate_with_transport(
+            p.config,
+            &self.tools(),
+            self.transport,
+        ))
     }
     fn enumerate(
         &self,
@@ -1565,7 +1652,13 @@ impl CrawlerHandler for Crawler {
         cancel: &CancelToken,
         p: CrawlerEnumerateParams,
     ) -> Result<CrawlerEnumerateResult> {
-        enumerate_with_tools(p, &self.tools(), cancel)
+        enumerate_with_transport(
+            p,
+            &self.tools(),
+            self.transport,
+            self.allow_external,
+            cancel,
+        )
     }
     fn fetch(
         &self,
@@ -1573,7 +1666,7 @@ impl CrawlerHandler for Crawler {
         cancel: &CancelToken,
         p: CrawlerFetchParams,
     ) -> Result<CrawlerFetchResult> {
-        fetch(ctx.data_dir(), p, cancel)
+        fetch_with_transport(ctx.data_dir(), p, self.transport, cancel)
     }
 }
 
@@ -1589,6 +1682,38 @@ mod discovery_tests {
     };
     fn config(url: &str) -> ControlValues {
         ControlValues::from([("url".into(), ControlValue::Text(url.into()))])
+    }
+    fn html_config(url: &str) -> ControlValues {
+        ControlValues::from([
+            ("url".into(), ControlValue::Text(url.into())),
+            ("crawler".into(), ControlValue::Text("html".into())),
+        ])
+    }
+    fn loopback_enumerate(
+        p: CrawlerEnumerateParams,
+        cancel: &CancelToken,
+    ) -> Result<CrawlerEnumerateResult> {
+        enumerate_with_transport(
+            p,
+            &CrawlerTools::default(),
+            Transport::loopback_for_tests(),
+            false,
+            cancel,
+        )
+    }
+    fn loopback_enumerate_with_tools(
+        p: CrawlerEnumerateParams,
+        tools: &CrawlerTools,
+        cancel: &CancelToken,
+    ) -> Result<CrawlerEnumerateResult> {
+        enumerate_with_transport(p, tools, Transport::loopback_for_tests(), true, cancel)
+    }
+    fn loopback_fetch(
+        dir: &Path,
+        p: CrawlerFetchParams,
+        cancel: &CancelToken,
+    ) -> Result<CrawlerFetchResult> {
+        fetch_with_transport(dir, p, Transport::loopback_for_tests(), cancel)
     }
     #[test]
     fn discovery_schema_defaults_paging_and_escaping() {
@@ -1691,9 +1816,9 @@ mod discovery_tests {
         assert_eq!(v.normalized["min_video_short_side"].as_number(), Some(480.));
         assert_eq!(v.normalized["min_megapixels"].as_number(), Some(1.5));
         assert_eq!(v.normalized["crawler"].as_text(), "all");
-        assert!(expand(&v.normalized, " ").is_err());
+        assert!(expand(&v.normalized, " ", Transport::PUBLIC).is_err());
         assert_eq!(
-            expand(&v.normalized, "a +&/*?#").unwrap(),
+            expand(&v.normalized, "a +&/*?#", Transport::PUBLIC).unwrap(),
             [1, 3, 5].map(|n| format!("https://example.org/{n}?q=a%20%2B%26%2F%2A%3F%23"))
         );
     }
@@ -1710,11 +1835,21 @@ mod discovery_tests {
         }
         for term in [".", "..", "../secret", "a/../b"] {
             assert!(
-                expand(&config("https://example.org/{query}/gallery"), term).is_err(),
+                expand(
+                    &config("https://example.org/{query}/gallery"),
+                    term,
+                    Transport::PUBLIC,
+                )
+                .is_err(),
                 "{term}"
             );
         }
-        assert!(expand(&config("https://example.org/?q={query}"), "..").is_ok());
+        assert!(expand(
+            &config("https://example.org/?q={query}"),
+            "..",
+            Transport::PUBLIC,
+        )
+        .is_ok());
     }
     #[test]
     fn discovery_public_addresses_and_anonymous_only() {
@@ -1775,14 +1910,15 @@ mod discovery_tests {
                 .contains("cookie:"));
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.168.0.1/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        let err = download(
-            url,
-            CrawlBudget::default(),
-            MAX_PAGE_BYTES,
-            &mut CrawlUsage::default(),
-            &CancelToken::default(),
-        )
-        .unwrap_err();
+        let err = Transport::loopback_for_tests()
+            .download(
+                url,
+                CrawlBudget::default(),
+                MAX_PAGE_BYTES,
+                &mut CrawlUsage::default(),
+                &CancelToken::default(),
+            )
+            .unwrap_err();
         assert!(err.to_string().contains("Non-public"), "{err}");
         server.join().unwrap();
     }
@@ -1791,7 +1927,7 @@ mod discovery_tests {
         let scratch = tempfile::tempdir().unwrap();
         let cancel = CancelToken::default();
         let fetch_url = |url: String| {
-            fetch(
+            loopback_fetch(
                 scratch.path(),
                 CrawlerFetchParams {
                     pool: SourceEntry {
@@ -1860,40 +1996,73 @@ mod discovery_tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x08\0\x08\x02\0\0\0";
     /// A loopback site with keep-alive, counting what reaches it.
     struct Site {
+        addr: std::net::SocketAddr,
         base: String,
         connections: Arc<AtomicUsize>,
         requests: Arc<AtomicUsize>,
+        active_sockets: Arc<std::sync::Mutex<(bool, Vec<TcpStream>)>>,
+        accept: Option<std::thread::JoinHandle<()>>,
+        #[allow(dead_code)]
+        exited: Arc<AtomicBool>,
     }
     impl Site {
         fn new(respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let site = Self {
-                base: format!("http://{}", listener.local_addr().unwrap()),
-                connections: Default::default(),
-                requests: Default::default(),
-            };
-            let (connections, requests) = (site.connections.clone(), site.requests.clone());
+            let addr = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let active_sockets = Arc::new(std::sync::Mutex::new((false, Vec::<TcpStream>::new())));
+            let exited = Arc::new(AtomicBool::new(false));
+            let (conn_count, req_count, sockets, exited_flag) = (
+                Arc::clone(&connections),
+                Arc::clone(&requests),
+                Arc::clone(&active_sockets),
+                Arc::clone(&exited),
+            );
             let respond = Arc::new(respond);
-            std::thread::spawn(move || {
-                // Stop at the first failed accept. Once the test binary
-                // starts to exit, Windows std calls WSACleanup and every
+            let accept = std::thread::spawn(move || {
+                let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+                // Stop at shutdown or the first failed accept. Once the test
+                // binary starts to exit, Windows std calls WSACleanup and every
                 // accept fails at once: serving on spawned a thread per
                 // failure until the machine ran out of memory (#44).
                 for socket in listener.incoming() {
-                    let Ok(mut socket) = socket else { return };
-                    connections.fetch_add(1, Ordering::SeqCst);
-                    let (requests, respond) = (requests.clone(), respond.clone());
-                    std::thread::spawn(move || {
+                    let Ok(mut socket) = socket else { break };
+                    {
+                        let mut guard = sockets.lock().unwrap();
+                        if guard.0 {
+                            break;
+                        }
+                        if let Ok(clone) = socket.try_clone() {
+                            guard.1.push(clone);
+                        }
+                    }
+                    conn_count.fetch_add(1, Ordering::SeqCst);
+                    workers.retain(|handle| !handle.is_finished());
+                    let (requests, respond) = (Arc::clone(&req_count), Arc::clone(&respond));
+                    workers.push(std::thread::spawn(move || {
                         while let Some(path) = request_path(&mut socket) {
                             requests.fetch_add(1, Ordering::SeqCst);
                             if socket.write_all(&respond(&path)).is_err() {
                                 return;
                             }
                         }
-                    });
+                    }));
                 }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                exited_flag.store(true, Ordering::Release);
             });
-            site
+            Self {
+                addr,
+                base: format!("http://{addr}"),
+                connections,
+                requests,
+                active_sockets,
+                accept: Some(accept),
+                exited,
+            }
         }
         fn url(&self, path: &str) -> String {
             format!("{}{path}", self.base)
@@ -1901,6 +2070,37 @@ mod discovery_tests {
         fn requests(&self) -> usize {
             self.requests.load(Ordering::SeqCst)
         }
+    }
+    impl Drop for Site {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.active_sockets.lock() {
+                guard.0 = true;
+                for socket in guard.1.drain(..) {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.accept.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    #[test]
+    fn site_fixture_joins_accept_and_connection_threads_on_drop() {
+        let site = Site::new(|_| ok("hi"));
+        let exited = Arc::clone(&site.exited);
+        let mut client = TcpStream::connect(site.addr).unwrap();
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let _ = client.read(&mut buf).unwrap();
+        assert!(!exited.load(Ordering::Acquire));
+        drop(site);
+        assert!(
+            exited.load(Ordering::Acquire),
+            "Site::drop must shut down and join its accept and worker threads"
+        );
     }
     fn request_path(socket: &mut TcpStream) -> Option<String> {
         let mut head = Vec::new();
@@ -1954,7 +2154,8 @@ mod discovery_tests {
                 return replies;
             }
             assert!(replies.len() < 20, "enumeration does not end");
-            let reply = enumerate(params(config, cursor, limit), &CancelToken::default()).unwrap();
+            let reply =
+                loopback_enumerate(params(config, cursor, limit), &CancelToken::default()).unwrap();
             replies.push(reply);
         }
     }
@@ -1967,7 +2168,7 @@ mod discovery_tests {
     }
     fn fetch_one(dir: &Path, url: String, cancel: &CancelToken) -> Result<CrawlerFetchResult> {
         std::fs::create_dir_all(dir.join(DISCOVERY_TRANSFER).join("fetch-1"))?;
-        fetch(
+        loopback_fetch(
             dir,
             CrawlerFetchParams {
                 transfer_id: "fetch-1".into(),
@@ -1994,7 +2195,7 @@ mod discovery_tests {
             "/g?page=3" => ok("<img src='/3.png'><a rel=next href='/g#again'>Next</a>"),
             _ => panic!("unexpected {path}"),
         });
-        let config = config(&site.url("/g"));
+        let config = html_config(&site.url("/g"));
         let replies = crawl(&config, 50);
         assert_eq!(paths(&replies), ["/1.png", "/2.png", "/3.png"]);
         assert_eq!((replies.len(), site.requests()), (3, 3));
@@ -2011,7 +2212,7 @@ mod discovery_tests {
             "/g?page=2" => redirect("/g"),
             _ => panic!("unexpected {path}"),
         });
-        let replies = crawl(&config(&site.url("/g")), 50);
+        let replies = crawl(&html_config(&site.url("/g")), 50);
         assert_eq!(paths(&replies), ["/1.png"]);
         assert_eq!(replies.len(), 2);
     }
@@ -2022,7 +2223,7 @@ mod discovery_tests {
                 "<img src='{path}.png'><a rel=next href='/elsewhere'>Next</a>"
             ))
         });
-        let mut config = config(&site.url("/*"));
+        let mut config = html_config(&site.url("/*"));
         config.insert("page_end".into(), ControlValue::Number(3.));
         let replies = crawl(&config, 50);
         assert_eq!(paths(&replies), ["/1.png", "/2.png", "/3.png"]);
@@ -2032,7 +2233,9 @@ mod discovery_tests {
         let dir = tempfile::tempdir().ok()?;
         let path = dir.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")
+            .stdin(std::process::Stdio::null())
             .args([
+                "-nostdin",
                 "-v",
                 "error",
                 "-y",
@@ -2078,7 +2281,7 @@ mod discovery_tests {
         let scratch = tempfile::tempdir().unwrap();
         let cancel = CancelToken::default();
         std::fs::create_dir_all(scratch.path().join(DISCOVERY_TRANSFER).join("fetch-1")).unwrap();
-        let fetched = fetch(
+        let fetched = loopback_fetch(
             scratch.path(),
             CrawlerFetchParams {
                 pool: pool(listed),
@@ -2164,7 +2367,6 @@ mod discovery_tests {
             gallery_dl_path: fake_gallery_dl,
             yt_dlp_path: fake_yt_dlp,
             custom_crawler_command: Some(format!("'{}' --url {{url}}", fake_custom.display())),
-            allow_loopback_external: true,
             allow_unsandboxed_in_tests: allow_unsandboxed,
         };
 
@@ -2172,7 +2374,11 @@ mod discovery_tests {
             let mut cfg = config(&site.url("/g"));
             cfg.insert("crawler".into(), ControlValue::Text(source.into()));
             cfg.insert("min_video_short_side".into(), ControlValue::Number(2160.));
-            enumerate_with_tools(params(&cfg, None, 50), run_tools, &CancelToken::default())
+            loopback_enumerate_with_tools(
+                params(&cfg, None, 50),
+                run_tools,
+                &CancelToken::default(),
+            )
         };
 
         let gdl = run_source("gallery-dl", &tools).unwrap();
@@ -2196,12 +2402,11 @@ mod discovery_tests {
             gallery_dl_path: dir.path().join("does-not-exist"),
             yt_dlp_path: dir.path().join("also-missing"),
             custom_crawler_command: None,
-            allow_loopback_external: true,
             allow_unsandboxed_in_tests: allow_unsandboxed,
         };
         let mut gdl_cfg = config(&site.url("/g"));
         gdl_cfg.insert("crawler".into(), ControlValue::Text("gallery-dl".into()));
-        let err = enumerate_with_tools(
+        let err = loopback_enumerate_with_tools(
             params(&gdl_cfg, None, 50),
             &missing_tools,
             &CancelToken::default(),
@@ -2236,8 +2441,8 @@ mod discovery_tests {
         });
         let mut slow_cfg = config(&site.url("/g"));
         slow_cfg.insert("crawler".into(), ControlValue::Text("custom".into()));
-        let err =
-            enumerate_with_tools(params(&slow_cfg, None, 50), &slow_tools, &cancel).unwrap_err();
+        let err = loopback_enumerate_with_tools(params(&slow_cfg, None, 50), &slow_tools, &cancel)
+            .unwrap_err();
         wait_and_cancel.join().unwrap();
         assert!(
             err.downcast_ref::<spatial_sdk::RpcFailure>()
@@ -2280,7 +2485,8 @@ mod discovery_tests {
         let mut cap_params = params(&cap_cfg, None, 50);
         cap_params.budget.bytes = (full_first.len() + 1 + 14) as u64;
         let capped =
-            enumerate_with_tools(cap_params, &noisy_tools, &CancelToken::default()).unwrap();
+            loopback_enumerate_with_tools(cap_params, &noisy_tools, &CancelToken::default())
+                .unwrap();
         assert_eq!(paths(&[capped]), ["/complete.jpg"]);
 
         // Descendant holding stdout/stderr open after parent exits is reaped within deadline.
@@ -2302,7 +2508,8 @@ mod discovery_tests {
         let mut orphan_params = params(&orphan_cfg, None, 50);
         orphan_params.budget.millis = 15_000;
         let orphan_reply =
-            enumerate_with_tools(orphan_params, &orphan_tools, &CancelToken::default()).unwrap();
+            loopback_enumerate_with_tools(orphan_params, &orphan_tools, &CancelToken::default())
+                .unwrap();
         assert_eq!(paths(&[orphan_reply]), ["/after-exit.jpg"]);
         let orphan_pid: i32 = std::fs::read_to_string(&orphan_pid_file)
             .unwrap()
@@ -2324,32 +2531,153 @@ mod discovery_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // `All` mode honors a single absolute deadline and preserves failed HTML byte usage.
-        let stalled_html =
-            Site::new(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart".to_vec());
-        let quick_gdl = write_script(
-            "quick-gdl",
-            &format!("echo '{}'\n", stalled_html.url("/from-gdl.jpg")),
-        );
+        // `All` mode shares a single absolute deadline across gallery-dl, yt-dlp,
+        // and HTML, and accounts for exact stdout + failed HTML bytes.
+        let truncated_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let truncated_base = format!("http://{}", truncated_listener.local_addr().unwrap());
+        let truncated_server = std::thread::spawn(move || {
+            let (mut socket, _) = truncated_listener.accept().unwrap();
+            let _ = request_path(&mut socket);
+            // Send 5 bytes of a promised 100-byte body and close immediately so
+            // HTML parsing fails deterministically without a wall-clock timeout.
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart");
+        });
+        let gdl_url = format!("{truncated_base}/from-gdl.jpg");
+        let yt_url = format!("{truncated_base}/from-yt.mp4");
+        let quick_gdl = write_script("quick-gdl", &format!("echo '{gdl_url}'\n"));
+        let quick_yt = write_script("quick-yt", &format!("echo '{yt_url}'\n"));
         let all_tools = CrawlerTools {
-            gallery_dl_path: quick_gdl,
-            yt_dlp_path: dir.path().join("missing-yt-dlp"),
+            gallery_dl_path: quick_gdl.clone(),
+            yt_dlp_path: quick_yt,
             custom_crawler_command: None,
-            allow_loopback_external: true,
             allow_unsandboxed_in_tests: allow_unsandboxed,
         };
-        let mut all_cfg = config(&stalled_html.url("/g"));
+        let mut all_cfg = config(&format!("{truncated_base}/g"));
         all_cfg.insert("crawler".into(), ControlValue::Text("all".into()));
-        let mut all_params = params(&all_cfg, None, 50);
-        all_params.budget.millis = 400;
-        let all_reply =
-            enumerate_with_tools(all_params, &all_tools, &CancelToken::default()).unwrap();
-        assert_eq!(paths(std::slice::from_ref(&all_reply)), ["/from-gdl.jpg"]);
-        assert!(
-            all_reply.usage.bytes >= (stalled_html.url("/from-gdl.jpg").len() + 1 + 5) as u64,
-            "expected stdout + failed HTML bytes in usage, got {}",
-            all_reply.usage.bytes
+        let page_url = Url::parse(&format!("{truncated_base}/g")).unwrap();
+        let budget = CrawlBudget {
+            millis: 90_000,
+            bytes: 100_000,
+            ..CrawlBudget::default()
+        };
+        let t0 = Instant::now();
+        let overall_dl = t0 + Duration::from_secs(90);
+        let virtual_now = std::cell::Cell::new(t0);
+        let mut observed_steps = Vec::new();
+        let mut usage = CrawlUsage::default();
+        let cancel = CancelToken::default();
+        let ctx = PageReadCtx {
+            config: &all_cfg,
+            tools: &all_tools,
+            transport: Transport::loopback_for_tests(),
+            allow_external: true,
+            budget,
+            cancel: &cancel,
+        };
+        let page = read_page_with_clock(
+            &Cursor::default(),
+            &page_url,
+            None,
+            &ctx,
+            &mut usage,
+            &|| virtual_now.get(),
+            |step, step_dl, remaining_bytes| {
+                observed_steps.push((step.to_owned(), step_dl, remaining_bytes));
+                // Advance virtual clock by 30 s per external step so each next step
+                // receives a strictly subdivided share of the single `overall_dl`.
+                if step != "html" {
+                    virtual_now.set(virtual_now.get() + Duration::from_secs(30));
+                }
+            },
+        )
+        .unwrap();
+        truncated_server.join().unwrap();
+        let gdl_bytes = (gdl_url.len() + 1) as u64;
+        let yt_bytes = (yt_url.len() + 1) as u64;
+        assert_eq!(page.originals, vec![gdl_url.clone(), yt_url.clone()]);
+        assert_eq!(
+            observed_steps,
+            vec![
+                (
+                    "gallery-dl".into(),
+                    t0 + Duration::from_secs(30),
+                    budget.bytes
+                ),
+                (
+                    "yt-dlp".into(),
+                    t0 + Duration::from_secs(60),
+                    budget.bytes - gdl_bytes,
+                ),
+                (
+                    "html".into(),
+                    overall_dl,
+                    budget.bytes - gdl_bytes - yt_bytes,
+                ),
+            ],
+            "all mode must share one overall deadline and deduct bytes across steps"
         );
+        assert_eq!(
+            usage.bytes,
+            gdl_bytes + yt_bytes + 5,
+            "expected exact stdout + failed HTML bytes in usage"
+        );
+
+        // Once the shared deadline is exhausted in step 1, step 2 (yt-dlp) and
+        // HTML must not run, while step 1's candidates and exact bytes are kept.
+        let yt_ran_marker = dir.path().join("yt-should-not-run");
+        let guard_yt = write_script(
+            "guard-yt",
+            &format!("touch '{}'\necho '{yt_url}'\n", yt_ran_marker.display()),
+        );
+        let expired_tools = CrawlerTools {
+            gallery_dl_path: quick_gdl,
+            yt_dlp_path: guard_yt,
+            custom_crawler_command: None,
+            allow_unsandboxed_in_tests: allow_unsandboxed,
+        };
+        let expired_now = std::cell::Cell::new(t0);
+        let mut expired_steps = Vec::new();
+        let mut expired_usage = CrawlUsage::default();
+        let expired_ctx = PageReadCtx {
+            config: &all_cfg,
+            tools: &expired_tools,
+            transport: Transport::loopback_for_tests(),
+            allow_external: true,
+            budget,
+            cancel: &cancel,
+        };
+        let expired_page = read_page_with_clock(
+            &Cursor::default(),
+            &page_url,
+            None,
+            &expired_ctx,
+            &mut expired_usage,
+            &|| expired_now.get(),
+            |step, step_dl, remaining_bytes| {
+                expired_steps.push((step.to_owned(), step_dl, remaining_bytes));
+                if step == "gallery-dl" {
+                    expired_now.set(overall_dl);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(expired_page.originals, vec![gdl_url]);
+        assert!(
+            !yt_ran_marker.exists(),
+            "yt-dlp ran after the shared overall deadline had already expired"
+        );
+        assert_eq!(
+            expired_steps,
+            vec![
+                (
+                    "gallery-dl".into(),
+                    t0 + Duration::from_secs(30),
+                    budget.bytes
+                ),
+                ("html".into(), overall_dl, budget.bytes - gdl_bytes),
+            ]
+        );
+        assert_eq!(expired_usage.bytes, gdl_bytes);
 
         let plugin = crate::UrlCatalogPlugin::new();
         let configured = Crawler::with_plugin(plugin);
@@ -2401,7 +2729,6 @@ mod discovery_tests {
         let allow_unsandboxed = !transport::linux_netns_available();
         let tools = CrawlerTools {
             custom_crawler_command: Some(format!("'{}'", budget_script.display())),
-            allow_loopback_external: true,
             allow_unsandboxed_in_tests: allow_unsandboxed,
             ..Default::default()
         };
@@ -2410,7 +2737,7 @@ mod discovery_tests {
         let cap = 265u64;
         let mut req = params(&cfg, None, 50);
         req.budget.bytes = cap;
-        let reply = enumerate_with_tools(req, &tools, &CancelToken::default()).unwrap();
+        let reply = loopback_enumerate_with_tools(req, &tools, &CancelToken::default()).unwrap();
         let _ = one_shot_thread.join();
         assert!(
             reply.usage.bytes <= cap,
@@ -2436,11 +2763,10 @@ mod discovery_tests {
         );
         let stderr_tools = CrawlerTools {
             custom_crawler_command: Some(format!("'{}'", noisy_stderr_script.display())),
-            allow_loopback_external: true,
             allow_unsandboxed_in_tests: allow_unsandboxed,
             ..Default::default()
         };
-        let reply = enumerate_with_tools(
+        let reply = loopback_enumerate_with_tools(
             params(&cfg, None, 50),
             &stderr_tools,
             &CancelToken::default(),
@@ -2518,11 +2844,10 @@ mod discovery_tests {
             );
             let strict_tools = CrawlerTools {
                 custom_crawler_command: Some(format!("'{}'", probe_script.display())),
-                allow_loopback_external: true,
                 allow_unsandboxed_in_tests: false,
                 ..Default::default()
             };
-            let reply = enumerate_with_tools(
+            let reply = loopback_enumerate_with_tools(
                 params(&cfg, None, 50),
                 &strict_tools,
                 &CancelToken::default(),
@@ -2543,11 +2868,11 @@ mod discovery_tests {
     fn discovery_preview_downloads_nothing() {
         let site = Site::new(|_| panic!("a preview must not download"));
         for (path, total, urls) in [("/g", None, 1), ("/*", Some(4), 4)] {
-            let mut config = config(&site.url(path));
+            let mut config = html_config(&site.url(path));
             config.insert("page_end".into(), ControlValue::Number(4.));
             let mut params = params(&config, None, 500);
             params.preview_only = true;
-            let reply = enumerate(params, &CancelToken::default()).unwrap();
+            let reply = loopback_enumerate(params, &CancelToken::default()).unwrap();
             assert_eq!(reply.resolved_urls.len(), urls);
             assert_eq!(reply.pages_total, total);
             assert_eq!(reply.usage, CrawlUsage::default());
@@ -2565,7 +2890,7 @@ mod discovery_tests {
             "/g/2" => ok("<img src='/last.png'>"),
             _ => panic!("unexpected {path}"),
         });
-        let config = config(&site.url("/g"));
+        let config = html_config(&site.url("/g"));
         let mut cursor = None;
         let mut replies = vec![];
         for slice in 0..3 {
@@ -2574,7 +2899,7 @@ mod discovery_tests {
                 // A continuation needs no budget but its candidates.
                 (params.budget.pages, params.budget.bytes) = (0, 0);
             }
-            let reply = enumerate(params, &CancelToken::default()).unwrap();
+            let reply = loopback_enumerate(params, &CancelToken::default()).unwrap();
             assert_eq!(site.requests(), 1);
             assert_eq!(reply.next_is_continuation, slice < 2);
             assert_eq!(reply.usage.candidates, 50);
@@ -2583,7 +2908,8 @@ mod discovery_tests {
             cursor = reply.next_cursor.clone();
             replies.push(reply);
         }
-        let reply = enumerate(params(&config, cursor, 50), &CancelToken::default()).unwrap();
+        let reply =
+            loopback_enumerate(params(&config, cursor, 50), &CancelToken::default()).unwrap();
         assert_eq!((site.requests(), reply.usage.pages), (2, 1));
         assert!(reply.next_cursor.is_none());
         replies.push(reply);
@@ -2595,9 +2921,9 @@ mod discovery_tests {
     #[test]
     fn discovery_lost_page_is_read_again_on_a_paid_cursor() {
         let site = Site::new(|_| ok("<img src='/1.png'><img src='/2.png'><img src='/3.png'>"));
-        let config = config(&site.url("/g"));
+        let config = html_config(&site.url("/g"));
         let cancel = CancelToken::default();
-        let first = enumerate(params(&config, None, 1), &cancel).unwrap();
+        let first = loopback_enumerate(params(&config, None, 1), &cancel).unwrap();
         let mut cursor = Cursor::decode(first.next_cursor.as_deref()).unwrap();
         KEPT_PAGES.lock().unwrap().release(cursor.kept.unwrap());
         // A worker that restarted may hold another page under this token.
@@ -2605,11 +2931,11 @@ mod discovery_tests {
         cursor.kept = Some(KEPT_PAGES.lock().unwrap().keep(other, Default::default()));
 
         let lost = params(&config, Some(cursor.encode().unwrap()), 5);
-        let lost = enumerate(lost, &cancel).unwrap();
+        let lost = loopback_enumerate(lost, &cancel).unwrap();
         assert_eq!(lost.usage, CrawlUsage::default());
         assert!(lost.candidates.is_empty() && !lost.next_is_continuation);
         assert_eq!(site.requests(), 1);
-        let rest = enumerate(params(&config, lost.next_cursor, 5), &cancel).unwrap();
+        let rest = loopback_enumerate(params(&config, lost.next_cursor, 5), &cancel).unwrap();
         assert_eq!((rest.usage.pages, site.requests()), (1, 2));
         assert!(rest.next_cursor.is_none());
         assert_eq!(paths(&[rest]), ["/2.png", "/3.png"]);
@@ -2715,6 +3041,12 @@ mod discovery_tests {
             let base = format!("http://{}", listener.local_addr().unwrap());
             let cancel = CancelToken::default();
             let canceller = cancel.clone();
+            // Keep silence, idle-pool, and crawl expiry well past HANG_LIMIT so
+            // ordinary timeouts cannot close either socket and mask a broken cancel.
+            let expiry_out_of_reach = spatial_test_support::HANG_LIMIT * 2;
+            let transport = Transport::loopback_for_tests()
+                .with_timeouts(expiry_out_of_reach, expiry_out_of_reach);
+            let (idle_done_tx, idle_done_rx) = std::sync::mpsc::channel::<()>();
             let server = std::thread::spawn(move || {
                 // Answering neither until both are here makes them two
                 // connections, in whichever order they arrive.
@@ -2726,7 +3058,7 @@ mod discovery_tests {
                 let [mut idle, mut stalled] = sockets.map(|(_, socket)| socket);
                 idle.write_all(&ok(PNG)).unwrap();
                 stalled.write_all(reply.as_bytes()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                spatial_test_support::recv_within(&idle_done_rx, "idle keep-alive request");
                 for socket in [&idle, &stalled] {
                     // Still open, with nothing more to read.
                     socket.set_nonblocking(true).unwrap();
@@ -2750,11 +3082,29 @@ mod discovery_tests {
             let get = |path: &str, cancel: &CancelToken| {
                 let url = Url::parse(&format!("{base}{path}")).unwrap();
                 let mut usage = CrawlUsage::default();
-                download(url, CrawlBudget::default(), 1000, &mut usage, cancel)
+                transport.download_until(
+                    url,
+                    CrawlBudget::default(),
+                    Instant::now() + expiry_out_of_reach,
+                    1000,
+                    &mut usage,
+                    cancel,
+                )
             };
             std::thread::scope(|scope| {
-                scope.spawn(|| get("/other.png", &CancelToken::default()).unwrap());
-                scope.spawn(|| get(path, &cancel).unwrap_err());
+                scope.spawn(|| {
+                    get("/other.png", &CancelToken::default()).unwrap();
+                    idle_done_tx.send(()).unwrap();
+                });
+                scope.spawn(|| {
+                    let err = get(path, &cancel).unwrap_err();
+                    let failure = err.downcast_ref::<spatial_sdk::RpcFailure>().unwrap();
+                    assert_eq!(
+                        failure.code,
+                        spatial_sdk::protocol::RpcError::CANCELLED,
+                        "{path}: {err}"
+                    );
+                });
             });
             server.join().unwrap();
         }
@@ -2770,12 +3120,14 @@ mod discovery_tests {
         };
         let url = Url::parse(&site.url("/a.png")).unwrap();
         let cancel = CancelToken::default();
-        let error = download(url, budget, 1000, &mut usage, &cancel).unwrap_err();
+        let error = Transport::loopback_for_tests()
+            .download(url, budget, 1000, &mut usage, &cancel)
+            .unwrap_err();
         assert_eq!(error.to_string(), "Crawl timed out");
         assert_eq!(usage.bytes, 5);
 
         std::fs::create_dir_all(scratch.path().join(DISCOVERY_TRANSFER).join("fetch-1")).unwrap();
-        let result = fetch(
+        let result = loopback_fetch(
             scratch.path(),
             CrawlerFetchParams {
                 transfer_id: "fetch-1".into(),
