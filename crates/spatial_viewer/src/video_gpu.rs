@@ -310,8 +310,8 @@ impl Converter {
             active.sort_unstable_by_key(|(_, frame)| plan_key(frame));
             let array = &mut self.arrays[index];
             // A file can change geometry arbitrarily often. Keep only the
-            // plans in use once we have as many plans as there are layers.
-            if array.plans.len() >= array.layers.len() && !active.is_empty() {
+            // plans in use once the plan count exceeds the layer count.
+            if array.plans.len() > array.layers.len() && !active.is_empty() {
                 array.plans.retain(|key, _| {
                     active
                         .binary_search_by_key(key, |(_, f)| plan_key(f))
@@ -735,6 +735,35 @@ mod tests {
         let first = plans[&plan_key(&a)][0].0.clone();
         run(&mut converter);
         assert_eq!(converter.arrays[0].plans[&plan_key(&a)][0].0, first);
+    }
+
+    #[test]
+    fn video_plan_cache_keeps_one_plan_per_layer_across_sparse_updates() {
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
+        let mut converter = Converter::new(&device);
+        let size = UVec2::new(17, 9);
+        let images = bevy::prelude::Assets::<Image>::default();
+        let handles = [(); 2].map(|_| images.reserve_handle());
+        let [a, b] = handles.each_ref().map(|h| h.id());
+        converter.allocate(&device, &mut [(a, size), (b, size)], |_, _, _| {});
+        let frame = Frame::rgba(size, vec![255; 17 * 9 * 4]);
+        let large = Frame {
+            size,
+            ..Frame::rgba(size * 2, vec![128; 34 * 18 * 4])
+        };
+        for frames in [
+            HashMap::from([(b, &large)]),
+            HashMap::from([(a, &frame)]),
+            HashMap::from([(a, &frame)]),
+        ] {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            converter.encode(&device, &mut encoder, &frames);
+            queue.submit([encoder.finish()]);
+            device.poll(PollType::wait_indefinitely()).unwrap();
+        }
+        assert_eq!(converter.arrays[0].plans.len(), 2);
     }
 
     #[test]
