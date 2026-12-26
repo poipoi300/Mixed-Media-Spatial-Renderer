@@ -1,6 +1,9 @@
-//! The plugins screen of the pause menu: every plugin the host manages, with
-//! its status, an enable or disable key, a restart key, its settings form and
-//! a tail of its log.
+//! The plugins screen of the pause menu: every plugin the host manages on one
+//! row, with its state and a switch. A row opens to what the plugin is, its
+//! other keys, its settings form and a tail of its log.
+//!
+//! Rows keep their place while the page is open, whatever the host answers: a
+//! plugin that goes leaves its row behind, and a new one comes last.
 //!
 //! The screen holds no connection. Keys queue [`PluginsRequest`]s that the
 //! viewer runs in the background, and the viewer hands the answers back
@@ -9,7 +12,7 @@
 //! change; when other plugins depend on it, or saved arrangements would be
 //! stranded, the row asks for confirmation before anything happens.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bevy::prelude::*;
 use spatial_api::{
@@ -23,13 +26,17 @@ use crate::choice_control::{
     spawn_choice_parts, ChoiceForm, ChoiceKeys, ComboChoices, ComboOwner, FieldForm, FieldPart,
     MenuCombobox,
 };
-use crate::focus::{FocusRegion, SafeAnswer};
-use crate::hud_style::HudKey;
-use crate::hud_style::{Chassis, TextRole};
-use crate::kit::spawn_step_keys;
+use crate::focus::{BrieflyOff, FocusRegion, SafeAnswer};
+use crate::hud_chrome::{spawn_expand_arrow, ExpandArrowTarget};
+use crate::hud_style::{Chassis, HudKey, HudToggle, TextRole};
+use crate::kit::{
+    fit_texts, spawn_key_with, spawn_step_keys, switch, tip_cut_texts, FitText, KeySize,
+    SwitchSize, TipWhenCut,
+};
 use crate::menu_style::{
     chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
     spawn_small_key_content, KeyRow, MenuInk, MenuScrollBody, MenuText, SMALL_KEY_HEIGHT,
+    WELL_ROW_HEIGHT,
 };
 use crate::pause_window::spawn_page;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -43,13 +50,22 @@ use crate::{
 };
 
 /// Plugins shown on each page.
-pub const PLUGIN_ROWS: usize = 10;
+pub const PLUGIN_ROWS: usize = 16;
 /// Settings fields the form has room for.
 pub const PLUGIN_FIELD_ROWS: usize = 8;
 /// Log lines shown, newest last.
 const LOG_LINES_SHOWN: usize = 12;
-/// Longest log line shown whole.
+/// Longest line kept of what a plugin or its log says.
 const LOG_LINE_CHARS: usize = 96;
+/// Longest log line or status message a tip or an open row shows whole.
+const MESSAGE_CHARS: usize = 600;
+/// Height of a line of the log, which keeps its height as lines come in.
+const LOG_LINE_HEIGHT: f32 = 16.0;
+/// What a plugin's name keeps in a very narrow window.
+const NAME_MIN_WIDTH: f32 = 40.0;
+/// Room for the install box's whole hint. Its keys go under it when the line
+/// has less.
+const SPEC_WIDTH: f32 = 370.0;
 /// How often an open log asks the host for new lines.
 const LOG_REFRESH_SECONDS: f64 = 2.0;
 const DETAIL_VALUE_CHARS: usize = 36;
@@ -649,7 +665,7 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// What the form below the list shows.
+/// What the open row of a plugin shows under its keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginDetail {
     Config,
@@ -845,12 +861,85 @@ pub(crate) fn field_text(field: &ConfigField, value: &ControlValue) -> String {
     }
 }
 
+/// A part of a plugin's row that hides while it has nothing to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginRowPart {
+    /// What needs the user, on the row itself.
+    Note,
+    /// Everything the row opens to.
+    Body,
+    About,
+    Message,
+    ViewerModules,
+}
+
+/// The part of row `.0` that the settings form or the log goes into.
+#[derive(Component)]
+struct PluginDetailSlot(usize);
+
+/// A change to a plugin the host was asked for and has not answered yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginChange {
+    Enable,
+    Disable,
+    Restart,
+    Uninstall,
+    Configure,
+}
+
+impl PluginChange {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Enable => "Enabling",
+            Self::Disable => "Disabling",
+            Self::Restart => "Restarting",
+            Self::Uninstall => "Uninstalling",
+            Self::Configure => "Saving",
+        }
+    }
+}
+
+/// How a key of the page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Offer {
+    /// It makes no sense for its plugin now.
+    Hidden,
+    /// Dimmed, and passed over by Tab.
+    Off,
+    /// Dimmed for a moment. It keeps the focus.
+    Waiting,
+    Ready,
+}
+
+impl Offer {
+    fn ready_if(ready: bool) -> Self {
+        if ready {
+            Self::Ready
+        } else {
+            Self::Waiting
+        }
+    }
+}
+
 /// What the screen shows, and what its keys asked for.
 #[derive(Resource, Default)]
 pub struct PluginsPanel {
     support: Support,
     connected: bool,
     plugins: Vec<PluginSummary>,
+    /// The page is open.
+    is_on_show: bool,
+    /// The id and name of the plugin of each row, over all pages. A plugin
+    /// that goes while the page is open leaves its row there.
+    rows: Vec<(String, String)>,
+    /// The plugins whose rows are open.
+    open: BTreeSet<String>,
+    /// The change the host is making.
+    running: Option<(String, PluginChange)>,
+    /// Why the last thing asked of a plugin failed.
+    problems: BTreeMap<String, String>,
+    /// The newer versions the last check found.
+    updates: BTreeMap<String, String>,
     page: usize,
     loaded: bool,
     error: Option<String>,
@@ -894,6 +983,12 @@ impl PluginsPanel {
     /// Whether the viewer is talking to a host.
     pub fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+        if !connected {
+            // What was asked for gets no answer.
+            self.running = None;
+            self.previewing = None;
+            self.rollback_previewing = false;
+        }
     }
 
     /// Whether the viewer is talking to a host.
@@ -904,6 +999,14 @@ impl PluginsPanel {
     /// A request is running in the background.
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn has_requests(&self) -> bool {
+        !self.requests.is_empty()
     }
 
     /// Everything the keys queued since this was last called.
@@ -1093,11 +1196,40 @@ impl PluginsPanel {
         }
     }
 
+    /// The page opened: the rows are put in the host's order.
+    fn begin_visit(&mut self) {
+        self.is_on_show = true;
+        self.rows.clear();
+        self.list_rows();
+        self.problems.clear();
+        self.request_list();
+    }
+
+    /// The page closed, or gave way to another one.
+    fn end_visit(&mut self) {
+        self.is_on_show = false;
+        self.cancel_question();
+    }
+
+    /// Gives each plugin without a row one, after the others.
+    fn list_rows(&mut self) {
+        for plugin in &self.plugins {
+            match self.rows.iter_mut().find(|(id, _)| *id == plugin.id) {
+                Some((_, name)) => name.clone_from(&plugin.name),
+                None => self.rows.push((plugin.id.clone(), plugin.name.clone())),
+            }
+        }
+        self.page = self.page.min(self.page_count() - 1);
+    }
+
     /// The host's answer to a list request, or to a change, which answers
     /// with the list as it is now.
     pub fn show_list(&mut self, list: PluginsListResponse) {
         self.plugins = list.plugins;
-        self.page = self.page.min(self.page_count() - 1);
+        if !self.is_on_show {
+            self.rows.clear();
+        }
+        self.list_rows();
         self.rollback_available = list.rollback_available;
         self.loaded = true;
         self.error = None;
@@ -1108,6 +1240,11 @@ impl PluginsPanel {
             .collect();
         self.drafts.retain(|id, _| known.contains(&id.as_str()));
         self.logs.retain(|id, _| known.contains(&id.as_str()));
+        self.problems.retain(|id, _| known.contains(&id.as_str()));
+        self.updates.retain(|id, version| {
+            let mut plugins = self.plugins.iter();
+            plugins.any(|plugin| plugin.id == *id && plugin.version != *version)
+        });
         let enabled_ids: Vec<&str> = self
             .plugins
             .iter()
@@ -1134,24 +1271,29 @@ impl PluginsPanel {
         self.confirm = None;
         self.uninstall = None;
         self.rollback = None;
+        self.running = None;
         self.previewing = None;
         self.rollback_previewing = false;
         self.refresh_projection = true;
     }
 
     /// A request failed. Before the first list this makes the screen
-    /// unavailable; afterwards it is a line above the list.
+    /// unavailable; afterwards the row of the plugin it was for says so, or
+    /// else the line above the list.
     pub fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.previewing = None;
+        let changing = self.running.take().map(|(id, _)| id);
+        let about = self.previewing.take().or(changing);
         self.rollback_previewing = false;
         if let Some(plan) = &mut self.plan {
             plan.previewing = false;
         }
-        if self.loaded {
-            self.status = message;
-        } else {
-            self.error = Some(message);
+        match about {
+            Some(id) if self.loaded => {
+                self.problems.insert(id, message);
+            }
+            _ if self.loaded => self.status = message,
+            _ => self.error = Some(message),
         }
     }
 
@@ -1168,7 +1310,7 @@ impl PluginsPanel {
     }
 
     fn page_count(&self) -> usize {
-        self.plugins.len().div_ceil(PLUGIN_ROWS).max(1)
+        self.rows.len().div_ceil(PLUGIN_ROWS).max(1)
     }
 
     fn can_step_page(&self, step: Step) -> bool {
@@ -1187,12 +1329,182 @@ impl PluginsPanel {
         }
     }
 
+    /// The id and name of the plugin of row `index` of the page on show.
+    fn row(&self, index: usize) -> Option<&(String, String)> {
+        self.rows.get(self.page * PLUGIN_ROWS + index)
+    }
+
+    /// The plugin of row `index`, unless it is gone.
     fn plugin_at(&self, index: usize) -> Option<&PluginSummary> {
-        self.plugins.get(self.page * PLUGIN_ROWS + index)
+        let (id, _) = self.row(index)?;
+        self.plugins.iter().find(|plugin| plugin.id == *id)
+    }
+
+    /// Whether row `index` is of the plugin `id`.
+    fn is_row_of(&self, index: usize, id: &str) -> bool {
+        self.row(index).is_some_and(|(row, _)| row == id)
     }
 
     fn actionable(&self) -> bool {
-        self.connected && self.support == Support::Supported && !self.busy
+        self.connected && self.support == Support::Supported && !self.busy && self.running.is_none()
+    }
+
+    /// Whether row `index` is open.
+    pub fn is_open(&self, index: usize) -> bool {
+        self.row(index)
+            .is_some_and(|(id, _)| self.open.contains(id))
+    }
+
+    /// Opens or closes row `index`, and with it the form or log in it.
+    pub fn toggle_open(&mut self, index: usize) {
+        let Some((id, _)) = self.row(index).cloned() else {
+            return;
+        };
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        } else if self.detail.as_ref().is_some_and(|(open, _)| *open == id) {
+            self.detail = None;
+            self.editing_field = None;
+        }
+    }
+
+    /// Asks the host for `change`.
+    fn start(&mut self, plugin_id: String, change: PluginChange, request: PluginsRequest) {
+        self.problems.remove(&plugin_id);
+        self.status.clear();
+        self.running = Some((plugin_id, change));
+        self.requests.push_back(request);
+    }
+
+    /// How `button` of the page shows, for those that come and go.
+    fn offer(&self, button: ViewerUiButton) -> Option<Offer> {
+        let can_change = self.actionable()
+            && self.confirm.is_none()
+            && self.uninstall.is_none()
+            && self.previewing.is_none();
+        let offered = |index: usize, applies: fn(&PluginSummary) -> bool, is_ready: bool| {
+            if self.plugin_at(index).is_some_and(applies) {
+                Offer::ready_if(is_ready)
+            } else {
+                Offer::Hidden
+            }
+        };
+        Some(match button {
+            // They stay on the row of a plugin that is gone, or the focus would
+            // jump to another plugin's keys.
+            ViewerUiButton::PluginSwitch(index) | ViewerUiButton::PluginUninstall(index)
+                if self.plugin_at(index).is_none() =>
+            {
+                Offer::Waiting
+            }
+            ViewerUiButton::PluginSwitch(index) => offered(index, |_| true, can_change),
+            ViewerUiButton::PluginToggleConfig(index) => {
+                offered(index, |plugin| plugin.config_panel.is_some(), true)
+            }
+            ViewerUiButton::PluginToggleLogs(index) => offered(index, |_| true, true),
+            ViewerUiButton::PluginRestart(index) => {
+                offered(index, |plugin| plugin.enabled, can_change)
+            }
+            ViewerUiButton::PluginReloadViewerModule(index) => offered(
+                index,
+                |plugin| plugin.enabled && !plugin.viewer_modules.is_empty(),
+                can_change,
+            ),
+            ViewerUiButton::PluginUninstall(index) => {
+                offered(index, can_uninstall, self.flow_idle())
+            }
+            ViewerUiButton::PluginConfirm(_)
+                if (self.uninstall.as_ref()).is_some_and(PendingUninstall::blocked) =>
+            {
+                Offer::Hidden
+            }
+            ViewerUiButton::PluginConfirm(_) => Offer::Ready,
+            ViewerUiButton::PluginResolve if self.spec.is_empty() => Offer::Off,
+            ViewerUiButton::PluginRollback if !self.rollback_available => Offer::Off,
+            ViewerUiButton::PluginResolve
+            | ViewerUiButton::PluginCheckUpdates
+            | ViewerUiButton::PluginRollback => Offer::ready_if(self.flow_idle()),
+            ViewerUiButton::PluginSaveConfig => {
+                Offer::ready_if(self.actionable() && self.config_edited())
+            }
+            ViewerUiButton::PluginResetConfig => Offer::ready_if(self.config_edited()),
+            _ => return None,
+        })
+    }
+
+    /// Whether the switch of row `index` is on, or about to be.
+    fn is_switched_on(&self, index: usize) -> bool {
+        match &self.running {
+            Some((id, PluginChange::Enable)) if self.is_row_of(index, id) => true,
+            Some((id, PluginChange::Disable)) if self.is_row_of(index, id) => false,
+            _ => self.plugin_at(index).is_some_and(|plugin| plugin.enabled),
+        }
+    }
+
+    /// The state word of row `index`: what is being done to its plugin, or
+    /// else its status.
+    fn row_state(&self, index: usize) -> (&'static str, MenuInk) {
+        let Some(plugin) = self.plugin_at(index) else {
+            return ("Removed", MenuInk::MUTED);
+        };
+        if let Some((_, change)) = self.running.as_ref().filter(|(id, _)| *id == plugin.id) {
+            return (change.label(), MenuInk::SECONDARY);
+        }
+        if self.previewing.as_ref() == Some(&plugin.id) {
+            return ("Checking", MenuInk::SECONDARY);
+        }
+        let is_compiling = plugin.viewer_modules.iter().any(|module| {
+            self.viewer_module_status(plugin, module) == ViewerModuleRuntimeStatus::Compiling
+        });
+        if is_compiling && plugin.status == PluginStatus::Running && !plugin.not_responding {
+            return ("Compiling", MenuInk::SECONDARY);
+        }
+        (status_label(plugin), status_ink(plugin))
+    }
+
+    /// What about `plugin` needs the user: the last thing asked of it failed,
+    /// it or one of its viewer modules is in trouble, or it has an update.
+    fn row_note(&self, plugin: &PluginSummary) -> Option<(String, MenuInk)> {
+        let error =
+            |text: &str| Some((flatten_untrusted_line(text, MESSAGE_CHARS), MenuInk::Error));
+        if let Some(problem) = self.problems.get(&plugin.id) {
+            return error(problem);
+        }
+        let is_failing = status_ink(plugin) == MenuInk::Error;
+        if let Some(message) = plugin.status_message.as_deref().filter(|_| is_failing) {
+            // Without the state word the host puts before a missed check.
+            let word = format!("{}: ", status_label(plugin));
+            let said = message.strip_prefix(&word).map(capitalized);
+            return error(said.as_deref().unwrap_or(message));
+        }
+        let stopped = plugin.viewer_modules.iter().find(|module| {
+            self.viewer_module_status(plugin, module) == ViewerModuleRuntimeStatus::Quarantined
+        });
+        if let Some(module) = stopped {
+            let fault = self
+                .viewer_module_info(&plugin.id, &module.id)
+                .and_then(|info| info.fault_detail.as_deref())
+                .or(module.error.as_deref())
+                .unwrap_or("no reason given");
+            return error(&format!("Viewer module quarantined: {fault}"));
+        }
+        let version = self.updates.get(&plugin.id)?;
+        Some((format!("Update {version} available"), MenuInk::Info))
+    }
+
+    /// What an open row says of how its plugin is doing.
+    fn row_message(&self, plugin: &PluginSummary) -> String {
+        let note = self.row_note(plugin).map(|(note, _)| note);
+        let is_failing = status_ink(plugin) == MenuInk::Error;
+        let is_noted = is_failing && !self.problems.contains_key(&plugin.id);
+        let message = plugin
+            .status_message
+            .as_deref()
+            .filter(|_| !is_noted)
+            .map(|message| flatten_untrusted_line(message, MESSAGE_CHARS))
+            .filter(|message| !message.is_empty());
+        let lines: Vec<String> = note.into_iter().chain(message).collect();
+        lines.join("\n")
     }
 
     /// The line above the list.
@@ -1238,6 +1550,7 @@ impl PluginsPanel {
         }
         let plugin_id = plugin.id.clone();
         self.previewing = Some(plugin_id.clone());
+        self.problems.remove(&plugin_id);
         self.status = String::new();
         self.requests.push_back(PluginsRequest::Preview {
             plugin_id,
@@ -1275,16 +1588,7 @@ impl PluginsPanel {
             .collect();
         let needs_viewer_approval = enable && !viewer_permissions.is_empty();
         if dependents.is_empty() && arrangement_loss.is_none() && !needs_viewer_approval {
-            self.requests.push_back(if enable {
-                PluginsRequest::Enable {
-                    plugin_id: plugin_id.to_owned(),
-                }
-            } else {
-                PluginsRequest::Disable {
-                    plugin_id: plugin_id.to_owned(),
-                    cascade: false,
-                }
-            });
+            self.start_toggle(plugin_id.to_owned(), enable, false);
             return;
         }
         self.confirm = Some(PendingToggle {
@@ -1299,28 +1603,32 @@ impl PluginsPanel {
         });
     }
 
+    fn start_toggle(&mut self, plugin_id: String, enable: bool, cascade: bool) {
+        let id = plugin_id.clone();
+        if enable {
+            let request = PluginsRequest::Enable { plugin_id };
+            self.start(id, PluginChange::Enable, request);
+        } else {
+            let request = PluginsRequest::Disable { plugin_id, cascade };
+            self.start(id, PluginChange::Disable, request);
+        }
+    }
+
     /// Confirm: the switch or uninstall goes ahead, taking the plugins a
     /// switch reaches along.
     pub fn confirm_pending(&mut self) {
         if let Some(pending) = self.uninstall.take_if(|pending| !pending.blocked()) {
-            self.requests.push_back(PluginsRequest::Uninstall {
-                plugin_id: pending.plugin_id,
-            });
+            let plugin_id = pending.plugin_id;
+            self.start(
+                plugin_id.clone(),
+                PluginChange::Uninstall,
+                PluginsRequest::Uninstall { plugin_id },
+            );
             return;
         }
-        let Some(pending) = self.confirm.take() else {
-            return;
-        };
-        self.requests.push_back(if pending.enable {
-            PluginsRequest::Enable {
-                plugin_id: pending.plugin_id,
-            }
-        } else {
-            PluginsRequest::Disable {
-                plugin_id: pending.plugin_id,
-                cascade: true,
-            }
-        });
+        if let Some(pending) = self.confirm.take() {
+            self.start_toggle(pending.plugin_id, pending.enable, true);
+        }
     }
 
     pub fn cancel_pending(&mut self) {
@@ -1382,9 +1690,16 @@ impl PluginsPanel {
         self.status = String::new();
         if response.nodes.is_empty() && response.preflight_errors.is_empty() {
             self.plan = None;
+            self.updates.clear();
             self.status = "Everything is up to date.".to_owned();
             return;
         }
+        let newer = response
+            .nodes
+            .iter()
+            .filter(|node| node.is_update && node.previous_version.as_ref() != Some(&node.version));
+        self.updates
+            .extend(newer.map(|node| (node.id.clone(), node.version.clone())));
         let updated: Vec<String> = response
             .nodes
             .iter()
@@ -1527,6 +1842,7 @@ impl PluginsPanel {
         };
         let plugin_id = plugin.id.clone();
         self.previewing = Some(plugin_id.clone());
+        self.problems.remove(&plugin_id);
         self.status = String::new();
         self.requests.push_back(PluginsRequest::Preview {
             plugin_id,
@@ -1602,13 +1918,17 @@ impl PluginsPanel {
             return;
         }
         if let Some(plugin) = self.plugin_at(index).filter(|plugin| plugin.enabled) {
-            self.requests.push_back(PluginsRequest::Restart {
-                plugin_id: plugin.id.clone(),
-            });
+            let plugin_id = plugin.id.clone();
+            self.start(
+                plugin_id.clone(),
+                PluginChange::Restart,
+                PluginsRequest::Restart { plugin_id },
+            );
         }
     }
 
-    /// Opens or closes the form of `kind` under the list for row `index`.
+    /// Opens or closes the form or log of `kind` in row `index`, which opens
+    /// for it.
     pub fn toggle_detail(&mut self, index: usize, kind: PluginDetail) {
         let Some(plugin) = self.plugin_at(index) else {
             return;
@@ -1628,7 +1948,13 @@ impl PluginsPanel {
                 plugin_id: id.clone(),
             });
         }
+        self.open.insert(id.clone());
         self.detail = Some((id, kind));
+    }
+
+    /// Whether row `index` shows its form or log of `kind`.
+    fn shows_detail(&self, index: usize, kind: PluginDetail) -> bool {
+        (self.detail.as_ref()).is_some_and(|(id, open)| *open == kind && self.is_row_of(index, id))
     }
 
     /// The log's Refresh key.
@@ -1802,8 +2128,11 @@ impl PluginsPanel {
             .iter()
             .map(|field| (field.id.clone(), self.effective(&plugin_id, field)))
             .collect();
-        self.requests
-            .push_back(PluginsRequest::Configure { plugin_id, values });
+        self.start(
+            plugin_id.clone(),
+            PluginChange::Configure,
+            PluginsRequest::Configure { plugin_id, values },
+        );
     }
 
     /// The form's Reset key: drops the edits.
@@ -1951,23 +2280,14 @@ pub fn badges(plugin: &PluginSummary) -> String {
     parts.join(" · ")
 }
 
-/// A plugin's id and alias, and what its status says.
-fn detail_line(plugin: &PluginSummary) -> String {
-    let mut line = if plugin.alias.is_empty() || plugin.alias == plugin.id {
+/// A plugin's id and alias, its whole version, and its badges.
+fn facts_line(plugin: &PluginSummary) -> String {
+    let id = if plugin.alias.is_empty() || plugin.alias == plugin.id {
         plugin.id.clone()
     } else {
         format!("{} ({})", plugin.id, plugin.alias)
     };
-    let note = plugin
-        .status_message
-        .as_deref()
-        .filter(|message| !message.is_empty())
-        .unwrap_or(plugin.description.as_str());
-    if !note.is_empty() {
-        line.push_str("  ·  ");
-        line.push_str(note);
-    }
-    truncated(&line, 110)
+    format!("{id} · version {} · {}", plugin.version, badges(plugin))
 }
 
 pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
@@ -1979,7 +2299,7 @@ pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
             spawn_install_progress(body);
             body.spawn(Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
+                row_gap: Val::Px(4.0),
                 ..default()
             })
             .with_children(|rows| {
@@ -2008,7 +2328,6 @@ pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
                     chevron(Step::Higher),
                 );
             });
-            spawn_plugin_detail(body);
         });
         spawn_key_row(
             screen,
@@ -2018,17 +2337,18 @@ pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
     });
 }
 
-/// One plugin: name, status, badges, its keys, and the confirmation that
-/// replaces nothing but sits under them while a switch waits.
+/// One plugin on one line: its name, what needs the user, its version, its
+/// state and its switch. A press on the line opens the rest under it. A
+/// question about the plugin shows under it whether it is open or not.
 fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
     parent
         .spawn((
             Node {
                 display: Display::None,
                 width: Val::Percent(100.0),
+                min_height: Val::Px(WELL_ROW_HEIGHT),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                padding: UiRect::new(Val::Px(12.0), Val::Px(8.0), Val::Px(8.0), Val::Px(8.0)),
+                padding: UiRect::new(Val::Px(4.0), Val::Px(10.0), Val::Px(3.0), Val::Px(3.0)),
                 ..default()
             },
             Chassis::well(),
@@ -2038,116 +2358,228 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
             card.spawn(Node {
                 width: Val::Percent(100.0),
                 align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
                 column_gap: Val::Px(8.0),
                 ..default()
             })
-            .with_children(|head| {
-                head.spawn((
-                    Text::default(),
-                    MenuText::body(MenuInk::PRIMARY),
-                    Node {
-                        flex_shrink: 1.0,
-                        ..default()
-                    },
-                    ViewerUiText::PluginRowTitle(row_index),
-                ));
-                head.spawn((
-                    Text::default(),
-                    MenuText::new(TextRole::Body, MenuInk::MUTED),
-                    Node {
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    ViewerUiText::PluginRowStatus(row_index),
+            .with_children(|line| {
+                spawn_plugin_header(line, row_index);
+                line.spawn((
+                    switch(SwitchSize::Page, HudToggle::default()),
+                    ViewerUiButton::PluginSwitch(row_index),
                 ));
             });
-            card.spawn((
-                Text::default(),
-                MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
-                ViewerUiText::PluginRowBadges(row_index),
-            ));
-            card.spawn((
-                Text::default(),
-                MenuText::new(TextRole::Mono, MenuInk::MUTED),
-                Node {
-                    overflow: Overflow::clip_x(),
-                    ..default()
-                },
-                ViewerUiText::PluginRowDetail(row_index),
-            ));
-            card.spawn((
-                Node {
-                    display: Display::None,
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(Val::Px(6.0)),
-                    ..default()
-                },
-                Chassis::tray(),
-                ViewerUiPanel::PluginRowViewerModules(row_index),
-            ))
-            .with_child((
-                Text::default(),
-                MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
-                TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
-                ViewerUiText::PluginRowViewerModules(row_index),
-            ));
-            card.spawn(Node {
+            spawn_plugin_body(card, row_index);
+            spawn_plugin_question(card, row_index);
+        });
+}
+
+/// The part of a row's line that opens and closes the row.
+fn spawn_plugin_header(line: &mut ChildSpawnerCommands, row_index: usize) {
+    // Each text has its own room, so the columns of all rows line up.
+    let cell = |kind, role, ink, room: Node| {
+        (
+            Text::default(),
+            MenuText::new(role, ink),
+            TextLayout::new_with_no_wrap(),
+            FitText::to_node(role),
+            room,
+            kind,
+        )
+    };
+    let shared = |share| Node {
+        flex_grow: share,
+        flex_basis: Val::Px(0.0),
+        min_width: Val::Px(0.0),
+        ..default()
+    };
+    // In a very narrow window the version gives way first.
+    let column = |width, shrink| Node {
+        width: Val::Px(width),
+        min_width: Val::Px(0.0),
+        flex_shrink: shrink,
+        ..default()
+    };
+    let node = Node {
+        flex_grow: 1.0,
+        flex_basis: Val::Px(0.0),
+        justify_content: JustifyContent::FlexStart,
+        column_gap: Val::Px(8.0),
+        padding: UiRect::horizontal(Val::Px(8.0)),
+        ..KeySize::Drawer.node()
+    };
+    let marker = (ViewerUiButton::PluginOpen(row_index), TipWhenCut);
+    spawn_key_with(line, HudKey::flat(), node, marker, |header| {
+        spawn_expand_arrow(header, ExpandArrowTarget::PluginRow(row_index));
+        header.spawn(cell(
+            ViewerUiText::PluginRowTitle(row_index),
+            TextRole::Body,
+            MenuInk::PRIMARY,
+            Node {
+                min_width: Val::Px(NAME_MIN_WIDTH),
+                ..shared(1.0)
+            },
+        ));
+        header.spawn((
+            cell(
+                ViewerUiText::PluginRowNote(row_index),
+                TextRole::Body,
+                MenuInk::Error,
+                shared(1.2),
+            ),
+            ViewerUiPanel::PluginRowPart(row_index, PluginRowPart::Note),
+        ));
+        header.spawn(cell(
+            ViewerUiText::PluginRowVersion(row_index),
+            TextRole::Mono,
+            MenuInk::MUTED,
+            column(72.0, 20.0),
+        ));
+        header.spawn(cell(
+            ViewerUiText::PluginRowStatus(row_index),
+            TextRole::Body,
+            MenuInk::MUTED,
+            column(104.0, 1.0),
+        ));
+    });
+}
+
+/// What a row opens to: what the plugin is and how it is doing, its keys, and
+/// the form or log one of them opens.
+fn spawn_plugin_body(card: &mut ChildSpawnerCommands, row_index: usize) {
+    let part = |part| ViewerUiPanel::PluginRowPart(row_index, part);
+    card.spawn((
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            // Under the name.
+            padding: UiRect::new(Val::Px(28.0), Val::Px(0.0), Val::Px(4.0), Val::Px(6.0)),
+            ..default()
+        },
+        part(PluginRowPart::Body),
+    ))
+    .with_children(|body| {
+        body.spawn((
+            wrapping_text(
+                ViewerUiText::PluginRowAbout(row_index),
+                MenuText::body(MenuInk::SECONDARY),
+            ),
+            part(PluginRowPart::About),
+        ));
+        body.spawn((
+            wrapping_text(
+                ViewerUiText::PluginRowMessage(row_index),
+                MenuText::body(MenuInk::SECONDARY),
+            ),
+            part(PluginRowPart::Message),
+        ));
+        body.spawn(wrapping_text(
+            ViewerUiText::PluginRowFacts(row_index),
+            MenuText::new(TextRole::Mono, MenuInk::MUTED),
+        ));
+        body.spawn((
+            Node {
+                display: Display::None,
                 width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(6.0)),
+                ..default()
+            },
+            Chassis::tray(),
+            part(PluginRowPart::ViewerModules),
+        ))
+        .with_child(wrapping_text(
+            ViewerUiText::PluginRowViewerModules(row_index),
+            MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+        ));
+        body.spawn(Node {
+            width: Val::Percent(100.0),
+            column_gap: Val::Px(24.0),
+            ..default()
+        })
+        .with_children(|line| {
+            line.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_width: Val::Px(0.0),
                 flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(6.0),
                 row_gap: Val::Px(6.0),
                 ..default()
             })
             .with_children(|keys| {
+                // Those that come and go with the plugin's state are last, so
+                // the others stay where they are.
                 for (button, label) in [
-                    (ViewerUiButton::PluginEnable(row_index), "Enable"),
-                    (ViewerUiButton::PluginDisable(row_index), "Disable"),
+                    (ViewerUiButton::PluginToggleConfig(row_index), "Settings"),
+                    (ViewerUiButton::PluginToggleLogs(row_index), "Logs"),
                     (ViewerUiButton::PluginRestart(row_index), "Restart"),
                     (
                         ViewerUiButton::PluginReloadViewerModule(row_index),
                         "Reload module",
                     ),
-                    (ViewerUiButton::PluginToggleConfig(row_index), "Settings"),
-                    (ViewerUiButton::PluginToggleLogs(row_index), "Logs"),
-                    (ViewerUiButton::PluginUninstall(row_index), "Uninstall"),
                 ] {
                     spawn_plugin_key(keys, button, label);
                 }
             });
-            card.spawn((
-                Node {
-                    display: Display::None,
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(6.0),
-                    ..default()
-                },
-                ViewerUiPanel::PluginConfirm(row_index),
-                FocusRegion::dialog(),
-            ))
-            .with_children(|confirm| {
-                confirm.spawn((
-                    Text::default(),
-                    MenuText::body(MenuInk::Highlight),
-                    ViewerUiText::PluginConfirmText(row_index),
-                ));
-                confirm
-                    .spawn(Node {
-                        column_gap: Val::Px(6.0),
-                        ..default()
-                    })
-                    .with_children(|keys| {
-                        spawn_plugin_key(keys, ViewerUiButton::PluginConfirm(row_index), "Confirm");
-                        spawn_plugin_key(
-                            keys,
-                            (ViewerUiButton::PluginCancel(row_index), SafeAnswer),
-                            "Cancel",
-                        );
-                    });
-            });
+            // At the far end, where none of the others ever is.
+            spawn_plugin_key(
+                line,
+                ViewerUiButton::PluginUninstall(row_index),
+                "Uninstall",
+            );
         });
+        body.spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            PluginDetailSlot(row_index),
+        ))
+        .with_children(|slot| {
+            // One for the page: it moves to the row it is opened for.
+            if row_index == 0 {
+                spawn_plugin_detail(slot);
+            }
+        });
+    });
+}
+
+/// What a switch or an uninstall asks before it goes ahead.
+fn spawn_plugin_question(card: &mut ChildSpawnerCommands, row_index: usize) {
+    card.spawn((
+        Node {
+            display: Display::None,
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            padding: UiRect::new(Val::Px(28.0), Val::Px(0.0), Val::Px(4.0), Val::Px(6.0)),
+            ..default()
+        },
+        ViewerUiPanel::PluginConfirm(row_index),
+        FocusRegion::dialog(),
+    ))
+    .with_children(|confirm| {
+        confirm.spawn(wrapping_text(
+            ViewerUiText::PluginConfirmText(row_index),
+            MenuText::body(MenuInk::Highlight),
+        ));
+        confirm
+            .spawn(Node {
+                column_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|keys| {
+                spawn_plugin_key(keys, ViewerUiButton::PluginConfirm(row_index), "Confirm");
+                spawn_plugin_key(
+                    keys,
+                    (ViewerUiButton::PluginCancel(row_index), SafeAnswer),
+                    "Cancel",
+                );
+            });
+    });
 }
 
 /// The specifier box and the Resolve, Check updates and Rollback keys, with
@@ -2159,36 +2591,55 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
             width: Val::Percent(100.0),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(8.0),
-            padding: UiRect::all(Val::Px(12.0)),
+            padding: UiRect::all(Val::Px(10.0)),
             ..default()
         },
         Chassis::tray(),
         ViewerUiPanel::PluginInstallBar,
     ))
     .with_children(|bar| {
-        spawn_text_field(
-            bar,
-            TextField::new(
-                TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
-                "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir",
-            )
-            .mono(),
-            (
-                ViewerUiButton::PluginSpecEdit,
-                TextEntryBox(TextEntryTarget::PluginSpec),
-            ),
-            ViewerUiText::PluginSpecValue,
-        );
         bar.spawn(Node {
+            width: Val::Percent(100.0),
             flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Center,
             column_gap: Val::Px(6.0),
             row_gap: Val::Px(6.0),
             ..default()
         })
-        .with_children(|keys| {
-            spawn_plugin_key(keys, ViewerUiButton::PluginResolve, "Resolve");
-            spawn_plugin_key(keys, ViewerUiButton::PluginCheckUpdates, "Check updates");
-            spawn_plugin_key(keys, ViewerUiButton::PluginRollback, "Rollback");
+        .with_children(|line| {
+            line.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(SPEC_WIDTH),
+                min_width: Val::Px(0.0),
+                ..default()
+            })
+            .with_children(|room| {
+                spawn_text_field(
+                    room,
+                    TextField::new(
+                        TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
+                        "owner/repo, owner/repo//dir@1.2.0 or path:/dir",
+                    )
+                    .mono()
+                    .in_row(FieldWidth::Full),
+                    (
+                        ViewerUiButton::PluginSpecEdit,
+                        TextEntryBox(TextEntryTarget::PluginSpec),
+                    ),
+                    ViewerUiText::PluginSpecValue,
+                );
+            });
+            line.spawn(Node {
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|keys| {
+                spawn_plugin_key(keys, ViewerUiButton::PluginResolve, "Resolve");
+                spawn_plugin_key(keys, ViewerUiButton::PluginCheckUpdates, "Check updates");
+                spawn_plugin_key(keys, ViewerUiButton::PluginRollback, "Rollback");
+            });
         });
         bar.spawn((
             Node {
@@ -2224,10 +2675,9 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
     });
 }
 
-/// A line of the approval view. It wraps between words, and inside one too
-/// long for its column, such as a host name, so nothing a plan asks for runs
-/// off the panel.
-fn approval_text(kind: ViewerUiText, style: MenuText) -> impl Bundle {
+/// A text that wraps between words, and inside one too long for its column,
+/// such as a host name, so nothing a plan asks for runs off the panel.
+fn wrapping_text(kind: ViewerUiText, style: MenuText) -> impl Bundle {
     (
         Text::default(),
         style,
@@ -2257,7 +2707,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
         FocusRegion::dialog(),
     ))
     .with_children(|plan| {
-        plan.spawn(approval_text(
+        plan.spawn(wrapping_text(
             ViewerUiText::PluginPlanSummary,
             MenuText::body(MenuInk::PRIMARY),
         ));
@@ -2276,7 +2726,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                 ViewerUiPanel::PluginPlanNode(node_index),
             ))
             .with_children(|node| {
-                node.spawn(approval_text(
+                node.spawn(wrapping_text(
                     ViewerUiText::PluginPlanNodeTitle(node_index),
                     MenuText::body(MenuInk::PRIMARY),
                 ));
@@ -2296,7 +2746,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                         MenuInk::Highlight,
                     ),
                 ] {
-                    node.spawn(approval_text(kind, MenuText::new(TextRole::Mono, ink)));
+                    node.spawn(wrapping_text(kind, MenuText::new(TextRole::Mono, ink)));
                 }
             });
         }
@@ -2315,7 +2765,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
                 "Previous",
             );
             spawn_plugin_key(pager, ViewerUiButton::PluginPlanPage(Step::Higher), "Next");
-            pager.spawn(approval_text(
+            pager.spawn(wrapping_text(
                 ViewerUiText::PluginPlanMore,
                 MenuText::body(MenuInk::MUTED),
             ));
@@ -2325,7 +2775,7 @@ fn spawn_plan_panel(body: &mut ChildSpawnerCommands) {
             (ViewerUiText::PluginPlanPreflight, MenuInk::Error),
             (ViewerUiText::PluginPlanLoss, MenuInk::Highlight),
         ] {
-            plan.spawn(approval_text(kind, MenuText::body(ink)));
+            plan.spawn(wrapping_text(kind, MenuText::body(ink)));
         }
         plan.spawn(Node {
             column_gap: Val::Px(6.0),
@@ -2438,17 +2888,32 @@ fn spawn_plugin_detail(body: &mut ChildSpawnerCommands) {
                 logs.spawn((
                     Node {
                         width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
                         padding: UiRect::all(Val::Px(8.0)),
                         overflow: Overflow::clip(),
                         ..default()
                     },
                     Chassis::well(),
                 ))
-                .with_child((
-                    Text::default(),
-                    MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
-                    ViewerUiText::PluginLogText,
-                ));
+                .with_children(|well| {
+                    for line in 0..LOG_LINES_SHOWN {
+                        well.spawn((
+                            Text::default(),
+                            MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+                            TextLayout::new_with_no_wrap(),
+                            FitText::to_node(TextRole::Mono),
+                            Node {
+                                width: Val::Percent(100.0),
+                                height: Val::Px(LOG_LINE_HEIGHT),
+                                ..default()
+                            },
+                            // For its tip.
+                            Interaction::None,
+                            TipWhenCut,
+                            ViewerUiText::PluginLogLine(line),
+                        ));
+                    }
+                });
                 spawn_plugin_key(logs, ViewerUiButton::PluginRefreshLogs, "Refresh log");
             });
     });
@@ -2543,10 +3008,10 @@ pub fn handle_plugins_buttons(
     let open = pause_menu.shows(PauseScreen::Plugins);
     let was_open = std::mem::replace(&mut *was_open, open);
     if open && !was_open {
-        panel.request_list();
+        panel.begin_visit();
     }
     if was_open && !open {
-        panel.cancel_question();
+        panel.end_visit();
     }
     if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginField) {
         if let Some(field_index) = panel.editing_field.take() {
@@ -2563,8 +3028,11 @@ pub fn handle_plugins_buttons(
         match *button {
             ViewerUiButton::PluginsRefresh => panel.request_list(),
             ViewerUiButton::PluginsPage(step) => panel.step_page(step),
-            ViewerUiButton::PluginEnable(index) => panel.begin_toggle(index, true),
-            ViewerUiButton::PluginDisable(index) => panel.begin_toggle(index, false),
+            ViewerUiButton::PluginOpen(index) => panel.toggle_open(index),
+            ViewerUiButton::PluginSwitch(index) => {
+                let enable = !panel.is_switched_on(index);
+                panel.begin_toggle(index, enable);
+            }
             ViewerUiButton::PluginRestart(index) => panel.restart(index),
             ViewerUiButton::PluginToggleConfig(index) => {
                 panel.toggle_detail(index, PluginDetail::Config);
@@ -2663,7 +3131,7 @@ pub fn tick_plugins_panel(
     mut panel: ResMut<PluginsPanel>,
 ) {
     let open = pause_menu.shows(PauseScreen::Plugins);
-    if open || panel.detail.is_some() {
+    if matches!(panel.detail, Some((_, PluginDetail::Logs))) {
         panel.tick(time.elapsed_secs_f64(), open);
     }
 }
@@ -2694,6 +3162,7 @@ pub fn update_plugins_text(
     *was_open = true;
 
     let config = panel.open_config();
+    let log = log_text(&panel);
     set_field_hints(&mut fields, |binding| match (binding, &config) {
         (TextFieldBinding::PluginField(index), Some((_, form))) => form.get(*index).map(field_hint),
         _ => None,
@@ -2708,23 +3177,32 @@ pub fn update_plugins_text(
                 );
             }
             ViewerUiText::PluginRowTitle(index) => {
-                let value = panel
-                    .plugin_at(index)
-                    .map(|plugin| truncated(&format!("{}  v{}", plugin.name, plugin.version), 60))
-                    .unwrap_or_default();
-                set_text_if_neq(&mut text, value);
+                let name = panel.row(index).map_or("", |(_, name)| name);
+                set_text_if_neq(&mut text, name);
             }
-            ViewerUiText::PluginRowBadges(index) => {
-                let value = panel.plugin_at(index).map(badges).unwrap_or_default();
-                set_text_if_neq(&mut text, value);
+            ViewerUiText::PluginRowVersion(index) => {
+                let version = panel.plugin_at(index).map_or("", |plugin| &plugin.version);
+                set_text_if_neq(&mut text, version);
             }
-            ViewerUiText::PluginRowDetail(index) => {
-                let value = panel.plugin_at(index).map(detail_line).unwrap_or_default();
-                set_text_if_neq(&mut text, value);
+            ViewerUiText::PluginRowNote(index) => {
+                let note = (panel.plugin_at(index)).and_then(|plugin| panel.row_note(plugin));
+                set_text_if_neq(&mut text, note.map_or(String::new(), |(note, _)| note));
             }
             ViewerUiText::PluginRowStatus(index) => {
-                let value = panel.plugin_at(index).map(status_label).unwrap_or_default();
-                set_text_if_neq(&mut text, value);
+                set_text_if_neq(&mut text, panel.row_state(index).0);
+            }
+            ViewerUiText::PluginRowAbout(index) => {
+                let about = panel.plugin_at(index).map_or("", |it| &it.description);
+                set_text_if_neq(&mut text, about);
+            }
+            ViewerUiText::PluginRowMessage(index) => {
+                let plugin = panel.plugin_at(index);
+                let message = plugin.map_or(String::new(), |plugin| panel.row_message(plugin));
+                set_text_if_neq(&mut text, message);
+            }
+            ViewerUiText::PluginRowFacts(index) => {
+                let facts = panel.plugin_at(index).map(facts_line).unwrap_or_default();
+                set_text_if_neq(&mut text, facts);
             }
             ViewerUiText::PluginRowViewerModules(index) => {
                 let value = panel
@@ -2734,7 +3212,7 @@ pub fn update_plugins_text(
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginConfirmText(index) => {
-                let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
+                let here = |id: &str| panel.is_row_of(index, id);
                 let value = panel
                     .confirm
                     .as_ref()
@@ -2836,22 +3314,13 @@ pub fn update_plugins_text(
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginDetailTitle => {
-                let value = match &panel.detail {
-                    Some((id, kind)) => {
-                        let name = panel
-                            .plugins
-                            .iter()
-                            .find(|plugin| &plugin.id == id)
-                            .map_or(id.as_str(), |plugin| plugin.name.as_str());
-                        match kind {
-                            PluginDetail::Config if panel.config_edited() => {
-                                format!("Settings: {name} (unsaved changes)")
-                            }
-                            PluginDetail::Config => format!("Settings: {name}"),
-                            PluginDetail::Logs => format!("Log: {name}"),
-                        }
+                let value = match panel.detail {
+                    Some((_, PluginDetail::Config)) if panel.config_edited() => {
+                        "Settings (unsaved changes)"
                     }
-                    None => String::new(),
+                    Some((_, PluginDetail::Config)) => "Settings",
+                    Some((_, PluginDetail::Logs)) => "Log",
+                    None => "",
                 };
                 set_text_if_neq(&mut text, value);
             }
@@ -2922,8 +3391,8 @@ pub fn update_plugins_text(
                     .unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
-            ViewerUiText::PluginLogText => {
-                set_text_if_neq(&mut text, log_text(&panel));
+            ViewerUiText::PluginLogLine(index) => {
+                set_text_if_neq(&mut text, log.lines().nth(index).unwrap_or_default());
             }
             _ => {}
         }
@@ -2935,22 +3404,73 @@ fn plan_node(panel: &PluginsPanel, index: usize) -> Option<&PluginInstallPlanNod
     plan.page_nodes().get(index)
 }
 
-/// Colors each row's status badge by its plugin's status.
+/// Colors what each row says of its plugin's state.
 fn style_plugin_status(
     panel: Res<PluginsPanel>,
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
-    mut badges: Query<(&ViewerUiText, &mut MenuText)>,
+    mut texts: Query<(&ViewerUiText, &mut MenuText)>,
 ) {
     if *initialized && !panel.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
 
-    for (kind, mut ink) in &mut badges {
-        if let ViewerUiText::PluginRowStatus(index) = *kind {
-            if let Some(plugin) = panel.plugin_at(index) {
-                ink.set_if_neq(MenuText::new(TextRole::Body, status_ink(plugin)));
+    for (kind, mut style) in &mut texts {
+        let ink = match *kind {
+            ViewerUiText::PluginRowStatus(index) => panel.row_state(index).1,
+            ViewerUiText::PluginRowNote(index) | ViewerUiText::PluginRowMessage(index) => panel
+                .plugin_at(index)
+                .and_then(|plugin| panel.row_note(plugin))
+                .map_or(MenuInk::SECONDARY, |(_, ink)| ink),
+            _ => continue,
+        };
+        style.set_if_neq(MenuText::body(ink));
+    }
+}
+
+/// Puts the settings form or log in the row it is open for.
+fn place_plugin_detail(
+    mut commands: Commands,
+    panel: Res<PluginsPanel>,
+    slots: Query<(Entity, &PluginDetailSlot)>,
+    details: Query<(Entity, &ViewerUiPanel, &ChildOf)>,
+) {
+    let Some((id, _)) = panel.detail.as_ref().filter(|_| panel.is_changed()) else {
+        return;
+    };
+    let Some((slot, _)) = (slots.iter()).find(|(_, slot)| panel.is_row_of(slot.0, id)) else {
+        return;
+    };
+    for (detail, kind, parent) in &details {
+        if matches!(kind, ViewerUiPanel::PluginDetail) && parent.parent() != slot {
+            commands.entity(detail).insert(ChildOf(slot));
+        }
+    }
+}
+
+/// Shows the keys that make sense now, and has those off for a moment keep
+/// the focus.
+fn show_plugin_keys(
+    mut commands: Commands,
+    panel: Res<PluginsPanel>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut keys: Query<(Entity, &ViewerUiButton, &mut Node, Has<BrieflyOff>), With<Button>>,
+) {
+    if !panel.is_changed() && added.is_empty() {
+        return;
+    }
+    for (entity, button, mut node, is_briefly_off) in &mut keys {
+        let Some(offer) = panel.offer(*button) else {
+            continue;
+        };
+        let shown = display_if(offer != Offer::Hidden);
+        set_field(&mut node, |node| &mut node.display, shown);
+        if (offer == Offer::Waiting) != is_briefly_off {
+            if is_briefly_off {
+                commands.entity(entity).remove::<BrieflyOff>();
+            } else {
+                commands.entity(entity).insert(BrieflyOff);
             }
         }
     }
@@ -2991,7 +3511,7 @@ fn log_text(panel: &PluginsPanel) -> String {
             let from = combined.len().saturating_sub(LOG_LINES_SHOWN);
             combined[from..]
                 .iter()
-                .map(|line| truncated(line, LOG_LINE_CHARS))
+                .map(|line| flatten_untrusted_line(line, MESSAGE_CHARS))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -3022,22 +3542,27 @@ pub fn update_plugins_panels(
     for (mut node, kind) in &mut panel_query {
         match *kind {
             ViewerUiPanel::PluginRow(index) => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(panel.plugin_at(index).is_some()),
-                );
+                let shown = display_if(panel.row(index).is_some());
+                set_field(&mut node, |node| &mut node.display, shown);
             }
-            ViewerUiPanel::PluginRowViewerModules(index) => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(
-                        panel
-                            .plugin_at(index)
-                            .is_some_and(|plugin| !plugin.viewer_modules.is_empty()),
-                    ),
-                );
+            ViewerUiPanel::PluginRowPart(index, part) => {
+                let plugin = panel.plugin_at(index);
+                let shown = match part {
+                    PluginRowPart::Body => panel.is_open(index),
+                    PluginRowPart::Note => {
+                        plugin.is_some_and(|plugin| panel.row_note(plugin).is_some())
+                    }
+                    PluginRowPart::About => {
+                        plugin.is_some_and(|plugin| !plugin.description.is_empty())
+                    }
+                    PluginRowPart::Message => {
+                        plugin.is_some_and(|plugin| !panel.row_message(plugin).is_empty())
+                    }
+                    PluginRowPart::ViewerModules => {
+                        plugin.is_some_and(|plugin| !plugin.viewer_modules.is_empty())
+                    }
+                };
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             ViewerUiPanel::PluginsPager => {
                 set_field(
@@ -3047,7 +3572,7 @@ pub fn update_plugins_panels(
                 );
             }
             ViewerUiPanel::PluginConfirm(index) => {
-                let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
+                let here = |id: &str| panel.is_row_of(index, id);
                 set_field(
                     &mut node,
                     |node| &mut node.display,
@@ -3166,12 +3691,24 @@ pub fn update_plugins_button_colors(
 
     let config_open = panel.open_config();
     for (button, interaction, color) in &mut button_query {
-        let enabled_when = |plugin_index: usize, applies: fn(&PluginSummary) -> bool| {
-            panel.actionable()
-                && panel.confirm.is_none()
-                && panel.previewing.is_none()
-                && panel.plugin_at(plugin_index).is_some_and(applies)
-        };
+        if let Some(offer) = panel.offer(*button) {
+            let is_on = match *button {
+                ViewerUiButton::PluginSwitch(index) => panel.is_switched_on(index),
+                ViewerUiButton::PluginToggleConfig(index) => {
+                    panel.shows_detail(index, PluginDetail::Config)
+                }
+                ViewerUiButton::PluginToggleLogs(index) => {
+                    panel.shows_detail(index, PluginDetail::Logs)
+                }
+                _ => false,
+            };
+            if offer == Offer::Ready {
+                set_button_color(color, is_on, interaction);
+            } else {
+                set_disabled_switch(color, is_on);
+            }
+            continue;
+        }
         match *button {
             ViewerUiButton::PluginsRefresh => {
                 if panel.connected && panel.support == Support::Supported {
@@ -3187,95 +3724,9 @@ pub fn update_plugins_button_colors(
                     set_disabled_button_color(color);
                 }
             }
-            ViewerUiButton::PluginEnable(index) => {
-                if enabled_when(index, |plugin| !plugin.enabled) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginDisable(index) => {
-                if enabled_when(index, |plugin| plugin.enabled) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginRestart(index) => {
-                if enabled_when(index, |plugin| plugin.enabled) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginReloadViewerModule(index) => {
-                if enabled_when(index, |plugin| {
-                    plugin.enabled && !plugin.viewer_modules.is_empty()
-                }) {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginToggleConfig(index) => {
-                let open = panel.detail.as_ref().is_some_and(|(id, kind)| {
-                    *kind == PluginDetail::Config
-                        && panel
-                            .plugin_at(index)
-                            .is_some_and(|plugin| &plugin.id == id)
-                });
-                if panel
-                    .plugin_at(index)
-                    .is_some_and(|plugin| plugin.config_panel.is_some())
-                {
-                    set_button_color(color, open, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginToggleLogs(index) => {
-                let open = panel.detail.as_ref().is_some_and(|(id, kind)| {
-                    *kind == PluginDetail::Logs
-                        && panel
-                            .plugin_at(index)
-                            .is_some_and(|plugin| &plugin.id == id)
-                });
-                set_button_color(color, open, interaction);
-            }
-            ViewerUiButton::PluginConfirm(_) => {
-                if panel
-                    .uninstall
-                    .as_ref()
-                    .is_some_and(PendingUninstall::blocked)
-                {
-                    set_disabled_button_color(color);
-                } else {
-                    set_button_color(color, false, interaction);
-                }
-            }
-            ViewerUiButton::PluginCancel(_) => set_button_color(color, false, interaction),
-            ViewerUiButton::PluginSpecEdit => set_button_color(color, false, interaction),
-            ViewerUiButton::PluginResolve => {
-                if panel.flow_idle() && !panel.spec.is_empty() {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginCheckUpdates => {
-                if panel.flow_idle() {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginRollback => {
-                if panel.flow_idle() && panel.rollback_available {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
+            ViewerUiButton::PluginOpen(_)
+            | ViewerUiButton::PluginCancel(_)
+            | ViewerUiButton::PluginSpecEdit => set_button_color(color, false, interaction),
             ViewerUiButton::PluginRollbackConfirm | ViewerUiButton::PluginRollbackCancel => {
                 set_button_color(color, false, interaction);
             }
@@ -3304,13 +3755,6 @@ pub fn update_plugins_button_colors(
                     .as_ref()
                     .is_some_and(InstallProgress::finished)
                 {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginUninstall(index) => {
-                if panel.flow_idle() && panel.plugin_at(index).is_some_and(can_uninstall) {
                     set_button_color(color, false, interaction);
                 } else {
                     set_disabled_button_color(color);
@@ -3352,20 +3796,6 @@ pub fn update_plugins_button_colors(
                     set_disabled_switch(color, active);
                 }
             }
-            ViewerUiButton::PluginSaveConfig => {
-                if panel.actionable() && panel.config_edited() {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
-            ViewerUiButton::PluginResetConfig => {
-                if panel.config_edited() {
-                    set_button_color(color, false, interaction);
-                } else {
-                    set_disabled_button_color(color);
-                }
-            }
             ViewerUiButton::PluginRefreshLogs => set_button_color(color, false, interaction),
             _ => {}
         }
@@ -3390,10 +3820,13 @@ impl Plugin for PluginsPanelPlugin {
                         update_plugins_panels,
                         update_plugins_button_colors,
                         style_plugin_status,
+                        place_plugin_detail,
+                        show_plugin_keys,
                     )
                         .after(handle_plugins_buttons),
                 ),
-            );
+            )
+            .add_systems(PostUpdate, tip_cut_texts.after(fit_texts));
     }
 }
 
@@ -3557,18 +3990,16 @@ mod tests {
         crashed.status_message = Some("exited with code 3".to_owned());
         assert_eq!(status_label(&crashed), "Crashed");
         assert_eq!(status_ink(&crashed), MenuInk::Error);
-        assert!(detail_line(&crashed).contains("exited with code 3"));
-        assert!(detail_line(&crashed).starts_with("builtin:x (alias)"));
+        assert_eq!(
+            facts_line(&crashed),
+            "builtin:x (alias) · version 1.0.0 · rust · source · layout · built-in"
+        );
 
         let mut hung = plugin("builtin:x", true);
         hung.status = PluginStatus::Running;
         hung.not_responding = true;
-        hung.status_message = Some(
-            "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".to_owned(),
-        );
         assert_eq!(status_label(&hung), "Not responding");
         assert_eq!(status_ink(&hung), MenuInk::Error);
-        assert!(detail_line(&hung).ends_with("last at 14:03:12 UTC"));
     }
 
     #[test]
@@ -3622,6 +4053,7 @@ mod tests {
                 cascade: true
             }]
         );
+        panel.fail("it is needed");
 
         panel.begin_toggle(0, false);
         panel.take_requests();
@@ -3651,6 +4083,13 @@ mod tests {
             vec![PluginsRequest::Restart {
                 plugin_id: "b".to_owned()
             }]
+        );
+        // One change at a time.
+        panel.begin_toggle(0, true);
+        assert!(panel.take_requests().is_empty());
+        panel.changed(
+            list(vec![plugin("a", false), plugin("b", true)]),
+            "Restarted b.",
         );
         // Enabling an enabled plugin does nothing.
         panel.begin_toggle(1, true);
@@ -4426,22 +4865,224 @@ mod tests {
         assert!(panel.take_projection_refresh());
     }
 
+    fn ids(panel: &PluginsPanel) -> Vec<&str> {
+        (0..PLUGIN_ROWS)
+            .filter_map(|index| panel.plugin_at(index))
+            .map(|plugin| plugin.id.as_str())
+            .collect()
+    }
+
     #[test]
     fn plugin_rows_follow_the_page_and_clamp_after_removal() {
-        let plugins: Vec<_> = (0..12)
+        let last = PLUGIN_ROWS + 1;
+        let plugins: Vec<_> = (0..=last)
             .map(|n| plugin(&format!("plugin-{n}"), true))
             .collect();
         let mut panel = ready(plugins.clone());
         assert_eq!(panel.page_count(), 2);
-        assert_eq!(panel.plugin_at(9).unwrap().id, "plugin-9");
+        assert_eq!(ids(&panel).len(), PLUGIN_ROWS);
         panel.step_page(Step::Higher);
-        assert_eq!(panel.plugin_at(0).unwrap().id, "plugin-10");
-        assert_eq!(panel.plugin_at(1).unwrap().id, "plugin-11");
-        assert!(panel.plugin_at(2).is_none());
+        assert_eq!(
+            ids(&panel),
+            [format!("plugin-{PLUGIN_ROWS}"), format!("plugin-{last}")]
+        );
         assert!(!panel.can_step_page(Step::Higher));
         panel.show_list(list(plugins[..4].to_vec()));
+        panel.begin_visit();
         assert_eq!(panel.page, 0);
         assert_eq!(panel.plugin_at(0).unwrap().id, "plugin-0");
+    }
+
+    #[test]
+    fn a_new_list_leaves_every_row_where_it_is_until_the_page_opens_again() {
+        let mut panel = ready(vec![
+            plugin("a", true),
+            plugin("b", true),
+            plugin("c", true),
+        ]);
+        panel.begin_visit();
+        panel.toggle_open(1);
+        panel.toggle_open(2);
+        let new = vec![plugin("new", true), plugin("c", false), plugin("b", true)];
+        panel.show_list(list(new));
+        assert_eq!(panel.row_state(0).0, "Removed");
+        assert!(panel.plugin_at(0).is_none());
+        assert_eq!(ids(&panel), ["b", "c", "new"]);
+        assert!(!panel.is_open(0) && panel.is_open(1) && panel.is_open(2));
+
+        panel.end_visit();
+        panel.begin_visit();
+        assert_eq!(ids(&panel), ["new", "c", "b"]);
+        assert!(!panel.is_open(0) && panel.is_open(1) && panel.is_open(2));
+    }
+
+    /// The keys of row 0 that show, and whether they can be pressed.
+    fn offers(panel: &PluginsPanel) -> Vec<(&'static str, bool)> {
+        [
+            ("Switch", ViewerUiButton::PluginSwitch(0)),
+            ("Settings", ViewerUiButton::PluginToggleConfig(0)),
+            ("Logs", ViewerUiButton::PluginToggleLogs(0)),
+            ("Restart", ViewerUiButton::PluginRestart(0)),
+            ("Reload module", ViewerUiButton::PluginReloadViewerModule(0)),
+            ("Uninstall", ViewerUiButton::PluginUninstall(0)),
+        ]
+        .into_iter()
+        .filter_map(|(label, button)| match panel.offer(button).unwrap() {
+            Offer::Hidden => None,
+            offer => Some((label, offer == Offer::Ready)),
+        })
+        .collect()
+    }
+
+    fn labels(panel: &PluginsPanel) -> Vec<&'static str> {
+        offers(panel).into_iter().map(|(label, _)| label).collect()
+    }
+
+    #[test]
+    fn each_state_has_its_word_and_offers_only_what_makes_sense() {
+        use PluginStatus::{Building, Crashed, Disabled, Error, Running, Starting, Unknown};
+
+        for (status, word, ink) in [
+            (Running, "Running", MenuInk::Readout),
+            (Starting, "Starting", MenuInk::SECONDARY),
+            (Building, "Building", MenuInk::SECONDARY),
+            (Crashed, "Crashed", MenuInk::Error),
+            (Error, "Error", MenuInk::Error),
+            (Disabled, "Disabled", MenuInk::MUTED),
+            (Unknown, "Unknown", MenuInk::MUTED),
+        ] {
+            let mut summary = plugin("builtin:a", status != Disabled);
+            summary.status = status;
+            summary.status_message = Some("it says why".to_owned());
+            let panel = ready(vec![summary]);
+            assert_eq!(panel.row_state(0), (word, ink));
+            let expected: &[&str] = if status == Disabled {
+                &["Switch", "Logs"]
+            } else {
+                &["Switch", "Logs", "Restart"]
+            };
+            assert_eq!(labels(&panel), expected, "{word}");
+            let note = panel.row_note(&panel.plugins[0]);
+            let is_trouble = ink == MenuInk::Error;
+            assert_eq!(note.is_some(), is_trouble, "{word}");
+            assert_eq!(panel.row_message(&panel.plugins[0]), "it says why");
+        }
+
+        let mut silent = plugin("a", true);
+        silent.not_responding = true;
+        silent.status_message = Some("Not responding: missed 3 health checks".to_owned());
+        let panel = ready(vec![silent]);
+        assert_eq!(panel.row_state(0), ("Not responding", MenuInk::Error));
+        let note = panel.row_note(&panel.plugins[0]).unwrap();
+        assert_eq!(note, ("Missed 3 health checks".to_owned(), MenuInk::Error));
+    }
+
+    #[test]
+    fn a_plugin_with_everything_offers_every_key_and_one_without_offers_none_of_them() {
+        let mut full = with_config(plugin("github.com/o/full", true));
+        full.viewer_modules = vec![ViewerModuleSummary {
+            id: "panel".to_owned(),
+            label: "Panel".to_owned(),
+            surfaces: vec![ViewerSurfaceKind::Ui],
+            error: None,
+        }];
+        let mut panel = ready(vec![full.clone()]);
+        assert_eq!(
+            labels(&panel),
+            [
+                "Switch",
+                "Settings",
+                "Logs",
+                "Restart",
+                "Reload module",
+                "Uninstall"
+            ]
+        );
+        full.enabled = false;
+        full.status = PluginStatus::Disabled;
+        panel.show_list(list(vec![full.clone()]));
+        assert_eq!(labels(&panel), ["Switch", "Settings", "Logs", "Uninstall"]);
+
+        // A module that failed is told of without opening the row.
+        full.enabled = true;
+        full.status = PluginStatus::Running;
+        full.viewer_modules[0].error = Some("bad import".to_owned());
+        panel.show_list(list(vec![full]));
+        let note = panel.row_note(&panel.plugins[0]).unwrap();
+        assert_eq!(
+            note,
+            (
+                "Viewer module quarantined: bad import".to_owned(),
+                MenuInk::Error
+            )
+        );
+    }
+
+    #[test]
+    fn a_running_action_shows_on_its_row_and_a_failed_one_says_why_there() {
+        let mut panel = ready(vec![plugin("a", true), plugin("b", true)]);
+        panel.restart(0);
+        assert_eq!(panel.row_state(0).0, "Restarting");
+        assert_eq!(panel.row_state(1).0, "Running");
+        assert_eq!(
+            offers(&panel),
+            [("Switch", false), ("Logs", true), ("Restart", false)]
+        );
+        panel.fail("the port is taken");
+        assert_eq!(panel.row_state(0).0, "Running");
+        let note = |panel: &PluginsPanel| panel.row_note(&panel.plugins[0]);
+        assert_eq!(note(&panel).unwrap().0, "the port is taken");
+        assert_eq!(panel.row_note(&panel.plugins[1]), None);
+        assert_eq!(panel.status_line(), "2 plugins");
+
+        panel.begin_toggle(0, false);
+        assert_eq!(panel.row_state(0).0, "Checking");
+        assert_eq!(note(&panel), None, "tried again");
+        panel.resolve_preview("a", false, vec![], None);
+        assert_eq!(panel.row_state(0).0, "Disabling");
+        assert!(!panel.is_switched_on(0));
+
+        // What is asked for as the connection goes is never answered.
+        panel.set_connected(false);
+        panel.set_connected(true);
+        assert_eq!(panel.row_state(0).0, "Running");
+        assert!(offers(&panel).iter().all(|(_, is_ready)| *is_ready));
+    }
+
+    #[test]
+    fn an_update_found_shows_on_its_row_until_it_is_installed() {
+        let mut panel = ready(vec![plugin("github.com/o/app", true)]);
+        let mut update = node("github.com/o/app", "2.0.0");
+        update.is_update = true;
+        update.previous_version = Some("1.0.0".to_owned());
+        panel.show_plan(plan(vec![update]));
+        panel.cancel_plan();
+        let note = panel.row_note(&panel.plugins[0]).unwrap();
+        assert_eq!(note, ("Update 2.0.0 available".to_owned(), MenuInk::Info));
+
+        let mut updated = plugin("github.com/o/app", true);
+        updated.version = "2.0.0".to_owned();
+        panel.show_list(list(vec![updated]));
+        assert_eq!(panel.row_note(&panel.plugins[0]), None);
+    }
+
+    #[test]
+    fn closing_a_row_closes_its_log_and_a_blocked_uninstall_offers_no_confirm() {
+        let mut panel = ready(vec![plugin("github.com/o/dep", true)]);
+        panel.toggle_detail(0, PluginDetail::Logs);
+        assert!(panel.is_open(0), "the log is in the row");
+        panel.toggle_open(0);
+        assert!(panel.detail().is_none() && !panel.is_open(0));
+
+        for (blocked_by, offer) in [
+            (vec![], Offer::Ready),
+            (vec!["github.com/o/app".to_owned()], Offer::Hidden),
+        ] {
+            panel.begin_uninstall(0);
+            panel.resolve_uninstall("github.com/o/dep", blocked_by, None);
+            assert_eq!(panel.offer(ViewerUiButton::PluginConfirm(0)), Some(offer));
+            panel.cancel_pending();
+        }
     }
 
     #[test]

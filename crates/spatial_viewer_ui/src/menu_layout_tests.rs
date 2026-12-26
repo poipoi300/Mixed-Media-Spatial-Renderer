@@ -466,6 +466,7 @@ pub(super) fn show(app: &mut App, screen: ViewerUiPanel) {
             ViewerUiPanel::WindowRow(_)
             | ViewerUiPanel::WindowSessionBar
             | ViewerUiPanel::PluginRow(_)
+            | ViewerUiPanel::PluginRowPart(..)
             | ViewerUiPanel::PluginConfirm(_)
             | ViewerUiPanel::PluginDetail
             | ViewerUiPanel::PluginField(_)

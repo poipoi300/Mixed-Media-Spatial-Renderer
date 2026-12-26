@@ -941,7 +941,12 @@ pub(crate) fn drive_plugins(
     if panel.connected() != connected {
         panel.set_connected(connected);
     }
-    let requests = panel.take_requests();
+    // Untouched, the page is not drawn again.
+    let requests = if panel.has_requests() {
+        panel.take_requests()
+    } else {
+        Vec::new()
+    };
     if !connected {
         // Nothing can answer; the screen says it is not connected.
         task.queue.clear();
@@ -1016,7 +1021,9 @@ pub(crate) fn drive_plugins(
         task.poll_viewer_modules(&plugins_client, proxy.as_deref());
     }
     let busy = task.in_flight.as_ref().is_some_and(|flight| !flight.quiet);
-    panel.set_busy(busy);
+    if panel.busy() != busy {
+        panel.set_busy(busy);
+    }
 }
 
 /// What the host serves for adding sources and for item menus comes from its
@@ -1114,7 +1121,7 @@ fn apply_outcome(
         Outcome::Logs {
             plugin_id,
             result: Err(error),
-        } => panel.fail(format!("Could not read the log of {plugin_id}: {error}")),
+        } => panel.set_logs(&plugin_id, vec![format!("Could not read the log: {error}")]),
     }
     let changed = panel.take_projection_refresh();
     if changed {
