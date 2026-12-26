@@ -32,7 +32,7 @@ fn end_typing(
     catalog: &mut ControlPanelState,
     combo: &mut Option<ResMut<MenuCombobox>>,
 ) {
-    entry.cancel();
+    entry.commit_on_blur();
     catalog.blur_text();
     if let Some(combo) = combo.as_mut().filter(|combo| combo.is_open()) {
         combo.close();
@@ -178,6 +178,22 @@ mod tests {
         assert_eq!(editing(&app), Some(TextEntryTarget::Search));
         press(&mut app, Action::ToggleSearch);
         assert_eq!(editing(&app), None);
+    }
+
+    /// Leaving a Target pole by a click keeps what was typed; so does a key.
+    #[test]
+    fn a_panel_key_keeps_the_target_pole_being_typed() {
+        for action in [Action::ToggleSearch, Action::ToggleSources] {
+            let mut app = app();
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            entry.begin(TextEntryTarget::TargetPole(2), "calm sea");
+            press(&mut app, action);
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            let kept = vec![(2, "calm sea".to_owned())];
+            assert_eq!(entry.drain_submitted_poles(), kept, "{action:?}");
+            assert_eq!(entry.pole_value(2), Some("calm sea"));
+            assert!(entry.drain_cancelled_poles().is_empty());
+        }
     }
 
     /// Both would read the keys: the box would type into the list's filter.
