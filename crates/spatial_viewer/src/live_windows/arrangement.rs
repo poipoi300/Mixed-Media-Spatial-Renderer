@@ -116,9 +116,12 @@ impl WindowArrangement {
 
     /// Takes `snapshot` as the current record.
     fn record(&mut self, snapshot: WindowArrangementSnapshot) {
-        if snapshot != self.current {
+        let edited = snapshot != self.current;
+        // The history caches its own snapshot by revision. Refresh its
+        // restore point when Discover opens, without pushing an undo step.
+        if edited || snapshot.gallery_pose != self.current.gallery_pose {
             self.revision += 1;
-            if self.adopting {
+            if self.adopting || !edited {
                 self.adopted_revision = self.revision;
             }
         }
@@ -373,6 +376,32 @@ mod tests {
             gallery_size: ViewSettings::DEFAULT_DISCOVER_SIZE,
             gallery_pose: None,
         }
+    }
+
+    #[test]
+    fn undo_a_first_resize_returns_to_where_discover_opened() {
+        use crate::arrangement_history::ArrangementHistory;
+        use crate::folders::ManualArrangement;
+        let mut windows = WindowArrangement::default();
+        let mut catalog = ManualArrangement::default();
+        let mut history = ArrangementHistory::default();
+        let mut layout = snapshot(["a", "b"], WindowAnchor::Pinned(Transform::IDENTITY));
+        windows.record(layout.clone());
+        history.record(&catalog, &windows);
+        let opened = Transform::from_xyz(3., 1., -6.);
+        layout.gallery_pose = Some(opened);
+        windows.record(layout.clone());
+        history.record(&catalog, &windows);
+        assert!(!history.can_undo());
+        layout.gallery_pose = Some(Transform::from_xyz(4., 1., -6.));
+        layout.gallery_size.x += 300;
+        windows.record(layout);
+        history.record(&catalog, &windows);
+        assert!(history.undo(&mut catalog, &mut windows));
+        let restored = windows.restore.unwrap();
+        assert_eq!(restored.gallery_pose, Some(opened));
+        assert_eq!(restored.gallery_size, ViewSettings::DEFAULT_DISCOVER_SIZE);
+        assert!(!history.can_undo());
     }
 
     #[test]
