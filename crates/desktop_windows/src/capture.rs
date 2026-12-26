@@ -48,6 +48,28 @@ pub struct CapturedFrame {
     pub sequence: u64,
 }
 
+/// Inclusive bounds in visible frame pixels. Equal endpoints lock one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeLimits {
+    pub min: [u32; 2],
+    pub max: [u32; 2],
+}
+
+impl Default for ResizeLimits {
+    fn default() -> Self {
+        Self {
+            min: [1; 2],
+            max: [8192; 2],
+        }
+    }
+}
+
+impl ResizeLimits {
+    pub fn clamp(self, size: [u32; 2]) -> [u32; 2] {
+        std::array::from_fn(|i| size[i].clamp(self.min[i], self.max[i]))
+    }
+}
+
 /// A running capture of one window. Frames arrive on a thread owned by the
 /// capture; [`WindowCapture::take_frame`] hands over the newest one, so a
 /// slow consumer skips frames instead of queueing them. Dropping the capture
@@ -62,6 +84,22 @@ impl WindowCapture {
         let mailbox = Arc::new(FrameMailbox::new(options.pacing));
         let session = platform::CaptureSession::start(window.0, options, Arc::clone(&mailbox))?;
         Ok(Self { mailbox, session })
+    }
+
+    /// Current client constraints, absent for fixed-size or view-only windows.
+    pub fn resize_limits(&self) -> Option<ResizeLimits> {
+        self.session
+            .resize_limits()
+            .filter(|limits| limits.min != limits.max)
+    }
+
+    /// Ask the application to relayout. Send a final request with `dragging`
+    /// false on release. Only a delivered frame establishes the new size.
+    pub fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+        let limits = self
+            .resize_limits()
+            .ok_or(Error::UnsupportedFeature("resizing this window"))?;
+        self.session.request_resize(limits.clamp(size), dragging)
     }
 
     /// Changes how many frames are kept, e.g. full rate while the user works

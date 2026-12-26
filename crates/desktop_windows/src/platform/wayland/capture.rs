@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,12 +20,23 @@ pub(super) struct CaptureState {
     pub(super) stop: AtomicBool,
     pub(super) refresh: AtomicBool,
     focused: AtomicBool,
+    resizable: AtomicBool,
+    resize_failed: AtomicBool,
+    pending_size: Mutex<Option<[u32; 2]>>,
 }
 
 impl CaptureState {
     fn update_focus(&self, niri: &Niri, id: u64) -> Result<(), Error> {
-        let focused = niri.window_focus(id)?.ok_or(Error::WindowClosed)?;
-        self.focused.store(focused, Ordering::Release);
+        let window = niri
+            .all_windows()?
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or(Error::WindowClosed)?;
+        self.focused.store(window.is_focused, Ordering::Release);
+        self.resizable.store(
+            window.is_floating && window.workspace_id.is_some() && window.layout.is_some(),
+            Ordering::Release,
+        );
         Ok(())
     }
 }
@@ -122,6 +133,25 @@ impl CaptureSession {
         }
     }
 
+    pub(crate) fn resize_limits(&self) -> Option<crate::ResizeLimits> {
+        match &self.0 {
+            CaptureBackend::Embedded(capture) => capture.resize_limits(),
+            CaptureBackend::Worker { state, .. } => (state.resizable.load(Ordering::Acquire)
+                && !state.resize_failed.load(Ordering::Acquire))
+            .then(crate::ResizeLimits::default),
+        }
+    }
+
+    pub(crate) fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+        match &self.0 {
+            CaptureBackend::Embedded(capture) => capture.request_resize(size, dragging),
+            CaptureBackend::Worker { state, .. } => {
+                *state.pending_size.lock().unwrap_or_else(|p| p.into_inner()) = Some(size);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn is_focused(&self) -> bool {
         match &self.0 {
             CaptureBackend::Worker { state, .. } => state.focused.load(Ordering::Acquire),
@@ -191,6 +221,18 @@ fn receive(
     let deadline = Instant::now() + FRAME_TIMEOUT;
     let mut received_video = false;
     while !state.stop.load(Ordering::Acquire) && !state.refresh.swap(false, Ordering::AcqRel) {
+        // Keep IPC off the viewer thread. Only the most recent size matters.
+        let requested = state
+            .pending_size
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(size) = requested {
+            if let Err(error) = niri.resize(id, size) {
+                log::warn!("niri resize failed for window {id}: {error}");
+                state.resize_failed.store(true, Ordering::Release);
+            }
+        }
         received_video |= stream.iterate()?;
         if received_video {
             if let Some(ready) = ready.take() {

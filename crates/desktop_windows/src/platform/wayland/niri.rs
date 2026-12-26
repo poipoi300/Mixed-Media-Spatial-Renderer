@@ -47,6 +47,14 @@ enum ScaleToSet {
 
 #[derive(Serialize)]
 enum Action {
+    SetWindowWidth {
+        id: u64,
+        change: SizeChange,
+    },
+    SetWindowHeight {
+        id: u64,
+        change: SizeChange,
+    },
     FocusWindow {
         id: u64,
     },
@@ -70,6 +78,20 @@ enum Action {
         reference: WorkspaceReference,
         focus: bool,
     },
+}
+
+#[derive(Serialize)]
+enum SizeChange {
+    SetFixed(i32),
+}
+
+fn resize_actions(id: u64, pixels: [u32; 2], scale: f64) -> [Action; 2] {
+    let [width, height] =
+        pixels.map(|v| SizeChange::SetFixed((f64::from(v) / scale).round().max(1.0) as i32));
+    [
+        Action::SetWindowWidth { id, change: width },
+        Action::SetWindowHeight { id, change: height },
+    ]
 }
 
 #[derive(Serialize)]
@@ -214,6 +236,28 @@ impl Niri {
                 window.info(self.pid, scale)
             })
             .collect())
+    }
+
+    pub(super) fn resize(&self, id: u64, pixels: [u32; 2]) -> Result<(), Error> {
+        // A tiled window shares its column. Never resize its neighbours.
+        let window = self
+            .windows()?
+            .into_iter()
+            .find(|w| w.id == id && w.is_floating)
+            .ok_or(Error::UnsupportedFeature("resizing a tiled window"))?;
+        let scales = self.scales()?;
+        let scale = window
+            .workspace_id
+            .and_then(|w| scales.get(&w))
+            .copied()
+            .filter(|s| *s > 0.0)
+            .ok_or(Error::UnsupportedFeature("unknown output scale"))?;
+        for action in resize_actions(id, pixels, scale) {
+            if !matches!(self.request(Request::Action(action))?, Response::Handled) {
+                return Err(unexpected_reply());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn contains(&self, id: u64) -> Result<bool, Error> {
@@ -477,6 +521,20 @@ pub(super) fn executable_name_for_pid(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_targets_the_floating_guest_in_logical_pixels() {
+        let [w, h] = resize_actions(35, [960, 720], 1.5)
+            .map(|action| serde_json::to_value(Request::Action(action)).unwrap());
+        assert_eq!(
+            w,
+            serde_json::json!({"Action":{"SetWindowWidth":{"id":35,"change":{"SetFixed":640}}}})
+        );
+        assert_eq!(
+            h,
+            serde_json::json!({"Action":{"SetWindowHeight":{"id":35,"change":{"SetFixed":480}}}})
+        );
+    }
 
     #[test]
     fn maps_niri_metadata_to_window_info() {

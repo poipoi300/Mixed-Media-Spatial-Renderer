@@ -72,8 +72,8 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData,
+    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+    XdgShellState, XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::socket::ListeningSocketSource;
@@ -90,7 +90,7 @@ use smithay::{
 use super::niri::executable_name_for_pid;
 use super::{platform_error, RawWindowId};
 use crate::capture::{CaptureEnd, FrameMailbox};
-use crate::{EmbeddedSessionInfo, Error, PointerButton, WindowId, WindowInfo};
+use crate::{EmbeddedSessionInfo, Error, PointerButton, ResizeLimits, WindowId, WindowInfo};
 
 const FRAME_TICK: Duration = Duration::from_millis(16);
 const DEFAULT_OUTPUT_SIZE: (i32, i32) = (1920, 1080);
@@ -100,7 +100,7 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static EMBEDDED: Mutex<Option<EmbeddedSessionHandle>> = Mutex::new(None);
 
 struct EmbeddedSnapshot {
-    window_sizes: HashMap<u64, (u32, u32)>,
+    window_sizes: HashMap<u64, ((u32, u32), ResizeLimits)>,
     focused_window: Option<u64>,
     alive: bool,
 }
@@ -148,6 +148,24 @@ impl EmbeddedCapture {
         let _ = self.commands.send(CompositorCommand::RefreshFrame(self.id));
     }
 
+    pub(super) fn resize_limits(&self) -> Option<ResizeLimits> {
+        let snapshot = snapshot_handle()?;
+        let guard = snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .alive
+            .then(|| guard.window_sizes.get(&self.id).map(|entry| entry.1))?
+    }
+
+    pub(super) fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+        self.commands
+            .send(CompositorCommand::Resize {
+                id: self.id,
+                size,
+                dragging,
+            })
+            .map_err(|_| Error::WindowClosed)
+    }
+
     pub(super) fn is_focused(&self) -> bool {
         focused_window() == Some(self.id)
     }
@@ -170,6 +188,11 @@ enum CompositorCommand {
     },
     DetachCapture(u64),
     RefreshFrame(u64),
+    Resize {
+        id: u64,
+        size: [u32; 2],
+        dragging: bool,
+    },
     FocusWindow(Option<u64>),
     PointerMotion {
         id: u64,
@@ -304,7 +327,9 @@ pub(super) fn attach_capture(
 pub(super) fn window_size(id: u64) -> Option<(u32, u32)> {
     let snapshot = snapshot_handle()?;
     let guard = snapshot.lock().unwrap_or_else(|p| p.into_inner());
-    guard.alive.then(|| guard.window_sizes.get(&id).copied())?
+    guard
+        .alive
+        .then(|| guard.window_sizes.get(&id).map(|entry| entry.0))?
 }
 
 pub(super) fn focused_window() -> Option<u64> {
@@ -490,6 +515,7 @@ struct EmbeddedWindow {
     size: (u32, u32),
     mailbox: Option<Arc<FrameMailbox>>,
     dirty: bool,
+    limits: ResizeLimits,
 }
 
 impl EmbeddedWindow {
@@ -560,7 +586,7 @@ impl CompositorStateData {
         snap.window_sizes.clear();
         for win in &self.windows {
             if win.size.0 > 0 && win.size.1 > 0 {
-                snap.window_sizes.insert(win.id, win.size);
+                snap.window_sizes.insert(win.id, (win.size, win.limits));
             }
         }
         snap.focused_window = self.focused_window;
@@ -757,6 +783,24 @@ impl CompositorStateData {
                     entry.dirty = true;
                 }
                 self.capture_window_if_due(id, true);
+            }
+            CompositorCommand::Resize { id, size, dragging } => {
+                let Some(entry) = self.window_by_id(id) else {
+                    return;
+                };
+                let Some(toplevel) = entry.window.toplevel() else {
+                    return;
+                };
+                let [w, h] = entry.limits.clamp(size);
+                toplevel.with_pending_state(|state| {
+                    state.size = Some((w as i32, h as i32).into());
+                    if dragging && entry.limits.min != entry.limits.max {
+                        state.states.set(xdg_toplevel::State::Resizing);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Resizing);
+                    }
+                });
+                toplevel.send_pending_configure();
             }
             CompositorCommand::FocusWindow(id) => {
                 let valid = id.filter(|id| self.window_by_id(*id).is_some());
@@ -1668,6 +1712,20 @@ impl CompositorHandler for CompositorStateData {
             } else if let Some((w, h)) = root.as_ref().and_then(shm_surface_size) {
                 self.windows[index].size = (w, h);
             }
+            if root.as_ref() == Some(surface) {
+                self.windows[index].limits = with_states(surface, |states| {
+                    let mut cache = states.cached_state.get::<SurfaceCachedState>();
+                    let hints = cache.current();
+                    let min = [hints.min_size.w, hints.min_size.h].map(|v| v.max(1) as u32);
+                    let max = [hints.max_size.w, hints.max_size.h];
+                    let cap = ResizeLimits::default().max;
+                    let max = std::array::from_fn(|i| {
+                        let bound = if max[i] > 0 { max[i] as u32 } else { cap[i] };
+                        bound.min(cap[i]).max(min[i])
+                    });
+                    ResizeLimits { min, max }
+                });
+            }
             if let Some(toplevel) = self.windows[index].window.toplevel() {
                 if !toplevel.is_initial_configure_sent() {
                     toplevel.send_configure();
@@ -1762,6 +1820,7 @@ impl XdgShellHandler for CompositorStateData {
             size: (0, 0),
             mailbox: None,
             dirty: true,
+            limits: ResizeLimits::default(),
         });
     }
 
