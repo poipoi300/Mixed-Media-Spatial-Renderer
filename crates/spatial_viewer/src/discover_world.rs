@@ -61,7 +61,7 @@ use crate::live_windows::{
 };
 use crate::manual_spacing::{
     cursor_world_ray_at, handle_selection_and_drag, nearest_billboard_hit, nearest_picture_hit,
-    Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
+    HeldFacing, Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
 };
 use crate::media_decode::hero_mip_level_count;
 use crate::point_cloud::ViewBounds;
@@ -2372,6 +2372,7 @@ fn spawn_card(
             Placeable {
                 grab: bounds,
                 bounds,
+                facing: HeldFacing::Billboard,
             },
             DiscoverWorldCard {
                 digest: digest.to_owned(),
@@ -4542,6 +4543,7 @@ mod tests {
                 Placeable {
                     bounds: card_bounds,
                     grab: card_bounds,
+                    facing: HeldFacing::Billboard,
                 },
                 card_transform,
                 card_global,
@@ -6347,6 +6349,7 @@ mod tests {
             Placeable {
                 grab: Rect::from_center_size(Vec2::ZERO, half_extents * 2.0),
                 bounds: Rect::from_center_size(Vec2::ZERO, half_extents * 2.0),
+                facing: HeldFacing::Billboard,
             },
             DiscoverWorldCard {
                 digest: "card-1".to_owned(),
@@ -7405,6 +7408,7 @@ mod tests {
                                 Placeable {
                                     grab: bounds,
                                     bounds,
+                                    facing: HeldFacing::Billboard,
                                 },
                             ));
                             vec![picture]

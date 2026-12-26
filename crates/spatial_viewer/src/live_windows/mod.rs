@@ -29,7 +29,7 @@ use spatial_viewer_ui::{
     WindowKeyboardFocus, WindowPicker,
 };
 
-use crate::manual_spacing::{handle_selection_and_drag, Placeable};
+use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable};
 use crate::BILLBOARD_WORLD_SIZE;
 pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
 pub(crate) use input::{view_cursor_position, LivePassthrough, ViewPointer};
@@ -270,6 +270,7 @@ impl FramedSurfaceGeometry {
                 half_width,
                 self.bar_drop + self.content.y * 0.5,
             ),
+            facing: HeldFacing::Viewer,
         }
     }
 

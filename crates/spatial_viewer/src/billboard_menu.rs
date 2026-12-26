@@ -1839,7 +1839,7 @@ mod tests {
     #[test]
     fn foreground_placeable_blocks_right_click_menu_for_billboard_behind_it() {
         use crate::image_loading::BillboardSurfaceAssets;
-        use crate::manual_spacing::Placeable;
+        use crate::manual_spacing::{HeldFacing, Placeable};
 
         let mut app = crate::test_fixtures::scene_app();
         app.init_resource::<BillboardMenuTarget>()
@@ -1912,6 +1912,7 @@ mod tests {
             Placeable {
                 grab: narrow_bar,
                 bounds: composite_bounds,
+                facing: HeldFacing::Viewer,
             },
             composite_pose,
             GlobalTransform::from(composite_pose),
