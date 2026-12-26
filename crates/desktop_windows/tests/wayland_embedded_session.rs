@@ -356,6 +356,7 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .take_frame()
             .filter(|f| (f.width, f.height) == (496, 240))
     });
+    assert_eq!(rounded.configured_size, Some([503, 241]));
     assert_pixel(&rounded, 100, 70, GREEN);
     assert_pixel(&rounded, 495, 239, BOTTOM_BLUE);
     win.toplevel.set_min_size(496, 240);

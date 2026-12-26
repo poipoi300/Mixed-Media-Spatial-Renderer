@@ -1008,7 +1008,12 @@ impl CompositorStateData {
         if let Some((w, h, pixels)) = rendered {
             self.windows[index].size = (w, h);
             self.windows[index].dirty = false;
-            mailbox.deliver(w, h, pixels);
+            let current = toplevel.current_state();
+            let configured = current
+                .size
+                .filter(|_| !current.states.contains(xdg_toplevel::State::Resizing))
+                .map(|s| [s.w as u32, s.h as u32]);
+            mailbox.deliver_configured(w, h, pixels, configured);
         }
     }
 

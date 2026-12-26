@@ -46,6 +46,9 @@ pub struct CapturedFrame {
     /// Counts frames delivered by this capture, from 0. A gap means frames
     /// were replaced before they were taken.
     pub sequence: u64,
+    /// Final xdg configure that the client committed with this frame. Its
+    /// actual dimensions may differ when the client snaps to a grid.
+    pub configured_size: Option<[u32; 2]>,
 }
 
 /// Inclusive bounds in visible frame pixels. Equal endpoints lock one axis.
@@ -180,6 +183,16 @@ impl FrameMailbox {
     }
 
     pub(crate) fn deliver(&self, width: u32, height: u32, pixels: Vec<u8>) {
+        self.deliver_configured(width, height, pixels, None);
+    }
+
+    pub(crate) fn deliver_configured(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        configured_size: Option<[u32; 2]>,
+    ) {
         let mut state = self.lock();
         let sequence = state.next_sequence;
         state.next_sequence += 1;
@@ -188,6 +201,7 @@ impl FrameMailbox {
             height,
             pixels,
             sequence,
+            configured_size,
         });
     }
 
