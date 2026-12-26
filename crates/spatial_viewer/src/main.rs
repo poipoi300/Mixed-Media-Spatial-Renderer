@@ -1633,9 +1633,8 @@ fn setup_scene(
     );
     loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
-        let (budget, yielding) = session.gpu_policy(slider_budget);
-        let constrained = session.gpu_policy_is_constrained(slider_budget);
-        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+        let (ceiling, yielding) = session.gpu_policy();
+        loading.apply_session_limit(ceiling, yielding, slider_budget);
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();

@@ -1097,7 +1097,7 @@ pub struct ImageLoadingState {
     /// after Hero completion was pushed to `completed`, so scheduler admission
     /// and `yield_complete()` never under-count them.
     piggyback_tail_active: Arc<AtomicUsize>,
-    effective_budget_override: Option<usize>,
+    session_ceiling: Option<usize>,
     slider_limit: crate::base_atlas::TextureLimit,
     allocation: Option<crate::graphics::memory::Allocation>,
     gpu_yield: bool,
@@ -1453,7 +1453,7 @@ impl ImageLoadingState {
             decode_workers: Arc::default(),
             video_workspace: 0,
             piggyback_tail_active: Arc::default(),
-            effective_budget_override: None,
+            session_ceiling: None,
             slider_limit: default(),
             allocation: None,
             gpu_yield: false,
@@ -1529,9 +1529,7 @@ impl ImageLoadingState {
         self.completed = CompletedWork::default();
         self.last_visibility = None;
         self.last_schedulable_hero = None;
-        self.texture_budget_bytes = self
-            .effective_budget_override
-            .unwrap_or(texture_budget_bytes);
+        self.texture_budget_bytes = self.capped_limit(texture_budget_bytes);
         self.total_texture_budget_bytes = self.texture_budget_bytes;
         self.max_in_flight = max_in_flight.max(1);
         self.last_reported_completed = 0;
@@ -2406,8 +2404,15 @@ impl ImageLoadingState {
             .applied
             .unwrap_or_else(|| controls.texture_budget_bytes());
         let available = self.allocation.map_or(limit, |gpu| gpu.budget_for(limit));
-        self.effective_budget_override
-            .map_or(available, |cap| cap.min(available))
+        self.capped_limit(available)
+    }
+
+    fn capped_limit(&self, limit: usize) -> usize {
+        self.session_ceiling.map_or(limit, |cap| cap.min(limit))
+    }
+
+    fn enforce_while_paused(&self) -> bool {
+        self.uploads_paused() || self.session_ceiling.is_some() || self.allocation.is_some()
     }
 
     fn cache_over_limit(&self) -> bool {
@@ -2421,33 +2426,32 @@ impl ImageLoadingState {
 
     #[cfg(test)]
     pub(crate) fn set_session_gpu_policy(&mut self, budget: usize, yielding: bool) {
-        self.set_session_gpu_policy_constrained(budget, yielding, true);
+        self.apply_session_limit(Some(budget), yielding, budget);
     }
 
-    /// Applies a session GPU policy while preserving whether the session
-    /// actually constrains the UI slider (yielding or a server ceiling below
-    /// the slider). When unconstrained, `effective_budget_override` is cleared
-    /// so normal UI slider changes retain their 450 ms debounce and do not
-    /// wipe pending Mid growth reservations.
-    pub(crate) fn set_session_gpu_policy_constrained(
+    /// Retain the ceiling even when a pending drag crosses below it. Only
+    /// a policy change may start draining during the slider settling period.
+    pub(crate) fn apply_session_limit(
         &mut self,
-        budget: usize,
+        ceiling: Option<usize>,
         yielding: bool,
-        constrained: bool,
+        slider: usize,
     ) {
         let entering_yield = yielding && !self.gpu_yield;
         let was_draining = self.budget_draining;
-        if constrained {
-            self.budget_draining = self.effective_budget_override.is_some_and(|previous| {
-                budget < previous
-                    || (budget == previous && self.budget_draining && !self.yield_complete())
-            });
-            self.effective_budget_override = Some(budget);
+        let settled = self.slider_limit.applied.unwrap_or(slider);
+        let previous = self.capped_limit(settled);
+        let had_ceiling = self.session_ceiling.is_some();
+        self.session_ceiling = ceiling;
+        let budget = self.capped_limit(settled);
+        self.budget_draining = had_ceiling
+            && (budget < previous
+                || (budget == previous && was_draining && !self.yield_complete()));
+        // When the host doesn't constrain the settled slider, leave the
+        // tier partition (including pending Mid reservations) intact.
+        if yielding || budget < settled {
             self.texture_budget_bytes = budget;
             self.total_texture_budget_bytes = budget;
-        } else {
-            self.budget_draining = false;
-            self.effective_budget_override = None;
         }
         self.gpu_yield = yielding;
         if entering_yield || (self.budget_draining && !was_draining && !yielding) {
@@ -2853,11 +2857,7 @@ pub(crate) fn enforce_billboard_atlas_budget(
     }
     state.allocation = ledger.as_deref().and_then(|l| l.snapshot());
     let total_budget = state.picture_budget(&controls);
-    if paused
-        && state.effective_budget_override.is_none()
-        && state.allocation.is_none()
-        && total_budget > 0
-    {
+    if paused && !state.enforce_while_paused() && total_budget > 0 {
         return;
     }
 
@@ -3362,7 +3362,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
         loader.sync_config(controls);
     }
     let paused = billboard_work_paused(pause_menu, catalog);
-    if paused && state.effective_budget_override.is_none() && state.allocation.is_none() {
+    if paused && !state.enforce_while_paused() {
         return;
     }
     let encoding_changed = state.texture_format != texture_encoding.format
@@ -3841,7 +3841,7 @@ fn schedule_hero_only_with_dispatcher(
     mut dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
 ) {
     let paused = billboard_work_paused(pause_menu, catalog);
-    if paused && state.effective_budget_override.is_none() && state.allocation.is_none() {
+    if paused && !state.enforce_while_paused() {
         return;
     }
     state.texture_format = texture_encoding.format;
@@ -4106,9 +4106,7 @@ pub(crate) fn publish_image_loading_stats(
         next.texture_bytes_used = usage.used;
         next.fixed_gpu_bytes = usage.fixed;
         if let Some(controls) = controls {
-            next.texture_budget_bytes = state
-                .effective_budget_override
-                .unwrap_or_else(|| controls.texture_budget_bytes());
+            next.texture_budget_bytes = state.capped_limit(controls.texture_budget_bytes());
         }
     }
 
@@ -9233,7 +9231,7 @@ mod tests {
         // the near residents' displacement bar, so three consecutive rejected
         // scheduling passes mark pending inadmissible without flickering on a
         // single unlucky weighted sample.
-        state.effective_budget_override = Some(budget);
+        state.session_ceiling = Some(budget);
         let mut menu = PauseMenuState::default();
         menu.resume();
         let mut app = scheduler_app(state, 1, 2, menu);
@@ -10932,6 +10930,50 @@ mod tests {
                 );
                 assert!(device.state().cache_churn.evicted_for_arrivals > 0);
             }
+        }
+    }
+
+    #[test]
+    fn device_retirement_session_ceiling_survives_slider_debounce() {
+        use crate::session_stream::{apply_session_gpu_policy, SessionStreamTask};
+        let mut device = PictureDevice::full(3, 1, 1);
+        let session = SessionStreamTask::from_health(
+            spatial_api::HealthResponse {
+                status: "ok".into(),
+                capabilities: vec![spatial_api::CAPABILITY_DELTA_STREAM.into()],
+            },
+            Some(2048),
+        )
+        .unwrap();
+        device
+            .app
+            .insert_resource(session)
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(
+                Update,
+                apply_session_gpu_policy.before(enforce_billboard_atlas_budget),
+            );
+        for frame in 0..24 {
+            if frame == 1 {
+                device.slider(1024);
+            } else if frame == 12 {
+                device.slider(6144);
+            }
+            device.step();
+            let expected = if (6..17).contains(&frame) {
+                1024 * MIB - device.other
+            } else {
+                2048 * MIB
+            };
+            assert_eq!(
+                device.state().total_texture_budget_bytes,
+                expected,
+                "frame={frame}"
+            );
         }
     }
 
@@ -14541,7 +14583,7 @@ mod tests {
             let mut state = ImageLoadingState::new(vec![p.clone()], 64 * 1024 * 1024, 2, 0);
             state.ignore_receive_time_budget = true;
             if gpu_yield {
-                state.set_session_gpu_policy_constrained(64 * 1024 * 1024, true, true);
+                state.set_session_gpu_policy(64 * 1024 * 1024, true);
             }
             let cancel = CancelToken::new();
             state.in_flight.insert(
