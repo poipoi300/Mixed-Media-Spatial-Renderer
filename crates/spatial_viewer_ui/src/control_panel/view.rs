@@ -364,6 +364,7 @@ fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
                 key_node(false),
                 HudKey::raised(),
                 ViewerUiButton::OpenCatalogSources,
+                crate::hover_tip::HoverTip::default(),
             ))
             .with_children(|key| {
                 key.spawn((

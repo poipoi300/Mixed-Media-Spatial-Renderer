@@ -1111,7 +1111,16 @@ fn build_app(
                     handle_billboard_buttons,
                     handle_folder_buttons,
                     handle_edit_buttons,
-                    (handle_search_buttons, handle_score_buttons).chain(),
+                    (
+                        handle_search_buttons,
+                        handle_score_buttons,
+                        (
+                            spatial_viewer_ui::read_panel_shortcut,
+                            spatial_viewer_ui::apply_panel_shortcut,
+                        )
+                            .chain(),
+                    )
+                        .chain(),
                     apply_search_typing,
                     (handle_debug_buttons, spatial_viewer_ui::announce_benchmark).chain(),
                     handle_performance_buttons,

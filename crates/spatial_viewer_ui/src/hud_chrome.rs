@@ -7,7 +7,7 @@ use bevy::ui::{
 use bevy::window::PrimaryWindow;
 use spatial_theme::Rgba;
 
-use crate::hover_tip::HoverTip;
+use crate::hover_tip::{HoverTip, TipSurface};
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, BackedMark, CapButton, Chassis, Corner,
@@ -36,6 +36,7 @@ impl Plugin for HudFramePlugin {
     fn build(&self, app: &mut App) {
         app.init_non_send_resource::<crate::text_edit::TextClipboard>()
             .init_resource::<crate::HudVisibility>()
+            .init_resource::<crate::PanelShortcut>()
             .add_systems(
                 PostUpdate,
                 (
@@ -85,6 +86,7 @@ impl Plugin for HudFramePlugin {
                         .after(crate::handle_billboard_buttons)
                         .after(crate::handle_folder_buttons)
                         .after(crate::handle_search_buttons)
+                        .after(crate::apply_panel_shortcut)
                         .before(crate::update_control_panels),
                     // After this frame's typing and before anything takes the
                     // submits it queues.
@@ -475,8 +477,7 @@ fn animate_expand_arrows(
     }
 }
 
-/// Names the HUD's icon-only buttons in their tips, with the shortcut each
-/// has now.
+/// Names the HUD's icon buttons, and those with a shortcut, in their tips.
 fn name_icon_buttons(
     bindings: Res<ControlBindings>,
     added: Query<(), Added<ViewerUiButton>>,
@@ -490,6 +491,14 @@ fn name_icon_buttons(
             ViewerUiButton::UndoArrangement => ("Undo", Some(Action::Undo)),
             ViewerUiButton::RedoArrangement => ("Redo", Some(Action::Redo)),
             ViewerUiButton::TogglePerformancePill => ("Performance details", None),
+            ViewerUiButton::ToggleBillboardsPill => ("Billboards", Some(Action::ToggleBillboards)),
+            ViewerUiButton::ToggleFolderPill => ("Folders", Some(Action::ToggleFolders)),
+            ViewerUiButton::ToggleSearchPill => ("Search", Some(Action::ToggleSearch)),
+            ViewerUiButton::PauseMenu => ("Menu", Some(Action::PauseMenu)),
+            ViewerUiButton::OpenCatalogSources => ("Sources", Some(Action::ToggleSources)),
+            ViewerUiButton::Discover(crate::discovery_panel::Action::Open) => {
+                ("Discover images", Some(Action::ToggleDiscover))
+            }
             _ => continue,
         };
         let shortcut = action.filter(|action| bindings.chords(*action).next().is_some());
@@ -718,6 +727,7 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((
             Dock,
+            TipSurface,
             Chassis::dock(),
             chassis_drop_shadow(),
             Node {
@@ -778,8 +788,14 @@ pub(crate) fn spawn_dock(parent: &mut ChildSpawnerCommands) {
                     ..default()
                 })
                 .with_children(|unit| {
-                    let mut seat =
-                        unit.spawn((Button, action, kind, cap_seat(52.0), CapButton::default()));
+                    let mut seat = unit.spawn((
+                        Button,
+                        action,
+                        kind,
+                        cap_seat(52.0),
+                        CapButton::default(),
+                        HoverTip::default(),
+                    ));
                     if matches!(kind, DockCap::Menu) {
                         // The same cap must stay clickable over the pause scrim.
                         seat.insert(GlobalZIndex(1));
@@ -1193,6 +1209,35 @@ mod tests {
             tips(&mut app),
             ["Undo (Ctrl+Y)", "Redo", "Performance details"]
         );
+    }
+
+    /// Every button of a panel with a key of its own names that key.
+    #[test]
+    fn panel_buttons_say_their_keys() {
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .add_systems(Update, name_icon_buttons);
+        crate::spawn_viewer_ui(&mut app.world_mut().commands());
+        app.update();
+        let world = app.world_mut();
+        let tips: Vec<String> = world
+            .query_filtered::<&HoverTip, With<ViewerUiButton>>()
+            .iter(world)
+            .map(|tip| tip.0.clone())
+            .collect();
+        for expected in [
+            "Billboards (Ctrl+B)",
+            "Folders (Ctrl+G)",
+            "Search (Ctrl+F)",
+            "Sources (Ctrl+O)",
+            "Discover images (Ctrl+I)",
+            "Menu (Esc)",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == expected),
+                "{expected}: {tips:?}"
+            );
+        }
     }
 
     #[test]

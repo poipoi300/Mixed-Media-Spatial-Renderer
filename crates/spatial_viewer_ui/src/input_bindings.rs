@@ -874,10 +874,25 @@ actions! {
     DiscoverPreviewSaveSelected,
     PauseMenu,
     ShowControls,
+    ToggleSearch,
+    ToggleDiscover,
+    ToggleSources,
+    ToggleBillboards,
+    ToggleFolders,
     ToggleHud,
 }
 
 impl Action {
+    /// The keys that open and close a panel. They answer while text is typed
+    /// too, as long as they are chords that type nothing.
+    pub(crate) const PANEL_KEYS: [Self; 5] = [
+        Self::ToggleSearch,
+        Self::ToggleDiscover,
+        Self::ToggleSources,
+        Self::ToggleBillboards,
+        Self::ToggleFolders,
+    ];
+
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|action| action.key() == key)
     }
@@ -976,7 +991,14 @@ impl Action {
             | Self::DiscoverPreviewToggleSelect
             | Self::DiscoverPreviewOpenExternal
             | Self::DiscoverPreviewSaveSelected => ActionCategory::Discovery,
-            Self::PauseMenu | Self::ShowControls | Self::ToggleHud => ActionCategory::Interface,
+            Self::PauseMenu
+            | Self::ShowControls
+            | Self::ToggleSearch
+            | Self::ToggleDiscover
+            | Self::ToggleSources
+            | Self::ToggleBillboards
+            | Self::ToggleFolders
+            | Self::ToggleHud => ActionCategory::Interface,
         }
     }
 
@@ -1080,6 +1102,11 @@ impl Action {
             Self::DiscoverPreviewSaveSelected => "Save selected images from preview",
             Self::PauseMenu => "Pause menu; steps back through menus",
             Self::ShowControls => "Show these controls",
+            Self::ToggleSearch => "Open or close Search, ready to type",
+            Self::ToggleDiscover => "Open or close Discover",
+            Self::ToggleSources => "Open or close the catalog's sources",
+            Self::ToggleBillboards => "Open or close Billboards",
+            Self::ToggleFolders => "Open or close Folders",
             Self::ToggleHud => "Hide or show the interface",
         }
     }
@@ -1112,7 +1139,13 @@ impl Action {
 
     pub fn context(self) -> ActionContext {
         match self {
-            Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
+            Self::PauseMenu
+            | Self::ShowControls
+            | Self::ToggleSearch
+            | Self::ToggleDiscover
+            | Self::ToggleSources
+            | Self::ToggleBillboards
+            | Self::ToggleFolders => ActionContext::Everywhere,
             Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
             Self::TextSelectAll
             | Self::TextCopy
@@ -1365,6 +1398,13 @@ impl Action {
             Self::DiscoverPreviewSaveSelected => shared(Press, Self::DiscoverSaveSelected),
             Self::PauseMenu => own(Press, const { &[key(KeyCode::Escape)] }),
             Self::ShowControls => own(Press, const { &[key(KeyCode::F1)] }),
+            Self::ToggleSearch => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyF)] }),
+            // I for images, O for open, G for groups: Ctrl with a letter that
+            // neither flies, selects nor edits text.
+            Self::ToggleDiscover => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyI)] }),
+            Self::ToggleSources => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyO)] }),
+            Self::ToggleBillboards => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyB)] }),
+            Self::ToggleFolders => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyG)] }),
             Self::ToggleHud => own(Press, const { &[key(KeyCode::KeyH)] }),
         }
     }
@@ -1620,7 +1660,9 @@ impl ControlBindings {
             !owner.modifies_another()
                 && owner.context().overlaps(action.context())
                 && slots.iter().flatten().any(|other| {
-                    let more_modifiers = other.double_tap == chord.double_tap
+                    // Also over a double-tap with fewer modifiers: Ctrl+F
+                    // pressed twice never fits the view as F twice does.
+                    let more_modifiers = (chord.double_tap || !other.double_tap)
                         && other.modifiers != chord.modifiers
                         && chord.modifiers.is_within(other.modifiers)
                         && other.modifiers.is_within(held);
@@ -1846,16 +1888,23 @@ impl InputReading<'_> {
             action.reads_while_typing() || action.context() == ActionContext::TextEntry
         };
         let keys_stand_down = self.focus.typing && !reads_anyway;
+        let held = Modifiers::held(self.keys);
+        // Ctrl with a key types nothing, but Ctrl+Alt is AltGr, which does.
+        let types_nothing = |chord: Chord| {
+            self.focus.text_typing
+                && Action::PANEL_KEYS.contains(&action)
+                && chord.modifiers.contains(Modifier::Ctrl)
+                && (chord.modifiers.contains(Modifier::Alt) || !held.contains(Modifier::Alt))
+        };
         let is_taken = |chord: Chord| {
             let is_menu_key = self.focus.menu_control
                 && action.context().is_discover()
                 && chord.modifiers.is_within(Modifiers::SHIFT)
                 && matches!(chord.input, Input::Key(key) if MenuKey::of(key, false).is_some());
             is_menu_key
-                || (keys_stand_down && chord.input.is_keyboard())
+                || (keys_stand_down && chord.input.is_keyboard() && !types_nothing(chord))
                 || (in_world_panel && self.bindings.turns_camera(chord))
         };
-        let held = Modifiers::held(self.keys);
         self.bindings.chords(action).any(|chord| {
             !is_taken(chord)
                 && (!chord.double_tap || self.taps.doubled(chord.input))
@@ -2768,6 +2817,70 @@ mod tests {
         assert!(!snap.sec_pressed && !snap.mid_pressed);
     }
 
+    /// The panel keys answer in the scene and while text is typed, but not to
+    /// AltGr or a window that has the keyboard, and Ctrl+F twice in a row is
+    /// never the double-tapped F that fits the view.
+    #[test]
+    fn panel_keys_answer_while_typing_and_leave_the_bare_keys_alone() {
+        #[derive(Resource, Default)]
+        struct Pressed(Vec<Action>);
+        fn sample(input: ControlInput, mut out: ResMut<Pressed>) {
+            let read = Action::ALL.iter().copied();
+            out.0 = read.filter(|&action| input.just_pressed(action)).collect();
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<Pressed>()
+            .add_systems(Update, (update_control_input_state, sample).chain());
+        let press = |app: &mut App, held: &[KeyCode], key: KeyCode| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            held.iter().for_each(|&modifier| keys.press(modifier));
+            keys.clear();
+            keys.press(key);
+            app.update();
+            app.world().resource::<Pressed>().0.clone()
+        };
+        let ctrl = [KeyCode::ControlLeft];
+        for (key, action) in [
+            (KeyCode::KeyF, Action::ToggleSearch),
+            (KeyCode::KeyI, Action::ToggleDiscover),
+            (KeyCode::KeyO, Action::ToggleSources),
+            (KeyCode::KeyB, Action::ToggleBillboards),
+            (KeyCode::KeyG, Action::ToggleFolders),
+        ] {
+            for typing in [false, true] {
+                let mut focus = app.world_mut().resource_mut::<TypingFocus>();
+                (focus.typing, focus.text_typing) = (typing, typing);
+                let discover = |pressed: Vec<Action>| -> Vec<Action> {
+                    let world = pressed.into_iter();
+                    world
+                        .filter(|action| action.category() != ActionCategory::Discovery)
+                        .collect()
+                };
+                for _ in 0..2 {
+                    assert_eq!(discover(press(&mut app, &ctrl, key)), [action], "{typing}");
+                }
+            }
+            let alt_gr = [KeyCode::ControlLeft, KeyCode::AltRight];
+            assert!(!press(&mut app, &alt_gr, key).contains(&action), "{key:?}");
+            *app.world_mut().resource_mut::<TypingFocus>() = TypingFocus {
+                typing: true,
+                window_keyboard: true,
+                ..default()
+            };
+            assert!(!press(&mut app, &ctrl, key).contains(&action), "{key:?}");
+            *app.world_mut().resource_mut::<TypingFocus>() = TypingFocus::default();
+            assert!(!press(&mut app, &[], key).contains(&action), "{key:?}");
+        }
+    }
+
     #[test]
     fn modal_open_gates_world_actions_while_keeping_discover_and_everywhere_active() {
         #[derive(Resource, Default)]
@@ -2811,8 +2924,6 @@ mod tests {
             keys.press(KeyCode::ControlLeft);
             keys.press(KeyCode::KeyZ);
             keys.press(KeyCode::ShiftLeft);
-            keys.press(KeyCode::KeyI);
-            keys.press(KeyCode::Escape);
         }
         app.update();
 
@@ -2821,6 +2932,13 @@ mod tests {
             !snap.trajectory && !snap.play_pause && !snap.undo && !snap.add_to_selection,
             "world actions must stay silent while a modal (such as 2D Discover) is open"
         );
+        // Without Ctrl: with it, I opens and closes Discover.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyI);
+        keys.press(KeyCode::Escape);
+        app.update();
+        let snap = app.world().resource::<Snapshot>();
         assert!(
             snap.discover_range_select && snap.discover_preview && snap.pause_menu,
             "Discovery and Everywhere actions must stay active while 2D Discover is open"

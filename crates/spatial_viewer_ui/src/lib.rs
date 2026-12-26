@@ -58,6 +58,7 @@ pub use menu_style::{
     MenuInk, MenuSlider, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
 };
 mod notices;
+mod panel_shortcuts;
 pub mod plugin_surfaces;
 mod plugins_panel;
 pub mod scenery;
@@ -138,6 +139,7 @@ pub use input_bindings::{
     TypingFocus, UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
+pub use panel_shortcuts::{apply_panel_shortcut, read_panel_shortcut, PanelShortcut};
 pub use plugin_surfaces::{
     handle_plugin_ui_interactions, plugin_hud_suspended, position_plugin_hud_slots,
     resolve_tone_color, sanitize_plugin_text, spawn_plugin_hud_layer,
