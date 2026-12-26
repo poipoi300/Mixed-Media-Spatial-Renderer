@@ -273,25 +273,40 @@ pub(crate) fn fit_selection_to_view(
                 )
             })
             .collect();
-        let pictures = scene
+        let pictures: Vec<(Vec3, Vec2)> = scene
             .image_points
             .iter()
             .filter(|point| is_fitted(point.image_id))
-            .flat_map(|point| {
+            .map(|point| {
                 let half = loaded
                     .get(&point.image_id)
                     .copied()
                     .unwrap_or_else(|| content_half_extents(point.source_size, cube_size))
                     * point.scale;
-                billboard_view_corners(shown(point), settled.rotation, half)
-            });
+                (shown(point), half)
+            })
+            .collect();
+        let pictures: Vec<Vec3> = match pictures[..] {
+            // It ends up straight ahead, so how it will be turned is known.
+            [(center, half)] => {
+                let (back, up) = (*settled.back(), *settled.up());
+                let turned = billboard_rotation(back, back, up, facing.axis);
+                billboard_view_corners(center, turned, half).into()
+            }
+            _ => pictures
+                .into_iter()
+                .flat_map(|(center, half)| {
+                    picture_corners(center, half, settled.rotation, facing.axis)
+                })
+                .collect(),
+        };
         let folders = selection
             .selected_folders()
             .filter(|_| picture.is_none())
             .filter_map(|key| scene.folders.get(key))
             .filter(|folder| folder.visible)
             .flat_map(|folder| folder_corners(folder_center(folder), folder.size));
-        pictures.chain(folders).collect()
+        pictures.into_iter().chain(folders).collect()
     };
     let placeable_corners = placeables
         .iter()
@@ -322,9 +337,7 @@ pub(crate) fn fit_selection_to_view(
 
 /// The corners of everything the catalog shows, seen by a camera turned by
 /// `rotation`: every picture shown full size, loaded or not, as large as its
-/// cube and square to the view, and every folder's cube. Pictures that only
-/// turn about an axis each face the camera's place their own way, so all of
-/// the room one can turn in counts.
+/// cube, and every folder's cube.
 fn catalog_corners(
     scene: &ExplorerScene,
     rotation: Quat,
@@ -338,19 +351,8 @@ fn catalog_corners(
         .iter()
         .filter(|point| point.scale >= 1.0)
         .flat_map(|point| {
-            let center = picture_center(point);
-            let half = half_cube * point.scale;
-            let (flat, solid) = match axis {
-                BillboardFacingAxis::All => {
-                    let half = Vec2::splat(half);
-                    (Some(billboard_view_corners(center, rotation, half)), None)
-                }
-                BillboardFacingAxis::X | BillboardFacingAxis::Y | BillboardFacingAxis::Z => {
-                    (None, Some(folder_corners(center, Vec3::splat(half * 2.0))))
-                }
-            };
-            let flat = flat.into_iter().flatten();
-            flat.chain(solid.into_iter().flatten())
+            let half = Vec2::splat(half_cube * point.scale);
+            picture_corners(picture_center(point), half, rotation, axis)
         });
     let folders = scene
         .folders
@@ -359,6 +361,32 @@ fn catalog_corners(
         .filter(|folder| folder.visible)
         .flat_map(|folder| folder_corners(folder_center(folder), folder.size));
     pictures.chain(folders).collect()
+}
+
+/// The corners of one of several pictures, seen by a camera turned by
+/// `rotation`: square to the view, or with a facing axis all of the room it
+/// can turn in, since each faces the camera's place its own way.
+fn picture_corners(
+    center: Vec3,
+    half: Vec2,
+    rotation: Quat,
+    axis: BillboardFacingAxis,
+) -> impl Iterator<Item = Vec3> {
+    let up = match axis {
+        BillboardFacingAxis::All => None,
+        BillboardFacingAxis::X => Some(Vec3::X),
+        BillboardFacingAxis::Y => Some(Vec3::Y),
+        BillboardFacingAxis::Z => Some(Vec3::Z),
+    };
+    let flat = up
+        .is_none()
+        .then(|| billboard_view_corners(center, rotation, half));
+    let solid = up.map(|up| {
+        let half = Vec3::splat(half.x) + up * (half.y - half.x);
+        folder_corners(center, half * 2.0)
+    });
+    let flat = flat.into_iter().flatten();
+    flat.chain(solid.into_iter().flatten())
 }
 
 /// Where a camera looking straight at the front of the catalog, level and
@@ -923,6 +951,90 @@ mod tests {
             let flight = app.world().resource::<CameraFlight>();
             let (_, turned) = flight.flight.as_ref().unwrap().sample(1.0);
             assert_eq!(turned.is_none(), mode == CameraMode::FreeLook, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn pictures_that_turn_about_an_axis_are_fitted_whole() {
+        use bevy::ecs::system::RunSystemOnce;
+        use spatial_viewer_ui::ControlBindings;
+
+        let points: Vec<BillboardPoint> = [Vec3::ZERO, Vec3::new(9.0, 3.0, -4.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, at)| {
+                crate::test_fixtures::point_with(id, at, |point| {
+                    point.source_size = Some(UVec2::new(1600, 900));
+                })
+            })
+            .collect();
+        let scene = crate::test_fixtures::scene_with_points(points.clone());
+        let half = content_half_extents(points[0].source_size, scene.billboard_world_size);
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        let camera = crate::test_fixtures::camera_at(Transform::default())
+            .with_perspective(perspective.clone())
+            .spawn(app.world_mut());
+        let fit = ControlBindings::default().slots(Action::FitSelection)[0];
+        let Some(spatial_viewer_ui::Input::Key(fit)) = fit.map(|chord| chord.input) else {
+            panic!("a key fits the selection");
+        };
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(fit);
+        let tan = (perspective.fov * 0.5).tan() * Vec2::new(perspective.aspect_ratio, 1.0);
+        for axis in [
+            BillboardFacingAxis::All,
+            BillboardFacingAxis::X,
+            BillboardFacingAxis::Y,
+            BillboardFacingAxis::Z,
+        ] {
+            app.world_mut()
+                .resource_mut::<BillboardFacingSettings>()
+                .axis = axis;
+            for (yaw, pitch) in [(0.0, 0.0), (0.7, -0.4), (2.0, 0.5)] {
+                let eye = Transform::from_xyz(20.0, 10.0, 60.0).with_rotation(Quat::from_euler(
+                    EulerRot::YXZ,
+                    yaw,
+                    pitch,
+                    0.0,
+                ));
+                *app.world_mut().get_mut::<Transform>(camera).unwrap() = eye;
+                for fitted in [&points[..1], &points[..]] {
+                    app.world_mut()
+                        .resource_mut::<SelectionState>()
+                        .select_only_images(fitted.iter().map(|point| point.image_id));
+                    app.world_mut()
+                        .run_system_once(fit_selection_to_view)
+                        .unwrap();
+                    let flight = app.world().resource::<CameraFlight>();
+                    let at = flight.destination().unwrap();
+                    let reach = fitted
+                        .iter()
+                        .flat_map(|point| {
+                            let to_camera = (at - point.position).normalize();
+                            let turned =
+                                billboard_rotation(to_camera, *eye.back(), *eye.up(), axis);
+                            billboard_view_corners(point.position, turned, half)
+                        })
+                        .map(|corner| {
+                            let local = eye.rotation.inverse() * (corner - at);
+                            assert!(local.z < 0.0);
+                            (local.truncate().abs() / (-local.z * tan)).max_element()
+                        })
+                        .fold(0.0, f32::max);
+                    let what = format!("{axis:?}, {} of them, {yaw} {pitch}", fitted.len());
+                    assert!(reach <= 1.0 + 1e-3, "{what}: {reach}");
+                    if fitted.len() == 1 {
+                        assert!(reach > 0.999, "{what}: {reach}");
+                    }
+                }
+            }
         }
     }
 
