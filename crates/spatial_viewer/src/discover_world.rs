@@ -2826,7 +2826,7 @@ fn animate_minimizing_cards(
 mod tests {
     use super::*;
     use crate::image_loading::{billboard_rotation, BillboardWorldSize, MediaBillboard};
-    use crate::manual_spacing::HeldFacing;
+    use crate::manual_spacing::{HeldFacing, TranslateGizmo};
     use crate::scene_pointer::ScenePointerPlugin;
     use crate::test_fixtures::{mouse_button, run_input, set_primary_cursor};
     use crate::video_controls::ray_rect_hit;
@@ -5531,8 +5531,14 @@ mod tests {
         assert!(node.size().min_element() > 1.0, "it is laid out");
         let share = pose.translation / DISCOVER_UI_LOGICAL_SIZE.as_vec2() - 0.5;
         let local = geometry.content_center() + geometry.content * share * Vec2::new(1.0, -1.0);
-        let row = on_screen(&mut app, root.transform_point(local.extend(0.0)));
+        let row_at = root.transform_point(local.extend(0.0));
+        let row = on_screen(&mut app, row_at);
         set_primary_cursor(app.world_mut(), Some(row));
+        // The arrows that move the panel lie over it, but not over its menu.
+        let mut arrows = app.world_mut().resource_mut::<TranslateGizmo>();
+        arrows.set_for_test(panel, row_at - Vec3::X * 1.2, 2.0);
+        let mut selection = app.world_mut().resource_mut::<SelectionState>();
+        selection.select_only([], [], [panel]);
         app.update();
         let hovered = |app: &mut App| {
             let mut rows = app

@@ -739,6 +739,9 @@ fn resolve_scene_pointer(
         if *place != PointerOwner::Space {
             return place.clone();
         }
+        // A menu is over the gizmos too.
+        let layers =
+            |layer| layers(layer) && (offers.menu_on.is_none() || layer == PointerLayer::Scene);
         let owner = offers
             .topmost(layers)
             .cloned()
