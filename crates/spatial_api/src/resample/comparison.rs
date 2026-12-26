@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 fn noise(w: u32, h: u32, alpha: bool) -> Vec<u8> {
     let mut seed = 123456789u32;
     let mut pixels = vec![0; (w * h * 4) as usize];
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
@@ -117,7 +117,7 @@ fn matches_original_lanczos() {
     .chain((1..=24).map(|n| (2 * n, 2 * n, n, n)))
     {
         let mut edges = noise(w, h, true);
-        for (i, px) in edges.chunks_exact_mut(4).enumerate() {
+        for (i, px) in edges.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i as u32 % w;
             let y = i as u32 / w;
             let value = if x < w / 2 { 0 } else { 255 };

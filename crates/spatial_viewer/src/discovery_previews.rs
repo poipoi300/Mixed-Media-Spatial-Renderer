@@ -1610,7 +1610,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgba16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<4>().0)
+            {
                 dst[0] = u16_to_u8_rounded(px[0]);
                 dst[1] = u16_to_u8_rounded(px[1]);
                 dst[2] = u16_to_u8_rounded(px[2]);
@@ -1620,7 +1625,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgb16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<3>().0)
+            {
                 dst[0] = u16_to_u8_rounded(px[0]);
                 dst[1] = u16_to_u8_rounded(px[1]);
                 dst[2] = u16_to_u8_rounded(px[2]);
@@ -1630,7 +1640,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageLuma16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, &y) in out.chunks_exact_mut(4).zip(buf.as_raw().iter()) {
+            for (dst, &y) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().iter())
+            {
                 let y8 = u16_to_u8_rounded(y);
                 dst[0] = y8;
                 dst[1] = y8;
@@ -1641,7 +1656,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageLumaA16(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(2)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<2>().0)
+            {
                 let y8 = u16_to_u8_rounded(px[0]);
                 dst[0] = y8;
                 dst[1] = y8;
@@ -1652,7 +1672,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgb32F(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<3>().0)
+            {
                 dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -1662,7 +1687,12 @@ fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: u
         }
         image::DynamicImage::ImageRgba32F(buf) => {
             let mut out = vec![0u8; total_bytes];
-            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+            for (dst, px) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(buf.as_raw().as_chunks::<4>().0)
+            {
                 dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -1705,7 +1735,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba8(rgba) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 255.0);
                     *dst_px = [
                         lut[px[0] as usize] * a,
@@ -1718,7 +1748,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb8(rgb) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         lut[px[0] as usize],
                         lut[px[1] as usize],
@@ -1738,7 +1768,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageLumaA8(luma_a) => {
                 let stride = src_w as usize * 2;
                 let row = &luma_a.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<2>().0) {
                     let a = f32::from(px[1]) * (1.0 / 255.0);
                     let l = lut[px[0] as usize] * a;
                     *dst_px = [l, l, l, a];
@@ -1747,7 +1777,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba16(rgba16) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 65535.0);
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(
@@ -1766,7 +1796,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb16(rgb16) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(
                             f32::from(px[0]) * (1.0 / 65535.0),
@@ -1793,7 +1823,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageLumaA16(luma_a16) => {
                 let stride = src_w as usize * 2;
                 let row = &luma_a16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<2>().0) {
                     let a = f32::from(px[1]) * (1.0 / 65535.0);
                     let l = spatial_api::resample::srgb_f32_to_linear(
                         f32::from(px[0]) * (1.0 / 65535.0),
@@ -1804,7 +1834,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgb32F(rgb32) => {
                 let stride = src_w as usize * 3;
                 let row = &rgb32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<3>().0) {
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(px[0]),
                         spatial_api::resample::srgb_f32_to_linear(px[1]),
@@ -1816,7 +1846,7 @@ fn downsample_dynamic_image_into(
             image::DynamicImage::ImageRgba32F(rgba32) => {
                 let stride = src_w as usize * 4;
                 let row = &rgba32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
-                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = px[3].clamp(0.0, 1.0);
                     *dst_px = [
                         spatial_api::resample::srgb_f32_to_linear(px[0]) * a,
@@ -1948,7 +1978,7 @@ impl MipHelper {
     /// Counts one more helper in `helpers`, unless it holds `limit` already.
     fn take(helpers: &'static AtomicUsize, limit: usize) -> Option<Self> {
         helpers
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |helpers| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |helpers| {
                 (helpers < limit).then_some(helpers + 1)
             })
             .ok()
@@ -2885,7 +2915,12 @@ mod tests {
             let mip0 = (width as usize) * (height as usize) * 4;
             // Noise in every channel, with clear and opaque stretches.
             let mut state = 0x9e37_79b9u32 ^ width.rotate_left(16) ^ height;
-            for (i, pixel) in parallel[..mip0].chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in parallel[..mip0]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;

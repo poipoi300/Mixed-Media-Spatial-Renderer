@@ -2055,7 +2055,7 @@ mod tests {
             label: "Spatial Minimap".to_owned(),
             description: "Interactive 2D spatial density radar".to_owned(),
             wit_world: spatial_viewer_sandbox::SUPPORTED_WIT_WORLD.to_owned(),
-            sha256: "853d6d676d7c3a61fec73064f4b7a18e502b33516c0b3bc1390f90a0e06d4cbf".to_owned(),
+            sha256: "857070f8c48727b51579577488d0189b7f426c58e808e1ca839ae1c0f33ab5d9".to_owned(),
             byte_len: 0,
             surfaces: vec![
                 ViewerSurfaceKind::Ui,
@@ -2084,7 +2084,7 @@ mod tests {
             default_visible: true,
             config_rev: 1,
             settings: Default::default(),
-            artifact_url: "/viewer-plugins/artifacts/853d6d676d7c3a61fec73064f4b7a18e502b33516c0b3bc1390f90a0e06d4cbf".to_owned(),
+            artifact_url: "/viewer-plugins/artifacts/857070f8c48727b51579577488d0189b7f426c58e808e1ca839ae1c0f33ab5d9".to_owned(),
             backend_actions: Vec::new(),
             backend_http_routes: Vec::new(),
         }
@@ -2102,7 +2102,7 @@ mod tests {
             label: "Catalog Lens".to_owned(),
             description: "Live catalog summary metrics".to_owned(),
             wit_world: spatial_viewer_sandbox::SUPPORTED_WIT_WORLD.to_owned(),
-            sha256: "f664819066f2d49d8d909641977bf255c9741f712496751ac7c4416db61db088".to_owned(),
+            sha256: "fb106bdd035c8210f00334c1fe9749262de0fd9f1e9f4c0a0cb0d959879c21b2".to_owned(),
             byte_len: 0,
             surfaces: vec![ViewerSurfaceKind::Ui, ViewerSurfaceKind::PixelBuffer],
             permissions: vec![
@@ -2125,7 +2125,7 @@ mod tests {
             default_visible: true,
             config_rev: 1,
             settings: Default::default(),
-            artifact_url: "/viewer-plugins/artifacts/f664819066f2d49d8d909641977bf255c9741f712496751ac7c4416db61db088".to_owned(),
+            artifact_url: "/viewer-plugins/artifacts/fb106bdd035c8210f00334c1fe9749262de0fd9f1e9f4c0a0cb0d959879c21b2".to_owned(),
             backend_actions: Vec::new(),
             backend_http_routes: vec![ViewerHttpRoute {
                 prefix: "/catalog/summary".to_owned(),

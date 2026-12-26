@@ -377,8 +377,10 @@ impl FilterTable {
             let tail = 3 + (end - 3) / 4 * 4;
             general(&mut dst[tail..end], &self.spans[tail..end]);
             for (chunk, spans) in dst[3..tail]
-                .chunks_exact_mut(4)
-                .zip(self.spans[3..tail].chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(self.spans[3..tail].as_chunks::<4>().0)
             {
                 let windows: [_; 4] = std::array::from_fn(|i| {
                     let start = spans[i].start as usize;
@@ -487,7 +489,7 @@ fn render_band(
                 let slot = (v_span.start as usize + 1 + i) % ring_len;
                 &ring[slot * dst_w_usize..(slot + 1) * dst_w_usize]
             });
-            for (dx, pixel) in out_row.chunks_exact_mut(4).enumerate() {
+            for (dx, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let filtered = half(weights, |i| rows[i][dx]);
                 pixel.copy_from_slice(&encode_pixel(encoder, filtered));
             }
@@ -515,7 +517,7 @@ fn render_band(
                 }
             }
         }
-        for (dx, pixel) in out_row.chunks_exact_mut(4).enumerate() {
+        for (dx, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel.copy_from_slice(&encode_pixel(
                 encoder,
                 maximum(lo[dx], minimum(hi[dx], acc[dx])),
@@ -651,7 +653,7 @@ pub fn downsample_rgba8_linear_antiring_parallel_into(
     let render = |first: usize, band: &mut [u8]| {
         render_band(&horiz, &vert, first, band, &mut |sy, buf| {
             let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
-            for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+            for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
                 let a = f32::from(px[3]) * (1.0 / 255.0);
                 *dst_px = [
                     lut[px[0] as usize] * a,
@@ -735,7 +737,7 @@ mod tests {
                 }
             }
             let down = downsample_rgba8_linear_antiring(&src, src_w, src_w, dst_w, dst_w);
-            for px in down.chunks_exact(4) {
+            for px in down.as_chunks::<4>().0 {
                 if px[3] > 0 {
                     assert!(
                         px[2] <= 1,
@@ -758,7 +760,7 @@ mod tests {
             }
         }
         let down = downsample_rgba8_linear_antiring(&src, w, h, 100, 25);
-        for px in down.chunks_exact(4) {
+        for px in down.as_chunks::<4>().0 {
             assert!(
                 (40..=220).contains(&px[0]),
                 "anti-ringed Lanczos3 must never undershoot below 40 or overshoot above 220, got {}",
@@ -782,8 +784,8 @@ mod tests {
         }
         let down = downsample_rgba8_linear_antiring(&src, w, h, 199, 32);
         let row = &down[16 * 199 * 4..17 * 199 * 4];
-        let min_v = row.chunks_exact(4).map(|p| p[0]).min().unwrap();
-        let max_v = row.chunks_exact(4).map(|p| p[0]).max().unwrap();
+        let min_v = row.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap();
+        let max_v = row.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap();
         assert!(
             max_v - min_v > 180,
             "fine stripe contrast must stay sharp across odd downscale ratios: min={min_v}, max={max_v}"

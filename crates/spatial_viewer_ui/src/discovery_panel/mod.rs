@@ -957,7 +957,7 @@ pub fn apply_discover_pointer(
         return;
     }
 
-    hovered.sort_by(|left, right| right.stack_index.cmp(&left.stack_index));
+    hovered.sort_by_key(|left| std::cmp::Reverse(left.stack_index));
     let mut prefix_len = hovered.len();
     let mut pressed_target = None;
     for (index, hit) in hovered.iter().enumerate() {

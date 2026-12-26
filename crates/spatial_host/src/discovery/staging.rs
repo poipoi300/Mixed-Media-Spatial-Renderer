@@ -1242,16 +1242,26 @@ const THUMB_PNG_V3_CHUNK: [u8; 21] = make_png_v3_chunk();
 
 fn has_transparency(img: &image::DynamicImage) -> bool {
     match img {
-        image::DynamicImage::ImageRgba8(buf) => buf.as_raw().chunks_exact(4).any(|px| px[3] < 255),
-        image::DynamicImage::ImageLumaA8(buf) => buf.as_raw().chunks_exact(2).any(|px| px[1] < 255),
-        image::DynamicImage::ImageRgba16(buf) => {
-            buf.as_raw().chunks_exact(4).any(|px| px[3] < u16::MAX)
+        image::DynamicImage::ImageRgba8(buf) => {
+            buf.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] < 255)
         }
-        image::DynamicImage::ImageLumaA16(buf) => {
-            buf.as_raw().chunks_exact(2).any(|px| px[1] < u16::MAX)
+        image::DynamicImage::ImageLumaA8(buf) => {
+            buf.as_raw().as_chunks::<2>().0.iter().any(|px| px[1] < 255)
         }
+        image::DynamicImage::ImageRgba16(buf) => buf
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] < u16::MAX),
+        image::DynamicImage::ImageLumaA16(buf) => buf
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|px| px[1] < u16::MAX),
         image::DynamicImage::ImageRgba32F(buf) => {
-            buf.as_raw().chunks_exact(4).any(|px| px[3] < 1.0)
+            buf.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] < 1.0)
         }
         _ => false,
     }
@@ -1306,7 +1316,7 @@ fn downsample_dynamic_linear_antiring(
             image::DynamicImage::ImageRgb8(buf) => {
                 let row_start = (sy as usize) * (src_w as usize) * 3;
                 let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 3];
-                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(3)) {
+                for (out_px, px) in dst_row.iter_mut().zip(row.as_chunks::<3>().0) {
                     *out_px = [
                         lut[px[0] as usize],
                         lut[px[1] as usize],
@@ -1318,7 +1328,7 @@ fn downsample_dynamic_linear_antiring(
             image::DynamicImage::ImageRgba8(buf) => {
                 let row_start = (sy as usize) * (src_w as usize) * 4;
                 let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 4];
-                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(4)) {
+                for (out_px, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 255.0);
                     *out_px = [
                         lut[px[0] as usize] * a,
@@ -1331,7 +1341,7 @@ fn downsample_dynamic_linear_antiring(
             image::DynamicImage::ImageRgb16(buf) => {
                 let row_start = (sy as usize) * (src_w as usize) * 3;
                 let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 3];
-                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(3)) {
+                for (out_px, px) in dst_row.iter_mut().zip(row.as_chunks::<3>().0) {
                     *out_px = [
                         spatial_api::resample::srgb_f32_to_linear(
                             f32::from(px[0]) * (1.0 / 65535.0),
@@ -1349,7 +1359,7 @@ fn downsample_dynamic_linear_antiring(
             image::DynamicImage::ImageRgba16(buf) => {
                 let row_start = (sy as usize) * (src_w as usize) * 4;
                 let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 4];
-                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(4)) {
+                for (out_px, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
                     let a = f32::from(px[3]) * (1.0 / 65535.0);
                     *out_px = [
                         spatial_api::resample::srgb_f32_to_linear(
@@ -1377,7 +1387,7 @@ fn downsample_dynamic_linear_antiring(
             image::DynamicImage::ImageLumaA16(buf) => {
                 let row_start = (sy as usize) * (src_w as usize) * 2;
                 let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 2];
-                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(2)) {
+                for (out_px, px) in dst_row.iter_mut().zip(row.as_chunks::<2>().0) {
                     let a = f32::from(px[1]) * (1.0 / 65535.0);
                     let l = spatial_api::resample::srgb_f32_to_linear(
                         f32::from(px[0]) * (1.0 / 65535.0),
@@ -1426,7 +1436,7 @@ fn encode_rgba_bounded_lossless(
         (rgba.as_raw().as_slice(), ExtendedColorType::Rgba8)
     } else {
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in rgba.as_raw().chunks_exact(4) {
+        for px in rgba.as_raw().as_chunks::<4>().0 {
             rgb.extend_from_slice(&px[..3]);
         }
         rgb_buf = rgb;
@@ -1459,7 +1469,13 @@ fn encode_thumbnail(decoded: image::DynamicImage, max_side: u32) -> Result<Vec<u
     // Always encode perceptually identical lossless PNG (RGB8 when opaque,
     // RGBA8 when transparent) — never lossy 4:2:0 JPEG.
     loop {
-        let keep_alpha = transparent && rgba.as_raw().chunks_exact(4).any(|px| px[3] < 255);
+        let keep_alpha = transparent
+            && rgba
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] < 255);
         if let Some(bytes) = encode_rgba_bounded_lossless(&rgba, keep_alpha)? {
             return Ok(bytes);
         }

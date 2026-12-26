@@ -983,7 +983,7 @@ mod linux_netns {
         fn ioctl(fd: i32, request: usize, ...) -> i32;
         fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
         fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
-        fn open(path: *const u8, flags: i32, ...) -> i32;
+        fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         fn close(fd: i32) -> i32;
         fn prctl(option: i32, ...) -> i32;
@@ -1171,7 +1171,7 @@ mod linux_netns {
 
     fn write_proc_file(path_nul: &[u8], data: &[u8], ignore_missing: bool) -> io::Result<()> {
         // SAFETY: `path_nul` is NUL-terminated and `data` is a valid byte slice.
-        let fd = unsafe { open(path_nul.as_ptr(), O_WRONLY | O_CLOEXEC) };
+        let fd = unsafe { open(path_nul.as_ptr().cast(), O_WRONLY | O_CLOEXEC) };
         if fd < 0 {
             let err = io::Error::last_os_error();
             if ignore_missing && err.raw_os_error() == Some(ENOENT) {
@@ -1201,7 +1201,7 @@ mod linux_netns {
     }
 
     fn send_fd(sock: i32, fd: i32) -> io::Result<()> {
-        let mut payload = [b'o'];
+        let mut payload = *b"o";
         let mut iov = IoVec {
             iov_base: payload.as_mut_ptr().cast(),
             iov_len: payload.len(),

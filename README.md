@@ -49,7 +49,7 @@ and [Pexels photographs](https://www.pexels.com/license/) on pushes to `main`.
 
 ## Requirements
 
-- Git and Rust 1.89. `rustup` reads [rust-toolchain.toml](rust-toolchain.toml)
+- Git and Rust 1.100. `rustup` reads [rust-toolchain.toml](rust-toolchain.toml)
   automatically. The launcher also needs **Python 3.12 or newer**.
 - A GPU and driver supported by Bevy. The viewer allows Vulkan, Metal and
   OpenGL by default. See [rendering notes](docs/design.md) for the DX12

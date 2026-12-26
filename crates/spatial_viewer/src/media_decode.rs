@@ -177,7 +177,7 @@ fn resample_video(src: &[u8], source: UVec2, size: UVec2, dst: &mut [u8]) {
         0
     } else {
         SPARE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_sub(extra))
             })
             .unwrap()

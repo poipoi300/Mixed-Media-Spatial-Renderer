@@ -325,7 +325,7 @@ fn tasks() -> TaskSummary {
 
 fn source(index: usize) -> SourceEntry {
     let mut config = ControlValues::new();
-    if index % 2 == 0 {
+    if index.is_multiple_of(2) {
         config.insert(
             "path".into(),
             ControlValue::Text(format!("/data/pictures/{index}/{LONG_NAME}")),
@@ -401,7 +401,7 @@ fn plugin_panel(index: usize) -> PluginUiPanelSpec {
         module_key: format!("arranger-{index}/panel"),
         plugin_alias: format!("arranger-{index}"),
         title: LONG_NAME.into(),
-        anchor: if index % 2 == 0 {
+        anchor: if index.is_multiple_of(2) {
             PluginPanelAnchor::LeftStack
         } else {
             PluginPanelAnchor::RightColumn

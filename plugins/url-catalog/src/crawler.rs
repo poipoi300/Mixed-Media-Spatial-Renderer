@@ -919,8 +919,7 @@ fn run_external_process(
     let stderr_text = String::from_utf8_lossy(&stderr)
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .next_back()
+        .rfind(|line| !line.is_empty())
         .unwrap_or_default()
         .to_owned();
     Ok(ExternalOutput {

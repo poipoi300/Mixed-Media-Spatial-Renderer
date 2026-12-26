@@ -408,7 +408,7 @@ viewer_dispatch_actions = ["inspect_item"]
 
 ## Deterministic Packaging with `spatial_viewer_pack`
 
-Rust `1.89` with the `wasm32-unknown-unknown` target is pinned in
+Rust `1.100` with the `wasm32-unknown-unknown` target is pinned in
 `rust-toolchain.toml`. Use `spatial_viewer_pack` to produce reproducible,
 component-wrapped, pre-validated `.wasm` artifacts with zero host path leakage:
 

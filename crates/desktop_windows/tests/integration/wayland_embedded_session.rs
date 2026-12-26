@@ -693,8 +693,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
         } = event
         {
             let resizing = states
-                .chunks_exact(4)
-                .any(|s| s == (xdg_toplevel::State::Resizing as u32).to_ne_bytes());
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|s| *s == (xdg_toplevel::State::Resizing as u32).to_ne_bytes());
             state.size = Some((width, height, resizing));
         }
     }

@@ -528,7 +528,7 @@ mod accept {
                 || {
                     if remaining_resets > 0 {
                         remaining_resets -= 1;
-                        let kind = if remaining_resets % 2 == 0 {
+                        let kind = if remaining_resets.is_multiple_of(2) {
                             io::ErrorKind::ConnectionReset
                         } else {
                             io::ErrorKind::ConnectionAborted

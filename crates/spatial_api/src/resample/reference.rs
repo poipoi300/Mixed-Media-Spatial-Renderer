@@ -371,7 +371,7 @@ pub fn downsample_rgba8_linear_antiring_into(
     let stride = src_w as usize * 4;
     downsample_rows_linear_antiring_into(src_w, src_h, dst_w, dst_h, out, |sy, buf| {
         let row = &src[sy as usize * stride..(sy as usize + 1) * stride];
-        for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+        for (dst_px, px) in buf.iter_mut().zip(row.as_chunks::<4>().0) {
             let a = f32::from(px[3]) * (1.0 / 255.0);
             *dst_px = [
                 lut[px[0] as usize] * a,

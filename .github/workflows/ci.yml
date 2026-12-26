@@ -71,10 +71,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
         with:
           components: rustfmt
-      - name: Pin RUSTUP_TOOLCHAIN to installed 1.89.0 toolchain
+      - name: Pin RUSTUP_TOOLCHAIN to installed 1.100 toolchain
         run: |
           ACTIVE="$(rustup default | awk '{print $1}')"
           if [ -n "$ACTIVE" ]; then

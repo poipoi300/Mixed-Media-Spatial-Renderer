@@ -227,10 +227,15 @@ const DETAIL: usize = 4;
 fn paint_row(samples: &[Vec4], row: usize, bytes: &mut [u8]) {
     let z = row / DETAIL;
     let t = ((row % DETAIL) as f32 + 0.5) / DETAIL as f32;
-    for (x, cell) in bytes.chunks_exact_mut(4 * DETAIL).enumerate() {
+    for (x, cell) in bytes
+        .as_chunks_mut::<{ 4 * DETAIL }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let i = z * (GRID + 1) + x;
         let [a, b, c, d] = [i, i + 1, i + GRID + 1, i + GRID + 2].map(|i| samples[i]);
-        for (u, pixel) in cell.chunks_exact_mut(4).enumerate() {
+        for (u, pixel) in cell.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let s = (u as f32 + 0.5) / DETAIL as f32;
             let sample = if s + t < 1. {
                 a + (b - a) * s + (c - a) * t

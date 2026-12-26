@@ -697,7 +697,11 @@ mod tests {
                 .map_async(MapMode::Read, |result| result.unwrap());
             device.poll(PollType::wait_indefinitely()).unwrap();
             let data = buffer.slice(..).get_mapped_range();
-            let actual = data.chunks_exact(256).flat_map(|row| &row[..8 * 4]);
+            let actual = data
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .flat_map(|row| &row[..8 * 4]);
             let max = actual
                 .zip(expected)
                 .map(|(a, b)| a.abs_diff(b))

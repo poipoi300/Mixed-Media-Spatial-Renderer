@@ -32,7 +32,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "MIT"
-rust-version = "1.89"
+rust-version = "1.100"
 
 [workspace.dependencies]
 bevy_math = "0.18.1"
