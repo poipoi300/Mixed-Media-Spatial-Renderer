@@ -8,7 +8,7 @@ use crate::input_bindings::{Action, ControlInput};
 use crate::text_entry::{TextEntry, TextEntryTarget};
 use crate::{
     BillboardControls, ControlPanelState, DiscoverInWorld, FolderControls, HudVisibility,
-    PauseMenuState, SearchControls, UiInputCapture,
+    MenuCombobox, PauseMenuState, SearchControls, UiInputCapture,
 };
 
 /// The panel key pressed this frame. Read on its own because [`ControlInput`]
@@ -25,6 +25,20 @@ pub fn read_panel_shortcut(input: ControlInput, mut pressed: ResMut<PanelShortcu
     }
 }
 
+/// Takes the keyboard from whatever is typed into, before a panel opens or
+/// closes: a text box, or the filter of an open list.
+fn end_typing(
+    entry: &mut TextEntry,
+    catalog: &mut ControlPanelState,
+    combo: &mut Option<ResMut<MenuCombobox>>,
+) {
+    entry.cancel();
+    catalog.blur_text();
+    if let Some(combo) = combo.as_mut().filter(|combo| combo.is_open()) {
+        combo.close();
+    }
+}
+
 /// Opens the panel whose key was pressed, or closes it when it is open. The
 /// drawers sit in the interface behind menus: their keys do nothing while a
 /// menu covers it, and bring it back when it is hidden.
@@ -38,6 +52,7 @@ pub fn apply_panel_shortcut(
     mut catalog: ResMut<ControlPanelState>,
     mut discover: ResMut<Panel>,
     mut entry: ResMut<TextEntry>,
+    mut combo: Option<ResMut<MenuCombobox>>,
     in_world: Option<Res<DiscoverInWorld>>,
     mut capture: Option<ResMut<UiInputCapture>>,
 ) {
@@ -45,9 +60,10 @@ pub fn apply_panel_shortcut(
     match action {
         Action::ToggleDiscover => {
             if pause.discovering() {
-                entry.cancel();
+                end_typing(&mut entry, &mut catalog, &mut combo);
                 pause.close_discovery();
-            } else {
+            } else if discover.available() {
+                end_typing(&mut entry, &mut catalog, &mut combo);
                 crate::discovery_panel::open(
                     &mut discover,
                     &mut pause,
@@ -60,8 +76,7 @@ pub fn apply_panel_shortcut(
             return;
         }
         Action::ToggleSources => {
-            entry.cancel();
-            catalog.blur_text();
+            end_typing(&mut entry, &mut catalog, &mut combo);
             if pause.catalog_options_open() {
                 pause.resume();
             } else {
@@ -90,7 +105,7 @@ pub fn apply_panel_shortcut(
         return;
     }
     if opened {
-        catalog.blur_text();
+        end_typing(&mut entry, &mut catalog, &mut combo);
         entry.begin(TextEntryTarget::Search, search.query());
     } else if entry.editing() == Some(TextEntryTarget::Search) {
         entry.cancel();
@@ -100,6 +115,7 @@ pub fn apply_panel_shortcut(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choice_control::{ComboChoices, ComboOwner};
 
     fn app() -> App {
         let mut app = App::new();
@@ -112,6 +128,7 @@ mod tests {
             .init_resource::<ControlPanelState>()
             .init_resource::<Panel>()
             .init_resource::<TextEntry>()
+            .init_resource::<MenuCombobox>()
             .add_systems(Update, apply_panel_shortcut);
         app
     }
@@ -161,6 +178,23 @@ mod tests {
         assert_eq!(editing(&app), Some(TextEntryTarget::Search));
         press(&mut app, Action::ToggleSearch);
         assert_eq!(editing(&app), None);
+    }
+
+    /// Both would read the keys: the box would type into the list's filter.
+    #[test]
+    fn the_search_key_closes_an_open_list_but_not_from_behind_a_menu() {
+        let mut app = app();
+        let list = |app: &App| app.world().resource::<MenuCombobox>().is_open();
+        app.world_mut()
+            .resource_mut::<MenuCombobox>()
+            .toggle(ComboOwner::DiscoverSampler, ComboChoices::default());
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        press(&mut app, Action::ToggleSearch);
+        assert!(list(&app));
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        press(&mut app, Action::ToggleSearch);
+        assert!(!list(&app));
+        assert!(app.world().resource::<TextEntry>().is_active());
     }
 
     #[test]
