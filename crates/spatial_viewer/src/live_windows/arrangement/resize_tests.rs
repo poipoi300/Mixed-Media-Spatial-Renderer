@@ -388,8 +388,16 @@ fn a_reply_after_history_settles_still_keeps_the_opposite_edge() {
 #[test]
 fn redo_supersedes_a_late_undo_even_if_the_old_image_is_still_visible() {
     let (mut app, root) = fixture(false);
-    let larger = UVec2::new(800, 300);
-    resize(&mut app, root, larger, false);
+    // The top edge leaves the bar in place. The target can therefore
+    // match both the stale image and its pose while undo is outstanding.
+    let larger = UVec2::new(500, 400);
+    app.world_mut().write_message(FrameResize {
+        root,
+        size: larger,
+        edge: IVec2::Y,
+        dragging: false,
+    });
+    app.update();
     deliver(&mut app, root, larger);
     undo(&mut app);
     for _ in 0..7 {
