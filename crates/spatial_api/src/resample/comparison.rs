@@ -127,3 +127,23 @@ fn matches_original_lanczos() {
         }
     }
 }
+
+#[test]
+fn encoder_matches_srgb_at_bucket_and_rounding_boundaries() {
+    let encoder = SrgbEncoder::shared();
+    for (i, &(_, threshold)) in encoder.buckets.iter().enumerate() {
+        let start = (SrgbEncoder::FIRST + i as u32) << 16;
+        for bits in [start, start + 0xffff, threshold.to_bits()] {
+            for value in (bits - 2..=bits + 2)
+                .map(f32::from_bits)
+                .filter(|x| x.is_finite())
+            {
+                assert_eq!(
+                    encoder.encode(value),
+                    reference::linear_f32_to_srgb_u8(value),
+                    "{value}"
+                );
+            }
+        }
+    }
+}

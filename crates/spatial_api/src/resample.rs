@@ -35,6 +35,52 @@ pub fn linear_f32_to_srgb_u8(l: f32) -> u8 {
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+// Split the linear range at the exponent and top seven mantissa bits.
+// Each bucket covers less than one sRGB code (the largest change is at
+// white, ~112 codes per unit times a bucket width of 1/256). Find the
+// actual rounding boundary with the original transfer function, so the
+// hot loop only needs one table read and a comparison.
+struct SrgbEncoder {
+    buckets: [(u8, f32); 13 * 128 + 1],
+}
+
+impl SrgbEncoder {
+    // 2^-13 still rounds to black.
+    const BLACK: f32 = 1.0 / 8192.0;
+    const FIRST: u32 = Self::BLACK.to_bits() >> 16;
+
+    fn shared() -> &'static Self {
+        static ENCODER: OnceLock<SrgbEncoder> = OnceLock::new();
+        ENCODER.get_or_init(|| Self {
+            buckets: std::array::from_fn(|i| {
+                let mut low = (Self::FIRST + i as u32) << 16;
+                let mut high = low + 0xffff;
+                let base = linear_f32_to_srgb_u8(f32::from_bits(low));
+                if linear_f32_to_srgb_u8(f32::from_bits(high)) == base {
+                    return (base, f32::INFINITY);
+                }
+                while low + 1 < high {
+                    let mid = (low + high) / 2;
+                    if linear_f32_to_srgb_u8(f32::from_bits(mid)) == base {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                (base, f32::from_bits(high))
+            }),
+        })
+    }
+
+    #[inline]
+    fn encode(&self, linear: f32) -> u8 {
+        let value = linear.clamp(Self::BLACK, 1.0);
+        let index = (value.to_bits() >> 16) - Self::FIRST;
+        let (base, threshold) = self.buckets[index as usize];
+        base + u8::from(value >= threshold)
+    }
+}
+
 /// Cached 256-entry 8-bit sRGB to linear-light lookup table.
 #[inline]
 pub fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -269,6 +315,7 @@ fn downsample_rows_linear_antiring_dyn(
     let mut lo = vec![[f32::INFINITY; 4]; dst_w_usize];
     let mut hi = vec![[f32::NEG_INFINITY; 4]; dst_w_usize];
 
+    let encoder = SrgbEncoder::shared();
     let mut loaded_until = 0u32;
 
     for (dy, v_span) in vert.spans.iter().enumerate() {
@@ -356,9 +403,9 @@ fn downsample_rows_linear_antiring_dyn(
                 let pg = acc[dx][1].clamp(lo[dx][1], hi[dx][1]);
                 let pb = acc[dx][2].clamp(lo[dx][2], hi[dx][2]);
                 let inv_a = 1.0 / clamped_a;
-                out_row[o] = linear_f32_to_srgb_u8(pr * inv_a);
-                out_row[o + 1] = linear_f32_to_srgb_u8(pg * inv_a);
-                out_row[o + 2] = linear_f32_to_srgb_u8(pb * inv_a);
+                out_row[o] = encoder.encode(pr * inv_a);
+                out_row[o + 1] = encoder.encode(pg * inv_a);
+                out_row[o + 2] = encoder.encode(pb * inv_a);
                 out_row[o + 3] = (clamped_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             } else {
                 out_row[o..o + 4].fill(0);
