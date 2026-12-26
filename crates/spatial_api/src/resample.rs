@@ -308,6 +308,11 @@ fn horizontal(src: &[Pixel], weights: &[f32], span: &TapSpan) -> Pixel {
     for (&pixel, &weight) in src.iter().zip(weights) {
         accumulate(&mut sum, pixel, weight);
     }
+    clamp_main(src, span, sum)
+}
+
+#[inline]
+fn clamp_main(src: &[Pixel], span: &TapSpan, sum: Pixel) -> Pixel {
     let main = &src[span.main_start as usize..span.main_end as usize];
     let mut lo = main[0];
     let mut hi = main[0];
@@ -348,12 +353,42 @@ impl FilterTable {
                 *pixel = horizontal(samples, self.weights_for(span), span);
             }
         };
-        if src.len() != 2 * dst.len() || dst.len() < 7 {
+        // For integer reductions, only the three pixels at either edge
+        // can have clipped support. All interior weights are identical.
+        let scale = src.len() / dst.len();
+        if !src.len().is_multiple_of(dst.len()) || dst.len() < 7 || (scale != 2 && scale < 8) {
             return general(dst, &self.spans);
         }
         let end = dst.len() - 3;
         general(&mut dst[..3], &self.spans[..3]);
         general(&mut dst[end..], &self.spans[end..]);
+        if scale != 2 {
+            // Interleave four long sums to hide addition latency, retaining
+            // tap order within each output.
+            let span = &self.spans[3];
+            let weights = self.weights_for(span);
+            let tail = 3 + (end - 3) / 4 * 4;
+            general(&mut dst[tail..end], &self.spans[tail..end]);
+            for (chunk, spans) in dst[3..tail]
+                .chunks_exact_mut(4)
+                .zip(self.spans[3..tail].chunks_exact(4))
+            {
+                let windows: [_; 4] = std::array::from_fn(|i| {
+                    let start = spans[i].start as usize;
+                    &src[start..start + weights.len()]
+                });
+                let mut sums = [[0.; 4]; 4];
+                for (i, &weight) in weights.iter().enumerate() {
+                    for j in 0..4 {
+                        accumulate(&mut sums[j], windows[j][i], weight);
+                    }
+                }
+                for j in 0..4 {
+                    chunk[j] = clamp_main(windows[j], span, sums[j]);
+                }
+            }
+            return;
+        }
         let weights = self.weights_for(&self.spans[3])[1..13].try_into().unwrap();
         for (pixel, samples) in dst[3..end].iter_mut().zip(src[1..].windows(12).step_by(2)) {
             *pixel = half(weights, |i| samples[i]);
@@ -428,7 +463,7 @@ fn downsample_rows_linear_antiring_dyn(
 
         let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
         let v_weights = vert.weights_for(v_span);
-        if src_h == 2 * dst_h && v_span.len == 14 {
+        if src_h as usize == 2 * dst_h as usize && v_span.len == 14 {
             let weights = v_weights[1..13].try_into().unwrap();
             let rows: [_; 12] = std::array::from_fn(|i| {
                 let slot = (v_span.start as usize + 1 + i) % ring_len;
