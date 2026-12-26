@@ -583,7 +583,7 @@ const RAW_POINTER_INPUT: [&str; 14] = [
 ];
 
 /// Who may read it still, and what for.
-const RAW_POINTER_INPUT_ALLOWED: [(&str, &[&str], &str); 4] = [
+const RAW_POINTER_INPUT_ALLOWED: [(&str, &[&str], &str); 5] = [
     (
         "src/live_windows/input.rs",
         &[
@@ -609,6 +609,11 @@ const RAW_POINTER_INPUT_ALLOWED: [(&str, &[&str], &str); 4] = [
         "src/components.rs",
         &["ButtonInput<MouseButton>"],
         "any button held means the user is busy",
+    ),
+    (
+        "src/state_log.rs",
+        &["ButtonInput<MouseButton>"],
+        "reports which buttons are down, and acts on nothing",
     ),
 ];
 

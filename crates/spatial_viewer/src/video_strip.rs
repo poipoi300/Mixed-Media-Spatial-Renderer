@@ -93,6 +93,16 @@ impl Plugin for VideoStripPlugin {
 #[derive(Component)]
 pub(crate) struct VideoStripRoot(VideoStripStatus);
 
+impl VideoStripRoot {
+    /// See [`VideoStripPart::pressable`].
+    pub(crate) fn controls<'a>(
+        &'a self,
+        layout: &'a StripLayout,
+    ) -> impl Iterator<Item = (VideoStripPart, Rect)> + 'a {
+        VideoStripPart::pressable(layout, &self.0)
+    }
+}
+
 impl VideoStripPart {
     /// The parts drawn apart, each with what is on it.
     const FACES: [Self; 3] = [Self::Panel, Self::VolumePopupPanel, Self::TimeBubble];
@@ -101,7 +111,17 @@ impl VideoStripPart {
     /// among them so a press between controls is still the strip's, never the
     /// video's behind it.
     fn at(point: Vec2, layout: &StripLayout, status: &VideoStripStatus) -> Option<Self> {
-        // Where they overlap, the first is on top.
+        Self::pressable(layout, status)
+            .find(|(_, region)| region.contains(point))
+            .map(|(part, _)| part)
+    }
+
+    /// The controls that are there and where. Where they overlap, the first
+    /// is on top.
+    fn pressable<'a>(
+        layout: &'a StripLayout,
+        status: &'a VideoStripStatus,
+    ) -> impl Iterator<Item = (Self, Rect)> + 'a {
         [
             Self::VolumePopupPanel,
             Self::TimelineKnob,
@@ -112,7 +132,7 @@ impl VideoStripPart {
         ]
         .into_iter()
         .filter(|part| part.shown(status))
-        .find(|part| layout.region(*part, status.normalized_time).contains(point))
+        .map(|part| (part, layout.region(part, status.normalized_time)))
     }
 
     /// Parts that open the volume popup, or keep it open, while hovered.

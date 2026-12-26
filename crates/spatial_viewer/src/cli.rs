@@ -63,6 +63,9 @@ pub struct ViewerArgs {
     /// Holds the scenery's animation (clouds, water, fire, petals) at this
     /// many seconds, from `--scenery-time`, so captures repeat.
     pub scenery_time: Option<f32>,
+    /// Where to write what each frame shows, from `--state-log`, for a
+    /// script that drives the viewer (see `state_log`).
+    pub state_log: Option<std::path::PathBuf>,
     /// Where every view places the camera, from `--camera`.
     pub camera: Option<CameraPin>,
     pub api: String,
@@ -193,6 +196,7 @@ impl ViewerArgs {
             gravity: None,
             solari: false,
             scenery_time: None,
+            state_log: None,
             camera: None,
             api: "http://127.0.0.1:8765".to_owned(),
             api_token_file: None,
@@ -331,6 +335,12 @@ impl ViewerArgs {
                         bail!("--scenery-time must be at least 0 and under 3600 seconds");
                     }
                     parsed.scenery_time = Some(seconds);
+                }
+                "--state-log" => {
+                    parsed.state_log = Some(std::path::PathBuf::from(required_value(
+                        &flag,
+                        args.next(),
+                    )?));
                 }
                 "--camera" => {
                     parsed.camera = Some(parse_camera(&required_value(&flag, args.next())?)?)
@@ -641,6 +651,9 @@ CAPTURE OPTIONS (for repeatable screenshots):
     --scenery-time <SECONDS>
                           Hold clouds, water, fire and petals at this moment (at
                           least 0, under 3600) instead of animating them
+    --state-log <FILE>    Write what every frame shows (camera, pointer, open
+                          panels, corners on screen) to FILE as JSON lines, for
+                          a script that drives the viewer
 
 EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
@@ -786,6 +799,14 @@ mod tests {
         for bad in ["-1", "nan", "inf", "3600", "1e38", "soon"] {
             assert!(parse(&["--scenery-time", bad]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_state_log_is_off_unless_asked_for() {
+        assert!(parse(&[]).unwrap().state_log.is_none());
+        let scripted = parse(&["--state-log", "state.jsonl"]).unwrap();
+        assert_eq!(scripted.state_log, Some("state.jsonl".into()));
+        assert!(parse(&["--state-log"]).is_err());
     }
 
     #[test]

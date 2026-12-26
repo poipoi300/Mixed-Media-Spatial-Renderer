@@ -136,6 +136,7 @@ mod session_stream;
 mod sources_client;
 mod sources_store;
 mod splat;
+mod state_log;
 mod stream_relay;
 mod target_viewport;
 mod trajectories;
@@ -851,6 +852,11 @@ fn build_app(
         splat::SplatSettings::default().with_budget_mib(experimental_settings.splat_budget_mib);
     apply_experimental_to_splat_settings(&experimental_settings, &mut splat_settings);
 
+    if let Some(path) = &args.state_log {
+        app.insert_resource(state_log::StateLog::create(path)?);
+        // After this frame's places and layouts are final.
+        app.add_systems(Last, state_log::write_state_log);
+    }
     if let Some(path) = args.screenshot.clone() {
         app.insert_resource(benchmark::HeadlessScreenshot::new(path));
     }

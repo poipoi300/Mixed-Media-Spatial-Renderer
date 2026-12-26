@@ -495,16 +495,17 @@ fn settle_progress(
         }
     }
     let has_rendered = crate::performance::has_billboard_texture(stats);
-    (
-        has_rendered,
-        has_rendered
-            && stats.in_flight == 0
-            && stats.upload_queue == 0
-            && stats.base_in_flight == 0
-            && !stats.base_busy
-            && stats.mid_in_flight == 0
-            && !stats.mid_busy,
-    )
+    (has_rendered, has_rendered && loader_quiet(stats))
+}
+
+/// No picture is being read, decoded or uploaded.
+pub(crate) fn loader_quiet(stats: &BillboardStats) -> bool {
+    stats.in_flight == 0
+        && stats.upload_queue == 0
+        && stats.base_in_flight == 0
+        && !stats.base_busy
+        && stats.mid_in_flight == 0
+        && !stats.mid_busy
 }
 
 fn no_usable_sidecars(
