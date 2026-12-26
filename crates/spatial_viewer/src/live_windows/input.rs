@@ -32,7 +32,7 @@ use spatial_viewer_ui::{
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
 use super::scan_codes::{key_code, scan_code};
-use super::{LiveScreen, LiveWindow, LiveWindowContent};
+use super::{LiveRow, LiveWindow, LiveWindowContent};
 use crate::manual_spacing::SelectionState;
 use crate::scene_pointer::{
     PointerHit, PointerOffers, PointerOwner, PointerTarget, Region, RightDragCursorState,
@@ -178,7 +178,7 @@ pub(super) fn route_live_window_right_clicks(
     passthrough: Res<LivePassthrough>,
     pointer: Res<ScenePointer>,
     windows: Query<&LiveWindow>,
-    screens: Query<&LiveScreen>,
+    row: Res<LiveRow>,
     mut menu: ResMut<ContextMenu<LiveWindowMenuCommand>>,
     mut menu_target: ResMut<LiveWindowMenuTarget>,
 ) {
@@ -202,9 +202,7 @@ pub(super) fn route_live_window_right_clicks(
             let Some(cursor) = pointer.cursor() else {
                 return;
             };
-            let docked = screens
-                .iter()
-                .any(|screen| screen.members.contains(&window));
+            let docked = row.order.contains(&live.client());
             menu_target.0 = Some(window);
             menu.open(cursor, window_menu_model(&live.title, docked));
         }

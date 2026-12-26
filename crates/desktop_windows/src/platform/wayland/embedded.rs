@@ -5,7 +5,7 @@
 //! and keyboard input straight from the viewer with no elevated privileges and
 //! no interaction with the host desktop compositor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -156,12 +156,16 @@ impl EmbeddedCapture {
             .then(|| guard.window_sizes.get(&self.id).map(|entry| entry.1))?
     }
 
-    pub(super) fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+    pub(super) fn request_resize(
+        &self,
+        size: [u32; 2],
+        final_request: Option<u64>,
+    ) -> Result<(), Error> {
         self.commands
             .send(CompositorCommand::Resize {
                 id: self.id,
                 size,
-                dragging,
+                final_request,
             })
             .map_err(|_| Error::WindowClosed)
     }
@@ -191,7 +195,7 @@ enum CompositorCommand {
     Resize {
         id: u64,
         size: [u32; 2],
-        dragging: bool,
+        final_request: Option<u64>,
     },
     FocusWindow(Option<u64>),
     PointerMotion {
@@ -516,6 +520,10 @@ struct EmbeddedWindow {
     mailbox: Option<Arc<FrameMailbox>>,
     dirty: bool,
     limits: ResizeLimits,
+    /// Final resizes it has not taken up yet, by their configure.
+    requests: VecDeque<(Serial, u64)>,
+    /// The last one it has.
+    answered: u64,
 }
 
 impl EmbeddedWindow {
@@ -784,8 +792,12 @@ impl CompositorStateData {
                 }
                 self.capture_window_if_due(id, true);
             }
-            CompositorCommand::Resize { id, size, dragging } => {
-                let Some(entry) = self.window_by_id(id) else {
+            CompositorCommand::Resize {
+                id,
+                size,
+                final_request,
+            } => {
+                let Some(entry) = self.window_by_id_mut(id) else {
                     return;
                 };
                 let Some(toplevel) = entry.window.toplevel() else {
@@ -794,18 +806,19 @@ impl CompositorStateData {
                 let [w, h] = entry.limits.clamp(size);
                 toplevel.with_pending_state(|state| {
                     state.size = Some((w as i32, h as i32).into());
-                    if dragging && entry.limits.min != entry.limits.max {
+                    if final_request.is_none() && entry.limits.min != entry.limits.max {
                         state.states.set(xdg_toplevel::State::Resizing);
                     } else {
                         state.states.unset(xdg_toplevel::State::Resizing);
                     }
                 });
-                if dragging {
-                    toplevel.send_pending_configure();
-                } else {
+                if let Some(request) = final_request {
                     // A client can change size independently between two
                     // equal requests. Undo must still reach it.
-                    toplevel.send_configure();
+                    let serial = toplevel.send_configure();
+                    entry.requests.push_back((serial, request));
+                } else {
+                    toplevel.send_pending_configure();
                 }
             }
             CompositorCommand::FocusWindow(id) => {
@@ -1014,12 +1027,19 @@ impl CompositorStateData {
         if let Some((w, h, pixels)) = rendered {
             self.windows[index].size = (w, h);
             self.windows[index].dirty = false;
-            let current = toplevel.current_state();
-            let configured = current
-                .size
-                .filter(|_| !current.states.contains(xdg_toplevel::State::Resizing))
-                .map(|s| [s.w as u32, s.h as u32]);
-            mailbox.deliver_configured(w, h, pixels, configured);
+            let committed = with_states(&surface, |states| {
+                let data = states.data_map.get::<XdgToplevelSurfaceData>()?;
+                data.lock().ok()?.current_serial
+            });
+            let entry = &mut self.windows[index];
+            while let Some(&(serial, request)) = entry.requests.front() {
+                if !committed.is_some_and(|committed| committed >= serial) {
+                    break;
+                }
+                entry.answered = request;
+                entry.requests.pop_front();
+            }
+            mailbox.deliver_answer(w, h, pixels, Some(entry.answered));
         }
     }
 
@@ -1832,6 +1852,8 @@ impl XdgShellHandler for CompositorStateData {
             mailbox: None,
             dirty: true,
             limits: ResizeLimits::default(),
+            requests: VecDeque::new(),
+            answered: 0,
         });
     }
 

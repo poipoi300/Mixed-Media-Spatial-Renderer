@@ -340,13 +340,13 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .resize_limits()
             .filter(|l| l.min == [220, 120] && l.max == [600, 400])
     });
-    assert_eq!(capture.request_resize([999, 10], true).unwrap(), [600, 120]);
+    assert_eq!(capture.request_resize([999, 10], None).unwrap(), [600, 120]);
     wait_for(&mut client, |state| {
         (state.size == Some((600, 120, true))).then_some(())
     });
     let before = listed_embedded("Embedded Parity Fixture").unwrap();
     assert_eq!((before.width, before.height), (400, 200));
-    capture.request_resize([503, 241], false).unwrap();
+    capture.request_resize([503, 241], Some(1)).unwrap();
     wait_for(&mut client, |state| {
         (state.size == Some((503, 241, false))).then_some(())
     });
@@ -356,7 +356,7 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .take_frame()
             .filter(|f| (f.width, f.height) == (496, 240))
     });
-    assert_eq!(rounded.configured_size, Some([503, 241]));
+    assert_eq!(rounded.answers, Some(1));
     assert_pixel(&rounded, 100, 70, GREEN);
     assert_pixel(&rounded, 495, 239, BOTTOM_BLUE);
     client.draw_split(&win, 530, 275, TOP_RED, BOTTOM_BLUE);
@@ -366,11 +366,11 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .filter(|f| (f.width, f.height) == (530, 275))
     });
     client.state.size = None;
-    capture.request_resize([503, 241], false).unwrap();
+    capture.request_resize([503, 241], Some(2)).unwrap();
     wait_for(&mut client, |state| {
         (state.size == Some((503, 241, false))).then_some(())
     });
-    capture.request_resize([496, 240], true).unwrap();
+    capture.request_resize([496, 240], None).unwrap();
     wait_for(&mut client, |state| {
         (state.size == Some((496, 240, true))).then_some(())
     });
@@ -380,9 +380,9 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
     wait_for(&mut client, |_| {
         capture.resize_limits().is_none().then_some(())
     });
-    assert!(capture.request_resize([500, 300], true).is_err());
+    assert!(capture.request_resize([500, 300], None).is_err());
     assert_eq!(
-        capture.request_resize([500, 300], false).unwrap(),
+        capture.request_resize([500, 300], Some(3)).unwrap(),
         [496, 240]
     );
     wait_for(&mut client, |state| {

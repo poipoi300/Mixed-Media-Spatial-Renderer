@@ -513,7 +513,7 @@ fn captured_frames_show_the_window_at_its_frame_bounds() {
 
     let size = [frame.width + 60, frame.height + 40];
     capture
-        .request_resize(size, false)
+        .request_resize(size, Some(1))
         .expect("resizable fixture");
     assert!(wait_until(|| capture
         .take_frame()

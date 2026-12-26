@@ -157,7 +157,7 @@ impl Plugin for DiscoverWorldPlugin {
                 (
                     resize_gallery,
                     sync_discover_ui_surface,
-                    sync_gallery_billboard.before(crate::live_windows::track_window_arrangement),
+                    sync_gallery_billboard,
                     cancel_minimize_on_lift,
                     face_discover_cards,
                     drain_world_commands,
@@ -575,6 +575,8 @@ fn setup_discover_ui_surface(
 /// The gallery lays out in logical pixels. Enlarging it gives the UI more
 /// space, while each tile and glyph keeps the same size in the room.
 pub(crate) fn resize_gallery(
+    pause: Res<PauseMenuState>,
+    mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
     mut requests: MessageReader<crate::window_frame::FrameResize>,
     mut gallery: Query<
         (&mut WindowFrame, &mut Placeable, &mut Transform),
@@ -596,6 +598,15 @@ pub(crate) fn resize_gallery(
         *placeable = geometry.placeable();
         in_world.size = size;
         if !request.dragging {
+            if request.before.0 != size {
+                history.window(vec![crate::live_windows::WindowEdit::Gallery {
+                    shown: (request.root, pause.discover_requests),
+                    wishes: [
+                        (request.before.1, Some(request.before.0)),
+                        (*pose, Some(size)),
+                    ],
+                }]);
+            }
             view.discover_size = size;
         }
     }
@@ -2875,6 +2886,7 @@ mod tests {
         let size = UVec2::new(2150, 970);
         app.world_mut()
             .write_message(crate::window_frame::FrameResize {
+                before: (ViewSettings::DEFAULT_DISCOVER_SIZE, Transform::IDENTITY),
                 root,
                 edge: IVec2::ONE,
                 size,
@@ -2899,6 +2911,7 @@ mod tests {
         let root = gallery_entity(&mut app).unwrap();
         app.world_mut()
             .write_message(crate::window_frame::FrameResize {
+                before: (ViewSettings::DEFAULT_DISCOVER_SIZE, Transform::IDENTITY),
                 root,
                 edge: IVec2::X,
                 size: UVec2::new(2340, 900),
@@ -2936,6 +2949,7 @@ mod tests {
     fn lifecycle_app() -> App {
         let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ScenePointer>()
+            .init_resource::<crate::arrangement_history::ArrangementHistory>()
             .add_plugins((MinimalPlugins, crate::window_frame::WindowFramePlugin))
             .init_resource::<HudTheme>()
             .add_message::<PlaceableMoved>()
