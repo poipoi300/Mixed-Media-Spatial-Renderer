@@ -42,6 +42,15 @@ struct Frame {
 
 type Frames = FfmpegStream<Frame>;
 
+/// These are samples for the mosaic solver, never a displayed picture.
+/// Reduce them before the pipe, including every skipped frame after a seek.
+fn sample_filter() -> String {
+    let ratio = format!("min(1,{SIDE}/max(iw,ih))");
+    format!(
+        "settb=1/1000000,scale=w='max(1,round(iw*{ratio}))':h='max(1,round(ih*{ratio}))':flags=lanczos+accurate_rnd+full_chroma_int,format=rgba,showinfo=checksum=0"
+    )
+}
+
 impl Clip {
     fn location(&self) -> MediaLocation {
         MediaLocation::SingleVideo(self.path.clone(), self.start)
@@ -103,25 +112,23 @@ impl Clip {
             "-filter_threads".into(),
             crate::video_frame::RGBA_THREADS.into(),
             "-vf".into(),
-            format!("settb=1/1000000,{}", layout.filter(None)).into(),
+            sample_filter().into(),
             self.passthrough[0].into(),
             self.passthrough[1].into(),
         ]);
         args.extend(crate::video_frame::OUTPUT.map(std::ffi::OsString::from));
-        let size = self.size;
+        let size = crate::media_decode::video_extent(self.size, SIDE);
         let pixel_aspect = self.pixel_aspect;
         let frames =
             crate::video_frame::spawn("morph-video".into(), args, layout, 1, move |frame, pts| {
-                let image =
-                    crate::media_decode::DecodedImage::video(frame.source, frame.bytes, SIDE);
-                let dimensions = image.content.size();
-                let aspect = if image.video_size == Some(size.yx()) && size.x != size.y {
+                let dimensions = frame.source;
+                let aspect = if dimensions == size.yx() && size.x != size.y {
                     pixel_aspect.recip()
                 } else {
                     pixel_aspect
                 };
                 let target =
-                    Target::from_rgba(&image.rgba, dimensions.x as usize, dimensions.y as usize)
+                    Target::from_rgba(&frame.bytes, dimensions.x as usize, dimensions.y as usize)
                         .expect("complete FFmpeg frame")
                         .with_pixel_aspect(aspect);
                 Frame {
@@ -614,6 +621,35 @@ mod tests {
         );
         video.period = fps.unwrap_or(max_fps).recip();
         video
+    }
+
+    #[test]
+    fn morph_video_pipe_contains_only_solver_samples() {
+        if !crate::image_morph::tests::ffmpeg_available() {
+            return;
+        }
+        for (source, bytes) in [("3840x2160", 256 * 144 * 4), ("63x127", 63 * 127 * 4)] {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=s={source},format=rgba"),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &sample_filter(),
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(output.stdout.len(), bytes);
+        }
     }
 
     #[test]
