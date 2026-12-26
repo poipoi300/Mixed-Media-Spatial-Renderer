@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use spatial_viewer_ui::{
-    Action, Animation, AnimationSettings, CameraMode, ControlInput, PauseMenuState, UiInputCapture,
+    Action, Animation, AnimationSettings, BillboardFacingSettings, CameraMode, ControlInput,
+    PauseMenuState, UiInputCapture,
 };
 
 use crate::camera_look::{angle_between, is_level, level_rotation, placed_rotation, turn_between};
@@ -207,6 +208,7 @@ pub(crate) fn fit_selection_to_view(
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
     simulation: Option<Res<crate::scenery::Simulation>>,
+    facing: Res<BillboardFacingSettings>,
     billboards: Query<&MediaBillboard>,
     placeables: Query<(Entity, &Placeable, &GlobalTransform, &InheritedVisibility)>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
@@ -242,7 +244,8 @@ pub(crate) fn fit_selection_to_view(
             .unwrap_or(folder.center)
     };
     let scene_corners: Vec<Vec3> = if everything {
-        catalog_corners(&scene, settled.rotation, shown, folder_center)
+        let rotation = settled.rotation;
+        catalog_corners(&scene, rotation, facing.axis, shown, folder_center)
     } else {
         // At its own size: one under the pointer is left no room to grow by
         // a view it fills. What is loaded may know better what shape it is.
@@ -305,11 +308,13 @@ pub(crate) fn fit_selection_to_view(
 
 /// The corners of everything the catalog shows, seen by a camera turned by
 /// `rotation`: every picture shown full size, loaded or not, as large as its
-/// cube and square to the view, as it turns to face the camera once it is
-/// centered in it, and every folder's cube.
+/// cube and square to the view, and every folder's cube. Pictures that only
+/// turn about an axis each face the camera's place their own way, so all of
+/// the room one can turn in counts.
 fn catalog_corners(
     scene: &ExplorerScene,
     rotation: Quat,
+    axis: BillboardFacingAxis,
     picture_center: impl Fn(&BillboardPoint) -> Vec3,
     folder_center: impl Fn(&Folder) -> Vec3,
 ) -> Vec<Vec3> {
@@ -319,8 +324,19 @@ fn catalog_corners(
         .iter()
         .filter(|point| point.scale >= 1.0)
         .flat_map(|point| {
-            let half = Vec2::splat(half_cube * point.scale);
-            billboard_view_corners(picture_center(point), rotation, half)
+            let center = picture_center(point);
+            let half = half_cube * point.scale;
+            let (flat, solid) = match axis {
+                BillboardFacingAxis::All => {
+                    let half = Vec2::splat(half);
+                    (Some(billboard_view_corners(center, rotation, half)), None)
+                }
+                BillboardFacingAxis::X | BillboardFacingAxis::Y | BillboardFacingAxis::Z => {
+                    (None, Some(folder_corners(center, Vec3::splat(half * 2.0))))
+                }
+            };
+            let flat = flat.into_iter().flatten();
+            flat.chain(solid.into_iter().flatten())
         });
     let folders = scene
         .folders
@@ -338,10 +354,12 @@ fn catalog_corners(
 pub(crate) fn whole_catalog_from_the_front(
     scene: &ExplorerScene,
     perspective: &PerspectiveProjection,
+    axis: BillboardFacingAxis,
 ) -> Option<Vec3> {
     let corners = catalog_corners(
         scene,
         Quat::IDENTITY,
+        axis,
         |point| point.position,
         |folder| folder.center,
     );

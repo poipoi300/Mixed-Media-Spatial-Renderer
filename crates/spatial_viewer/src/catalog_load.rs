@@ -35,9 +35,9 @@ use spatial_api::{
 };
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, BillboardControls, BillboardStats, CameraMode, ControlPanelState,
-    NavigationSettings, NavigationTargets, PauseMenuState, PendingSubmit, StartMenuState,
-    ViewSettings, ViewerNotices,
+    Animation, AnimationSettings, BillboardControls, BillboardFacingSettings, BillboardStats,
+    CameraMode, ControlPanelState, NavigationSettings, NavigationTargets, PauseMenuState,
+    PendingSubmit, StartMenuState, ViewSettings, ViewerNotices,
 };
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
@@ -419,8 +419,9 @@ pub(crate) struct InitialPlayerPlacement {
 struct Overview {
     /// The load is not over, so there may be more to show.
     loading: bool,
-    /// Width over height of the view it was placed for.
-    aspect: f32,
+    /// Width over height of the view it was placed for, once
+    /// [`reframe_overview`] has seen it.
+    aspect: Option<f32>,
 }
 
 /// A camera pose given on the command line: the position relative to the
@@ -457,7 +458,7 @@ impl InitialPlayerPlacement {
     }
 
     /// As [`Self::reset`], for a view that is only laid out again.
-    fn reset_with_relayout(&mut self) {
+    pub(crate) fn reset_with_relayout(&mut self) {
         self.reset(None);
         self.replaced_by_relayout = true;
     }
@@ -485,6 +486,7 @@ impl InitialPlayerPlacement {
         });
     }
 
+    /// Where a layout that is about to show puts the camera, if anywhere.
     pub(crate) fn for_projection(
         &mut self,
         has_points: bool,
@@ -496,6 +498,33 @@ impl InitialPlayerPlacement {
             return None;
         }
         self.replaced_by_relayout = false;
+        self.next_placement(true, complete, camera, base_speed)
+    }
+
+    /// Where the camera goes while the layout on show stays: to the pose its
+    /// view remembers, once the load is over. The whole catalog is as it was,
+    /// so nothing is fitted again.
+    pub(crate) fn for_shown_projection(
+        &mut self,
+        has_points: bool,
+        complete: bool,
+        camera: Option<(&Transform, &FlyCamera)>,
+        base_speed: f32,
+    ) -> Option<PlayerPlacement> {
+        // The layout that places the camera is still on its way.
+        if !has_points || self.replaced_by_relayout {
+            return None;
+        }
+        self.next_placement(false, complete, camera, base_speed)
+    }
+
+    fn next_placement(
+        &mut self,
+        is_new_layout: bool,
+        complete: bool,
+        camera: Option<(&Transform, &FlyCamera)>,
+        base_speed: f32,
+    ) -> Option<PlayerPlacement> {
         if self.positioned
             && camera.is_some_and(|(transform, _)| {
                 !self.untouched(transform.translation, transform.rotation, base_speed)
@@ -520,15 +549,19 @@ impl InitialPlayerPlacement {
                 return Some(PlayerPlacement::Remembered(saved));
             }
         }
-        if self.positioned && !self.overview.is_some_and(|overview| overview.loading) {
-            return None;
+        if self.positioned {
+            let overview = self.overview.as_mut().filter(|overview| overview.loading)?;
+            if !is_new_layout {
+                overview.loading = !complete;
+                return None;
+            }
         }
         // Keep the arriving images in view while the saved location may still
         // be empty. A settled load can restore the saved pose.
         self.positioned = true;
         self.overview = Some(Overview {
             loading: !complete,
-            aspect: f32::NAN,
+            aspect: None,
         });
         Some(PlayerPlacement::Overview)
     }
@@ -538,7 +571,7 @@ impl InitialPlayerPlacement {
     /// another shape.
     fn reframes(&self, transform: &Transform, speed: f32, aspect: f32) -> bool {
         self.overview
-            .is_some_and(|overview| overview.aspect != aspect)
+            .is_some_and(|overview| overview.aspect != Some(aspect))
             && self.placed.is_some()
             && self.untouched(transform.translation, transform.rotation, speed)
     }
@@ -621,6 +654,7 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     animations: Res<'w, AnimationSettings>,
     camera_mode: Res<'w, CameraMode>,
     pub(crate) autopilot: Autopilot<'w>,
+    facing: Res<'w, BillboardFacingSettings>,
     pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
     pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
@@ -1907,7 +1941,8 @@ pub(crate) fn place_player(
     match placement {
         PlayerPlacement::Overview => {
             if let Ok(Projection::Perspective(perspective)) = queries.camera_projection.single() {
-                if let Some(position) = whole_catalog_from_the_front(scene, perspective) {
+                let axis = queries.facing.axis;
+                if let Some(position) = whole_catalog_from_the_front(scene, perspective, axis) {
                     place_camera_at_pose(&mut transform, &mut camera, position, Quat::IDENTITY);
                 }
             }
@@ -1937,6 +1972,7 @@ pub(crate) fn place_player(
 pub(crate) fn reframe_overview(
     scene: Res<ExplorerScene>,
     navigation: Res<NavigationSettings>,
+    facing: Res<BillboardFacingSettings>,
     mut placement: ResMut<InitialPlayerPlacement>,
     mut camera: Query<(&mut Transform, &mut FlyCamera, &Projection)>,
 ) {
@@ -1948,12 +1984,16 @@ pub(crate) fn reframe_overview(
     if !placement.reframes(&transform, navigation.base_speed, aspect) {
         return;
     }
-    if let Some(position) = whole_catalog_from_the_front(&scene, perspective) {
+    let Some(overview) = &mut placement.overview else {
+        return;
+    };
+    // What just placed it did so for this view.
+    if overview.aspect.replace(aspect).is_none() {
+        return;
+    }
+    if let Some(position) = whole_catalog_from_the_front(&scene, perspective, facing.axis) {
         place_camera_at_pose(&mut transform, &mut camera, position, Quat::IDENTITY);
         placement.record_placed(position, Quat::IDENTITY, navigation.base_speed);
-    }
-    if let Some(overview) = &mut placement.overview {
-        overview.aspect = aspect;
     }
 }
 
@@ -2712,7 +2752,7 @@ pub(crate) mod tests {
     }
 
     /// The part of the view, from -1 to 1 each way, that the pictures fill.
-    fn part_of_view_filled(app: &App, camera: Entity) -> Rect {
+    pub(crate) fn part_of_view_filled(app: &App, camera: Entity) -> Rect {
         let world = app.world();
         let scene = world.resource::<ExplorerScene>();
         let pose = world.get::<Transform>(camera).unwrap();
@@ -2745,9 +2785,12 @@ pub(crate) mod tests {
             )
     }
 
-    fn fills_the_view(filled: Rect) -> bool {
-        let reach = filled.max.max(-filled.min);
-        (reach.max_element() - 1.0).abs() < 1e-3
+    /// From one edge to the opposite one, and past none.
+    pub(crate) fn fills_the_view(filled: Rect) -> bool {
+        let off = (filled.max - Vec2::ONE)
+            .abs()
+            .max((filled.min + Vec2::ONE).abs());
+        filled.size().max_element() < 2.002 && off.min_element() < 1e-3
     }
 
     #[test]
@@ -2886,8 +2929,69 @@ pub(crate) mod tests {
         assert!(fills_the_view(part_of_view_filled(&app, camera)));
     }
 
+    #[test]
+    fn a_view_opens_on_all_of_every_picture_that_only_turns_about_an_axis() {
+        use spatial_viewer_ui::BillboardFacingAxis::{X, Y, Z};
+        let row = |step: Vec3| (0..21).map(move |at| (at, (step * at as f32).to_array()));
+        for axis in [X, Y, Z] {
+            for step in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE, Vec3::ZERO] {
+                for aspect in [32.0 / 9.0, 1.0, 9.0 / 16.0] {
+                    let (mut app, camera, sender) = catalog_app();
+                    app.insert_resource(BillboardFacingSettings { axis });
+                    let view = PerspectiveProjection {
+                        aspect_ratio: aspect,
+                        ..default()
+                    };
+                    let tan_half = Vec2::new(aspect, 1.0) * (view.fov * 0.5).tan();
+                    app.world_mut()
+                        .entity_mut(camera)
+                        .insert(Projection::from(view));
+                    let size = test_scene().billboard_world_size;
+                    let input = FolderViewState::default().layout_input(
+                        size,
+                        &FolderScene::default(),
+                        &ManualArrangement::default(),
+                    );
+                    let points: Vec<_> = row(step).collect();
+                    assert!(prepare_loaded_catalog(
+                        |loaded| sender.send(loaded).is_ok(),
+                        &mut HashMap::new(),
+                        test_snapshot(&points, true),
+                        &input,
+                    ));
+                    app.update();
+                    let pose = *app.world().get::<Transform>(camera).unwrap();
+                    let scene = app.world().resource::<ExplorerScene>();
+                    let reach = scene
+                        .image_points
+                        .iter()
+                        .flat_map(|point| {
+                            let turned = crate::image_loading::billboard_rotation(
+                                (pose.translation - point.position).normalize(),
+                                *pose.back(),
+                                *pose.up(),
+                                axis,
+                            );
+                            let half = Vec2::splat(size * 0.5);
+                            crate::fit_view::billboard_view_corners(point.position, turned, half)
+                        })
+                        .map(|corner| {
+                            let seen = corner - pose.translation;
+                            assert!(seen.z < 0.0);
+                            (seen.truncate().abs() / (-seen.z * tan_half)).max_element()
+                        })
+                        .fold(0.0, f32::max);
+                    assert!(
+                        reach <= 1.001,
+                        "{axis:?}, {step} apart, at {aspect}: {reach}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Runs frames until the scene has caught up with the folder state.
-    fn settle_folders(app: &mut App) {
+    pub(crate) fn settle_folders(app: &mut App) {
         test_fixtures::advance_frames_until(app, "the folder relayout", |app| {
             let revision = app.world().resource::<FolderViewState>().revision();
             app.world().resource::<ExplorerScene>().folders.revision == revision
