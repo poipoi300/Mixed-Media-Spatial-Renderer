@@ -1,6 +1,6 @@
-//! Fitting the view to the selection, or to everything: the camera flies,
-//! without turning but for leveling its horizon, to where what it fits
-//! reaches the edges of the screen.
+//! Fitting the view to the selection, or to everything: the camera flies to
+//! where what it fits reaches the edges of the screen. It turns only to level
+//! its horizon, which in free look it keeps as it is.
 
 use std::collections::HashMap;
 
@@ -177,6 +177,7 @@ impl CameraByHand<'_> {
 /// fit-all key is.
 pub(crate) fn fit_selection_to_view(
     input: ControlInput,
+    mode: Res<CameraMode>,
     pause_menu: Res<PauseMenuState>,
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
@@ -196,7 +197,7 @@ pub(crate) fn fit_selection_to_view(
     let Ok((camera_transform, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
-    let settled = level_view(camera_transform);
+    let settled = fitted_view(camera_transform, *mode);
     let cube_size = scene.billboard_world_size;
     let shown = |point: &crate::image_loading::BillboardPoint| {
         simulation
@@ -287,6 +288,7 @@ pub(crate) fn fit_selection_to_view(
         perspective,
         &corners,
         cube_size,
+        *mode,
     );
 }
 
@@ -373,24 +375,31 @@ fn fit_destination(
     Some(center - camera_transform.forward() * distance)
 }
 
-/// The view a flight to a fit ends in: `camera` where it is, its horizon level.
-pub(crate) fn level_view(camera: &Transform) -> Transform {
-    camera.with_rotation(level_rotation(camera.rotation))
+/// The view a flight to a fit ends in: `camera` where it is, its horizon level
+/// but in free look, where fitting never turns the view.
+pub(crate) fn fitted_view(camera: &Transform, mode: CameraMode) -> Transform {
+    match mode {
+        CameraMode::FreeLook => *camera,
+        CameraMode::LevelHorizon | CameraMode::SelfLevelling => {
+            camera.with_rotation(level_rotation(camera.rotation))
+        }
+    }
 }
 
-/// Starts a flight to where `corners` fill the view as [`level_view`] has it.
+/// Starts a flight to where `corners` fill the view as [`fitted_view`] has it.
 pub(crate) fn fly_to_fit(
     flight: &mut CameraFlight,
     camera_transform: &Transform,
     perspective: &PerspectiveProjection,
     corners: &[Vec3],
     cube_size: f32,
+    mode: CameraMode,
 ) {
-    let settled = level_view(camera_transform);
+    let settled = fitted_view(camera_transform, mode);
     let Some(to) = fit_destination(&settled, perspective, corners, cube_size) else {
         return;
     };
-    let turn = (!is_level(camera_transform.rotation))
+    let turn = (mode != CameraMode::FreeLook && !is_level(camera_transform.rotation))
         .then_some((camera_transform.rotation, settled.rotation));
     flight.flight = Some(Flight {
         from: camera_transform.translation,
@@ -538,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn fitting_a_picture_from_any_view_ends_level_without_spinning() {
+    fn fitting_a_picture_ends_level_without_spinning_or_in_free_look_never_turns() {
         let perspective = PerspectiveProjection {
             fov: 45.0_f32.to_radians(),
             aspect_ratio: 16.0 / 9.0,
@@ -557,31 +566,37 @@ mod tests {
                 roll,
             };
             let camera = Transform::from_xyz(3.0, -2.0, 7.0).with_rotation(angles.rotation());
-            let settled = level_view(&camera);
-            let place = camera.translation + camera.forward() * 9.0;
-            let corners = billboard_view_corners(place, settled.rotation, Vec2::splat(1.0));
-            let mut flight = CameraFlight::default();
-            fly_to_fit(&mut flight, &camera, &perspective, &corners, 2.0);
-            let flight = flight.flight.unwrap();
-            let shown: Vec<Quat> = (0..=60)
-                .map(|frame| {
-                    let (_, turned) = flight.sample(frame as f32 / 60.0);
-                    turned.unwrap_or(camera.rotation)
-                })
-                .collect();
-            assert!(is_level(shown[60]), "ends tilted from {angles:?}");
-            let turned: f32 = shown
-                .windows(2)
-                .map(|pair| angle_between(pair[0], pair[1]))
-                .sum();
-            let shortest = angle_between(camera.rotation, shown[60]);
-            assert!(
-                turned <= shortest * 1.05 + 0.02,
-                "turns {turned} for {shortest} from {angles:?}"
-            );
-            // The picture ends in the middle of the view.
-            let ahead = (place - flight.to).normalize();
-            assert!(ahead.dot(shown[60] * Vec3::NEG_Z) > 0.9999);
+            for mode in CameraMode::ALL {
+                let settled = fitted_view(&camera, mode);
+                let place = camera.translation + camera.forward() * 9.0;
+                let corners = billboard_view_corners(place, settled.rotation, Vec2::splat(1.0));
+                let mut flight = CameraFlight::default();
+                fly_to_fit(&mut flight, &camera, &perspective, &corners, 2.0, mode);
+                let flight = flight.flight.unwrap();
+                let shown: Vec<Quat> = (0..=60)
+                    .map(|frame| {
+                        let (_, turned) = flight.sample(frame as f32 / 60.0);
+                        turned.unwrap_or(camera.rotation)
+                    })
+                    .collect();
+                if mode == CameraMode::FreeLook {
+                    assert_eq!(shown, vec![camera.rotation; 61], "turns from {angles:?}");
+                } else {
+                    assert!(is_level(shown[60]), "ends tilted from {angles:?}");
+                }
+                let turned: f32 = shown
+                    .windows(2)
+                    .map(|pair| angle_between(pair[0], pair[1]))
+                    .sum();
+                let shortest = angle_between(camera.rotation, shown[60]);
+                assert!(
+                    turned <= shortest * 1.05 + 0.02,
+                    "turns {turned} for {shortest} from {angles:?}"
+                );
+                // The picture ends in the middle of the view.
+                let ahead = (place - flight.to).normalize();
+                assert!(ahead.dot(shown[60] * Vec3::NEG_Z) > 0.9999);
+            }
         }
     }
 
@@ -771,7 +786,8 @@ mod tests {
             .init_resource::<SelectionState>()
             .init_resource::<ImageMorph>()
             .init_resource::<BillboardHover>()
-            .init_resource::<CameraFlight>();
+            .init_resource::<CameraFlight>()
+            .insert_resource(CameraMode::FreeLook);
         app.world_mut().resource_mut::<PauseMenuState>().resume();
         let camera = crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 200.0))
             .with_projection(Projection::default())
@@ -813,6 +829,19 @@ mod tests {
         let flight = app.world().resource::<CameraFlight>();
         assert!(flight.destination().unwrap().x.abs() < 0.1);
         assert_eq!(flight.flight.as_ref().unwrap().elapsed, 0.0);
+
+        // Upside down it stays so in free look alone.
+        for mode in CameraMode::ALL {
+            app.insert_resource(mode);
+            app.world_mut()
+                .get_mut::<Transform>(camera)
+                .unwrap()
+                .rotation = Quat::from_rotation_z(3.0);
+            press(&mut app);
+            let flight = app.world().resource::<CameraFlight>();
+            let (_, turned) = flight.flight.as_ref().unwrap().sample(1.0);
+            assert_eq!(turned.is_none(), mode == CameraMode::FreeLook, "{mode:?}");
+        }
     }
 
     #[test]
@@ -890,7 +919,14 @@ mod tests {
             // the camera right where it already is (exact inverse of FitSelection).
             let corners = billboard_view_corners(pose.translation, camera.rotation, half);
             let mut flight = CameraFlight::default();
-            fly_to_fit(&mut flight, &camera, &perspective, &corners, cube_size);
+            fly_to_fit(
+                &mut flight,
+                &camera,
+                &perspective,
+                &corners,
+                cube_size,
+                CameraMode::default(),
+            );
             let dest = flight.destination().expect("flight destination");
             assert!(
                 dest.distance(camera.translation) < 1e-3,

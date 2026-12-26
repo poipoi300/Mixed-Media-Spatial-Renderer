@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use spatial_api::ProjectionPage;
-use spatial_viewer_ui::{SearchControls, SearchRequest, StartMenuState};
+use spatial_viewer_ui::{CameraMode, SearchControls, SearchRequest, StartMenuState};
 
 use crate::fit_view::{
-    billboard_view_corners, fly_to_fit, folder_corners, level_view, CameraFlight,
+    billboard_view_corners, fitted_view, fly_to_fit, folder_corners, CameraFlight,
 };
 use crate::folders::{FolderKey, FolderScene, FolderViewState};
 use crate::image_morph::ImageMorph;
@@ -189,6 +189,7 @@ pub(crate) fn run_search(
     mut folder_view: ResMut<FolderViewState>,
     mut flight: ResMut<CameraFlight>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
+    mode: Res<CameraMode>,
 ) {
     let found_for = (controls.query().to_owned(), scene.folder_generation);
     // Full size in the scene, so neither hidden nor a closed folder's
@@ -269,6 +270,7 @@ pub(crate) fn run_search(
             &mut selection,
             now_seconds,
             camera,
+            *mode,
         ),
         Match::Folder(key) => focus_folder(
             key,
@@ -278,6 +280,7 @@ pub(crate) fn run_search(
             &mut selection,
             now_seconds,
             camera,
+            *mode,
         ),
     };
     if focused {
@@ -294,6 +297,7 @@ fn focus_folder(
     selection: &mut SelectionState,
     now_seconds: f32,
     camera: Option<(&Transform, &Projection)>,
+    mode: CameraMode,
 ) -> bool {
     let Some(index) = scene.folders.index_of(key) else {
         return true;
@@ -316,6 +320,7 @@ fn focus_folder(
         perspective,
         &folder_corners(folder.center, folder.size),
         scene.billboard_world_size,
+        mode,
     );
     selection.select_only_folder(key.clone());
     true
@@ -348,6 +353,7 @@ pub(crate) fn focus_match(
     selection: &mut SelectionState,
     now_seconds: f32,
     camera: Option<(&Transform, &Projection)>,
+    mode: CameraMode,
 ) -> bool {
     let Some(point) = scene
         .image_points
@@ -371,13 +377,14 @@ pub(crate) fn focus_match(
     };
     let half = Vec2::splat(scene.billboard_world_size * 0.5);
     let place = morph.place_of(point);
-    let corners = billboard_view_corners(place, level_view(camera_transform).rotation, half);
+    let corners = billboard_view_corners(place, fitted_view(camera_transform, mode).rotation, half);
     fly_to_fit(
         flight,
         camera_transform,
         perspective,
         &corners,
         scene.billboard_world_size,
+        mode,
     );
     selection.select_only_images([image_id]);
     true
@@ -552,6 +559,7 @@ mod tests {
             &mut selection,
             0.0,
             Some((&camera.0, &camera.1)),
+            CameraMode::default(),
         ));
         assert!(flight.is_active() && selection.is_folder_selected(&key));
         assert!(!folders.is_open(&key));
@@ -573,6 +581,7 @@ mod tests {
             &mut selection,
             0.0,
             None,
+            CameraMode::default(),
         ));
     }
 }

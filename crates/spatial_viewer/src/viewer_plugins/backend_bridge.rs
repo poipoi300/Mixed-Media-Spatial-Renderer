@@ -35,7 +35,8 @@ use spatial_viewer_sandbox::{
     OpaquePointTokens, PluginEvent, ToastMessage,
 };
 use spatial_viewer_ui::{
-    sanitize_plugin_text, ControlPanelState, DownloadSettings, StartMenuState, ViewerNotices,
+    sanitize_plugin_text, CameraMode, ControlPanelState, DownloadSettings, StartMenuState,
+    ViewerNotices,
 };
 
 use crate::billboard_menu::{
@@ -189,6 +190,7 @@ pub(crate) fn drive_plugin_backend_bridge(
     mut clipboard: Option<NonSendMut<ClipboardHandle>>,
     mut flight: Option<ResMut<CameraFlight>>,
     camera_query: Query<(&Transform, &Projection), With<FlyCamera>>,
+    camera_mode: Res<CameraMode>,
     windows: Query<&Window, With<PrimaryWindow>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
@@ -223,7 +225,14 @@ pub(crate) fn drive_plugin_backend_bridge(
         if let (Some(flight), Ok((camera_transform, Projection::Perspective(perspective)))) =
             (flight.as_deref_mut(), camera_query.single())
         {
-            apply_camera_focus(focus, &scene, camera_transform, perspective, flight);
+            apply_camera_focus(
+                focus,
+                &scene,
+                camera_transform,
+                perspective,
+                flight,
+                *camera_mode,
+            );
         }
     }
 
@@ -672,6 +681,7 @@ pub(crate) fn apply_camera_focus(
     camera_transform: &Transform,
     perspective: &PerspectiveProjection,
     flight: &mut CameraFlight,
+    mode: CameraMode,
 ) {
     if !focus.target_cube.iter().all(|v| v.is_finite()) || !focus.radius_cubes.is_finite() {
         return;
@@ -702,6 +712,7 @@ pub(crate) fn apply_camera_focus(
         perspective,
         &corners,
         scene.billboard_world_size,
+        mode,
     );
 }
 
@@ -1058,7 +1069,14 @@ mod tests {
                 radius_cubes: f32::NEG_INFINITY,
             },
         ] {
-            apply_camera_focus(bad, &scene, &cam_xform, &persp, &mut flight);
+            apply_camera_focus(
+                bad,
+                &scene,
+                &cam_xform,
+                &persp,
+                &mut flight,
+                CameraMode::default(),
+            );
             assert!(
                 !flight.is_active(),
                 "non-finite focus {bad:?} must not start CameraFlight"
@@ -1075,6 +1093,7 @@ mod tests {
             &cam_xform,
             &persp,
             &mut flight,
+            CameraMode::default(),
         );
         assert!(
             flight.is_active(),

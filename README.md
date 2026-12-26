@@ -313,7 +313,8 @@ pause camera look.
 **Camera**, at the top of the Controls page, sets how looking around works:
 *Level horizon* stops just short of straight up and down, *Free look* turns any
 way without a limit and can tilt the horizon, and *Free look, self-levelling*
-eases it back when you stop turning.
+eases it back when you stop turning. Flying to a picture or a selection levels
+the horizon, except in *Free look*, which keeps the view turned as it is.
 
 | Default input | Action |
 |---|---|

@@ -1,7 +1,8 @@
 use bevy::{math::primitives::Rectangle, prelude::*};
 use spatial_api::ProjectionPage;
 use spatial_viewer_ui::{
-    Action, BillboardControls, ControlInput, PauseMenuState, ScoreHudState, ScoreNavigationRequest,
+    Action, BillboardControls, CameraMode, ControlInput, PauseMenuState, ScoreHudState,
+    ScoreNavigationRequest,
 };
 
 use crate::base_atlas::BaseBillboardAtlas;
@@ -137,6 +138,7 @@ pub(crate) fn navigate_scores(
     mut flight: ResMut<CameraFlight>,
     mut selection: ResMut<SelectionState>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
+    mode: Res<CameraMode>,
 ) {
     if state.generation != Some(scene.folder_generation) {
         state.refresh(&scene.projection, scene.folder_generation, &mut hud);
@@ -170,6 +172,7 @@ pub(crate) fn navigate_scores(
             &mut selection,
             real_time.elapsed_secs(),
             camera.single().ok(),
+            *mode,
         ) {
             state.pending = None;
         }
@@ -568,6 +571,7 @@ mod tests {
             .init_resource::<ScoreHudState>()
             .init_resource::<SelectionState>()
             .init_resource::<CameraFlight>()
+            .init_resource::<CameraMode>()
             .init_resource::<ImageMorph>()
             .add_systems(Update, (handle_score_buttons, navigate_scores).chain());
         let world = app.world_mut();
