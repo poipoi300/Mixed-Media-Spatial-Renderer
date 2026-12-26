@@ -239,15 +239,25 @@ fn looking_around_moves_nothing_that_is_dragged() {
 
 #[test]
 fn a_held_press_has_no_pointer_while_the_user_looks_around() {
-    for kind in Kind::ALL.map(Some).into_iter().chain([None]) {
+    // Windows gives the cursor back a frame later.
+    for (kind, is_late) in Kind::ALL
+        .map(Some)
+        .into_iter()
+        .chain([None])
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
         let mut view = View::over(kind.as_slice());
+        view.app
+            .world_mut()
+            .resource_mut::<RightDragCursorState>()
+            .set_defer_cursor_restore_for_test(is_late);
         if kind != Some(Kind::AxisGizmo) {
             view.point_at(ASIDE);
         }
         if let Some(kind) = kind {
             view.place(kind, NEAR);
         }
-        let context = format!("{kind:?}");
+        let context = format!("{kind:?}, cursor late: {is_late}");
         view.button(Action::Select, true);
         let point = |pointer: &ScenePointer| pointer.target().map(|hit| hit.point);
         let pointer = view.frame();
@@ -270,6 +280,9 @@ fn a_held_press_has_no_pointer_while_the_user_looks_around() {
         }
         stop_looking(&mut view.app);
         view.frame();
+        if is_late {
+            view.frame();
+        }
         let pointer = view.frame();
         // What the user works on is in the world, and the rest turns along.
         let in_world = matches!(
