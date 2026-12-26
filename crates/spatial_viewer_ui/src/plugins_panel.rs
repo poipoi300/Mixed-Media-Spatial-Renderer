@@ -1413,7 +1413,7 @@ impl PluginsPanel {
             _ => message,
         };
         match request.plugin_id() {
-            _ if !self.loaded => self.error = Some(message),
+            _ if !self.loaded || *request == PluginsRequest::List => self.error = Some(message),
             Some(id) => {
                 self.problems.insert(id.to_owned(), message);
             }
@@ -1695,14 +1695,15 @@ impl PluginsPanel {
         if self.support == Support::Unsupported {
             return "This server does not offer plugins.".into();
         }
-        if let Some(error) = &self.error {
-            return StatusLine::error(format!("Plugins unavailable: {error}"));
-        }
         if !self.loaded {
-            return "Loading plugins...".into();
+            return match &self.error {
+                Some(error) => StatusLine::error(format!("Plugins unavailable: {error}")),
+                None => "Loading plugins...".into(),
+            };
         }
         let summary = match self.plugins.len() {
             0 => "No plugins found.".to_owned(),
+            1 => "1 plugin".to_owned(),
             count => format!("{count} plugins"),
         };
         let doing: StatusLine = match &self.awaited {
@@ -1711,7 +1712,10 @@ impl PluginsPanel {
             }
             Some(PluginsRequest::Resolve { .. }) => "Checking for updates...".into(),
             Some(PluginsRequest::Rollback) => "Rolling back...".into(),
-            _ => self.status.clone(),
+            _ => match &self.error {
+                Some(error) => StatusLine::error(format!("Could not refresh: {error}")),
+                None => self.status.clone(),
+            },
         };
         if doing.text.is_empty() {
             summary.into()
@@ -4040,7 +4044,12 @@ mod tests {
         ));
         assert_eq!(panel.status_line(), "12 plugins");
         panel.fail(&PluginsRequest::List, "timed out");
-        assert!(panel.status_line().ends_with("timed out"));
+        assert_eq!(
+            panel.shown_status(),
+            StatusLine::error("12 plugins. Could not refresh: timed out")
+        );
+        panel.show_list(list(vec![plugin("a", true), plugin("b", true)]));
+        assert_eq!(panel.shown_status(), "2 plugins".into());
     }
 
     #[test]
@@ -5540,7 +5549,7 @@ mod tests {
             app.update();
             let mut panel = app.world_mut().resource_mut::<PluginsPanel>();
             assert!(!panel.cancel_question(), "{name}");
-            assert_eq!(panel.status_line(), "1 plugins", "{name}");
+            assert_eq!(panel.status_line(), "1 plugin", "{name}");
             assert!(offers(&panel).iter().all(|(_, ready)| *ready), "{name}");
         }
     }
