@@ -1433,8 +1433,6 @@ mod tests {
                                 let enf = atlas.enforce_budget_tiered(
                                     0,
                                     0,
-                                    true,
-                                    None,
                                     None,
                                     Vec3::ZERO,
                                     &mut bridge,

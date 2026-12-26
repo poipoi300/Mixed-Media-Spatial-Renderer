@@ -16,7 +16,7 @@ use bevy::{
         renderer::RenderDevice,
         texture::GpuImage,
         view::{ViewDepthTexture, ViewTarget},
-        Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
 use spatial_viewer_ui::{
@@ -28,14 +28,16 @@ use spatial_viewer_ui::{
 pub(crate) struct Allocation {
     pub used: usize,
     pub fixed: usize,
+    pub pictures: usize,
 }
 
 impl Allocation {
-    fn split(allocated: usize, targets: usize, driver: usize) -> Self {
+    fn split(allocated: usize, targets: usize, driver: usize, pictures: usize) -> Self {
         let used = allocated.saturating_sub(targets);
         Self {
             used,
             fixed: allocated.max(driver) - used,
+            pictures,
         }
     }
 
@@ -65,8 +67,25 @@ pub(super) fn install(app: &mut App) {
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .insert_resource(ledger.clone())
+            .init_resource::<HeroImages>()
+            .add_systems(ExtractSchedule, extract_hero_images)
             .add_systems(Render, record_allocations.in_set(RenderSystems::Cleanup));
         app.insert_resource(ledger);
+    }
+}
+
+/// Only asset IDs and the bytes the scheduler reserves for them cross worlds.
+/// Checking the prepared GPU assets at cleanup excludes not-yet-uploaded images.
+#[derive(Resource, Default)]
+struct HeroImages(Vec<(AssetId<Image>, usize)>);
+
+fn extract_hero_images(
+    state: Extract<Option<Res<crate::image_loading::ImageLoadingState>>>,
+    mut heroes: ResMut<HeroImages>,
+) {
+    heroes.0.clear();
+    if let Some(state) = state.as_deref() {
+        heroes.0.extend(state.hero_image_charges());
     }
 }
 
@@ -173,6 +192,8 @@ impl DriverSample {
 fn record_allocations(
     device: Res<RenderDevice>,
     ledger: Res<TextureLedger>,
+    heroes: Res<HeroImages>,
+    atlas: Option<Res<crate::base_atlas::BaseAtlasGpuState>>,
     views: Query<ViewAttachments<'_>>,
     images: Res<RenderAssets<GpuImage>>,
     splat_targets: Option<Res<crate::splat::SplatTextures>>,
@@ -244,10 +265,20 @@ fn record_allocations(
             }
         }
     }
+    // Match the scheduler's reservations at this render boundary. Padding,
+    // upload buffers and storage still retiring stay charged in the remainder.
+    let mut pictures = atlas.as_deref().map_or(0, |a| a.picture_bytes());
+    for &(id, bytes) in &heroes.0 {
+        if let Some(image) = images.get(id) {
+            if seen.insert(image.texture.id()) {
+                pictures += bytes;
+            }
+        }
+    }
     // Native DLSS and driver allocations live outside wgpu. Cache only the
     // difference so an eviction immediately reduces the displayed total.
     let total = allocated + driver.refresh(&device);
-    *ledger.0.lock().unwrap() = Some(Allocation::split(allocated, targets, total));
+    *ledger.0.lock().unwrap() = Some(Allocation::split(allocated, targets, total, pictures));
 }
 
 /// Vulkan exposes this process's usage and its available budget per heap.
@@ -311,11 +342,12 @@ mod tests {
 
     #[test]
     fn unknown_texture_upload_and_retiring_bytes_reduce_picture_room_once() {
-        let snapshot = Allocation::split(700, 100, 850);
+        let snapshot = Allocation::split(700, 100, 850, 400);
         assert_eq!(
             snapshot,
             Allocation {
                 used: 600,
+                pictures: 400,
                 fixed: 250
             }
         );
