@@ -44,6 +44,7 @@ type Backed = (
 type Restyled = Or<(
     Changed<TextColor>,
     Changed<EngravedLabel>,
+    (With<BackedMark>, Changed<ImageNode>),
     Added<BackedMark>,
     Changed<ChildOf>,
 )>;
@@ -236,6 +237,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_patch_follows_the_ink_of_text_and_icons() {
+        let mut app = app(CLASSIC_PRESET_ID);
+        let theme = app.world().resource::<HudTheme>().clone();
+        let [bright, dim] = [theme.ink.primary, theme.ink.muted].map(ui_color);
+        let text = text_in(&mut app, [Chassis::floating()]);
+        let icon = text_in(&mut app, [Chassis::floating()]);
+        app.world_mut()
+            .entity_mut(icon)
+            .remove::<(Text, TextColor)>()
+            .insert((BackedMark, ImageNode::default().with_color(dim)));
+        app.update();
+        let strength = |app: &App, entity: Entity| {
+            let shadow = app.world().get::<BoxShadow>(entity);
+            shadow.map_or(0.0, |shadow| shadow.0[0].color.alpha())
+        };
+        let before = [text, icon].map(|entity| strength(&app, entity));
+        app.world_mut().get_mut::<TextColor>(text).unwrap().0 = bright;
+        app.world_mut().get_mut::<ImageNode>(icon).unwrap().color = bright;
+        app.update();
+        let after = [text, icon].map(|entity| strength(&app, entity));
+        assert!(before[0] > after[0] && before[1] > after[1]);
+        assert_eq!((before[0], after[0]), (before[1], after[1]));
     }
 
     #[test]
