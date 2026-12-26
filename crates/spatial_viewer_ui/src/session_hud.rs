@@ -402,6 +402,15 @@ fn reason_ink(task: &TaskEntry) -> HudInk {
     }
 }
 
+/// "Failed" in place of a count is as red as the reason.
+fn count_ink(task: &TaskEntry) -> HudInk {
+    if task.state == TaskState::Failed && task.total == 0 {
+        HudInk::error(TextRole::Mono)
+    } else {
+        HudInk::new(TextRole::Mono, LabelInk::Secondary)
+    }
+}
+
 /// Formats a per-category detail line's right-hand stats (`size · speed · count`).
 pub fn format_detail_stats(detail: &TaskProgressDetail) -> String {
     let mut parts = Vec::with_capacity(3);
@@ -1227,7 +1236,11 @@ pub fn update_session_hud(
                 .get(row)
                 .map(|task| task.label.clone())
                 .unwrap_or_default(),
-            SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
+            SessionText::Count(row) => tasks
+                .get(row)
+                .inspect(|task| next_ink = Some(count_ink(task)))
+                .map(task_count_text)
+                .unwrap_or_default(),
             SessionText::Reason(row) => tasks
                 .get(row)
                 .inspect(|task| next_ink = Some(reason_ink(task)))
@@ -1923,6 +1936,29 @@ mod tests {
         app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(1, tasks));
         app.update();
         press(app, SessionHudButton::Pill);
+    }
+
+    #[test]
+    fn failed_in_place_of_a_count_is_in_the_error_color() {
+        let mut app = hud_app();
+        let failed = entry("scan", TaskState::Failed, 0, 0, "gpu");
+        open_with_tasks(&mut app, vec![failed]);
+        let count = |app: &mut App| {
+            let world = app.world_mut();
+            let mut texts = world.query::<(&SessionText, &Text, &HudInk)>();
+            texts
+                .iter(world)
+                .find(|(text, ..)| **text == SessionText::Count(0))
+                .map(|(_, text, ink)| (text.0.clone(), *ink))
+        };
+        let red = HudInk::error(TextRole::Mono);
+        assert_eq!(count(&mut app), Some(("Failed".to_owned(), red)));
+        // The row's next task.
+        let runs = entry("scan-2", TaskState::Running, 1, 4, "gpu");
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(summary(2, vec![runs]));
+        app.update();
+        let plain = HudInk::new(TextRole::Mono, LabelInk::Secondary);
+        assert_eq!(count(&mut app), Some(("1 / 4".to_owned(), plain)));
     }
 
     #[test]
