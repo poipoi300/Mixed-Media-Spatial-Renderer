@@ -1338,6 +1338,12 @@ mod tests {
             let controls = world.resource::<VideoControlsState>();
             let time = controls.clock(7).unwrap().normalized_time();
             let engaged = controls.engaged_part(7);
+            if engaged.is_some() {
+                // Else the video shrinks and takes the strip from under the
+                // pointer.
+                let hover = world.resource::<crate::folders::BillboardHover>();
+                assert_eq!(hover.image_id(), Some(7), "its strip is the video's");
+            }
             (time, engaged)
         };
         assert_eq!(

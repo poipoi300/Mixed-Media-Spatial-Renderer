@@ -59,6 +59,7 @@ use crate::manual_spacing::{ImagePointIndex, SelectionState};
 use crate::point_cloud::PointCloud;
 use crate::scene_pointer::{PointerTarget, Region, ScenePointer};
 use crate::session_stream::SessionStreamTask;
+use crate::video_controls::VideoControlsOwner;
 use crate::{ExplorerScene, FlyCamera};
 
 /// Names a folder across snapshots and relayouts.
@@ -2126,8 +2127,8 @@ impl BillboardMotion {
 }
 
 /// What the pointer is on, as a press there would take it: an image
-/// (previews in a closed folder included), or else a closed folder's cube or
-/// tag. Either grows a little while things grow on hover.
+/// (previews in a closed folder and a video's strip included), or else a
+/// closed folder's cube or tag. Either grows a little while things grow on hover.
 #[derive(Resource, Default)]
 pub(crate) struct BillboardHover {
     image_id: Option<usize>,
@@ -2397,11 +2398,18 @@ pub(crate) fn update_billboard_hover(
     billboard_controls: Res<BillboardControls>,
     selection: Res<SelectionState>,
     motions: Query<(), With<BillboardMotion>>,
+    strips: Query<&VideoControlsOwner>,
     mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
 ) {
     let on = pointer.target().filter(|_| !selection.drag_active());
     let (hovered, hovered_folder) = match on.map(|hit| (&hit.target, hit.region)) {
         Some((PointerTarget::Picture(image_id), _)) => (Some(*image_id), None),
+        // A video's strip stands for the video: were it to shrink back, it
+        // would take the strip from under the pointer.
+        Some((PointerTarget::Surface(surface), _)) => match strips.get(*surface) {
+            Ok(VideoControlsOwner::Billboard(image_id)) => (Some(*image_id), None),
+            _ => (None, None),
+        },
         // The cube and the tag stand for the folder; the close icon for
         // nothing that grows.
         Some((PointerTarget::Folder(key), Region::Content | Region::Handle)) => (
