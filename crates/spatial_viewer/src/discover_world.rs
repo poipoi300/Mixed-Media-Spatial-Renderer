@@ -1248,7 +1248,8 @@ fn near_plane(perspective: Option<&PerspectiveProjection>) -> f32 {
 fn sync_gallery_billboard(
     mut commands: Commands,
     pause: Res<PauseMenuState>,
-    in_world: Res<DiscoverInWorld>,
+    mut in_world: ResMut<DiscoverInWorld>,
+    settings: Option<Res<ViewSettings>>,
     scene: Option<Res<ExplorerScene>>,
     assets: Res<DiscoverWorldAssets>,
     cameras: Query<
@@ -1273,6 +1274,11 @@ fn sync_gallery_billboard(
     let (Some(quad), Some(ui_mat)) = (assets.quad.as_ref(), assets.ui_material.as_ref()) else {
         return;
     };
+    if gallery.is_empty() {
+        if let Some(settings) = settings {
+            in_world.size = settings.discover_size;
+        }
+    }
     let camera = cameras.single().ok().map(|(transform, projection)| {
         let perspective = projection.and_then(|proj| match proj {
             Projection::Perspective(perspective) => Some(perspective),
@@ -2882,6 +2888,43 @@ mod tests {
         assert_eq!(after, gallery_geometry(size, BILLBOARD_WORLD_SIZE));
         assert!(after.content.x > before.content.x);
         assert_eq!(after.bar, before.bar);
+    }
+
+    #[test]
+    fn reopening_discover_discards_an_unfinished_resize() {
+        let mut app = lifecycle_app();
+        app.init_resource::<ViewSettings>()
+            .add_systems(Update, resize_gallery.before(sync_gallery_billboard));
+        app.update();
+        let root = gallery_entity(&mut app).unwrap();
+        app.world_mut()
+            .write_message(crate::window_frame::FrameResize {
+                root,
+                edge: IVec2::X,
+                size: UVec2::new(2340, 900),
+                dragging: true,
+            });
+        app.update();
+        assert_eq!(app.world().resource::<DiscoverInWorld>().size.x, 2340);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
+        app.update();
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.update();
+        let root = gallery_entity(&mut app).unwrap();
+        let saved = app.world().resource::<ViewSettings>().discover_size;
+        assert_eq!(app.world().resource::<DiscoverInWorld>().size, saved);
+        assert_eq!(
+            app.world()
+                .get::<WindowFrame>(root)
+                .unwrap()
+                .geometry
+                .pixels,
+            saved
+        );
     }
 
     fn lifecycle_app() -> App {
