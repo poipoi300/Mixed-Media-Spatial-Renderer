@@ -2942,8 +2942,12 @@ pub fn handle_start_menu_buttons(
         }
         match button {
             ViewerUiButton::StartAddFolder => start_menu.add_folder_requested = true,
-            ViewerUiButton::StartClearFolders => start_menu.clear_requested = true,
-            ViewerUiButton::StartLoadFolders => start_menu.load_requested = true,
+            ViewerUiButton::StartClearFolders => {
+                start_menu.clear_requested = !start_menu.sources.is_empty();
+            }
+            ViewerUiButton::StartLoadFolders => {
+                start_menu.load_requested = start_menu.has_sources();
+            }
             ViewerUiButton::StartStopLoad => {
                 if start_menu.loading {
                     start_menu.stop_load_requested = true;
@@ -3761,10 +3765,15 @@ pub fn update_start_button_colors(
             | ViewerUiButton::StartLoadFolders
             | ViewerUiButton::StartUseCurrentCatalog
             | ViewerUiButton::StartResetLayout => {
-                if start_menu.picking_folder {
-                    set_disabled_button_color(color);
-                } else {
+                let has_use = match button {
+                    ViewerUiButton::StartClearFolders => !start_menu.sources.is_empty(),
+                    ViewerUiButton::StartLoadFolders => start_menu.has_sources(),
+                    _ => true,
+                };
+                if has_use && !start_menu.picking_folder {
                     set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
                 }
             }
             ViewerUiButton::StartStopLoad => {
@@ -5091,6 +5100,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn source_keys_with_nothing_to_act_on_are_disabled_and_take_no_press() {
+        use ViewerUiButton::{StartClearFolders, StartLoadFolders};
+        let mut app = App::new();
+        app.init_resource::<StartMenuState>()
+            .init_resource::<SourcesForm>()
+            .init_resource::<TextEntry>()
+            .init_resource::<MenuCombobox>()
+            .add_systems(
+                Update,
+                (handle_start_menu_buttons, update_start_button_colors).chain(),
+            );
+        let keys = [StartClearFolders, StartLoadFolders].map(|action| {
+            app.world_mut()
+                .spawn((Button, action, HudKey::raised()))
+                .id()
+        });
+        // Listed sources, whether the host has a catalog of its own, and
+        // which of the two keys work.
+        for (sources, rootless, works) in [
+            (0, false, [false, false]),
+            (0, true, [false, true]),
+            (1, false, [true, true]),
+        ] {
+            let mut menu = app.world_mut().resource_mut::<StartMenuState>();
+            menu.sources.clear();
+            menu.rootless = rootless;
+            for index in 0..sources {
+                menu.add_root(format!("/pictures/{index}"));
+            }
+            for key in keys {
+                app.world_mut().entity_mut(key).insert(Interaction::Pressed);
+            }
+            app.update();
+            let is_enabled = keys.map(|key| !app.world().get::<HudKey>(key).unwrap().disabled);
+            assert_eq!(is_enabled, works, "{sources} sources, rootless {rootless}");
+            let mut menu = app.world_mut().resource_mut::<StartMenuState>();
+            let taken = [menu.take_clear_request(), menu.take_load_request()];
+            assert_eq!(taken, works, "{sources} sources, rootless {rootless}");
+        }
+    }
     #[test]
     fn update_viewer_ui_systems_run_without_query_conflicts() {
         let mut app = App::new();
