@@ -247,6 +247,7 @@ type ViewQuery<'w, 's> = Query<
 /// [`Animation::HoverGrowth`] plays. None is ever drawn past the room it has.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grow_hovered_pictures(
+    mut commands: Commands,
     mut growth: ResMut<HoverGrowth>,
     hover: Res<BillboardHover>,
     real_time: Res<Time<Real>>,
@@ -294,6 +295,7 @@ pub(crate) fn grow_hovered_pictures(
     let covered = covered.rects();
     let seconds = animation_step_seconds(&real_time, &animations);
     let gradually = animations.plays(Animation::HoverGrowth);
+    let mut moving = false;
     growth.pictures.retain_mut(|picture| {
         let image_id = picture.image_id;
         let entity = loading.loaded_entity(image_id);
@@ -360,6 +362,7 @@ pub(crate) fn grow_hovered_pictures(
         if (factor - target).abs() < SETTLED && velocity.abs() < SETTLED {
             (factor, velocity) = (target, 0.0);
         }
+        moving |= picture.factor != factor;
         (picture.factor, picture.velocity) = (factor, velocity);
         if let Some((_, transform, drawn, own_size)) = &mut loaded {
             if drawn.0 != factor {
@@ -372,6 +375,9 @@ pub(crate) fn grow_hovered_pictures(
         }
         hovered == Some(image_id) || factor != 1.0
     });
+    if moving {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
 }
 
 #[cfg(test)]
@@ -635,6 +641,28 @@ mod tests {
             .single(world)
             .unwrap();
         assert_eq!(transform.scale, Vec3::ONE);
+    }
+
+    #[test]
+    fn the_viewer_draws_at_full_rate_while_a_picture_grows_and_then_rests() {
+        use bevy::winit::{UpdateMode, WinitSettings};
+
+        let (mut app, _) = growing_app(true, true);
+        app.add_plugins(crate::frame_pacing::schedule_frames);
+        for hovered in [None, Some(ID), None] {
+            hover(&mut app, hovered);
+            app.update();
+            let settings = app.world().resource::<WinitSettings>();
+            assert_eq!(settings.focused_mode, UpdateMode::Continuous, "{hovered:?}");
+            for _ in 0..90 {
+                app.update();
+            }
+            let settings = app.world().resource::<WinitSettings>();
+            assert!(
+                matches!(settings.focused_mode, UpdateMode::Reactive { .. }),
+                "{hovered:?}"
+            );
+        }
     }
 
     #[test]
