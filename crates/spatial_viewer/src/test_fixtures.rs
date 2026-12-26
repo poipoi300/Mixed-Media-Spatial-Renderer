@@ -935,3 +935,39 @@ fn scene_of_and_frame_helpers_build_and_advance_cleanly() {
     });
     assert_eq!(app.world().resource::<Counter>().0, 5);
 }
+
+/// A square picture whose left half is black and white pixels in turn and
+/// whose right half is green with holes, in magenta that must not show.
+pub(crate) fn checks_and_holes(side: u32) -> image::RgbaImage {
+    image::RgbaImage::from_fn(side, side, |x, y| {
+        image::Rgba(match (x < side / 2, (x + y) % 2 == 0) {
+            (true, true) => [255; 4],
+            (true, false) => [0, 0, 0, 255],
+            (false, true) => [0, 200, 0, 255],
+            (false, false) => [255, 0, 255, 0],
+        })
+    })
+}
+
+/// Checks `rgba`, [`checks_and_holes`] scaled down to `side`, in the middle of
+/// each half.
+#[track_caller]
+pub(crate) fn assert_scaled_in_linear_light(rgba: &[u8], side: u32) {
+    assert_eq!(rgba.len() as u32, side * side * 4);
+    let pixel = |x: u32| {
+        let at = ((side / 2 * side + x) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+    };
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 4;
+    // Half the light of white is 188 in sRGB, not 128.
+    let [r, g, b, a] = pixel(side / 4);
+    assert!(
+        [r, g, b].iter().all(|c| near(*c, 188)) && a == 255,
+        "{r} {g} {b} {a}"
+    );
+    let [r, g, b, a] = pixel(side * 3 / 4);
+    assert!(
+        near(r, 0) && near(g, 200) && near(b, 0) && near(a, 128),
+        "{r} {g} {b} {a}"
+    );
+}

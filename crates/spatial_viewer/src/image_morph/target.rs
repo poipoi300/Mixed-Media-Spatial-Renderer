@@ -9,6 +9,7 @@ use bevy::{
     prelude::*,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
+use spatial_api::resample::downsample_rgba8_linear_antiring;
 use spatial_morph::Target;
 use spatial_viewer_sandbox::MorphTarget;
 
@@ -200,9 +201,13 @@ fn describe(label: String, rgba: &[u8], size: UVec2) -> Result<ChosenTarget, Str
 fn preview(label: String, rgba: &[u8], pixels: UVec2, size: UVec2) -> Result<MorphTarget, String> {
     let scale = (PREVIEW_SIDE as f32 / size.max_element() as f32).min(1.0);
     let preview_size = (size.as_vec2() * scale).round().as_uvec2().max(UVec2::ONE);
-    let preview = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(pixels.x, pixels.y, rgba)
-        .map(|picture| image::imageops::thumbnail(&picture, preview_size.x, preview_size.y))
+    let length = pixels.x as usize * pixels.y as usize * 4;
+    let rgba = rgba
+        .get(..length)
+        .filter(|rgba| !rgba.is_empty())
         .ok_or_else(|| format!("{label} is empty."))?;
+    let preview =
+        downsample_rgba8_linear_antiring(rgba, pixels.x, pixels.y, preview_size.x, preview_size.y);
     Ok(MorphTarget {
         revision: 0,
         label,
@@ -210,7 +215,7 @@ fn preview(label: String, rgba: &[u8], pixels: UVec2, size: UVec2) -> Result<Mor
         height: size.y,
         preview_width: preview_size.x,
         preview_height: preview_size.y,
-        preview_rgba: preview.into_raw().into(),
+        preview_rgba: preview.into(),
     })
 }
 
@@ -231,5 +236,20 @@ mod tests {
             assert_eq!(shown.preview_rgba.len() as u32, preview.0 * preview.1 * 4);
         }
         assert!(describe("p".into(), &[], UVec2::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_preview_is_scaled_in_linear_light_and_a_small_picture_not_at_all() {
+        use crate::test_fixtures::{assert_scaled_in_linear_light, checks_and_holes};
+
+        let preview = |side: u32| {
+            let picture = checks_and_holes(side);
+            let target = describe("p".into(), &picture, UVec2::splat(side)).unwrap();
+            (picture.into_raw(), target.description.preview_rgba)
+        };
+        let (picture, shown) = preview(PREVIEW_SIDE);
+        assert_eq!(picture[..], shown[..]);
+        let (_, shown) = preview(PREVIEW_SIDE * 4);
+        assert_scaled_in_linear_light(&shown, PREVIEW_SIDE);
     }
 }
