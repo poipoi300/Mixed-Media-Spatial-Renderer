@@ -221,7 +221,7 @@ fn captures_portable_wayland_toplevels() {
     assert!(other_capture.ended().is_none());
     let idle_since = Instant::now();
     drop(other_capture);
-    assert!(idle_since.elapsed() < Duration::from_secs(1));
+    assert!(idle_since.elapsed() < spatial_test_support::HANG_LIMIT);
     client.close(replacement);
     client.close(other);
 }
@@ -266,7 +266,7 @@ fn listed(title: &str) -> Option<WindowInfo> {
 
 #[track_caller]
 fn wait_for<T>(mut sample: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         if let Some(value) = sample() {
             return value;

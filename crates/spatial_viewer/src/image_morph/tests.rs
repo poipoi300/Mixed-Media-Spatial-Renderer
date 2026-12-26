@@ -114,7 +114,10 @@ fn running(points: &[BillboardPoint], from: Vec3) -> (Run, Thumbnails) {
 fn play(run: &mut Run, thumbnails: &Thumbnails, mut each_frame: impl FnMut(&Run)) {
     let started = Instant::now();
     while run.stage().is_some() || run.is_moving() {
-        assert!(started.elapsed().as_secs() < 120, "the morph never ends");
+        assert!(
+            started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT,
+            "the morph never ends"
+        );
         run.exchange(1.0 / 60.0, thumbnails);
         run.advance(1.0 / 60.0);
         each_frame(run);
@@ -1287,7 +1290,7 @@ fn video_plays_every_frame_in_the_live_view_and_restores_the_layout() {
         if seen.last() != Some(&number) {
             seen.push(number);
         }
-        assert!(started.elapsed().as_secs() < 10);
+        assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(seen, [1, 2, 3, 4, 5]);

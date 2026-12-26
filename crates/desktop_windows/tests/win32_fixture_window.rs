@@ -53,7 +53,7 @@ const BUTTON_ID: usize = 1001;
 const GDI_ERROR_REGION: GDI_REGION_TYPE = GDI_REGION_TYPE(0);
 const FIXTURE_CLASS: windows::core::PCWSTR = w!("desktop_windows_test_fixture");
 const HOST_CLASS: windows::core::PCWSTR = w!("desktop_windows_test_host");
-const WAIT_LIMIT: Duration = Duration::from_secs(5);
+const WAIT_LIMIT: Duration = spatial_test_support::HANG_LIMIT;
 /// The host stands in for the caller's window: here, and this large.
 const HOST_RECT: RECT = RECT {
     left: 200,
@@ -595,7 +595,7 @@ fn listing_does_not_wait_on_a_busy_window_of_this_process() {
     thread::spawn(move || {
         let _ = listed_sender.send(list_windows());
     });
-    let result = listed.recv_timeout(Duration::from_secs(5));
+    let result = listed.recv_timeout(spatial_test_support::HANG_LIMIT);
     release_sender.send(()).expect("the owner is waiting");
     owner.join().expect("the owner exits cleanly");
 
@@ -694,7 +694,7 @@ struct Watchdog {
     disarm: Option<mpsc::Sender<()>>,
 }
 
-const WATCHDOG_LIMIT: Duration = Duration::from_secs(20);
+const WATCHDOG_LIMIT: Duration = spatial_test_support::HANG_LIMIT;
 
 impl Watchdog {
     fn arm() -> Self {

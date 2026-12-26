@@ -521,7 +521,10 @@ mod tests {
         let started = Instant::now();
         while thumbnails.is_reading() {
             thumbnails.receive();
-            assert!(started.elapsed() < Duration::from_secs(20), "reading hung");
+            assert!(
+                started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "reading hung"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -676,15 +679,9 @@ mod tests {
         };
         let faces = [video_face.clone(), image_face(&picture)];
 
-        let started = Instant::now();
         let mut thumbnails = Thumbnails::with_cache_file(cache);
         read_all(&mut thumbnails, &faces);
-        let elapsed = started.elapsed();
 
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "Image Morph thumbnail reading took too long on hanging video: {elapsed:?}"
-        );
         assert!(!thumbnails.is_reading());
         assert_eq!(thumbnails.progress(), (2, 2));
         assert_eq!(

@@ -1832,7 +1832,6 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
         sync::mpsc,
-        time::Duration,
     };
 
     fn snapshot(complete: bool) -> String {
@@ -1905,7 +1904,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                 .unwrap();
             let mut buffer = [0; 8192];
             let _request_bytes = socket.read(&mut buffer).unwrap();
@@ -1914,7 +1913,7 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + final_event.len()).unwrap();
             socket.flush().unwrap();
             wait_for_first
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
                 .expect("client buffered the stream");
             socket.write_all(final_event.as_bytes()).unwrap();
         });
@@ -2068,7 +2067,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                     .unwrap();
                 let mut reader = BufReader::new(&mut socket);
                 let mut line = String::new();
@@ -2114,7 +2113,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                     .unwrap();
                 let mut buffer = [0; 8192];
                 let _ = socket.read(&mut buffer).unwrap();
@@ -2199,7 +2198,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                 .unwrap();
             let mut buffer = [0; 8192];
             let read = socket.read(&mut buffer).unwrap();
@@ -2226,7 +2225,9 @@ mod tests {
         let snapshot = client
             .projection(&request().with_controls(values, Some("randomize".to_owned())))
             .unwrap();
-        let request_text = body_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request_text = body_receiver
+            .recv_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
         server.join().unwrap();
 
         assert!(
@@ -2255,7 +2256,7 @@ mod tests {
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
                     .unwrap();
                 let mut buffer = [0; 4096];
                 let read = socket.read(&mut buffer).unwrap();
@@ -2275,8 +2276,8 @@ mod tests {
         let plugins = client.list_plugins().unwrap();
         assert!(plugins.plugins.is_empty());
 
-        let health_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let plugins_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let health_req = rx.recv_timeout(spatial_test_support::HANG_LIMIT).unwrap();
+        let plugins_req = rx.recv_timeout(spatial_test_support::HANG_LIMIT).unwrap();
         server.join().unwrap();
 
         assert!(

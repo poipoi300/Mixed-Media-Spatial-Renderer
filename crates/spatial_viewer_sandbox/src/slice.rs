@@ -360,7 +360,10 @@ mod tests {
         }
         let started = Instant::now();
         while !slice.is_spent() {
-            assert!(started.elapsed() < Duration::from_secs(60), "{slice:?}");
+            assert!(
+                started.elapsed() < spatial_test_support::HANG_LIMIT,
+                "{slice:?}"
+            );
         }
         assert_eq!(slice.remaining(), None);
     }

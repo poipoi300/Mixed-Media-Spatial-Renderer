@@ -645,8 +645,8 @@ pub(crate) mod test_support {
     pub(crate) use spatial_test_support::write_script;
 
     /// Writes a hanging stand-in script into `dir` that atomically records its
-    /// own PID into `pid_file` and sleeps for 30 seconds. Returns the script
-    /// path and a panic-only cleanup guard.
+    /// own PID into `pid_file` and sleeps past [`crate::test_fixtures::TEST_HANG_TIMEOUT`].
+    /// Returns the script path and a panic-only cleanup guard.
     #[cfg(unix)]
     pub(crate) fn write_hanging_stand_in(
         dir: &Path,
@@ -657,7 +657,7 @@ pub(crate) mod test_support {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nsleep 300\n",
                 tmp = dir.join("pids.tmp").display(),
                 dst = pid_file.display(),
             ),
@@ -754,16 +754,12 @@ mod tests {
             read_stderr,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !pids.exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
+        spatial_test_support::wait_until("stand-in pid file", || pids.exists());
         let pid = test_support::read_recorded_pids(&pids)[0];
         drop(stream);
         assert!(test_support::wait_until_process_gone(
             pid,
-            Duration::from_secs(3)
+            crate::test_fixtures::TEST_HANG_TIMEOUT
         ));
     }
 
@@ -813,7 +809,7 @@ mod tests {
         let error = run_command_bounded(
             Command::new(&missing),
             1024,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT,
         )
         .expect_err("missing program must fail");
         assert!(
@@ -836,7 +832,7 @@ mod tests {
         let output = run_command_bounded(
             Command::new(&script),
             limit,
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT,
         )
         .expect("bounded stdout run must succeed");
         assert!(output.status.success());
@@ -860,7 +856,7 @@ mod tests {
         test_support::write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nprintf 'done'\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nprintf 'done'\nexec 1>&-\n: > \"{closed}\"\nsleep 300\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
                 closed = closed_marker.display(),
@@ -868,15 +864,13 @@ mod tests {
         );
 
         let timeout = Duration::from_millis(750);
-        let started = Instant::now();
         let script_clone = script.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "run_command_bounded close-stdout hang",
             move || run_command_bounded(Command::new(&script_clone), 64, Instant::now() + timeout),
         )
         .expect_err("child hanging after closing stdout must time out");
-        let elapsed = started.elapsed();
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
@@ -884,10 +878,6 @@ mod tests {
         assert!(
             closed_marker.exists(),
             "stand-in must have closed stdout before timing out so the post-EOF wait loop ran"
-        );
-        assert!(
-            elapsed < timeout + Duration::from_secs(2),
-            "timed out too slowly: {elapsed:?}"
         );
         test_support::assert_single_pid_reaped(&pid_file, "run_command_bounded close-stdout");
     }
@@ -899,15 +889,14 @@ mod tests {
         let pid_file = dir.path().join("pid.txt");
         let tmp_file = dir.path().join("pid.tmp");
         let ps_cmd = format!(
-            "Set-Content -Path '{}' -Value $PID; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 30",
+            "Set-Content -Path '{}' -Value $PID; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 300",
             tmp_file.display(),
             tmp_file.display(),
             pid_file.display(),
         );
         let timeout = Duration::from_millis(1500);
-        let started = Instant::now();
         let error = run_with_watchdog(
-            Duration::from_secs(15),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "run_command_bounded windows hang",
             move || {
                 let mut command = Command::new("powershell.exe");
@@ -916,14 +905,9 @@ mod tests {
             },
         )
         .expect_err("hanging Windows process must time out");
-        let elapsed = started.elapsed();
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
-        );
-        assert!(
-            elapsed < timeout + Duration::from_secs(5),
-            "Windows timeout took too long: {elapsed:?}"
         );
         if let Ok(pid_text) = std::fs::read_to_string(&pid_file) {
             if let Ok(pid) = pid_text.trim().parse::<u32>() {

@@ -685,8 +685,12 @@ mod tests {
             started_at: Instant::now(),
             next_sync_seq: 1,
         };
-        client.sync_timeout(Duration::from_secs(2)).unwrap();
-        client.sync_timeout(Duration::from_secs(2)).unwrap();
+        client
+            .sync_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
+        client
+            .sync_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
         client
     }
 
@@ -761,7 +765,9 @@ mod tests {
         // Removing the stage output must be observed by `poll_events` / `output_instance`.
         cmd_tx.send("remove").unwrap();
         ack_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(20));
+        client
+            .sync_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
         assert_eq!(
             client.output_instance("desktop-windows-stage").unwrap(),
             None
@@ -822,6 +828,8 @@ mod tests {
         assert!(client
             .button(Some("removed-stage-output"), PointerButton::Primary, false)
             .unwrap());
-        client.sync_timeout(Duration::from_secs(1)).unwrap();
+        client
+            .sync_timeout(spatial_test_support::HANG_LIMIT)
+            .unwrap();
     }
 }

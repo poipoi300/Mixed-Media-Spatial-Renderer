@@ -9,7 +9,7 @@ fn tcp_authentication_is_the_first_frame() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = connect_tcp(listener.local_addr().unwrap(), "one-time-token").unwrap();
     let (mut host, _) = listener.accept().unwrap();
-    host.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+    host.set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
         .unwrap();
     let received = read_frame(&mut host, None)
         .unwrap()
@@ -62,7 +62,7 @@ mod unix {
 
     /// Ends a hung test. Every wait expects an answer, so the length costs
     /// nothing, and a busy machine can take seconds over a large frame.
-    const WAIT: Duration = Duration::from_secs(30);
+    const WAIT: Duration = spatial_test_support::HANG_LIMIT;
 
     struct Session {
         stream: UnixStream,
@@ -371,9 +371,10 @@ mod unix {
             _: EnrichBatchParams,
         ) -> Result<EnrichBatchResult> {
             self.0.send(())?;
-            for _ in 0..500 {
+            let deadline = std::time::Instant::now() + WAIT;
+            while std::time::Instant::now() < deadline {
                 cancel.check()?;
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(5));
             }
             panic!("request was never cancelled")
         }
@@ -714,6 +715,8 @@ mod unix {
 
         struct CtrlLifecycle {
             events: Arc<Mutex<Vec<String>>>,
+            pause_entered: mpsc::Sender<()>,
+            pause_release: Mutex<mpsc::Receiver<()>>,
         }
         impl PluginLifecycle for CtrlLifecycle {
             fn plugin_version(&self) -> &str {
@@ -731,7 +734,12 @@ mod unix {
                 _: &PluginContext,
                 params: ResourcePauseParams,
             ) -> Result<ResourcePauseResult> {
-                thread::sleep(Duration::from_millis(30));
+                let _ = self.pause_entered.send(());
+                self.pause_release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(WAIT)
+                    .expect("pause release gate timed out");
                 self.events
                     .lock()
                     .unwrap()
@@ -787,9 +795,13 @@ mod unix {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let (started_tx, started_rx) = mpsc::channel();
+        let (pause_entered_tx, pause_entered_rx) = mpsc::channel();
+        let (pause_release_tx, pause_release_rx) = mpsc::channel();
         let mut session = Session::spawn(
             PluginServer::new(CtrlLifecycle {
                 events: Arc::clone(&events),
+                pause_entered: pause_entered_tx,
+                pause_release: Mutex::new(pause_release_rx),
             })
             .with_enricher(Blocker(started_tx)),
         );
@@ -825,6 +837,16 @@ mod unix {
             PLUGIN_RESOURCE_RECLAIM,
             json!({ "gpu_index": 0, "reason": "idle", "requested_by": "other", "urgent": true }),
         );
+        // A synchronous heartbeat proves the server read and enqueued all three
+        // resource-control messages while `on_resource_pause` is still held.
+        session.request(102, PLUGIN_HEARTBEAT, Value::Null);
+        session.ok(102);
+        pause_entered_rx.recv_timeout(WAIT).unwrap();
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "resume/reclaim must wait until pause completes"
+        );
+        pause_release_tx.send(()).unwrap();
 
         let pause_ok = session.ok(100);
         assert_eq!(pause_ok["paused"], true);
@@ -1134,7 +1156,7 @@ mod unix {
         });
 
         let outcome = done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(WAIT)
             .expect("run_over_streams deadlocked when writer exited before reader EOF");
         assert!(outcome.is_err());
         release_reader.store(true, std::sync::atomic::Ordering::Release);

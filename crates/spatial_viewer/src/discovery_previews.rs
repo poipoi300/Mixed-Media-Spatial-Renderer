@@ -4030,19 +4030,23 @@ mod tests {
             let _p3 = gate_bg.acquire(60);
             tx.send(gate_bg.in_use_bytes()).unwrap();
         });
+        spatial_test_support::wait_until("third decode waiter queued", || {
+            gate.state.lock().unwrap().waiters.len() == 1
+        });
         assert!(
-            rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            rx.try_recv().is_err(),
             "third decode exceeding 100-byte ceiling must wait while 80 bytes are in use"
         );
         // Downgrading p1 from 40 to 10 leaves 50 in use -> 50 + 60 = 110 > 100, still waits.
         p1.downgrade(10);
         assert_eq!(gate.in_use_bytes(), 50);
-        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(gate.state.lock().unwrap().waiters.len(), 1);
+        assert!(rx.try_recv().is_err());
 
         // Dropping p1 frees the last 10 bytes (40 in use -> 40 + 60 = 100 <= 100), waking p3.
         drop(p1);
         let observed = rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("dropping p1 must immediately wake the waiting 60-byte decode");
         assert!(observed <= 100);
         handle.join().unwrap();
@@ -4064,11 +4068,9 @@ mod tests {
             tx_large.send(()).unwrap();
         });
         // Wait until large waiter has entered the FIFO queue.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while gate.state.lock().unwrap().waiters.is_empty() && std::time::Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(2));
-        }
+        spatial_test_support::wait_until("large waiter queued", || {
+            !gate.state.lock().unwrap().waiters.is_empty()
+        });
 
         let (tx_small, rx_small) = crossbeam_channel::bounded(1);
         let gate_s = Arc::clone(&gate);
@@ -4076,16 +4078,19 @@ mod tests {
             let _p = gate_s.acquire(20);
             tx_small.send(()).unwrap();
         });
+        spatial_test_support::wait_until("small waiter queued behind large waiter", || {
+            gate.state.lock().unwrap().waiters.len() == 2
+        });
         assert!(
-            rx_small.recv_timeout(Duration::from_millis(25)).is_err(),
+            rx_small.try_recv().is_err(),
             "small waiter must respect FIFO behind queued large waiter"
         );
         drop(p1);
         rx_large
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("large waiter must run first");
         rx_small
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
             .expect("small waiter must run after large waiter finishes");
         h_large.join().unwrap();
         h_small.join().unwrap();

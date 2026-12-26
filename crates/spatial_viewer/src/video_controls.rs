@@ -1672,7 +1672,7 @@ mod tests {
 
         // A held timeline seeks to the other shape, and back.
         let show = |app: &mut App| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
             loop {
                 app.update();
                 let world = app.world();

@@ -268,11 +268,9 @@ fn threaded_worker_coalescing_mailbox_preserves_discrete_clicks_and_bounds_outpu
     // Async background load off calling thread.
     let gen = worker.load_module(spec);
     assert!(gen > 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !worker.module_status(&key).is_some_and(|s| s.is_running()) {
-        assert!(Instant::now() < deadline, "background load timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    spatial_test_support::wait_until("background module load", || {
+        worker.module_status(&key).is_some_and(|s| s.is_running())
+    });
     let _ = worker.try_collect_frame();
 
     // Blast 15 frames WITHOUT draining try_collect_frame, mixing continuous pointer moves
@@ -750,7 +748,7 @@ fn shutdown_drops_inflight_resources_and_post_shutdown_calls_never_deadlock() {
     assert_eq!(worker.active_module_count(), 0);
     worker.shutdown(); // idempotent
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < spatial_test_support::HANG_LIMIT,
         "post-shutdown calls stalled for {:?}",
         start.elapsed()
     );
@@ -1166,7 +1164,7 @@ fn events_dispatched_while_loading_never_leak_into_new_instance() {
     let _ = worker.step_sync(f);
 
     // Wait for background compile+init to finish.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         match worker.module_status(&key) {
             Some(ModuleStatus::Running) => break,

@@ -1452,16 +1452,9 @@ mod tests {
                 send.send(outcome).is_ok()
             });
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let outcome = loop {
-            match outcome.try_recv() {
-                Ok(outcome) => break outcome,
-                Err(_) => {
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        };
+        let outcome = outcome
+            .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+            .expect("list outcome timed out");
         assert!(matches!(outcome, Outcome::List(Ok(list)) if list.plugins.is_empty()));
         server.join().unwrap();
     }
@@ -1872,7 +1865,7 @@ mod tests {
         let mut task = PluginsClientTask::default();
         task.set_viewer_plugins_supported(true);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         let ready = loop {
             task.poll_viewer_modules(&client, None);
             let ready = task.take_ready_viewer_artifacts();

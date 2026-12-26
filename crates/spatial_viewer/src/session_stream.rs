@@ -2576,6 +2576,22 @@ pub(crate) struct SessionAtlasTelemetry<'w> {
     discover: Option<Res<'w, DiscoveryPreviewLoader>>,
 }
 
+fn pace_yielded_frames_with(
+    yielding: bool,
+    last_frame: &mut Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) {
+    if !yielding {
+        *last_frame = None;
+        return;
+    }
+    if let Some(previous) = *last_frame {
+        sleep(YIELD_FRAME_INTERVAL.saturating_sub(now().saturating_duration_since(previous)));
+    }
+    *last_frame = Some(now());
+}
+
 /// Holds frames to [`YIELD_FRAME_INTERVAL`] while the GPU is yielded. The
 /// reactive update mode alone draws a frame for every input event, so moving
 /// the mouse brought back the full frame rate. The first frame after an idle
@@ -2584,14 +2600,12 @@ pub(crate) fn pace_yielded_frames(
     session: Option<Res<SessionStreamTask>>,
     mut last_frame: Local<Option<Instant>>,
 ) {
-    if !session.is_some_and(|session| session.yielding()) {
-        *last_frame = None;
-        return;
-    }
-    if let Some(last_frame) = *last_frame {
-        std::thread::sleep(YIELD_FRAME_INTERVAL.saturating_sub(last_frame.elapsed()));
-    }
-    *last_frame = Some(Instant::now());
+    pace_yielded_frames_with(
+        session.is_some_and(|session| session.yielding()),
+        &mut last_frame,
+        Instant::now,
+        std::thread::sleep,
+    );
 }
 
 pub(crate) fn report_session_viewport(

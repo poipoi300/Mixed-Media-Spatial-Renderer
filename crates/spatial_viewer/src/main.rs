@@ -3838,8 +3838,8 @@ mod tests {
                     match listener.accept() {
                         Ok((mut socket, _)) => {
                             let _ = socket.set_nonblocking(false);
-                            let _ =
-                                socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let _ = socket
+                                .set_read_timeout(Some(crate::test_fixtures::TEST_HANG_TIMEOUT));
                             let mut reader = BufReader::new(socket.try_clone().expect("clone"));
                             let mut request_line = String::new();
                             if reader.read_line(&mut request_line).unwrap_or(0) > 0 {
@@ -4092,8 +4092,6 @@ mod tests {
         for _ in 0..5 {
             app.update();
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        app.update();
 
         assert_eq!(
             app.world().resource::<MediaSettings>().video(PATH).speed,
@@ -4129,23 +4127,16 @@ mod tests {
         scene.client = SpatialApiClient::new(&server.base_url);
         let mut app = billboard_menu_test_app(scene, item_actions::ItemActions::new(true));
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            app.update();
-            let loaded = !app
-                .world()
-                .resource::<item_actions::ItemActions>()
-                .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[])
-                .is_empty();
-            if loaded {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "regular viewer session did not fetch the action catalog within timeout"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::test_fixtures::advance_frames_until(
+            &mut app,
+            "regular viewer session did not fetch the action catalog within timeout",
+            |app| {
+                !app.world()
+                    .resource::<item_actions::ItemActions>()
+                    .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[])
+                    .is_empty()
+            },
+        );
 
         let sections = app
             .world()

@@ -1257,10 +1257,15 @@ mod tests {
         /// Lets the running installer end.
         #[cfg(unix)]
         fn finish_install(&mut self) {
-            while self.state(MEDIA_INDEX).install.is_some() {
-                self.app.update();
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            crate::test_fixtures::advance_frames_until(
+                &mut self.app,
+                "component installer did not finish",
+                |app| {
+                    app.world().resource::<Components>().states[MEDIA_INDEX]
+                        .install
+                        .is_none()
+                },
+            );
         }
 
         fn is_open(&mut self) -> bool {

@@ -234,9 +234,22 @@ mod tests {
     #[test]
     fn running_time_is_known_and_advances_while_running() {
         let before = thread_running_time().expect("thread running time");
-        let spin = std::time::Instant::now();
-        while spin.elapsed() < Duration::from_millis(20) {}
-        let after = thread_running_time().expect("thread running time");
+        let deadline = std::time::Instant::now() + spatial_test_support::HANG_LIMIT;
+        let mut work = 0u64;
+        let after = loop {
+            for i in 0..10_000u64 {
+                work = std::hint::black_box(work.wrapping_add(i));
+            }
+            let now = thread_running_time().expect("thread running time");
+            if now > before {
+                break now;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thread running time never advanced past {before:?}"
+            );
+        };
+        std::hint::black_box(work);
         assert!(after > before, "{before:?} then {after:?}");
     }
 

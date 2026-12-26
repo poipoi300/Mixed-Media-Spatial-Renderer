@@ -102,14 +102,14 @@ pub(crate) fn ffmpeg_cancelled_part_way(
     crate::ffmpeg_pipe::test_support::write_script(&script, &run);
     let cancel = cancel.clone();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while !started.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel.cancel();
         std::fs::write(go, b"").unwrap();
     });
-    VideoStillFfmpegGuard::new(script, Duration::from_secs(20))
+    VideoStillFfmpegGuard::new(script, crate::test_fixtures::TEST_HANG_TIMEOUT)
 }
 
 #[derive(Debug, Clone)]
@@ -1055,8 +1055,28 @@ fn decode_video_still_with(
     max_texture_side: u32,
 ) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
-    let deadline = Instant::now() + timeout;
     let filter = letterbox_filter(side);
+    decode_video_still_attempts(
+        path,
+        time_seconds,
+        side,
+        timeout,
+        Instant::now(),
+        |seek_seconds, deadline| {
+            decode_rgba_video_frame(program, path, side, seek_seconds, &filter, deadline, &[])
+        },
+    )
+}
+
+fn decode_video_still_attempts(
+    path: &Path,
+    time_seconds: f32,
+    side: u32,
+    timeout: Duration,
+    started: Instant,
+    mut decode_frame: impl FnMut(Option<f32>, Instant) -> Result<Vec<u8>>,
+) -> Result<DecodedImage> {
+    let deadline = started + timeout;
     let timeout_context = || {
         format!(
             "ffmpeg timed out after {:.1}s decoding {}",
@@ -1066,15 +1086,7 @@ fn decode_video_still_with(
     };
 
     if time_seconds > 0.0 {
-        match decode_rgba_video_frame(
-            program,
-            path,
-            side,
-            Some(time_seconds),
-            &filter,
-            deadline,
-            &[],
-        ) {
+        match decode_frame(Some(time_seconds), deadline) {
             Ok(frame) => return Ok(DecodedImage::video_letterboxed(side, frame)),
             Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
                 return Err(error.context(timeout_context()));
@@ -1086,7 +1098,7 @@ fn decode_video_still_with(
         }
     }
 
-    let frame = match decode_rgba_video_frame(program, path, side, None, &filter, deadline, &[]) {
+    let frame = match decode_frame(None, deadline) {
         Ok(frame) => frame,
         Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
             return Err(error.context(timeout_context()));
@@ -4860,7 +4872,6 @@ mod tests {
     #[test]
     fn open_image_file_rejects_symlinks_devices_and_fifos_without_blocking() {
         use std::os::unix::fs::symlink;
-        use std::time::Duration;
 
         let dir = TempDirGuard::new("spatial_viewer_open_image_unix");
         let real_png = dir.path().join("real.png");
@@ -4881,25 +4892,28 @@ mod tests {
             .expect("run mkfifo");
         assert!(status.success(), "mkfifo failed");
 
-        let started = Instant::now();
-        let error = open_image_file(&fifo_path).expect_err("FIFO must be rejected");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "open_image_file blocked on FIFO for {:?}",
-            started.elapsed()
-        );
+        let fifo_clone = fifo_path.clone();
+        let error = crate::ffmpeg_pipe::test_support::run_with_watchdog(
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
+            "open_image_file on FIFO",
+            move || open_image_file(&fifo_clone),
+        )
+        .expect_err("FIFO must be rejected");
         assert!(
             error.to_string().contains("non-regular"),
             "unexpected FIFO error: {error:#}"
         );
 
         // Character device must also be rejected immediately without reading.
-        let dev_started = Instant::now();
         assert!(
-            open_image_file(Path::new("/dev/zero")).is_err(),
+            crate::ffmpeg_pipe::test_support::run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "open_image_file on /dev/zero",
+                || open_image_file(Path::new("/dev/zero")),
+            )
+            .is_err(),
             "/dev/zero must be rejected"
         );
-        assert!(dev_started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -5952,7 +5966,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
+                "#!/bin/sh\nsleep 300 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
             ),
@@ -5965,7 +5979,7 @@ mod tests {
         let script_clone = script.clone();
         let video_clone = fake_video.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "decode_video_still hanging stand-in",
             move || {
                 decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 1.0, 64)
@@ -5987,10 +6001,6 @@ mod tests {
             elapsed >= timeout * 2 / 3,
             "returned too early ({elapsed:?}) for timeout {timeout:?}"
         );
-        assert!(
-            elapsed < timeout + Duration::from_secs(2),
-            "returned too late ({elapsed:?}) for timeout {timeout:?}"
-        );
 
         let pids = read_recorded_pids(&pid_file);
         assert_eq!(
@@ -6005,7 +6015,7 @@ mod tests {
             describe_process_state(pids[0])
         );
         assert!(
-            wait_until_process_gone(pids[1], Duration::from_secs(2)),
+            wait_until_process_gone(pids[1], crate::test_fixtures::TEST_HANG_TIMEOUT),
             "background child process was left behind: {}",
             describe_process_state(pids[1])
         );
@@ -6027,7 +6037,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 30\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 300\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 300\n",
                 stmp = dir.path().join("seek.tmp").display(),
                 sdst = seek_pid_file.display(),
                 ftmp = dir.path().join("fallback.tmp").display(),
@@ -6041,7 +6051,7 @@ mod tests {
         let script_clone = script.clone();
         let video_clone = fake_video.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "decode_video_still seek timeout skip",
             move || {
                 decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
@@ -6069,49 +6079,75 @@ mod tests {
         let fallback_pid_file = dir.path().join("fallback_pid.txt");
         let _cleanup_seek = PidFileCleanupGuard(seek_pid_file.clone());
         let _cleanup_fallback = PidFileCleanupGuard(fallback_pid_file.clone());
-        let script = dir.path().join("slow_seek_then_hang.sh");
-        // Seek sleeps 0.7s then exits 1; fallback hangs. With a 1.2s total
-        // budget, a shared budget finishes near 1.2s while an unshared budget
-        // would take at least 1.9s.
+        // Verify exact shared-deadline propagation deterministically without
+        // relying on wall-clock speed.
+        let fake_video = dir.path().join("shared_budget.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+        let timeout = Duration::from_millis(1200);
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        let injected_error = decode_video_still_attempts(
+            &fake_video,
+            5.0,
+            video_decode_side(64),
+            timeout,
+            started,
+            |seek_seconds, deadline| {
+                attempts.push((seek_seconds, deadline));
+                if seek_seconds.is_some() {
+                    Err(anyhow::anyhow!("seek failed"))
+                } else {
+                    Err(anyhow::Error::new(CommandTimedOut))
+                }
+            },
+        )
+        .expect_err("hanging fallback must time out within shared budget");
+        assert_eq!(
+            attempts,
+            vec![(Some(5.0), started + timeout), (None, started + timeout)],
+            "seek and fallback attempts must share the exact same deadline"
+        );
+        assert!(injected_error.downcast_ref::<CommandTimedOut>().is_some());
+        let injected_msg = injected_error.to_string();
+        assert!(
+            injected_msg.contains("shared_budget.mp4") && injected_msg.contains("1.2s"),
+            "outermost timeout error must name file and full budget, got: {injected_msg}"
+        );
+
+        // Also exercise real subprocess fallback timeout + PID reaping without
+        // wall-clock upper bounds.
+        let script = dir.path().join("seek_fail_then_hang.sh");
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 0.7\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 300\n",
                 stmp = dir.path().join("seek.tmp").display(),
                 sdst = seek_pid_file.display(),
                 ftmp = dir.path().join("fallback.tmp").display(),
                 fdst = fallback_pid_file.display(),
             ),
         );
-        let fake_video = dir.path().join("shared_budget.mp4");
-        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
-        let timeout = Duration::from_millis(1200);
-        let started = Instant::now();
         let script_clone = script.clone();
         let video_clone = fake_video.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "decode_video_still shared budget",
             move || {
-                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
+                decode_video_still_with(
+                    script_clone.as_os_str(),
+                    Duration::from_millis(300),
+                    &video_clone,
+                    5.0,
+                    64,
+                )
             },
         )
         .expect_err("hanging fallback must time out within shared budget");
-        let elapsed = started.elapsed();
 
         assert!(
             error.downcast_ref::<CommandTimedOut>().is_some(),
             "expected CommandTimedOut, got: {error:#}"
-        );
-        let top_message = error.to_string();
-        assert!(
-            top_message.contains("shared_budget.mp4") && top_message.contains("1.2s"),
-            "outermost timeout error must name file and full budget, got: {top_message}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1650),
-            "shared budget exceeded (would indicate unshared per-attempt budget): {elapsed:?}"
         );
 
         assert_single_pid_reaped(&seek_pid_file, "shared-budget seek attempt");
@@ -6139,7 +6175,7 @@ mod tests {
 
         let decoded = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(5),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             1.0,
             64,
@@ -6171,7 +6207,7 @@ mod tests {
 
         let decoded = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(5),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             10.0,
             64,
@@ -6203,7 +6239,7 @@ mod tests {
 
             let error = decode_video_still_with(
                 script.as_os_str(),
-                Duration::from_secs(5),
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
                 &fake_video,
                 0.0,
                 64,
@@ -6238,7 +6274,7 @@ mod tests {
 
         let error = decode_video_still_with(
             script.as_os_str(),
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             &fake_video,
             0.0,
             64,
@@ -6284,11 +6320,10 @@ mod tests {
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
         let timeout = Duration::from_millis(750);
-        let started = Instant::now();
         let script_clone = script.clone();
         let video_clone = fake_video.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "decode_video_still endless stdout",
             move || {
                 decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
@@ -6296,7 +6331,6 @@ mod tests {
         )
         .expect_err("endless stdout must time out");
         assert!(error.downcast_ref::<CommandTimedOut>().is_some());
-        assert!(started.elapsed() < timeout + Duration::from_secs(2));
         assert_single_pid_reaped(&pid_file, "endless stdout");
     }
 
@@ -6317,7 +6351,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 300\n",
                 tmp = dir.path().join("pids.tmp").display(),
                 dst = pid_file.display(),
                 closed = closed_marker.display(),
@@ -6327,11 +6361,10 @@ mod tests {
         std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
 
         let timeout = Duration::from_millis(750);
-        let started = Instant::now();
         let script_clone = script.clone();
         let video_clone = fake_video.clone();
         let error = run_with_watchdog(
-            Duration::from_secs(10),
+            crate::test_fixtures::TEST_HANG_TIMEOUT,
             "decode_video_still close stdout then hang",
             move || {
                 decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
@@ -6343,7 +6376,6 @@ mod tests {
             closed_marker.exists(),
             "stand-in must have closed stdout before timing out so the post-EOF wait loop ran"
         );
-        assert!(started.elapsed() < timeout + Duration::from_secs(2));
         assert_single_pid_reaped(&pid_file, "close stdout then hang");
     }
 

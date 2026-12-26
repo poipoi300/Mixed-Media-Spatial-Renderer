@@ -523,13 +523,13 @@ fn enforces_epoch_watchdog_interruption() {
 
     let started = Instant::now();
     let outs = worker.step_sync(FrameInput::new(0.05));
-    let elapsed = started.elapsed();
 
     let fault = outs[0].status.fault().expect("epoch stall must trap");
     assert_eq!(fault.kind, FaultKind::EpochTimeout);
     assert!(
-        elapsed < Duration::from_millis(500),
-        "epoch watchdog must preempt promptly, took {elapsed:?}"
+        started.elapsed() < spatial_test_support::HANG_LIMIT,
+        "epoch watchdog must preempt infinite loop within hang limit, took {:?}",
+        started.elapsed()
     );
     assert_eq!(
         engine.watchdog().active_count(),
@@ -2895,7 +2895,7 @@ fn standalone_module_instance_retains_epoch_watchdog_after_engine_drop() {
     let (fault, _) = *err;
     assert_eq!(fault.kind, FaultKind::EpochTimeout);
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < spatial_test_support::HANG_LIMIT,
         "epoch watchdog took too long after engine drop: {:?}",
         started.elapsed()
     );

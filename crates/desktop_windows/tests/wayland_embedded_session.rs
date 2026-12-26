@@ -382,7 +382,7 @@ fn wait_for<T>(
     client: &mut EmbeddedClient,
     mut sample: impl FnMut(&ClientState) -> Option<T>,
 ) -> T {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
     loop {
         client.pump();
         if let Some(value) = sample(&client.state) {
@@ -467,7 +467,7 @@ impl EmbeddedClient {
         toplevel.set_app_id("embedded-parity-fixture".into());
         self.state.configured = false;
         surface.commit();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while !self.state.configured {
             assert!(Instant::now() < deadline, "xdg configure timed out");
             self.pump();
@@ -554,7 +554,7 @@ impl EmbeddedClient {
 
         self.state.configured = false;
         surface.commit();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         while !self.state.configured {
             assert!(Instant::now() < deadline, "xdg_popup configure timed out");
             self.pump();

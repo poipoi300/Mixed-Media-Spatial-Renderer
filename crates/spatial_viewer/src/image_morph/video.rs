@@ -631,7 +631,7 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
     use crate::{
@@ -707,7 +707,7 @@ mod tests {
             let StreamItem::Record(frame) = video
                 .frames
                 .records
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
                 .unwrap()
             else {
                 panic!("missing frame at {expected}");
@@ -716,7 +716,10 @@ mod tests {
             assert!((frame.target.aspect() - 16.0 / 9.0).abs() < 0.01);
         }
         assert!(matches!(
-            video.frames.records.recv_timeout(Duration::from_secs(10)),
+            video
+                .frames
+                .records
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT),
             Ok(StreamItem::End(StreamEnd::Finished))
         ));
     }
@@ -756,8 +759,10 @@ mod tests {
                 panic!("expected a video");
             };
             let frames = clip.decode(0.0).unwrap();
-            let StreamItem::Record(frame) =
-                frames.records.recv_timeout(Duration::from_secs(5)).unwrap()
+            let StreamItem::Record(frame) = frames
+                .records
+                .recv_timeout(crate::test_fixtures::TEST_HANG_TIMEOUT)
+                .unwrap()
             else {
                 panic!("expected a picture");
             };
@@ -830,7 +835,7 @@ mod tests {
         };
         let mut play = step(0.02);
         assert!(output.by_ref().take(4096).all(|sample| sample == 0.0));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while video.number == 0 {
             tick(&mut video, play);
             assert!(Instant::now() < deadline);
@@ -925,7 +930,7 @@ mod tests {
             near: 0.1,
         };
         let run = Run::new(&scattered(8), 0, 1.0, view);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         for time in [2.5, 4.5] {
             video.controls.clock_mut(CHANNEL).seek_to(time);
             loop {
@@ -975,7 +980,7 @@ mod tests {
         };
         let run = Run::new(&scattered(8), 0, 1.0, view);
         let mut video = player(frames, Framing::Whole, Some(5.0), 60.0);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while video.positions().is_none() {
             video
                 .tick(step(0.25), view, (0, 0), &run.items, &Thumbnails::default())
@@ -1009,7 +1014,7 @@ mod tests {
         let advance = |run: &mut Run, viewpoint, number| {
             while run.video.as_ref().unwrap().number < number {
                 run.play_frame(step(0.01), viewpoint, &colors).unwrap();
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
                 std::thread::yield_now();
             }
         };
@@ -1075,7 +1080,7 @@ mod tests {
                         &colors,
                     )
                     .unwrap();
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < crate::test_fixtures::TEST_HANG_TIMEOUT);
                 std::thread::yield_now();
             }
             assert_eq!(video.number, number);

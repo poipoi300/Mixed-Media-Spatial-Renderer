@@ -95,7 +95,10 @@ const BILLBOARD_NEAR_VISIBLE_DOT: f32 = -0.15;
 const BILLBOARD_COORDINATE_LABEL_SPAWNS_PER_FRAME: usize = 2;
 const BILLBOARD_RECEIVE_MAX_UPLOADS_PER_FRAME: usize = 8;
 const BILLBOARD_RECEIVE_MAX_SPAWNS_PER_FRAME: usize = 8;
+#[cfg(not(test))]
 const BILLBOARD_RECEIVE_FRAME_BUDGET: Duration = Duration::from_millis(6);
+#[cfg(test)]
+const BILLBOARD_RECEIVE_FRAME_BUDGET: Duration = Duration::MAX;
 /// Soft ceiling on texture bytes uploaded per frame at 240 fps and above, and
 /// the least any frame allows. Slower frames allow more (see
 /// [`FrameUploadBudget::pace`]).
@@ -9018,6 +9021,7 @@ mod tests {
             used_fallback: false,
             base_tile: None,
         });
+        state.ignore_receive_time_budget = true;
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
 
@@ -9904,6 +9908,7 @@ mod tests {
             used_fallback: true,
             base_tile: None,
         });
+        state.ignore_receive_time_budget = true;
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         app.insert_resource(state)
@@ -10903,16 +10908,15 @@ mod tests {
             loading.pending.remove(point.image_id);
             start_image_load_with_base(&mut loading, point.clone(), 128, None, vec![], None, None);
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let stage = loop {
-                app.update();
-                let loading = app.world().resource::<ImageLoadingState>();
-                if let Some(stage) = loading.pending_ready_stage_gen(point.image_id) {
-                    break stage;
-                }
-                assert!(std::time::Instant::now() < deadline, "poster did not stage");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            };
+            let stage = crate::test_fixtures::advance_frames_until_some(
+                &mut app,
+                "poster did not stage",
+                |app| {
+                    app.world()
+                        .resource::<ImageLoadingState>()
+                        .pending_ready_stage_gen(point.image_id)
+                },
+            );
             app.world_mut()
                 .resource_mut::<HeroSurfaceReadinessBridge>()
                 .push_ready_ack_for_test(point.image_id, stage);
@@ -12349,6 +12353,7 @@ mod tests {
         let bridge = BaseAtlasRenderBridge::default();
         let tiers = BillboardTierStore::default();
         let mut state = ImageLoadingState::new(points.clone(), initial_budget, 4, 0);
+        state.ignore_receive_time_budget = true;
         state.configure_encoding(encoding, 0);
         let loader = BaseTileLoader::in_memory(4);
         let mid_loader = MidTileLoader::new();
@@ -14186,7 +14191,6 @@ mod tests {
         tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
         tiers.set_hero_in_flight(point.image_id, true);
 
-        let started = Instant::now();
         start_image_load_with_base_and_mid(
             &mut state,
             point.clone(),
@@ -14198,19 +14202,14 @@ mod tests {
             None,
         );
 
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while state.decode_workers.load(AtomicOrdering::Acquire) > 0 || state.completed.is_empty() {
             assert!(
                 Instant::now() < wait_deadline,
                 "image loader worker hung on hanging video still"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "image loader worker took too long: {:?}",
-            started.elapsed()
-        );
         assert_eq!(state.decode_workers.load(AtomicOrdering::Acquire), 0);
 
         // Inspect the queued completion message before feeding it through

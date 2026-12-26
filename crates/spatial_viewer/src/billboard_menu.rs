@@ -2051,7 +2051,7 @@ fn an_image_menu_shows_its_details_as_a_video_menu_does_and_why_it_is_broken() {
         };
         probes.request_image(&path);
         let reading = rows(&probes);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::test_fixtures::TEST_HANG_TIMEOUT;
         while matches!(probes.image(&path), Some(MediaProbe::Pending)) {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(std::time::Duration::from_millis(1));

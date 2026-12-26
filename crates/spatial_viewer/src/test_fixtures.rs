@@ -41,7 +41,7 @@ use crate::{
 
 /// Generous hang ceiling shared by frame-polling tests; long enough that slow
 /// or heavily loaded machines never fail a live event wait.
-pub(crate) const TEST_HANG_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TEST_HANG_TIMEOUT: Duration = spatial_test_support::HANG_LIMIT;
 
 /// Builds a [`BillboardPoint`] at `position` with standard ready-image defaults.
 pub(crate) fn point(image_id: usize, position: Vec3) -> BillboardPoint {

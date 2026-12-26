@@ -6,6 +6,35 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Generous hang ceiling shared across test suites so heavily loaded machines
+/// never fail waiting for real events, while true deadlocks still fail fast.
+pub const HANG_LIMIT: Duration = Duration::from_secs(120);
+
+/// Polls `sample` until it returns `Some(value)`, sleeping briefly between
+/// attempts so worker threads are not starved, or panics after [`HANG_LIMIT`].
+#[track_caller]
+pub fn wait_for<T>(what: &str, mut sample: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + HANG_LIMIT;
+    loop {
+        if let Some(value) = sample() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {}s waiting for {what}",
+            HANG_LIMIT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Polls `ready` until it returns `true`, or panics after [`HANG_LIMIT`].
+#[track_caller]
+pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    wait_for(what, || ready().then_some(()));
+}
 
 fn run(command: &mut Command) {
     let output = command.output().expect("start the writing process");
@@ -40,6 +69,29 @@ pub fn copy_program(from: impl AsRef<Path>, to: impl AsRef<Path>) {
     } else {
         // Windows has no `fork` to leak the descriptor through.
         std::fs::copy(from, to).expect("copy the program");
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wait_helpers_return_once_condition_becomes_ready() {
+        let polls = AtomicUsize::new(0);
+        let value = wait_for("poll counter", || {
+            let n = polls.fetch_add(1, Ordering::Relaxed) + 1;
+            (n >= 3).then_some(n)
+        });
+        assert_eq!(value, 3);
+
+        let mut ready = 0usize;
+        wait_until("ready flag", || {
+            ready += 1;
+            ready >= 2
+        });
+        assert_eq!(ready, 2);
     }
 }
 
