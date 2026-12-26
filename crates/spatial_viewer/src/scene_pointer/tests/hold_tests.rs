@@ -1,15 +1,19 @@
 //! What is held while the viewer's own controls turn and roll the view, and
 //! the gestures on a window's frame.
 
-use super::press_tests::{picture_pose, spawn_picture, view_with_draggers, Live, ASIDE};
+use super::press_tests::{numbers, picture_pose, spawn_picture, view_with_draggers, Live, ASIDE};
 use super::*;
+use crate::catalog_load::CatalogLoadTask;
 use crate::discover_world::{gallery_geometry, DISCOVER_UI_LOGICAL_SIZE};
-use crate::manual_spacing::handle_selection_and_drag;
+use crate::hover_growth::HoverGrowth;
+use crate::manual_spacing::{handle_selection_and_drag, Placeable};
 use crate::test_fixtures::key;
 use crate::window_frame::{
     FrameContent, FrameResize, FramedSurfaceGeometry, WindowFrame, WindowFramePlugin, FRAME_PIXEL,
 };
 use bevy::ecs::message::MessageCursor;
+use bevy::input::mouse::MouseMotion;
+use bevy::window::CursorMoved;
 use desktop_windows::ResizeLimits;
 use spatial_viewer_ui::hud_style::HudTheme;
 use spatial_viewer_ui::{AxisGizmoState, CameraMode, Input};
@@ -227,6 +231,326 @@ fn what_is_held_rolls_with_the_view() {
         assert_eq!(now.translation, dropped.translation, "{held:?}");
         if matches!(held, Held::Window | Held::DiscoverPanel) {
             assert_eq!(now.rotation, dropped.rotation, "{held:?}");
+        }
+    }
+}
+
+/// Something in the hand: how far away it was taken, and where the pointer is
+/// that it must be under.
+struct InHand {
+    live: Live,
+    held: Held,
+    /// The grabbed spot of a placeable, in shares of its bounds, and of a
+    /// picture in its own units.
+    spot: Vec2,
+    /// Of the grabbed spot, from the player.
+    depth: f32,
+    /// In logical pixels of the window.
+    pointer: Vec2,
+    /// Where the system has its cursor, whatever the viewer believes.
+    cursor: Vec2,
+    scale_factor: f32,
+}
+
+impl InHand {
+    /// Pressed, with the mouse still, on a screen scaled by `scale_factor`.
+    fn grab(held: Held, view: Transform, scale_factor: f32) -> Self {
+        let mut live = flown(view);
+        let world = live.view.app.world_mut();
+        let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        let mut window = windows.single_mut(world).unwrap();
+        window.resolution.set_scale_factor(scale_factor);
+        let pointer = Vec2::new(640.0, 230.0);
+        live.move_to(pointer);
+        live.frames(|_| {});
+        let ray = live.view.app.world().resource::<ScenePointer>().ray();
+        let (origin, toward) = ray.unwrap();
+        let spot = held.place(&mut live, origin + toward * FAR).truncate();
+        live.frames(|_| {});
+        let select = live.input(Action::Select);
+        live.turn(select, true);
+        live.frames(|_| {});
+        let selection = live.view.app.world().resource::<SelectionState>();
+        assert!(selection.holds_item(), "{held:?} is grabbed");
+        let mut hand = Self {
+            live,
+            held,
+            spot,
+            depth: 0.0,
+            pointer,
+            cursor: pointer,
+            scale_factor,
+        };
+        if let Some(bounds) = hand.bounds() {
+            hand.spot = (spot - bounds.min) / bounds.size();
+        }
+        hand.depth = hand.seen_spot().length();
+        hand
+    }
+
+    fn world(&mut self) -> &mut World {
+        self.live.view.app.world_mut()
+    }
+
+    /// Of a placeable.
+    fn bounds(&mut self) -> Option<Rect> {
+        let world = self.world();
+        let mut placeables = world.query::<&Placeable>();
+        placeables.single(world).ok().map(|it| it.bounds)
+    }
+
+    /// The grabbed spot, from the player.
+    fn seen_spot(&mut self) -> Vec3 {
+        let bounds = self.bounds();
+        let spot = self.spot;
+        let world = self.world();
+        let mut loaded = world.query::<(&crate::image_loading::MediaBillboard, &Transform)>();
+        let loaded = loaded.single(world).ok().map(|(_, pose)| pose.scale.x);
+        let grown = || world.resource::<HoverGrowth>().factor(1);
+        let spot = match bounds {
+            Some(bounds) => bounds.min + spot * bounds.size(),
+            None => spot * loaded.unwrap_or_else(grown),
+        };
+        let at = self
+            .held
+            .pose(&mut self.live)
+            .transform_point(spot.extend(0.0));
+        let (view, _) = camera(&mut self.live);
+        view.rotation.inverse() * (at - view.translation)
+    }
+
+    fn fly(&mut self, step: impl FnOnce(&mut Transform)) {
+        let world = self.world();
+        let mut cameras = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+        step(&mut cameras.single_mut(world).unwrap());
+    }
+
+    /// Moves the mouse, and the cursor by `way`.
+    fn point(&mut self, way: Vec2) {
+        self.cursor += way;
+        self.pointer += way;
+        let (cursor, scale) = (self.cursor, self.scale_factor);
+        self.live.view.point_at(cursor);
+        self.live.send(CursorMoved {
+            window: Entity::PLACEHOLDER,
+            position: cursor,
+            delta: Some(way),
+        });
+        // The mouse counts the screen's own pixels.
+        self.live.send(MouseMotion { delta: way * scale });
+    }
+
+    /// Looks around for a while, once the cursor went by `way`. The system does
+    /// what the viewer asks and puts the cursor back, or leaves it where the
+    /// look began.
+    fn look(&mut self, way: Vec2, is_put: bool) {
+        let look = self.live.input(Action::Look);
+        self.live.turn(look, true);
+        self.live.frames(|_| {});
+        let pointer = self.pointer;
+        self.point(way);
+        self.pointer = pointer;
+        self.live.frames(|_| {});
+        for delta in [Vec2::new(25.0, -15.0), Vec2::new(-9.0, 11.0)] {
+            self.live.send(MouseMotion { delta });
+            self.live.frames(|_| {});
+        }
+        self.live.turn(look, false);
+        self.live.frames(|_| {});
+        self.live.frames(|_| {});
+        if is_put {
+            self.cursor = self.live.cursor();
+        }
+    }
+
+    fn assert_held(&mut self, context: &str) {
+        self.live.frames(|_| {});
+        let spot = self.seen_spot();
+        let (view, camera) = camera(&mut self.live);
+        let at = camera.world_to_viewport(&GlobalTransform::IDENTITY, spot);
+        let beside = (at.unwrap() / self.scale_factor).distance(self.pointer);
+        // As near as the coordinates of the world there can tell.
+        let grain = view.translation.abs().max_element() * f32::EPSILON * 2.0;
+        let held = self.held;
+        assert!(
+            beside < 0.5 + grain / spot.length() * 900.0,
+            "{held:?} is {beside} pixels off, {context}"
+        );
+        let depth = spot.length();
+        assert!(
+            (depth - self.depth).abs() < self.depth * 1e-3 + grain,
+            "{held:?} is {depth} away and not {}, {context}",
+            self.depth
+        );
+    }
+
+    /// Makes it as large as `factor` times its size at first.
+    fn resize(&mut self, factor: f32) {
+        let held = self.held;
+        let world = self.world();
+        match held {
+            Held::LoadedPicture => {
+                let pictures = &mut world
+                    .query_filtered::<&mut Transform, With<crate::image_loading::MediaBillboard>>();
+                pictures.single_mut(world).unwrap().scale = Vec3::splat(factor);
+            }
+            Held::AtlasPicture => world.insert_resource(HoverGrowth::grown(1, factor, false)),
+            Held::Window | Held::DiscoverPanel => {
+                let mut placeables = world.query::<&mut Placeable>();
+                let bounds = &mut placeables.single_mut(world).unwrap().bounds;
+                bounds.max.x = bounds.min.x + bounds.width() * factor;
+            }
+        }
+    }
+}
+
+/// 100 km from the origin a coordinate is told to 8 mm.
+const FAR_OUT: Vec3 = Vec3::new(1.0e5, -1.0e5, 1.0e5);
+
+#[test]
+fn what_is_held_flies_along_from_the_press_on() {
+    for held in Held::ALL {
+        let mut hand = InHand::grab(held, Transform::from_xyz(3.0, 1.0, 2.0), 1.0);
+        for frame in 0..40 {
+            hand.fly(|view| view.translation += view.rotation * Vec3::new(0.05, 0.01, 0.0));
+            hand.assert_held(&format!("{frame} frames after the press"));
+        }
+    }
+}
+
+#[test]
+fn a_click_while_flying_leaves_what_it_is_on_where_it_was() {
+    for held in Held::ALL {
+        let mut hand = InHand::grab(held, Transform::from_xyz(3.0, 1.0, 2.0), 1.0);
+        let home = held.pose(&mut hand.live);
+        for _ in 0..4 {
+            hand.fly(|view| view.translation.x += 0.05);
+            hand.live.frames(|_| {});
+        }
+        assert_ne!(held.pose(&mut hand.live).translation, home.translation);
+        let select = hand.live.input(Action::Select);
+        hand.live.turn(select, false);
+        hand.live.frames(|_| {});
+        assert_eq!(
+            held.pose(&mut hand.live).translation,
+            home.translation,
+            "{held:?}"
+        );
+        let world = hand.world();
+        let task = world.resource::<CatalogLoadTask>();
+        assert!(
+            task.arrangement().placement(1).is_none(),
+            "{held:?} is not arranged"
+        );
+        assert!(
+            !world.resource::<SelectionState>().is_empty(),
+            "{held:?} is selected"
+        );
+    }
+}
+
+#[test]
+fn rolling_far_from_the_origin_keeps_what_is_held_at_its_distance() {
+    for held in Held::ALL {
+        let up = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let view = Transform::from_translation(FAR_OUT).with_rotation(up);
+        let mut hand = InHand::grab(held, view, 1.0);
+        for _ in 0..720 {
+            hand.fly(|view| view.rotate_local_z(0.01));
+            hand.live.frames(|_| {});
+        }
+        hand.assert_held("rolled round and round");
+    }
+}
+
+#[test]
+fn after_a_look_the_pointer_goes_as_far_as_the_cursor() {
+    for (scale_factor, is_put) in [1.0, 1.25, 1.5]
+        .into_iter()
+        .flat_map(|scale| [(scale, true), (scale, false)])
+    {
+        for held in Held::ALL {
+            let mut hand = InHand::grab(held, Transform::IDENTITY, scale_factor);
+            hand.point(Vec2::new(-70.0, 40.0));
+            hand.assert_held("dragged");
+            hand.look(Vec2::new(5.0, 9.0), is_put);
+            hand.assert_held("after a look");
+            let context = format!("at {scale_factor}, cursor put: {is_put}");
+            for _ in 0..2 {
+                hand.point(Vec2::new(40.0, 0.0));
+                hand.assert_held(&context);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_shrinks_in_the_hand_stays_under_the_pointer() {
+    for held in Held::ALL {
+        let mut hand = InHand::grab(held, Transform::IDENTITY, 1.0);
+        hand.point(Vec2::new(-70.0, 40.0));
+        hand.assert_held("dragged");
+        for step in 1..=10 {
+            hand.resize(1.0 - 0.02 * step as f32);
+            hand.assert_held(&format!("{step} times smaller"));
+        }
+    }
+}
+
+/// Anything that can happen while the button is down.
+#[test]
+fn whatever_happens_the_held_spot_stays_under_the_pointer() {
+    for seed in 0..36_u64 {
+        let mut random = numbers(seed);
+        let held = Held::ALL[seed as usize % 4];
+        let scale_factor = [1.0, 1.25, 1.5][seed as usize % 3];
+        let from = if seed % 2 == 0 { Vec3::ZERO } else { FAR_OUT };
+        let turn = Quat::from_euler(EulerRot::YXZ, seed as f32, 0.3 * seed as f32, 0.2);
+        let view = Transform::from_translation(from).with_rotation(turn);
+        let mut hand = InHand::grab(held, view, scale_factor);
+        hand.point(Vec2::new(-20.0, 10.0));
+        let mut came = format!("seed {seed}, at {scale_factor}:");
+        for _ in 0..40 {
+            let mut some = |most: f32| (random(2001) as f32 / 1000.0 - 1.0) * most;
+            let (x, y, z) = (some(1.0), some(1.0), some(1.0));
+            match random(8) {
+                0 | 1 => {
+                    hand.fly(|view| view.translation += Vec3::new(x, y, z) * 0.6);
+                    came += " flew,";
+                }
+                2 => {
+                    hand.fly(|view| {
+                        view.rotate_local(Quat::from_scaled_axis(Vec3::new(x, y, z) * 0.2))
+                    });
+                    came += " turned,";
+                }
+                3 | 4 => {
+                    let margin = Vec2::splat(60.0);
+                    let most = Vec2::new(1280.0, 720.0) / scale_factor - margin;
+                    let to = (hand.pointer + Vec2::new(x, y) * 90.0).clamp(margin, most);
+                    let way = to - hand.pointer;
+                    hand.point(way);
+                    came += &format!(" pointed by {way},");
+                }
+                5 => {
+                    let is_put = random(2) == 0;
+                    hand.look(Vec2::ZERO, is_put);
+                    came += &format!(" looked, cursor put: {is_put},");
+                }
+                6 => {
+                    let notches = (x * 2.0).round();
+                    let nearest = BILLBOARD_WORLD_SIZE.min(hand.depth);
+                    hand.live.scroll(notches);
+                    hand.depth = (hand.depth * 1.12_f32.powf(notches)).max(nearest);
+                    came += &format!(" scrolled {notches},");
+                }
+                _ => {
+                    // A picture grows by up to 15% and shrinks back.
+                    hand.resize(1.075 + x * 0.075);
+                    came += " resized,";
+                }
+            }
+            hand.assert_held(&came);
         }
     }
 }

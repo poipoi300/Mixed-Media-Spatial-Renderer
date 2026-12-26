@@ -15,6 +15,10 @@ use crate::video_controls::ray_plane_hit;
 /// A motionless press held at least this long is a hold rather than a click.
 const CLICK_HOLD_SECONDS: f64 = 0.35;
 
+/// The most a system moves its cursor for a move of the mouse, whose own
+/// motion is in other units, before the system sped it up.
+const CURSOR_GAIN: f32 = 4.0;
+
 /// The keys and buttons that press.
 #[derive(SystemParam)]
 pub(super) struct PressInput<'w> {
@@ -85,6 +89,8 @@ pub(super) struct Press {
     adrift: bool,
     /// Where the viewer put the cursor then.
     left_at: Option<Vec2>,
+    /// Where the cursor was when the look began.
+    looked_from: Option<Vec2>,
 }
 
 impl Press {
@@ -123,6 +129,7 @@ impl Press {
             offset: Vec2::ZERO,
             adrift: false,
             left_at: None,
+            looked_from: None,
         }
     }
 
@@ -210,7 +217,9 @@ impl Press {
     ///
     /// Not every system lets the viewer put its cursor somewhere. Only what
     /// it says of the cursor next tells where that is, so until then the
-    /// pointer stays.
+    /// pointer stays, and then it goes as far as the cursor did: from where
+    /// the viewer put it or else from where the look began, whichever the
+    /// mouse's motion leads away from.
     pub(super) fn follow(
         &mut self,
         cursor: Option<Vec2>,
@@ -241,8 +250,20 @@ impl Press {
                 return;
             };
             self.adrift = self.left_at == Some(cursor);
-            let moved = if self.adrift { Vec2::ZERO } else { moved };
-            self.offset = spot + moved - cursor;
+            // How far a way is from one that the mouse's motion can make.
+            let strays = |went: Vec2| {
+                let gain = went.dot(moved) / moved.length_squared().max(f32::MIN_POSITIVE);
+                let strays = (went - moved * gain.clamp(0.0, CURSOR_GAIN)).length();
+                strays.max(moved.length() * 0.1)
+            };
+            let went = [self.left_at, self.looked_from]
+                .into_iter()
+                .flatten()
+                .map(|from| cursor - from)
+                .min_by(|left, right| strays(*left).total_cmp(&strays(*right)))
+                .filter(|went| strays(*went) <= moved.length())
+                .unwrap_or(moved);
+            self.offset = spot + went - cursor;
         }
         self.cursor = Some(cursor + self.offset);
         self.aim = aim_at(cursor + self.offset);
@@ -256,10 +277,17 @@ impl Press {
     }
 
     /// A look-drag has the cursor, for one more frame: whoever holds the
-    /// press has none, so nothing held moves by it.
-    pub(super) fn drift(&mut self, cursor: Option<Vec2>, surfaces: &Query<&GlobalTransform>) {
+    /// press has none, so nothing held moves by it. The cursor was at
+    /// `looked_from` when it began.
+    pub(super) fn drift(
+        &mut self,
+        cursor: Option<Vec2>,
+        looked_from: Option<Vec2>,
+        surfaces: &Query<&GlobalTransform>,
+    ) {
         self.aim = Aim::default();
         self.left_at = cursor;
+        self.looked_from = looked_from;
         if std::mem::replace(&mut self.adrift, true) {
             return;
         }

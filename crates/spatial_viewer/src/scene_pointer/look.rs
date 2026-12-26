@@ -37,6 +37,8 @@ pub(crate) struct RightDragCursorState {
     pointer_motion: Vec2,
     /// The pointer's place and motion are the view's this frame.
     has_pointer: bool,
+    /// Where the cursor was when the last look-drag took it.
+    began_at: Option<Vec2>,
     /// The threshold was crossed: the cursor is hidden and pinned to the
     /// center of the view, under the look crosshair, until release.
     dragging: bool,
@@ -63,6 +65,7 @@ impl Default for RightDragCursorState {
             pointer_travel: 0.0,
             pointer_motion: Vec2::ZERO,
             has_pointer: false,
+            began_at: None,
             dragging: false,
             pending_cursor_restore: None,
             defer_cursor_restore: cfg!(target_os = "windows"),
@@ -88,6 +91,11 @@ impl RightDragCursorState {
     /// back.
     pub(crate) fn has_pointer(&self) -> bool {
         self.has_pointer
+    }
+
+    /// Where the cursor was when the last look-drag took it.
+    pub(super) fn began_at(&self) -> Option<Vec2> {
+        self.began_at
     }
 
     /// The mouse's motion is held back, so nothing held follows it.
@@ -188,6 +196,7 @@ pub(crate) fn manage_right_drag_cursor(
             state.dragging = true;
             state.has_pointer = true;
             state.look_delta = state.held_back;
+            state.began_at = window.cursor_position();
             // Move to the center before flipping grab/visibility: bevy's
             // window sync applies a cursor-position change before grab
             // mode changes within the same frame, so `Locked` captures

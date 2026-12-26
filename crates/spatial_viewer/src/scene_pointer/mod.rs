@@ -698,7 +698,7 @@ fn aim_scene_pointer(
     pointer.free = cursor.map_or_else(Aim::default, aim_at);
     if let Some(press) = &mut pointer.press {
         if view.right_drag.has_pointer() {
-            press.drift(host_cursor, &surfaces);
+            press.drift(host_cursor, view.right_drag.began_at(), &surfaces);
         } else {
             let on_window = |point| {
                 let viewport = camera.world_to_viewport(drawn_from, point).ok()?;
