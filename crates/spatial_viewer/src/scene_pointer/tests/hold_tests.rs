@@ -1,0 +1,328 @@
+//! What is held while the viewer's own controls turn and roll the view, and
+//! the gestures on a window's frame.
+
+use super::press_tests::{picture_pose, spawn_picture, view_with_draggers, Live, ASIDE};
+use super::*;
+use crate::discover_world::{gallery_geometry, DISCOVER_UI_LOGICAL_SIZE};
+use crate::manual_spacing::handle_selection_and_drag;
+use crate::test_fixtures::key;
+use crate::window_frame::{
+    FrameContent, FrameResize, FramedSurfaceGeometry, WindowFrame, WindowFramePlugin, FRAME_PIXEL,
+};
+use bevy::ecs::message::MessageCursor;
+use desktop_windows::ResizeLimits;
+use spatial_viewer_ui::hud_style::HudTheme;
+use spatial_viewer_ui::{AxisGizmoState, CameraMode, Input};
+
+/// A view from `pose`, turned and rolled by the viewer's own controls.
+fn flown(pose: Transform) -> Live {
+    let mut view = view_with_draggers();
+    view.app
+        .add_plugins((TransformPlugin, WindowFramePlugin))
+        .init_resource::<HudTheme>()
+        .init_resource::<AxisGizmoState>()
+        .insert_resource(CameraMode::FreeLook)
+        .add_systems(
+            Update,
+            crate::fly_camera_controls.before(handle_selection_and_drag),
+        );
+    let world = view.app.world_mut();
+    let mut cameras = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+    *cameras.single_mut(world).unwrap() = pose;
+    view.frame();
+    Live::of(view)
+}
+
+fn camera(live: &mut Live) -> (Transform, Camera) {
+    let world = live.view.app.world_mut();
+    let mut cameras = world.query_filtered::<(&Transform, &Camera), With<FlyCamera>>();
+    let (pose, camera) = cameras.single(world).unwrap();
+    (*pose, camera.clone())
+}
+
+/// Where the view shows `point`.
+fn on_screen(live: &mut Live, point: Vec3) -> Vec2 {
+    let (pose, camera) = camera(live);
+    camera.world_to_viewport(&pose.into(), point).unwrap()
+}
+
+/// A window's frame that fills in for a window or the Discover panel.
+fn spawn_frame(live: &mut Live, geometry: FramedSurfaceGeometry, pose: Transform) -> Entity {
+    let world = live.view.app.world_mut();
+    let shown = (GlobalTransform::from(pose), InheritedVisibility::VISIBLE);
+    let root = world.spawn((pose, shown)).id();
+    let limits = Some(ResizeLimits::default());
+    let (quad, content) = (Handle::default(), FrameContent::Client);
+    WindowFrame::attach(
+        &mut world.commands(),
+        root,
+        &quad,
+        geometry,
+        limits,
+        content,
+    );
+    world.flush();
+    root
+}
+
+fn a_window() -> FramedSurfaceGeometry {
+    FramedSurfaceGeometry::from_pixel_size(UVec2::new(720, 420), FRAME_PIXEL)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    LoadedPicture,
+    AtlasPicture,
+    Window,
+    DiscoverPanel,
+}
+
+impl Held {
+    const ALL: [Self; 4] = [
+        Self::LoadedPicture,
+        Self::AtlasPicture,
+        Self::Window,
+        Self::DiscoverPanel,
+    ];
+
+    /// Puts it square to the view with a spot of it, beside its middle, at
+    /// `at`. Gives that spot, in its own frame.
+    fn place(self, live: &mut Live, at: Vec3) -> Vec3 {
+        let (view, _) = camera(live);
+        let geometry = match self {
+            Self::Window => a_window(),
+            Self::DiscoverPanel => gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE),
+            Self::LoadedPicture | Self::AtlasPicture => {
+                let spot = Vec3::new(0.4, -0.3, 0.0) * BILLBOARD_WORLD_SIZE;
+                let is_loaded = self == Self::LoadedPicture;
+                let middle = at - view.rotation * spot;
+                spawn_picture(live.view.app.world_mut(), middle, is_loaded);
+                return spot;
+            }
+        };
+        let bar = geometry.bar_pose();
+        let spot = bar.transform_point(Vec3::X * 0.3).with_z(0.0);
+        let pose = view.with_translation(at - view.rotation * spot);
+        spawn_frame(live, geometry, pose);
+        spot
+    }
+
+    fn pose(self, live: &mut Live) -> Transform {
+        let world = live.view.app.world_mut();
+        match self {
+            Self::LoadedPicture | Self::AtlasPicture => picture_pose(world),
+            Self::Window | Self::DiscoverPanel => {
+                let mut frames = world.query_filtered::<&Transform, With<WindowFrame>>();
+                *frames.single(world).unwrap()
+            }
+        }
+    }
+
+    /// Its pose as the viewer sees it.
+    fn seen(self, live: &mut Live) -> Transform {
+        let (view, _) = camera(live);
+        let pose = self.pose(live);
+        let into_view = view.rotation.inverse();
+        Transform {
+            translation: into_view * (pose.translation - view.translation),
+            rotation: into_view * pose.rotation,
+            scale: pose.scale,
+        }
+    }
+}
+
+fn assert_unmoved(from: Transform, to: Transform, context: &str) {
+    let turned = crate::camera_look::angle_between(from.rotation, to.rotation);
+    let moved = from.translation.distance(to.translation);
+    assert!(
+        turned < 2e-3 && moved < 1e-2,
+        "{context}: it turned by {turned} and moved by {moved}"
+    );
+}
+
+#[test]
+fn what_is_held_rolls_with_the_view() {
+    for held in Held::ALL {
+        let rolled = Quat::from_euler(EulerRot::YXZ, 0.5, 1.2, 0.8);
+        let mut live = flown(Transform::from_xyz(3.0, -2.0, 5.0).with_rotation(rolled));
+        let (origin, toward) = {
+            let pointer = live.view.app.world().resource::<ScenePointer>();
+            pointer.ray().unwrap()
+        };
+        let spot = held.place(&mut live, origin + toward * FAR);
+        let (select, look) = (live.input(Action::Select), live.input(Action::Look));
+        let [left, right] =
+            [Action::RollLeft, Action::RollRight].map(|roll| Input::Key(key(&live.view.app, roll)));
+        live.frames(|_| {});
+        live.turn(select, true);
+        live.frames(|_| {});
+        let selection = live.view.app.world().resource::<SelectionState>();
+        assert!(selection.holds_item(), "{held:?} is grabbed");
+        live.move_to(ASIDE + Vec2::splat(20.0));
+        for _ in 0..60 {
+            live.frames(|_| {});
+        }
+        let assert_under_pointer = |live: &mut Live, context: &str| {
+            let grabbed = held.pose(live).transform_point(spot);
+            let beside = on_screen(live, grabbed).distance(live.cursor());
+            assert!(beside < 1.0, "{held:?} is {beside} pixels off, {context}");
+        };
+        assert_under_pointer(&mut live, "at rest");
+
+        // Rolled by its key, it stays as it is in the view.
+        let before = held.seen(&mut live);
+        let level = (before.rotation * Vec3::X).y.abs();
+        assert!(level < 2e-3, "{held:?} is level with the view: {level}");
+        let (from, _) = camera(&mut live);
+        live.turn(left, true);
+        for _ in 0..20 {
+            live.frames(|_| {});
+            assert_unmoved(before, held.seen(&mut live), &format!("{held:?} rolled"));
+        }
+        let (to, _) = camera(&mut live);
+        let roll = crate::camera_look::angle_between(from.rotation, to.rotation);
+        assert!(roll > 0.2, "the view rolled by {roll} only");
+
+        // And the pointer still moves it.
+        live.move_to(ASIDE + Vec2::new(-160.0, 70.0));
+        live.frames(|_| {});
+        assert_under_pointer(&mut live, "moved in a roll");
+        for _ in 0..60 {
+            live.frames(|_| {});
+        }
+        assert_under_pointer(&mut live, "moved before");
+
+        // Looking around while the other key rolls the view back.
+        let before = held.seen(&mut live);
+        live.turn(left, false);
+        live.turn(right, true);
+        live.turn(look, true);
+        live.frames(|_| {});
+        for _ in 0..10 {
+            live.send(MouseMotion {
+                delta: Vec2::new(25.0, -15.0),
+            });
+            live.frames(|_| {});
+            let context = format!("{held:?} in a look");
+            assert_unmoved(before, held.seen(&mut live), &context);
+        }
+        live.turn(look, false);
+        for _ in 0..3 {
+            live.frames(|_| {});
+            let context = format!("{held:?} after a look");
+            assert_unmoved(before, held.seen(&mut live), &context);
+        }
+
+        // Let go of, it stays where it is, and the view rolls on.
+        live.turn(select, false);
+        live.frames(|_| {});
+        let dropped = held.pose(&mut live);
+        let (from, _) = camera(&mut live);
+        for _ in 0..10 {
+            live.frames(|_| {});
+        }
+        let (to, _) = camera(&mut live);
+        assert!(crate::camera_look::angle_between(from.rotation, to.rotation) > 0.1);
+        let now = held.pose(&mut live);
+        assert_eq!(now.translation, dropped.translation, "{held:?}");
+        if matches!(held, Held::Window | Held::DiscoverPanel) {
+            assert_eq!(now.rotation, dropped.rotation, "{held:?}");
+        }
+    }
+}
+
+/// The sizes asked for since the last call, and whether each is a drag's.
+fn asked_for(live: &Live, asked: &mut MessageCursor<FrameResize>) -> Vec<(IVec2, UVec2, bool)> {
+    let requests = live.view.app.world().resource::<Messages<FrameResize>>();
+    asked
+        .read(requests)
+        .map(|request| (request.edge, request.size, request.dragging))
+        .collect()
+}
+
+#[test]
+fn a_frame_is_moved_and_resized_within_one_frame() {
+    let geometry = a_window();
+    let pose = Transform::from_xyz(0.0, -geometry.bar_drop, -FAR);
+    let mut live = flown(Transform::IDENTITY);
+    let root = spawn_frame(&mut live, geometry, pose);
+    let select = live.input(Action::Select);
+    let mut asked = MessageCursor::default();
+    let mut drag = |live: &mut Live, from: Vec2, to: Vec2| {
+        let [from, to] = [from, to].map(|at| {
+            let at = pose.transform_point(at.extend(0.0));
+            on_screen(live, at)
+        });
+        live.move_to(from);
+        live.frames(|_| {});
+        live.turn(select, true);
+        live.move_to(to);
+        live.turn(select, false);
+        live.frames(|_| {});
+        (to, asked_for(live, &mut asked))
+    };
+    for (edge, strip) in geometry.edges(ResizeLimits::default()) {
+        let offset = edge.as_vec2() * 80.0 * FRAME_PIXEL;
+        let (_, asked) = drag(&mut live, strip.center(), strip.center() + offset);
+        let size = geometry.pixels + edge.abs().as_uvec2() * 80;
+        assert_eq!(asked.last(), Some(&(edge, size, false)), "{asked:?}");
+    }
+    let bar = geometry.bar_pose().translation.truncate();
+    let (to, asked) = drag(&mut live, bar, bar + Vec2::new(0.7, 0.4));
+    assert_eq!(asked, [], "the bar moves it");
+    let moved = *live.view.app.world().get::<Transform>(root).unwrap();
+    let grabbed = moved.transform_point(bar.extend(0.0));
+    let beside = on_screen(&mut live, grabbed).distance(to);
+    assert!(beside < 1.0, "{beside} pixels off");
+}
+
+#[test]
+fn a_held_edge_waits_while_the_user_looks_around() {
+    let geometry = a_window();
+    let pose = Transform::from_xyz(0.0, -geometry.bar_drop, -FAR);
+    for (edge, strip) in geometry.edges(ResizeLimits::default()) {
+        let mut live = flown(Transform::IDENTITY);
+        spawn_frame(&mut live, geometry, pose);
+        let (select, look) = (live.input(Action::Select), live.input(Action::Look));
+        let mut asked = MessageCursor::default();
+        // Where the grabbed spot shows once the edge is `pixels` further out.
+        let shown = |live: &mut Live, pixels: f32| {
+            let at = strip.center() + edge.as_vec2() * pixels * FRAME_PIXEL;
+            on_screen(live, pose.transform_point(at.extend(0.0)))
+        };
+        let size = |pixels| geometry.pixels + edge.abs().as_uvec2() * pixels;
+        let at = shown(&mut live, 0.0);
+        live.move_to(at);
+        live.frames(|_| {});
+        live.turn(select, true);
+        let at = shown(&mut live, 40.0);
+        live.move_to(at);
+        live.frames(|_| {});
+        assert_eq!(asked_for(&live, &mut asked), [(edge, size(40), true)]);
+
+        let (from, _) = camera(&mut live);
+        live.turn(look, true);
+        for _ in 0..5 {
+            live.send(MouseMotion {
+                delta: Vec2::new(14.0, 9.0),
+            });
+            live.frames(|_| {});
+        }
+        live.turn(look, false);
+        for _ in 0..5 {
+            live.frames(|_| {});
+        }
+        let (to, _) = camera(&mut live);
+        assert!(crate::camera_look::angle_between(from.rotation, to.rotation) > 0.02);
+        assert_eq!(asked_for(&live, &mut asked), [], "{edge}: it waits");
+
+        // From the spot it holds, wherever the look left the cursor.
+        let on = shown(&mut live, 90.0) - shown(&mut live, 40.0);
+        let cursor = live.cursor();
+        live.move_to(cursor + on);
+        live.turn(select, false);
+        live.frames(|_| {});
+        let last = asked_for(&live, &mut asked);
+        assert_eq!(last.last(), Some(&(edge, size(90), false)), "{last:?}");
+    }
+}

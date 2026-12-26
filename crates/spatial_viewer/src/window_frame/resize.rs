@@ -160,7 +160,7 @@ impl FramedSurfaceGeometry {
 
     /// Strips outside the client. Corners come first, so the resolver can
     /// give them priority without taking pixels away from the application.
-    pub(super) fn edges(&self, limits: ResizeLimits) -> impl Iterator<Item = (IVec2, Rect)> {
+    pub(crate) fn edges(&self, limits: ResizeLimits) -> impl Iterator<Item = (IVec2, Rect)> {
         let min = UVec2::from_array(limits.min);
         let max = UVec2::from_array(limits.max);
         let band = 9.0 * FRAME_PIXEL;
