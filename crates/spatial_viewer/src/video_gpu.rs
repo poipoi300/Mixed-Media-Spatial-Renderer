@@ -143,7 +143,7 @@ struct Array {
     texture: Texture,
     size: UVec2,
     layers: Vec<Option<Id>>,
-    plan: Option<Plan>,
+    plans: HashMap<PlanKey, Plan>,
 }
 
 pub struct Converter {
@@ -167,10 +167,13 @@ const IN_FLIGHT: u8 = 0;
 const MAPPED: u8 = 1;
 const FAILED: u8 = 2;
 
-struct Plan {
-    source: UVec2,
-    planes: Planes,
-    steps: Vec<(BindGroup, UVec2, bool)>,
+type Plan = Vec<(BindGroup, UVec2, bool)>;
+type PlanKey = ([u32; 2], [u32; 10]);
+
+fn plan_key(frame: &Frame) -> PlanKey {
+    // The effective source description is exactly what the shader reads,
+    // including the bits of the matrix coefficients and chroma offsets.
+    (frame.source.to_array(), bytemuck::cast(frame.planes))
 }
 
 fn buffer(device: &Device, size: u64) -> Buffer {
@@ -284,7 +287,7 @@ impl Converter {
                     texture,
                     size,
                     layers,
-                    plan: None,
+                    plans: HashMap::new(),
                 });
             }
         }
@@ -304,9 +307,18 @@ impl Converter {
                     active.push((layer as u32, frame));
                 }
             }
-            for group in
-                active.chunk_by(|a, b| a.1.source == b.1.source && a.1.planes == b.1.planes)
-            {
+            active.sort_unstable_by_key(|(_, frame)| plan_key(frame));
+            let array = &mut self.arrays[index];
+            // A file can change geometry arbitrarily often. Keep only the
+            // plans in use once we have as many plans as there are layers.
+            if array.plans.len() >= array.layers.len() && !active.is_empty() {
+                array.plans.retain(|key, _| {
+                    active
+                        .binary_search_by_key(key, |(_, f)| plan_key(f))
+                        .is_ok()
+                });
+            }
+            for group in active.chunk_by(|a, b| plan_key(a.1) == plan_key(b.1)) {
                 let frame = group[0].1;
                 let scratch = if frame.source == frame.size {
                     0
@@ -375,7 +387,7 @@ impl Converter {
             if slot.size() < len {
                 *slot = buffer(device, len);
                 for array in &mut self.arrays {
-                    array.plan = None;
+                    array.plans.clear();
                 }
             }
         }
@@ -387,16 +399,14 @@ impl Converter {
                 Ordering::Release,
             );
         });
+        let key = plan_key(frame);
         let array = &self.arrays[index];
-        if array
-            .plan
-            .as_ref()
-            .is_none_or(|p| p.source != frame.source || p.planes != frame.planes)
-        {
-            self.arrays[index].plan = Some(self.prepare(device, frame, &array.texture));
+        if !array.plans.contains_key(&key) {
+            let plan = self.prepare(device, frame, &array.texture);
+            self.arrays[index].plans.insert(key, plan);
         }
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
-        for (group, groups, vertical) in &self.arrays[index].plan.as_ref().unwrap().steps {
+        for (group, groups, vertical) in &self.arrays[index].plans[&key] {
             pass.set_pipeline(if *vertical {
                 &self.vertical
             } else {
@@ -479,11 +489,7 @@ impl Converter {
             dst = (dst / 2).max(UVec2::ONE);
             planes.bytes = 3;
         }
-        Plan {
-            source: frame.source,
-            planes: frame.planes,
-            steps,
-        }
+        steps
     }
 }
 
@@ -670,6 +676,40 @@ mod tests {
                 .unwrap();
             assert!(max <= 2, "{fmt}: maximum error {max}");
         }
+    }
+
+    #[test]
+    fn alternating_video_sources_keep_one_batch_and_plan_per_layout() {
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
+        let mut converter = Converter::new(&device);
+        let size = UVec2::new(17, 9);
+        let images = bevy::prelude::Assets::<Image>::default();
+        let handles = [(); 6].map(|_| images.reserve_handle());
+        let ids = handles.each_ref().map(|h| h.id());
+        converter.allocate(&device, &mut ids.map(|id| (id, size)), |_, _, _| {});
+        let a = Frame::rgba(size, vec![255; 17 * 9 * 4]);
+        let b = Frame {
+            size,
+            ..Frame::rgba(size * 2, vec![128; 34 * 18 * 4])
+        };
+        let frames = ids.into_iter().zip([&a, &b, &a, &b, &a, &b]).collect();
+        let run = |converter: &mut Converter| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            converter.encode(&device, &mut encoder, &frames);
+            queue.submit([encoder.finish()]);
+            device.poll(PollType::wait_indefinitely()).unwrap();
+            assert_eq!(converter.staging.len(), 2);
+        };
+        // A growth of the shared input or scratch buffer invalidates old bindings.
+        run(&mut converter);
+        run(&mut converter);
+        let plans = &converter.arrays[0].plans;
+        assert_eq!(plans.len(), 2);
+        let first = plans[&plan_key(&a)][0].0.clone();
+        run(&mut converter);
+        assert_eq!(converter.arrays[0].plans[&plan_key(&a)][0].0, first);
     }
 
     #[test]
