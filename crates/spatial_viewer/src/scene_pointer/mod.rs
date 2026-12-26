@@ -780,10 +780,23 @@ fn resolve_scene_pointer(
     };
 }
 
-/// Tells the interface to leave what comes with a press on the scene to that.
-fn tell_interface(pointer: Res<ScenePointer>, capture: Option<ResMut<UiInputCapture>>) {
+/// Tells the interface to leave what comes with a press on the scene to that,
+/// and takes the wheel from it.
+fn tell_interface(
+    pointer: Res<ScenePointer>,
+    capture: Option<ResMut<UiInputCapture>>,
+    mut wheel: ResMut<Messages<MouseWheel>>,
+) {
+    let holds = pointer.press.is_some()
+        && matches!(pointer.owner, PointerOwner::Space | PointerOwner::Target(_));
     if let Some(mut capture) = capture {
-        let in_scene = matches!(pointer.owner, PointerOwner::Space | PointerOwner::Target(_));
-        capture.scene_holds_pointer = pointer.press.is_some() && in_scene;
+        capture.scene_holds_pointer = holds;
+    }
+    // The panel in the world scrolls by it, as one on the window does.
+    let on_panel = pointer.target().is_some_and(|hit| {
+        matches!(hit.target, PointerTarget::Surface(_)) && hit.region == Region::Content
+    });
+    if holds && !on_panel {
+        wheel.clear();
     }
 }

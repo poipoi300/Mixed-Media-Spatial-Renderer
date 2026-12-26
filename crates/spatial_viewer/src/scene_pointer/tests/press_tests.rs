@@ -1045,6 +1045,38 @@ fn a_picture_is_held_by_the_spot_it_was_grabbed_at() {
 }
 
 #[test]
+fn what_is_held_keeps_the_wheel_from_the_interface() {
+    #[derive(Resource, Default)]
+    struct Scrolled(f32);
+    let scrolls = |mut wheel: MessageReader<MouseWheel>, mut scrolled: ResMut<Scrolled>| {
+        scrolled.0 = wheel.read().map(|wheel| wheel.y).sum();
+    };
+    for (kind, held, reaches_it) in [
+        (Kind::LoadedPicture, false, true),
+        (Kind::LoadedPicture, true, false),
+        (Kind::PanelBar, true, false),
+        (Kind::PluginPrimitive, true, false),
+        (Kind::PanelContent, true, true),
+    ] {
+        let mut view = View::over(&[kind]);
+        view.app
+            .init_resource::<Scrolled>()
+            .add_systems(Update, scrolls);
+        view.place(kind, NEAR);
+        let mut live = Live::of(view);
+        let select = live.input(Action::Select);
+        live.turn(select, held);
+        live.frames(|_| {});
+        // Dragged over a panel of the interface, say.
+        live.view.capture(|capture| capture.pointer_over_ui = held);
+        live.scroll(1.0);
+        live.frames(|_| {});
+        let scrolled = live.view.app.world().resource::<Scrolled>().0;
+        assert_eq!(scrolled != 0.0, reaches_it, "{kind:?}, held: {held}");
+    }
+}
+
+#[test]
 fn a_drag_ends_and_settles_also_when_something_else_takes_the_pointer() {
     let ways_out: [fn(&mut View); 2] = [
         |view| {
