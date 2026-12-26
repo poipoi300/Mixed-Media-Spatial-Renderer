@@ -76,6 +76,13 @@ impl CaptureSession {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn fix_size_for_tests(&self) {
+        if let CaptureBackend::Worker { state, .. } = &self.0 {
+            state.resize_failed();
+        }
+    }
+
     pub(crate) fn start(
         window: RawWindowId,
         options: &CaptureOptions,

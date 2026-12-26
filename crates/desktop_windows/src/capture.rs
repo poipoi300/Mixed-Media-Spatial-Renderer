@@ -97,6 +97,11 @@ impl WindowCapture {
         self.mailbox.end(CaptureEnd::WindowClosed);
     }
 
+    /// The window can no longer be resized, as one the system starts to tile.
+    pub fn fix_size_for_tests(&self) {
+        self.session.fix_size_for_tests();
+    }
+
     pub fn deliver_for_tests(&self, width: u32, height: u32, answers: Option<u64>) {
         self.mailbox.deliver_answer(
             width,
