@@ -1148,6 +1148,9 @@ pub struct ImageLoadingState {
     /// per-frame receive counts.
     #[cfg(test)]
     ignore_receive_time_budget: bool,
+    /// Let a deterministic test device finish the scheduler's dispatched jobs.
+    #[cfg(test)]
+    simulate_decodes: bool,
 }
 
 struct ObservedTextureBytes {
@@ -1474,6 +1477,8 @@ impl ImageLoadingState {
             quiet_progress_logs: false,
             #[cfg(test)]
             ignore_receive_time_budget: false,
+            #[cfg(test)]
+            simulate_decodes: false,
         }
     }
 
@@ -2400,9 +2405,7 @@ impl ImageLoadingState {
             .slider_limit
             .applied
             .unwrap_or_else(|| controls.texture_budget_bytes());
-        let available = self
-            .allocation
-            .map_or(limit, |gpu| gpu.budget_for(limit, gpu.pictures));
+        let available = self.allocation.map_or(limit, |gpu| gpu.budget_for(limit));
         self.effective_budget_override
             .map_or(available, |cap| cap.min(available))
     }
@@ -5772,6 +5775,11 @@ fn start_image_load_with_base_and_mid(
             reserved_victims,
         },
     );
+
+    #[cfg(test)]
+    if state.simulate_decodes {
+        return;
+    }
 
     let texture_format = state.texture_format;
     let completed = state.completed.clone();
@@ -10615,16 +10623,28 @@ mod tests {
         assert!(state.pending.get(2).is_some());
     }
 
-    #[test]
-    fn delayed_gpu_snapshots_preserve_full_and_shrinking_picture_sets() {
-        use crate::graphics::memory::{Allocation, TextureLedger};
-        const MIB: usize = 1 << 20;
-        let format = BillboardTextureFormat::Bc7;
-        let charge = sized_point(0, Vec3::Z, 2048).texture_bytes(format);
-        let points: Vec<_> = (0..1129)
-            .map(|id| sized_point(id, Vec3::Z * (1.0 + id as f32 * 0.01), 2048))
-            .collect();
-        for delay in 0..=2 {
+    const MIB: usize = 1 << 20;
+
+    /// Run the production atlas partition and Hero scheduler against a device
+    /// which releases allocations independently of the extract schedule.
+    struct PictureDevice {
+        app: App,
+        charge: usize,
+        other: usize,
+        retired: std::collections::VecDeque<usize>,
+        staging: std::collections::VecDeque<usize>,
+        delay: usize,
+        history: crate::graphics::memory::AllocationHistory,
+        snapshots: Vec<crate::graphics::memory::Allocation>,
+    }
+
+    impl PictureDevice {
+        fn full(retirement: usize, staging: usize, delay: usize) -> Self {
+            let format = BillboardTextureFormat::Bc7;
+            let charge = sized_point(0, Vec3::Z, 2048).texture_bytes(format);
+            let points: Vec<_> = (0..1129)
+                .map(|id| sized_point(id, Vec3::Z * (1.0 + id as f32 * 0.01), 2048))
+                .collect();
             let (atlas, bridge) = build_test_base_atlas(&points, 6144 * MIB, &[]);
             let atlas_bytes = atlas.allocated_vram_bytes();
             let mut menu = PauseMenuState::default();
@@ -10660,63 +10680,264 @@ mod tests {
                     .loaded
                     .insert(point.image_id, record);
             }
-            app.insert_resource(tiers);
-            let full = points.len() * charge + atlas_bytes;
-            let other = 6144 * MIB - full;
-            let mut history = Vec::new();
-            for frame in 0..410usize {
-                let now = app.world().resource::<ImageLoadingState>();
-                let pictures = now.live_texture_bytes()
-                    + app
-                        .world()
-                        .resource::<BaseBillboardAtlas>()
-                        .allocated_vram_bytes();
-                // A staged refresh can coexist with the picture it replaces.
-                let pictures = pictures + if frame == 2 { charge } else { 0 };
-                let extra = if frame == 202 { charge } else { 0 };
-                history.push(Allocation {
-                    used: pictures + other + extra,
-                    pictures,
-                    fixed: 0,
-                });
-                let snapshot = history[frame.saturating_sub(delay)];
-                app.insert_resource(TextureLedger::for_test(snapshot));
-                if frame == 201 {
-                    app.world_mut()
-                        .resource_mut::<BillboardControls>()
-                        .texture_budget_mib = 1536;
-                }
-                app.world_mut()
-                    .resource_mut::<Time<Real>>()
-                    .advance_by(Duration::from_millis(100));
-                app.update();
-                let state = app.world().resource::<ImageLoadingState>();
-                let settled_mib = if frame >= 206 { 1536 } else { 6144 };
-                let expected =
-                    settled_mib * MIB - other - usize::from(frame == 202 + delay) * charge;
-                assert_eq!(
-                    state.total_texture_budget_bytes, expected,
-                    "delay={delay} frame={frame}"
+            app.insert_resource(tiers)
+                .insert_resource(BillboardWorldSize(1.0))
+                .insert_resource(BillboardMesh(Handle::default()))
+                .add_systems(
+                    Update,
+                    (Self::complete_decodes, receive_image_loads)
+                        .chain()
+                        .after(schedule_tiered_billboard_loads),
                 );
-                if frame <= 201 {
+            {
+                let mut state = app.world_mut().resource_mut::<ImageLoadingState>();
+                state.simulate_decodes = true;
+                state.ignore_receive_time_budget = true;
+                state.quiet_progress_logs = true;
+            }
+            Self {
+                app,
+                charge,
+                other: 6144 * MIB - points.len() * charge - atlas_bytes,
+                retired: std::iter::repeat_n(0, retirement).collect(),
+                staging: std::iter::repeat_n(0, staging).collect(),
+                delay,
+                history: default(),
+                snapshots: Vec::new(),
+            }
+        }
+
+        fn state(&self) -> &ImageLoadingState {
+            self.app.world().resource::<ImageLoadingState>()
+        }
+
+        fn slider(&mut self, mib: u32) {
+            self.app
+                .world_mut()
+                .resource_mut::<BillboardControls>()
+                .texture_budget_mib = mib;
+        }
+
+        fn complete_decodes(
+            mut state: ResMut<ImageLoadingState>,
+            mut images: ResMut<Assets<Image>>,
+            mut materials: ResMut<Assets<StandardMaterial>>,
+        ) {
+            // A single decode slot permits one upload per rendered frame.
+            if let Some(load) = state.in_flight.values().next() {
+                let completion = SimulatedCompletion {
+                    point: load.point.clone(),
+                    texture_limit: load.texture_limit,
+                    cancel: load.cancel.clone(),
+                    decoded_side: 2048,
+                    decoded_width: 2048,
+                    decoded_height: 2048,
+                    resident_bytes: state.point_texture_bytes(&load.point),
+                };
+                state.push_simulated_completion(completion, &mut images, &mut materials);
+            }
+        }
+
+        fn step(&mut self) -> usize {
+            use crate::graphics::memory::TextureLedger;
+            let before = self.state().live_texture_bytes();
+            let pictures = before
+                + self
+                    .app
+                    .world()
+                    .resource::<BaseBillboardAtlas>()
+                    .allocated_vram_bytes();
+            let used = pictures
+                + self.other
+                + self.staging.iter().sum::<usize>()
+                + self.retired.iter().sum::<usize>();
+            let sample = self.history.sample(used, 0, used, pictures, 0);
+            let frame = self.snapshots.len();
+            self.snapshots.push(sample);
+            self.app.insert_resource(TextureLedger::for_test(
+                self.snapshots[frame.saturating_sub(self.delay)],
+            ));
+            self.app
+                .world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(100));
+            self.app
+                .world_mut()
+                .resource_mut::<DecodeBudget>()
+                .update(1, 0, 0.1);
+            self.app.update();
+            let uploaded = self.state().last_upload_bytes;
+            let released = (before + uploaded).saturating_sub(self.state().live_texture_bytes());
+            self.retired.push_back(released);
+            self.retired.pop_front();
+            self.staging.push_back(uploaded);
+            self.staging.pop_front();
+            used
+        }
+
+        fn assert_idle(&self, count: usize) {
+            let state = self.state();
+            let frame = self.snapshots.len() - 1;
+            assert_eq!(
+                state.loaded.len(),
+                count,
+                "frame={frame} retirement={} delay={}",
+                self.retired.len(),
+                self.delay
+            );
+            assert_eq!(state.last_upload_count, 0, "frame={frame}");
+            assert!(state.in_flight.is_empty());
+            assert!(state.loaded.contains_key(&0));
+        }
+    }
+
+    #[test]
+    fn device_retirement_slider_cut_keeps_every_picture_that_fits() {
+        for retirement in [0, 1, 2, 3, 5] {
+            for delay in 0..=2 {
+                let mut device = PictureDevice::full(retirement, 1, delay);
+                for frame in 0..32 {
+                    if frame == 8 {
+                        device.slider(1536);
+                    }
+                    device.step();
+                    device.assert_idle(if frame < 13 { 1129 } else { 265 });
                     assert_eq!(
-                        state.loaded.len(),
-                        points.len(),
-                        "delay={delay} frame={frame}"
+                        device.state().cache_churn.evictions(),
+                        if frame < 13 { 0 } else { 864 }
                     );
-                    assert!(state.in_flight.is_empty());
-                }
-                if frame >= 206 {
-                    assert_eq!(state.loaded.len(), 265, "delay={delay} frame={frame}");
-                    assert!(state.loaded.contains_key(&0));
                 }
             }
         }
     }
 
     #[test]
+    fn device_retirement_staging_does_not_evict_at_full_budget() {
+        for staging in 1..=3 {
+            let mut device = PictureDevice::full(3, staging, 1);
+            for frame in 0..32 {
+                // An upload buffer alone must not displace a resident.
+                if frame == 8 {
+                    *device.staging.back_mut().unwrap() = device.charge;
+                }
+                device.step();
+                device.assert_idle(1129);
+                assert_eq!(device.state().cache_churn.evictions(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn device_retirement_refresh_at_full_budget_preserves_neighbors() {
+        for retirement in [0, 1, 2, 3, 5] {
+            for staging in 1..=3 {
+                let mut device = PictureDevice::full(retirement, staging, 1);
+                device
+                    .app
+                    .insert_resource(HeroSurfaceReadinessBridge::new(true))
+                    .add_systems(
+                        Update,
+                        commit_ready_hero_billboards.after(receive_image_loads),
+                    );
+                for frame in 0..32 {
+                    if frame == 8 {
+                        let mut state = device.app.world_mut().resource_mut::<ImageLoadingState>();
+                        let point = state.loaded[&0].point.clone();
+                        state.register_simulated_in_flight(point, 0, vec![0]);
+                    }
+                    if frame == 10 {
+                        let gen = device.state().pending_ready_stage_gen(0).unwrap();
+                        device
+                            .app
+                            .world_mut()
+                            .resource_mut::<HeroSurfaceReadinessBridge>()
+                            .push_ready_ack_for_test(0, gen);
+                    }
+                    device.step();
+                    assert_eq!(
+                        device.state().pending_ready.len(),
+                        usize::from((8..10).contains(&frame))
+                    );
+                    assert_eq!(device.state().last_upload_count, usize::from(frame == 8));
+                    assert_eq!(device.state().loaded.len(), 1129);
+                    assert_eq!(device.state().cache_churn.evictions(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn device_retirement_persistent_consumer_is_charged_once_on_eighth_sample() {
+        for retirement in [0, 1, 2, 3, 5] {
+            let mut device = PictureDevice::full(retirement, 1, 0);
+            let victims = (1usize << 30).div_ceil(device.charge);
+            for frame in 0..32 {
+                if frame == 8 {
+                    device.other += 1 << 30;
+                }
+                device.step();
+                let evicted = if frame < 15 { 0 } else { victims };
+                device.assert_idle(1129 - evicted);
+                assert_eq!(device.state().cache_churn.evictions(), evicted);
+            }
+        }
+    }
+
+    #[test]
+    fn device_retirement_moving_camera_streams_with_only_transient_overage() {
+        for retirement in [0, 1, 2, 3, 5] {
+            for staging in 1..=3 {
+                let mut device = PictureDevice::full(retirement, staging, 1);
+                // First make the gallery larger than the available budget.
+                for frame in 0..24 {
+                    if frame == 1 {
+                        device.slider(1536);
+                    }
+                    device.step();
+                }
+                device.assert_idle(265);
+                let world = device.app.world_mut();
+                // The Base layer is already warm when the camera crosses to
+                // the far end of the gallery. Only Hero uploads remain.
+                {
+                    let mut tiers = world.resource_mut::<BillboardTierStore>();
+                    for id in 0..1129 {
+                        tiers.set_resident_base(id, true);
+                    }
+                }
+                crate::test_fixtures::spawn_primary_window(world, UVec2::new(1920, 1080), None);
+                let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(world);
+                let mut uploads = 0;
+                for frame in 0..48 {
+                    let z = 12.5 + frame as f32 * 0.02;
+                    device
+                        .app
+                        .world_mut()
+                        .get_mut::<Transform>(camera)
+                        .unwrap()
+                        .translation = Vec3::Z * z;
+                    let transient = device.retired.iter().chain(&device.staging).sum::<usize>();
+                    let used = device.step();
+                    assert!(used <= 1536 * MIB + transient);
+                    // A sustained upload stream can itself become a lasting
+                    // consumer. Count those additional evictions while they retire.
+                    let pressure = device.state().cache_churn.evicted_over_budget - 864;
+                    assert!(transient <= (retirement + staging + pressure) * device.charge);
+                    uploads += device.state().last_upload_count;
+                }
+                assert!(
+                    uploads > 8,
+                    "retirement={retirement} staging={staging} uploads={uploads} churn={:?}",
+                    device.state().cache_churn
+                );
+                assert!(device.state().cache_churn.evicted_for_arrivals > 0);
+            }
+        }
+    }
+
+    #[test]
     fn unrelated_gpu_allocations_force_eviction_even_while_paused() {
-        use crate::graphics::memory::{Allocation, TextureLedger};
+        use crate::graphics::memory::TextureLedger;
         let state = ImageLoadingState::new(Vec::new(), 512 << 20, 1, 0);
         let mut app = scheduler_app(
             state,
@@ -10727,18 +10948,22 @@ mod tests {
                 ..default()
             },
         );
-        app.insert_resource(TextureLedger::for_test(Allocation {
-            pictures: sized_point(1, Vec3::Z, 4096).texture_bytes(BillboardTextureFormat::Rgba8),
-            used: 540 << 20,
-            fixed: 120 << 20,
-        }))
-        .init_resource::<BaseBillboardAtlas>()
-        .init_resource::<BaseAtlasRenderBridge>()
-        .init_resource::<Assets<BaseBillboardMaterial>>()
-        .add_systems(
-            Update,
-            enforce_billboard_atlas_budget.before(schedule_tiered_billboard_loads),
+        let pictures = sized_point(1, Vec3::Z, 4096).texture_bytes(BillboardTextureFormat::Rgba8);
+        let snapshot = crate::graphics::memory::AllocationHistory::default().sample(
+            660 << 20,
+            120 << 20,
+            660 << 20,
+            pictures,
+            0,
         );
+        app.insert_resource(TextureLedger::for_test(snapshot))
+            .init_resource::<BaseBillboardAtlas>()
+            .init_resource::<BaseAtlasRenderBridge>()
+            .init_resource::<Assets<BaseBillboardMaterial>>()
+            .add_systems(
+                Update,
+                enforce_billboard_atlas_budget.before(schedule_tiered_billboard_loads),
+            );
         let mut record =
             resident_record(sized_point(1, Vec3::Z, 4096), BillboardTextureFormat::Rgba8);
         record.entity = app.world_mut().spawn_empty().id();
