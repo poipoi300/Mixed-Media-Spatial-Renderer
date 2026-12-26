@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -14,11 +15,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from scene_driver import sandbox, wayland  # noqa: E402
+from scene_driver import conditions, sandbox, wayland  # noqa: E402
 
 try:
     import numpy as np
-    from scene_driver import checks, fixtures, pixels
+    from scene_driver import checks, fixtures, pixels, report, scene
 except ImportError:  # `scripts/drive.py` fetches NumPy and Pillow itself
     np = None
 
@@ -175,6 +176,91 @@ class _Answering:
         self.socket.close()
 
 
+class ConditionTests(unittest.TestCase):
+    NAMES = {
+        "pointer": {"owner": "gizmo", "at": [3, 4], "name": None},
+        "panels": {"typing": None},
+        "len": len,
+        "none": None,
+    }
+
+    def test_conditions_read_the_state(self) -> None:
+        for text, value in {
+            "pointer.owner == 'gizmo'": True,
+            "pointer.owner != 'gizmo' or pointer.at[1] > 3": True,
+            "not (1 < pointer.at[0] <= 2)": True,
+            "len(pointer.at) * 2 - 1": 3,
+            "pointer.name is none": True,
+            "panels.typing in ['Search']": False,
+            "-pointer.at[0] / 2": -1.5,
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(conditions.evaluate(text, self.NAMES), value)
+
+    def test_a_wrong_name_says_what_there_is(self) -> None:
+        with self.assertRaisesRegex(conditions.BadCondition, "no 'ownr' among at, name, owner"):
+            conditions.evaluate("pointer.ownr == 1", self.NAMES)
+        with self.assertRaisesRegex(conditions.BadCondition, "there is no 'pinter'"):
+            conditions.evaluate("pinter.at", self.NAMES)
+
+    def test_what_is_not_there_satisfies_nothing(self) -> None:
+        names = {"videos": {"a.mp4": {"playing": True}}, "app": {}, "clicks": []}
+        for text in ("not videos['b.mp4'].playing", "app.text != 'x'", "clicks[0] != 1"):
+            with self.subTest(text), self.assertRaises(conditions.Missing):
+                conditions.evaluate(text, names)
+
+    def test_a_scene_file_cannot_run_code(self) -> None:
+        for text in ("__import__('os').system('x')", "(lambda: 1)()", "[a for a in pointer]", "len(x=1)", "a = 1"):
+            with self.subTest(text), self.assertRaises(conditions.BadCondition):
+                conditions.evaluate(text, self.NAMES)
+
+
+@needs_numpy
+class SceneFileTests(unittest.TestCase):
+    def load(self, steps: str) -> scene.Scene:
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as file:
+            file.write(f'title = "t"\n{steps}\n[[steps]]\ncheck = "true"\n')
+            file.flush()
+            return scene.load(Path(file.name))
+
+    def test_mistakes_are_found_before_anything_starts(self) -> None:
+        for steps, about in {
+            "[[steps]]\nclik = 'x'": "step 1: name exactly one of",
+            "[[steps]]\nclick = 'x'\nframes = 2": "click does not take frames",
+            "[[steps]]\nclick = 'x'\nexpect_failure = 'y'": "click does not take expect_failure",
+            "[[steps]]\nkey = 'hyper'": "there is no key hyper",
+            "[[steps]]\ndrag = 'x'": "`to` a target or `by` a distance",
+            "[[steps]]\nfly = 'w'": "say `until` when",
+            "[[steps]]\nsettle = 'veiw'": "settle is true, or \"view\"",
+            "[[steps]]\ncheck = 'true'\nexpect_failure = ' '": "needs its reason",
+            "[fixture]\npictues = 3": "unknown fixture.pictues",
+            "[fixture.folders]\n'../out' = 1": "not a plain folder name",
+            "[fixture.folders]\n'/out' = 1": "not a plain folder name",
+            "[[steps]]\nwait = 'import os'": "invalid syntax",
+            "[[steps]]\ncapture = '../../out'": "not a plain name",
+            "[[steps]]\ncapture = '/out'": "not a plain name",
+            "size = [1, 2, 3]": "a width and a height",
+            "size = 1120": "a width and a height",
+            "size = [true, 700]": "a width and a height",
+            "fixture = 3": "are tables",
+            "[fixture]\nfolders = 3": "are tables",
+            "[fixture]\npictures = 60": "different pictures",
+            "[fixture]\nitems = 'many'": "whole number",
+            "= 1": "Invalid",
+        }.items():
+            with self.subTest(steps), self.assertRaisesRegex(scene.SceneError, about):
+                self.load(steps)
+        with self.assertRaisesRegex(scene.SceneError, "step is a"):
+            scene._scene(Path("t.toml"), {"title": "t", "steps": 3})
+
+    def test_every_scene_in_the_repository_reads(self) -> None:
+        paths = sorted((ROOT / "tests/scenes").glob("*.toml"))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(path.stem):
+                self.assertTrue(scene.load(path).steps)
+
+
 @needs_numpy
 class CheckTests(unittest.TestCase):
     """Each check accepts a good picture and refuses the fault it is for."""
@@ -271,6 +357,32 @@ class CheckTests(unittest.TestCase):
             frame[:, step * 20 : step * 20 + 60] = 200
             steps.append(frame)
         self.assertTrue(checks.steady(steps).holds, "a moving bar")
+
+    def test_runs_agree_when_their_results_and_captures_do(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+
+            def run(name: str, screen: pixels.Pixels, at: float = 0, result: str = "passed") -> Path:
+                captures = Path(folder) / name / "captures"
+                captures.mkdir(parents=True)
+                fixtures.Image.fromarray(screen).save(captures / "view-01.png")
+                pose = {"at": [at, 0, 0], "yaw": 0, "pitch": 0, "roll": 0}
+                record = {"steps": [{"step": "check", "result": result}], "poses": {"view": pose}}
+                (captures.parent / "summary.json").write_text(json.dumps(record))
+                return captures.parent
+
+            here = self.shown(self.original)
+            first, empty = run("first", here), np.full_like(here, 90)
+            for name, other, about in (
+                ("same", run("same", here), ""),
+                ("missing", run("missing", empty), "% of capture view-01 differs"),
+                ("a-frame-on", run("a-frame-on", empty, at=0.1), ""),
+                ("elsewhere", run("elsewhere", empty, at=2), "was taken 2.00 units"),
+                ("failed", run("failed", here, result="failed"), "passed in run 1, failed in run 2"),
+            ):
+                with self.subTest(name):
+                    found = "; ".join(report.differences([first, other]))
+                    self.assertEqual(bool(found), bool(about), found)
+                    self.assertIn(about, found)
 
     def test_fixtures_are_the_same_every_time(self) -> None:
         again = np.asarray(fixtures.picture("harbour", 1, (1200, 900)))

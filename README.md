@@ -625,6 +625,10 @@ wait for one.
 `python3 scripts/check.py` runs the same Rust checks locally, plus Windows
 lints from Linux.
 
+`python3 scripts/drive.py` plays scripted scenes in a real viewer on an invisible
+desk and leaves pictures of what happened. See the
+[scene driver](docs/scene_driver.md).
+
 ## License
 
 [MIT](LICENSE)
