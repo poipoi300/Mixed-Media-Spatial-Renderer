@@ -76,12 +76,14 @@ struct ActiveVideoPlayback {
     /// Set when a stream failed without a frame; the video then stays on
     /// the frame it shows instead of respawning ffmpeg every frame.
     broken: bool,
+    rgba_only: bool,
 }
 
 /// One running ffmpeg frame stream.
 #[derive(Debug)]
 struct FrameStream {
     decoder: FfmpegStream<Frame>,
+    native: bool,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
@@ -95,6 +97,7 @@ impl FrameStream {
     fn new(records: FfmpegStream<Frame>, start_frame_index: u64) -> Self {
         Self {
             decoder: records,
+            native: false,
             start_frame_index,
             next_frame_index: start_frame_index,
             pending: None,
@@ -224,6 +227,7 @@ impl VideoPlaybackState {
                 last_frame_index: None,
                 end_probe_frames: 1,
                 broken: false,
+                rgba_only: false,
             },
         );
     }
@@ -419,6 +423,7 @@ impl ActiveVideoPlayback {
         let probed = video.map_or(UVec2::ZERO, |v| UVec2::new(v.width, v.height));
         let limit = storage_limit.unwrap_or(crate::video_frame::MAX_FRAME_BYTES);
         let native = storage_limit
+            .filter(|_| !self.rgba_only)
             .and(video)
             .and_then(|v| v.native.as_ref())
             .filter(|n| {
@@ -440,7 +445,7 @@ impl ActiveVideoPlayback {
                 },
                 timing,
                 start_frame_index,
-                layout.filter(native),
+                crate::video_frame::output_filter(native),
             ),
             layout,
             read_ahead_frames(timing.fps(), bytes),
@@ -461,7 +466,11 @@ impl ActiveVideoPlayback {
                 frame
             },
         ) {
-            Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
+            Ok(records) => {
+                let mut stream = FrameStream::new(records, start_frame_index);
+                stream.native = native.is_some();
+                self.stream = Some(stream);
+            }
             Err(error) => {
                 eprintln!("Failed to stream video {image_id}: {error:#}");
                 self.broken = true;
@@ -499,6 +508,13 @@ impl ActiveVideoPlayback {
         let Some(end) = stream.end.as_ref() else {
             return;
         };
+        if stream.native && matches!(end, StreamEnd::Failed(_)) {
+            // The source can outgrow a storage binding after a seek or
+            // mid-stream. Retry once through the CPU-readable RGBA pipe.
+            self.rgba_only = true;
+            self.stream = None;
+            return;
+        }
         if stream.delivered_any() {
             match end {
                 StreamEnd::Failed(error) => {
@@ -825,6 +841,27 @@ mod tests {
         let active = &state.active[&VIDEO];
         assert_eq!(active.last_frame_index, None);
         assert!(!active.broken);
+        assert_eq!(state.stream_count(), 0);
+    }
+
+    #[test]
+    fn an_oversized_native_video_restarts_as_rgba_even_at_the_first_frame() {
+        let mut state = state_with_probed_video(24.);
+        let sender = attach_stream(&mut state, 0);
+        state
+            .active
+            .get_mut(&VIDEO)
+            .unwrap()
+            .stream
+            .as_mut()
+            .unwrap()
+            .native = true;
+        sender
+            .send(StreamItem::End(StreamEnd::Failed("frame too large".into())))
+            .unwrap();
+        assert!(take(&mut state, at(0., true)).is_none());
+        assert!(state.active[&VIDEO].rgba_only);
+        assert!(!state.has_failed(VIDEO));
         assert_eq!(state.stream_count(), 0);
     }
 

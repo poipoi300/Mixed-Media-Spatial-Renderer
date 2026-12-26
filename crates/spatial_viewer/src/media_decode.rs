@@ -1214,23 +1214,23 @@ fn decode_rgba_video_frame(
             "-filter_threads",
             crate::video_frame::RGBA_THREADS,
             "-vf",
-            &crate::video_frame::poster_filter(side),
+            &crate::video_frame::poster_filter(),
         ])
         .args(["-sws_flags", crate::video_frame::CHROMA_FILTER])
         .args(["-an", "-f", "image2pipe", "-pix_fmt", "rgba", "pipe:1"]);
 
-    let output = run_command_bounded(command, crate::video_frame::MAX_FRAME_BYTES + 256, deadline)
+    let output = run_command_bounded(command, crate::video_frame::MAX_RGBA_BYTES + 256, deadline)
         .map_err(|error| {
-            if error.downcast_ref::<CommandTimedOut>().is_some() {
-                error
-            } else {
-                error.context(format!(
-                    "failed to run {} for {}",
-                    program.to_string_lossy(),
-                    path.display()
-                ))
-            }
-        })?;
+        if error.downcast_ref::<CommandTimedOut>().is_some() {
+            error
+        } else {
+            error.context(format!(
+                "failed to run {} for {}",
+                program.to_string_lossy(),
+                path.display()
+            ))
+        }
+    })?;
     if !output.status.success() {
         bail!("ffmpeg failed for {}: {}", path.display(), output.stderr);
     }

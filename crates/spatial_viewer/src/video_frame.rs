@@ -17,6 +17,9 @@ use crate::{
 };
 
 pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+// Bound the CPU allocation independently of a GPU storage binding. Allows
+// an 8192-square RGBA poster or a stream that grows past its probed size.
+pub const MAX_RGBA_BYTES: usize = 512 * 1024 * 1024;
 
 /// The rawvideo encoder fixes its pixel format and colorimetry at startup.
 /// Convert subsequent changes before showinfo so only dimensions and PTS
@@ -198,54 +201,51 @@ impl Layout {
             && (size == output || u64::from(output.x) * u64::from(size.y) * 16 <= self.limit as u64)
     }
 
-    /// Keep native rows when they fit. Evaluate the same bounds inside
-    /// FFmpeg so even a mid-stream size change is handled before the pipe.
-    fn scale(self) -> String {
-        let Self {
-            planes,
-            side,
-            limit,
-        } = self;
-        let bytes = if planes.bytes == 0 {
-            "iw*ih*4".to_owned()
+    fn can_read(self, size: UVec2) -> bool {
+        if self.planes.bytes == 0 {
+            rgba_bytes(size).is_some_and(|n| n <= MAX_RGBA_BYTES)
         } else {
-            let [x, y] = planes.subsample;
-            format!("(iw*ih+2*ceil(iw/{x})*ceil(ih/{y}))*{}", planes.bytes)
-        };
-        let ratio = format!("min(1,{side}/max(iw,ih))");
-        let width = format!("max(1,round(iw*{ratio}))");
-        let height = format!("max(1,round(ih*{ratio}))");
-        let too_large = format!(
-            "gt({bytes},{})+gt(ih,524280)+gt(max(iw,ih),{side})*gt({width}*ih*16,{limit})",
-            limit - 4
-        );
-        format!("scale=w='if({too_large},{width},iw)':h='if({too_large},{height},ih)'")
+            self.fits(size)
+        }
     }
 
-    fn rgba_filter(self) -> String {
-        // Explicit conversion keeps FFmpeg from moving format=rgba ahead
-        // of autorotation, which would shift subsampled chroma at edges.
-        format!(
-            "scale=iw:ih:flags={CHROMA_FILTER},format=rgba,{}:flags=lanczos+accurate_rnd+full_chroma_int:gamma=1,format=rgba",
-            self.scale()
-        )
-    }
-
-    pub fn filter(self, native: Option<&Native>) -> String {
-        let output = match native {
-            Some(native) => format!("{}:{}", self.scale(), native.output),
-            None => self.rgba_filter(),
+    fn frame(self, displayed: UVec2, mut bytes: Vec<u8>) -> Frame {
+        let size = video_extent(displayed, self.side);
+        let source = if self.fits(displayed) {
+            displayed
+        } else {
+            // The native decoder is restarted as RGBA before this point.
+            debug_assert_eq!(self.planes.bytes, 0);
+            bytes = crate::media_decode::DecodedImage::video(displayed, bytes, self.side).rgba;
+            size
         };
-        format!("{output},showinfo=checksum=0")
+        Frame {
+            displayed,
+            source,
+            size,
+            planes: self.planes,
+            bytes,
+            cpu_mips: false,
+        }
     }
 }
 
-pub fn poster_filter(side: u32) -> String {
-    Layout::new(Planes::default(), side, UVec2::ZERO, MAX_FRAME_BYTES).rgba_filter()
+pub fn output_filter(native: Option<&Native>) -> String {
+    let filter = match native {
+        Some(native) => format!("scale=iw:ih:{}", native.output),
+        None => poster_filter(),
+    };
+    format!("{filter},showinfo=checksum=0")
+}
+
+pub fn poster_filter() -> String {
+    format!("scale=iw:ih:flags={CHROMA_FILTER},format=rgba")
 }
 
 #[derive(Debug)]
 pub struct Frame {
+    /// Original post-rotation geometry, even after a CPU reduction.
+    pub displayed: UVec2,
     pub source: UVec2,
     pub size: UVec2,
     pub planes: Planes,
@@ -262,6 +262,7 @@ impl Frame {
     #[cfg(test)]
     pub fn rgba(size: UVec2, bytes: Vec<u8>) -> Self {
         Self {
+            displayed: size,
             source: size,
             size,
             planes: Planes::default(),
@@ -336,7 +337,7 @@ pub fn spawn<T: Send + 'static>(
             let meta = rx
                 .recv_timeout(Duration::from_secs(30))
                 .map_err(|_| invalid())?;
-            if !layout.fits(meta.size) {
+            if !layout.can_read(meta.size) {
                 return Err(invalid());
             }
             let planes = layout.planes;
@@ -344,17 +345,7 @@ pub fn spawn<T: Send + 'static>(
             let mut bytes = vec![0; len];
             bytes[0] = first[0];
             stdout.read_exact(&mut bytes[1..]).map_err(|_| invalid())?;
-            let size = video_extent(meta.size, layout.side);
-            Ok(map(
-                Frame {
-                    source: meta.size,
-                    size,
-                    planes,
-                    bytes,
-                    cpu_mips: false,
-                },
-                meta.pts,
-            ))
+            Ok(map(layout.frame(meta.size, bytes), meta.pts))
         },
         move |stderr| headers(stderr, tx),
     )
@@ -365,7 +356,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_frames_follow_actual_binding_limits_and_scale_before_the_pipe() {
+    fn oversized_video_frames_are_reduced_in_linear_light_after_the_pipe() {
         for (fmt, size) in [
             ("yuv420p10le", UVec2::splat(8192)),
             ("yuv444p10le", UVec2::new(7680, 4320)),
@@ -378,7 +369,20 @@ mod tests {
             assert!(Layout::new(planes, 1024, size, 256 << 20).fits(size));
             assert!(!Layout::new(planes, 1024, UVec2::ZERO, 256 << 20).fits(size));
         }
-        assert!(poster_filter(1024).contains("gt(iw*ih*4,134217724)"));
+        let large = UVec2::splat(8192);
+        let rgba = Layout::new(Planes::default(), 1024, large, MAX_FRAME_BYTES);
+        assert!(rgba.can_read(large));
+        assert!(!rgba.fits(large));
+        assert!(!rgba.can_read(UVec2::splat(u32::MAX)));
+        assert_eq!(
+            poster_filter(),
+            format!("scale=iw:ih:flags={CHROMA_FILTER},format=rgba")
+        );
+        let layout = Layout::new(Planes::default(), 1, UVec2::ONE, 16);
+        let frame = layout.frame(UVec2::new(2, 1), vec![0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(frame.bytes, [188, 188, 188, 255]);
+        assert_eq!(frame.displayed, UVec2::new(2, 1));
+        assert_eq!(frame.source, UVec2::ONE);
         assert!(!Layout::new(Planes::default(), 1024, UVec2::ONE, 128 << 20)
             .fits(UVec2::splat(u32::MAX)));
     }
@@ -416,8 +420,7 @@ mod tests {
     #[test]
     fn pinned_stream_ignores_midstream_color_and_pixel_format_changes() {
         let native = Native::new("yuv420p", "left", "tv", "smpte170m").unwrap();
-        let filter =
-            Layout::new(native.planes, 1024, UVec2::ONE, MAX_FRAME_BYTES).filter(Some(&native));
+        let filter = output_filter(Some(&native));
         assert!(filter.contains("out_color_matrix=bt601:out_range=tv"));
         assert!(filter.ends_with(",format=yuv420p,showinfo=checksum=0"));
         let (tx, rx) = bounded(2);

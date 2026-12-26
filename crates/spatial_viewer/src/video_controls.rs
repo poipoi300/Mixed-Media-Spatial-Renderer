@@ -1246,6 +1246,7 @@ pub(crate) fn apply_video_playback_frame(
         };
         let at_target = video_playback.shows_frame_at(image_id, clock.time_seconds);
         let size = frame.size;
+        let displayed = frame.displayed;
         let assets = &mut billboard.surface_assets;
         let drawn_texture = frame_texture.and_then(|frame_texture| {
             let texture = assets.texture_handle.as_ref()?;
@@ -1277,7 +1278,7 @@ pub(crate) fn apply_video_playback_frame(
                 if let Some(surface) = assets.entity {
                     commands
                         .entity(surface)
-                        .insert(crate::image_loading::video_surface_transform(frame.source));
+                        .insert(crate::image_loading::video_surface_transform(displayed));
                 }
                 commands.entity(entity).insert(frame_texture);
                 let frame_bytes = crate::media_decode::BillboardTextureFormat::Rgba8
@@ -1294,7 +1295,7 @@ pub(crate) fn apply_video_playback_frame(
                 (texture, true)
             }
         };
-        let picture_size = refresh_geometry.then_some(frame.source);
+        let picture_size = refresh_geometry.then_some(displayed);
         if let Some(size) = picture_size {
             if dragged == Some(image_id) {
                 *held_size = Some((image_id, size));

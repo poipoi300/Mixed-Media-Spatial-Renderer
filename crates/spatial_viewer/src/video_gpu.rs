@@ -630,6 +630,7 @@ mod tests {
             let expected =
                 spatial_api::resample::downsample_rgba8_linear_antiring(&rgba.stdout, 17, 9, 8, 4);
             let frame = Frame {
+                displayed: size,
                 source: size,
                 size,
                 planes,
