@@ -128,6 +128,7 @@ impl Plugin for MenuStylePlugin {
                     .chain()
                     .after(UiSystems::Focus)
                     // Who has a key is settled before anything reads it.
+                    .before(crate::update_typing_focus)
                     .before(crate::update_control_input_state)
                     .before(HudStateSystems),
             )
