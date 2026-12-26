@@ -2798,15 +2798,15 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
-    let width = window.resolution.width();
-    let height = window.resolution.height();
-    if width >= MIN_INTERFACE_SIZE.x && height >= MIN_INTERFACE_SIZE.y {
+    // A window of exactly that size may come out a hair smaller when its
+    // pixels are divided by the scale.
+    let least = MIN_INTERFACE_SIZE - 0.01;
+    if window.resolution.size().cmpge(least).all() {
         return;
     }
-    window.resolution.set(
-        width.max(MIN_INTERFACE_SIZE.x),
-        height.max(MIN_INTERFACE_SIZE.y),
-    );
+    let least = (MIN_INTERFACE_SIZE * window.scale_factor()).round();
+    let size = window.resolution.physical_size().max(least.as_uvec2());
+    window.resolution.set_physical_resolution(size.x, size.y);
 }
 
 /// The pause key steps back one thing at a time: an open right-click menu
@@ -4768,6 +4768,33 @@ mod tests {
             config.view_upscaling = true;
             config.output_size = size * 2;
             assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
+        }
+    }
+
+    #[test]
+    fn only_a_window_below_the_minimum_grows_and_only_where_it_is_too_small() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        for (scale, before, after) in [
+            // 1152 pixels at 120% come out a hair below 960.
+            (1.2, [1152, 924], [1152, 924]),
+            (1.2, [1100, 924], [1152, 924]),
+            (1.0, [900, 500], [960, 540]),
+            (2.0, [1920, 900], [1920, 1080]),
+        ] {
+            let mut world = World::new();
+            let mut window = Window::default();
+            window.resolution.set_scale_factor(scale);
+            window
+                .resolution
+                .set_physical_resolution(before[0], before[1]);
+            let window = world.spawn((window, PrimaryWindow)).id();
+            // Every frame looks again: nothing may drift.
+            for _ in 0..5 {
+                world.run_system_once(enforce_min_window_size).unwrap();
+            }
+            let size = world.get::<Window>(window).unwrap().physical_size();
+            assert_eq!(size.to_array(), after, "{before:?} at {scale}");
         }
     }
 
