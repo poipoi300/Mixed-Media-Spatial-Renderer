@@ -38,7 +38,7 @@ impl ArrangementHistory {
         self.redo.iter().any(|step| self.has_target(step))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn depths(&self) -> [usize; 2] {
         [self.undo.len(), self.redo.len()]
     }

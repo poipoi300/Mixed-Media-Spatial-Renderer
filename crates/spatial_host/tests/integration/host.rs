@@ -2,8 +2,11 @@ use std::fs;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -17,7 +20,9 @@ use spatial_api::{
 use spatial_host::composer::{filter_id, HIGHLIGHT, LAYOUT};
 use spatial_host::server::Host;
 use spatial_test_support::host::HostHarness;
-use spatial_test_support::{recv_within, wait_until_or_report, HANG_LIMIT};
+use spatial_test_support::HANG_LIMIT;
+#[cfg(unix)]
+use spatial_test_support::{recv_within, wait_until_or_report};
 
 const TOKEN: &str = "fixture-host-token";
 

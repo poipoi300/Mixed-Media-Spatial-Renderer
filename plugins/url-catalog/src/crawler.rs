@@ -1701,6 +1701,7 @@ mod discovery_tests {
             cancel,
         )
     }
+    #[cfg(unix)]
     fn loopback_enumerate_with_tools(
         p: CrawlerEnumerateParams,
         tools: &CrawlerTools,
