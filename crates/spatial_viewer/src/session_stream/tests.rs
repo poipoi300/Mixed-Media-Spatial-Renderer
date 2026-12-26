@@ -4046,7 +4046,6 @@ fn a_large_page_reaches_the_scene_whole_in_a_later_frame() {
 fn a_large_page_swap_keeps_what_the_user_has_going() {
     let mut app = session_app();
     app.init_resource::<crate::arrangement_history::ArrangementHistory>()
-        .init_resource::<crate::live_windows::WindowArrangement>()
         .init_resource::<SelectionState>();
     let stream = install_test_stream(&mut app);
     send(
@@ -4065,9 +4064,8 @@ fn a_large_page_swap_keeps_what_the_user_has_going() {
         app.world_mut()
             .run_system_cached(
                 |mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
-                 task: Res<CatalogLoadTask>,
-                 mut windows: ResMut<crate::live_windows::WindowArrangement>| {
-                    history.record(&task.arrangement(), &mut windows);
+                 task: Res<CatalogLoadTask>| {
+                    history.record(&task.arrangement());
                 },
             )
             .unwrap();

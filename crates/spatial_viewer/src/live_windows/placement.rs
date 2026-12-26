@@ -15,9 +15,10 @@ use desktop_windows::{
 };
 use spatial_viewer_ui::{ViewerNotices, WindowPicker, WindowPickerEntry, WindowPlacement};
 
+use super::arrangement::{Client, LiveRow, Place, RowStand, Stand, Wish};
 use super::{
     spawn_live_window, window_geometry, FramedSurfaceGeometry, LiveScreen, LiveScreenPanel,
-    LiveWindow, LiveWindowAssets, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
+    LiveWindow, LiveWindowAssets, WindowEdit, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
     WINDOW_PIXEL_WORLD_SIZE,
 };
 use crate::manual_spacing::{Placeable, PlaceableMoved, SelectionState};
@@ -160,6 +161,7 @@ impl ViewPose<'_, '_> {
 /// Lists the windows when the picker asks, handles viewer-session launches,
 /// and places picked or newly launched windows.
 pub(super) fn list_and_place_picked_windows(
+    mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
     mut commands: Commands,
     mut picker: ResMut<WindowPicker>,
     mut listed: ResMut<ListedWindows>,
@@ -169,7 +171,7 @@ pub(super) fn list_and_place_picked_windows(
     assets: Res<LiveWindowAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     view: ViewPose,
-    mut screens: Query<&mut LiveScreen>,
+    mut row: ResMut<LiveRow>,
 ) {
     if picker.take_start_session_request() {
         match start_embedded_session() {
@@ -284,15 +286,15 @@ pub(super) fn list_and_place_picked_windows(
                     match start_window(found) {
                         Ok(started) => {
                             claimed.insert(found.id);
-                            place_started_window(
+                            history.window(place_started_window(
                                 started,
                                 launch.placement,
                                 &view_geo,
                                 &mut commands,
                                 &assets,
                                 &mut materials,
-                                &mut screens,
-                            );
+                                &mut row,
+                            ));
                         }
                         Err(error) => {
                             notices.post(format!("Could not capture {}: {error}", found.title));
@@ -325,15 +327,15 @@ pub(super) fn list_and_place_picked_windows(
             return;
         }
     };
-    place_started_window(
+    history.window(place_started_window(
         started,
         placement,
         &view,
         &mut commands,
         &assets,
         &mut materials,
-        &mut screens,
-    );
+        &mut row,
+    ));
 }
 
 fn place_started_window(
@@ -343,15 +345,22 @@ fn place_started_window(
     commands: &mut Commands,
     assets: &LiveWindowAssets,
     materials: &mut Assets<StandardMaterial>,
-    screens: &mut Query<&mut LiveScreen>,
-) {
+    row: &mut LiveRow,
+) -> Vec<WindowEdit> {
+    let (client, title) = (started.client(), started.title.clone());
     let geometry = window_geometry(started.frame_size);
-    // A docked window moves into its slot when the screen is next laid out.
-    let ahead = geometry.pose_with_middle_at(view.ahead(geometry.footprint));
-    let window = spawn_live_window(commands, assets, materials, started, ahead);
-    if placement == WindowPlacement::AddToScreen {
-        dock(window, None, &geometry, view, screens, commands, assets);
-    }
+    let stood = row.stand.clone();
+    // A docked window moves into its slot when the row is next laid out.
+    let ahead = Stand::here(geometry.pose_with_middle_at(view.ahead(geometry.footprint)));
+    spawn_live_window(commands, assets, materials, started, ahead, None);
+    let place = if placement == WindowPlacement::AddToScreen {
+        dock(client, None, &geometry, view, row);
+        Place::Docked(row.order.clone())
+    } else {
+        Place::Pinned(ahead)
+    };
+    let wishes = [None, Some(Wish { place, size: None })];
+    WindowEdit::window(client, &title, wishes, &stood, row)
 }
 
 fn is_descendant_pid(candidate: u32, ancestor: u32) -> bool {
@@ -404,48 +413,36 @@ fn format_session_status(info: Option<&EmbeddedSessionInfo>) -> String {
     }
 }
 
-/// Puts `window` on the screen at `slot` (at the end when `None`), making
-/// the screen in front of the view if there is none yet. There is one
-/// screen for now.
+/// Docks a window at `slot` (at the end when `None`), making the row in
+/// front of the view if there is none yet. There is one row for now.
 pub(super) fn dock(
-    window: Entity,
+    client: Client,
     slot: Option<usize>,
     geometry: &FramedSurfaceGeometry,
     view: &ViewGeometry,
-    screens: &mut Query<&mut LiveScreen>,
-    commands: &mut Commands,
-    assets: &LiveWindowAssets,
+    row: &mut LiveRow,
 ) {
-    if let Some(mut screen) = screens.iter_mut().next() {
-        screen.members.retain(|member| *member != window);
-        let slot = slot
-            .unwrap_or(screen.members.len())
-            .min(screen.members.len());
-        screen.members.insert(slot, window);
-        return;
+    row.remove(client);
+    if row.order.is_empty() && row.screen.is_none() {
+        let margin = Vec2::splat(2.0 * SCREEN_MARGIN_PIXELS * WINDOW_PIXEL_WORLD_SIZE);
+        row.stand = RowStand::here(view.ahead(geometry.footprint + margin));
     }
-    let margin = Vec2::splat(2.0 * SCREEN_MARGIN_PIXELS * WINDOW_PIXEL_WORLD_SIZE);
-    spawn_screen(
-        commands,
-        assets,
-        view.ahead(geometry.footprint + margin),
-        vec![window],
-    );
+    let end = row.order.len();
+    row.order.insert(slot.unwrap_or(end).min(end), client);
 }
 
-/// Makes a screen at `pose` holding `members`, laid out from the next frame.
-pub(super) fn spawn_screen(
+fn spawn_screen(
     commands: &mut Commands,
     assets: &LiveWindowAssets,
     pose: Transform,
-    members: Vec<Entity>,
+    size: Vec2,
 ) -> Entity {
     let screen = commands.spawn_empty().id();
     WindowFrame::attach(
         commands,
         screen,
         &assets.quad,
-        FramedSurfaceGeometry::centered(EMPTY_SCREEN_PIXELS * WINDOW_PIXEL_WORLD_SIZE),
+        FramedSurfaceGeometry::centered(size),
         None,
         crate::window_frame::FrameContent::Backdrop,
     );
@@ -453,8 +450,8 @@ pub(super) fn spawn_screen(
         .spawn((
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(assets.panel.clone()),
-            Transform::from_xyz(0.0, 0.0, -PANEL_DEPTH),
-            LiveScreenPanel { screen },
+            panel_pose(size),
+            LiveScreenPanel,
         ))
         .id();
     commands
@@ -463,109 +460,73 @@ pub(super) fn spawn_screen(
             pose,
             Visibility::default(),
             Name::new("live window screen"),
-            LiveScreen {
-                members,
-                panel,
-                resize_anchor: None,
-            },
+            LiveScreen { panel },
         ))
         .add_child(panel);
     screen
 }
 
-/// Takes `window` off any screen; it stays where it is.
-pub(super) fn undock(window: Entity, screens: &mut Query<&mut LiveScreen>) {
-    for mut screen in screens.iter_mut() {
-        screen.members.retain(|member| *member != window);
-    }
+fn panel_pose(size: Vec2) -> Transform {
+    Transform::from_xyz(0.0, 0.0, -PANEL_DEPTH).with_scale(size.extend(1.0))
 }
 
 /// Follows what the selection does to windows: one that starts moving
-/// leaves its screen, and one a drag drops with the pointer over a screen's
+/// leaves the row, and one a drag drops with the pointer over the screen's
 /// panel docks there, in the slot under the pointer.
 pub(super) fn follow_placeable_moves(
-    mut commands: Commands,
     mut moves: MessageReader<PlaceableMoved>,
-    assets: Res<LiveWindowAssets>,
     pointer: Res<ScenePointer>,
     view: ViewPose,
     windows: Query<(&LiveWindow, &Transform)>,
-    panels: Query<(&LiveScreenPanel, &GlobalTransform)>,
-    screen_poses: Query<&GlobalTransform, With<LiveScreen>>,
-    mut screens: Query<&mut LiveScreen>,
+    panels: Query<&GlobalTransform, With<LiveScreenPanel>>,
+    mut row: ResMut<LiveRow>,
 ) {
     for event in moves.read() {
-        match *event {
-            PlaceableMoved::Lifted(window) => {
-                if windows.contains(window) {
-                    undock(window, &mut screens);
-                }
+        let (PlaceableMoved::Lifted(entity) | PlaceableMoved::Settled { entity, .. }) = *event;
+        let Ok((window, _)) = windows.get(entity) else {
+            continue;
+        };
+        if let PlaceableMoved::Settled {
+            followed_pointer, ..
+        } = *event
+        {
+            let Some(view) = view.geometry().filter(|_| followed_pointer) else {
+                continue;
+            };
+            let slot = pointer
+                .ray_from(&view.transform)
+                .and_then(|ray| drop_slot(ray, &panels, &row, &windows));
+            if slot.is_some() {
+                let geometry = window_geometry(window.frame_size);
+                dock(window.client(), slot, &geometry, &view, &mut row);
             }
-            PlaceableMoved::Settled {
-                entity: window,
-                followed_pointer: true,
-            } => {
-                let (Ok((live, _)), Some(view)) = (windows.get(window), view.geometry()) else {
-                    continue;
-                };
-                let Some((origin, direction)) = pointer.ray_from(&view.transform) else {
-                    continue;
-                };
-                let Some(slot) = drop_slot(
-                    origin,
-                    direction,
-                    &panels,
-                    &screen_poses,
-                    &screens,
-                    &windows,
-                ) else {
-                    continue;
-                };
-                dock(
-                    window,
-                    Some(slot),
-                    &window_geometry(live.frame_size),
-                    &view,
-                    &mut screens,
-                    &mut commands,
-                    &assets,
-                );
-            }
-            PlaceableMoved::Settled { .. } => {}
+        } else {
+            row.remove(window.client());
         }
     }
 }
 
 /// The slot on the screen whose panel the pointer ray is on: the number of
-/// its windows left of the pointer. `None` off every panel. (There is one
-/// screen, which [`dock`] docks to.)
+/// its windows left of the pointer. `None` off the panel.
 fn drop_slot(
-    origin: Vec3,
-    direction: Vec3,
-    panels: &Query<(&LiveScreenPanel, &GlobalTransform)>,
-    screen_poses: &Query<&GlobalTransform, With<LiveScreen>>,
-    screens: &Query<&mut LiveScreen>,
+    (origin, direction): (Vec3, Vec3),
+    panels: &Query<&GlobalTransform, With<LiveScreenPanel>>,
+    row: &LiveRow,
     windows: &Query<(&LiveWindow, &Transform)>,
 ) -> Option<usize> {
-    let (screen_entity, drop_point) = panels
+    let panel = panels.single().ok()?;
+    let (distance, _) = ray_rect_hit(origin, direction, panel, UNIT_HALF_EXTENTS)?;
+    let to_row = row.stand.pose.compute_affine().inverse();
+    let x = |point: Vec3| to_row.transform_point3(point).x;
+    let drop_x = x(origin + direction * distance);
+    let docked = windows
         .iter()
-        .filter_map(|(panel, panel_pose)| {
-            let (distance, _) = ray_rect_hit(origin, direction, panel_pose, UNIT_HALF_EXTENTS)?;
-            Some((panel.screen, origin + direction * distance, distance))
-        })
-        .min_by(|left, right| left.2.total_cmp(&right.2))
-        .map(|(screen, point, _)| (screen, point))?;
-    let to_screen = screen_poses.get(screen_entity).ok()?.affine().inverse();
-    let drop_x = to_screen.transform_point3(drop_point).x;
-    let slot = screens
-        .get(screen_entity)
-        .ok()?
-        .members
-        .iter()
-        .filter_map(|member| windows.get(*member).ok())
-        .filter(|(_, member_pose)| to_screen.transform_point3(member_pose.translation).x < drop_x)
-        .count();
-    Some(slot)
+        .filter(|(window, _)| row.order.contains(&window.client()));
+    Some(
+        docked
+            .filter(|(_, pose)| x(pose.translation) < drop_x)
+            .count(),
+    )
 }
 
 /// Where a screen puts its windows and how large its panel is, in the
@@ -576,15 +537,6 @@ pub(super) struct ScreenLayout {
     /// Each window's own origin (its bar's center), in `members` order.
     pub(super) origins: Vec<Vec2>,
     pub(super) panel_size: Vec2,
-}
-
-impl ScreenLayout {
-    /// Keep the dragged window's key where the edge calculation placed it.
-    /// Recenter the backdrop around the new row, moving its neighbours.
-    fn anchor(&self, screen: &mut Transform, index: usize, origin: Vec3) {
-        let offset = self.origins[index].extend(0.0);
-        screen.translation = screen.transform_point(origin - offset);
-    }
 }
 
 pub(super) fn screen_layout(windows: &[FramedSurfaceGeometry]) -> ScreenLayout {
@@ -632,73 +584,60 @@ type ScreenPanelTransforms<'w, 's> = Query<
     ),
 >;
 
-/// Places each screen's windows in their slots and sizes its panel. A
-/// screen left empty goes once no press is moving things (a window dragged
-/// off it may be dropped back); docking makes a new one.
-pub(super) fn layout_live_screens(
+/// Places every window by its wish and the size it has: the docked ones in
+/// their slots, the others where they stand. A screen left empty goes once no
+/// press is moving things (a window dragged off it may be dropped back).
+pub(super) fn layout_live_row(
     mut commands: Commands,
+    assets: Res<LiveWindowAssets>,
     selection: Res<SelectionState>,
+    mut row: ResMut<LiveRow>,
     mut screens: Query<
         (
-            Entity,
-            &mut LiveScreen,
+            &LiveScreen,
             &mut Transform,
             &mut WindowFrame,
             &mut Placeable,
         ),
         Without<LiveWindow>,
     >,
-    mut windows: Query<(&LiveWindow, &mut Transform), Without<LiveScreen>>,
+    mut windows: Query<(&mut LiveWindow, &mut Transform), Without<LiveScreen>>,
     mut panels: ScreenPanelTransforms,
 ) {
-    for (screen_entity, mut screen, mut screen_transform, mut frame, mut placeable) in &mut screens
-    {
-        if screen.members.is_empty() && !selection.pressing() {
-            commands.entity(screen_entity).despawn();
-            continue;
+    let (pose, docked, panel_size) = row.poses(|client| {
+        let mut windows = windows.iter().map(|(window, _)| window);
+        Some(windows.find(|w| w.client() == client)?.frame_size)
+    });
+    row.stand.pose = pose;
+    for (mut window, mut transform) in &mut windows {
+        let slot = docked.iter().find(|(client, _)| *client == window.client());
+        if let Some((_, pose)) = slot {
+            window.stand = Stand::here(*pose);
         }
-        let (members, mut geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
-            .members
-            .iter()
-            .filter_map(|member| {
-                let (window, _) = windows.get(*member).ok()?;
-                Some((*member, window_geometry(window.frame_size)))
-            })
-            .unzip();
-        let layout = screen_layout(&geometries);
-        if let Some((member, previous, edge)) = screen.resize_anchor.take() {
-            if let Some(index) = members.iter().position(|id| *id == member) {
-                // The screen may itself have moved since the previous layout.
-                // Compute both keys in its own plane before applying that move.
-                let next = std::mem::replace(&mut geometries[index], previous);
-                let old_key = screen_layout(&geometries).origins[index];
-                let origin = previous.resized_pose(
-                    &next,
-                    edge,
-                    Transform::from_translation(old_key.extend(0.0)),
-                );
-                layout.anchor(&mut screen_transform, index, origin.translation);
-            }
+        transform.set_if_neq(window.stand.pose(window.frame_size));
+    }
+    if row.order.is_empty() && !selection.pressing() {
+        if let Some(screen) = row.screen.take() {
+            commands.entity(screen).despawn();
         }
-        for (member, origin) in members.into_iter().zip(&layout.origins) {
-            if let Ok((_, mut transform)) = windows.get_mut(member) {
-                let placed = Transform {
-                    translation: screen_transform.transform_point(origin.extend(0.0)),
-                    rotation: screen_transform.rotation,
-                    scale: Vec3::ONE,
-                };
-                transform.set_if_neq(placed);
-            }
+        return;
+    }
+    let Some(screen) = row.screen else {
+        if !row.order.is_empty() {
+            row.screen = Some(spawn_screen(&mut commands, &assets, pose, panel_size));
         }
-        if frame.geometry.content != layout.panel_size {
-            frame.geometry = FramedSurfaceGeometry::centered(layout.panel_size);
-            *placeable = frame.geometry.placeable();
-        }
-        if let Ok(mut panel) = panels.get_mut(screen.panel) {
-            let sized = Transform::from_xyz(0.0, 0.0, -PANEL_DEPTH)
-                .with_scale(layout.panel_size.extend(1.0));
-            panel.set_if_neq(sized);
-        }
+        return;
+    };
+    let Ok((screen, mut transform, mut frame, mut placeable)) = screens.get_mut(screen) else {
+        return;
+    };
+    transform.set_if_neq(pose);
+    if frame.geometry.content != panel_size {
+        frame.geometry = FramedSurfaceGeometry::centered(panel_size);
+        *placeable = frame.geometry.placeable();
+    }
+    if let Ok(mut panel) = panels.get_mut(screen.panel) {
+        panel.set_if_neq(panel_pose(panel_size));
     }
 }
 
@@ -728,31 +667,6 @@ mod tests {
         let row_right = second.x + short.footprint.x * 0.5;
         assert!((row_left + row_right).abs() < 1e-5);
         assert!(layout.panel_size.x > row_right - row_left);
-    }
-
-    #[test]
-    fn resizing_a_docked_window_keeps_the_far_edge_and_moves_its_neighbour() {
-        let old = window_geometry(UVec2::new(600, 400));
-        let new = window_geometry(UVec2::new(900, 400));
-        let mut screen = Transform::from_xyz(1., 2., 3.).with_rotation(Quat::from_rotation_y(0.72));
-        let before = screen_layout(&[old, old]);
-        let after = screen_layout(&[new, old]);
-        let first = Transform::from_translation(before.origins[0].extend(0.));
-        let next = old.resized_pose(&new, IVec2::X, first);
-        // A screen drag in the same frame as a late reply must survive.
-        screen.translation += Vec3::new(4., -3., 2.);
-        let neighbour = screen.transform_point(before.origins[1].extend(0.));
-        let fixed = (screen * first).transform_point(Vec3::NEG_X * old.content.x * 0.5);
-        after.anchor(&mut screen, 0, next.translation);
-
-        let left =
-            screen.transform_point(after.origins[0].extend(0.) - Vec3::X * new.content.x * 0.5);
-        assert!(fixed.distance(left) < 1e-5);
-        let moved = screen.transform_point(after.origins[1].extend(0.)) - neighbour;
-        assert!(moved.abs_diff_eq(
-            screen.rotation * Vec3::X * (new.content.x - old.content.x),
-            1e-5
-        ));
     }
 
     #[test]

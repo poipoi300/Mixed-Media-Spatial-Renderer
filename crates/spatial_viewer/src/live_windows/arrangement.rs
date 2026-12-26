@@ -1,569 +1,686 @@
-//! Where every window is, as undo keeps it: which windows are in the world,
-//! each pinned at a pose or docked in a slot of the screen, and where the
-//! screen is. The record follows the world each frame; undo and redo hand
-//! back an earlier record to restore, which brings back windows deleted
-//! since. A window that has closed since cannot come back, and the user is
-//! told so.
+//! What the user asked for, and undoing it. Every window, the row and the
+//! gallery have a wish: a place, and for a window a size. An undo step holds
+//! the wishes before and after of what the user changed. How an application
+//! answers a request never enters a step.
 //!
-//! The history (`crate::arrangement_history`) makes a step of every change
-//! to the record except those it is to take as they are: what a restore
-//! did, and windows closing on their own, which are the applications'
-//! doing.
-
-use std::collections::{HashMap, HashSet};
-
-use crate::discover_world::DiscoverGalleryBillboard;
-use crate::window_frame::WindowFrame;
-use bevy::prelude::*;
-use desktop_windows::{list_windows, WindowId, WindowInfo};
-use spatial_viewer_ui::{DiscoverInWorld, ViewSettings, ViewerNotices};
-
+//! Captures and entities come and go between commands, so wishes name a
+//! window by its OS id and process.
 use super::keyboard::LiveWindowKeyboard;
-use super::placement::{spawn_screen, start_window};
-use super::{remove_window, spawn_live_window, LiveScreen, LiveWindow, LiveWindowAssets};
-use crate::FlyCamera;
+use super::placement::{screen_layout, start_window, StartedWindow};
+use super::{
+    placement, remove_window, spawn_live_window, window_geometry, FramedSurfaceGeometry,
+    LiveScreen, LiveWindow, LiveWindowAssets, Placeable, WindowFrame,
+};
+use crate::arrangement_history::ArrangementHistory;
+use crate::catalog_load::CatalogLoadTask;
+use crate::discover_world::DiscoverGalleryBillboard;
+use crate::folders::FolderViewState;
+use crate::manual_spacing::{PlaceableMoved, SelectionState};
+use crate::scene_pointer::{ScenePointer, ScenePointerSystems};
+use bevy::prelude::*;
+use desktop_windows::{Error, WindowId};
+use spatial_viewer_ui::{
+    DiscoverInWorld, EditRequest, PauseMenuState, ViewSettings, ViewerNotices,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum WindowAnchor {
-    Pinned(Transform),
-    /// In this slot of the screen.
-    Docked(usize),
+pub(crate) struct Client(WindowId, u32);
+
+impl StartedWindow {
+    pub(super) fn client(&self) -> Client {
+        Client(self.id, self.process_id)
+    }
 }
 
-#[derive(Clone, Debug)]
-struct PlacedWindow {
-    id: WindowId,
-    /// Tells the window apart from a later one given the same id.
-    process_id: u32,
-    /// For telling the user about it.
-    title: String,
-    anchor: WindowAnchor,
-    size: UVec2,
+/// A point that stays put whatever size the window turns out to have: the
+/// edge or corner opposite the one last dragged, or after a move the
+/// window's origin (`edge` zero).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stand {
+    point: Transform,
+    edge: IVec2,
 }
 
-/// Every window's place, in id order.
+impl Stand {
+    pub(super) fn here(point: Transform) -> Self {
+        Self {
+            point,
+            edge: IVec2::ZERO,
+        }
+    }
+
+    fn opposite(edge: IVec2, mut pose: Transform, size: UVec2) -> Self {
+        pose.translation = pose.transform_point(window_geometry(size).opposite(edge));
+        Self { point: pose, edge }
+    }
+
+    pub(super) fn pose(&self, size: UVec2) -> Transform {
+        let mut pose = self.point;
+        if self.edge != IVec2::ZERO {
+            pose.translation = pose.transform_point(-window_geometry(size).opposite(self.edge));
+        }
+        pose
+    }
+}
+
+/// Where the row stands: by its center, or by the edge of the window in it
+/// that was last resized.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct WindowArrangementSnapshot {
-    windows: Vec<PlacedWindow>,
-    /// The screen's pose, while it holds windows.
-    screen: Option<Transform>,
-    gallery_size: UVec2,
-    // Opening or summoning the gallery starts a fresh placement. A move
-    // within this placement is an edit, just like moving a window.
-    gallery: Option<Gallery>,
+pub(crate) struct RowStand {
+    /// As last laid out. It follows from the held edge while there is one.
+    pub(super) pose: Transform,
+    held: Option<(Client, Stand)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Gallery {
-    placement: (Entity, u32),
-    pose: Transform,
-}
-
-impl WindowArrangementSnapshot {
-    /// Earlier edits can still change the size, but cannot take the panel
-    /// back to the player's previous location.
-    pub(crate) fn adopt_gallery_placement(&mut self, latest: &Self) -> bool {
-        if self.gallery.map(|g| g.placement) == latest.gallery.map(|g| g.placement) {
-            return false;
-        }
-        self.gallery = latest.gallery;
-        true
-    }
-}
-
-/// The same windows in the same places. Titles are left out: applications
-/// retitle their windows as they please, which moves nothing.
-impl PartialEq for WindowArrangementSnapshot {
+impl PartialEq for RowStand {
     fn eq(&self, other: &Self) -> bool {
-        self.screen == other.screen
-            && self.gallery_size == other.gallery_size
-            && self.gallery == other.gallery
-            && self.windows.len() == other.windows.len()
-            && self
-                .windows
-                .iter()
-                .zip(&other.windows)
-                .all(|(own, theirs)| {
-                    own.id == theirs.id
-                        && own.process_id == theirs.process_id
-                        && own.size == theirs.size
-                        && own.anchor == theirs.anchor
-                })
+        self.held == other.held && (self.held.is_some() || self.pose == other.pose)
     }
 }
 
+impl RowStand {
+    pub(super) fn here(pose: Transform) -> Self {
+        Self { pose, held: None }
+    }
+}
+
+/// The windows docked side by side. The row outlasts its screen, so undo can
+/// bring an emptied one back.
 #[derive(Resource, Default)]
-pub(crate) struct WindowArrangement {
-    current: WindowArrangementSnapshot,
-    /// Moves on with every change to `current`.
-    revision: u64,
-    /// Application replies and closures pending the next history sample.
-    changed_by_app: HashSet<WindowId>,
-    restore: Option<WindowArrangementSnapshot>,
+pub(crate) struct LiveRow {
+    pub(super) order: Vec<Client>,
+    pub(super) stand: RowStand,
+    /// Its screen in the world, there while it holds windows.
+    pub(super) screen: Option<Entity>,
 }
 
-impl WindowArrangement {
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
+impl LiveRow {
+    pub(super) fn remove(&mut self, client: Client) {
+        self.order.retain(|&member| member != client);
+        self.stand.held.take_if(|(held, _)| *held == client);
     }
 
-    pub(crate) fn snapshot(&self) -> &WindowArrangementSnapshot {
-        &self.current
+    /// Docks a window among its neighbours in `order` that are still here.
+    fn insert(&mut self, client: Client, order: &[Client]) {
+        let at = order.iter().position(|&member| member == client);
+        let (left, right) = order.split_at(at.unwrap_or(order.len()));
+        let here = |member: &Client| self.order.iter().position(|other| other == member);
+        let slot = left.iter().rev().find_map(here).map(|slot| slot + 1);
+        let slot = slot.or_else(|| right.iter().find_map(here));
+        // Whoever came since docked at the end.
+        self.order.insert(slot.unwrap_or(0), client);
     }
 
-    /// A restore is asked for and not carried out yet.
-    pub(crate) fn restoring(&self) -> bool {
-        self.restore.is_some()
-    }
-
-    /// Asks for the world to be put back as `snapshot` has it.
-    pub(crate) fn request_restore(&mut self, snapshot: WindowArrangementSnapshot) {
-        self.restore = Some(snapshot);
-    }
-
-    pub(super) fn adopt_window(&mut self, id: WindowId) {
-        self.changed_by_app.insert(id);
-    }
-
-    /// Update only the affected windows, leaving any simultaneous user
-    /// edits for the history to compare. Removing a member also closes up
-    /// its slot and may remove the screen entirely.
-    pub(crate) fn adopt_into(&mut self, baseline: &mut WindowArrangementSnapshot) -> bool {
-        if self.changed_by_app.is_empty() {
-            return false;
-        }
-        // Resolve closures before copying final slot numbers. Several
-        // docked clients may disappear or answer in the same frame.
-        let changed = &self.changed_by_app;
-        let mut removed = Vec::new();
-        baseline.windows.retain(|old| {
-            let closed =
-                changed.contains(&old.id) && !self.current.windows.iter().any(|w| w.id == old.id);
-            if closed {
-                if let WindowAnchor::Docked(slot) = old.anchor {
-                    removed.push(slot);
-                }
-            }
-            !closed
-        });
-        if !removed.is_empty() {
-            baseline.screen = self.current.screen;
-        }
-        for old in &mut baseline.windows {
-            if let WindowAnchor::Docked(slot) = &mut old.anchor {
-                *slot -= removed.iter().filter(|&&gone| gone < *slot).count();
-                if changed.contains(&old.id) {
-                    baseline.screen = self.current.screen;
-                }
-            }
-            if changed.contains(&old.id) {
-                if let Some(latest) = self.current.windows.iter().find(|w| w.id == old.id) {
-                    *old = latest.clone();
-                }
+    /// Where the row and its windows are when they have these sizes.
+    pub(super) fn poses(
+        &self,
+        size_of: impl Fn(Client) -> Option<UVec2>,
+    ) -> (Transform, Vec<(Client, Transform)>, Vec2) {
+        let (members, sizes): (Vec<_>, Vec<_>) = self
+            .order
+            .iter()
+            .filter_map(|&member| Some((member, size_of(member)?)))
+            .unzip();
+        let geometries: Vec<_> = sizes.iter().map(|&size| window_geometry(size)).collect();
+        let layout = screen_layout(&geometries);
+        let mut row = self.stand.pose;
+        if let Some((held, stand)) = &self.stand.held {
+            if let Some(slot) = members.iter().position(|member| member == held) {
+                row = stand.pose(sizes[slot]);
+                row.translation = row.transform_point(-layout.origins[slot].extend(0.0));
             }
         }
-        self.changed_by_app.clear();
-        true
-    }
-
-    fn record(&mut self, snapshot: WindowArrangementSnapshot) {
-        if snapshot != self.current {
-            self.revision += 1;
-        }
-        // Kept even when equal, for fresh titles.
-        self.current = snapshot;
+        let place = |origin: &Vec2| Transform {
+            translation: row.transform_point(origin.extend(0.0)),
+            rotation: row.rotation,
+            scale: Vec3::ONE,
+        };
+        let poses = members
+            .into_iter()
+            .zip(layout.origins.iter().map(place))
+            .collect();
+        (row, poses, layout.panel_size)
     }
 }
 
-/// Records where the windows are now.
-pub(crate) fn track_window_arrangement(
-    mut arrangement: ResMut<WindowArrangement>,
-    windows: Query<(Entity, &LiveWindow, &Transform)>,
-    screens: Query<(&LiveScreen, &Transform)>,
-    frames: Query<&WindowFrame>,
-    gallery: Query<(Entity, &Transform, &WindowFrame), With<DiscoverGalleryBillboard>>,
-    pause: Res<spatial_viewer_ui::PauseMenuState>,
-    settings: Res<ViewSettings>,
-) {
-    // Keep only the item being dragged at its last settled pose. An
-    // unrelated app may close or reply meanwhile, and its adoption must
-    // be consumed now, before the user's button-up.
-    let screen = screens.iter().next();
-    let members: &[Entity] = screen.map_or(&[], |(screen, _)| &screen.members);
-    let mut placed: Vec<PlacedWindow> = windows
-        .iter()
-        .map(|(entity, window, pose)| {
-            if frames.get(entity).is_ok_and(|frame| frame.resizing) {
-                if let Some(previous) = arrangement
-                    .current
-                    .windows
-                    .iter()
-                    .find(|w| w.id == window.id)
-                {
-                    return previous.clone();
-                }
-            }
-            let prediction = window
-                .pending
-                .filter(|request| request.waiting_since.is_some());
-            PlacedWindow {
-                id: window.id,
-                process_id: window.process_id,
-                title: window.title.clone(),
-                size: prediction.map_or(window.frame_size, |pending| pending.size),
-                anchor: match members.iter().position(|member| *member == entity) {
-                    Some(slot) => WindowAnchor::Docked(slot),
-                    None => {
-                        // Keep the intended pose even when the client hasn't
-                        // committed the requested size at button-up.
-                        let pose = prediction
-                            .map_or(*pose, |pending| pending.pose(window.frame_size, *pose));
-                        WindowAnchor::Pinned(pose)
-                    }
-                },
-            }
-        })
-        .collect();
-    placed.sort_by_key(|window| window.id);
-    let gallery = gallery.single().ok().and_then(|(entity, pose, frame)| {
-        if frame.resizing {
-            arrangement.current.gallery
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Place {
+    Pinned(Stand),
+    /// In the row, which had this order.
+    Docked(Vec<Client>),
+}
+
+/// What an application was asked for, until it takes a size by itself.
+pub(super) struct Asked {
+    last: UVec2,
+    /// The final request whose answer is still out.
+    out: Option<u64>,
+    dragging: bool,
+}
+
+/// Numbers the final requests, for all windows and their later captures.
+static REQUESTS: AtomicU64 = AtomicU64::new(1);
+
+impl LiveWindow {
+    pub(super) fn client(&self) -> Client {
+        Client(self.id, self.process_id)
+    }
+
+    pub(super) fn place(&self, row: &LiveRow) -> Place {
+        if row.order.contains(&self.client()) {
+            Place::Docked(row.order.clone())
         } else {
-            Some(Gallery {
-                placement: (entity, pause.discover_requests),
-                pose: *pose,
-            })
+            Place::Pinned(self.stand)
         }
-    });
-    let screen = if members
-        .iter()
-        .any(|&id| frames.get(id).is_ok_and(|frame| frame.resizing))
-    {
-        arrangement.current.screen
-    } else {
-        screen
-            .filter(|(screen, _)| !screen.members.is_empty())
-            .map(|(_, pose)| *pose)
-    };
-    arrangement.record(WindowArrangementSnapshot {
-        windows: placed,
-        gallery_size: settings.discover_size,
-        gallery,
-        screen,
-    });
-}
+    }
 
-/// Each window's own pose, apart from the screens' and the camera's.
-type WindowPoses<'w, 's> = Query<
-    'w,
-    's,
-    (Entity, &'static mut LiveWindow, &'static mut Transform),
-    (Without<LiveScreen>, Without<FlyCamera>),
->;
+    fn shown_size(&self) -> UVec2 {
+        self.frame_size
+    }
 
-/// The screens' poses.
-type ScreenPoses<'w, 's> = Query<
-    'w,
-    's,
-    &'static mut Transform,
-    (With<LiveScreen>, Without<LiveWindow>, Without<FlyCamera>),
->;
+    fn waits(&self) -> bool {
+        self.asked.as_ref().is_some_and(|asked| asked.out.is_some())
+    }
 
-type GalleryPose<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut Transform,
-        &'static mut WindowFrame,
-        &'static mut crate::manual_spacing::Placeable,
-    ),
-    (
-        With<DiscoverGalleryBillboard>,
-        Without<LiveWindow>,
-        Without<LiveScreen>,
-    ),
->;
+    /// The size asked for while the answer is out, else the one shown.
+    pub(super) fn wished_size(&self) -> UVec2 {
+        let asked = self.asked.as_ref().filter(|asked| asked.out.is_some());
+        asked.map_or(self.frame_size, |asked| asked.last)
+    }
 
-#[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct GalleryRestore<'w, 's> {
-    settings: ResMut<'w, ViewSettings>,
-    in_world: ResMut<'w, DiscoverInWorld>,
-    gallery: GalleryPose<'w, 's>,
-}
+    pub(super) fn ask(&mut self, size: UVec2, dragging: bool) -> Result<(), Error> {
+        let request = (!dragging).then(|| REQUESTS.fetch_add(1, Ordering::Relaxed));
+        let size = UVec2::from_array(self.capture.request_resize(size.to_array(), request)?);
+        let before = self.asked.take();
+        let out = before.as_ref().and_then(|asked| asked.out);
+        // Other sizes may still come from the way here.
+        let passed = before.is_some_and(|asked| asked.dragging && asked.last != size);
+        let settled = out.is_none() && !passed && size == self.frame_size;
+        self.asked = Some(Asked {
+            last: size,
+            out: request.filter(|_| !settled).or(out),
+            dragging,
+        });
+        Ok(())
+    }
 
-impl GalleryRestore<'_, '_> {
-    fn restore(&mut self, target: &WindowArrangementSnapshot) {
-        self.settings.discover_size = target.gallery_size;
-        self.in_world.size = target.gallery_size;
-        if let Ok((mut pose, mut frame, mut placeable)) = self.gallery.single_mut() {
-            if let Some(saved) = target.gallery {
-                *pose = saved.pose;
-            }
-            if frame.geometry.pixels != target.gallery_size {
-                frame.geometry = super::FramedSurfaceGeometry::from_pixel_size(
-                    target.gallery_size,
-                    frame.geometry.pixel_world_size,
-                );
-                *placeable = frame.geometry.placeable();
-            }
+    /// Takes the size of a new frame. The built-in session tells which request
+    /// a frame answers. Elsewhere a size that comes no nearer to the one asked
+    /// for is the application's own.
+    pub(super) fn take_size(&mut self, size: UVec2, answers: Option<u64>) {
+        let before = std::mem::replace(&mut self.frame_size, size);
+        let Some(asked) = &mut self.asked else {
+            return;
+        };
+        let away = |from: UVec2| from.as_ivec2().distance_squared(asked.last.as_ivec2());
+        let nearer = away(size) < away(before);
+        match asked.out {
+            Some(out) if answers.map_or(size == asked.last, |last| last >= out) => asked.out = None,
+            Some(_) if answers.is_some() || nearer => {}
+            _ if size != before => self.asked = None,
+            _ => {}
         }
     }
 }
 
-/// Puts the world back as an undo or redo asked: takes out windows the
-/// record does not have, starts again the ones it has that are not in the
-/// world, and anchors each where the record says. A window that cannot be
-/// started again is left out, and the user told why.
-pub(super) fn restore_window_arrangement(
-    clock: Res<Time<Real>>,
-    mut commands: Commands,
-    mut arrangement: ResMut<WindowArrangement>,
-    mut notices: ResMut<ViewerNotices>,
-    assets: Res<LiveWindowAssets>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut windows: WindowPoses,
-    mut screens: Query<&mut LiveScreen>,
-    mut screen_poses: ScreenPoses,
-    mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut gallery: GalleryRestore,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Wish {
+    pub(super) place: Place,
+    /// Only where the user changed it, or takes the window away.
+    pub(super) size: Option<UVec2>,
+}
+
+/// One thing the user changed, as they wished it before and after.
+pub(crate) enum WindowEdit {
+    /// `None` is a window that is not in the world.
+    Window {
+        client: Client,
+        title: String,
+        wishes: [Option<Wish>; 2],
+    },
+    Row {
+        stands: [RowStand; 2],
+        /// The windows in the same step moved it.
+        follows: bool,
+    },
+    Gallery {
+        /// The gallery entity, and the request for Discover it answers.
+        shown: (Entity, u32),
+        wishes: [(Transform, Option<UVec2>); 2],
+    },
+}
+
+impl WindowEdit {
+    /// What became of a window, and of the row if it was or is in it.
+    pub(super) fn window(
+        client: Client,
+        title: &str,
+        wishes: [Option<Wish>; 2],
+        stood: &RowStand,
+        row: &LiveRow,
+    ) -> Vec<Self> {
+        let stands = [stood.clone(), row.stand.clone()];
+        let docked = |wish: &Wish| matches!(wish.place, Place::Docked(_));
+        let in_row = wishes.iter().flatten().any(docked);
+        if wishes[0] == wishes[1] && (!in_row || stands[0] == stands[1]) {
+            return Vec::new();
+        }
+        let mut edits = vec![Self::Window {
+            client,
+            title: title.to_owned(),
+            wishes,
+        }];
+        if in_row {
+            edits.push(Self::Row {
+                stands,
+                follows: true,
+            });
+        }
+        edits
+    }
+}
+
+/// Everybody's wishes at button-down, and what the press has moved since.
+#[derive(Resource, Default)]
+pub(super) struct Press {
+    windows: Vec<(Client, Place, UVec2, bool)>,
+    row: RowStand,
+    gallery: Option<(Entity, Transform)>,
+    lifted: Vec<Entity>,
+}
+
+/// Runs before anything acts on the press.
+pub(super) fn note_wishes(
+    mut press: ResMut<Press>,
+    windows: Query<&LiveWindow>,
+    row: Res<LiveRow>,
+    gallery: Query<(Entity, &Transform), With<DiscoverGalleryBillboard>>,
 ) {
-    let Some(target) = arrangement.restore.take() else {
-        return;
-    };
-    gallery.restore(&target);
-    let mut present: HashMap<WindowId, Entity> = windows
+    press.windows = windows
         .iter()
-        .map(|(entity, window, _)| (window.id, entity))
+        .map(|w| (w.client(), w.place(&row), w.wished_size(), w.waits()))
         .collect();
-    present.retain(|id, entity| {
-        let kept = target.windows.iter().any(|placed| placed.id == *id);
-        if !kept {
-            remove_window(*entity, &mut commands, &mut screens, &mut keyboard);
-        }
-        kept
-    });
-    let missing: Vec<&PlacedWindow> = target
-        .windows
-        .iter()
-        .filter(|placed| !present.contains_key(&placed.id))
-        .collect();
-    let listed = if missing.is_empty() {
-        Vec::new()
-    } else {
-        list_windows().unwrap_or_else(|error| {
-            warn!("cannot list windows to bring them back: {error}");
-            Vec::new()
-        })
-    };
-    for placed in missing {
-        arrangement.adopt_window(placed.id);
-        match bring_back(placed, &listed) {
-            Ok(info) => match start_window(info) {
-                Ok(started) => {
-                    // A docked window moves into its slot when the screen is
-                    // next laid out.
-                    let pose = match placed.anchor {
-                        WindowAnchor::Pinned(pose) => pose,
-                        WindowAnchor::Docked(_) => Transform::IDENTITY,
-                    };
-                    if started.frame_size != placed.size
-                        && started.capture.resize_limits().is_some()
-                    {
-                        if let Err(error) = started
-                            .capture
-                            .request_resize(placed.size.to_array(), false)
-                        {
-                            notices.post(format!("Could not resize {}: {error}", placed.title));
-                        }
-                    }
-                    let entity =
-                        spawn_live_window(&mut commands, &assets, &mut materials, started, pose);
-                    present.insert(placed.id, entity);
-                }
-                Err(error) => {
-                    notices.post(format!("Could not bring back {}: {error}", placed.title));
-                }
-            },
-            Err(reason) => notices.post(format!("Could not bring back {}: {reason}", placed.title)),
+    press.row = row.stand.clone();
+    press.gallery = gallery.single().ok().map(|(entity, pose)| (entity, *pose));
+}
+
+/// A pose other than the one last laid out is where the user put it.
+fn take_moves(
+    mut moves: MessageReader<PlaceableMoved>,
+    mut press: ResMut<Press>,
+    mut row: ResMut<LiveRow>,
+    mut windows: Query<(&mut LiveWindow, &Transform)>,
+    screens: Query<&Transform, With<LiveScreen>>,
+) {
+    press.lifted.extend(moves.read().filter_map(|event| {
+        let PlaceableMoved::Lifted(entity) = *event else {
+            return None;
+        };
+        Some(entity)
+    }));
+    for (mut window, pose) in &mut windows {
+        if window.stand.pose(window.frame_size) != *pose {
+            window.stand = Stand::here(*pose);
         }
     }
+    let screen = row.screen.and_then(|screen| screens.get(screen).ok());
+    if let Some(pose) = screen.filter(|&pose| *pose != row.stand.pose) {
+        row.stand = RowStand::here(*pose);
+    }
+}
 
-    let mut docked: Vec<(usize, Entity)> = Vec::new();
-    for placed in &target.windows {
-        let Some(&entity) = present.get(&placed.id) else {
+/// Whatever ends the press ends its moves: a release, or a menu that takes
+/// the pointer. A popped-out card is no part of the arrangement.
+fn record_moves(
+    mut press: ResMut<Press>,
+    selection: Res<SelectionState>,
+    windows: Query<&LiveWindow>,
+    row: Res<LiveRow>,
+    gallery: Query<(Entity, &Transform), With<DiscoverGalleryBillboard>>,
+    pause: Res<PauseMenuState>,
+    mut history: ResMut<ArrangementHistory>,
+) {
+    let gallery = gallery.single().ok();
+    history.row_shown = row.screen.is_some() || !row.order.is_empty();
+    history.gallery_shown = gallery.map(|(entity, _)| (entity, pause.discover_requests));
+    if selection.pressing() || press.lifted.is_empty() {
+        return;
+    }
+    let lifted = std::mem::take(&mut press.lifted);
+    if row.screen.is_some_and(|screen| lifted.contains(&screen)) {
+        history.selected(WindowEdit::Row {
+            stands: [press.row.clone(), row.stand.clone()],
+            follows: false,
+        });
+    }
+    for window in lifted.iter().filter_map(|&entity| windows.get(entity).ok()) {
+        let client = window.client();
+        let Some((_, before, ..)) = press.windows.iter().find(|(of, ..)| *of == client) else {
             continue;
         };
-        if let Ok((_, mut window, mut transform)) = windows.get_mut(entity) {
-            // A restore supplies the final pose, even when it repeats a
-            // request that the drag has already sent. A late reply must
-            // never shift this pose by applying the old edge again.
-            let outstanding = window.pending.take();
-            if outstanding.is_some() || window.frame_size != placed.size {
-                if window.capture.resize_limits().is_some() {
-                    match window.capture.request_resize(placed.size.to_array(), false) {
-                        Ok(size) => {
-                            window.pending = Some(super::PendingResize {
-                                waiting_since: Some(clock.elapsed()),
-                                size: UVec2::from_array(size),
-                                edge: None,
-                            });
-                        }
-                        Err(error) => {
-                            notices.post(format!("Could not resize {}: {error}", placed.title))
-                        }
-                    }
-                }
-                arrangement.adopt_window(placed.id);
-            }
-            if let WindowAnchor::Pinned(pose) = placed.anchor {
-                *transform = pose;
-            }
-        }
-        if let WindowAnchor::Docked(slot) = placed.anchor {
-            docked.push((slot, entity));
+        let wishes =
+            [before.clone(), window.place(&row)].map(|place| Some(Wish { place, size: None }));
+        for edit in WindowEdit::window(client, &window.title, wishes, &press.row, &row) {
+            history.selected(edit);
         }
     }
-    docked.sort_by_key(|(slot, _)| *slot);
-    let members: Vec<Entity> = docked.into_iter().map(|(_, entity)| entity).collect();
-    match screens.iter_mut().next() {
-        // Left empty, it goes when the screens are next laid out.
-        Some(mut screen) => screen.members = members,
-        None => {
-            if let (Some(pose), false) = (target.screen, members.is_empty()) {
-                spawn_screen(&mut commands, &assets, pose, members);
-            }
-        }
-    }
-    if let (Some(pose), Some(mut screen_pose)) = (target.screen, screen_poses.iter_mut().next()) {
-        *screen_pose = pose;
+    if let Some(((entity, pose), (_, before))) = gallery
+        .zip(press.gallery)
+        .filter(|((entity, _), (held, _))| entity == held && lifted.contains(entity))
+    {
+        history.selected(WindowEdit::Gallery {
+            shown: (entity, pause.discover_requests),
+            wishes: [(before, None), (*pose, None)],
+        });
     }
 }
 
-/// The window `placed` records, if it is still open: the same id in the same
-/// program.
-fn bring_back<'a>(
-    placed: &PlacedWindow,
-    listed: &'a [WindowInfo],
-) -> Result<&'a WindowInfo, &'static str> {
-    listed
+fn resize_live_windows(
+    mut requests: MessageReader<crate::window_frame::FrameResize>,
+    mut windows: Query<(&mut LiveWindow, &mut WindowFrame)>,
+    mut row: ResMut<LiveRow>,
+    press: Res<Press>,
+    mut history: ResMut<ArrangementHistory>,
+) {
+    for request in requests.read() {
+        let Ok((mut window, mut frame)) = windows.get_mut(request.root) else {
+            continue;
+        };
+        frame.resizing = request.dragging;
+        if let Err(error) = window.ask(request.size, request.dragging) {
+            frame.resizing = false;
+            frame.limits = None;
+            warn!("cannot resize {:?}: {error}", window.title);
+            continue;
+        }
+        let client = window.client();
+        let (size, pose) = request.before;
+        let stand = Stand::opposite(request.edge, pose, size);
+        let docked = row.order.contains(&client);
+        if docked {
+            row.stand.held = Some((client, stand));
+        } else {
+            window.stand = stand;
+        }
+        let before = press.windows.iter().find(|(of, ..)| *of == client);
+        let Some((_, place, size, waited)) = before.filter(|_| !request.dragging) else {
+            continue;
+        };
+        // With no answer out, what was on screen stood by this edge as well.
+        // Said that way, undo keeps the edge still until the answer to it.
+        let mut wishes = [(place.clone(), *size), (window.place(&row), request.size)];
+        let mut stood = press.row.clone();
+        let docked = |place: &Place| matches!(place, Place::Docked(_));
+        if !docked(place) {
+            if !waited {
+                wishes[0].0 = wishes[1].0.clone();
+            }
+        } else if !press
+            .windows
+            .iter()
+            .any(|(_, at, _, waits)| *waits && docked(at))
+        {
+            stood.held = row.stand.held;
+        }
+        let wishes = wishes.map(|(place, size)| {
+            let size = Some(size);
+            Some(Wish { place, size })
+        });
+        history.window(WindowEdit::window(
+            client,
+            &window.title,
+            wishes,
+            &stood,
+            &row,
+        ));
+    }
+}
+
+fn reopen(client: Client) -> Result<StartedWindow, Error> {
+    let open = desktop_windows::list_windows()?;
+    let window = open
         .iter()
-        .find(|info| info.id == placed.id && info.process_id == placed.process_id)
-        .ok_or("the window is closed")
+        .find(|w| Client(w.id, w.process_id) == client)
+        .ok_or(Error::WindowClosed)?;
+    start_window(window)
+}
+
+/// Carries wishes out. The layout then places the windows by them.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Wishes<'w, 's> {
+    commands: Commands<'w, 's>,
+    notices: ResMut<'w, ViewerNotices>,
+    assets: Res<'w, LiveWindowAssets>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    windows: Query<'w, 's, (Entity, &'static mut LiveWindow)>,
+    row: ResMut<'w, LiveRow>,
+    keyboard: ResMut<'w, LiveWindowKeyboard>,
+    settings: ResMut<'w, ViewSettings>,
+    in_world: ResMut<'w, DiscoverInWorld>,
+    pause: Res<'w, PauseMenuState>,
+    gallery: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut Transform,
+            &'static mut WindowFrame,
+            &'static mut Placeable,
+        ),
+        With<DiscoverGalleryBillboard>,
+    >,
+}
+
+impl Wishes<'_, '_> {
+    /// The row's order, and every pose and size on screen and once all
+    /// answers are in.
+    fn look(&self) -> (Vec<Client>, Vec<(Transform, Vec2)>) {
+        let sizes = [LiveWindow::shown_size, LiveWindow::wished_size];
+        let windows = sizes.into_iter().flat_map(|size| {
+            let of = |client| self.windows.iter().find(|(_, w)| w.client() == client);
+            let (_, docked, _) = self.row.poses(|client| Some(size(of(client)?.1)));
+            self.windows.iter().map(move |(_, window)| {
+                let size = size(window);
+                let slot = docked.iter().find(|(member, _)| *member == window.client());
+                let pose = slot.map_or_else(|| window.stand.pose(size), |(_, pose)| *pose);
+                (pose, size.as_vec2())
+            })
+        });
+        let discover = self.settings.discover_size.as_vec2();
+        let gallery = self.gallery.iter().map(|(_, pose, ..)| *pose);
+        let gallery = gallery.chain([Transform::IDENTITY]);
+        let poses = windows.chain(gallery.map(|pose| (pose, discover)));
+        (self.row.order.clone(), poses.collect())
+    }
+
+    /// Whether that changed anything on screen, or will.
+    fn carry_out(
+        &mut self,
+        edits: &[WindowEdit],
+        side: usize,
+        open: fn(Client) -> Result<StartedWindow, Error>,
+    ) -> bool {
+        let (order, before) = self.look();
+        let mut acted = false;
+        // All leave the row first: a slot is told by the neighbours in it.
+        for edit in edits {
+            if let WindowEdit::Window { client, .. } = edit {
+                self.row.remove(*client);
+            }
+        }
+        for edit in edits {
+            match edit {
+                WindowEdit::Window {
+                    client,
+                    title,
+                    wishes,
+                } => {
+                    let live = self
+                        .windows
+                        .iter()
+                        .find(|(_, window)| window.client() == *client)
+                        .map(|(entity, _)| entity);
+                    match (&wishes[side], live) {
+                        (Some(wish), Some(entity)) => self.set(entity, wish),
+                        (Some(wish), None) if wishes[1 - side].is_none() => match open(*client) {
+                            Ok(started) => {
+                                acted = true;
+                                self.bring_back(started, wish);
+                            }
+                            Err(error) => self
+                                .notices
+                                .post(format!("Could not bring back {title}: {error}")),
+                        },
+                        (None, Some(entity)) => {
+                            acted = true;
+                            remove_window(
+                                entity,
+                                *client,
+                                &mut self.commands,
+                                &mut self.row,
+                                &mut self.keyboard,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                WindowEdit::Row { stands, .. } => self.row.stand = stands[side].clone(),
+                WindowEdit::Gallery { shown, wishes } => self.set_gallery(*shown, wishes[side]),
+            }
+        }
+        let windows = &self.windows;
+        let shown = |client| {
+            let mut windows = windows.iter().map(|(_, window)| window);
+            Some(windows.find(|w| w.client() == client)?.frame_size)
+        };
+        self.row.stand.pose = self.row.poses(shown).0;
+        let (order_after, after) = self.look();
+        acted
+            || order != order_after
+            || before.iter().zip(&after).any(|(before, after)| {
+                before.1 != after.1
+                    || !before.0.translation.abs_diff_eq(after.0.translation, 1e-4)
+                    || !before.0.rotation.abs_diff_eq(after.0.rotation, 1e-4)
+            })
+    }
+
+    fn set(&mut self, entity: Entity, wish: &Wish) {
+        let Ok((_, mut window)) = self.windows.get_mut(entity) else {
+            return;
+        };
+        match &wish.place {
+            Place::Pinned(stand) => window.stand = *stand,
+            Place::Docked(order) => self.row.insert(window.client(), order),
+        }
+        let asked = window.asked.as_ref().map(|asked| asked.last);
+        let missing = |size: &UVec2| *size != window.wished_size() && Some(*size) != asked;
+        if let Some(size) = wish.size.filter(missing) {
+            if let Err(error) = window.ask(size, false) {
+                warn!("cannot resize {:?}: {error}", window.title);
+            }
+        }
+    }
+
+    fn bring_back(&mut self, started: StartedWindow, wish: &Wish) {
+        let stand = match &wish.place {
+            Place::Pinned(stand) => *stand,
+            Place::Docked(order) => {
+                self.row.insert(started.client(), order);
+                Stand::here(self.row.stand.pose)
+            }
+        };
+        spawn_live_window(
+            &mut self.commands,
+            &self.assets,
+            &mut self.materials,
+            started,
+            stand,
+            wish.size,
+        );
+    }
+
+    /// Reopening Discover puts it somewhere new, which undo leaves alone.
+    fn set_gallery(&mut self, shown: (Entity, u32), (at, size): (Transform, Option<UVec2>)) {
+        if let Some(size) = size {
+            self.settings.discover_size = size;
+            self.in_world.size = size;
+        }
+        let Ok((entity, mut pose, mut frame, mut placeable)) = self.gallery.single_mut() else {
+            return;
+        };
+        if let Some(size) = size {
+            let pixel = frame.geometry.pixel_world_size;
+            frame.geometry = FramedSurfaceGeometry::from_pixel_size(size, pixel);
+            *placeable = frame.geometry.placeable();
+        }
+        if shown == (entity, self.pause.discover_requests) {
+            *pose = at;
+        }
+    }
+}
+
+fn restore_window_arrangement(
+    mut history: ResMut<ArrangementHistory>,
+    task: Res<CatalogLoadTask>,
+    mut folders: ResMut<FolderViewState>,
+    mut wishes: Wishes,
+    #[cfg(test)] fixture: Option<Res<ReopenFixture>>,
+) {
+    #[cfg(test)]
+    let reopen = fixture
+        .as_ref()
+        .map_or(reopen as fn(_) -> _, |fixture| fixture.0);
+    if let Some(direction) = history.request.take() {
+        let mut arrangement = task.arrangement();
+        let revision = arrangement.revision();
+        let back = direction == EditRequest::Undo;
+        history.step(&mut arrangement, back, |edits| {
+            wishes.carry_out(edits, usize::from(!back), reopen)
+        });
+        if arrangement.revision() != revision {
+            folders.relayout(None);
+        }
+    }
+}
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ArrangeWindows;
+
+/// The way from what the user does to where windows are.
+pub(super) fn arrange_windows(app: &mut App) {
+    app.init_resource::<LiveRow>()
+        .init_resource::<Press>()
+        .add_systems(
+            PreUpdate,
+            note_wishes
+                .run_if(|pointer: Res<ScenePointer>| pointer.pressed().is_some())
+                .in_set(ScenePointerSystems::Deliver),
+        )
+        .add_systems(
+            Update,
+            (
+                take_moves,
+                placement::follow_placeable_moves,
+                record_moves.before(crate::folders::record_arrangement_history),
+                resize_live_windows,
+                restore_window_arrangement
+                    .after(crate::arrangement_history::apply_edit_requests)
+                    .after(crate::folders::apply_folder_commands),
+                super::show_live_window_frames,
+                placement::layout_live_row,
+            )
+                .chain()
+                .in_set(ArrangeWindows)
+                .after(crate::manual_spacing::handle_selection_and_drag),
+        );
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Resource)]
+pub(super) struct ReopenFixture(fn(Client) -> Result<StartedWindow, Error>);
 
-    fn snapshot(titles: [&str; 2], first: WindowAnchor) -> WindowArrangementSnapshot {
-        WindowArrangementSnapshot {
-            windows: vec![
-                PlacedWindow {
-                    id: WindowId::for_tests(1),
-                    process_id: 1,
-                    size: UVec2::new(640, 480),
-                    title: titles[0].to_owned(),
-                    anchor: first,
-                },
-                PlacedWindow {
-                    id: WindowId::for_tests(2),
-                    process_id: 1,
-                    size: UVec2::new(640, 480),
-                    title: titles[1].to_owned(),
-                    anchor: WindowAnchor::Docked(0),
-                },
-            ],
-            screen: Some(Transform::IDENTITY),
-            gallery_size: ViewSettings::DEFAULT_DISCOVER_SIZE,
-            gallery: None,
-        }
-    }
-
-    #[test]
-    fn undo_a_first_resize_returns_to_where_discover_opened() {
-        use crate::arrangement_history::ArrangementHistory;
-        use crate::folders::ManualArrangement;
-        let mut windows = WindowArrangement::default();
-        let mut catalog = ManualArrangement::default();
-        let mut history = ArrangementHistory::default();
-        let mut layout = snapshot(["a", "b"], WindowAnchor::Pinned(Transform::IDENTITY));
-        windows.record(layout.clone());
-        history.record(&catalog, &mut windows);
-        let opened = Transform::from_xyz(3., 1., -6.);
-        layout.gallery = Some(Gallery {
-            placement: (Entity::PLACEHOLDER, 1),
-            pose: opened,
-        });
-        windows.record(layout.clone());
-        history.record(&catalog, &mut windows);
-        assert!(!history.can_undo());
-        layout.gallery.as_mut().unwrap().pose = Transform::from_xyz(4., 1., -6.);
-        layout.gallery_size.x += 300;
-        windows.record(layout);
-        history.record(&catalog, &mut windows);
-        assert!(history.undo(&mut catalog, &mut windows));
-        let restored = windows.restore.unwrap();
-        assert_eq!(restored.gallery.unwrap().pose, opened);
-        assert_eq!(restored.gallery_size, ViewSettings::DEFAULT_DISCOVER_SIZE);
-        assert!(!history.can_undo());
-    }
-
-    #[test]
-    fn a_retitled_window_has_not_moved() {
-        let pinned = WindowAnchor::Pinned(Transform::from_xyz(1.0, 2.0, 3.0));
-        assert_eq!(
-            snapshot(["a", "b"], pinned),
-            snapshot(["a (2 new)", "b"], pinned)
-        );
-        assert_ne!(
-            snapshot(["a", "b"], pinned),
-            snapshot(["a", "b"], WindowAnchor::Docked(1))
-        );
-    }
-
-    #[test]
-    fn undo_puts_windows_back_and_takes_what_came_back_as_it_is() {
-        use crate::arrangement_history::ArrangementHistory;
-        use crate::folders::ManualArrangement;
-
-        let pinned_at = |x| WindowAnchor::Pinned(Transform::from_xyz(x, 0.0, 0.0));
-        let mut catalog = ManualArrangement::default();
-        let mut windows = WindowArrangement::default();
-        let mut history = ArrangementHistory::default();
-        windows.record(snapshot(["a", "b"], pinned_at(0.0)));
-        history.record(&catalog, &mut windows);
-        // The user moves a window.
-        windows.record(snapshot(["a", "b"], pinned_at(5.0)));
-        history.record(&catalog, &mut windows);
-
-        assert!(history.undo(&mut catalog, &mut windows));
-        assert_eq!(
-            windows
-                .restore
-                .as_ref()
-                .map(|target| target.windows[0].anchor),
-            Some(pinned_at(0.0))
-        );
-        history.record(&catalog, &mut windows);
-        assert!(history.can_redo(), "waiting for the restore is no step");
-
-        // The restore runs; one window could not come back.
-        let mut restored = windows.restore.take().expect("asked for");
-        windows.adopt_window(restored.windows.pop().unwrap().id);
-        windows.record(restored);
-        history.record(&catalog, &mut windows);
-        assert!(history.can_redo(), "what came back is no new step");
-
-        assert!(history.redo(&mut catalog, &mut windows));
-        assert_eq!(
-            windows
-                .restore
-                .as_ref()
-                .map(|target| target.windows[0].anchor),
-            Some(pinned_at(5.0))
-        );
-    }
-}
-
+#[cfg(all(test, target_os = "linux"))]
+mod random_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod resize_tests;

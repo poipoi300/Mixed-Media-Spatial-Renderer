@@ -18,6 +18,7 @@ pub(super) fn cursor(edge: IVec2) -> SystemCursorIcon {
 
 #[derive(Message, Clone, Copy)]
 pub(crate) struct FrameResize {
+    pub(crate) before: (UVec2, Transform),
     pub(crate) root: Entity,
     pub(crate) edge: IVec2,
     pub(crate) size: UVec2,
@@ -27,6 +28,7 @@ pub(crate) struct FrameResize {
 pub(super) struct ResizeDrag {
     edge: IVec2,
     origin: Vec3,
+    pose: Transform,
     inverse: Mat3,
     size: UVec2,
     sent: Option<(UVec2, std::time::Duration)>,
@@ -96,6 +98,7 @@ pub(super) fn route_input(
     };
     if let Some(size) = size {
         requests.write(FrameResize {
+            before: (drag.size, drag.pose),
             root: *root,
             edge: drag.edge,
             size,
@@ -117,6 +120,7 @@ impl ResizeDrag {
         Self {
             edge,
             origin: point,
+            pose: *pose,
             inverse: Mat3::from_diagonal(pose.scale.recip() / frame.pixel_world_size)
                 * Mat3::from_quat(pose.rotation.inverse()),
             size: frame.pixels,
@@ -150,11 +154,14 @@ impl ResizeDrag {
 }
 
 impl FramedSurfaceGeometry {
+    pub(crate) fn opposite(&self, edge: IVec2) -> Vec3 {
+        (self.content_center() - self.content * edge.as_vec2() * 0.5).extend(0.)
+    }
+
     /// The origin follows the key below the content. Move it by the exact
     /// change in the opposite side's offset, including any client rounding.
     pub(crate) fn resized_pose(&self, next: &Self, edge: IVec2, mut pose: Transform) -> Transform {
-        let fixed = |g: &Self| g.content_center() - g.content * edge.as_vec2() * 0.5;
-        pose.translation = pose.transform_point((fixed(self) - fixed(next)).extend(0.0));
+        pose.translation = pose.transform_point(self.opposite(edge) - next.opposite(edge));
         pose
     }
 

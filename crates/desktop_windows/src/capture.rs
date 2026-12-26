@@ -46,9 +46,10 @@ pub struct CapturedFrame {
     /// Counts frames delivered by this capture, from 0. A gap means frames
     /// were replaced before they were taken.
     pub sequence: u64,
-    /// Final xdg configure that the client committed with this frame. Its
-    /// actual dimensions may differ when the client snaps to a grid.
-    pub configured_size: Option<[u32; 2]>,
+    /// The last final request of [`WindowCapture::request_resize`] that the
+    /// client had taken up when it drew this, 0 before the first. It may have
+    /// drawn another size. `None` where the system does not tell.
+    pub answers: Option<u64>,
 }
 
 /// Inclusive bounds in visible frame pixels. Equal endpoints lock one axis.
@@ -96,9 +97,13 @@ impl WindowCapture {
         self.mailbox.end(CaptureEnd::WindowClosed);
     }
 
-    pub fn deliver_for_tests(&self, width: u32, height: u32) {
-        self.mailbox
-            .deliver(width, height, vec![0; width as usize * height as usize * 4]);
+    pub fn deliver_for_tests(&self, width: u32, height: u32, answers: Option<u64>) {
+        self.mailbox.deliver_answer(
+            width,
+            height,
+            vec![0; width as usize * height as usize * 4],
+            answers,
+        );
     }
 }
 
@@ -116,19 +121,25 @@ impl WindowCapture {
             .filter(|limits| limits.min != limits.max)
     }
 
-    /// Ask the application to relayout. Send a final request with `dragging`
-    /// false on release. Returns the clamped request. Only a delivered
-    /// frame establishes the size the application actually drew.
-    pub fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<[u32; 2], Error> {
+    /// Ask the application to relayout. The final request of a resize has a
+    /// number, higher than any before it, which [`CapturedFrame::answers`]
+    /// gives back; one while the edge is still held has none. Returns the
+    /// clamped request. Only a delivered frame establishes the size the
+    /// application actually drew.
+    pub fn request_resize(
+        &self,
+        size: [u32; 2],
+        final_request: Option<u64>,
+    ) -> Result<[u32; 2], Error> {
         // A client can become fixed during a drag. It must still get the
         // final configure that takes it out of the resizing state.
         let limits = self
             .session
             .resize_limits()
-            .filter(|limits| !dragging || limits.min != limits.max)
+            .filter(|limits| final_request.is_some() || limits.min != limits.max)
             .ok_or(Error::UnsupportedFeature("resizing this window"))?;
         let requested = limits.clamp(size);
-        self.session.request_resize(requested, dragging)?;
+        self.session.request_resize(requested, final_request)?;
         Ok(requested)
     }
 
@@ -218,15 +229,15 @@ impl FrameMailbox {
     }
 
     pub(crate) fn deliver(&self, width: u32, height: u32, pixels: Vec<u8>) {
-        self.deliver_configured(width, height, pixels, None);
+        self.deliver_answer(width, height, pixels, None);
     }
 
-    pub(crate) fn deliver_configured(
+    pub(crate) fn deliver_answer(
         &self,
         width: u32,
         height: u32,
         pixels: Vec<u8>,
-        configured_size: Option<[u32; 2]>,
+        answers: Option<u64>,
     ) {
         let mut state = self.lock();
         let sequence = state.next_sequence;
@@ -237,7 +248,7 @@ impl FrameMailbox {
             height,
             pixels,
             sequence,
-            configured_size,
+            answers,
         });
         drop(state);
         if empty {
