@@ -49,7 +49,7 @@ use bevy::ui::ComputedNode;
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::discovery_panel::review::DOUBLE_CLICK_SECONDS;
 use spatial_viewer_ui::{
-    Action, ControlInput, PauseMenuState, RenderResolutionSettings, UiInputCapture,
+    Action, ControlInput, Input, PauseMenuState, RenderResolutionSettings, UiInputCapture,
     UiInputCaptureSystems, UiPointerInput, WorldRightClick,
 };
 
@@ -689,12 +689,15 @@ fn resolve_scene_pointer(
     let pointer = &mut *pointer;
     let travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
     // On a slow frame both clicks of a double-click can arrive at once.
-    let mut pressed = Vec::new();
-    let mut pressed_twice = false;
-    for event in buttons.read().filter(|event| event.state.is_pressed()) {
-        pressed_twice |= pressed.contains(&event.button);
-        pressed.push(event.button);
-    }
+    let selects_with = |button| {
+        let mut chords = input.bindings().chords(Action::Select);
+        chords.any(|chord| chord.input == Input::Mouse(button))
+    };
+    let pressed_twice = buttons
+        .read()
+        .filter(|event| event.state.is_pressed() && selects_with(event.button))
+        .count()
+        > 1;
     pointer.wheel.clear();
     pointer.wheel.extend(wheel.read().map(|wheel| wheel.y));
     let right_clicked = right_clicks.read().count() > 0;
@@ -760,12 +763,14 @@ fn resolve_scene_pointer(
     {
         press.held_for = now - press.began_at;
         press.stands_alone |= !pointer.wheel.is_empty();
-        if input.pressed(Action::Select) || ui_pointer.primary_pressed() {
-            press.travelled += travelled;
-            press.phase = PressPhase::Held;
+        // Also in the frame of its release, which on a slow frame can have
+        // all of a drag.
+        press.travelled += travelled;
+        press.phase = if input.pressed(Action::Select) || ui_pointer.primary_pressed() {
+            PressPhase::Held
         } else {
-            press.phase = PressPhase::Ended;
-        }
+            PressPhase::Ended
+        };
         let ended = press.phase == PressPhase::Ended;
         pointer.press = Some(press);
         if ended {

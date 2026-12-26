@@ -539,6 +539,14 @@ fn a_click_is_quick_and_motionless() {
         assert_eq!(pointer.clicked(), clicked, "{frames} frames, {pixels} px");
         assert!(!view.frame().clicked());
     }
+    // A slow frame gets the release with the motion before it.
+    let mut view = View::over(&[]);
+    view.place(Kind::LoadedPicture, NEAR);
+    view.button(Action::Select, true);
+    view.frame();
+    view.move_mouse(15.0);
+    view.button(Action::Select, false);
+    assert!(!view.frame().clicked());
     // Both within one frame, as on a slow one.
     let mut view = View::over(&[]);
     let picture = view.place(Kind::LoadedPicture, NEAR);
@@ -603,6 +611,25 @@ fn two_quick_clicks_on_one_thing_are_a_double_click() {
     }
     assert_eq!(view.frame().double_clicked(), None);
     assert_eq!(view.frame().double_clicked(), Some(&picture));
+
+    // Two of another button are not two of this one.
+    let (mut view, _) = over_picture();
+    for (button, state) in [
+        (MouseButton::Middle, ButtonState::Pressed),
+        (MouseButton::Middle, ButtonState::Released),
+        (MouseButton::Middle, ButtonState::Pressed),
+        (button, ButtonState::Pressed),
+    ] {
+        view.app.world_mut().write_message(MouseButtonInput {
+            button,
+            state,
+            window: Entity::PLACEHOLDER,
+        });
+    }
+    view.button(Action::Select, true);
+    view.frame();
+    view.button(Action::Select, false);
+    assert_eq!(view.frame().double_clicked(), None);
 
     // The first may select it, which puts the arrows over it.
     let (mut view, picture) = over_picture();
