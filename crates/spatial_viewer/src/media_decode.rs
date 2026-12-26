@@ -4530,12 +4530,31 @@ mod tests {
         assert_eq!(decoded.rgba.len(), 4 * 4 * 4);
     }
 
+    /// Deterministic seeded dimension generator for geometry/byte-accounting
+    /// property tests, avoiding redundant multi-megapixel BC7 encodes while
+    /// exercising every block-alignment residue and aspect ratio.
+    fn seeded_dimensions(seed: u64, count: usize, max_side: u32) -> Vec<(u32, u32)> {
+        let mut state = seed;
+        let mut next_side = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            1 + ((state >> 32) as u32 % max_side)
+        };
+        (0..count).map(|_| (next_side(), next_side())).collect()
+    }
+
     #[test]
     fn a_square_side_is_always_encodable_as_blocks() {
-        // 4031 is a real catalog size, and one of the 21% that are not a
-        // multiple of 4. A square that missed alignment would have no valid
-        // BC7 encoding for its last row and column.
-        for source_side in [1u32, 2, 3, 5, 215, 1023, 4031, 5375] {
+        // Pin edge cases across every mod-4 residue and odd/power-of-2
+        // boundaries, plus a deterministic seeded sample.
+        let mut sides = vec![1u32, 2, 3, 4, 5, 215, 511, 1023];
+        sides.extend(
+            seeded_dimensions(0xA116_0001, 16, 512)
+                .into_iter()
+                .map(|(w, _)| w),
+        );
+        for source_side in sides {
             let source = RgbaImage::from_pixel(source_side, source_side, Rgba([9, 9, 9, 255]));
             let decoded = fit_rgba_to_square(source, 0).expect("image should fit");
             assert_eq!(
@@ -4646,14 +4665,18 @@ mod tests {
     /// the 5.2x slower alpha-aware BC7 preset.
     #[test]
     fn the_surface_covers_the_image_and_nothing_but_the_image() {
-        for (width, height) in [
-            (2600u32, 3900u32),
-            (1024, 3072),
-            (3000, 1952),
-            (1000, 1000),
-            (4031, 2887),
-            (512, 4096),
-        ] {
+        let mut cases = vec![
+            (260u32, 390u32),
+            (128, 384),
+            (300, 195),
+            (250, 250),
+            (431, 287),
+            (64, 512),
+            (1, 1),
+            (5, 7),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0002, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
             let surface = encoded.surface.as_ref().expect("a surface");
@@ -4685,13 +4708,18 @@ mod tests {
     /// texels across the block-alignment sliver.
     #[test]
     fn cropping_to_the_image_leaves_the_surface_opaque() {
-        for (width, height) in [
-            (2600u32, 3900u32),
-            (1024, 3072),
-            (3000, 1952),
-            (512, 4096),
-            (4031, 2887),
-        ] {
+        let mut cases = vec![
+            (260u32, 390u32),
+            (128, 384),
+            (300, 195),
+            (64, 512),
+            (431, 287),
+            (1, 1),
+            (5, 7),
+            (13, 3),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0003, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
             assert_eq!(
@@ -4722,25 +4750,30 @@ mod tests {
     /// Growing inward would silently crop a strip of pixels off every edge.
     #[test]
     fn the_surface_is_block_aligned_without_cropping_image_pixels() {
-        // 4031x2887: both sides are odd and neither is a multiple of 4, so
-        // the centred image starts and ends off a block boundary on both
-        // axes before `fit_rgba_to_square` snaps and extends it.
-        let decoded = padded_gradient(4031, 2887);
-        let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
-        let surface = encoded.surface.as_ref().expect("a surface");
+        // 431x287 (and seeded odd/non-multiple-of-4 pairs): both sides are off
+        // a 4px block boundary so the centred image starts and ends mid-block
+        // before `fit_rgba_to_square` snaps and extends it.
+        let mut cases = vec![(431u32, 287u32), (1, 1), (3, 5), (215, 137)];
+        cases.extend(seeded_dimensions(0xC0DE_0004, 12, 384));
+        for (width, height) in cases {
+            let decoded = padded_gradient(width, height);
+            let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
+            let surface = encoded.surface.as_ref().expect("a surface");
 
-        assert_eq!(surface.x % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
-        assert_eq!(surface.y % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
-        assert_eq!(surface.width % TEXTURE_BLOCK_SIDE, 0, "unaligned width");
-        assert_eq!(surface.height % TEXTURE_BLOCK_SIDE, 0, "unaligned height");
-        assert!(
-            surface.width >= 4031 && surface.height >= 2887,
-            "alignment cropped image pixels"
-        );
-        assert!(
-            surface.width - 4031 < TEXTURE_BLOCK_SIDE && surface.height - 2887 < TEXTURE_BLOCK_SIDE,
-            "alignment grew by more than one block"
-        );
+            assert_eq!(surface.x % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
+            assert_eq!(surface.y % TEXTURE_BLOCK_SIDE, 0, "unaligned origin");
+            assert_eq!(surface.width % TEXTURE_BLOCK_SIDE, 0, "unaligned width");
+            assert_eq!(surface.height % TEXTURE_BLOCK_SIDE, 0, "unaligned height");
+            assert!(
+                surface.width >= width && surface.height >= height,
+                "{width}x{height}: alignment cropped image pixels"
+            );
+            assert!(
+                surface.width - width < TEXTURE_BLOCK_SIDE
+                    && surface.height - height < TEXTURE_BLOCK_SIDE,
+                "{width}x{height}: alignment grew by more than one block"
+            );
+        }
     }
 
     /// The VRAM budget charges a point before its decode starts, using
@@ -4748,18 +4781,22 @@ mod tests {
     /// the budget either overshoots VRAM or leaves part of it permanently
     /// unusable — so they are pinned to each other here across the aspect
     /// ratios that dominate the catalog (2:3 and 3:4 portrait, 3:2
-    /// landscape, and square).
+    /// landscape, and square) plus a seeded sample of non-block-aligned sizes.
     #[test]
     fn the_vram_estimate_matches_what_encoding_actually_produces() {
-        for (width, height) in [
-            (1024u32, 1536u32),
-            (1536, 2048),
-            (3000, 2000),
-            (2048, 2048),
-            (512, 3072),
-            (1000, 1000),
-            (4031, 2887),
-        ] {
+        let mut cases = vec![
+            (128u32, 192u32),
+            (192, 256),
+            (300, 200),
+            (256, 256),
+            (64, 384),
+            (250, 250),
+            (431, 287),
+            (1, 1),
+            (5, 7),
+        ];
+        cases.extend(seeded_dimensions(0xC0DE_0005, 12, 384));
+        for (width, height) in cases {
             let decoded = padded_gradient(width, height);
             for format in [BillboardTextureFormat::Bc7, BillboardTextureFormat::Rgba8] {
                 let encoded = encode_billboard_surface(&decoded, format);

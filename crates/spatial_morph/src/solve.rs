@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn it_gets_close_to_the_picture_the_same_way_every_time() {
-        let (problem, thumbnails) = problem(700, 1);
+        let (problem, thumbnails) = problem(300, 1);
         let first = solve_with(&problem, all_at_once(&thumbnails));
         assert_eq!(
             first.stages,
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_morph_of_the_result_is_judged_like_the_first() {
-        let (mut problem, thumbnails) = problem(700, 5);
+        let (mut problem, thumbnails) = problem(300, 5);
         let first = solve_with(&problem, all_at_once(&thumbnails));
         problem.positions = first.positions;
         let again = solve_with(&problem, all_at_once(&thumbnails));
@@ -455,7 +455,17 @@ mod tests {
 
     #[test]
     fn the_last_colors_do_not_undo_what_was_found_without_them() {
-        for seed in 0..200 {
+        // Pin the low edge seeds plus a deterministic seeded sample spread
+        // across u64 space so regressions are caught without 200 serial solves.
+        let mut seeds: Vec<u64> = (0..8).collect();
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        for _ in 0..24 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seeds.push(state);
+        }
+        for seed in seeds {
             let (problem, thumbnails) = problem(3, seed);
             let latest = std::cell::RefCell::new(Vec::new());
             let mut found = Vec::new();

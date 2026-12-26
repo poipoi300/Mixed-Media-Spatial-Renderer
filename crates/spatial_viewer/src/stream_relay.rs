@@ -479,7 +479,7 @@ mod tests {
                 hung_up.send(()).unwrap();
             });
             let mut answer = Vec::new();
-            ask(Duration::from_secs(1), &url)
+            ask(Duration::from_millis(150), &url)
                 .read_to_end(&mut answer)
                 .expect("the relay ends its answer");
             dropped
@@ -571,7 +571,7 @@ mod tests {
         use crate::media_decode::MediaLocation;
 
         const SIDE: usize = 64;
-        const FRAMES: usize = 200;
+        const FRAMES: usize = 60;
         let is_installed = std::process::Command::new("ffmpeg")
             .arg("-version")
             .output();

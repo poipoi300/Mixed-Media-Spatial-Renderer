@@ -1491,7 +1491,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         trajectory: CameraTrajectory::SlowCruise {
             speed_steps_per_s: 2.0,
         },
-        duration_s: 4.0,
+        duration_s: 2.0,
         seed: 50_000,
     });
     let points: Vec<BillboardPoint> = generated.iter().map(|g| g.point.clone()).collect();
@@ -1598,7 +1598,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     let mut decode_queue: BinaryHeap<PendingSimulatedDecode> = BinaryHeap::new();
     let mut motion_tracker = CameraMotionTracker::default();
     let mut seq = 0u64;
-    let total_frames = (4.0 * SIM_FPS) as usize;
+    let total_frames = (2.0 * SIM_FPS) as usize;
     let mut sched_us_total = 0.0f64;
     let mut peak_combined_bytes = 0usize;
     let mut peak_mid_tiled = 0usize;

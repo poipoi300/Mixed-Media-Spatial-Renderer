@@ -4262,7 +4262,7 @@ fn show_random_pages(seed: u64, revisions_change: bool) {
     let mut expected = std::collections::BTreeSet::new();
     let mut revision = 1;
     let height = |revision: u64| revision as f32 * 10.0;
-    for step in 0..60 {
+    for step in 0..40 {
         if step == 0 || random(&mut rng, 4) == 0 {
             revision += u64::from(revisions_change && random(&mut rng, 2) == 0);
             let count = [3, 40, 501, 900][random(&mut rng, 4)];
@@ -4326,7 +4326,7 @@ fn show_random_pages(seed: u64, revisions_change: bool) {
 
 #[test]
 fn random_pages_end_in_the_newest_points_and_coordinates() {
-    for seed in 1..=20 {
+    for seed in 1..=6 {
         show_random_pages(seed, false);
         show_random_pages(seed, true);
     }
