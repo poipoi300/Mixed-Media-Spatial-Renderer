@@ -189,7 +189,7 @@ impl Planes {
     pub fn color(&mut self, range: &str, space: &str) -> bool {
         match range {
             "pc" | "jpeg" | "full" => self.full = 1,
-            "tv" | "mpeg" | "limited" => self.full = 0,
+            // FFmpeg always expands yuvj formats as full range, even when tagged tv.
             _ => {}
         }
         (self.kr, self.kb) = match space {
@@ -556,6 +556,15 @@ mod tests {
             assert!(poster_filter(chroma).contains(&input_chroma(chroma)));
         }
         assert_eq!(origin(UVec2::new(321, 181), 90.), Some([128, 0]));
+    }
+
+    #[test]
+    fn video_jpeg_formats_override_a_limited_range_tag() {
+        for fmt in ["yuvj420p", "yuvj422p", "yuvj444p"] {
+            let native = Native::new(fmt, "left", "tv", "unknown", None).unwrap();
+            assert_eq!(native.planes.full, 1);
+            assert!(native.output.contains("out_range=pc"));
+        }
     }
 
     #[test]
