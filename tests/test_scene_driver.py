@@ -16,6 +16,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from scene_driver import sandbox, wayland  # noqa: E402
 
+try:
+    import numpy as np
+    from scene_driver import checks, fixtures, pixels
+except ImportError:  # `scripts/drive.py` fetches NumPy and Pillow itself
+    np = None
+
+needs_numpy = unittest.skipIf(np is None, "needs NumPy and Pillow")
 needs_linux = unittest.skipUnless(sys.platform == "linux", "the private desk is Linux only")
 
 
@@ -166,6 +173,108 @@ class _Answering:
 
     def close(self) -> None:
         self.socket.close()
+
+
+@needs_numpy
+class CheckTests(unittest.TestCase):
+    """Each check accepts a good picture and refuses the fault it is for."""
+
+    CORNERS = [(60.3, 40.2), (412.6, 61.9), (405.1, 330.4), (71.8, 309.7)]
+    SIZE = (480, 360)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.original = np.asarray(fixtures.picture("harbour", 1, (1200, 900)))
+        cls.other = np.asarray(fixtures.picture("lantern", 1, (1200, 900)))
+
+    def shown(self, original: pixels.Pixels) -> pixels.Pixels:
+        """A perfect viewer's screen with the picture at `CORNERS`."""
+        width, height = self.SIZE
+        full = (0, 0, width, height)
+        screen = np.full((height, width, 3), 0.1, np.float32)
+        kept = pixels.inside(self.CORNERS, full)
+        screen[kept] = pixels.ideal(original, self.CORNERS, full)[kept]
+        return pixels.to_srgb(screen)
+
+    def test_the_right_sharp_picture_passes(self) -> None:
+        finding = checks.matches_original(self.shown(self.original), self.original, self.CORNERS)
+        self.assertTrue(finding.holds, finding.says)
+
+    def test_another_picture_does_not(self) -> None:
+        finding = checks.matches_original(self.shown(self.other), self.original, self.CORNERS)
+        self.assertFalse(finding.holds, finding.says)
+
+    def test_the_right_picture_in_other_colours_does_not(self) -> None:
+        finding = checks.matches_original(self.shown(self.original[..., ::-1]), self.original, self.CORNERS)
+        self.assertFalse(finding.holds, finding.says)
+
+    def test_a_blurred_picture_does_not(self) -> None:
+        small = pixels.to_srgb(pixels.resize(pixels.to_linear(self.original), 160, 120))
+        blurred = pixels.to_srgb(pixels.resize(pixels.to_linear(small), 1200, 900))
+        finding = checks.matches_original(self.shown(blurred), self.original, self.CORNERS)
+        self.assertFalse(finding.holds, finding.says)
+
+    def test_a_picture_that_skips_pixels_does_not(self) -> None:
+        # Drawn from the full picture without shrinking it: aliasing.
+        width, height = self.SIZE
+        back = pixels.homography(self.CORNERS, [(0, 0), (1200, 0), (1200, 900), (0, 900)])
+        x, y = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+        mapped = np.tensordot(back, np.stack([x, y, np.ones_like(x)]), axes=1)
+        column = np.clip(mapped[0] / mapped[2], 0, 1199).astype(int)
+        row = np.clip(mapped[1] / mapped[2], 0, 899).astype(int)
+        finding = checks.matches_original(self.original[row, column], self.original, self.CORNERS)
+        self.assertFalse(finding.holds, finding.says)
+
+    def test_faint_text_is_not_readable(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+
+        corners = [(10, 10), (190, 10), (190, 50), (10, 50)]
+        for colour, holds in (((235, 235, 230), True), ((62, 66, 74), False)):
+            image = Image.new("RGB", (200, 60), (30, 32, 38))
+            ImageDraw.Draw(image).text((100, 30), "Discover", colour, ImageFont.load_default(18), anchor="mm")
+            finding = checks.readable(np.asarray(image), corners)
+            self.assertEqual(finding.holds, holds, finding.says)
+
+    def test_what_the_window_cuts_off_is_not_whole(self) -> None:
+        self.assertTrue(checks.whole(self.CORNERS, self.SIZE).holds)
+        finding = checks.whole(self.CORNERS, (400, 360))
+        self.assertFalse(finding.holds)
+        self.assertIn("past the right", finding.says)
+        self.assertFalse(checks.whole(self.CORNERS, self.SIZE, margin=50).holds)
+
+    def test_a_change_is_found_where_it_is_and_only_where_it_counts(self) -> None:
+        before = self.shown(self.original)
+        after = before.copy()
+        after[100:120, 200:230] ^= 0x40
+        finding = checks.unchanged(before, after)
+        self.assertFalse(finding.holds)
+        self.assertEqual(finding.region, (200, 100, 230, 120))
+        patch = [(200, 100), (230, 100), (230, 120), (200, 120)]
+        self.assertTrue(checks.unchanged(before, after, ignoring=[patch]).holds)
+        self.assertTrue(checks.unchanged(before, before + 1).holds, "a step of one is not seen")
+        self.assertTrue(checks.changed(before, after, patch).holds)
+        self.assertFalse(checks.changed(before, after).holds, "a patch is no playing video")
+        self.assertFalse(checks.changed(before, after, self.CORNERS, [patch]).holds, "nor is what is ignored")
+
+    def test_a_blink_is_flicker_and_movement_is_not(self) -> None:
+        still = self.shown(self.original)
+        blink = still.copy()
+        blink[50:90, 100:200] = 0
+        self.assertFalse(checks.steady([still, still, blink, still]).holds)
+        self.assertTrue(checks.steady([still, still, blink, blink]).holds, "a change that stays")
+        self.assertTrue(checks.steady([still] * 4).holds)
+        self.assertFalse(checks.steady([still, blink]).holds, "two frames cannot show a blink")
+        dark = np.zeros((40, 200, 3), np.uint8)
+        steps = []
+        for step in range(5):
+            frame = dark.copy()
+            frame[:, step * 20 : step * 20 + 60] = 200
+            steps.append(frame)
+        self.assertTrue(checks.steady(steps).holds, "a moving bar")
+
+    def test_fixtures_are_the_same_every_time(self) -> None:
+        again = np.asarray(fixtures.picture("harbour", 1, (1200, 900)))
+        self.assertTrue(np.array_equal(self.original, again))
 
 
 if __name__ == "__main__":
