@@ -88,7 +88,11 @@ enum Ffmpeg {
     TooOld,
 }
 
-static FFMPEG: std::sync::OnceLock<Ffmpeg> = std::sync::OnceLock::new();
+static FFMPEG: std::sync::Mutex<Option<Ffmpeg>> = std::sync::Mutex::new(None);
+
+pub fn forget_ffmpeg() {
+    *FFMPEG.lock().unwrap() = None;
+}
 
 fn legacy_ffmpeg(version: &str) -> Ffmpeg {
     // Distributions may prefix the release with n or append a package
@@ -98,39 +102,37 @@ fn legacy_ffmpeg(version: &str) -> Ffmpeg {
         let minor = tail.split(|c: char| !c.is_ascii_digit()).next()?;
         Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
     });
-    if release.is_some_and(|v| v < (4, 4)) {
-        Ffmpeg::TooOld
-    } else {
-        Ffmpeg::Vsync
+    match release {
+        Some(v) if v < (4, 4) => Ffmpeg::TooOld,
+        Some(v) if v < (5, 1) => Ffmpeg::Vsync,
+        _ => Ffmpeg::Current,
     }
 }
 
-/// Probe while reading file metadata, off the viewer thread. With older
-/// ffmpeg the option parser fails before printing the release number.
+/// Cache only successful answers. A failed launch or timeout is transient,
+/// and a new installation may appear while the viewer is running.
 pub(crate) fn passthrough_args() -> [&'static str; 2] {
-    let installed = FFMPEG.get_or_init(|| {
+    let cached = *FFMPEG.lock().unwrap();
+    let installed = cached.or_else(|| {
+        let mut command = Command::new("ffmpeg");
+        command.arg("-version");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let probe = |args: &[&str]| {
-            let mut command = Command::new("ffmpeg");
-            command.args(args).arg("-version");
-            crate::ffmpeg_pipe::run_command_bounded(command, 512, deadline).ok()
-        };
-        if probe(&["-fps_mode", "passthrough"]).is_some_and(|o| o.status.success()) {
-            Ffmpeg::Current
-        } else {
-            probe(&[]).map_or(Ffmpeg::Vsync, |o| {
-                legacy_ffmpeg(&String::from_utf8_lossy(&o.stdout))
-            })
+        let output = crate::ffmpeg_pipe::run_command_bounded(command, 512, deadline).ok()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return None;
         }
+        let version = legacy_ffmpeg(&String::from_utf8_lossy(&output.stdout));
+        *FFMPEG.lock().unwrap() = Some(version);
+        Some(version)
     });
     match installed {
-        Ffmpeg::Current => ["-fps_mode", "passthrough"],
-        _ => ["-vsync", "0"],
+        Some(Ffmpeg::Vsync | Ffmpeg::TooOld) => ["-vsync", "0"],
+        _ => ["-fps_mode", "passthrough"],
     }
 }
 
 pub fn outdated_ffmpeg() -> bool {
-    FFMPEG.get() == Some(&Ffmpeg::TooOld)
+    *FFMPEG.lock().unwrap() == Some(Ffmpeg::TooOld)
 }
 
 pub fn rgba_bytes(size: UVec2) -> Option<usize> {
@@ -471,10 +473,20 @@ mod tests {
                 Ffmpeg::TooOld
             );
         }
-        for version in ["4.4", "n4.4.4-arch", "5.0", "git-2025"] {
+        for version in ["4.4", "n4.4.4-arch", "5.0"] {
             assert_eq!(
                 legacy_ffmpeg(&format!("ffmpeg version {version} Copyright")),
                 Ffmpeg::Vsync
+            );
+        }
+    }
+
+    #[test]
+    fn video_requires_a_known_old_version_to_use_vsync() {
+        for version in ["", "git-2025", "5.1", "n9.1"] {
+            assert_eq!(
+                legacy_ffmpeg(&format!("ffmpeg version {version} Copyright")),
+                Ffmpeg::Current
             );
         }
     }

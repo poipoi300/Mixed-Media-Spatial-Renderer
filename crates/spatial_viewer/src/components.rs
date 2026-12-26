@@ -451,6 +451,7 @@ pub(crate) struct Components {
     pressed: Option<usize>,
     /// FFmpeg is there now, so videos can be read again.
     videos_to_retry: bool,
+    ffmpeg_revision: Option<Written>,
 }
 
 impl Components {
@@ -465,7 +466,7 @@ impl Components {
         let saved = file.as_deref().map_or(Ok(None), |file| {
             read_state_file::<Declined>(file, "component answers")
         });
-        Self {
+        let mut components = Self {
             states: std::array::from_fn(|index| {
                 let place = machine.place(&COMPONENTS[index]);
                 State {
@@ -490,7 +491,10 @@ impl Components {
             video_was_stopped: false,
             pressed: None,
             videos_to_retry: false,
-        }
+            ffmpeg_revision: None,
+        };
+        components.ffmpeg_revision = components.states[FFMPEG].place.as_deref().ok().map(written);
+        components
     }
 
     /// Whether FFmpeg is missing for a video the user wants to play. They are
@@ -514,9 +518,13 @@ impl Components {
         let mut place = self.machine.place(component);
         let state = &mut self.states[index];
         let has_programs = place.is_ok();
-        self.videos_to_retry |= index == FFMPEG && has_programs && !state.has_programs;
         state.has_programs = has_programs;
         let found = place.as_deref().ok().map(written);
+        if index == FFMPEG && found != self.ffmpeg_revision {
+            crate::video_frame::forget_ffmpeg();
+            self.videos_to_retry |= has_programs;
+            self.ffmpeg_revision = found.clone();
+        }
         if found.is_some() && found == state.leftover {
             place = Err(self.machine.way(component));
         } else {
