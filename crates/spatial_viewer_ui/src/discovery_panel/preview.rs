@@ -13,7 +13,7 @@ use super::state::{
     DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, Panel, PreviewTextureBank,
 };
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
-use crate::focus::FocusRegion;
+use crate::focus::{FocusRegion, SafeAnswer};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     ui_color, Chassis, EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, LabelInk,
@@ -349,7 +349,11 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                         padding: UiRect::ZERO,
                         ..key_node()
                     },
-                    (PreviewCloseButton, HoverTip::new("Close preview (Esc)")),
+                    (
+                        PreviewCloseButton,
+                        SafeAnswer,
+                        HoverTip::new("Close preview (Esc)"),
+                    ),
                     Text::new("\u{00d7}"),
                 );
             });

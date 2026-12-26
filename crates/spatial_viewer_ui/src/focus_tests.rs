@@ -1292,6 +1292,30 @@ fn a_dialog_that_names_no_safe_answer_takes_no_blind_enter() {
 }
 
 #[test]
+fn every_dialog_names_its_safe_answer() {
+    let mut app = layout_app(SIZE);
+    let world = app.world_mut();
+    let dialogs: Vec<Entity> = world
+        .query::<(Entity, &FocusRegion)>()
+        .iter(world)
+        .filter(|(_, region)| region.is_dialog())
+        .map(|(entity, _)| entity)
+        .collect();
+    assert!(dialogs.len() >= 4, "the menu's dialogs");
+    let safe: Vec<Entity> = world
+        .query_filtered::<Entity, With<SafeAnswer>>()
+        .iter(world)
+        .collect();
+    for dialog in dialogs {
+        let count = safe
+            .iter()
+            .filter(|answer| inside(world, **answer, dialog))
+            .count();
+        assert_eq!(count, 1, "{}", label(world, dialog));
+    }
+}
+
+#[test]
 fn enter_on_a_control_scrolled_away_only_brings_it_back() {
     let mut app = bare_menu();
     let mut keys = Vec::new();
