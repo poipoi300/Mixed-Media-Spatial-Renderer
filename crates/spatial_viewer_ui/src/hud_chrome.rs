@@ -18,8 +18,8 @@ use crate::kit::{switch, KeySize, SwitchSize};
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
-    ControlPanelState, FolderControls, NavigationSettings, PauseMenuState, PerformanceMetrics,
-    SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    ControlPanelState, FolderControls, NavigationSettings, PauseMenuState, PauseScreen,
+    PerformanceMetrics, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -495,7 +495,9 @@ fn name_icon_buttons(
             ViewerUiButton::ToggleFolderPill => ("Folders", Some(Action::ToggleFolders)),
             ViewerUiButton::ToggleSearchPill => ("Search", Some(Action::ToggleSearch)),
             ViewerUiButton::PauseMenu => ("Menu", Some(Action::PauseMenu)),
-            ViewerUiButton::OpenCatalogSources => ("Sources", Some(Action::ToggleSources)),
+            ViewerUiButton::PausePage(PauseScreen::CatalogOptions) => {
+                ("Sources", Some(Action::ToggleSources))
+            }
             ViewerUiButton::Discover(crate::discovery_panel::Action::Open) => {
                 ("Discover images", Some(Action::ToggleDiscover))
             }
@@ -1266,7 +1268,6 @@ mod tests {
                             | ViewerUiPanel::ControlDropdownOption(_)
                             | ViewerUiPanel::MenuCombobox
                             | ViewerUiPanel::PauseOverlay
-                            | ViewerUiPanel::StartOverlay
                     ) {
                         allowed = true;
                         break;

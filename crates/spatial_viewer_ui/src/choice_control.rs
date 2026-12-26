@@ -1147,7 +1147,7 @@ pub enum ComboOwner {
     DiscoverDestination,
     /// The Target workspace's overflow sampler picker on Discover.
     DiscoverSampler,
-    /// The Settings > Display > Font picker.
+    /// The General > Display > Font picker.
     SettingsFont,
     /// The controls sheet's camera mode picker.
     CameraMode,
@@ -1174,10 +1174,10 @@ impl ComboOwner {
             Self::SourceType | Self::SourceField(_) => {
                 pause_menu.catalog_options_open() || pause_menu.discovering()
             }
-            Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
+            Self::PluginField(_) => pause_menu.shows(PauseScreen::Plugins),
             Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
-            Self::SettingsFont => pause_menu.paused && pause_menu.screen == PauseScreen::Settings,
-            Self::CameraMode => pause_menu.paused && pause_menu.screen == PauseScreen::Controls,
+            Self::SettingsFont => pause_menu.shows(PauseScreen::Settings),
+            Self::CameraMode => pause_menu.shows(PauseScreen::Controls),
         }
     }
 }
@@ -3227,18 +3227,18 @@ fn discovery_combo_owners_follow_active_screen() {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
         assert!(!ComboOwner::PluginField(0).on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!pause.paused && !owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
     }
     for owner in [ComboOwner::DiscoverDestination, ComboOwner::DiscoverSampler] {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(!owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!owner.on_screen(&pause));
     }
     assert!(ComboOwner::DiscoverDestination.opened_by(&ViewerUiButton::DiscoverDestinationOpen));

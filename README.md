@@ -116,8 +116,8 @@ python3 scripts/launch_viewer.py host --no-build
 
 ### Open a catalog
 
-1. On first launch the sources screen opens automatically. To return to it,
-   expand **Catalog** and choose **Sources**.
+1. On first launch the Sources page opens automatically. To return to it,
+   open the menu, or expand **Catalog**, and choose **Sources**.
 2. Choose **Add folder** for local media. For a quick offline test, select
    [`docs/screenshots`](docs/screenshots) to load the two images above.
    For a plugin source, pick a **Source type**, fill in its fields and
@@ -138,7 +138,7 @@ plugin fields, `Shift+Enter` inserts a line break and `Enter` commits the edit.
 FFmpeg and [media-index](#embedding-layouts) are optional. When a video or the
 Embeddings layout first needs one that is missing, the viewer asks whether to
 install it and shows the exact command. Nothing runs until you press
-**Install**. **Not now** is remembered. **Menu → Settings → Components** lists
+**Install**. **Not now** is remembered. **Menu → Components** lists
 both at any time and looks for them again. Once media-index is installed, a
 button there lets the Embeddings plugin start it.
 
@@ -166,7 +166,7 @@ time, media length or hierarchy.
 On Linux, the viewer can [install media-index](#optional-components) and set up
 the plugin. To do it yourself on Unix, install
 [media-index](https://github.com/poipoi300/media-index) and open
-**Pause → Plugins → Embeddings → Settings**. Enter `media-index`
+**Menu → Plugins → Embeddings → Settings**. Enter `media-index`
 in **Daemon command** to let the plugin start it. For an existing daemon,
 set **Socket path** or pass `--media-index-socket PATH` to the launcher.
 **Automatic indexing** defaults to **When idle**.
@@ -216,7 +216,7 @@ reuse the cached images. If DuckDuckGo asks for verification, complete
 it in the temporary Chrome or Edge window. The demo uses a fresh profile.
 
 To import a web page, choose **Catalog → Sources → Web URL → Web page**.
-If **Web URL** is missing, enable **URL Catalog** in **Pause → Plugins**.
+If **Web URL** is missing, enable **URL Catalog** in **Menu → Plugins**.
 Enter a page address in **URL**, press `Enter` or choose **Add source**,
 then **Load these sources**. Each source keeps its own options.
 
@@ -224,7 +224,7 @@ then **Load these sources**. Each source keeps its own options.
 [Zen](https://zen-browser.app/) until you change it. Choose **Signed out
 (no cookies)** to fetch a page anonymously, or select a browser to use
 its signed-in session. Set the default browser and the paths to yt-dlp
-and gallery-dl under **Pause → Plugins → URL Catalog → Settings**.
+and gallery-dl under **Menu → Plugins → URL Catalog → Settings**.
 
 - **Search depth** sets how many levels of same-site links to follow.
   Set it to 0 to read just the page itself.
@@ -249,7 +249,7 @@ Each preview uses the hover clip when available, otherwise the thumbnail.
 Media with a short side under 360 pixels goes under **· low resolution**.
 
 Right-click a web item to **Copy source address**, **Open source page** or
-**Download** a copy. **Pause → Settings → Downloads** lets you choose your
+**Download** a copy. **Menu → General → Downloads** lets you choose your
 Downloads folder, the catalog cache or a custom folder. Downloading a
 streamed video saves the full video at the catalog's quality and subsequent
 playback uses the copy.
@@ -262,10 +262,10 @@ and folds earlier pages into folders. Right-click empty space and choose
 
 Choose **Catalog → Discover images…** or right-click empty space and choose
 **Discover images…**. If the command is missing, open a catalog with a
-crawler enabled, such as **URL Catalog** in **Pause → Plugins**.
+crawler enabled, such as **URL Catalog** in **Menu → Plugins**.
 Use the drag bar to move the default **3D in-world** gallery. To pause
 the scene while you review, switch to **2D overlay** in
-**Pause → Settings → Behavior**.
+**Menu → General → Behavior**.
 
 1. In **Pools & Search**, enter a public URL in the **Add pool** form.
    Use `{query}` for search terms and `*` for page numbers, as in
@@ -298,7 +298,7 @@ search and review without a target.
 
 ## Controls
 
-Press `F1` or open **Pause → Controls** to search the bindings, see conflicts
+Press `F1` or open **Menu → Controls** to search the bindings, see conflicts
 and rebind actions. Each rebindable action has two slots that accept keys,
 mouse buttons, modifier combinations and double-taps. Held actions can also
 work as toggles. Changes are saved immediately.
@@ -336,7 +336,7 @@ the horizon, except in *Free look*, which keeps the view turned as it is.
 | `Delete` | Remove selected folders and live windows from the scene |
 | `K` / `J` / `L` | Play or pause / seek back 5 seconds / seek forward 5 seconds on the hovered video or selected videos |
 | Right `Ctrl` | Take keyboard focus back from a live window |
-| `Esc` | Leave a text field, clear the selection, open the pause menu or step back through menus |
+| `Esc` | Leave a text field, clear the selection, open or close the menu |
 | `Ctrl+F` | Open or close Search, with the cursor in its box |
 | `Ctrl+I` / `Ctrl+O` | Open or close Discover / the catalog's sources |
 | `Ctrl+B` / `Ctrl+G` | Open or close Billboards / Folders |
@@ -357,6 +357,10 @@ undo or redo.
 
 ### Panels
 
+- **Menu** (`Esc`) lists its pages at the side. **Scene** has Sources,
+  Discover, Windows and Scenery. **Setup** has General (graphics, font, sound,
+  downloads), Animations, Experimental, Components, Controls and Plugins. It
+  opens on the page you used last.
 - **Catalog** contains **Sources**, **Discover images…** when available,
   layout controls and stats. Use the depth slider to hide nearby items and
   see inside dense clusters.
@@ -396,11 +400,11 @@ The viewer saves arrangements and the camera's position, direction and base
 speed per view. **Catalog → Reset layout** restores the initial arrangement
 and camera with all folders closed. **Undo** brings back your arrangement.
 To stop restoring the camera, turn off
-**Remember camera position per catalog** in **Pause → Settings → Session**.
+**Remember camera position per catalog** in **Menu → General → Session**.
 
 ### Live windows
 
-Open **Pause → Windows** and choose **Pin ahead** to place a window in the
+Open **Menu → Windows** and choose **Pin ahead** to place a window in the
 scene or **Add to screen** to dock it. Drag the bar below a window to move it.
 Where input is supported, click inside to give the app the keyboard and tap
 right `Ctrl` to take it back. Removing a window leaves the application running.
@@ -415,9 +419,9 @@ on macOS and X11. See [platform support and setup](docs/live_windows.md#platform
 Hover over a video to reveal its controls. Drag the timeline to seek, click
 the speaker to mute, or hover over it to adjust the volume. The viewer
 remembers playback positions by default. To start videos from the beginning,
-turn off **Remember playback position** under **Pause → Settings → Session**.
+turn off **Remember playback position** under **Menu → General → Session**.
 
-**Pause → Animations** lets you disable transitions together or individually
+**Menu → Animations** lets you disable transitions together or individually
 and adjust their duration. Values above 1× slow them down. The switches cover
 hover growth, rearranging, folders opening and closing, camera flights and
 the video control strip following the visible part of a video.
@@ -438,14 +442,14 @@ The initial limit is half the available GPU budget when reported by Vulkan,
 or 6 GiB otherwise. Moving the slider saves your choice. Pass
 `--texture-budget-mib` to override it for one run.
 
-**Pause → Settings → Graphics** shows the active GPU and lighting mode.
+**Menu → General → Graphics** shows the active GPU and lighting mode.
 Adjust **Render scale**, **Raster shadow maps** and **Solari ray-traced
 lighting** here. Solari lights terrain in billboard mode and works with
 shadow maps off. Integrated GPUs use raster lighting.
 
 The default build includes Solari and [NVIDIA DLSS](DLSS.md). Both start
 off. On a supported RTX GPU with Vulkan, configure DLSS in
-**Pause → Experimental**. Enable **Whole-view HDR** to use DLSS with
+**Menu → Experimental**. Enable **Whole-view HDR** to use DLSS with
 billboards or to use Ray Reconstruction.
 
 The experimental **Gaussian splats** renderer requires GPU support for
@@ -453,12 +457,12 @@ The experimental **Gaussian splats** renderer requires GPU support for
 `cargo run --locked --release -p spatial_splat_encode -- --catalog PATH`
 to write a `.splat` file beside each local image. The encoder skips files
 that are already current. To try one image first, replace `--catalog PATH`
-with `--image FILE`. Switch renderers in **Pause → Experimental** or pass
+with `--image FILE`. Switch renderers in **Menu → Experimental** or pass
 `--renderer splats`.
 
 ### Scenery
 
-In **Pause → Scenery**, pick **Sunset** and try **Horizon** for a low view
+In **Menu → Scenery**, pick **Sunset** and try **Horizon** for a low view
 across the water. Right-click a picture to toss it, set it alight, douse it
 or send out a ripple. **Restore** puts pictures back in their original
 layout and clears the flames. **Return** takes the camera back.
@@ -469,7 +473,7 @@ gravity, Solari and Ray Reconstruction.
 
 ### Image Morph
 
-Enable **Image Morph** in **Pause → Plugins**. Choose an image or local video with
+Enable **Image Morph** in **Menu → Plugins**. Choose an image or local video with
 **Choose file…**, **Use selected**, or **Use as morph target** in an item's
 right-click menu. Pick **Whole image** or **Fill screen**, then press **Morph**.
 
@@ -567,7 +571,7 @@ and authentication settings.
 
 ## Plugins
 
-Manage plugins under **Pause → Plugins**. For the [bundled plugins](plugins),
+Manage plugins under **Menu → Plugins**. For the [bundled plugins](plugins),
 the launcher builds native binaries and uses the WebAssembly modules checked
 into the repository.
 

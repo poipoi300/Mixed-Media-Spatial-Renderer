@@ -23,11 +23,11 @@ use crate::Step;
 /// How big a key is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeySize {
-    /// A key on a page's own line, such as Back.
+    /// A key on a page's own line, such as Refresh.
     Page,
     /// A key in the catalog panel, beside its other controls.
     Control,
-    /// A key in a HUD drawer or a plugin's panel.
+    /// A key in a HUD drawer, a plugin's panel or the menu's page list.
     Drawer,
     /// A key inside a row, beside a value or a name.
     Row,

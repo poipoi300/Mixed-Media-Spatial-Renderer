@@ -55,6 +55,8 @@ mod view;
 
 use crate::choice_control::{ComboRowLabel, ComboRowViewport, ComboSource};
 pub(crate) use view::spawn_control_panel_pill;
+#[cfg(test)]
+pub(crate) use view::spawn_sources_key;
 use view::FitToOptions;
 pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 

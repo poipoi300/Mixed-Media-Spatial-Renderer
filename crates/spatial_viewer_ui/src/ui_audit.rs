@@ -88,7 +88,7 @@ fn disallowed_method_allows(source: &str) -> usize {
 }
 
 /// Raw `TextFont { ... }` struct literals that bypass [`HudFonts`] and ignore
-/// theme typography and the user's Settings > Display > Font selection.
+/// theme typography and the user's General > Display > Font selection.
 fn raw_text_fonts(source: &str) -> usize {
     source.matches("TextFont {").count()
 }
@@ -172,7 +172,6 @@ const RULES: &[Rule] = &[
         menus_only: true,
         allowed: &[
             ("spatial_viewer_ui/src/control_panel/view.rs", 2),
-            ("spatial_viewer_ui/src/controls_sheet.rs", 1),
             // The render-to-image 3D Target viewport: aims directly by pointer position.
             ("spatial_viewer_ui/src/discovery_panel/target.rs", 1),
             ("spatial_viewer_ui/src/lib.rs", 1),
@@ -189,7 +188,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "a raw `TextFont` struct literal",
-        instead: "use `MenuText`, `HudKeyLabel`, `HudInk`, `EngravedLabel`, or `HudFonts::text_font` so text follows the active theme and Settings > Display > Font",
+        instead: "use `MenuText`, `HudKeyLabel`, `HudInk`, `EngravedLabel`, or `HudFonts::text_font` so text follows the active theme and General > Display > Font",
         count: raw_text_fonts,
         menus_only: true,
         allowed: &[],

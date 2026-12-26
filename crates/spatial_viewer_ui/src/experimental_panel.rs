@@ -5,15 +5,14 @@
 //! Both features default to off so the viewer keeps the standard BC7 billboard
 //! renderer with zero extra VRAM or GPU passes until opted into.
 
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 
 use crate::hud_style::{HudKey, LabelInk, TextRole};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_labeled_slider, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, ActiveMenuSlider, KeyRow,
-    MenuInk, MenuText, PANEL_GAP,
+    key_node, spawn_key, spawn_key_row, spawn_labeled_slider, spawn_menu_body, spawn_menu_text,
+    spawn_toggle_row, spawn_tray, ActiveMenuSlider, KeyRow, MenuInk, MenuScrollBody, MenuText,
 };
+use crate::pause_window::spawn_page;
 use crate::{
     dragged_sliders, set_button_color, set_disabled_switch, set_field, set_text_if_neq,
     ButtonInteractionQuery, MenuSliderQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
@@ -21,7 +20,6 @@ use crate::{
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
-const WHEEL_LINE_PIXELS: f32 = 28.0;
 
 /// Text on the Experimental screen that dims while Gaussian splats are off.
 #[derive(Component, Clone, Copy)]
@@ -30,14 +28,6 @@ pub struct DimmedWhileSplatsOff;
 /// Text on the Experimental screen that dims while DLSS 5 Neural Rendering is off.
 #[derive(Component, Clone, Copy)]
 pub struct DimmedWhileDlss5Off;
-
-/// Marker on the scrollable body container of the Experimental screen.
-#[derive(Component, Clone, Copy)]
-pub struct ExperimentalScrollList;
-
-/// Marker on the inner content column of the Experimental screen.
-#[derive(Component, Clone, Copy)]
-pub struct ExperimentalScrollContent;
 
 pub const DEFAULT_SPLAT_BUDGET_MIB: u32 = 6144;
 pub const DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 8.0;
@@ -955,114 +945,84 @@ pub(crate) fn spawn_developer_tray(body: &mut ChildSpawnerCommands) {
     });
 }
 
-pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
-    let panel = menu_chassis(ViewerUiPanel::PauseExperimental, 500.0);
-    overlay.spawn(panel).with_children(|screen| {
-        spawn_menu_head(screen, "Experimental", &[]);
-        screen.spawn((
-            Text::new("Opt-in rendering features. Defaults stay on standard billboards."),
-            MenuText::body(MenuInk::MUTED),
-        ));
+pub(crate) fn spawn_experimental_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Experimental, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::Experimental),
+            |body| {
+                body.spawn((
+                    Text::new("Opt-in rendering features. Defaults stay on standard billboards."),
+                    MenuText::body(MenuInk::MUTED),
+                ));
+                spawn_tray(body, Some("Gaussian splats")).with_children(|tray| {
+                    spawn_toggle_row(
+                        tray,
+                        ViewerUiButton::ToggleGaussianSplats,
+                        ViewerUiText::ExperimentalSplatsMark,
+                        "Use Gaussian splat renderer (.splat sidecars)",
+                        (),
+                    );
+                    spawn_menu_text(
+                        tray,
+                        ViewerUiText::ExperimentalSplatStatus,
+                        MenuInk::SECONDARY,
+                    );
+                    spawn_key_row(
+                        tray,
+                        &[
+                            (
+                                ViewerUiButton::SetSplatQuality(SplatQualityMode::Performance),
+                                SplatQualityMode::Performance.display_label(),
+                            ),
+                            (
+                                ViewerUiButton::SetSplatQuality(SplatQualityMode::Quality),
+                                SplatQualityMode::Quality.display_label(),
+                            ),
+                            (
+                                ViewerUiButton::SetSplatQuality(SplatQualityMode::Ultra),
+                                SplatQualityMode::Ultra.display_label(),
+                            ),
+                        ],
+                        KeyRow::Segmented,
+                    );
+                    spawn_slider_pair(
+                        tray,
+                        [
+                            (ExperimentalSlider::SplatDetail, "Detail"),
+                            (ExperimentalSlider::SplatFill, "Hole fill"),
+                        ],
+                        DimmedWhileSplatsOff,
+                    );
+                    spawn_toggle_row(
+                        tray,
+                        ViewerUiButton::ToggleSplatJitter,
+                        ViewerUiText::ExperimentalSplatJitterMark,
+                        "Sub-pixel camera jitter",
+                        DimmedWhileSplatsOff,
+                    );
+                });
 
-        screen
-            .spawn((
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    min_height: Val::Px(0.0),
-                    flex_direction: FlexDirection::Column,
-                    overflow: Overflow::scroll_y(),
-                    ..default()
-                },
-                ScrollPosition::default(),
-                ExperimentalScrollList,
-            ))
-            .with_children(|scroll| {
-                scroll
-                    .spawn((
-                        Node {
-                            width: Val::Percent(100.0),
-                            flex_shrink: 0.0,
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(PANEL_GAP),
-                            ..default()
-                        },
-                        ExperimentalScrollContent,
-                    ))
-                    .with_children(|body| {
-                        spawn_tray(body, Some("Gaussian splats")).with_children(|tray| {
-                            spawn_toggle_row(
-                                tray,
-                                ViewerUiButton::ToggleGaussianSplats,
-                                ViewerUiText::ExperimentalSplatsMark,
-                                "Use Gaussian splat renderer (.splat sidecars)",
-                                (),
-                            );
-                            spawn_menu_text(
-                                tray,
-                                ViewerUiText::ExperimentalSplatStatus,
-                                MenuInk::SECONDARY,
-                            );
-                            spawn_key_row(
-                                tray,
-                                &[
-                                    (
-                                        ViewerUiButton::SetSplatQuality(
-                                            SplatQualityMode::Performance,
-                                        ),
-                                        SplatQualityMode::Performance.display_label(),
-                                    ),
-                                    (
-                                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Quality),
-                                        SplatQualityMode::Quality.display_label(),
-                                    ),
-                                    (
-                                        ViewerUiButton::SetSplatQuality(SplatQualityMode::Ultra),
-                                        SplatQualityMode::Ultra.display_label(),
-                                    ),
-                                ],
-                                KeyRow::Segmented,
-                            );
-                            spawn_slider_pair(
-                                tray,
-                                [
-                                    (ExperimentalSlider::SplatDetail, "Detail"),
-                                    (ExperimentalSlider::SplatFill, "Hole fill"),
-                                ],
-                                DimmedWhileSplatsOff,
-                            );
-                            spawn_toggle_row(
-                                tray,
-                                ViewerUiButton::ToggleSplatJitter,
-                                ViewerUiText::ExperimentalSplatJitterMark,
-                                "Sub-pixel camera jitter",
-                                DimmedWhileSplatsOff,
-                            );
-                        });
+                spawn_dlss_tray(body);
+                spawn_dlss5_tray(body);
 
-                        spawn_dlss_tray(body);
-                        spawn_dlss5_tray(body);
-
-                        spawn_tray(body, Some("HDR & tonemapping")).with_children(|tray| {
-                            spawn_toggle_row(
-                                tray,
-                                ViewerUiButton::ToggleExperimentalHdr,
-                                ViewerUiText::ExperimentalHdrMark,
-                                "Whole-view HDR target (Rgba16Float)",
-                                (),
-                            );
-                            spawn_dynamic_button(
-                                tray,
-                                ViewerUiButton::CycleExperimentalTonemapping,
-                                ViewerUiText::ExperimentalTonemappingLabel,
-                            );
-                        });
-                        spawn_developer_tray(body);
-                    });
-            });
-
-        spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
+                spawn_tray(body, Some("HDR & tonemapping")).with_children(|tray| {
+                    spawn_toggle_row(
+                        tray,
+                        ViewerUiButton::ToggleExperimentalHdr,
+                        ViewerUiText::ExperimentalHdrMark,
+                        "Whole-view HDR target (Rgba16Float)",
+                        (),
+                    );
+                    spawn_dynamic_button(
+                        tray,
+                        ViewerUiButton::CycleExperimentalTonemapping,
+                        ViewerUiText::ExperimentalTonemappingLabel,
+                    );
+                });
+                spawn_developer_tray(body);
+            },
+        );
     });
 }
 
@@ -1186,7 +1146,7 @@ pub fn update_experimental_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Experimental);
+        .is_none_or(|menu| menu.shows(PauseScreen::Experimental));
     if !open {
         *was_open = false;
         return;
@@ -1233,48 +1193,6 @@ pub fn update_experimental_text(
             }
             _ => {}
         }
-    }
-}
-
-pub type ExperimentalScrollListQuery<'w, 's> = Query<
-    'w,
-    's,
-    (&'static ComputedNode, &'static mut ScrollPosition),
-    (
-        With<ExperimentalScrollList>,
-        Without<ExperimentalScrollContent>,
-    ),
->;
-
-/// Scrolls the Experimental screen body with the mouse wheel when a short
-/// viewport requires scrolling, and resets to the top when closed.
-pub fn scroll_experimental_screen(
-    mut wheel: MessageReader<MouseWheel>,
-    pause_menu: Res<PauseMenuState>,
-    mut lists: ExperimentalScrollListQuery,
-    contents: Query<&ComputedNode, With<ExperimentalScrollContent>>,
-) {
-    let pixels: f32 = wheel
-        .read()
-        .map(|event| match event.unit {
-            MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
-            MouseScrollUnit::Pixel => event.y,
-        })
-        .sum();
-    let (Ok((viewport, mut scroll)), Ok(content)) = (lists.single_mut(), contents.single()) else {
-        return;
-    };
-    if !pause_menu.paused || pause_menu.screen != PauseScreen::Experimental {
-        if scroll.y != 0.0 {
-            scroll.y = 0.0;
-        }
-        return;
-    }
-    let scale = viewport.inverse_scale_factor();
-    let max_scroll = ((content.size().y - viewport.size().y) * scale).max(0.0);
-    let next_y = (scroll.y - pixels).clamp(0.0, max_scroll);
-    if scroll.y != next_y {
-        scroll.y = next_y;
     }
 }
 

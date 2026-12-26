@@ -36,8 +36,8 @@ use spatial_api::{
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, BillboardControls, BillboardStats, CameraMode, ControlPanelState,
-    NavigationSettings, NavigationTargets, PauseMenuState, PendingSubmit, StartMenuState,
-    ViewSettings, ViewerNotices,
+    NavigationSettings, NavigationTargets, PauseMenuState, PauseScreen, PendingSubmit,
+    StartMenuState, ViewSettings, ViewerNotices,
 };
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
@@ -1023,7 +1023,7 @@ pub(crate) fn restore_last_catalog(
     }
     restored.startup_loaded = true;
     if restored.sources.is_empty() {
-        pause_menu.open_catalog_options_screen();
+        pause_menu.open_page(PauseScreen::CatalogOptions);
         if start_menu.rootless {
             restored.automatic_load_requested = true;
             start_menu.request_load();
@@ -1057,7 +1057,7 @@ pub(crate) fn handle_start_menu_requests(
     mut restored: ResMut<RestoredCatalog>,
 ) {
     if start_menu.take_use_current_request() {
-        pause_menu.back();
+        pause_menu.resume();
     }
 
     if start_menu.take_stop_load_request() && start_menu.loading {

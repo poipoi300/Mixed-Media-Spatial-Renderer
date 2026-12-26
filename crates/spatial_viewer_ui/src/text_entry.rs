@@ -44,7 +44,7 @@ pub enum TextEntryTarget {
     /// The controls sheet's filter. The text applies as it is typed; Enter
     /// ends the edit.
     ControlsFilter,
-    /// A text field of the source form on the catalog options screen. The
+    /// A text field of the source form on the Sources page. The
     /// text applies as it is typed; Enter hands it over and ends the edit.
     SourceField,
     /// A text setting in a plugin's settings form. Enter hands the text

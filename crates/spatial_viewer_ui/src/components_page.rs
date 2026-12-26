@@ -11,9 +11,10 @@ use bevy::text::LineBreak;
 
 use crate::hud_style::{Chassis, HudAccent, HudKey, TextRole};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_text, spawn_tray, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, KeyRow, MenuInk,
+    MenuScrollBody, MenuText, SMALL_KEY_HEIGHT,
 };
+use crate::pause_window::spawn_page;
 use crate::{
     display_if, set_button_color, set_disabled_switch, set_field, set_text_if_neq, ButtonFace,
     PauseMenuState, PauseScreen, UiPanelQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
@@ -108,10 +109,9 @@ impl ComponentsPage {
     }
 }
 
-/// A key of the Components screen, or the one in Settings that opens it.
+/// A key of the Components page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentsKey {
-    Open,
     CheckAgain,
     Row(usize, ComponentAction),
 }
@@ -160,25 +160,12 @@ fn part(part: ComponentsPart) -> ViewerUiPanel {
     ViewerUiPanel::Components(part)
 }
 
-pub(crate) fn spawn_components_tray(settings: &mut ChildSpawnerCommands) {
-    spawn_tray(settings, Some("Components")).with_children(|tray| {
-        spawn_key_row(
-            tray,
-            &[(
-                ViewerUiButton::Components(ComponentsKey::Open),
-                "Show components",
-            )],
-            KeyRow::Raised,
-        );
-    });
-}
-
-pub(crate) fn spawn_components_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseComponents, 640.0))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Components", &[]);
-            spawn_menu_body(screen, PauseScreen::Components, |body| {
+pub(crate) fn spawn_components_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Components, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::Components),
+            |body| {
                 spawn_menu_text(body, readout(ComponentsReadout::Intro), MenuInk::SECONDARY);
                 body.spawn(Node {
                     flex_direction: FlexDirection::Column,
@@ -190,19 +177,17 @@ pub(crate) fn spawn_components_screen(overlay: &mut ChildSpawnerCommands) {
                         spawn_component_row(rows, row);
                     }
                 });
-            });
-            spawn_key_row(
-                screen,
-                &[
-                    (ViewerUiButton::PauseBack, "Back"),
-                    (
-                        ViewerUiButton::Components(ComponentsKey::CheckAgain),
-                        "Check again",
-                    ),
-                ],
-                KeyRow::Raised,
-            );
-        });
+            },
+        );
+        spawn_key_row(
+            page,
+            &[(
+                ViewerUiButton::Components(ComponentsKey::CheckAgain),
+                "Check again",
+            )],
+            KeyRow::Raised,
+        );
+    });
 }
 
 /// One component: its name and status, what it is for, the command an
@@ -325,7 +310,7 @@ struct Standing {
 #[allow(clippy::type_complexity)]
 fn handle_components_keys(
     time: Res<Time<Real>>,
-    mut menu: ResMut<PauseMenuState>,
+    menu: Res<PauseMenuState>,
     mut page: ResMut<ComponentsPage>,
     mut keys: Query<
         (
@@ -339,16 +324,14 @@ fn handle_components_keys(
     >,
     mut standing: Local<EntityHashMap<Standing>>,
 ) {
-    let is_open = menu.paused && menu.screen == PauseScreen::Components;
+    let is_open = menu.shows(PauseScreen::Components);
     for (entity, button, interaction, place, face) in &mut keys {
         let ViewerUiButton::Components(key) = *button else {
             continue;
         };
         let is_press = interaction.is_changed() && *interaction == Interaction::Pressed;
         let ComponentsKey::Row(row, action) = key else {
-            if is_press && key == ComponentsKey::Open {
-                menu.open_components(false);
-            } else if is_press {
+            if is_press {
                 page.requests.push(ComponentsRequest::CheckAgain);
             }
             set_button_color(face, false, &interaction);
@@ -397,7 +380,6 @@ type ComponentTexts<'w, 's> = Query<
 
 /// Draws the page. A text with nothing to say takes no room.
 fn draw_components_page(
-    menu: Res<PauseMenuState>,
     page: Res<ComponentsPage>,
     added: Query<(), Added<ViewerUiPanel>>,
     mut texts: ComponentTexts,
@@ -405,7 +387,7 @@ fn draw_components_page(
     mut panels: UiPanelQuery,
     mut keys: Query<(&mut Node, &ViewerUiButton), Without<ViewerUiPanel>>,
 ) {
-    if !menu.is_changed() && !page.is_changed() && added.is_empty() {
+    if !page.is_changed() && added.is_empty() {
         return;
     }
     let row = |index: usize| page.rows.get(index);
@@ -447,7 +429,6 @@ fn draw_components_page(
     }
     for (mut node, panel) in &mut panels {
         let shown = match *panel {
-            ViewerUiPanel::PauseComponents => menu.paused && menu.screen == PauseScreen::Components,
             ViewerUiPanel::Components(ComponentsPart::Row(index)) => row(index).is_some(),
             ViewerUiPanel::Components(ComponentsPart::Command(index)) => {
                 row(index).is_some_and(|row| !row.command.is_empty())
@@ -498,12 +479,12 @@ mod tests {
         app.world_mut()
             .commands()
             .spawn(Node::default())
-            .with_children(spawn_components_screen);
+            .with_children(spawn_components_page);
         app.world_mut().flush();
         app.world_mut().resource_mut::<ComponentsPage>().rows = vec![row(actions)];
         app.world_mut()
             .resource_mut::<PauseMenuState>()
-            .open_components(true);
+            .open_page(PauseScreen::Components);
         frame(&mut app, 0.0);
         wait(&mut app, seconds);
         app
@@ -625,19 +606,5 @@ mod tests {
             wait(&mut app, 2.0);
             assert_eq!(click(&mut app, INSTALL), installs);
         }
-    }
-
-    #[test]
-    fn leaving_goes_back_to_where_the_screen_was_opened_from() {
-        let mut menu = PauseMenuState::default();
-        menu.open_components(true);
-        assert!(menu.paused);
-        menu.escape_pressed();
-        assert!(!menu.paused);
-
-        menu.escape_pressed();
-        menu.open_components(false);
-        menu.escape_pressed();
-        assert!(menu.paused && menu.screen == PauseScreen::Settings);
     }
 }

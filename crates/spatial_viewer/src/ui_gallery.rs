@@ -121,8 +121,7 @@ impl Shot {
 
 impl GalleryPage {
     /// Exhaustive page list generated directly from [`PauseScreen::ALL`] and
-    /// [`DiscoveryWorkspace::ALL`], with `PauseScreen::Discover` expanded into
-    /// each workspace tab plus the preview lightbox.
+    /// [`DiscoveryWorkspace::ALL`], plus the preview lightbox.
     ///
     /// Adding a variant to `PauseScreen` or `DiscoveryWorkspace` automatically
     /// fails to compile in the exhaustive matches below and includes the new
@@ -135,17 +134,14 @@ impl GalleryPage {
             Self::BillboardMatches,
             Self::KeyboardFocus,
         ];
-        for &screen in PauseScreen::ALL {
-            match screen {
-                PauseScreen::Discover => {
-                    for &ws in DiscoveryWorkspace::ALL {
-                        pages.push(Self::DiscoverWorkspace(ws));
-                    }
-                    pages.push(Self::DiscoverPreview);
-                }
-                other => pages.push(Self::Pause(other)),
-            }
-        }
+        pages.extend(PauseScreen::ALL.iter().copied().map(Self::Pause));
+        pages.extend(
+            DiscoveryWorkspace::ALL
+                .iter()
+                .copied()
+                .map(Self::DiscoverWorkspace),
+        );
+        pages.push(Self::DiscoverPreview);
         pages
     }
 
@@ -168,13 +164,11 @@ impl GalleryPage {
             Self::HudLive => "Live HUD & Controls",
             Self::Billboards => "Billboards",
             Self::BillboardMatches => "Billboards · Match highlighting",
-            Self::Pause(PauseScreen::Main) => "Pause · Main",
-            Self::Pause(PauseScreen::Settings) => "Pause · Settings",
-            Self::Pause(PauseScreen::CatalogOptions) => "Pause · Catalog Sources",
-            Self::Pause(PauseScreen::Discover) => "Discover",
+            Self::Pause(PauseScreen::Settings) => "Pause · General",
+            Self::Pause(PauseScreen::CatalogOptions) => "Pause · Sources",
             Self::Pause(PauseScreen::Controls) => "Pause · Controls",
             Self::Pause(PauseScreen::Animations) => "Pause · Animations",
-            Self::Pause(PauseScreen::Windows) => "Pause · Live Windows",
+            Self::Pause(PauseScreen::Windows) => "Pause · Windows",
             Self::Pause(PauseScreen::Plugins) => "Pause · Plugins",
             Self::Pause(PauseScreen::Experimental) => "Pause · Experimental",
             Self::Pause(PauseScreen::Scenery) => "Pause · Scenery",
@@ -184,7 +178,7 @@ impl GalleryPage {
             Self::DiscoverWorkspace(DiscoveryWorkspace::Review) => "Discover · Review Grid",
             Self::DiscoverPreview => "Discover · Preview Lightbox",
             Self::CatalogPanel => "Catalog Panel & Search",
-            Self::KeyboardFocus => "Pause · Settings from the keyboard",
+            Self::KeyboardFocus => "Pause · General from the keyboard",
             Self::PluginPlan => "Pause · Plugin Install",
         }
     }
@@ -209,10 +203,8 @@ impl GalleryPage {
 /// Adding a new variant forces registering it in [`GalleryPage::all`].
 const fn pause_screen_id(screen: PauseScreen) -> &'static str {
     match screen {
-        PauseScreen::Main => "pause-main",
-        PauseScreen::Settings => "settings",
-        PauseScreen::CatalogOptions => "catalog-options",
-        PauseScreen::Discover => "discover",
+        PauseScreen::Settings => "general",
+        PauseScreen::CatalogOptions => "sources",
         PauseScreen::Controls => "controls",
         PauseScreen::Animations => "animations",
         PauseScreen::Windows => "windows",
@@ -474,19 +466,13 @@ fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) 
             pause.resume();
         }
         GalleryPage::Pause(screen) => {
-            pause.close_discovery();
-            pause.paused = true;
-            pause.screen = screen;
+            pause.open_page(screen);
         }
         GalleryPage::KeyboardFocus => {
-            pause.close_discovery();
-            pause.paused = true;
-            pause.screen = PauseScreen::Settings;
+            pause.open_page(PauseScreen::Settings);
         }
         GalleryPage::PluginPlan => {
-            pause.close_discovery();
-            pause.paused = true;
-            pause.screen = PauseScreen::Plugins;
+            pause.open_page(PauseScreen::Plugins);
         }
         GalleryPage::DiscoverWorkspace(ws) => {
             pause.open_discovery();
@@ -1180,21 +1166,18 @@ mod tests {
         }
 
         for &screen in PauseScreen::ALL {
-            if screen == PauseScreen::Discover {
-                for &ws in DiscoveryWorkspace::ALL {
-                    assert!(
-                        pages.contains(&GalleryPage::DiscoverWorkspace(ws)),
-                        "missing DiscoveryWorkspace::{ws:?} in GalleryPage::all()"
-                    );
-                }
-                assert!(pages.contains(&GalleryPage::DiscoverPreview));
-            } else {
-                assert!(
-                    pages.contains(&GalleryPage::Pause(screen)),
-                    "missing PauseScreen::{screen:?} in GalleryPage::all()"
-                );
-            }
+            assert!(
+                pages.contains(&GalleryPage::Pause(screen)),
+                "missing PauseScreen::{screen:?} in GalleryPage::all()"
+            );
         }
+        for &ws in DiscoveryWorkspace::ALL {
+            assert!(
+                pages.contains(&GalleryPage::DiscoverWorkspace(ws)),
+                "missing DiscoveryWorkspace::{ws:?} in GalleryPage::all()"
+            );
+        }
+        assert!(pages.contains(&GalleryPage::DiscoverPreview));
     }
 
     #[test]

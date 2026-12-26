@@ -44,9 +44,7 @@ fn apply(
     let state = available(scene, blocked);
     match command {
         Action::Settings => {
-            menu.close_discovery();
-            menu.paused = true;
-            menu.screen = PauseScreen::Scenery;
+            menu.open_page(PauseScreen::Scenery);
         }
         Action::Horizon if state.enabled => {
             return Some(SceneryRequest::View(SceneryView::Horizon))

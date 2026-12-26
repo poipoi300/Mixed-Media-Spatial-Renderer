@@ -1032,7 +1032,7 @@ impl Action {
             Self::FitAll => "Fit everything to the screen",
             Self::NextScoreMatch => "Fly to the next scored match",
             Self::PrevScoreMatch => "Fly to the previous scored match",
-            Self::ClearSelection => "Clear the selection, before the pause menu",
+            Self::ClearSelection => "Clear the selection, before the menu",
             Self::Undo => "Undo the last arrangement change",
             Self::Redo => "Redo",
             Self::TextSelectAll => "Select all text",
@@ -1101,7 +1101,7 @@ impl Action {
             Self::DiscoverPreviewToggleSelect => "Toggle selection in Discover preview",
             Self::DiscoverPreviewOpenExternal => "Open preview image in default app",
             Self::DiscoverPreviewSaveSelected => "Save selected images from preview",
-            Self::PauseMenu => "Pause menu; steps back through menus",
+            Self::PauseMenu => "Open or close the menu",
             Self::ShowControls => "Show these controls",
             Self::ToggleSearch => "Open or close Search, ready to type",
             Self::ToggleDiscover => "Open or close Discover",
@@ -1460,7 +1460,7 @@ impl BindingRefusal {
             Self::NotRebindable => "That control cannot be rebound.",
             Self::KeysOnly => "That control takes a key, not a mouse button.",
             Self::LastRequiredBinding => {
-                "The pause menu keeps at least one binding: it is the way out of every menu."
+                "The menu keeps at least one binding: it is the way out of every menu."
             }
         }
     }

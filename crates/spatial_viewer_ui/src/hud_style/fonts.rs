@@ -12,7 +12,7 @@
 //!    emoji) falls back cleanly to system fonts instead of rendering a missing-
 //!    glyph box.
 //! 3. Users can choose any bundled or installed system font live from
-//!    Settings > Display > Font via [`FontSettings`].
+//!    General > Display > Font via [`FontSettings`].
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -87,7 +87,7 @@ pub enum TextRole {
     Display,
 }
 
-/// User-selected UI font setting (Settings > Display > Font).
+/// User-selected UI font setting (General > Display > Font).
 ///
 /// `None` uses the active theme's native UTF-8 default (`Inter` +
 /// `Noto Sans Mono`, with `Doto` for numeric readouts). `Some(family)` selects
@@ -112,7 +112,7 @@ impl FontSettings {
         self.family.as_deref().unwrap_or("")
     }
 
-    /// Human-readable label shown on the Settings > Display > Font control.
+    /// Human-readable label shown on the General > Display > Font control.
     pub fn display_label(&self, theme: &Theme) -> String {
         match self.family.as_deref().map(str::trim) {
             None | Some("") => format!("Default ({})", theme.typography.sans_family),
@@ -252,7 +252,7 @@ impl HudFonts {
         }
     }
 
-    /// Label shown on the Settings > Display > Font control, surfacing
+    /// Label shown on the General > Display > Font control, surfacing
     /// `(unavailable)` when a saved system font is missing on this machine.
     pub fn display_label(&self, settings: &FontSettings, theme: &Theme) -> String {
         if let (Some(saved), Some(missing)) = (
@@ -266,7 +266,7 @@ impl HudFonts {
         settings.display_label(theme)
     }
 
-    /// Available system font family names discovered for Settings > Display > Font.
+    /// Available system font family names discovered for General > Display > Font.
     pub fn system_choices(&self) -> &[String] {
         &self.system_choices
     }
@@ -309,7 +309,7 @@ impl HudFonts {
         options
     }
 
-    /// Combobox model for Settings > Display > Font.
+    /// Combobox model for General > Display > Font.
     pub fn font_choices(&self, settings: &FontSettings, theme: &Theme) -> ComboChoices {
         let selected = match settings.family.as_deref().map(str::trim) {
             None | Some("") => String::new(),
@@ -779,7 +779,7 @@ fn cached_available_system_fonts() -> &'static [String] {
 /// arbitrary UTF-8 glyphs (symbols, arrows, CJK, Cyrillic, Arabic, emoji)
 /// resolve through `cosmic-text`'s platform fallback chain when absent from
 /// the active UI face, and populate [`HudFonts`] with the available system
-/// font choices for Settings > Display > Font.
+/// font choices for General > Display > Font.
 ///
 /// Called from [`HudStylePlugin::finish`](super::HudStylePlugin) so it runs
 /// after `TextPlugin` regardless of plugin registration order. No-op for the
