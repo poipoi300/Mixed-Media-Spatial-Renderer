@@ -1687,6 +1687,36 @@ fn an_escape_right_after_one_that_ends_a_recording_pauses() {
 }
 
 #[test]
+fn a_letter_is_read_with_what_was_held_when_it_was_pressed() {
+    let target = TextEntryTarget::SourceField;
+    let (mut app, _) = page_with_box(target);
+    tap(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::KeyX, ButtonState::Released, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Pressed, false);
+    app.update();
+    let text = |app: &App| {
+        let entry = app.world().resource::<TextEntry>();
+        entry.text(target).map(str::to_owned)
+    };
+    assert_eq!(text(&app).as_deref(), Some("abx"));
+    // Ctrl is still down, and lets go in the frame of the next letter.
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::KeyX, ButtonState::Released, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Released, false);
+    app.update();
+    assert_eq!(text(&app).as_deref(), Some("abx"), "Ctrl+X");
+
+    let mut app = scene();
+    send(&mut app, KeyCode::KeyZ, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Pressed, false);
+    for _ in 0..2 {
+        app.update();
+        assert!(!app.world().resource::<Read>().0.contains(&Action::Undo));
+    }
+}
+
+#[test]
 fn a_dialog_the_pointer_opened_shows_what_enter_presses() {
     for keeps_arrows in [false, true] {
         let mut app = bare_menu();

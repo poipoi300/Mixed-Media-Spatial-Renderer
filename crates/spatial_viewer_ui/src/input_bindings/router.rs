@@ -98,6 +98,8 @@ pub struct KeyRouter {
     waiting: VecDeque<KeyboardInput>,
     /// What this frame types, with every modifier.
     typed: Vec<KeyboardInput>,
+    /// The modifiers held before the first of `typed`.
+    typed_from: TextModifierState,
     /// Who has this frame's presses.
     frame_owner: Option<KeyOwner>,
     /// Pressed in this frame.
@@ -121,9 +123,10 @@ impl KeyRouter {
         matches!(self.owners.get(&key), None | Some(KeyOwner::Shortcut(_)))
     }
 
-    /// The events for the text being typed, with every modifier's.
-    pub(crate) fn typed(&self) -> &[KeyboardInput] {
-        &self.typed
+    /// The events for the text being typed, with every modifier's, and the
+    /// modifiers held before them.
+    pub(crate) fn typed(&self) -> (&[KeyboardInput], &TextModifierState) {
+        (&self.typed, &self.typed_from)
     }
 }
 
@@ -188,6 +191,7 @@ impl KeyQueue<'_, '_> {
         if is_focus_lost {
             *router = KeyRouter::default();
         }
+        router.typed_from.clone_from(&router.modifiers);
     }
 
     /// The next press nobody has yet, or the repeat of one the menus have.
@@ -205,7 +209,12 @@ impl KeyQueue<'_, '_> {
             let owner = self.router.owners.get(&key).copied();
             let is_pressed = event.state.is_pressed();
             let event = event.clone();
-            if self.router.modifiers.observe_key_event(&event) {
+            if TextModifierState::default().observe_key_event(&event) {
+                // Actions are read with the modifiers of the frame's end.
+                if matches!(self.router.frame_owner, Some(KeyOwner::Shortcut(_))) {
+                    return None;
+                }
+                self.router.modifiers.observe_key_event(&event);
                 self.router.typed.push(event);
                 self.take(is_pressed, modifiers_owner);
                 continue;

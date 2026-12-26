@@ -930,7 +930,8 @@ pub struct TextShortcutInput<'w, 's> {
 impl TextShortcutInput<'_, '_> {
     /// Clears tracked modifiers on focus loss and takes this frame's
     /// [`KeyboardInput`] events: those the [`KeyRouter`] gave to text, with
-    /// every modifier's, or all of them where no menu shares the keyboard.
+    /// every modifier's and those held before, or all of them where no menu
+    /// shares the keyboard.
     pub(crate) fn drain_events(&mut self) -> Vec<KeyboardInput> {
         if let Some(messages) = self.focus_lost.as_deref() {
             if self.focus_lost_cursor.read(messages).count() > 0 {
@@ -940,7 +941,9 @@ impl TextShortcutInput<'_, '_> {
         match self.router.as_deref() {
             Some(router) => {
                 self.keyboard.clear();
-                router.typed().to_vec()
+                let (typed, held) = router.typed();
+                self.modifiers.clone_from(held);
+                typed.to_vec()
             }
             None => self.keyboard.read().cloned().collect(),
         }
@@ -973,7 +976,9 @@ impl TextShortcutInput<'_, '_> {
             buffer,
             event,
             &mut self.modifiers,
-            self.keys.as_deref(),
+            // The router's events say what was held when each was pressed;
+            // this is what is held at the frame's end.
+            self.keys.as_deref().filter(|_| self.router.is_none()),
             bindings,
             self.input_state.as_deref(),
             self.clipboard.as_deref_mut(),
