@@ -2529,7 +2529,11 @@ pub(super) mod tests {
                 let mut row = vec![0u8; row_bytes];
                 for x in 0..w as usize {
                     let px = if x < half {
-                        let v = if (x + parity) % 2 == 0 { 255 } else { 0 };
+                        let v = if (x + parity).is_multiple_of(2) {
+                            255
+                        } else {
+                            0
+                        };
                         [v, v, v, 255]
                     } else {
                         [0, 0, 255, 0]

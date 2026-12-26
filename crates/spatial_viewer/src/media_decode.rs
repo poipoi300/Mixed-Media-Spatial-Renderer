@@ -4469,7 +4469,7 @@ mod tests {
         let cutout = rgb.map(|[r, _, _]| [r, 0, 255 - r, r]);
         let filtered = resize_rgba_linear(cutout.as_flattened(), 5, 1, 2, 1);
         assert!(filtered[3] > filtered[7] && filtered[3] < 255);
-        for pixel in filtered.chunks_exact(4).filter(|p| p[3] > 0) {
+        for pixel in filtered.as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
             assert_eq!(pixel[..3], [255, 0, 0]);
         }
     }
