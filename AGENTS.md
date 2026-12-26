@@ -39,6 +39,9 @@
   in that same process. Keep the latest result or a bounded log.
 <!-- /cargo-recast -->
 
+Changes reach `main` through a pull request with green CI, never by a direct
+push. See [Contributing](README.md#contributing).
+
 Before handoff, run `python3 scripts/check.py`: CI's Rust checks plus Windows
 clippy (name checks to run only those). In a fresh worktree it can take over ten
 minutes and 20 GB of memory, so run it in the background under a memory cap. If

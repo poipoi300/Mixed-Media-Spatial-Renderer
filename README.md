@@ -601,6 +601,16 @@ For live Rust development, see [the Recast workflow](AGENTS.md#live-rust-develop
 Only the viewer binary reloads live. Linked crates, the host and plugins
 need separate rebuilds.
 
+## Contributing
+
+Changes reach `main` through pull requests. [CI](.github/workflows/ci.yml) runs
+on GitHub's own machines and only tests what a change can affect, usually in a
+few minutes. Merge once it is green. A review is welcome, but nobody has to
+wait for one.
+
+`python3 scripts/check.py` runs the same Rust checks locally, plus Windows
+lints from Linux.
+
 ## License
 
 [MIT](LICENSE)
