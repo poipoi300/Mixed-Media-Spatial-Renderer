@@ -6,7 +6,9 @@
 //! 1. Nobody, while a fullscreen modal is open or the pointer is elsewhere.
 //! 2. Whoever got the press still held, wherever the pointer went since, up
 //!    to and including the frame of its release.
-//! 3. The interface: a HUD panel, or an open context menu.
+//! 3. The interface: a HUD panel, or an open context menu. A menu of the
+//!    Discover panel in the world is on that panel, so the panel's content
+//!    has the pointer for it, and the rest of the scene stays quiet.
 //! 4. The axis gizmo in its corner, which is drawn over the scene.
 //! 5. An arrow of the translate gizmo, which is drawn over the scene too.
 //! 6. The nearest thing drawn in the scene ([`PointerLayer::Scene`]).
@@ -48,10 +50,11 @@ use bevy::prelude::*;
 use bevy::ui::ComputedNode;
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{
-    Action, ControlInput, PauseMenuState, RenderResolutionSettings, UiInputCapture,
-    UiInputCaptureSystems, UiPointerInput, WorldRightClick,
+    Action, ContextMenuRootMarker, ControlInput, PauseMenuState, RenderResolutionSettings,
+    UiInputCapture, UiInputCaptureSystems, UiPointerInput, WorldRightClick,
 };
 
+use crate::discover_world::DiscoverGalleryBillboard;
 use crate::folders::FolderKey;
 use crate::live_windows::LivePassthrough;
 use crate::video_controls::ray_plane_hit;
@@ -277,6 +280,8 @@ pub(crate) struct PointerOffers {
     ray: Option<Ray3d>,
     offered: Vec<(PointerLayer, PointerHit)>,
     claim: Option<PointerHit>,
+    /// The surface an open menu is on: only its content can have the pointer.
+    menu_on: Option<Entity>,
 }
 
 impl PointerOffers {
@@ -535,6 +540,22 @@ type InterfaceNodes<'w, 's> = Query<
     With<Interaction>,
 >;
 
+/// Where the open context menu is.
+#[derive(SystemParam)]
+struct OpenMenus<'w, 's> {
+    menus: Query<'w, 's, &'static ContextMenuRootMarker>,
+    discover: Query<'w, 's, Entity, With<DiscoverGalleryBillboard>>,
+}
+
+impl OpenMenus<'_, '_> {
+    /// The Discover panel in the world, when every open menu is on that.
+    fn all_on(&self) -> Option<Entity> {
+        let on_discover =
+            !self.menus.is_empty() && self.menus.iter().all(|menu| menu.in_discover_world);
+        self.discover.single().ok().filter(|_| on_discover)
+    }
+}
+
 /// Finds where the pointer is and whether the scene can have it, and starts
 /// this frame's offers.
 fn aim_scene_pointer(
@@ -542,6 +563,7 @@ fn aim_scene_pointer(
     pause_menu: Option<Res<PauseMenuState>>,
     capture: Option<Res<UiInputCapture>>,
     interface: InterfaceNodes,
+    open_menus: OpenMenus,
     input: ControlInput,
     ui_pointer: UiPointerInput,
     mut pointer: ResMut<ScenePointer>,
@@ -556,6 +578,7 @@ fn aim_scene_pointer(
     offers.ray = None;
     offers.offered.clear();
     offers.claim = None;
+    offers.menu_on = None;
     pointer.owner = PointerOwner::Nobody;
     if let (Ok((window, options)), Ok((camera, drawn_from))) =
         (view.window.single(), view.camera.single())
@@ -589,22 +612,26 @@ fn aim_scene_pointer(
             pointer.press = None;
             return;
         }
+        let menu_open = capture.is_some_and(|capture| capture.context_menu_open);
+        offers.menu_on = menu_open.then(|| open_menus.all_on()).flatten();
         // The interface finds what is under the pointer from the window's
         // pointer events, which stop while the view lets the pointer through.
         let passed_through = options.is_some_and(|options| !options.hit_test);
-        let on_interface = capture.is_some_and(|capture| {
-            capture.pointer_over_ui
-                || capture.pointer_over_plugin_surface
-                || capture.context_menu_open
-        }) || passed_through
-            && pointer.cursor.is_some_and(|cursor| {
-                let cursor = cursor * window.scale_factor();
-                interface.iter().any(|(node, transform, visible)| {
-                    visible.get()
-                        && Rect::from_center_size(transform.translation().truncate(), node.size())
+        let on_interface = capture
+            .is_some_and(|capture| capture.pointer_over_ui || capture.pointer_over_plugin_surface)
+            || menu_open && offers.menu_on.is_none()
+            || passed_through
+                && pointer.cursor.is_some_and(|cursor| {
+                    let cursor = cursor * window.scale_factor();
+                    interface.iter().any(|(node, transform, visible)| {
+                        visible.get()
+                            && Rect::from_center_size(
+                                transform.translation().truncate(),
+                                node.size(),
+                            )
                             .contains(cursor)
-                })
-            });
+                    })
+                });
         if on_interface {
             pointer.owner = PointerOwner::Interface;
             return;
@@ -651,12 +678,23 @@ fn resolve_scene_pointer(
     }
 
     let now = time.as_deref().map_or(0.0, Time::elapsed_secs);
-    let owner_among = |place: &PointerOwner, layers: fn(PointerLayer) -> bool| match place {
-        PointerOwner::Space => offers
+    let owner_among = |place: &PointerOwner, layers: fn(PointerLayer) -> bool| {
+        if *place != PointerOwner::Space {
+            return place.clone();
+        }
+        let owner = offers
             .topmost(layers)
             .cloned()
-            .map_or(PointerOwner::Space, PointerOwner::Target),
-        place => place.clone(),
+            .map_or(PointerOwner::Space, PointerOwner::Target);
+        let on_menu = |panel| {
+            owner
+                .on(panel)
+                .is_some_and(|hit| hit.region == Region::Content)
+        };
+        if offers.menu_on.is_some_and(|panel| !on_menu(panel)) {
+            return PointerOwner::Interface;
+        }
+        owner
     };
     let place = std::mem::take(&mut pointer.owner);
     let hovered = match &offers.claim {

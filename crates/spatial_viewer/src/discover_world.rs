@@ -5336,6 +5336,137 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_menu_in_the_world_takes_the_pointer_and_keeps_the_scene_quiet() {
+        use bevy::ui::{UiGlobalTransform, UiTargetCamera};
+        use spatial_viewer_ui::{
+            Action, ContextMenuItem, ContextMenuModel, ContextMenuPlugin, ContextMenuSection,
+        };
+
+        let mut app = pointer_app();
+        app.add_plugins((
+            AssetPlugin::default(),
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+            ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world(),
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<Shader>()
+        .init_asset::<Image>()
+        .init_asset::<TextureAtlasLayout>()
+        .add_systems(
+            PreUpdate,
+            spatial_viewer_ui::discovery_panel::apply_discover_pointer
+                .after(ScenePointerSystems::Deliver),
+        );
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
+        let (geometry, root) = spawn_gallery(&mut app);
+        // A picture that shows under the panel's bar.
+        let beside = root.translation - Vec3::new(0.0, 1.2, 1.0);
+        let point = crate::test_fixtures::point(7, beside);
+        let (picture, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
+        app.world_mut().entity_mut(picture).insert((
+            GlobalTransform::from_translation(beside),
+            Visibility::Visible,
+        ));
+        // The offscreen interface the panel shows.
+        let mut offscreen = Camera::default();
+        offscreen.computed.target_info = Some(RenderTargetInfo {
+            physical_size: DISCOVER_UI_LOGICAL_SIZE,
+            scale_factor: 1.0,
+        });
+        let offscreen = app.world_mut().spawn((Camera2d, offscreen)).id();
+        let panel = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(offscreen),
+            ))
+            .id();
+        {
+            let mut in_world = app.world_mut().resource_mut::<DiscoverInWorld>();
+            in_world.camera = Some(offscreen);
+            in_world.root = Some(panel);
+        }
+        let command = DiscoverTileCommand::Preview("tile".into());
+        app.world_mut()
+            .resource_mut::<ContextMenu<DiscoverTileCommand>>()
+            .open(
+                DISCOVER_UI_LOGICAL_SIZE.as_vec2() * 0.4,
+                ContextMenuModel {
+                    title: "Tile".into(),
+                    sections: vec![ContextMenuSection {
+                        heading: None,
+                        items: vec![ContextMenuItem::Action {
+                            label: "Preview".into(),
+                            command: command.clone(),
+                        }],
+                    }],
+                },
+            );
+        for _ in 0..4 {
+            app.update();
+        }
+
+        // The scene beside it stays quiet, and so does the panel's own bar.
+        let bar = on_screen(&mut app, root.translation);
+        let beside = on_screen(&mut app, beside);
+        for quiet in [beside, bar] {
+            set_primary_cursor(app.world_mut(), Some(quiet));
+            app.update();
+            let owner = app.world().resource::<ScenePointer>().owner().clone();
+            assert_eq!(
+                owner,
+                crate::scene_pointer::PointerOwner::Interface,
+                "at {quiet}"
+            );
+        }
+
+        // The row, where the panel shows it.
+        let mut rows = app
+            .world_mut()
+            .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Button>>();
+        let (node, pose) = rows.single(app.world()).expect("the menu has one row");
+        assert!(node.size().min_element() > 1.0, "it is laid out");
+        let share = pose.translation / DISCOVER_UI_LOGICAL_SIZE.as_vec2() - 0.5;
+        let local = geometry.content_center() + geometry.content * share * Vec2::new(1.0, -1.0);
+        let row = on_screen(&mut app, root.transform_point(local.extend(0.0)));
+        set_primary_cursor(app.world_mut(), Some(row));
+        app.update();
+        let hovered = |app: &mut App| {
+            let mut rows = app
+                .world_mut()
+                .query_filtered::<&Interaction, With<Button>>();
+            *rows.single(app.world()).expect("the menu has one row")
+        };
+        assert_eq!(hovered(&mut app), Interaction::Hovered);
+
+        let select = mouse_button(&app, Action::Select);
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .write_message(bevy::input::mouse::MouseButtonInput {
+                button: select,
+                state: bevy::input::ButtonState::Pressed,
+                window,
+            });
+        app.update();
+        let activated = app
+            .world_mut()
+            .resource_mut::<ContextMenu<DiscoverTileCommand>>()
+            .take_activated();
+        assert_eq!(activated, [command]);
+    }
+
+    #[test]
     fn right_drag_look_works_while_hovering_and_holding_left_click_over_discover_gallery() {
         use bevy::input::mouse::MouseMotion;
         use spatial_viewer_ui::{Action, WorldRightClick};
