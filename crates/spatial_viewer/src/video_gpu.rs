@@ -540,7 +540,7 @@ mod tests {
     fn headless_device() -> Option<(Device, Queue)> {
         use futures_lite::future::block_on;
         let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::PRIMARY,
+            backends: crate::preferred_render_backends(),
             ..Default::default()
         });
         let adapter = block_on(instance.request_adapter(&Default::default()))
