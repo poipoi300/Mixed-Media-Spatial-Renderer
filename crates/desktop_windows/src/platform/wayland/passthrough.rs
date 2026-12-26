@@ -134,6 +134,41 @@ pub(crate) struct PassthroughSession {
     outer_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// The window that has the keyboard in a session for tests.
+#[cfg(feature = "test-support")]
+const TEST_WINDOW: u64 = u64::MAX;
+
+/// Whether a window of the built-in session is still there.
+fn is_open(id: u64) -> bool {
+    #[cfg(feature = "test-support")]
+    if id == TEST_WINDOW {
+        return true;
+    }
+    embedded::window_size(id).is_some()
+}
+
+#[cfg(feature = "test-support")]
+impl PassthroughSession {
+    pub(crate) fn for_tests() -> (Self, RawWindowId) {
+        let shared = SharedState {
+            embedded_foreground: Some(TEST_WINDOW),
+            ..Default::default()
+        };
+        let session = Self {
+            shared: Arc::new(Mutex::new(shared)),
+            niri_stage: None,
+            stop_outer: Arc::new(AtomicBool::new(false)),
+            outer_worker: Mutex::new(None),
+        };
+        (session, RawWindowId::Embedded(TEST_WINDOW))
+    }
+
+    pub(crate) fn keys_in_window_for_tests(&self) -> Vec<ScanCode> {
+        let state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        state.embedded_pressed_keys.iter().copied().collect()
+    }
+}
+
 impl PassthroughSession {
     pub(crate) fn start(host: RawWindowHandle) -> Result<Self, Error> {
         if !matches!(host, RawWindowHandle::Wayland(_)) {
@@ -436,7 +471,7 @@ impl PassthroughSession {
         let embedded_fg = {
             let mut state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(id) = state.embedded_foreground {
-                if embedded::window_size(id).is_some() {
+                if is_open(id) {
                     Some(id)
                 } else {
                     state.embedded_foreground = None;

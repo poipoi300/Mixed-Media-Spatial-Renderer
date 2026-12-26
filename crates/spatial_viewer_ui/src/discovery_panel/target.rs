@@ -31,7 +31,6 @@ pub(crate) struct TargetWorldPointer<'w, 's> {
     in_world: Option<Res<'w, DiscoverInWorld>>,
     discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
     active_slider: Option<Res<'w, crate::menu_style::ActiveMenuSlider>>,
-    mouse_buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
 }
 use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
@@ -2001,14 +2000,14 @@ pub(crate) fn handle_input(
         let mut target_changed = false;
         let discover_pointer = world_pointer.discover_pointer.as_deref();
         let active_slider = world_pointer.active_slider.as_deref();
-        let mouse_buttons = world_pointer.mouse_buttons.as_deref();
+        let is_held = pointer.primary_pressed();
         for (entity, interaction, menu_slider, rel, slider) in &sliders.0 {
             if let Some(pos_x) = slider_drag_fraction(
                 entity,
                 interaction,
                 menu_slider,
                 rel,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 discover_pointer,
             ) {
@@ -2026,7 +2025,7 @@ pub(crate) fn handle_input(
                     interaction,
                     menu_slider,
                     rel,
-                    mouse_buttons,
+                    is_held,
                     active_slider,
                     discover_pointer,
                 ) {
@@ -2045,7 +2044,7 @@ pub(crate) fn handle_input(
                 interaction,
                 menu_slider,
                 rel,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 discover_pointer,
             ) {

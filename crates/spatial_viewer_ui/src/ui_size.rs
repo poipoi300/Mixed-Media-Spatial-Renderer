@@ -8,6 +8,7 @@
 //! The few things outside the interface that need the desktop's own pixels
 //! read them from [`InterfaceScale`].
 
+use bevy::ecs::message::MessageUpdateSystems;
 use bevy::prelude::*;
 use bevy::window::{
     PrimaryWindow, WindowBackendScaleFactorChanged, WindowCreated, WindowScaleFactorChanged,
@@ -19,8 +20,8 @@ use crate::menu_style::{spawn_slider_with_head, ActiveMenuSlider, MenuInk, MenuT
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field, FieldWidth, TextField, TextFieldBinding};
 use crate::{
-    dragged_sliders, set_text_if_neq, ButtonInteractionQuery, MenuSliderQuery, UiTextQuery,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    dragged_sliders, set_text_if_neq, ButtonInteractionQuery, MenuSliderQuery, UiPointerInput,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// The smallest window, in interface pixels, the interface is made for.
@@ -117,36 +118,64 @@ impl InterfaceScale {
     }
 }
 
-/// Draws the interface at the desktop's scale times the user's. Runs before
-/// anything reads the window in a frame.
-///
-/// It sets the scale factor the backend otherwise reports, not Bevy's
-/// override: Bevy resizes a window whose override changes.
-pub fn apply_ui_size(
-    size: Res<UiSize>,
+/// Draws the interface at the size the user picked.
+pub struct UiSizePlugin;
+
+impl Plugin for UiSizePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<InterfaceScale>()
+            .init_resource::<DesktopScale>()
+            // The desktop's scale has changed: before anything reads the window.
+            .add_systems(
+                First,
+                (follow_desktop_scale, apply_ui_size)
+                    .chain()
+                    .after(MessageUpdateSystems),
+            )
+            // The user's size has: before the window tells of the pointer
+            // again, so that it does so in the pixels it is then read in.
+            .add_systems(Last, apply_ui_size);
+    }
+}
+
+/// The desktop's own scale, once the window is open.
+#[derive(Resource, Default)]
+struct DesktopScale(Option<f32>);
+
+fn follow_desktop_scale(
     mut created: MessageReader<WindowCreated>,
-    mut desktop_changes: MessageReader<WindowBackendScaleFactorChanged>,
-    mut rescaled: MessageWriter<WindowScaleFactorChanged>,
-    mut scale: ResMut<InterfaceScale>,
-    mut desktop: Local<Option<f32>>,
-    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    mut changes: MessageReader<WindowBackendScaleFactorChanged>,
+    mut desktop: ResMut<DesktopScale>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
 ) {
-    let Ok((entity, mut window)) = windows.single_mut() else {
+    let Ok((entity, window)) = windows.single() else {
         return;
     };
     // The window opens at the size it asks for only while its scale is the
     // desktop's, so nothing is touched before that.
     if created.read().any(|event| event.window == entity) {
-        *desktop = Some(window.resolution.base_scale_factor());
+        desktop.0 = Some(window.resolution.base_scale_factor());
     }
-    if let Some(event) = desktop_changes
-        .read()
-        .filter(|event| event.window == entity)
-        .last()
-    {
-        *desktop = Some(event.scale_factor as f32);
+    if let Some(event) = changes.read().filter(|event| event.window == entity).last() {
+        desktop.0 = Some(event.scale_factor as f32);
     }
-    let Some(desktop) = desktop.filter(|desktop| *desktop > 0.0) else {
+}
+
+/// Draws the interface at the desktop's scale times the user's.
+///
+/// It sets the scale factor the backend otherwise reports, not Bevy's
+/// override: Bevy resizes a window whose override changes.
+fn apply_ui_size(
+    size: Res<UiSize>,
+    desktop: Res<DesktopScale>,
+    mut rescaled: MessageWriter<WindowScaleFactorChanged>,
+    mut scale: ResMut<InterfaceScale>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+) {
+    let Ok((entity, mut window)) = windows.single_mut() else {
+        return;
+    };
+    let Some(desktop) = desktop.0.filter(|desktop| *desktop > 0.0) else {
         return;
     };
     let physical = window.resolution.physical_size().as_vec2();
@@ -216,14 +245,16 @@ pub(crate) fn spawn_ui_size_row(parent: &mut ChildSpawnerCommands) {
 pub fn handle_ui_size_controls(
     mut size: ResMut<UiSize>,
     mut text_entry: ResMut<TextEntry>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     buttons: ButtonInteractionQuery,
 ) {
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         if matches!(button, ViewerUiButton::SetUiSizeFromSlider) {
             size.set_if_neq(UiSize::from_slider(fraction));
         }
@@ -345,9 +376,8 @@ mod tests {
         app.add_message::<WindowCreated>()
             .add_message::<WindowBackendScaleFactorChanged>()
             .add_message::<WindowScaleFactorChanged>()
-            .init_resource::<InterfaceScale>()
             .insert_resource(UiSize::new(percent))
-            .add_systems(PreUpdate, apply_ui_size);
+            .add_plugins(UiSizePlugin);
         let mut window = Window {
             resolution: bevy::window::WindowResolution::new(2560, 1440),
             ..default()
@@ -400,6 +430,43 @@ mod tests {
         app.world_mut().insert_resource(UiSize::default());
         app.update();
         assert_eq!(window(&mut app).scale_factor(), 1.875);
+    }
+
+    /// While the slider is dragged, the scale changes between one report of the
+    /// pointer and the next.
+    #[test]
+    fn the_pointer_stays_where_it_is_when_the_size_changes() {
+        let (mut app, entity) = sized_app(100.0);
+        app.add_plugins((bevy::input::InputPlugin, crate::InputFramesPlugin));
+        #[derive(Resource, Default)]
+        struct Seen(Option<Vec2>);
+        app.init_resource::<Seen>().add_systems(
+            Update,
+            |windows: Query<&Window>, mut size: ResMut<UiSize>, mut seen: ResMut<Seen>| {
+                seen.0 = windows.single().unwrap().physical_cursor_position();
+                let next = if size.percent() == 100 { 150.0 } else { 100.0 };
+                *size = UiSize::new(next);
+            },
+        );
+        app.world_mut()
+            .write_message(WindowCreated { window: entity });
+        app.update();
+        for x in [900.0, 910.0, 905.0, 950.0] {
+            // As Bevy hands on what the window reports.
+            let at = Vec2::new(x, 700.0);
+            let mut window = window(&mut app);
+            window.set_physical_cursor_position(Some(at.as_dvec2()));
+            let position = window.cursor_position().unwrap();
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(bevy::window::CursorMoved {
+                    window: entity,
+                    position,
+                    delta: None,
+                }));
+            app.update();
+            let seen = app.world().resource::<Seen>().0.unwrap();
+            assert!(seen.distance(at) < 0.01, "{at} was read as {seen}");
+        }
     }
 
     /// What is typed is taken when the box is left, and Reset goes back.

@@ -49,7 +49,9 @@ use crate::hud_style::{
 };
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
 use crate::text_field_view::{set_field_hints, TextFieldBinding, TextFieldViewport};
-use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{
+    display_if, truncate_ui_label, UiPointerInput, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+};
 
 mod view;
 
@@ -2069,7 +2071,7 @@ type WidgetSliderQuery<'w, 's> = Query<
 
 pub fn handle_control_buttons(
     mut state: ResMut<ControlPanelState>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<crate::menu_style::ActiveMenuSlider>>,
     slider_query: WidgetSliderQuery,
     shell_sliders: crate::MenuSliderQuery,
@@ -2087,7 +2089,7 @@ pub fn handle_control_buttons(
                 .find(&button.control_id)
                 .is_some_and(ControlWidget::disabled)
         };
-        let mut pressed = mouse_buttons.just_pressed(MouseButton::Left)
+        let mut pressed = pointer.primary_just_pressed()
             || shell_query
                 .iter()
                 .any(|(interaction, _)| *interaction == Interaction::Pressed);
@@ -2105,7 +2107,7 @@ pub fn handle_control_buttons(
 
     // A slider follows the held cursor rather than discrete presses, so it is
     // read before the press-driven buttons below.
-    if mouse_buttons.pressed(MouseButton::Left) {
+    if pointer.primary_pressed() {
         for (interaction, button, cursor_position, node, display) in &slider_query {
             if *interaction != Interaction::Pressed || button.action != ControlAction::SliderDrag {
                 continue;
@@ -2130,7 +2132,7 @@ pub fn handle_control_buttons(
     }
     for (button, fraction) in crate::dragged_sliders(
         &shell_sliders,
-        Some(&mouse_buttons),
+        pointer.primary_pressed(),
         active_slider.as_deref(),
     ) {
         if matches!(button, ViewerUiButton::SetSliceDepthFromSlider) {

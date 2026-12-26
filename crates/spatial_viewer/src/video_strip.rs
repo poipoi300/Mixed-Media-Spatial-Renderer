@@ -931,11 +931,25 @@ impl StripSpawner<'_, '_> {
     }
 }
 
+/// The strip of a video that has not begun, and where its timeline is.
+#[cfg(test)]
+pub(crate) fn strip_for_test(id: usize) -> (impl Bundle, SliderSpan) {
+    let layout = tests::layout();
+    let status = VideoStripStatus {
+        volume_popup_open: false,
+        ..tests::status(0.0, 1.0)
+    };
+    let surface = pointer_surface(&layout, &status);
+    let owner = VideoControlsOwner::Billboard(id);
+    let timeline = layout.timeline();
+    ((owner, VideoStripRoot(status), layout, surface), timeline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn status(normalized_time: f32, volume: f32) -> VideoStripStatus {
+    pub(super) fn status(normalized_time: f32, volume: f32) -> VideoStripStatus {
         VideoStripStatus {
             normalized_time,
             playing: false,
@@ -949,7 +963,7 @@ mod tests {
         }
     }
 
-    fn layout() -> StripLayout {
+    pub(super) fn layout() -> StripLayout {
         StripLayout {
             width: 500.0,
             time_characters: 4,
@@ -1493,7 +1507,7 @@ mod tests {
         let world = app.world_mut();
         world
             .resource_mut::<ScenePointer>()
-            .hold_for_test(PointerTarget::Picture(3), false);
+            .hold_for_test(PointerTarget::Picture(3), false, None);
         world
             .resource_mut::<VideoControlsState>()
             .begin_scrub(3, ScrubGrab::Knob(0.0));

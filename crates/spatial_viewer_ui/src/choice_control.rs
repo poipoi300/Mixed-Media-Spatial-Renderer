@@ -37,8 +37,8 @@ use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
 use crate::text_field_view::spawn_filter_field;
 use crate::{
-    display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, ViewerUiButton,
-    ViewerUiPanel, ViewerUiText,
+    display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, UiPointerInput,
+    ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Option rows a combobox list shows at once.
@@ -1457,7 +1457,7 @@ pub fn handle_menu_combobox_input(
     mut combo: ResMut<MenuCombobox>,
     mut text_input: TextShortcutInput,
     mut wheel: MessageReader<MouseWheel>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     pause_menu: Option<Res<PauseMenuState>>,
     in_world: Option<Res<crate::DiscoverInWorld>>,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
@@ -1474,9 +1474,7 @@ pub fn handle_menu_combobox_input(
         *accumulated = 0.0;
         return;
     }
-    let clicked = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
+    let clicked = pointer.primary_just_pressed();
     // The scrim lies over the key that opened the list too, so a click on
     // that key closes it here: the key itself never sees the press.
     let on_scrim = scrims

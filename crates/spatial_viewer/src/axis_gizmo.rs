@@ -768,10 +768,12 @@ pub(crate) fn offer_axis_gizmo(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<&Camera, With<AxisGizmoCamera>>,
 ) {
+    let is_shown = camera.iter().any(|camera| camera.is_active);
+    offers.keep_held(|held| is_shown && *held == PointerTarget::AxisGizmo);
     let (Some(cursor), Ok(window)) = (offers.cursor(), windows.single()) else {
         return;
     };
-    if !camera.iter().any(|camera| camera.is_active) || cursor_in_canvas(window, cursor).is_none() {
+    if !is_shown || cursor_in_canvas(window, cursor).is_none() {
         return;
     }
     offers.offer(

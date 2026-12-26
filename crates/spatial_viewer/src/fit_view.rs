@@ -772,6 +772,7 @@ mod tests {
     fn a_look_flick_within_one_frame_ends_a_flight_and_a_right_click_does_not() {
         use bevy::input::mouse::{MouseButtonInput, MouseMotion};
         use bevy::input::{ButtonState, InputPlugin};
+        use bevy::window::WindowEvent;
 
         for (motion, ends) in [(30.0, true), (0.0, false)] {
             let mut app = crate::test_fixtures::scene_app();
@@ -792,17 +793,22 @@ mod tests {
                 fly_camera_rotation(1.0, 0.0),
             );
             let button = crate::test_fixtures::mouse_button(&app, Action::Look);
-            for state in [ButtonState::Pressed, ButtonState::Released] {
-                app.world_mut().write_message(MouseButtonInput {
+            let turned = |state| {
+                WindowEvent::from(MouseButtonInput {
                     button,
                     state,
                     window,
-                });
-            }
-            app.world_mut().write_message(MouseMotion {
+                })
+            };
+            let moved = MouseMotion {
                 delta: Vec2::new(motion, 0.0),
-            });
-            app.update();
+            };
+            app.world_mut().write_message_batch([
+                turned(ButtonState::Pressed),
+                moved.into(),
+                turned(ButtonState::Released),
+            ]);
+            crate::test_fixtures::run_input(&mut app);
             let flies = app.world().resource::<CameraFlight>().is_active();
             assert_eq!(flies, !ends, "after {motion} px");
         }

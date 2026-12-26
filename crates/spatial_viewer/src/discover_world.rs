@@ -42,7 +42,7 @@ use spatial_viewer_ui::{
     combo_bounds, handle_pause_menu_buttons, update_pause_panels, BillboardFacingAxis,
     BillboardFacingSettings, ComboScrim, ComboTip, ContextMenu, ContextMenuRootMarker,
     ContextMenuSystems, DiscoverInWorld, DiscoverTileCommand, DiscoverUiMode, DiscoverUiPointer,
-    DiscoverWorldCommand, MenuCombobox, PauseMenuState, PreviewTextureBank,
+    DiscoverWorldCommand, MenuCombobox, PanelButton, PauseMenuState, PreviewTextureBank,
     RenderResolutionSettings, UiCursor, UiInputCapture, ViewSettings, ViewerUiPanel,
 };
 
@@ -53,7 +53,9 @@ use crate::discover_surface_mips::{
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::content_half_extents;
-use crate::manual_spacing::{handle_selection_and_drag, Placeable, PlaceableMoved};
+use crate::manual_spacing::{
+    handle_selection_and_drag, turned_over, Placeable, PlaceableMoved, SelectionState,
+};
 use crate::scene_obstacles::{allow_for_turning, Obstacle, SceneObstacles};
 use crate::scene_pointer::{
     PointerSurface, PointerTarget, Region, RegionShape, RightDragCursorState, ScenePointer,
@@ -264,7 +266,8 @@ struct DiscoverCardReturnArrow {
 
 /// One Review image card living in the world as a pure [`Placeable`].
 #[derive(Component)]
-struct DiscoverWorldCard {
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct DiscoverWorldCard {
     digest: String,
     material: Handle<StandardMaterial>,
     tile_rect: Rect,
@@ -1996,6 +1999,7 @@ fn route_discover_pointer(
     mut panel: ResMut<Panel>,
 ) {
     pointer.cursor = None;
+    pointer.button = PanelButton::Up;
     let Some(hit) = scene_pointer.target() else {
         return;
     };
@@ -2025,6 +2029,7 @@ fn route_discover_pointer(
             let Some(content) = content.filter(|_| in_world.enabled && pause.discovering()) else {
                 return;
             };
+            pointer.button = scene_pointer.panel_button();
             Some(gallery_surface_local_to_ui_cursor(
                 (hit.local - content.center()) / content.size(),
                 in_world.size.as_vec2(),
@@ -2611,13 +2616,21 @@ fn drain_world_commands(
 }
 
 /// Keeps non-minimizing popped-out cards facing the camera identically to
-/// catalog billboards, honoring [`BillboardFacingSettings`].
+/// catalog billboards, honoring [`BillboardFacingSettings`]. The drag that
+/// holds a card turns it instead. Let go where it could not both face the
+/// camera and stay under the pointer, a card turns over to the camera.
 #[allow(clippy::type_complexity)]
-fn face_discover_cards(
+pub(crate) fn face_discover_cards(
+    time: Res<Time<Real>>,
     pause: Res<PauseMenuState>,
+    selection: Res<SelectionState>,
     facing: Option<Res<BillboardFacingSettings>>,
     cameras: Query<&Transform, (With<FlyCamera>, Without<DiscoverWorldCard>)>,
-    mut cards: Query<&mut Transform, (With<DiscoverWorldCard>, Without<DiscoverCardMinimize>)>,
+    mut cards: Query<
+        (Entity, &mut Transform),
+        (With<DiscoverWorldCard>, Without<DiscoverCardMinimize>),
+    >,
+    mut turning_over: Local<HashSet<Entity>>,
 ) {
     if pause.paused {
         return;
@@ -2627,12 +2640,23 @@ fn face_discover_cards(
     };
     let default_facing = BillboardFacingSettings::default();
     let facing = facing.as_deref().unwrap_or(&default_facing);
-    for mut transform in &mut cards {
+    turning_over.retain(|card| cards.contains(*card));
+    for (card, mut transform) in &mut cards {
+        if selection.drags_placeable(card) {
+            turning_over.insert(card);
+            continue;
+        }
         let mut faced = *transform;
         face_camera(&mut faced, camera, facing);
-        if !transform.rotation.abs_diff_eq(faced.rotation, 1e-5) {
-            transform.rotation = faced.rotation;
+        if transform.rotation.abs_diff_eq(faced.rotation, 1e-5) {
+            turning_over.remove(&card);
+            continue;
         }
+        transform.rotation = if turning_over.contains(&card) {
+            turned_over(transform.rotation, faced.rotation, 0.0, time.delta_secs())
+        } else {
+            faced.rotation
+        };
     }
 }
 
@@ -2813,14 +2837,15 @@ fn animate_minimizing_cards(
 mod tests {
     use super::*;
     use crate::image_loading::{billboard_rotation, BillboardWorldSize, MediaBillboard};
-    use crate::manual_spacing::{HeldFacing, SelectionState};
+    use crate::manual_spacing::{HeldFacing, TranslateGizmo};
     use crate::scene_pointer::ScenePointerPlugin;
-    use crate::test_fixtures::{mouse_button, set_primary_cursor};
+    use crate::test_fixtures::{mouse_button, run_input, set_primary_cursor};
     use crate::video_controls::ray_rect_hit;
     use bevy::input::mouse::MouseButtonInput;
     use bevy::input::{ButtonState, InputPlugin};
     use bevy::prelude::MouseButton as Pointer;
     use bevy::time::TimeUpdateStrategy;
+    use bevy::window::WindowEvent;
 
     /// The Discover panel, 10 units ahead of a camera with an 800 by 600
     /// view: its geometry, and the pose of its root.
@@ -4337,11 +4362,12 @@ mod tests {
             .query_filtered::<Entity, With<PrimaryWindow>>()
             .single(app.world())
             .unwrap();
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         {
             let world = app.world();
@@ -4382,18 +4408,20 @@ mod tests {
             .resource_mut::<Panel>()
             .world_commands
             .clear();
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Released,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Released,
+                window,
+            }));
         app.update();
         set_primary_cursor(app.world_mut(), Some(Vec2::new(400.0, 300.0)));
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         let world = app.world();
         assert!(world.resource::<DiscoverUiPointer>().cursor.is_none());
@@ -5350,6 +5378,211 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_is_pressed_only_by_presses_that_begin_on_it() {
+        use spatial_viewer_ui::{Action, Chord, ControlBindings, Input};
+
+        let mut app = pointer_app();
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
+        let (geometry, root) = spawn_gallery(&mut app);
+        let left = mouse_button(&app, Action::Select);
+        let key = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let mut bindings = app.world_mut().resource_mut::<ControlBindings>();
+        let chord = Chord::plain(Input::Key(key));
+        bindings.set_slot(Action::Select, 1, Some(chord)).unwrap();
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        let content = root.transform_point(geometry.content_center().extend(0.0));
+        let content = on_screen(&mut app, content);
+        let aside = Vec2::new(5.0, 5.0);
+        let state = |down| {
+            if down {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            }
+        };
+        // What the panel has of the button, with the pointer there.
+        let button = |app: &mut App, at: Vec2, input: Option<(Input, bool)>| {
+            set_primary_cursor(app.world_mut(), Some(at));
+            let event = input.map(|(input, down)| match input {
+                Input::Mouse(button) => WindowEvent::from(MouseButtonInput {
+                    button,
+                    state: state(down),
+                    window,
+                }),
+                _ => WindowEvent::from(bevy::input::keyboard::KeyboardInput {
+                    key_code: key,
+                    logical_key: bevy::input::keyboard::Key::Escape,
+                    state: state(down),
+                    text: None,
+                    repeat: false,
+                    window,
+                }),
+            });
+            if let Some(event) = event {
+                app.world_mut().write_message(event);
+            }
+            app.update();
+            app.world().resource::<DiscoverUiPointer>().button
+        };
+        let (left, key) = (Input::Mouse(left), Input::Key(key));
+        for (at, input, expected) in [
+            (content, Some((left, true)), PanelButton::Pressed),
+            (aside, None, PanelButton::Held),
+            (aside, Some((left, false)), PanelButton::Released),
+            (content, None, PanelButton::Up),
+            // Held beside it, by the button or by the key.
+            (aside, Some((left, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (aside, Some((key, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (content, Some((key, false)), PanelButton::Up),
+            // What else selects is not the panel's button, on it either, and
+            // the button takes nothing over from it.
+            (content, Some((key, true)), PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Up),
+            (content, None, PanelButton::Up),
+            (content, Some((left, false)), PanelButton::Up),
+            (content, Some((key, false)), PanelButton::Up),
+            (content, Some((left, true)), PanelButton::Pressed),
+        ] {
+            assert_eq!(button(&mut app, at, input), expected, "{input:?} at {at}");
+        }
+    }
+
+    #[test]
+    fn a_tile_menu_in_the_world_takes_the_pointer_and_keeps_the_scene_quiet() {
+        use bevy::ui::{UiGlobalTransform, UiTargetCamera};
+        use spatial_viewer_ui::{
+            Action, ContextMenuItem, ContextMenuModel, ContextMenuPlugin, ContextMenuSection,
+        };
+
+        let mut app = pointer_app();
+        crate::test_fixtures::add_interface_layout(&mut app);
+        app.add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world())
+            .add_systems(
+                PreUpdate,
+                spatial_viewer_ui::discovery_panel::apply_discover_pointer
+                    .after(ScenePointerSystems::Deliver),
+            );
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), UVec2::new(800, 600), None);
+        let (geometry, root) = spawn_gallery(&mut app);
+        // A picture that shows under the panel's bar.
+        let beside = root.translation - Vec3::new(0.0, 1.2, 1.0);
+        let point = crate::test_fixtures::point(7, beside);
+        let (picture, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
+        app.world_mut().entity_mut(picture).insert((
+            GlobalTransform::from_translation(beside),
+            Visibility::Visible,
+        ));
+        // The offscreen interface the panel shows.
+        let offscreen = crate::test_fixtures::spawn_interface_camera(
+            app.world_mut(),
+            RenderTarget::Image(Handle::<Image>::default().into()),
+            DISCOVER_UI_LOGICAL_SIZE,
+        );
+        let panel = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(offscreen),
+            ))
+            .id();
+        {
+            let mut in_world = app.world_mut().resource_mut::<DiscoverInWorld>();
+            in_world.camera = Some(offscreen);
+            in_world.root = Some(panel);
+        }
+        let command = DiscoverTileCommand::Preview("tile".into());
+        app.world_mut()
+            .resource_mut::<ContextMenu<DiscoverTileCommand>>()
+            .open(
+                DISCOVER_UI_LOGICAL_SIZE.as_vec2() * 0.4,
+                ContextMenuModel {
+                    title: "Tile".into(),
+                    sections: vec![ContextMenuSection {
+                        heading: None,
+                        items: vec![ContextMenuItem::Action {
+                            label: "Preview".into(),
+                            command: command.clone(),
+                        }],
+                    }],
+                },
+            );
+        for _ in 0..4 {
+            app.update();
+        }
+
+        // The scene beside it stays quiet, and so does the panel's own bar.
+        let bar = on_screen(&mut app, root.translation);
+        let beside = on_screen(&mut app, beside);
+        for quiet in [beside, bar] {
+            set_primary_cursor(app.world_mut(), Some(quiet));
+            app.update();
+            let owner = app.world().resource::<ScenePointer>().owner().clone();
+            assert_eq!(
+                owner,
+                crate::scene_pointer::PointerOwner::Interface,
+                "at {quiet}"
+            );
+        }
+
+        // The row, where the panel shows it.
+        let mut rows = app
+            .world_mut()
+            .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Button>>();
+        let (node, pose) = rows.single(app.world()).expect("the menu has one row");
+        assert!(node.size().min_element() > 1.0, "it is laid out");
+        let share = pose.translation / DISCOVER_UI_LOGICAL_SIZE.as_vec2() - 0.5;
+        let local = geometry.content_center() + geometry.content * share * Vec2::new(1.0, -1.0);
+        let row_at = root.transform_point(local.extend(0.0));
+        let row = on_screen(&mut app, row_at);
+        set_primary_cursor(app.world_mut(), Some(row));
+        // The arrows that move the panel lie over it, but not over its menu.
+        let mut arrows = app.world_mut().resource_mut::<TranslateGizmo>();
+        arrows.set_for_test(panel, row_at - Vec3::X * 1.2, 2.0);
+        let mut selection = app.world_mut().resource_mut::<SelectionState>();
+        selection.select_only([], [], [panel]);
+        app.update();
+        let hovered = |app: &mut App| {
+            let mut rows = app
+                .world_mut()
+                .query_filtered::<&Interaction, With<Button>>();
+            *rows.single(app.world()).expect("the menu has one row")
+        };
+        assert_eq!(hovered(&mut app), Interaction::Hovered);
+
+        let select = mouse_button(&app, Action::Select);
+        let window = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
+                button: select,
+                state: bevy::input::ButtonState::Pressed,
+                window,
+            }));
+        app.update();
+        let activated = app
+            .world_mut()
+            .resource_mut::<ContextMenu<DiscoverTileCommand>>()
+            .take_activated();
+        assert_eq!(activated, [command]);
+    }
+
+    #[test]
     fn right_drag_look_works_while_hovering_and_holding_left_click_over_discover_gallery() {
         use bevy::input::mouse::MouseMotion;
         use spatial_viewer_ui::{Action, WorldRightClick};
@@ -5382,11 +5615,12 @@ mod tests {
             .sensitivity = 0.01;
 
         // 1. Hold left mouse button while hovering over the Discover gallery surface.
-        app.world_mut().write_message(MouseButtonInput {
-            button: select_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: select_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
         assert!(
             app.world().resource::<UiInputCapture>().pointer_over_ui,
@@ -5398,15 +5632,17 @@ mod tests {
         );
 
         // 2. While STILL holding left click, press right click and drag the mouse.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(24.0, -12.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(24.0, -12.0),
+            }));
         app.update();
 
         let view = app.world().get::<Transform>(camera_entity).unwrap();
@@ -5423,11 +5659,12 @@ mod tests {
         );
 
         // 3. Release right click after look-drag: no WorldRightClick emitted.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
         assert_eq!(
             app.world().resource::<Messages<WorldRightClick>>().len(),
@@ -5453,11 +5690,12 @@ mod tests {
             "open context menu sets context_menu_open through ContextMenuPlugin"
         );
         let yaw_before = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
         assert!(
             app.world()
@@ -5465,9 +5703,10 @@ mod tests {
                 .is_open(),
             "raw right press alone must not prematurely act on an open context menu"
         );
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(20.0, 0.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(20.0, 0.0),
+            }));
         app.update();
         assert!(
             (camera_yaw(&app, camera_entity) - yaw_before).abs() > 0.04,
@@ -5479,31 +5718,35 @@ mod tests {
                 .is_open(),
             "crossing the look-drag threshold must dismiss the open context menu"
         );
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
 
         // 5. Sub-threshold jitter on a plain right-click never nudges the camera
         //    and cleanly emits WorldRightClick on release.
         let yaw_before_click = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(1.5, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(1.5, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert_eq!(
             camera_yaw(&app, camera_entity),
             yaw_before_click,
@@ -5532,21 +5775,24 @@ mod tests {
             );
         app.update();
         let yaw_before_flick = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(24.0, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(24.0, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert_eq!(
             app.world().resource::<Messages<WorldRightClick>>().len(),
             0,
@@ -5565,15 +5811,17 @@ mod tests {
 
         // 7. Releasing an already-established look-drag with motion arriving on
         //    the release frame applies that final delta and emits no click.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(18.0, 0.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(18.0, 0.0),
+            }));
         app.update();
         assert!(
             app.world()
@@ -5582,15 +5830,17 @@ mod tests {
             "look-drag is established before release"
         );
         let yaw_before_established_release = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(16.0, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(16.0, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert!(
             (camera_yaw(&app, camera_entity)
                 - yaw_before_established_release)
@@ -5655,11 +5905,11 @@ mod tests {
             .resource_mut::<PauseMenuState>()
             .open_discovery();
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Pressed,
                 window: window_entity,
-            });
+            }));
         app.update();
         assert!(
             app.world().resource::<Panel>().world_commands.is_empty(),
@@ -5668,22 +5918,22 @@ mod tests {
 
         // Close 2D overlay while still in 2D mode: return icon becomes clickable again!
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Released,
                 window: window_entity,
-            });
+            }));
         app.world_mut()
             .resource_mut::<PauseMenuState>()
             .close_discovery();
         app.update();
 
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Pressed,
                 window: window_entity,
-            });
+            }));
         app.update();
         assert!(
             matches!(
@@ -6058,11 +6308,12 @@ mod tests {
         let cursor = |app: &App| app.world().resource::<DiscoverUiPointer>().cursor;
         let select = |app: &mut App, state| {
             let button = mouse_button(app, spatial_viewer_ui::Action::Select);
-            app.world_mut().write_message(MouseButtonInput {
-                button,
-                state,
-                window,
-            });
+            app.world_mut()
+                .write_message(WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
         };
 
         // Pressed on the panel, as on a slider, which something then covers.

@@ -20,9 +20,9 @@ use bevy::window::PrimaryWindow;
 pub use state::{
     destination_leaf, DiscoverInWorld, DiscoverTileCommand, DiscoverUiPointer,
     DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState,
-    OriginalLoadStatus, Panel, PoolsUiState, PreviewKey, PreviewTextureBank, RetrySnapshot,
-    ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow, TargetPhase,
-    TargetUiState, TargetViewportTexture, ViewportDrag,
+    OriginalLoadStatus, Panel, PanelButton, PoolsUiState, PreviewKey, PreviewTextureBank,
+    RetrySnapshot, ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow,
+    TargetPhase, TargetUiState, TargetViewportTexture, ViewportDrag,
 };
 
 use crate::choice_control::{ComboOwner, DiscoverComboState, MenuCombobox};
@@ -866,7 +866,6 @@ pub fn apply_discover_pointer(
     pause: Res<PauseMenuState>,
     in_world: Option<Res<DiscoverInWorld>>,
     mut pointer: Option<ResMut<DiscoverUiPointer>>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
     mut nodes: DiscoverPointerNodeQuery,
     clipping: Query<(&ComputedNode, &UiGlobalTransform, &Node)>,
     child_of: Query<&ChildOf, Without<OverrideClip>>,
@@ -880,24 +879,16 @@ pub fn apply_discover_pointer(
         .filter(|_| pause.discovering())
         .and_then(|pointer| pointer.cursor);
     let active = camera.is_some() && cursor.is_some();
-    let mouse_clicked = mouse
+    let button = pointer
         .as_deref()
-        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
-    let mouse_held = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.pressed(MouseButton::Left));
-    let mouse_released = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.just_released(MouseButton::Left));
+        .map_or(PanelButton::Up, |pointer| pointer.button);
 
     if let Some(pointer) = pointer.as_deref_mut() {
         pointer.released = None;
-        if camera.is_none() || !pause.discovering() {
+        if camera.is_none() || !pause.discovering() || button == PanelButton::Up {
             pointer.pressed = None;
-        } else if mouse_released {
+        } else if button == PanelButton::Released {
             pointer.released = pointer.pressed.take();
-        } else if !mouse_held {
-            pointer.pressed = None;
         }
     }
 
@@ -994,7 +985,7 @@ pub fn apply_discover_pointer(
             break;
         }
     }
-    if mouse_clicked {
+    if button == PanelButton::Pressed {
         pointer.pressed = pressed_target;
     }
     if let Some(entity) = pointer.pressed {
@@ -1008,7 +999,7 @@ pub fn apply_discover_pointer(
         }
         let next = if index >= prefix_len {
             Interaction::None
-        } else if mouse_clicked {
+        } else if button == PanelButton::Pressed {
             Interaction::Pressed
         } else {
             Interaction::Hovered
@@ -1016,7 +1007,7 @@ pub fn apply_discover_pointer(
         if let Ok((_, _, _, _, _, _, Some(mut interaction), _)) = nodes.get_mut(hit.entity) {
             // Re-mark `Pressed` on every fresh click edge so fast consecutive-frame
             // double-clicks always trigger `Changed<Interaction>`.
-            if *interaction != next || (mouse_clicked && next == Interaction::Pressed) {
+            if *interaction != next || next == Interaction::Pressed {
                 *interaction = next;
             }
         }

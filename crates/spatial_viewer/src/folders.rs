@@ -721,26 +721,30 @@ fn is_unmapped_group_key(key: &str) -> bool {
 impl FolderScene {
     /// One closed, empty folder: a cube of `side` around `center`.
     pub(crate) fn closed_cube(key: FolderKey, center: Vec3, side: f32) -> Self {
-        Self {
-            by_key: HashMap::from([(key.clone(), 0)]),
-            folders: vec![Folder {
-                key,
-                open: false,
-                visible: true,
-                parent: None,
-                home: center,
-                center,
-                size: Vec3::splat(side),
-                members: Vec::new(),
-                previews: Vec::new(),
-                image_count: 0,
-                shared_coordinates: default(),
-                custom_name: None,
-                tag_override: None,
-                cells: default(),
-            }],
-            ..default()
-        }
+        let mut scene = Self::default();
+        scene.add_closed_cube(key, center, side);
+        scene
+    }
+
+    /// As [`Self::closed_cube`], among the others.
+    pub(crate) fn add_closed_cube(&mut self, key: FolderKey, center: Vec3, side: f32) {
+        self.by_key.insert(key.clone(), self.folders.len());
+        self.folders.push(Folder {
+            key,
+            open: false,
+            visible: true,
+            parent: None,
+            home: center,
+            center,
+            size: Vec3::splat(side),
+            members: Vec::new(),
+            previews: Vec::new(),
+            image_count: 0,
+            shared_coordinates: default(),
+            custom_name: None,
+            tag_override: None,
+            cells: default(),
+        });
     }
 }
 
@@ -916,7 +920,13 @@ impl FolderScene {
             ) else {
                 continue;
             };
-            if nearest.is_none_or(|(distance, _)| enter < distance) {
+            // At the same distance in the order of `PointerTarget`: before a
+            // picture, and folders by their keys.
+            let is_first = |(distance, other): (f32, Option<usize>)| {
+                let before = other.is_none_or(|other| folder.key < self.folders[other].key);
+                enter < distance || enter == distance && before
+            };
+            if nearest.is_none_or(is_first) {
                 nearest = Some((enter, Some(index)));
             }
         }
@@ -2456,6 +2466,11 @@ enum ShellAccent {
 pub(crate) struct DropTargets(pub(crate) HashSet<FolderKey>);
 
 impl FolderShell {
+    /// How much larger than the size its layout gives it the cube is drawn.
+    pub(crate) fn growth(&self) -> f32 {
+        self.growth
+    }
+
     pub(crate) fn key(&self) -> &FolderKey {
         &self.key
     }
@@ -3380,6 +3395,28 @@ mod tests {
             None
         );
         assert_eq!(pressed_folder(&open.folders, origin, toward, None), None);
+    }
+
+    #[test]
+    fn of_folders_and_a_picture_at_the_same_distance_the_same_one_is_pressed() {
+        let cubes = ["a", "b"].map(|name| {
+            let key = FolderKey::group(name);
+            FolderScene::closed_cube(key, Vec3::NEG_Z * 10.0, 2.0)
+        });
+        for order in [[0, 1], [1, 0]] {
+            let folders = order.map(|cube| cubes[cube].folders[0].clone());
+            let scene = FolderScene {
+                folders: folders.into(),
+                ..default()
+            };
+            for picture_hit in [None, Some((9, 9.0))] {
+                assert_eq!(
+                    pressed_folder(&scene, Vec3::ZERO, Vec3::NEG_Z, picture_hit),
+                    Some(FolderKey::group("a")),
+                    "in the order {order:?}, with a picture at {picture_hit:?}"
+                );
+            }
+        }
     }
 
     #[test]

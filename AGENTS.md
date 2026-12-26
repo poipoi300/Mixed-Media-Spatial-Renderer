@@ -63,6 +63,10 @@ look at the captures.
   a cursor ray, read the left button or the wheel, or ask what is in front (a
   test fails on it). A new in-world surface carries a `PointerSurface`, and
   then takes the pointer from whatever is behind it.
+- A frame has at most one press or release, in the order they came
+  (`InputFrames`). The interface reads the mouse's buttons through
+  `UiPointerInput`, and what makes input up sends it as `WindowEvent`s before
+  `InputFrameSystems` (a test fails on raw reads and writes of either).
 - In-world surfaces that open a context menu or run a secondary-click action
   must act on `ScenePointer::right_clicked` (a release with pointer motion below
   the look-drag threshold), never raw right-button press events.

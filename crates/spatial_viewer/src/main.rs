@@ -56,12 +56,12 @@ use spatial_viewer_ui::{
     BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
     ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
     DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, InterfaceScale,
-    LookCrosshair, MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings,
-    NavigationTargets, PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings,
-    PluginKeyboardFocus, PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings,
-    ScoreHudState, SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState,
-    TextEntry, TextEntryTarget, TypingFocus, UiInputCapture, UiSize, ViewSettings, ViewerNotices,
+    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
+    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
+    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
+    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
+    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
+    TextEntryTarget, TypingFocus, UiInputCapture, UiSize, ViewSettings, ViewerNotices,
     DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MIN_INTERFACE_SIZE,
 };
 
@@ -883,7 +883,6 @@ fn build_app(
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
         .insert_resource(settings.ui_size)
-        .init_resource::<InterfaceScale>()
         .insert_resource(settings.media.graphics().with_launch_solari(args.solari))
         .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
@@ -1108,10 +1107,8 @@ fn build_app(
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
         .add_systems(PreUpdate, read_controls())
-        .add_systems(
-            First,
-            spatial_viewer_ui::apply_ui_size.after(bevy::ecs::message::MessageUpdateSystems),
-        )
+        .add_plugins(spatial_viewer_ui::UiSizePlugin)
+        .add_plugins(menu_keys)
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -1174,7 +1171,7 @@ fn build_app(
                     (
                         apply_source_typing,
                         handle_start_menu_buttons,
-                        spatial_viewer_ui::discovery_panel::input.before(toggle_pause_menu),
+                        spatial_viewer_ui::discovery_panel::input,
                     )
                         .chain(),
                     (
@@ -1226,8 +1223,6 @@ fn build_app(
             Update,
             (
                 (
-                    toggle_pause_menu,
-                    // A wheel event can arrive with the pause shortcut.
                     fit_hud_right_column,
                     toggle_hud,
                     show_look_crosshair,
@@ -2809,6 +2804,19 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
     window.resolution.set_physical_resolution(size.x, size.y);
 }
 
+/// Opens and closes menus by key before anything finds out who has the
+/// pointer: the press or the wheel that comes in the same frame came later,
+/// and is no more for a scene that a menu covers.
+fn menu_keys(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        toggle_pause_menu
+            .after(spatial_viewer_ui::UiInputCaptureSystems)
+            .after(spatial_viewer_ui::update_control_input_state)
+            .before(scene_pointer::ScenePointerSystems::Aim),
+    );
+}
+
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
 /// clears, then the selection clears, then a question on the Plugins page is
@@ -3542,14 +3550,6 @@ pub(crate) fn cursor_to_render_target_position(
         return None;
     }
 
-    if cursor_position.x < 0.0
-        || cursor_position.x > window_size.x
-        || cursor_position.y < 0.0
-        || cursor_position.y > window_size.y
-    {
-        return None;
-    }
-
     Some(cursor_position / window_size * render_size.as_vec2())
 }
 
@@ -3805,8 +3805,9 @@ mod tests {
             Some(Vec2::new(400.0, 25.0))
         );
         assert_eq!(
-            cursor_to_render_target_position(&window, Vec2::new(1601.0, 500.0), render_size),
-            None
+            cursor_to_render_target_position(&window, Vec2::new(1700.0, 500.0), render_size),
+            Some(Vec2::new(850.0, 250.0)),
+            "where a press can be held"
         );
     }
 
@@ -4376,6 +4377,64 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_with_the_pause_key_is_not_for_the_scene() {
+        let mut app = crate::test_fixtures::scene_app();
+        /// What was told whoever passes presses and the wheel on: windows,
+        /// plugins and the Discover panel with its cards.
+        #[derive(Resource, Default)]
+        struct Delivered(bool);
+
+        let deliver = |pointer: Res<ScenePointer>, mut delivered: ResMut<Delivered>| {
+            delivered.0 = pointer.pressed().is_some() || pointer.wheel() != 0.0;
+        };
+        app.add_plugins((scene_pointer::ScenePointerPlugin, menu_keys))
+            .init_resource::<Delivered>()
+            .add_systems(
+                PreUpdate,
+                (
+                    spatial_viewer_ui::update_ui_input_capture
+                        .in_set(spatial_viewer_ui::UiInputCaptureSystems),
+                    deliver.in_set(scene_pointer::ScenePointerSystems::Deliver),
+                ),
+            )
+            .add_systems(Update, apply_fly_speed_wheel);
+        let size = UVec2::new(800, 600);
+        let cursor = Some(size.as_vec2() * 0.5);
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+        crate::test_fixtures::camera_at(Transform::IDENTITY)
+            .with_viewport(size)
+            .spawn(app.world_mut());
+        let select = crate::test_fixtures::mouse_button(&app, Action::Select);
+        let pause = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let speed = |app: &App| app.world().resource::<NavigationSettings>().base_speed;
+        app.update();
+
+        // Opening the menu, closing it, and with it closed.
+        for (pauses, paused, scene_scrolls) in [
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let before = speed(&app);
+            let world = app.world_mut();
+            world.resource_mut::<ButtonInput<KeyCode>>().reset(pause);
+            if pauses {
+                world.resource_mut::<ButtonInput<KeyCode>>().press(pause);
+            }
+            let mut buttons = world.resource_mut::<ButtonInput<MouseButton>>();
+            buttons.reset(select);
+            buttons.press(select);
+            crate::test_fixtures::scroll(world, 1.0);
+            app.update();
+            assert_eq!(app.world().resource::<PauseMenuState>().paused, paused);
+            let pointer = app.world().resource::<scene_pointer::ScenePointer>();
+            assert_eq!(pointer.pressed().is_some(), scene_scrolls);
+            assert_eq!(app.world().resource::<Delivered>().0, scene_scrolls);
+            assert_eq!(speed(&app) != before, scene_scrolls, "paused: {paused}");
+        }
+    }
+
+    #[test]
     fn the_controls_key_leaves_the_box_behind_the_sheet() {
         use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget};
 
@@ -4670,12 +4729,12 @@ mod tests {
             .add_systems(Startup, |mut commands: Commands| {
                 spawn_viewer_ui(&mut commands);
             })
+            .add_plugins(menu_keys)
             .add_systems(
                 Update,
                 (
                     handle_pause_menu_buttons,
                     handle_audio_buttons,
-                    toggle_pause_menu,
                     update_pause_panels,
                     update_settings_sliders,
                     update_start_panels,

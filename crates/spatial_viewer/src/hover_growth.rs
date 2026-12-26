@@ -714,7 +714,7 @@ mod tests {
         let pressed_at = drawn_factor(&app);
         assert!(pressed_at > 1.0 && pressed_at < MOST_GROWTH, "{pressed_at}");
         let mut pointer = ScenePointer::default();
-        pointer.hold_for_test(PointerTarget::Picture(ID), false);
+        pointer.hold_for_test(PointerTarget::Picture(ID), false, None);
         app.insert_resource(pointer);
         test_fixtures::advance_frames(&mut app, 30);
         assert_eq!(drawn_factor(&app), pressed_at);

@@ -4240,20 +4240,21 @@ impl BaseBillboardAtlas {
                     continue;
                 }
                 let t = (center - ray_origin).dot(normal) / denom;
-                if t <= 0.0 || best.is_some_and(|hit| t >= hit.distance) {
+                let image_id = self.image_ids[slot as usize];
+                let hit = BillboardHit {
+                    image_id,
+                    distance: t,
+                };
+                if t <= 0.0 || best.is_some_and(|best| best.order(&hit).is_le()) {
                     continue;
                 }
                 let hit_offset = (ray_origin + ray_direction * t) - center;
-                let image_id = self.image_ids[slot as usize];
                 let reach = growth.map_or(1.0, |growth| growth.reach_of_drawn(image_id));
                 let scale = inst.center_and_scale[3] * self.world_size * reach;
                 let hx = inst.half_extents[0] * scale;
                 let hy = inst.half_extents[1] * scale;
                 if hit_offset.dot(right).abs() <= hx && hit_offset.dot(up).abs() <= hy {
-                    best = Some(BillboardHit {
-                        image_id,
-                        distance: t,
-                    });
+                    best = Some(hit);
                 }
             }
         }
@@ -4339,12 +4340,8 @@ fn combine_billboard_hit(
             growth,
         )
     });
-    match (hero_hit, base_hit) {
-        (Some(a), Some(b)) => Some(if b.distance < a.distance { b } else { a }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let hits = [hero_hit, base_hit].into_iter().flatten();
+    hits.min_by(BillboardHit::order)
 }
 
 /// Updates the shared dual-tier (Base + Mid) billboard uniform block once per
@@ -4581,6 +4578,34 @@ mod tests {
     use super::*;
     use crate::media_decode::encode_base_tile_from_rgba;
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn a_picture_loaded_or_not_wins_a_tie_by_its_id() {
+        let atlas = BaseBillboardAtlas::showing_picture_at(Vec3::NEG_Z * 8.0, 2.0, true);
+        let nearest = |loaded| {
+            combine_billboard_hit(
+                Some(&atlas),
+                None,
+                None,
+                None,
+                None,
+                loaded,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                &GlobalTransform::IDENTITY,
+            )
+            .unwrap()
+        };
+        let tile = nearest(None);
+        assert_eq!(tile.image_id, 1);
+        for loaded in [0, 2] {
+            let hit = BillboardHit {
+                image_id: loaded,
+                ..tile
+            };
+            assert_eq!(nearest(Some(hit)).image_id, loaded.min(1));
+        }
+    }
 
     #[test]
     fn atlas_submission_cannot_overlap_blas_compaction() {

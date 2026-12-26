@@ -1,6 +1,8 @@
 //! What the scene itself offers the pointer: every [`PointerSurface`], and
 //! the catalog's pictures and folders.
 
+use std::cmp::Ordering;
+
 use bevy::prelude::*;
 
 use super::{PointerHit, PointerLayer, PointerOffers, PointerSurface, PointerTarget, Region};
@@ -9,6 +11,7 @@ use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::hover_growth::HoverGrowth;
 use crate::image_loading::MediaBillboard;
 use crate::image_morph::ImageMorph;
+use crate::manual_spacing::ImagePointIndex;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::{ExplorerScene, FlyCamera};
 
@@ -21,6 +24,12 @@ pub(super) fn offer_surfaces(
         &InheritedVisibility,
     )>,
 ) {
+    offers.keep_held(|held| match held {
+        PointerTarget::Surface(entity) => surfaces
+            .get(*entity)
+            .is_ok_and(|(_, surface, _, visibility)| visibility.get() && !surface.is_empty()),
+        _ => false,
+    });
     let Some((origin, direction)) = offers.ray() else {
         return;
     };
@@ -48,11 +57,13 @@ pub(super) fn offer_surfaces(
     }
 }
 
-/// Offers the nearest picture, whatever shows it, and the folder there: its
-/// closed cube, or its tag or close icon, which stand in for their own cube.
+/// Offers the nearest picture, whatever shows it, the nearest folder's tag or
+/// close icon, and the closed cube there. (The first of a folder's own wins
+/// where they touch.)
 pub(crate) fn offer_catalog(
     mut offers: ResMut<PointerOffers>,
     scene: Option<Res<ExplorerScene>>,
+    index: Option<Res<ImagePointIndex>>,
     morph: Option<Res<ImageMorph>>,
     handles: Option<Res<FolderHandles>>,
     simulation: Option<Res<crate::scenery::Simulation>>,
@@ -60,9 +71,21 @@ pub(crate) fn offer_catalog(
     camera: Query<&GlobalTransform, With<FlyCamera>>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
 ) {
-    let (Some((origin, direction)), Some(scene), Ok(camera)) =
-        (offers.ray(), scene, camera.single())
-    else {
+    let Some(scene) = scene else {
+        return;
+    };
+    // Folders cannot be seen while a morph has their images.
+    let shows_folders = !morph.as_ref().is_some_and(|morph| morph.is_displacing());
+    offers.keep_held(|held| match held {
+        PointerTarget::Picture(image_id) => {
+            (index.as_ref()).is_some_and(|index| index.get(*image_id).is_some())
+        }
+        PointerTarget::Folder(key) => {
+            shows_folders && scene.folders.get(key).is_some_and(|folder| folder.visible)
+        }
+        _ => false,
+    });
+    let (Some((origin, direction)), Ok(camera)) = (offers.ray(), camera.single()) else {
         return;
     };
     let mut offer = |target, region, distance: f32| {
@@ -92,22 +115,14 @@ pub(crate) fn offer_catalog(
             hit.distance,
         );
     }
-    let handle = handles
-        .and_then(|handles| handles.hit(origin, direction))
-        .filter(|handle| picture.is_none_or(|hit| handle.distance < hit.distance));
-    if let Some(handle) = &handle {
+    if let Some(handle) = handles.and_then(|handles| handles.hit(origin, direction)) {
         let region = match handle.kind {
             FolderHandleKind::Label => Region::Handle,
             FolderHandleKind::Close => Region::Control,
         };
-        offer(
-            PointerTarget::Folder(handle.key.clone()),
-            region,
-            handle.distance,
-        );
+        offer(PointerTarget::Folder(handle.key), region, handle.distance);
     }
-    // Folders cannot be seen while a morph has their images.
-    if morph.is_some_and(|morph| morph.is_displacing()) {
+    if !shows_folders {
         return;
     }
     let folder = scene.folders.pressed_folder_at(
@@ -121,7 +136,6 @@ pub(crate) fn offer_catalog(
                 .unwrap_or(folder.center)
         },
     );
-    let folder = folder.filter(|(key, _)| handle.is_none_or(|handle| handle.key != **key));
     if let Some((key, distance)) = folder {
         offer(
             PointerTarget::Folder(key.clone()),
@@ -137,6 +151,15 @@ pub(crate) struct BillboardHit {
     pub(crate) image_id: usize,
     /// World distance from the ray's origin.
     pub(crate) distance: f32,
+}
+
+impl BillboardHit {
+    /// Nearest first, and at the same distance in the order of
+    /// [`PointerTarget`].
+    pub(crate) fn order(&self, other: &Self) -> Ordering {
+        let by_distance = self.distance.total_cmp(&other.distance);
+        by_distance.then(self.image_id.cmp(&other.image_id))
+    }
 }
 
 /// Nearest visible billboard (image or video) whose picture is under the
@@ -162,7 +185,7 @@ fn nearest_billboard_hit(
                 distance,
             })
         })
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+        .min_by(BillboardHit::order)
 }
 
 /// As [`nearest_billboard_hit`], but among all items while a morph shows them,
@@ -186,5 +209,5 @@ pub(crate) fn nearest_picture_hit(
     [loaded, morphed]
         .into_iter()
         .flatten()
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+        .min_by(BillboardHit::order)
 }

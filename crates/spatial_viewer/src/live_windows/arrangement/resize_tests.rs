@@ -469,7 +469,7 @@ fn undo_and_redo_shortcuts_wait_for_the_pointer_to_release() {
     ] {
         app.world_mut()
             .resource_mut::<ScenePointer>()
-            .hold_for_test(PointerTarget::Surface(root), true);
+            .hold_for_test(PointerTarget::Surface(root), true, None);
 
         let shortcut = |app: &mut App| {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
@@ -819,9 +819,11 @@ fn undo_follows_real_drags_out_of_the_row_and_back_into_it() {
         let cursor = camera.world_to_viewport(&eye.into(), at).unwrap();
         set_primary_cursor(app.world_mut(), Some(cursor));
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseMotion {
-                delta: Vec2::splat(60.),
-            });
+            .write_message(bevy::window::WindowEvent::from(
+                bevy::input::mouse::MouseMotion {
+                    delta: Vec2::splat(60.),
+                },
+            ));
         app.update();
     };
     let button = |app: &mut App, down: bool| {

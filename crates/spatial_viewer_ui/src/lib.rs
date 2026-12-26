@@ -40,8 +40,8 @@ mod hud_frame;
 pub mod hud_style;
 pub use hud_frame::{
     fit_hud_right_column, hud_dock_rect, hud_gizmo_rect, hud_right_column_max_height,
-    hud_safe_frame, pause_menu_captures_input, HudRightColumn, HUD_GIZMO_MAX, HUD_INSET,
-    HUD_MAX_ASPECT,
+    hud_safe_frame, pause_menu_captures_input, wheel_notches, HudRightColumn, HUD_GIZMO_MAX,
+    HUD_INSET, HUD_MAX_ASPECT,
 };
 pub use hud_style::FontSettings;
 pub use pause_window::{update_pause_panels, PAGE_LIST};
@@ -50,7 +50,7 @@ mod kit;
 mod layout_audit;
 pub use layout_audit::{LayoutAudit, LayoutFault, LayoutFaultKind};
 pub use ui_size::{
-    apply_ui_size, handle_ui_size_controls, update_ui_size_text, InterfaceScale, UiSize,
+    handle_ui_size_controls, update_ui_size_text, InterfaceScale, UiSize, UiSizePlugin,
     MIN_INTERFACE_SIZE,
 };
 mod look_crosshair;
@@ -79,7 +79,7 @@ pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHud
 pub mod discovery_panel;
 pub use discovery_panel::{
     DiscoverInWorld, DiscoverPanelPlugin, DiscoverTileCommand, DiscoverUiPointer,
-    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, PanelButton,
     PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
 };
 mod search_panel;
@@ -142,9 +142,9 @@ pub use input_bindings::{
     capture_binding, read_controls, tab_key_events, update_control_input_state,
     update_typing_focus, Action, ActionCategory, ActionContext, BindingConflict, BindingEditor,
     BindingRefusal, BindingSlot, BindingSource, Chord, ControlBindings, ControlInput,
-    ControlInputState, DefaultBinding, Gesture, HoldMode, Input, KeyRouter, Modifier, Modifiers,
-    PluginKeyNav, PluginKeyboardFocus, Slots, TypingFocus, UiPointerInput, WindowKeyboardFocus,
-    SLOT_COUNT,
+    ControlInputState, DefaultBinding, Gesture, HoldMode, Input, InputFrameSystems, InputFrames,
+    InputFramesPlugin, InputTime, KeyRouter, Modifier, Modifiers, PluginKeyNav,
+    PluginKeyboardFocus, Slots, TypingFocus, UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
 pub use panel_shortcuts::{apply_panel_shortcut, read_panel_shortcut, PanelShortcut};
@@ -801,6 +801,10 @@ pub struct UiInputCapture {
     /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
     /// interactive 3D primitive).
     pub pointer_over_plugin_surface: bool,
+    /// A press that began in the scene is held, or ends this frame: the
+    /// wheel and a right-click belong to what it holds, whatever the pointer
+    /// is over. Set after this snapshot is taken, once the scene knows.
+    pub scene_holds_pointer: bool,
     /// True while right-drag camera look has crossed its drag threshold and is
     /// actively turning the camera. Updated by the viewer's look-drag system.
     pub look_dragging: bool,
@@ -849,7 +853,8 @@ pub fn update_ui_input_capture(
     // Discover opens as a fullscreen modal without pausing; either one pauses
     // world navigation and right-drag camera look. Per-frame overlay flags
     // (`context_menu_open`, `pointer_over_live_window`,
-    // `pointer_over_plugin_surface`, `look_dragging`) reset here every frame
+    // `pointer_over_plugin_surface`, `scene_holds_pointer`, `look_dragging`)
+    // reset here every frame
     // before their owners re-assert them.
     let discover_modal_open = discover_modal_open(&pause_menu, in_world.as_deref());
     let next = UiInputCapture {
@@ -858,6 +863,7 @@ pub fn update_ui_input_capture(
         context_menu_open: false,
         pointer_over_live_window: false,
         pointer_over_plugin_surface: false,
+        scene_holds_pointer: false,
         look_dragging: false,
     };
     capture.set_if_neq(next);
@@ -2443,14 +2449,16 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
 
 pub fn handle_navigation_buttons(
     mut navigation: ResMut<NavigationSettings>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         if matches!(button, ViewerUiButton::SetSpeedFromSlider) {
             navigation.set_speed_from_slider(fraction);
         }
@@ -2503,7 +2511,7 @@ pub type MenuSliderQuery<'w, 's> = Query<
 /// is, through the frame the button is released.
 pub(crate) fn dragged_sliders<'a>(
     sliders: &'a MenuSliderQuery,
-    mouse_buttons: Option<&'a ButtonInput<MouseButton>>,
+    is_held: bool,
     active_slider: Option<&'a menu_style::ActiveMenuSlider>,
 ) -> impl Iterator<Item = (ViewerUiButton, f32)> + 'a {
     sliders
@@ -2514,7 +2522,7 @@ pub(crate) fn dragged_sliders<'a>(
                 interaction,
                 slider,
                 cursor,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 None,
             )?;
@@ -2526,7 +2534,7 @@ pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
     mut billboard_controls: ResMut<BillboardControls>,
     scores: Res<ScoreHudState>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
     interaction_query: ButtonInteractionQuery,
@@ -2540,7 +2548,7 @@ pub fn handle_billboard_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2800,7 +2808,7 @@ pub(crate) fn interface_cursor_position(
 
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2814,7 +2822,7 @@ pub fn handle_resolution_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2888,7 +2896,7 @@ pub fn update_font_settings_ui(
 
 pub fn handle_audio_buttons(
     mut audio_settings: ResMut<AudioSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2902,7 +2910,7 @@ pub fn handle_audio_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
