@@ -220,7 +220,7 @@ pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
             margin: UiRect::left(Val::Px(6.0)),
             ..key_node()
         },
-        ViewerUiButton::Discover(Action::Open),
+        (ViewerUiButton::Discover(Action::Open), HoverTip::default()),
         (Text::new("Discover images\u{2026}"), OpenLabel),
     );
 }
@@ -487,19 +487,37 @@ pub fn input(
             (Interaction::Pressed, ViewerUiButton::Discover(Action::Open))
         )
     });
-    if pressed_open && panel.available() {
-        controls.blur_text();
-        // The catalog control panel opens this key; collapse it so its tray
-        // does not cover the in-world gallery billboard.
-        controls.pill_expanded = false;
-        entry.cancel();
-        panel.open_plain();
-        crate::open_discovery_with_capture(
+    if pressed_open {
+        open(
+            &mut panel,
             &mut pause,
             in_world.as_deref(),
             ui_capture.as_deref_mut(),
+            &mut entry,
+            &mut controls,
         );
     }
+}
+
+/// Opens Discover, when the catalog has something to discover with.
+pub(crate) fn open(
+    panel: &mut Panel,
+    pause: &mut PauseMenuState,
+    in_world: Option<&DiscoverInWorld>,
+    ui_capture: Option<&mut crate::UiInputCapture>,
+    entry: &mut TextEntry,
+    controls: &mut ControlPanelState,
+) {
+    if !panel.available() {
+        return;
+    }
+    controls.blur_text();
+    // The catalog control panel holds this key; collapse it so its tray does
+    // not cover the in-world gallery billboard.
+    controls.pill_expanded = false;
+    entry.cancel();
+    panel.open_plain();
+    crate::open_discovery_with_capture(pause, in_world, ui_capture);
 }
 
 /// Collapses the right column's drawers each time Discover is asked for, as its
@@ -509,7 +527,6 @@ fn collapse_right_drawers(
     pause: Res<PauseMenuState>,
     mut answered: Local<u32>,
     navigation: Option<ResMut<crate::NavigationSettings>>,
-    debug: Option<ResMut<crate::DebugSettings>>,
     metrics: Option<ResMut<crate::PerformanceMetrics>>,
     plugins: Option<ResMut<crate::plugin_surfaces::PluginUiSurfaces>>,
 ) {
@@ -519,9 +536,6 @@ fn collapse_right_drawers(
     *answered = pause.discover_requests;
     if let Some(mut navigation) = navigation.filter(|it| it.speed_pill_expanded) {
         navigation.speed_pill_expanded = false;
-    }
-    if let Some(mut debug) = debug.filter(|it| it.debug_pill_expanded) {
-        debug.debug_pill_expanded = false;
     }
     if let Some(mut metrics) = metrics.filter(|it| it.metrics_pill_expanded) {
         metrics.metrics_pill_expanded = false;

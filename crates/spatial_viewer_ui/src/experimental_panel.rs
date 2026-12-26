@@ -927,6 +927,34 @@ fn spawn_dynamic_button(
     );
 }
 
+/// Tools for looking into the catalog and the viewer: the distance overlay
+/// and the benchmark.
+pub(crate) fn spawn_developer_tray(body: &mut ChildSpawnerCommands) {
+    spawn_tray(body, Some("Developer")).with_children(|tray| {
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleDistanceIndicator,
+            None,
+            "Color the gaps between neighbors by their original distance",
+            (),
+        );
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::StartBenchmark, "Run catalog benchmark"),
+                (ViewerUiButton::CycleBenchmarkDuration, "Duration"),
+            ],
+            KeyRow::Raised,
+        );
+        spawn_menu_text(tray, ViewerUiText::BenchmarkStatus, MenuInk::PRIMARY);
+        tray.spawn((
+            Text::default(),
+            MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+            ViewerUiText::BenchmarkDetails,
+        ));
+    });
+}
+
 pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
     let panel = menu_chassis(ViewerUiPanel::PauseExperimental, 500.0);
     overlay.spawn(panel).with_children(|screen| {
@@ -1030,6 +1058,7 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                                 ViewerUiText::ExperimentalTonemappingLabel,
                             );
                         });
+                        spawn_developer_tray(body);
                     });
             });
 

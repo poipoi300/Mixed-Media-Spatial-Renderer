@@ -845,13 +845,13 @@ impl Controls {
         }
 
         widgets.extend(self.notes.iter().map(Note::widget));
-        widgets.push(slider(
+        widgets.push(log_scaled(slider(
             "scale",
             "Scale",
             self.scale,
             [0.1, self.scale.max(10.0).ceil().min(60.0), 0.1],
             "view",
-        ));
+        )));
         widgets.push(toggle("even_grid", "Even grid", self.even_grid, "view"));
         let orders = [
             ("projection", "Projection"),
@@ -987,7 +987,7 @@ impl Controls {
                   "value": SEARCH_MODES[self.search_mode as usize].0, "options": options(&SEARCH_MODES),
                   "submits": true, "persist": "none" },
                 slider("threshold", "Similarity threshold", f64::from(self.threshold), [0.0, 1.0, 0.01], "none"),
-                slider("top_k", "Top K", self.top_k as f64, [1.0, 500.0, 1.0], "none")
+                log_scaled(slider("top_k", "Top K", self.top_k as f64, [1.0, 500.0, 1.0], "none"))
             ]
         })
     }
@@ -1013,6 +1013,12 @@ fn slider(id: &str, label: &str, value: f64, [min, max, step]: [f64; 3], persist
     json!({ "kind": "slider", "id": id, "label": label, "value": value,
             "minimum": min, "maximum": max, "step": step, "submits": true,
             "editable": true, "meter_style": "matrix", "persist": persist })
+}
+
+/// The same slider with its low end spread out.
+fn log_scaled(mut slider: Value) -> Value {
+    slider["scale"] = json!("log");
+    slider
 }
 
 fn toggle(id: &str, label: &str, value: bool, persist: &str) -> Value {

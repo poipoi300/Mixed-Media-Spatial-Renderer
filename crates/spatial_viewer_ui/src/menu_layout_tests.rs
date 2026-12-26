@@ -250,8 +250,9 @@ fn discover_fills_its_world_surface_and_restores_the_overlay_limits() {
 #[test]
 fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
     for (size, overlaps) in [
-        (UVec2::new(960, 540), true),
-        (UVec2::new(1600, 1000), false),
+        // The speed readout reaches under the menu; undo and redo stay clear.
+        (UVec2::new(960, 540), [true, false]),
+        (UVec2::new(1600, 1000), [false, false]),
     ] {
         let mut app = layout_fixture();
         app.add_systems(
@@ -278,7 +279,8 @@ fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
         let menu_rect = rect(world, menu);
         assert_eq!(menu_rect.center().x, size.x as f32 * 0.5);
         let before_resume = [speed, edit].map(|pill| rect(world, pill));
-        for (pill, bounds) in [speed, edit].into_iter().zip(before_resume) {
+        for ((pill, bounds), overlaps) in [speed, edit].into_iter().zip(before_resume).zip(overlaps)
+        {
             assert_eq!(!bounds.intersect(menu_rect).is_empty(), overlaps);
             let visibility = if overlaps {
                 Visibility::Hidden
@@ -6348,7 +6350,6 @@ mod discover_layout_tests {
 
         let mut app = discover_in(true);
         app.insert_resource(crate::NavigationSettings::new(10.0, 10.0))
-            .init_resource::<crate::DebugSettings>()
             .init_resource::<crate::PerformanceMetrics>()
             .init_resource::<PluginUiSurfaces>();
         app.world_mut()
@@ -6376,9 +6377,6 @@ mod discover_layout_tests {
                 .resource_mut::<crate::NavigationSettings>()
                 .speed_pill_expanded = true;
             world
-                .resource_mut::<crate::DebugSettings>()
-                .debug_pill_expanded = true;
-            world
                 .resource_mut::<crate::PerformanceMetrics>()
                 .metrics_pill_expanded = true;
             world
@@ -6391,7 +6389,6 @@ mod discover_layout_tests {
                 world
                     .resource::<crate::NavigationSettings>()
                     .speed_pill_expanded,
-                world.resource::<crate::DebugSettings>().debug_pill_expanded,
                 world
                     .resource::<crate::PerformanceMetrics>()
                     .metrics_pill_expanded,
@@ -6403,24 +6400,23 @@ mod discover_layout_tests {
         };
         expand(&mut app);
         settle(&mut app);
-        assert_eq!(expanded(&app), [true; 4], "closed Discover leaves drawers");
+        assert_eq!(expanded(&app), [true; 3], "closed Discover leaves drawers");
         for _ in 0..2 {
             app.world_mut()
                 .resource_mut::<PauseMenuState>()
                 .open_discovery();
             settle(&mut app);
-            assert_eq!(expanded(&app), [false; 4]);
+            assert_eq!(expanded(&app), [false; 3]);
             // Opened again by hand, they stay open while Discover is.
             expand(&mut app);
             settle(&mut app);
-            assert_eq!(expanded(&app), [true; 4]);
+            assert_eq!(expanded(&app), [true; 3]);
         }
 
         let written = |app: &App| {
             let world = app.world();
             [
                 world.get_resource_change_ticks::<crate::NavigationSettings>(),
-                world.get_resource_change_ticks::<crate::DebugSettings>(),
                 world.get_resource_change_ticks::<crate::PerformanceMetrics>(),
                 world.get_resource_change_ticks::<PluginUiSurfaces>(),
             ]

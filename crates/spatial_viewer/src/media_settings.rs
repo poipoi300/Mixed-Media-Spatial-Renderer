@@ -219,6 +219,8 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
+    /// Whether the billboards pill's counters are unfolded.
+    billboard_counters_open: bool,
     billboard_texture_sharpness: f32,
     /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
     tile_cache_enabled: bool,
@@ -299,6 +301,7 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            billboard_counters_open: false,
             billboard_texture_sharpness: BillboardControls::DEFAULT_TEXTURE_SHARPNESS,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
@@ -408,6 +411,7 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
+    counters_open: bool,
     texture_sharpness: f32,
     /// Remembered Tier-0 single-file BC1+zstd tile disk cache toggle.
     tile_cache_enabled: bool,
@@ -475,6 +479,7 @@ impl MediaSettings {
             scenery: saved.scenery.scene,
             graphics: saved.graphics.unwrap_or(saved.scenery.legacy_graphics),
             grow_on_hover: saved.billboard_grow_on_hover,
+            counters_open: saved.billboard_counters_open,
             texture_sharpness: saved.billboard_texture_sharpness.clamp(0.0, 1.0),
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
@@ -522,6 +527,11 @@ impl MediaSettings {
         self.grow_on_hover
     }
 
+    /// Whether the billboards pill's counters were unfolded.
+    pub fn counters_open(&self) -> bool {
+        self.counters_open
+    }
+
     pub fn texture_sharpness(&self) -> f32 {
         self.texture_sharpness
     }
@@ -567,6 +577,10 @@ impl MediaSettings {
     fn follow_billboard_controls(&mut self, billboard_controls: &BillboardControls) {
         if billboard_controls.grow_on_hover != self.grow_on_hover {
             self.grow_on_hover = billboard_controls.grow_on_hover;
+            self.mark_changed();
+        }
+        if billboard_controls.counters_open != self.counters_open {
+            self.counters_open = billboard_controls.counters_open;
             self.mark_changed();
         }
         let sharpness = billboard_controls.texture_sharpness();
@@ -679,6 +693,7 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
+            billboard_counters_open: self.counters_open,
             billboard_texture_sharpness: self.texture_sharpness,
             tile_cache_enabled: self.tile_cache_enabled,
             tile_cache_budget_mib: self.tile_cache_budget_mib,
@@ -1033,6 +1048,7 @@ mod tests {
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
+        billboards.counters_open = true;
         billboards.texture_sharpness = 0.75;
         billboards.tile_cache_enabled = false;
         billboards.tile_cache_budget_mib = 256;
@@ -1048,6 +1064,7 @@ mod tests {
         let reloaded_check = MediaSettings::from_file(decoded.clone(), None);
         assert_eq!(reloaded_check.scenery(), settings.scenery());
         assert!(!reloaded_check.grow_on_hover());
+        assert!(reloaded_check.counters_open());
         assert_eq!(reloaded_check.texture_sharpness(), 0.75);
         assert!(!reloaded_check.tile_cache_enabled());
         assert_eq!(reloaded_check.tile_cache_budget_mib(), 256);
@@ -1071,6 +1088,7 @@ mod tests {
         assert_eq!(old.discover_ui_mode, SavedDiscoverUiMode::InWorld);
         assert_eq!(old.discover_ui_mode.mode(), DiscoverUiMode::InWorld);
         assert!(old.billboard_grow_on_hover);
+        assert!(!old.billboard_counters_open);
         assert_eq!(old.tile_cache_enabled, DEFAULT_TILE_CACHE_ENABLED);
         assert_eq!(old.tile_cache_budget_mib, DEFAULT_TILE_CACHE_MIB);
         assert_eq!(old.splat_quality, "quality");

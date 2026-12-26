@@ -337,6 +337,9 @@ the horizon, except in *Free look*, which keeps the view turned as it is.
 | `K` / `J` / `L` | Play or pause / seek back 5 seconds / seek forward 5 seconds on the hovered video or selected videos |
 | Right `Ctrl` | Take keyboard focus back from a live window |
 | `Esc` | Leave a text field, clear the selection, open the pause menu or step back through menus |
+| `Ctrl+F` | Open or close Search, with the cursor in its box |
+| `Ctrl+I` / `Ctrl+O` | Open or close Discover / the catalog's sources |
+| `Ctrl+B` / `Ctrl+G` | Open or close Billboards / Folders |
 | `H` | Hide or show panels, the axis gizmo and video controls |
 
 In the menus, `Tab` and `Shift`+`Tab` go through the controls and the arrow
@@ -374,7 +377,6 @@ undo or redo.
 - **Navigation** sets the base speed with a slider, which follows the mouse
   wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
   bearings.
-- **Developer** includes the [catalog benchmark](docs/benchmarking.md).
 
 Click a face of the axis gizmo to snap the camera to that axis. Click the
 same face again to look from the opposite direction.
