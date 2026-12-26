@@ -3207,6 +3207,77 @@ mod discover_layout_tests {
         }
     }
 
+    /// Taps `key` with its real event.
+    fn rv_tap(app: &mut App, key_code: KeyCode) {
+        use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+        for state in [
+            bevy::input::ButtonState::Pressed,
+            bevy::input::ButtonState::Released,
+        ] {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Unidentified(NativeKey::Unidentified),
+                state,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            settle(app);
+        }
+    }
+
+    #[test]
+    fn the_arrows_bring_each_picture_into_view_and_ring_it_while_the_grid_has_them() {
+        let mut app = rv_review(UVec2::new(1440, 900), 100);
+        app.add_systems(
+            PreUpdate,
+            crate::update_control_input_state.after(bevy::input::InputSystems),
+        );
+        let ringed = |app: &mut App| -> Vec<(String, Rect)> {
+            let world = app.world_mut();
+            let shown: Vec<_> = world
+                .query::<(Entity, &ReviewTileSlot, &Outline, &Node)>()
+                .iter(world)
+                .filter(|(_, _, outline, node)| {
+                    node.display != Display::None && outline.width.ne(&Val::Px(0.0))
+                })
+                .map(|(entity, slot, ..)| (entity, slot.digest.clone()))
+                .collect();
+            shown
+                .into_iter()
+                .map(|(entity, digest)| (digest, logical_rect(world, entity)))
+                .collect()
+        };
+        let viewport = rv_one::<crate::discovery_panel::review::ReviewGridViewport>(&mut app);
+        let view = logical_rect(app.world(), viewport);
+        for (key, count) in [(KeyCode::ArrowDown, 8), (KeyCode::ArrowUp, 8)] {
+            for step in 0..count {
+                rv_tap(&mut app, key);
+                let shown = ringed(&mut app);
+                let [(digest, rect)] = &shown[..] else {
+                    panic!("{key:?} {step}: one picture has the ring, not {shown:?}");
+                };
+                assert!(
+                    rect.min.y >= view.min.y - 0.5 && rect.max.y <= view.max.y + 0.5,
+                    "{key:?} {step}: {digest} at {rect:?} is out of {view:?}"
+                );
+            }
+        }
+        let focused = |app: &App| {
+            let review = &app.world().resource::<Panel>().review;
+            review.focused_digest.clone()
+        };
+        let before = focused(&app);
+        assert!(before.is_some());
+        rv_tap(&mut app, KeyCode::Tab);
+        assert!(
+            ringed(&mut app).is_empty(),
+            "the ring is on another control"
+        );
+        rv_tap(&mut app, KeyCode::ArrowDown);
+        assert_eq!(focused(&app), before, "and the arrows are its");
+    }
+
     #[test]
     fn preview_keeps_the_scrolled_review_grid_stable_behind_it() {
         use crate::discovery_panel::review::ReviewGridPoolMeta;
