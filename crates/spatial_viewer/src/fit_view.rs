@@ -17,7 +17,7 @@ use crate::image_loading::{
 };
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
-use crate::scene_pointer::RightDragCursorState;
+use crate::scene_pointer::{PointerTarget, RightDragCursorState, ScenePointer};
 use crate::{ExplorerScene, FlyCamera};
 use spatial_viewer_ui::BillboardFacingAxis;
 
@@ -174,12 +174,34 @@ impl CameraByHand<'_> {
     }
 }
 
-/// Starts a flight that fits the selection to the view when the fit key is
-/// pressed, or everything the scene shows when nothing is selected or the
-/// fit-all key is.
+/// Asks for the picture or video of this image id to be fitted to the view.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FitPicture(pub(crate) usize);
+
+/// The picture this frame's double-click flies to and selects. Two clicks on
+/// a video stay two clicks, and so do two that add to the selection.
+pub(crate) fn double_clicked_picture(
+    pointer: &ScenePointer,
+    input: &ControlInput,
+    scene: &ExplorerScene,
+) -> Option<usize> {
+    let &PointerTarget::Picture(image_id) = pointer.double_clicked()? else {
+        return None;
+    };
+    let is_picture = |point: &BillboardPoint| point.image_id == image_id && !point.is_video;
+    (!input.pressed(Action::AddToSelection) && scene.image_points.iter().any(is_picture))
+        .then_some(image_id)
+}
+
+/// Starts a flight that fits something to the view: the selection when the
+/// fit key is pressed, everything the scene shows when nothing is selected or
+/// the fit-all key is, and a picture that is double-clicked or asked for by
+/// [`FitPicture`].
 pub(crate) fn fit_selection_to_view(
     input: ControlInput,
     mode: Res<CameraMode>,
+    pointer: Res<ScenePointer>,
+    mut asked: MessageReader<FitPicture>,
     pause_menu: Res<PauseMenuState>,
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
@@ -190,11 +212,18 @@ pub(crate) fn fit_selection_to_view(
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
     mut flight: ResMut<CameraFlight>,
 ) {
+    let asked = asked.read().last().map(|&FitPicture(image_id)| image_id);
+    let picture = asked.or_else(|| double_clicked_picture(&pointer, &input, &scene));
     let fit_all = input.just_pressed(Action::FitAll);
-    if pause_menu.paused || !(fit_all || input.just_pressed(Action::FitSelection)) {
+    let fits = picture.is_some() || fit_all || input.just_pressed(Action::FitSelection);
+    if pause_menu.paused || !fits {
         return;
     }
-    let everything = fit_all || selection.is_empty();
+    let everything = picture.is_none() && (fit_all || selection.is_empty());
+    let is_fitted = |image_id: usize| match picture {
+        Some(picture) => image_id == picture,
+        None => selection.is_selected(image_id),
+    };
     let Ok((camera_transform, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
@@ -219,7 +248,7 @@ pub(crate) fn fit_selection_to_view(
         // a view it fills. What is loaded may know better what shape it is.
         let loaded: HashMap<usize, Vec2> = billboards
             .iter()
-            .filter(|billboard| selection.is_selected(billboard.image_id))
+            .filter(|billboard| is_fitted(billboard.image_id))
             .map(|billboard| {
                 (
                     billboard.image_id,
@@ -230,7 +259,7 @@ pub(crate) fn fit_selection_to_view(
         let pictures = scene
             .image_points
             .iter()
-            .filter(|point| selection.is_selected(point.image_id))
+            .filter(|point| is_fitted(point.image_id))
             .flat_map(|point| {
                 let half = loaded
                     .get(&point.image_id)
@@ -241,6 +270,7 @@ pub(crate) fn fit_selection_to_view(
             });
         let folders = selection
             .selected_folders()
+            .filter(|_| picture.is_none())
             .filter_map(|key| scene.folders.get(key))
             .filter(|folder| folder.visible)
             .flat_map(|folder| folder_corners(folder_center(folder), folder.size));
@@ -249,7 +279,9 @@ pub(crate) fn fit_selection_to_view(
     let placeable_corners = placeables
         .iter()
         .filter(|(entity, _, _, visibility)| {
-            visibility.get() && (everything || selection.is_placeable_selected(*entity))
+            let is_fitted =
+                everything || picture.is_none() && selection.is_placeable_selected(*entity);
+            visibility.get() && is_fitted
         })
         .flat_map(|(_, placeable, pose, _)| placeable.world_corners(pose));
     let corners: Vec<Vec3> = scene_corners.into_iter().chain(placeable_corners).collect();
@@ -791,7 +823,7 @@ mod tests {
     #[test]
     fn fit_shows_everything_when_nothing_is_selected_in_one_flight() {
         use bevy::ecs::system::RunSystemOnce;
-        use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+        use spatial_viewer_ui::ControlBindings;
 
         let mut scene = crate::test_fixtures::empty_scene();
         let points = [(0, [0.0; 3]), (1, [2.0, 0.0, 0.0]), (2, [4.0, 0.0, 0.0])];
@@ -804,18 +836,8 @@ mod tests {
             &crate::folders::ManualArrangement::default(),
         );
         scene.image_points = crate::folders::lay_out_points(&scene.projection, &input).points;
-        let mut app = crate::test_fixtures::bare_app();
-        app.insert_resource(scene)
-            .init_resource::<ControlBindings>()
-            .init_resource::<ControlInputState>()
-            .init_resource::<TypingFocus>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<SelectionState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<CameraFlight>()
-            .insert_resource(CameraMode::FreeLook);
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.insert_resource(CameraMode::FreeLook);
         app.world_mut().resource_mut::<PauseMenuState>().resume();
         let camera = crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 200.0))
             .with_projection(Projection::default())
@@ -870,6 +892,143 @@ mod tests {
             let (_, turned) = flight.flight.as_ref().unwrap().sample(1.0);
             assert_eq!(turned.is_none(), mode == CameraMode::FreeLook, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn a_double_click_flies_to_a_picture_as_fitting_it_does_and_to_nothing_else() {
+        use crate::folders::{FolderKey, FolderScene};
+        use crate::image_loading::make_test_resident;
+        use crate::scene_pointer::{PointerSurface, Region, ScenePointerPlugin};
+        use crate::test_fixtures;
+        use spatial_viewer_ui::ControlBindings;
+
+        const SIZE: UVec2 = UVec2::new(1280, 720);
+        /// Ahead of the camera, which does not look along an axis.
+        fn eye() -> Transform {
+            Transform::from_xyz(3.0, 2.0, 30.0).with_rotation(Quat::from_euler(
+                EulerRot::YXZ,
+                0.4,
+                -0.2,
+                0.3,
+            ))
+        }
+        let ahead = eye().transform_point(Vec3::new(0.0, 0.0, -20.0));
+        let app_with = |is_video: bool| {
+            let points = vec![
+                test_fixtures::point_with(1, ahead, |point| {
+                    point.source_size = Some(UVec2::new(1600, 900));
+                    point.is_video = is_video;
+                }),
+                test_fixtures::point(2, ahead + Vec3::Y * 40.0),
+            ];
+            let mut app = test_fixtures::scene_app_with(test_fixtures::scene_with_points(points));
+            app.add_plugins(ScenePointerPlugin)
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    std::time::Duration::from_millis(16),
+                ))
+                .add_systems(
+                    Update,
+                    (
+                        crate::manual_spacing::handle_selection_and_drag,
+                        fit_selection_to_view,
+                    )
+                        .chain(),
+                );
+            app.world_mut().resource_mut::<PauseMenuState>().resume();
+            test_fixtures::camera_at(eye())
+                .with_perspective(PerspectiveProjection {
+                    aspect_ratio: 1280.0 / 720.0,
+                    ..default()
+                })
+                .with_viewport(SIZE)
+                .spawn(app.world_mut());
+            let middle = SIZE.as_vec2() * 0.5;
+            test_fixtures::spawn_primary_window(app.world_mut(), SIZE, Some(middle));
+            app
+        };
+        let show_picture = |app: &mut App| {
+            let point = app.world().resource::<ExplorerScene>().image_points[0].clone();
+            let (entity, _) = make_test_resident(app.world_mut(), point);
+            let pose = Transform::from_translation(ahead).with_rotation(eye().rotation);
+            app.world_mut().entity_mut(entity).insert((
+                pose,
+                GlobalTransform::from(pose),
+                Visibility::Visible,
+            ));
+        };
+        let destination = |app: &App| app.world().resource::<CameraFlight>().destination();
+        let double_click = |app: &mut App| {
+            let button = test_fixtures::mouse_button(app, Action::Select);
+            for click in 0..2 {
+                assert_eq!(destination(app), None, "before click {click}");
+                for down in [true, false] {
+                    let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+                    buttons.clear();
+                    if down {
+                        buttons.press(button);
+                    } else {
+                        buttons.release(button);
+                    }
+                    app.update();
+                }
+            }
+            destination(app)
+        };
+
+        // The same view as F has with only that picture selected, whatever
+        // else is.
+        let mut fitted = app_with(false);
+        show_picture(&mut fitted);
+        fitted
+            .world_mut()
+            .resource_mut::<SelectionState>()
+            .select_only_images([1]);
+        let fit = ControlBindings::default().slots(Action::FitSelection)[0];
+        let Some(spatial_viewer_ui::Input::Key(fit)) = fit.map(|chord| chord.input) else {
+            panic!("a key fits the selection");
+        };
+        fitted
+            .world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(fit);
+        fitted.update();
+        let expected = destination(&fitted).expect("F fits the selection");
+
+        for selected in [vec![], vec![1], vec![2], vec![1, 2]] {
+            let mut app = app_with(false);
+            show_picture(&mut app);
+            app.world_mut()
+                .resource_mut::<SelectionState>()
+                .select_only_images(selected.iter().copied());
+            assert_eq!(double_click(&mut app), Some(expected), "{selected:?}");
+            let selection = app.world().resource::<SelectionState>();
+            assert!(selection.selected().eq([1]), "{selected:?}");
+        }
+
+        // Its menu does so for a video too, which a double-click leaves be.
+        let mut app = app_with(true);
+        show_picture(&mut app);
+        assert_eq!(double_click(&mut app), None);
+        app.world_mut().write_message(FitPicture(1));
+        app.update();
+        assert_eq!(destination(&app), Some(expected));
+
+        // A folder and what lies in front of the picture keep theirs.
+        let mut app = app_with(false);
+        app.world_mut().resource_mut::<ExplorerScene>().folders =
+            FolderScene::closed_cube(FolderKey::group("cube"), ahead, 3.0);
+        assert_eq!(double_click(&mut app), None);
+        let mut app = app_with(false);
+        show_picture(&mut app);
+        let card = Transform::from_translation(eye().transform_point(Vec3::new(0.0, 0.0, -5.0)))
+            .with_rotation(eye().rotation);
+        app.world_mut().spawn((
+            PointerSurface::quad(Region::Handle),
+            card,
+            GlobalTransform::from(card),
+            InheritedVisibility::VISIBLE,
+        ));
+        assert_eq!(double_click(&mut app), None);
     }
 
     #[test]

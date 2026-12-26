@@ -912,6 +912,7 @@ fn build_app(
         .init_resource::<hover_growth::HoverGrowth>()
         .init_resource::<WithheldPlaceholders>()
         .add_message::<FolderCommand>()
+        .add_message::<fit_view::FitPicture>()
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()

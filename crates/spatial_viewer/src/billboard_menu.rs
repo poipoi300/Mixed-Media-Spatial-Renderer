@@ -32,6 +32,7 @@ use spatial_viewer_ui::{
 use crate::arrangement_history::ArrangementHistory;
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::broken_files::FileProblem;
+use crate::fit_view::FitPicture;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard};
 use crate::image_morph::ImageMorph;
@@ -57,6 +58,7 @@ const SCREENSHOT_DIRECTORY_NAME: &str = "Mixed Media Spatial Renderer";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
     Discover,
+    FitToView,
     FindSimilar,
     SetLooping(bool),
     SetSpeed(f32),
@@ -501,6 +503,16 @@ fn billboard_menu_model(
         let format = problem.and_then(|problem| problem.format.as_deref());
         image_menu_model(item.image_id, &item.path, probes.image(&item.path), format)
     };
+    model.sections.insert(
+        0,
+        ContextMenuSection {
+            heading: None,
+            items: vec![ContextMenuItem::Action {
+                label: "Fit to view".to_owned(),
+                command: BillboardMenuCommand::FitToView,
+            }],
+        },
+    );
     if let Some(problem) = problem {
         model
             .sections
@@ -590,6 +602,7 @@ pub(crate) fn apply_billboard_menu_commands(
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     mut folder_commands: MessageWriter<FolderCommand>,
+    mut fits: MessageWriter<FitPicture>,
     mut morph: ResMut<ImageMorph>,
     mut simulation: Option<ResMut<Simulation>>,
     mut loading: Option<ResMut<ImageLoadingState>>,
@@ -730,6 +743,9 @@ pub(crate) fn apply_billboard_menu_commands(
                         simulation.request(*image_id, tool);
                     }
                 }
+            }
+            BillboardMenuCommand::FitToView => {
+                fits.write(FitPicture(*image_id));
             }
             BillboardMenuCommand::UseAsMorphTarget => {
                 let point = scene

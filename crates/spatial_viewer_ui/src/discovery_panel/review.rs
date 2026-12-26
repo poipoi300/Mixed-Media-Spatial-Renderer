@@ -49,7 +49,7 @@ const FALLBACK_CONFIRM_SECS: f64 = 4.0;
 const MAX_PILLS_PER_TILE: usize = 3;
 /// Maximum interval between two clicks on the same Review tile to count as a
 /// double-click and pop the item out in front of the camera.
-const REVIEW_DOUBLE_CLICK_SECONDS: f64 = 0.5;
+pub const DOUBLE_CLICK_SECONDS: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -1286,7 +1286,7 @@ pub(crate) fn handle_input(
                     // spawns a world billboard in front of the camera; in 2D overlay mode it
                     // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
-                        if prev_digest == &digest && now - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS {
+                        if prev_digest == &digest && now - *prev_t <= DOUBLE_CLICK_SECONDS {
                             panel.review.last_tile_click = None;
                             if in_world_active {
                                 let tile_rect = logical_rect(computed, transform);

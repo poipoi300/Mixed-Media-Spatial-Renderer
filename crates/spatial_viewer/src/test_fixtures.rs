@@ -334,6 +334,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .add_message::<MouseWheel>()
         .add_message::<WorldRightClick>()
         .add_message::<FolderCommand>()
+        .add_message::<crate::fit_view::FitPicture>()
         .add_message::<PlaceableMoved>()
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<ButtonInput<MouseButton>>()

@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use bevy::ecs::schedule::ExecutorKind;
+use bevy::input::ButtonState;
 
 use super::*;
 use crate::base_atlas::BaseBillboardAtlas;
@@ -545,6 +546,95 @@ fn a_click_is_quick_and_motionless() {
     view.button(Action::Select, false);
     assert_eq!(view.frame().pressed().and_then(spot), Some(picture));
     assert!(view.frame().clicked());
+}
+
+#[test]
+fn two_quick_clicks_on_one_thing_are_a_double_click() {
+    /// A click `frames` of 16 ms after the last one, and what it
+    /// double-clicked.
+    fn click(view: &mut View, frames: usize, pixels: f32) -> Option<PointerTarget> {
+        for _ in 0..frames {
+            assert_eq!(view.frame().double_clicked(), None);
+        }
+        view.button(Action::Select, true);
+        assert_eq!(view.frame().double_clicked(), None);
+        view.move_mouse(pixels);
+        assert_eq!(view.frame().double_clicked(), None);
+        view.button(Action::Select, false);
+        let pointer = view.frame();
+        // Neither waits for the other.
+        assert_eq!(pointer.clicked(), pixels == 0.0);
+        pointer.double_clicked().cloned()
+    }
+    let over_picture = || {
+        let mut view = View::over(&[]);
+        let (picture, _) = view.place(Kind::LoadedPicture, FAR);
+        (view, picture)
+    };
+
+    let (mut view, picture) = over_picture();
+    assert_eq!(click(&mut view, 1, 0.0), None);
+    assert_eq!(click(&mut view, 5, 0.0), Some(picture.clone()));
+    // A third is the first of the next.
+    assert_eq!(click(&mut view, 5, 0.0), None);
+    assert_eq!(click(&mut view, 5, 0.0), Some(picture));
+
+    // The first one's frame is so slow that the next gets its release, and
+    // the second press with it.
+    let (mut view, picture) = over_picture();
+    view.button(Action::Select, true);
+    view.frame();
+    view.button(Action::Select, false);
+    view.button(Action::Select, true);
+    assert_eq!(view.frame().double_clicked(), None);
+    view.button(Action::Select, false);
+    assert_eq!(view.frame().double_clicked(), Some(&picture));
+
+    // Or one frame gets both clicks.
+    let (mut view, picture) = over_picture();
+    let button = mouse_button(&view.app, Action::Select);
+    for state in [ButtonState::Pressed, ButtonState::Released].repeat(2) {
+        view.button(Action::Select, state.is_pressed());
+        view.app.world_mut().write_message(MouseButtonInput {
+            button,
+            state,
+            window: Entity::PLACEHOLDER,
+        });
+    }
+    assert_eq!(view.frame().double_clicked(), None);
+    assert_eq!(view.frame().double_clicked(), Some(&picture));
+
+    // The first may select it, which puts the arrows over it.
+    let (mut view, picture) = over_picture();
+    click(&mut view, 1, 0.0);
+    let arrow = view.place(Kind::GizmoArrow, NEAR);
+    assert_eq!(spot(view.frame().owner()), Some(arrow));
+    assert_eq!(click(&mut view, 5, 0.0), Some(picture));
+
+    let (mut view, _) = over_picture();
+    click(&mut view, 1, 0.0);
+    assert_eq!(click(&mut view, 40, 0.0), None, "too long after");
+
+    let (mut view, _) = over_picture();
+    click(&mut view, 1, 0.0);
+    assert_eq!(click(&mut view, 5, 9.0), None, "a drag");
+    assert_eq!(click(&mut view, 5, 0.0), None, "after a drag");
+
+    let (mut view, _) = over_picture();
+    click(&mut view, 1, 0.0);
+    view.place(Kind::Card, NEAR);
+    assert_eq!(click(&mut view, 5, 0.0), None, "on something else");
+
+    let (mut view, _) = over_picture();
+    click(&mut view, 1, 0.0);
+    view.capture(|capture| capture.menu_open = true);
+    view.frame();
+    view.capture(|capture| capture.menu_open = false);
+    assert_eq!(click(&mut view, 5, 0.0), None, "a modal between");
+
+    let mut view = View::over(&[]);
+    click(&mut view, 1, 0.0);
+    assert_eq!(click(&mut view, 5, 0.0), None, "on nothing");
 }
 
 #[test]
