@@ -11,8 +11,10 @@ use spatial_viewer_ui::{
 };
 
 use crate::camera_look::{angle_between, is_level, level_rotation, placed_rotation, turn_between};
-use crate::folders::BillboardHover;
-use crate::image_loading::{billboard_rotation, content_half_extents, MediaBillboard};
+use crate::folders::{BillboardHover, Folder};
+use crate::image_loading::{
+    billboard_rotation, content_half_extents, BillboardPoint, MediaBillboard,
+};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
 use crate::scene_pointer::RightDragCursorState;
@@ -199,24 +201,20 @@ pub(crate) fn fit_selection_to_view(
     };
     let settled = fitted_view(camera_transform, *mode);
     let cube_size = scene.billboard_world_size;
-    let shown = |point: &crate::image_loading::BillboardPoint| {
+    let shown = |point: &BillboardPoint| {
         simulation
             .as_deref()
             .and_then(|sim| sim.position(point.image_id))
             .unwrap_or_else(|| morph.place_of(point))
     };
-    // Each picture where it rests, square to the view, as it turns to face
-    // the camera once it is centered in it.
-    let picture = |center: Vec3, half: Vec2| billboard_view_corners(center, settled.rotation, half);
-    let picture_corners: Vec<Vec3> = if everything {
-        // Every picture the scene shows full size, loaded or not, as large
-        // as its cube.
-        scene
-            .image_points
-            .iter()
-            .filter(|point| point.scale >= 1.0)
-            .flat_map(|point| picture(shown(point), Vec2::splat(cube_size * 0.5 * point.scale)))
-            .collect()
+    let folder_center = |folder: &Folder| {
+        simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&scene, &folder.key))
+            .unwrap_or(folder.center)
+    };
+    let scene_corners: Vec<Vec3> = if everything {
+        catalog_corners(&scene, settled.rotation, shown, folder_center)
     } else {
         // At the size it settles at, grown while under the pointer. What is
         // loaded may know better what shape it is.
@@ -230,7 +228,7 @@ pub(crate) fn fit_selection_to_view(
                 )
             })
             .collect();
-        scene
+        let pictures = scene
             .image_points
             .iter()
             .filter(|point| selection.is_selected(point.image_id))
@@ -241,39 +239,22 @@ pub(crate) fn fit_selection_to_view(
                     .unwrap_or_else(|| content_half_extents(point.source_size, cube_size))
                     * point.scale
                     * hover.growth(point.image_id);
-                picture(shown(point), half)
-            })
-            .collect()
-    };
-    let folders: Vec<_> = if everything {
-        scene.folders.folders.iter().collect()
-    } else {
-        selection
+                billboard_view_corners(shown(point), settled.rotation, half)
+            });
+        let folders = selection
             .selected_folders()
             .filter_map(|key| scene.folders.get(key))
-            .collect()
+            .filter(|folder| folder.visible)
+            .flat_map(|folder| folder_corners(folder_center(folder), folder.size));
+        pictures.chain(folders).collect()
     };
-    let folder_corners = folders
-        .into_iter()
-        .filter(|folder| folder.visible)
-        .flat_map(|folder| {
-            let center = simulation
-                .as_deref()
-                .and_then(|sim| sim.folder_position(&scene, &folder.key))
-                .unwrap_or(folder.center);
-            folder_corners(center, folder.size)
-        });
     let placeable_corners = placeables
         .iter()
         .filter(|(entity, _, _, visibility)| {
             visibility.get() && (everything || selection.is_placeable_selected(*entity))
         })
         .flat_map(|(_, placeable, pose, _)| placeable.world_corners(pose));
-    let corners: Vec<Vec3> = picture_corners
-        .into_iter()
-        .chain(folder_corners)
-        .chain(placeable_corners)
-        .collect();
+    let corners: Vec<Vec3> = scene_corners.into_iter().chain(placeable_corners).collect();
     // With nothing selected, both taps of a double-tap fit everything. The
     // second lets the first one's flight finish rather than start it over.
     if everything
@@ -290,6 +271,56 @@ pub(crate) fn fit_selection_to_view(
         cube_size,
         *mode,
     );
+}
+
+/// The corners of everything the catalog shows, seen by a camera turned by
+/// `rotation`: every picture shown full size, loaded or not, as large as its
+/// cube and square to the view, as it turns to face the camera once it is
+/// centered in it, and every folder's cube.
+fn catalog_corners(
+    scene: &ExplorerScene,
+    rotation: Quat,
+    picture_center: impl Fn(&BillboardPoint) -> Vec3,
+    folder_center: impl Fn(&Folder) -> Vec3,
+) -> Vec<Vec3> {
+    let half_cube = scene.billboard_world_size * 0.5;
+    let pictures = scene
+        .image_points
+        .iter()
+        .filter(|point| point.scale >= 1.0)
+        .flat_map(|point| {
+            let half = Vec2::splat(half_cube * point.scale);
+            billboard_view_corners(picture_center(point), rotation, half)
+        });
+    let folders = scene
+        .folders
+        .folders
+        .iter()
+        .filter(|folder| folder.visible)
+        .flat_map(|folder| folder_corners(folder_center(folder), folder.size));
+    pictures.chain(folders).collect()
+}
+
+/// Where a camera looking straight at the front of the catalog, level and
+/// along the depth axis, stands for all of it to fill the view: what
+/// [`fit_selection_to_view`] fits for that camera. `None` while the catalog
+/// shows nothing.
+pub(crate) fn whole_catalog_from_the_front(
+    scene: &ExplorerScene,
+    perspective: &PerspectiveProjection,
+) -> Option<Vec3> {
+    let corners = catalog_corners(
+        scene,
+        Quat::IDENTITY,
+        |point| point.position,
+        |folder| folder.center,
+    );
+    fit_destination(
+        &Transform::IDENTITY,
+        perspective,
+        &corners,
+        scene.billboard_world_size,
+    )
 }
 
 /// The corners of a folder's cube.

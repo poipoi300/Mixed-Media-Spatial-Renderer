@@ -174,8 +174,9 @@ use broken_files::show_broken_files;
 use camera_look::{level_looking_along, LookInput, Steering};
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
-    poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
-    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
+    poll_catalog_load_task, poll_folder_pick_task, reframe_overview, reset_catalog_layout,
+    restore_last_catalog, CatalogLoadTask, FolderPickTask, InitialPlayerPlacement,
+    LastPickedFolder, RestoredCatalog,
 };
 use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
@@ -1168,7 +1169,7 @@ fn build_app(
                         apply_folder_requests,
                         apply_edit_requests,
                         poll_catalog_load_task,
-                        poll_session_stream,
+                        (poll_session_stream, reframe_overview).chain(),
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
@@ -1501,7 +1502,6 @@ fn setup_scene(
     experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
     adapter: Option<Res<RenderAdapterInfo>>,
-    mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut point_cloud_materials: ResMut<Assets<PointCloudMaterial>>,
@@ -1791,23 +1791,8 @@ fn setup_scene(
         .map(|point| point.position)
         .collect();
     let dense_center = median_position(&image_positions);
-    let distance = scene.initial_view_distance;
-    let mut camera_transform = Transform::default();
-    let mut fly_camera = FlyCamera::default();
-    if !scene.projection.points.is_empty() {
-        place_camera_at_initial_view(
-            &mut camera_transform,
-            &mut fly_camera,
-            dense_center,
-            distance,
-        );
-        initial_player_placement.positioned = true;
-        initial_player_placement.record_placed(
-            camera_transform.translation,
-            camera_transform.rotation,
-            scene.camera_speed,
-        );
-    }
+    let camera_transform = Transform::default();
+    let fly_camera = FlyCamera::default();
     let scene_camera = commands
         .spawn((
             Camera3d::default(),
@@ -2724,17 +2709,6 @@ fn place_camera_at_pose(
 ) {
     transform.translation = translation;
     transform.rotation = rotation;
-    camera.placed();
-}
-
-fn place_camera_at_initial_view(
-    transform: &mut Transform,
-    camera: &mut FlyCamera,
-    center: Vec3,
-    distance: f32,
-) {
-    transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
-    transform.look_at(center, Vec3::Y);
     camera.placed();
 }
 
