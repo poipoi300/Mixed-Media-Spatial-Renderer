@@ -2337,10 +2337,12 @@ mod tests {
         assert!(status.is_running());
         app.update();
         assert_eq!(mode(&app), UpdateMode::Continuous);
-        app.world_mut()
-            .resource_mut::<ViewerPluginsRuntime>()
-            .unload_module(&key);
         advance_frames(&mut app, 18);
+        assert!(app
+            .world()
+            .resource::<ViewerPluginsRuntime>()
+            .module_status(&key)
+            .is_some_and(ModuleStatus::is_running));
         assert_eq!(mode(&app), resting);
     }
 
