@@ -28,9 +28,10 @@ use spatial_viewer_ui::{
     update_typing_focus, ContextMenuPlugin, ContextMenuSystems, WindowKeyboardFocus, WindowPicker,
 };
 
-use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable};
-use crate::scene_pointer::{
-    PointerSurface, Region, RegionShape, ScenePointer, ScenePointerSystems,
+use crate::manual_spacing::{handle_selection_and_drag, Placeable};
+use crate::scene_pointer::ScenePointerSystems;
+use crate::window_frame::{
+    FrameContent, FramePart, FramedSurfaceGeometry, WindowFrame, OUTLINE_DEPTH,
 };
 use crate::BILLBOARD_WORLD_SIZE;
 pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
@@ -159,10 +160,6 @@ impl PendingResize {
 #[derive(Component)]
 struct LiveWindowContent;
 
-/// The bar under a window, which moves it and opens its menu.
-#[derive(Component)]
-struct LiveWindowBar;
-
 /// A screen: a flat panel holding windows side by side, in `members` order.
 #[derive(Component)]
 pub(crate) struct LiveScreen {
@@ -236,7 +233,7 @@ fn spawn_live_window(
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(material.clone()),
             FramePart::Content,
-            LiveWindowContent { window: root },
+            LiveWindowContent,
         ))
         .id();
     WindowFrame::attach(
@@ -245,7 +242,7 @@ fn spawn_live_window(
         &assets.quad,
         geometry,
         started.capture.resize_limits(),
-        LiveWindowBar { window: root },
+        FrameContent::Client,
     );
     commands
         .entity(root)
@@ -340,7 +337,10 @@ fn show_live_window_frames(
             arrangement.adopt_this_frame();
             continue;
         }
-        chrome.limits = window.capture.resize_limits();
+        let limits = window.capture.resize_limits();
+        if limits != chrome.limits {
+            chrome.limits = limits;
+        }
         let Some(frame) = window.capture.take_frame() else {
             continue;
         };
@@ -433,16 +433,16 @@ fn pace_live_windows(
     frame_bytes.0 = bytes;
 }
 
-/// Lights the hovered bar and outlines the window with the keyboard.
+/// Mark the window with the keyboard for a focus outline.
 fn style_live_window_chrome(
-    assets: Res<LiveWindowAssets>,
-    pointer: Res<ScenePointer>,
     keyboard: Res<keyboard::LiveWindowKeyboard>,
     mut windows: Query<(Entity, &mut WindowFrame), With<LiveWindow>>,
 ) {
     for (entity, mut frame) in &mut windows {
-        frame.hovered = pointer.bar_hovered(entity);
-        frame.focused = keyboard.focused == Some(entity);
+        let focused = keyboard.focused == Some(entity);
+        if frame.focused != focused {
+            frame.focused = focused;
+        }
     }
 }
 
@@ -469,6 +469,7 @@ fn publish_keyboard_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene_pointer::Region;
 
     #[test]
     fn a_late_restore_reply_keeps_the_pose_supplied_by_undo() {

@@ -32,6 +32,81 @@ pub(super) struct ResizeDrag {
     sent: Option<(UVec2, std::time::Duration)>,
 }
 
+/// The resolver holds the initial hit and follows the plane across other
+/// surfaces. A modal or a disappearing target can end that hold early.
+pub(super) fn route_input(
+    pointer: Res<ScenePointer>,
+    look: Option<Res<crate::scene_pointer::RightDragCursorState>>,
+    mut ui_cursor: Option<ResMut<spatial_viewer_ui::UiCursor>>,
+    clock: Option<Res<Time<Real>>>,
+    mut frames: Query<(Entity, &mut WindowFrame, &Transform)>,
+    mut held: Local<Option<(Entity, ResizeDrag)>>,
+    mut requests: MessageWriter<FrameResize>,
+) {
+    let looking = look.is_some_and(|state| state.look_dragging());
+    for (root, mut frame, pose) in &mut frames {
+        let region = pointer.on(root).filter(|_| !looking).map(|hit| hit.region);
+        let hovered = region == Some(Region::Handle);
+        let edge = match region {
+            Some(Region::Edge(edge)) if frame.limits.is_some() => edge,
+            _ => IVec2::ZERO,
+        };
+        if (frame.hovered, frame.resize_edge) != (hovered, edge) {
+            frame.hovered = hovered;
+            frame.resize_edge = edge;
+        }
+        if let Some(ui) = ui_cursor.as_deref_mut() {
+            if hovered {
+                ui.request(if pointer.holds() {
+                    SystemCursorIcon::Grabbing
+                } else {
+                    SystemCursorIcon::Grab
+                });
+            } else if edge != IVec2::ZERO {
+                ui.request(cursor(edge));
+            }
+        }
+        if edge != IVec2::ZERO {
+            if let Some(hit) = pointer.pressed().and_then(|owner| owner.on(root)) {
+                *held = Some((
+                    root,
+                    ResizeDrag::begin(&frame.geometry, pose, edge, hit.point),
+                ));
+            }
+        }
+    }
+    let Some((root, drag)) = held.as_mut() else {
+        return;
+    };
+    let Ok((_, frame, _)) = frames.get(*root) else {
+        *held = None;
+        return;
+    };
+    let hit = pointer.on(*root);
+    let dragging = pointer.holds() && hit.is_some() && frame.limits.is_some();
+    let now = clock
+        .as_deref()
+        .map_or(std::time::Duration::ZERO, Time::elapsed);
+    let size = match (hit, frame.limits) {
+        (Some(hit), Some(limits)) if pointer.drags() || pointer.ended() => {
+            drag.sample(hit.point, limits, now, dragging)
+        }
+        _ if !dragging => drag.sent.map(|(size, _)| size),
+        _ => None,
+    };
+    if let Some(size) = size {
+        requests.write(FrameResize {
+            root: *root,
+            edge: drag.edge,
+            size,
+            dragging,
+        });
+    }
+    if !dragging {
+        *held = None;
+    }
+}
+
 impl ResizeDrag {
     pub(super) fn begin(
         frame: &FramedSurfaceGeometry,
@@ -120,6 +195,134 @@ impl FramedSurfaceGeometry {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_resolver_keeps_each_edge_on_its_plane_until_release_outside() {
+        use crate::scene_pointer::ScenePointerPlugin;
+        use crate::test_fixtures::{
+            camera_at, mouse_button, scene_app, set_primary_cursor, spawn_primary_window,
+        };
+        use bevy::input::mouse::MouseMotion;
+        use spatial_viewer_ui::{Action, UiCursor};
+        let mut app = scene_app();
+        app.add_plugins((ScenePointerPlugin, WindowFramePlugin))
+            .init_resource::<UiCursor>()
+            .init_resource::<HudTheme>();
+        let viewport = UVec2::new(1280, 720);
+        let eye = Transform::from_xyz(1., -18., 2.).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            0.37,
+            1.31,
+            0.,
+        ));
+        let view = camera_at(eye)
+            .with_perspective(PerspectiveProjection {
+                aspect_ratio: 1280. / 720.,
+                ..default()
+            })
+            .with_viewport(viewport)
+            .spawn(app.world_mut());
+        spawn_primary_window(app.world_mut(), viewport, None);
+        let geometry = FramedSurfaceGeometry::from_pixel_size(UVec2::new(720, 420), FRAME_PIXEL);
+        let pose = eye * Transform::from_xyz(0., -geometry.bar_drop, -8.);
+        let root = app
+            .world_mut()
+            .spawn((
+                pose,
+                GlobalTransform::from(pose),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let limits = ResizeLimits::default();
+        WindowFrame::attach(
+            &mut app.world_mut().commands(),
+            root,
+            &Handle::default(),
+            geometry,
+            Some(limits),
+            FrameContent::Client,
+        );
+        app.world_mut().flush();
+        let select = mouse_button(&app, Action::Select);
+        let project = |app: &App, at: Vec2| {
+            app.world()
+                .get::<Camera>(view)
+                .unwrap()
+                .world_to_viewport(
+                    &GlobalTransform::from(eye),
+                    pose.transform_point(at.extend(0.)),
+                )
+                .unwrap()
+        };
+        let move_to = |app: &mut App, at: Vec2| {
+            let screen = project(app, at);
+            set_primary_cursor(app.world_mut(), Some(screen));
+            app.update();
+        };
+        let mut events = bevy::ecs::message::MessageCursor::<FrameResize>::default();
+        let key = geometry.bar_pose().translation.truncate();
+        move_to(&mut app, key);
+        assert!(app.world().get::<WindowFrame>(root).unwrap().hovered);
+        assert_eq!(
+            app.world().resource::<UiCursor>().requested(),
+            Some(SystemCursorIcon::Grab)
+        );
+        for (edge, rect) in geometry.edges(limits) {
+            move_to(&mut app, rect.center());
+            assert_eq!(
+                app.world().get::<WindowFrame>(root).unwrap().resize_edge,
+                edge
+            );
+            assert_eq!(
+                app.world().resource::<UiCursor>().requested(),
+                Some(cursor(edge))
+            );
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(select);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+            app.world_mut().write_message(MouseMotion {
+                delta: Vec2::splat(60.),
+            });
+            let offset = edge.as_vec2() * 80. * FRAME_PIXEL;
+            move_to(&mut app, rect.center() + offset);
+            let sample = events
+                .read(app.world().resource::<Messages<FrameResize>>())
+                .next()
+                .unwrap();
+            assert_eq!(sample.root, root);
+            assert_eq!(sample.edge, edge);
+            assert!(sample.dragging);
+            assert_eq!(sample.size, geometry.pixels + edge.abs().as_uvec2() * 80);
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(select);
+            move_to(&mut app, rect.center() + offset * 2.);
+            let release = events
+                .read(app.world().resource::<Messages<FrameResize>>())
+                .next()
+                .unwrap();
+            assert!(!release.dragging);
+            assert_eq!(release.size, geometry.pixels + edge.abs().as_uvec2() * 160);
+            assert_eq!(*app.world().get::<Transform>(root).unwrap(), pose);
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+        }
+        app.world_mut().get_mut::<WindowFrame>(root).unwrap().limits = None;
+        app.update();
+        let surface = app.world().get::<PointerSurface>(root).unwrap();
+        for (_, rect) in geometry.edges(limits) {
+            assert_eq!(surface.region_at(rect.center()), None, "fixed client");
+        }
+        assert_eq!(
+            surface.region_at(geometry.content_center()),
+            Some(Region::Content)
+        );
+    }
 
     #[test]
     fn opposite_edges_show_the_same_cursor() {

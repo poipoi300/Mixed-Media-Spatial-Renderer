@@ -20,7 +20,7 @@ use super::{
     LiveWindow, LiveWindowAssets, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
     WINDOW_PIXEL_WORLD_SIZE,
 };
-use crate::manual_spacing::{PlaceableMoved, SelectionState};
+use crate::manual_spacing::{Placeable, PlaceableMoved, SelectionState};
 use crate::scene_pointer::ScenePointer;
 use crate::video_controls::ray_rect_hit;
 use crate::window_frame::WindowFrame;
@@ -447,7 +447,7 @@ pub(super) fn spawn_screen(
         &assets.quad,
         FramedSurfaceGeometry::centered(EMPTY_SCREEN_PIXELS * WINDOW_PIXEL_WORLD_SIZE),
         None,
-        (),
+        crate::window_frame::FrameContent::Backdrop,
     );
     let panel = commands
         .spawn((

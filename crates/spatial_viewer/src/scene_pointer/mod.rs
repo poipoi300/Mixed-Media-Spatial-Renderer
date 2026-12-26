@@ -151,10 +151,6 @@ pub(crate) enum Region {
     Control,
     /// A side or corner that resizes it: outward along x and y, each -1, 0
     /// or 1.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the shared window frame, whose edges resize")
-    )]
     Edge(IVec2),
 }
 

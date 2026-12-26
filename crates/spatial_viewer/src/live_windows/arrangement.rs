@@ -249,7 +249,6 @@ pub(super) fn restore_window_arrangement(
     mut screens: Query<&mut LiveScreen>,
     mut screen_poses: ScreenPoses,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
     mut gallery: GalleryRestore,
 ) {
     let Some(target) = arrangement.restore.take() else {

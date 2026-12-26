@@ -1,7 +1,5 @@
 //! Shared floating surface frame. Windows pivot at the key. Cards and
 //! screens pivot at the content centre so turning and docking stay stable.
-// The pointer resolver arrives in a separate integration change.
-#[cfg_attr(not(test), allow(dead_code))]
 mod resize;
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
@@ -12,8 +10,11 @@ pub(crate) use resize::FrameResize;
 use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
 
 use crate::discovery_previews::discover_trilinear_sampler;
-use crate::manual_spacing::{Placeable, SelectionState};
+use crate::manual_spacing::{HeldFacing, Placeable, SelectionState};
 use crate::media_decode::hero_mip_level_count;
+use crate::scene_pointer::{
+    PointerSurface, Region, RegionShape, ScenePointer, ScenePointerSystems,
+};
 use crate::BILLBOARD_WORLD_SIZE;
 
 /// The original 1600-wide gallery occupies 1.75 billboard widths.
@@ -33,13 +34,27 @@ const BAR_GRIP_RADIUS: f32 = 1.4;
 pub(crate) struct WindowFramePlugin;
 impl Plugin for WindowFramePlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<FrameResize>().add_systems(
-            PostUpdate,
-            (refresh_frame_assets, draw_frames)
-                .chain()
-                .before(TransformSystems::Propagate),
-        );
+        app.add_message::<FrameResize>()
+            .add_systems(
+                PreUpdate,
+                resize::route_input
+                    .in_set(ScenePointerSystems::Deliver)
+                    .run_if(resource_exists::<ScenePointer>),
+            )
+            .add_systems(
+                PostUpdate,
+                (refresh_regions, refresh_frame_assets, draw_frames)
+                    .chain()
+                    .before(TransformSystems::Propagate),
+            );
     }
+}
+
+/// The frame owns the key and resize strips. Only the content's behaviour varies.
+pub(crate) enum FrameContent {
+    Client,
+    Backdrop,
+    Billboard(PointerSurface),
 }
 
 #[derive(Component)]
@@ -47,6 +62,7 @@ impl Plugin for WindowFramePlugin {
 pub(crate) struct WindowFrame {
     pub(crate) geometry: FramedSurfaceGeometry,
     pub(crate) limits: Option<ResizeLimits>,
+    content: FrameContent,
     pub(crate) hovered: bool,
     pub(crate) focused: bool,
     pub(crate) resizing: bool,
@@ -70,19 +86,24 @@ impl WindowFrame {
         quad: &Handle<Mesh>,
         geometry: FramedSurfaceGeometry,
         limits: Option<ResizeLimits>,
-        bar_marker: impl Bundle,
+        content: FrameContent,
     ) {
-        commands.entity(root).insert((
-            geometry.placeable(),
-            Self {
-                geometry,
-                limits,
-                hovered: false,
-                focused: false,
-                resizing: false,
-                resize_edge: IVec2::ZERO,
-            },
-        ));
+        let mut placeable = geometry.placeable();
+        if matches!(content, FrameContent::Billboard(_)) {
+            placeable.facing = HeldFacing::Billboard;
+        }
+        let frame = Self {
+            content,
+            geometry,
+            limits,
+            hovered: false,
+            focused: false,
+            resizing: false,
+            resize_edge: IVec2::ZERO,
+        };
+        commands
+            .entity(root)
+            .insert((placeable, frame.regions(), frame));
         let mut part = |part| {
             commands
                 .spawn((
@@ -100,9 +121,30 @@ impl WindowFrame {
         for side in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
             part(FramePart::Side(side));
         }
-        commands
-            .entity(key)
-            .insert((bar_marker, Name::new("window drag key")));
+        commands.entity(key).insert(Name::new("window drag key"));
+    }
+
+    fn regions(&self) -> PointerSurface {
+        let geometry = self.geometry;
+        let mut surface = match &self.content {
+            FrameContent::Client => geometry.pointer_surface(),
+            FrameContent::Backdrop => geometry.with_key(PointerSurface::default()),
+            FrameContent::Billboard(content) => geometry.with_key(content.clone()),
+        };
+        if let Some(limits) = self.limits {
+            for (edge, rect) in geometry.edges(limits) {
+                surface = surface.with(Region::Edge(edge), RegionShape::Rect(rect));
+            }
+        }
+        surface
+    }
+}
+
+/// Keep the regions in step with the last frame drawn, including limits
+/// announced by an application even if its buffer size did not change.
+fn refresh_regions(mut frames: Query<(&WindowFrame, &mut PointerSurface), Changed<WindowFrame>>) {
+    for (frame, mut regions) in &mut frames {
+        regions.set_if_neq(frame.regions());
     }
 }
 
@@ -273,11 +315,25 @@ impl FramedSurfaceGeometry {
         self.key + Vec2::new(0.0, self.bar_drop)
     }
 
-    /// The bar, by which the surface is grabbed, and the whole surface.
+    fn with_key(&self, surface: PointerSurface) -> PointerSurface {
+        surface.with(
+            Region::Handle,
+            RegionShape::Rect(Rect::from_center_size(self.key, self.bar)),
+        )
+    }
+
+    pub(crate) fn pointer_surface(&self) -> PointerSurface {
+        self.with_key(PointerSurface::default()).with(
+            Region::Content,
+            RegionShape::Rect(Rect::from_center_size(self.content_center(), self.content)),
+        )
+    }
+
+    /// The whole surface as selected, including its key.
     pub(crate) fn placeable(&self) -> Placeable {
         let half_width = self.content.x.max(self.bar.x) * 0.5;
         Placeable {
-            grab: Rect::from_center_size(self.key, self.bar),
+            facing: HeldFacing::Viewer,
             bounds: Rect::new(
                 -half_width,
                 self.key.y - self.bar.y * 0.5,
@@ -432,7 +488,7 @@ mod tests {
                 &Handle::default(),
                 geometry,
                 None,
-                (),
+                FrameContent::Client,
             );
             app.world_mut().flush();
             assert!(app.world().get::<GlobalTransform>(root).is_some());
@@ -471,7 +527,7 @@ mod tests {
             &Handle::default(),
             FramedSurfaceGeometry::from_pixel_size(UVec2::splat(400), FRAME_PIXEL),
             Some(ResizeLimits::default()),
-            (),
+            FrameContent::Client,
         );
         app.world_mut().flush();
         app.world_mut()
@@ -504,12 +560,23 @@ mod tests {
         let geometry = FramedSurfaceGeometry::centered(size);
         assert_eq!(geometry.content, size);
         assert_eq!(geometry.content_center(), Vec2::ZERO);
-        assert!(geometry.placeable().grab.max.y < -size.y * 0.5);
-        assert!(geometry
-            .bar_pose()
-            .translation
-            .truncate()
-            .abs_diff_eq(geometry.placeable().grab.center(), 1e-5));
+        assert!(
+            geometry
+                .pointer_surface()
+                .rect_of(Region::Handle)
+                .unwrap()
+                .max
+                .y
+                < -size.y * 0.5
+        );
+        assert!(geometry.bar_pose().translation.truncate().abs_diff_eq(
+            geometry
+                .pointer_surface()
+                .rect_of(Region::Handle)
+                .unwrap()
+                .center(),
+            1e-5
+        ));
     }
 
     #[test]
