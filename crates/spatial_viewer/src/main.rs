@@ -300,6 +300,7 @@ struct ExplorerScene {
     /// relayouts. Scenery physics & fires key off this so toggling folders
     /// never resets simulation time or extinguishes fires.
     catalog_generation: u64,
+    /// CLI value, or zero to select the saved or automatic budget once the device is ready.
     texture_budget_mib: u32,
     image_concurrency: usize,
     max_texture_side: u32,
@@ -695,21 +696,14 @@ fn build_app(
             println!("  {}", describe_source(entry, None).replace('\n', " | "));
         }
     }
-    if let Some(session) = &session {
-        let (bytes, _) = session.gpu_policy(args.texture_budget_mib as usize * 1024 * 1024);
-        println!(
-            "Session texture VRAM ceiling: {} MiB",
-            bytes / (1024 * 1024)
-        );
-    }
     let texture_side = if args.max_texture_side == 0 {
         "source".to_owned()
     } else {
         format!("{} px max", args.max_texture_side)
     };
     println!(
-        "Media loading: {} MiB texture VRAM budget, {} local decode workers, {texture_side} resolution, billboard size {:.2}",
-        args.texture_budget_mib, args.image_concurrency, BILLBOARD_WORLD_SIZE
+        "Media loading: {} local decode workers, {texture_side} resolution, billboard size {:.2}",
+        args.image_concurrency, BILLBOARD_WORLD_SIZE
     );
 
     // Video playback streams on threads of its own (see `ffmpeg_pipe`), so
@@ -892,7 +886,9 @@ fn build_app(
             folders: FolderScene::default(),
             folder_generation: 0,
             catalog_generation: 0,
-            texture_budget_mib: args.texture_budget_mib,
+            texture_budget_mib: args
+                .texture_budget_mib
+                .map_or(0, |mib| mib.max(spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB)),
             image_concurrency: args.image_concurrency,
             max_texture_side: args.max_texture_side,
             billboard_world_size: BILLBOARD_WORLD_SIZE,
@@ -1509,7 +1505,7 @@ fn setup_scene(
     mut wall_materials: ResMut<Assets<FolderWallMaterial>>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut images: ResMut<Assets<Image>>,
-    media_settings: Res<MediaSettings>,
+    mut media_settings: ResMut<MediaSettings>,
     windows: Query<&Window, With<PrimaryWindow>>,
     session: Option<Res<SessionStreamTask>>,
     mut base_setup: BaseAtlasSetup,
@@ -1590,7 +1586,11 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    let slider_budget = scene.texture_budget_mib as usize * 1024 * 1024;
+    let texture_budget_mib = media_settings.launch_texture_budget(
+        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
+        || graphics::memory::default_budget_mib(render_device.as_deref()),
+    );
+    let slider_budget = texture_budget_mib as usize * 1024 * 1024;
     let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
         slider_budget,
@@ -1605,6 +1605,10 @@ fn setup_scene(
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
+    info!(
+        "Texture budget {texture_budget_mib} MiB, session limit {} MiB",
+        effective_budget >> 20
+    );
     let loading_uploads_paused = loading.uploads_paused();
     let any_scored = loading.any_scored();
     let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
@@ -1649,13 +1653,7 @@ fn setup_scene(
         grow_on_hover: media_settings.grow_on_hover(),
         tile_cache_enabled,
         tile_cache_budget_mib,
-        ..BillboardControls::new(
-            scene.texture_budget_mib.clamp(
-                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
-                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
-            ),
-            scene.max_texture_side,
-        )
+        ..BillboardControls::new(texture_budget_mib, scene.max_texture_side)
     });
     let mut base_loader = if in_memory_only {
         BaseTileLoader::in_memory(scene.image_concurrency)
@@ -2061,6 +2059,7 @@ fn apply_experimental_camera_pipeline_on_spawn(
 
 #[derive(SystemParam)]
 struct ExperimentalSyncInputs<'w, 's> {
+    billboards: Option<Res<'w, BillboardControls>>,
     splat_capability: Res<'w, splat::SplatCapability>,
     splat_stats: Res<'w, splat::SplatStats>,
     dlss_state: Res<'w, splat::dlss::DlssState>,
@@ -2209,6 +2208,19 @@ fn sync_experimental_settings(
         );
     }
 
+    // The splat pool is one indivisible allocation. Evicting individual
+    // sidecars cannot make it smaller. Avoid allocating it over the limit.
+    if experimental.splats_active()
+        && inputs.billboards.as_deref().is_some_and(|controls| {
+            splat_settings.residency_bytes() > controls.texture_budget_bytes()
+        })
+    {
+        experimental.gaussian_splats = false;
+        notices.post(format!(
+            "Gaussian splats need at least {} MiB of Texture VRAM. Using billboards.",
+            splat_settings.residency_bytes().div_ceil(1 << 20)
+        ));
+    }
     let mut want_splats = experimental.splats_active();
     let window_size = inputs
         .windows

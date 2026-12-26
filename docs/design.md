@@ -141,9 +141,14 @@ guard rather than a routine path.
 
 The resident set is bounded by a **VRAM byte budget**, not an image count — catalog
 images differ ~100x in size, so a count cannot bound the memory that actually runs out.
-It is the "Texture VRAM" slider in the Billboards panel (also `--texture-budget-mib`,
-default 6144). Eviction is unchanged: the worst-placed billboard goes first, and the
-last resident is never evicted. GPU transfers are byte-budgeted per frame, and
+The Billboards panel shows the limit and current use. At render cleanup the
+viewer reads wgpu allocation counters for textures, buffers and acceleration
+structures. It reports active view attachments separately along with any
+additional process usage reported by Vulkan (including native DLSS costs).
+Non-picture allocations reduce the space available to the three picture
+tiers. The lowest-value pictures leave first, including the last one if
+necessary. Transfers and GPU retirement can span multiple frames. GPU
+transfers are byte-budgeted per frame, and
 coordinate labels are rasterized lazily only while their display option is enabled.
 
 ### Billboard texture tiers and sharpness

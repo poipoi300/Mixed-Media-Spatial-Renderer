@@ -1097,6 +1097,8 @@ pub struct ImageLoadingState {
     /// and `yield_complete()` never under-count them.
     piggyback_tail_active: Arc<AtomicUsize>,
     effective_budget_override: Option<usize>,
+    /// Non-evictable allocations measured at the GPU, outside our three tiers.
+    other_gpu_bytes: usize,
     gpu_yield: bool,
     budget_draining: bool,
     /// Latest live visibility and perceptual quality summary emitted by
@@ -1448,6 +1450,7 @@ impl ImageLoadingState {
             video_workspace: 0,
             piggyback_tail_active: Arc::default(),
             effective_budget_override: None,
+            other_gpu_bytes: 0,
             gpu_yield: false,
             budget_draining: false,
             last_visibility: None,
@@ -2370,20 +2373,17 @@ impl ImageLoadingState {
         self.committed_texture_bytes().saturating_add(bytes) > self.texture_budget_bytes
     }
 
+    fn picture_budget(&self, controls: &BillboardControls) -> usize {
+        self.effective_budget_override
+            .unwrap_or_else(|| controls.texture_budget_bytes())
+            .min(
+                controls
+                    .texture_budget_bytes()
+                    .saturating_sub(self.other_gpu_bytes),
+            )
+    }
+
     fn cache_over_limit(&self) -> bool {
-        // Finite catalogs keep one image even when it exceeds the slider.
-        let total_held = self.loaded.len()
-            + self
-                .pending_ready
-                .keys()
-                .filter(|id| !self.loaded.contains_key(id))
-                .count();
-        if total_held <= 1
-            && self.effective_budget_override.is_none()
-            && self.texture_budget_bytes != 0
-        {
-            return false;
-        }
         let bytes = if self.uploads_paused() {
             self.resident_texture_bytes()
         } else {
@@ -2801,7 +2801,8 @@ pub(crate) struct AtlasBudgetContext<'w, 's> {
 /// BEFORE `schedule_tiered_billboard_loads` computes Hero's remaining budget
 /// and BEFORE `apply_point_cloud_edits` bakes urgent `PointCloud` reveals.
 pub(crate) fn enforce_billboard_atlas_budget(
-    state: Res<ImageLoadingState>,
+    mut state: ResMut<ImageLoadingState>,
+    ledger: Option<Res<crate::graphics::memory::TextureLedger>>,
     controls: Res<BillboardControls>,
     pause_menu: Res<PauseMenuState>,
     catalog: Option<Res<StartMenuState>>,
@@ -2813,10 +2814,20 @@ pub(crate) fn enforce_billboard_atlas_budget(
     mut ctx: AtlasBudgetContext,
 ) {
     let paused = billboard_work_paused(&pause_menu, catalog.as_deref());
-    let total_budget = state
-        .effective_budget_override
-        .unwrap_or_else(|| controls.texture_budget_bytes());
-    if paused && state.effective_budget_override.is_none() && total_budget > 0 {
+    let measured = ledger.as_deref().and_then(|l| l.snapshot());
+    let limit = controls.texture_budget_bytes();
+    if let Some(allocation) = measured {
+        let owned = state
+            .resident_texture_bytes()
+            .saturating_add(ctx.atlas.allocated_vram_bytes());
+        let other = limit - allocation.budget_for(limit, owned);
+        // Quantize fluctuating staging charges so sub-MiB writes don't
+        // continually restart the atlas slider debounce.
+        state.other_gpu_bytes = other.next_multiple_of(4 << 20);
+    }
+    let total_budget = state.picture_budget(&controls);
+    if paused && state.effective_budget_override.is_none() && measured.is_none() && total_budget > 0
+    {
         return;
     }
 
@@ -2838,7 +2849,8 @@ pub(crate) fn enforce_billboard_atlas_budget(
             .map_or(0.0, CameraMotionTracker::rate),
     });
 
-    let immediate_override = state.effective_budget_override.is_some();
+    let immediate_override = state.effective_budget_override.is_some()
+        || measured.is_some_and(|usage| usage.used > limit);
     let enforcement = ctx.atlas.enforce_budget_tiered(
         total_budget,
         hero_side_cap,
@@ -3077,6 +3089,42 @@ pub fn schedule_tiered_billboard_loads(
         .as_deref()
         .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
 
+    // Retain a full extra view radius for backtracking, and keep the
+    // projected path warm. Beyond both, the classifier won't request this
+    // picture until the camera returns. Do not disturb active video surfaces.
+    if (view_bounds.radius.is_finite() || view_bounds.drawn_elsewhere.is_some())
+        && !billboard_work_paused(&pause_menu, catalog.as_deref())
+    {
+        let view = scheduling_view(cam, &navigation);
+        let mut distant: Vec<_> = state
+            .loaded
+            .values()
+            .filter_map(|record| {
+                let point = &record.point;
+                let far = |eye: Vec3| {
+                    view_bounds.is_beyond(eye, eye.lerp(point.position, 0.5), point.scale)
+                };
+                (!point.is_video && far(view.position) && far(view.lookahead_position))
+                    .then_some(point.image_id)
+            })
+            .collect();
+        distant.sort_unstable();
+        for id in distant {
+            evict_loaded_billboard(
+                &mut commands,
+                &mut state,
+                id,
+                &mut images,
+                &mut materials,
+                &mut cloud,
+                base_ctx.atlas.as_deref_mut(),
+                Some(&mut base_ctx.tiers),
+                atlas_pipeline_ready,
+                EvictionCause::OutOfRange,
+            );
+        }
+    }
+
     if !base_ctx.tiers.is_empty() {
         schedule_tiered_billboard_loads_with_dispatch_3tier(
             &mut commands,
@@ -3286,7 +3334,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
         loader.sync_config(controls);
     }
     let paused = billboard_work_paused(pause_menu, catalog);
-    if paused && state.effective_budget_override.is_none() {
+    if paused && state.effective_budget_override.is_none() && state.other_gpu_bytes == 0 {
         return;
     }
     let encoding_changed = state.texture_format != texture_encoding.format
@@ -3304,10 +3352,8 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
         });
     }
 
-    let immediate_override = state.effective_budget_override.is_some();
-    let raw_total_budget = state
-        .effective_budget_override
-        .unwrap_or_else(|| controls.texture_budget_bytes());
+    let immediate_override = state.effective_budget_override.is_some() || state.other_gpu_bytes > 0;
+    let raw_total_budget = state.picture_budget(controls);
     let hero_side_cap =
         effective_hero_side_cap(controls.max_texture_side, texture_encoding.max_texture_side);
     // Symmetric slider debounce: during the 450 ms UI slider settle window,
@@ -3350,10 +3396,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
         .map_or(total_budget, |p| p.hero_budget_bytes);
     state.total_texture_budget_bytes = total_budget;
     state.texture_budget_bytes = next_budget;
-    if paused
-        && !state.uploads_paused()
-        && !(state.effective_budget_override.is_some() && state.cache_over_limit())
-    {
+    if paused && !state.uploads_paused() && !state.cache_over_limit() {
         return;
     }
 
@@ -3776,15 +3819,13 @@ fn schedule_hero_only_with_dispatcher(
     mut dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
 ) {
     let paused = billboard_work_paused(pause_menu, catalog);
-    if paused && state.effective_budget_override.is_none() {
+    if paused && state.effective_budget_override.is_none() && state.other_gpu_bytes == 0 {
         return;
     }
     state.texture_format = texture_encoding.format;
     state.max_texture_side = controls.max_texture_side;
     state.device_max_texture_side = texture_encoding.max_texture_side;
-    let total_budget = state
-        .effective_budget_override
-        .unwrap_or_else(|| controls.texture_budget_bytes());
+    let total_budget = state.picture_budget(controls);
     let base_reserved = base_atlas.as_deref().map_or(0, |atlas| {
         let total_points = state.pending.len() + state.loaded.len() + state.in_flight.len();
         atlas
@@ -3795,10 +3836,7 @@ fn schedule_hero_only_with_dispatcher(
     let next_budget = total_budget.saturating_sub(base_reserved);
     state.total_texture_budget_bytes = total_budget;
     state.texture_budget_bytes = next_budget;
-    if paused
-        && !state.uploads_paused()
-        && !(state.effective_budget_override.is_some() && state.cache_over_limit())
-    {
+    if paused && !state.uploads_paused() && !state.cache_over_limit() {
         return;
     }
 
@@ -3967,6 +4005,8 @@ impl LoadingStatsCache {
 }
 
 pub(crate) fn publish_image_loading_stats(
+    controls: Option<Res<BillboardControls>>,
+    ledger: Option<Res<crate::graphics::memory::TextureLedger>>,
     state: Res<ImageLoadingState>,
     base_atlas: Option<Res<BaseBillboardAtlas>>,
     base_loader: Option<Res<BaseTileLoader>>,
@@ -4039,6 +4079,16 @@ pub(crate) fn publish_image_loading_stats(
     } else {
         state.texture_budget_bytes
     };
+
+    if let Some(usage) = ledger.as_deref().and_then(|l| l.snapshot()) {
+        next.texture_bytes_used = usage.used;
+        next.fixed_gpu_bytes = usage.fixed;
+        if let Some(controls) = controls {
+            next.texture_budget_bytes = state
+                .effective_budget_override
+                .unwrap_or_else(|| controls.texture_budget_bytes());
+        }
+    }
 
     if let Some(vis) = state.last_visibility {
         next.visible_billboards = vis.visible_billboards;
@@ -5394,6 +5444,7 @@ fn evict_over_cache_limit(
 /// Why a resident gave up its texture, so churn can be attributed.
 #[derive(Clone, Copy)]
 enum EvictionCause {
+    OutOfRange,
     /// An arriving decode needed its room.
     Arrival,
     /// The cache, counting decodes still in flight, was over its budget.
@@ -5555,6 +5606,7 @@ fn evict_loaded_billboard(
         cloud.set_point_visible(record.point.image_id, true);
     }
     match cause {
+        EvictionCause::OutOfRange => {}
         EvictionCause::Arrival => state.cache_churn.evicted_for_arrivals += 1,
         EvictionCause::OverBudget => state.cache_churn.evicted_over_budget += 1,
     }
@@ -7969,9 +8021,7 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_smaller_than_one_texture_still_keeps_one() {
-        // Otherwise the loader would evict everything, re-decode, and evict
-        // again forever — showing an empty view rather than one image.
+    fn a_single_oversized_texture_cannot_bypass_the_slider() {
         let mut state = ImageLoadingState::new(Vec::new(), 1, 4, 0);
         state.texture_format = BillboardTextureFormat::Bc7;
         state.loaded.insert(
@@ -7989,10 +8039,7 @@ mod tests {
         );
 
         assert!(state.committed_texture_bytes() > state.texture_budget_bytes);
-        assert!(
-            !state.cache_over_limit(),
-            "the last resident is never evicted"
-        );
+        assert!(state.cache_over_limit());
     }
 
     #[test]
@@ -10511,6 +10558,72 @@ mod tests {
             cloud.is_point_visible(2),
             "evicted Hero without a Tier-0 tile must restore its point-cloud cube"
         );
+    }
+
+    #[test]
+    fn distant_heroes_release_but_backtracking_keeps_a_warm_radius() {
+        let mut app = scheduler_app(
+            ImageLoadingState::new(Vec::new(), 512 << 20, 1, 1024),
+            512,
+            1,
+            PauseMenuState::default(),
+        );
+        app.world_mut().resource_mut::<ViewBounds>().radius = 10.;
+        for (id, distance) in [(1, 15.), (2, 21.)] {
+            let mut record = resident_record(
+                sized_point(id, Vec3::Z * distance, 512),
+                BillboardTextureFormat::Bc7,
+            );
+            record.entity = app.world_mut().spawn_empty().id();
+            app.world_mut()
+                .resource_mut::<ImageLoadingState>()
+                .loaded
+                .insert(id, record);
+        }
+        app.update();
+        let state = app.world().resource::<ImageLoadingState>();
+        assert!(state.loaded.contains_key(&1));
+        assert!(!state.loaded.contains_key(&2));
+        assert!(state.pending.get(2).is_some());
+    }
+
+    #[test]
+    fn unrelated_gpu_allocations_force_eviction_even_while_paused() {
+        use crate::graphics::memory::{Allocation, TextureLedger};
+        let state = ImageLoadingState::new(Vec::new(), 512 << 20, 1, 0);
+        let mut app = scheduler_app(
+            state,
+            512,
+            1,
+            PauseMenuState {
+                paused: true,
+                ..default()
+            },
+        );
+        app.insert_resource(TextureLedger::for_test(Allocation {
+            used: 540 << 20,
+            fixed: 120 << 20,
+        }))
+        .init_resource::<BaseBillboardAtlas>()
+        .init_resource::<BaseAtlasRenderBridge>()
+        .init_resource::<Assets<BaseBillboardMaterial>>()
+        .add_systems(
+            Update,
+            enforce_billboard_atlas_budget.before(schedule_tiered_billboard_loads),
+        );
+        let mut record =
+            resident_record(sized_point(1, Vec3::Z, 4096), BillboardTextureFormat::Rgba8);
+        record.entity = app.world_mut().spawn_empty().id();
+        let bytes = record.resident_bytes;
+        app.world_mut()
+            .resource_mut::<ImageLoadingState>()
+            .loaded
+            .insert(1, record);
+        app.update();
+        let state = app.world().resource::<ImageLoadingState>();
+        assert!(state.loaded.is_empty());
+        assert!(state.texture_budget_bytes <= bytes - (28 << 20));
+        assert!(state.texture_budget_bytes > bytes - (32 << 20));
     }
 
     #[test]

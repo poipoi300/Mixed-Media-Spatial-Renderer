@@ -1,0 +1,255 @@
+//! Account at the allocator boundary. Every wgpu allocation, including video
+//! frames, previews, window captures and textures awaiting GPU retirement,
+//! passes through the same device counters. Producers must not add their own
+//! copies of these charges.
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bevy::{
+    camera::NormalizedRenderTarget,
+    core_pipeline::prepass::ViewPrepassTextures,
+    prelude::*,
+    render::{
+        camera::ExtractedCamera,
+        render_asset::RenderAssets,
+        render_resource::Texture,
+        renderer::RenderDevice,
+        texture::GpuImage,
+        view::{ViewDepthTexture, ViewTarget},
+        Render, RenderApp, RenderSystems,
+    },
+};
+use spatial_viewer_ui::{
+    DEFAULT_TEXTURE_BUDGET_MIB, MAX_TEXTURE_BUDGET_MIB, MIN_TEXTURE_BUDGET_MIB,
+    TEXTURE_BUDGET_STEP_MIB,
+};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Allocation {
+    pub used: usize,
+    pub fixed: usize,
+}
+
+impl Allocation {
+    fn split(allocated: usize, targets: usize, driver: usize) -> Self {
+        let used = allocated.saturating_sub(targets);
+        Self {
+            used,
+            fixed: allocated.max(driver) - used,
+        }
+    }
+
+    /// A producer can reserve only the part of the limit left after the
+    /// other producers' allocations. Its existing residency counts once.
+    pub(crate) fn budget_for(self, limit: usize, resident: usize) -> usize {
+        limit.saturating_sub(self.used.saturating_sub(resident))
+    }
+}
+
+#[derive(Resource, Default, Clone)]
+pub(crate) struct TextureLedger(Arc<Mutex<Option<Allocation>>>);
+
+impl TextureLedger {
+    #[cfg(test)]
+    pub(crate) fn for_test(snapshot: Allocation) -> Self {
+        Self(Arc::new(Mutex::new(Some(snapshot))))
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Allocation> {
+        *self.0.lock().unwrap()
+    }
+}
+
+pub(super) fn install(app: &mut App) {
+    let ledger = TextureLedger::default();
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render
+            .insert_resource(ledger.clone())
+            .add_systems(Render, record_allocations.in_set(RenderSystems::Cleanup));
+        app.insert_resource(ledger);
+    }
+}
+
+type ViewAttachments<'a> = (
+    &'a ViewTarget,
+    Option<&'a ViewDepthTexture>,
+    Option<&'a ViewPrepassTextures>,
+    Option<&'a ExtractedCamera>,
+);
+
+/// The device reports actual block sizes, including padding, every mip and
+/// layer, upload buffers and allocations whose handles have already gone away.
+/// Only named view attachments are exempt. Other new resources are charged by
+/// default, even when created directly by a plugin.
+fn record_allocations(
+    device: Res<RenderDevice>,
+    ledger: Res<TextureLedger>,
+    views: Query<ViewAttachments<'_>>,
+    images: Res<RenderAssets<GpuImage>>,
+    splat_targets: Option<Res<crate::splat::SplatTextures>>,
+    splats: Option<Res<crate::splat::SplatRenderResources>>,
+    mut seen: Local<std::collections::HashSet<bevy::render::render_resource::TextureId>>,
+    mut driver: Local<Option<(Instant, usize)>>,
+) {
+    let hal = device.wgpu_device().get_internal_counters().hal;
+    let bytes = |c: &wgpu_types::InternalCounter| c.read().max(0) as usize;
+    let allocated = bytes(&hal.texture_memory)
+        + bytes(&hal.buffer_memory)
+        + bytes(&hal.acceleration_structure_memory);
+    if allocated == 0 {
+        return;
+    }
+    seen.clear();
+    let mut targets = splats
+        .as_deref()
+        .map_or(0, crate::splat::SplatRenderResources::target_bytes);
+    let mut count = |texture: &Texture| {
+        if seen.insert(texture.id()) {
+            let size = texture.size();
+            targets += size.width as usize
+                * size.height as usize
+                * size.depth_or_array_layers as usize
+                * texture.sample_count() as usize
+                * texture.format().block_copy_size(None).unwrap_or(4) as usize;
+        }
+    };
+    for (view, depth, prepass, camera) in &views {
+        count(view.main_texture());
+        count(view.main_texture_other());
+        if let Some(msaa) = view.sampled_main_texture() {
+            count(msaa);
+        }
+        if let Some(depth) = depth {
+            count(&depth.texture);
+        }
+        if let Some(prepass) = prepass {
+            for attachment in [
+                &prepass.depth,
+                &prepass.normal,
+                &prepass.motion_vectors,
+                &prepass.deferred,
+                &prepass.deferred_lighting_pass_id,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                count(&attachment.texture.texture);
+            }
+        }
+        if let Some(NormalizedRenderTarget::Image(target)) = camera.and_then(|c| c.target.as_ref())
+        {
+            if let Some(image) = images.get(&target.handle) {
+                count(&image.texture);
+            }
+        }
+    }
+    if let Some(splat) = splat_targets {
+        for handle in [
+            &splat.color,
+            &splat.depth,
+            &splat.history_color,
+            &splat.history_depth,
+            &splat.motion,
+        ]
+        .into_iter()
+        .chain(splat.upscaled.iter())
+        {
+            if let Some(image) = images.get(handle) {
+                count(&image.texture);
+            }
+        }
+    }
+    // Native DLSS and driver allocations live outside wgpu. Cache only the
+    // difference so an eviction immediately reduces the displayed total.
+    if driver.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(500)) {
+        let external =
+            device_memory(&device).map_or(0, |(usage, _)| usage.saturating_sub(allocated));
+        *driver = Some((Instant::now(), external));
+    }
+    let total = allocated + driver.map_or(0, |(_, external)| external);
+    *ledger.0.lock().unwrap() = Some(Allocation::split(allocated, targets, total));
+}
+
+/// Vulkan exposes this process's usage and its available budget per heap.
+/// Do not subtract global usage or other applications' allocations again.
+#[cfg(feature = "dlss")]
+fn device_memory(device: &RenderDevice) -> Option<(usize, usize)> {
+    use ash::vk;
+    // SAFETY: the read-only query uses the selected device's own instance,
+    // the HAL guard keeps it alive, and both output structs live through it.
+    unsafe {
+        let vk_device = device.wgpu_device().as_hal::<wgpu::hal::api::Vulkan>()?;
+        if !vk_device
+            .enabled_device_extensions()
+            .contains(&ash::ext::memory_budget::NAME)
+        {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        vk_device
+            .shared_instance()
+            .raw_instance()
+            .get_physical_device_memory_properties2(vk_device.raw_physical_device(), &mut props);
+        let memory = props.memory_properties;
+        let mut used = 0;
+        let mut limit = 0;
+        for (i, heap) in memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+        {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                used += budget.heap_usage[i] as usize;
+                limit += budget.heap_budget[i] as usize;
+            }
+        }
+        (limit > 0).then_some((used, limit.saturating_sub(used)))
+    }
+}
+
+#[cfg(not(feature = "dlss"))]
+fn device_memory(_: &RenderDevice) -> Option<(usize, usize)> {
+    None
+}
+
+pub(crate) fn default_budget_mib(device: Option<&RenderDevice>) -> u32 {
+    budget_from_free(device.and_then(device_memory).map(|(_, free)| free))
+}
+
+fn budget_from_free(free: Option<usize>) -> u32 {
+    // Leave half the driver's available budget for the scene, other GPU
+    // workloads and allocation spikes. Round down to the slider's step.
+    free.map_or(DEFAULT_TEXTURE_BUDGET_MIB, |bytes| {
+        ((bytes >> 21) as u32 / TEXTURE_BUDGET_STEP_MIB * TEXTURE_BUDGET_STEP_MIB)
+            .clamp(MIN_TEXTURE_BUDGET_MIB, MAX_TEXTURE_BUDGET_MIB)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_texture_upload_and_retiring_bytes_reduce_picture_room_once() {
+        let snapshot = Allocation::split(700, 100, 850);
+        assert_eq!(
+            snapshot,
+            Allocation {
+                used: 600,
+                fixed: 250
+            }
+        );
+        assert_eq!(snapshot.budget_for(800, 400), 600);
+        assert_eq!(snapshot.budget_for(800, 300), 500);
+        assert_eq!(snapshot.budget_for(100, 300), 0);
+        assert_eq!(snapshot.budget_for(800, 700), 800);
+    }
+
+    #[test]
+    fn automatic_budget_tracks_free_bytes_in_slider_steps() {
+        assert_eq!(budget_from_free(None), 6144);
+        assert_eq!(budget_from_free(Some(8310 << 20)), 4096);
+        assert_eq!(budget_from_free(Some(600 << 20)), 512);
+        assert_eq!(budget_from_free(Some(64 << 30)), MAX_TEXTURE_BUDGET_MIB);
+    }
+}

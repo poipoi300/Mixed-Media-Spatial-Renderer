@@ -219,6 +219,8 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    texture_budget_mib: Option<u32>,
     /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
     tile_cache_enabled: bool,
     /// Earlier versions wrote 128 even when the user never touched the slider.
@@ -301,6 +303,7 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            texture_budget_mib: None,
             legacy_tile_cache_mib: None,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
@@ -410,6 +413,8 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
+    texture_budget_mib: Option<u32>,
+    launch_texture_budget_mib: Option<u32>,
     /// Remembered Tier-0 single-file BC1+zstd tile disk cache toggle.
     tile_cache_enabled: bool,
     /// Remembered Tier-0 single-file tile disk cache cap in MiB.
@@ -476,6 +481,8 @@ impl MediaSettings {
             scenery: saved.scenery.scene,
             graphics: saved.graphics.unwrap_or(saved.scenery.legacy_graphics),
             grow_on_hover: saved.billboard_grow_on_hover,
+            texture_budget_mib: saved.texture_budget_mib,
+            launch_texture_budget_mib: None,
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
                 .legacy_tile_cache_mib
@@ -524,6 +531,24 @@ impl MediaSettings {
         self.grow_on_hover
     }
 
+    /// Only an edit to the live slider is persisted. Otherwise a CLI
+    /// override lasts one run and an automatic limit follows free VRAM.
+    pub fn launch_texture_budget(
+        &mut self,
+        cli: Option<u32>,
+        automatic: impl FnOnce() -> u32,
+    ) -> u32 {
+        let value = cli
+            .or(self.texture_budget_mib)
+            .unwrap_or_else(automatic)
+            .clamp(
+                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
+                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
+            );
+        self.launch_texture_budget_mib = Some(value);
+        value
+    }
+
     /// Whether the Tier-0 tile disk cache was enabled when the viewer last closed.
     pub fn tile_cache_enabled(&self) -> bool {
         self.tile_cache_enabled
@@ -566,6 +591,13 @@ impl MediaSettings {
         if billboard_controls.grow_on_hover != self.grow_on_hover {
             self.grow_on_hover = billboard_controls.grow_on_hover;
             self.mark_changed();
+        }
+        if let Some(launch) = self.launch_texture_budget_mib {
+            if billboard_controls.texture_budget_mib != launch {
+                self.texture_budget_mib = Some(billboard_controls.texture_budget_mib);
+                self.launch_texture_budget_mib = self.texture_budget_mib;
+                self.mark_changed();
+            }
         }
         match self.tile_cache_enabled_override {
             Some(overridden) if billboard_controls.tile_cache_enabled == overridden => {}
@@ -672,6 +704,7 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
+            texture_budget_mib: self.texture_budget_mib,
             legacy_tile_cache_mib: None,
             tile_cache_enabled: self.tile_cache_enabled,
             tile_cache_budget_mib: self.tile_cache_budget_mib,
@@ -1158,6 +1191,20 @@ mod tests {
         settings.save(app, true);
         assert!(settings.writer.take_failure());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn only_slider_edits_pin_the_automatic_texture_budget() {
+        let mut settings = MediaSettings::in_memory();
+        let mut controls = BillboardControls::new(settings.launch_texture_budget(None, || 4096), 0);
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.texture_budget_mib, None);
+        controls.texture_budget_mib = 6144;
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.launch_texture_budget(None, || 8192), 6144);
+        controls.texture_budget_mib = settings.launch_texture_budget(Some(2048), || 8192);
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.texture_budget_mib, Some(6144));
     }
 
     #[test]

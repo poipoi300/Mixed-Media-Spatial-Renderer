@@ -246,12 +246,10 @@ const DIRECTIONAL_ORTHOGONAL_WEIGHT: f32 = 2.0;
 /// is never the binding constraint on a big card.
 pub const MIN_TEXTURE_BUDGET_MIB: u32 = 512;
 pub const MAX_TEXTURE_BUDGET_MIB: u32 = 24576;
-/// ~350 average-sized BC7 textures, a fraction of a 32 GiB card, leaving
-/// room for the render targets and everything else on the GPU. Exported so
-/// the CLI default and the slider cannot drift apart.
+/// Fallback when the driver cannot report the available device budget.
 pub const DEFAULT_TEXTURE_BUDGET_MIB: u32 = 6144;
 /// Slider granularity, so a drag lands on round values.
-const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
+pub const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
 /// Tier-0 BC1+zstd single-file disk cache defaults and bounds, in MiB.
 /// 512 MiB holds ~50k photographic tiles at 9–10 KiB each. Disk-backed caching is
 /// default; disabling selects pure RAM-only mode with zero disk cache I/O.
@@ -385,6 +383,7 @@ pub struct BillboardStats {
     /// held under. This is what bounds the cache now that every image is
     /// decoded at source resolution.
     pub texture_bytes_used: usize,
+    pub fixed_gpu_bytes: usize,
     pub texture_budget_bytes: usize,
     pub orientation_updated: usize,
     pub orientation_checked: usize,
@@ -1200,6 +1199,7 @@ pub enum ViewerUiText {
     BillboardHoverGrowthMark,
     BillboardTextureLimit,
     BillboardTextureBudgetSummary,
+    BillboardFixedGpuSummary,
     BillboardTileCacheMark,
     BillboardTileCacheSummary,
     BillboardScoreStrength,
@@ -3053,6 +3053,15 @@ pub fn update_billboard_text(
                     format!("{} px", billboard_controls.max_texture_side),
                 );
             }
+            ViewerUiText::BillboardFixedGpuSummary => {
+                set_text_if_neq(
+                    &mut text,
+                    format!(
+                        "{:.0} MiB",
+                        billboard_stats.fixed_gpu_bytes as f64 / 1048576.0
+                    ),
+                );
+            }
             ViewerUiText::BillboardTextureBudgetSummary => {
                 let used_gib =
                     billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -3061,11 +3070,11 @@ pub fn update_billboard_text(
                 let active_bytes = billboard_stats.texture_budget_bytes;
                 let summary = if active_bytes > 0 && active_bytes < slider_bytes {
                     format!(
-                        "{used_gib:.1}/{slider_gib:.1} GiB (cap {:.1})",
+                        "{used_gib:.1} of {slider_gib:.1} GiB (cap {:.1})",
                         active_bytes as f32 / (1024.0 * 1024.0 * 1024.0),
                     )
                 } else {
-                    format!("{used_gib:.1}/{slider_gib:.1} GiB")
+                    format!("{used_gib:.1} of {slider_gib:.1} GiB")
                 };
                 set_text_if_neq(&mut text, summary);
             }
@@ -4542,6 +4551,15 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiButton::SetTextureBudgetFromSlider,
                                 ViewerUiPanel::BillboardTextureBudgetFill,
                             );
+                            detail.spawn(billboard_readout()).with_children(|row| {
+                                row.spawn(EngravedLabel::new("Targets + DLSS + driver"));
+                                spawn_hud_text(
+                                    row,
+                                    ViewerUiText::BillboardFixedGpuSummary,
+                                    TextRole::Mono,
+                                    LabelInk::Secondary,
+                                );
+                            });
                             // The limit has a line of its own: beside the
                             // switch and its label it has no room.
                             spawn_hud_toggle(

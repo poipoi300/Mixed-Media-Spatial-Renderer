@@ -1,6 +1,7 @@
 //! The viewer owns rendering policy. Scenery supplies the landscape and
 //! consumes the effective lighting mode when building its scene entities.
 
+pub(crate) mod memory;
 #[cfg(feature = "solari")]
 mod radiance;
 
@@ -31,6 +32,7 @@ pub(crate) struct ResolveLighting;
 
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
+        memory::install(app);
         app.init_resource::<GraphicsSettings>()
             .init_resource::<GraphicsStatus>()
             .init_resource::<Lighting>()

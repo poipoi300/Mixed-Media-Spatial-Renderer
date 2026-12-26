@@ -426,7 +426,14 @@ The [three image tiers](docs/design.md#billboard-texture-tiers-and-sharpness)
 share the **Texture VRAM** budget. **Base** uses 128×128 tiles, **Mid** uses
 512×512 tiles and **Hero** uses the source resolution up to the texture
 limit. The viewer uses BC1 for Base and BC7 for Mid and Hero on supported
-GPUs, with an RGBA8 fallback. Only Base tiles use the disk tile cache.
+GPUs, with an RGBA8 fallback. Only Base tiles use the 512 MiB disk tile cache.
+
+The Billboards panel shows live GPU use against the limit. Video, preview
+images, window captures, splats and upload buffers also consume this space.
+The next line shows view targets and additional driver costs including DLSS.
+The initial limit is half the available GPU budget when reported by Vulkan,
+or 6 GiB otherwise. Moving the slider saves your choice. Pass
+`--texture-budget-mib` to override it for one run.
 
 **Pause → Settings → Graphics** shows the active GPU and lighting mode.
 Adjust **Render scale**, **Raster shadow maps** and **Solari ray-traced
