@@ -899,6 +899,17 @@ impl Pipeline {
         std::mem::take(&mut self.reactive_scene_dirty)
     }
 
+    pub(crate) fn set_dwell_manual_debounce(&mut self, debounce: Duration) {
+        self.dwell_gate.set_manual_debounce(debounce);
+    }
+
+    pub(crate) fn dwell_plugin_state(&self, plugin_id: &str) -> (bool, usize) {
+        (
+            self.dwell_gate.has_plugin(plugin_id),
+            self.dwell_gate.plugin_in_flight(plugin_id),
+        )
+    }
+
     pub(crate) fn current_sources(&self) -> Vec<SourceEntry> {
         self.entries.clone()
     }

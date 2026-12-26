@@ -1345,6 +1345,12 @@ impl ResourceTable {
         self.effective_cpu_limit = limit.max(1).min(self.cpu_workers);
     }
 
+    pub fn has_waiter(&self, plugin_id: &str) -> bool {
+        self.waiters
+            .iter()
+            .any(|waiter| waiter.caller.plugin_id == plugin_id)
+    }
+
     fn replace_viewers(&mut self, viewers: BTreeMap<u64, ViewerResourceState>) {
         let prev_committed = self.viewer_committed_vram_mib(0);
         self.viewers = viewers;

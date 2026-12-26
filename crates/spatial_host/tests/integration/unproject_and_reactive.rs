@@ -2431,11 +2431,26 @@ catalog_read = true
         _ => unreachable!(),
     };
     agent.wait_event(|e| e["event"] == "session_open" && e["params"]["session_id"] == sid_b);
-    // Wait briefly so reactive.session_open response is processed and DwellGate registers cap_agent.
-    thread::sleep(Duration::from_millis(80));
+    // Wait until reactive.session_open response is processed and DwellGate registers cap_agent.
+    spatial_test_support::wait_until("DwellGate to register cap_agent", || {
+        harness
+            .host
+            .session_dwell_plugin_state(&sid_b, "builtin:cap_agent")
+            .is_ok_and(|(registered, _)| registered)
+    });
+    harness
+        .host
+        .set_session_dwell_manual_debounce(&sid_b, Duration::ZERO)
+        .unwrap();
 
-    // Fire 4 manual triggers spaced past the 250ms debounce while hold_layout holds unprojects open.
-    for i in 0..4 {
+    let count_held_unprojects = || {
+        hold_drv
+            .events()
+            .iter()
+            .filter(|e| e["event"] == "layout_unproject")
+            .count()
+    };
+    let send_manual = |i: usize| {
         harness
             .api
             .viewport(&ViewportRequest {
@@ -2449,23 +2464,62 @@ catalog_read = true
                 ..ViewportRequest::default()
             })
             .unwrap();
-        thread::sleep(Duration::from_millis(280));
-    }
-    let held_count = hold_drv
-        .events()
-        .iter()
-        .filter(|e| e["event"] == "layout_unproject")
-        .count();
+    };
+
+    // Fire 2 manual triggers and wait until hold_layout is holding both unprojects.
+    send_manual(0);
+    send_manual(1);
+    hold_drv.wait_event(|_| count_held_unprojects() >= 2);
+    assert_eq!(
+        harness
+            .host
+            .session_dwell_plugin_state(&sid_b, "builtin:cap_agent")
+            .unwrap(),
+        (true, 2),
+        "expected 2 in-flight viewport unprojects before cap probes"
+    );
+
+    // Fire 2 additional manual triggers with zero debounce so only the in-flight
+    // cap (2) can reject them; `viewport()` runs `evaluate_viewport_dwell` before returning.
+    send_manual(2);
+    send_manual(3);
+    assert_eq!(
+        harness
+            .host
+            .session_dwell_plugin_state(&sid_b, "builtin:cap_agent")
+            .unwrap(),
+        (true, 2),
+        "MAX_IN_FLIGHT_VIEWPORT_EVENTS (2) must cap pending viewport unprojects"
+    );
+    let held_count = count_held_unprojects();
     assert_eq!(
         held_count, 2,
         "MAX_IN_FLIGHT_VIEWPORT_EVENTS (2) must cap pending viewport unprojects, saw {held_count}"
     );
 
-    // Release the held unprojects (they reply with an error, triggering Manual fallback + completion)
-    // so in_flight returns to 0 and a subsequent Manual trigger dispatches a 3rd unproject!
+    // Release both held unprojects (they reply with an error, triggering Manual fallback + completion)
+    // and wait for both viewport_event deliveries and in_flight to return to 0.
     fs::write(hold_drv.data_dir.join("release-unproject"), "").unwrap();
-    agent.wait_event(|e| e["event"] == "viewport_event" && e["params"]["session_id"] == sid_b);
-    thread::sleep(Duration::from_millis(300));
+    let count_viewport_events = || {
+        agent
+            .events()
+            .iter()
+            .filter(|e| e["event"] == "viewport_event" && e["params"]["session_id"] == sid_b)
+            .count()
+    };
+    agent.wait_event(|_| count_viewport_events() >= 2);
+    spatial_test_support::wait_until("both viewport events to complete in DwellGate", || {
+        harness
+            .host
+            .session_dwell_plugin_state(&sid_b, "builtin:cap_agent")
+            .is_ok_and(|(_, in_flight)| in_flight == 0)
+    });
+    assert_eq!(
+        count_viewport_events(),
+        2,
+        "exactly the 2 admitted manual triggers must complete"
+    );
+    assert_eq!(count_held_unprojects(), 2);
     fs::remove_file(hold_drv.data_dir.join("release-unproject")).unwrap();
     fs::remove_file(hold_drv.data_dir.join("fail-unproject")).unwrap();
 

@@ -1197,7 +1197,7 @@ mod tests {
                 entering_tx.send(()).unwrap();
                 service.undo_token(&token).unwrap()
             });
-            spatial_test_support::wait::recv_within(&entering_rx, "undo thread started");
+            spatial_test_support::recv_within(&entering_rx, "undo thread started");
             while now_ms() <= expire_at {
                 std::thread::sleep(Duration::from_millis(10));
             }

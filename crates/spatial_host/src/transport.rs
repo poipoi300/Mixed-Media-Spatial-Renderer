@@ -1157,9 +1157,12 @@ mod tests {
         let mut plugin = std::net::TcpStream::connect(address).unwrap();
         plugin.set_nodelay(true).unwrap();
         let (accepted, _) = listener.accept().unwrap();
+        let observer = accepted.try_clone().unwrap();
+        observer.set_nonblocking(true).unwrap();
         let mut pending = Some(accepted);
         let mut sent = 0usize;
         let virtual_now = std::cell::Cell::new(std::time::Instant::now());
+        let step = Duration::from_millis(50);
         let deadline = virtual_now.get() + Duration::from_millis(500);
         // Trickle one byte every 50 ms of virtual time so the connection keeps
         // making progress while still missing the 500 ms deadline.
@@ -1173,19 +1176,45 @@ mod tests {
             deadline,
             || virtual_now.get(),
             |_| {
-                virtual_now.set(virtual_now.get() + Duration::from_millis(50));
-                if sent < frame.len() {
-                    let _ = plugin.write_all(&[frame[sent]]);
+                if sent > 0 {
+                    // Confirm the previously trickled byte was actually drained
+                    // from the socket before advancing virtual time.
+                    let err = observer.peek(&mut [0]).unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock,
+                        "trickled byte {sent} was not read before time advanced"
+                    );
+                }
+                let next_now = virtual_now.get() + step;
+                virtual_now.set(next_now);
+                if next_now < deadline && sent < frame.len() {
+                    plugin.write_all(&[frame[sent]]).unwrap();
                     sent += 1;
+                    // Wait for loopback kernel delivery before returning so the
+                    // next read round observes the trickled byte deterministically.
+                    spatial_test_support::wait_until(
+                        "trickled auth byte to reach socket",
+                        || matches!(observer.peek(&mut [0]), Ok(n) if n >= 1),
+                    );
                 }
             },
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "Plugin connection timed out");
-        assert!(
-            sent > 0 && sent < frame.len(),
-            "expected partial trickle before deadline, sent {sent}/{}",
-            frame.len()
+        assert_eq!(
+            virtual_now.get(),
+            deadline,
+            "cutoff must happen at the exact virtual deadline"
+        );
+        assert_eq!(
+            sent, 9,
+            "expected exactly 9 trickled bytes before the 500 ms virtual deadline"
+        );
+        assert_eq!(
+            observer.peek(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "final trickled byte must have been read before cutoff"
         );
     }
 

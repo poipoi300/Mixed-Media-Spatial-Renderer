@@ -1567,7 +1567,9 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().ok()?;
         let path = dir.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")
+            .stdin(std::process::Stdio::null())
             .args([
+                "-nostdin",
                 "-v",
                 "error",
                 "-y",

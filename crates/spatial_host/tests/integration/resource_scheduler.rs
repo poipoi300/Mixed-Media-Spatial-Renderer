@@ -16,7 +16,11 @@ use spatial_test_support::host::HostHarness;
 
 const TOKEN: &str = "resource-scheduler-test-token";
 
-struct Harness(HostHarness);
+struct Harness {
+    inner: HostHarness,
+    #[cfg(unix)]
+    host: Arc<Host>,
+}
 
 impl Harness {
     fn with_probe(state: &Path, plugins: Option<&Path>, probe: ResourceProbe) -> Self {
@@ -31,14 +35,19 @@ impl Harness {
             )
             .unwrap(),
         );
-        Self(HostHarness::serve_arc(
+        let inner = HostHarness::serve_arc(
             TOKEN,
-            host,
+            Arc::clone(&host),
             Host::shutdown,
             |host, request, address| {
                 let _ = host.handle(request, address);
             },
-        ))
+        );
+        Self {
+            inner,
+            #[cfg(unix)]
+            host,
+        }
     }
 }
 
@@ -46,7 +55,7 @@ impl Deref for Harness {
     type Target = HostHarness;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -283,11 +292,7 @@ gpu = true
                         let mut sock = cmd_writer.lock().unwrap();
                         let _ = write_json_rpc(
                             &mut *sock,
-                            &RpcMessage::Request(RpcRequest::new(id, method.clone(), params)),
-                        );
-                        append_event(
-                            &cmd_dir,
-                            &json!({"event": "sent", "id": id, "method": method}),
+                            &RpcMessage::Request(RpcRequest::new(id, method, params)),
                         );
                     }
                 } else {
@@ -742,8 +747,10 @@ gpu = true
             }),
         );
 
-        // Wait until waiter has sent its acquire RPC, then crash holder!
-        waiter.wait_event(|e| e["event"] == "sent" && e["id"] == acq_w);
+        // Wait until the scheduler has queued the waiter, then crash holder!
+        spatial_test_support::wait_until("waiter queued in resource broker", || {
+            harness.host.has_resource_waiter("builtin:waiter")
+        });
         holder.crash();
 
         // Supervisor reset() calls evict_plugin_resources -> waiter is granted immediately!
