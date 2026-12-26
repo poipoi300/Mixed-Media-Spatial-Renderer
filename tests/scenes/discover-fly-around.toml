@@ -11,7 +11,7 @@ settle = true
 click = "ToggleControlPanelPill"
 
 [[steps]]
-click = "Discover images"
+click = "Discover"
 
 [[steps]]
 wait = "shown('discover')"

@@ -212,7 +212,7 @@ impl Plugin for DiscoverPanelPlugin {
     }
 }
 
-/// Spawns the capability-gated `Discover images…` key in the catalog options row.
+/// Spawns the capability-gated `Discover` key in the catalog options row.
 pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
     spawn_key(
         row,
@@ -223,7 +223,7 @@ pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
             ..key_node()
         },
         (ViewerUiButton::Discover(Action::Open), HoverTip::default()),
-        (Text::new("Discover images\u{2026}"), OpenLabel),
+        (Text::new("Discover"), OpenLabel),
     );
 }
 
@@ -580,7 +580,7 @@ fn style_close_key(
     }
 }
 
-/// Entry-button visibility and pending count badge (`Discover images…  (128)`).
+/// Entry-button visibility and pending count badge (`Discover  (128)`).
 pub fn display(
     panel: Res<Panel>,
     mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton, Has<PageListKey>)>,
@@ -600,9 +600,9 @@ pub fn display(
     }
     let count = panel.effective_pending_count();
     let text = if count > 0 {
-        format!("Discover images\u{2026}  ({count})")
+        format!("Discover  ({count})")
     } else {
-        "Discover images\u{2026}".into()
+        "Discover".into()
     };
     for mut label in &mut labels {
         crate::set_text_if_neq(&mut label, &text);

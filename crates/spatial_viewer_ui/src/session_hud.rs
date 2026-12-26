@@ -430,7 +430,11 @@ pub fn task_count_text(entry: &TaskEntry) -> String {
         }
     }
     if entry.total > 0 {
-        format!("{} / {}", entry.done.min(entry.total), entry.total)
+        format!(
+            "{} / {}",
+            format_count(entry.done.min(entry.total)),
+            format_count(entry.total)
+        )
     } else {
         state_label(entry.state).to_owned()
     }
@@ -2250,7 +2254,7 @@ mod tests {
             eta_seconds: Some(120),
             ..entry("embed", TaskState::Paused, 9064, 9121, "gpu")
         };
-        assert_eq!(task_count_text(&paused), "9064 / 9121");
+        assert_eq!(task_count_text(&paused), "9,064 / 9,121");
 
         let mut app = hud_app();
         open_with_tasks(&mut app, vec![running]);

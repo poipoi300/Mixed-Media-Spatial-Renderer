@@ -903,7 +903,7 @@ fn space_menu_model(
     }
     if discovery {
         items.push(ContextMenuItem::Action {
-            label: "Discover images…".into(),
+            label: "Discover".into(),
             command: BillboardMenuCommand::Discover,
         });
     }

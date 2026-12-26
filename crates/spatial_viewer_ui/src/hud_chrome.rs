@@ -516,7 +516,7 @@ fn name_icon_buttons(
                 ("Sources", Some(Action::ToggleSources))
             }
             ViewerUiButton::Discover(crate::discovery_panel::Action::Open) => {
-                ("Discover images", Some(Action::ToggleDiscover))
+                ("Discover", Some(Action::ToggleDiscover))
             }
             _ => continue,
         };
@@ -1249,7 +1249,7 @@ mod tests {
             "Folders (Ctrl+G)",
             "Search (Ctrl+F)",
             "Sources (Ctrl+O)",
-            "Discover images (Ctrl+I)",
+            "Discover (Ctrl+I)",
             "Menu (Esc)",
         ] {
             assert!(

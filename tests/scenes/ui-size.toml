@@ -77,7 +77,7 @@ why = "A right-drag looks around"
 click = "ToggleControlPanelPill"
 
 [[steps]]
-click = "Discover images"
+click = "Discover"
 
 [[steps]]
 wait = "shown('discover')"

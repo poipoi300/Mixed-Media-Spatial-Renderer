@@ -2186,7 +2186,7 @@ impl Panel {
         self.push_action(DiscoveryUiAction::RefreshState);
     }
 
-    /// Opens the modal via `Discover images…` (§2): Review if waiting and not
+    /// Opens the modal via `Discover` (§2): Review if waiting and not
     /// running, otherwise Pools & Search. Preserves any surviving state, and
     /// asked for while already open, the tab and preview on show too.
     pub fn open_plain(&mut self) {

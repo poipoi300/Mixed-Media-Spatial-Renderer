@@ -150,7 +150,7 @@ picture take a capture unless `in` names one.
 | `check = "condition"` | The condition holds |
 | `reachable = "window-bar:Notes"` | A press there would reach it, and not something in front of it |
 | `sharp = "picture:harbour.png"` | The right picture is there in its own colours, with at least 80% of the fine detail a perfect renderer would show at that size. It may be up to about 1.5 pixels off its place |
-| `readable = "Discover images"` | The text's contrast is at least 4.5:1 |
+| `readable = "Discover"` | The text's contrast is at least 4.5:1 |
 | `whole = "discover"` | No part of it is cut off by the window's edge; `margin` asks for room |
 | `unchanged = ["before", "after"]` | The captures are the same, `within` one target and `ignoring` others |
 | `changed = ["before", "after"]` | At least 1% of the pixels differ, with the same options, as in a playing video |

@@ -117,7 +117,7 @@ capture = "notes-let-go"
 click = "ToggleControlPanelPill"
 
 [[steps]]
-click = "Discover images"
+click = "Discover"
 
 [[steps]]
 wait = "shown('discover')"

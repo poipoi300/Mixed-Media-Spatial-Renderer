@@ -260,8 +260,8 @@ and folds earlier pages into folders. Right-click empty space and choose
 
 ### Discover
 
-Choose **Catalog → Discover images…** or right-click empty space and choose
-**Discover images…**. If the command is missing, open a catalog with a
+Choose **Catalog → Discover** or right-click empty space and choose
+**Discover**. If the command is missing, open a catalog with a
 crawler enabled, such as **URL Catalog** in **Menu → Plugins**.
 Use the drag bar to move the default **3D in-world** gallery. To pause
 the scene while you review, switch to **2D overlay** in
@@ -362,7 +362,7 @@ create a folder there, undo or redo.
   Discover, Windows and Scenery. **Setup** has General (graphics, font, sound,
   downloads), Animations, Experimental, Components, Controls and Plugins. It
   opens on the page you used last.
-- **Catalog** contains **Sources**, **Discover images…** when available,
+- **Catalog** contains **Sources**, **Discover** when available,
   layout controls and stats. Use the depth slider to hide nearby items and
   see inside dense clusters.
 - **Billboards** shows texture counts and controls **Texture VRAM**, **Disk
