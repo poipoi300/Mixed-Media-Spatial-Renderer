@@ -3070,11 +3070,11 @@ pub fn update_billboard_text(
                 let active_bytes = billboard_stats.texture_budget_bytes;
                 let summary = if active_bytes > 0 && active_bytes < slider_bytes {
                     format!(
-                        "{used_gib:.1} of {slider_gib:.1} GiB (cap {:.1})",
+                        "{used_gib:.2} of {slider_gib:.2} GiB\n(cap {:.2} GiB)",
                         active_bytes as f32 / (1024.0 * 1024.0 * 1024.0),
                     )
                 } else {
-                    format!("{used_gib:.1} of {slider_gib:.1} GiB")
+                    format!("{used_gib:.2} of {slider_gib:.2} GiB")
                 };
                 set_text_if_neq(&mut text, summary);
             }
@@ -4544,22 +4544,27 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                         });
                         grid.spawn(column).with_children(|detail| {
                             detail.spawn(kit::section_label("Cache and detail"));
-                            spawn_hud_slider(
+                            menu_style::spawn_compact_slider_with_head(
                                 detail,
-                                "Texture VRAM",
-                                ViewerUiText::BillboardTextureBudgetSummary,
+                                |slider| {
+                                    slider.spawn(EngravedLabel::new("Texture VRAM"));
+                                    hud_chrome::spawn_hud_text(
+                                        slider,
+                                        ViewerUiText::BillboardTextureBudgetSummary,
+                                        TextRole::Mono,
+                                        LabelInk::Primary,
+                                    );
+                                },
                                 ViewerUiButton::SetTextureBudgetFromSlider,
                                 ViewerUiPanel::BillboardTextureBudgetFill,
                             );
-                            detail.spawn(billboard_readout()).with_children(|row| {
-                                row.spawn(EngravedLabel::new("Targets + DLSS + driver"));
-                                spawn_hud_text(
-                                    row,
-                                    ViewerUiText::BillboardFixedGpuSummary,
-                                    TextRole::Mono,
-                                    LabelInk::Secondary,
-                                );
-                            });
+                            detail.spawn(EngravedLabel::new("Targets + DLSS + driver"));
+                            hud_chrome::spawn_hud_text(
+                                detail,
+                                ViewerUiText::BillboardFixedGpuSummary,
+                                TextRole::Mono,
+                                LabelInk::Secondary,
+                            );
                             // The limit has a line of its own: beside the
                             // switch and its label it has no room.
                             spawn_hud_toggle(
