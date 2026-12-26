@@ -1798,6 +1798,9 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     app.world_mut()
         .resource_mut::<SessionHudState>()
         .lend_gpu_to_plugins = true;
+    // An unrelated draw (e.g. scenery or a pending seek) must not raise
+    // the yielded cadence when the camera is stationary.
+    app.world_mut().trigger(crate::frame_pacing::Draw);
     app.update();
     let report = take_report();
     assert_eq!(

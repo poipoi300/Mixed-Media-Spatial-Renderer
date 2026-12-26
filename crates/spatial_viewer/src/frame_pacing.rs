@@ -28,7 +28,7 @@ use crate::{
     performance::PerformanceHarness,
     run_environment::DisplayProbe,
     scenery::{SceneryTime, Simulation},
-    session_stream::{SessionStreamTask, YIELD_FRAME_INTERVAL, YIELD_IDLE_FRAME_INTERVAL},
+    session_stream::SessionStreamTask,
     splat::{systems::SplatLoadQueue, SplatResidency},
     trajectories::TrajectoryPaths,
     ui_gallery::UiGalleryRun,
@@ -182,16 +182,12 @@ fn pace(
     let since = *pacing.quiet_since.get_or_insert(time.elapsed());
     let settled =
         pacing.samples >= 16 && time.elapsed().saturating_sub(since) >= Duration::from_millis(300);
-    let yielding = session.is_some_and(|s| s.yielding()) && !full_speed;
+    let yield_interval = session.and_then(|s| s.yield_interval());
     let mut next = WinitSettings::game();
     if full_speed {
         next.unfocused_mode = UpdateMode::Continuous;
-    } else if yielding {
-        next.focused_mode = UpdateMode::reactive(if active {
-            YIELD_FRAME_INTERVAL
-        } else {
-            YIELD_IDLE_FRAME_INTERVAL
-        });
+    } else if let Some(interval) = yield_interval {
+        next.focused_mode = UpdateMode::reactive(interval);
         next.unfocused_mode = next.focused_mode;
     } else if settled {
         if pacing.resting {
@@ -202,7 +198,7 @@ fn pace(
         next.unfocused_mode =
             UpdateMode::reactive_low_power(period.max(Duration::from_secs_f64(1. / 60.)));
     }
-    pacing.resting = settled && !yielding;
+    pacing.resting = settled && yield_interval.is_none();
     if settings.focused_mode != next.focused_mode || settings.unfocused_mode != next.unfocused_mode
     {
         *settings = next;

@@ -104,9 +104,9 @@ const PROJECTION_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 const INLINE_PAGE_POINTS: usize = 500;
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
 /// Shortest time between frames while the GPU is yielded.
-pub(crate) const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Time between frames while the GPU is yielded and nothing happens.
-pub(crate) const YIELD_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(500);
+const YIELD_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// Periodic stationary dwell heartbeat for reactive sessions so the host's
 /// `DwellGate` observes rising `dwell_ms` up to its configurable threshold.
 const REACTIVE_DWELL_HEARTBEAT: Duration = Duration::from_millis(500);
@@ -662,7 +662,16 @@ impl SessionStreamTask {
         self.server_wants_yield && self.lend_gpu_to_plugins
     }
 
-    pub(crate) fn yielding(&self) -> bool {
+    /// Lending the GPU only allows faster updates for camera navigation.
+    pub(crate) fn yield_interval(&self) -> Option<Duration> {
+        self.yielding().then_some(if self.cadence.moving {
+            YIELD_FRAME_INTERVAL
+        } else {
+            YIELD_IDLE_FRAME_INTERVAL
+        })
+    }
+
+    fn yielding(&self) -> bool {
         self.manual_yield || self.server_yield()
     }
 
@@ -2394,6 +2403,7 @@ pub(crate) fn drive_source_approvals(
 
 #[derive(Default)]
 struct ViewportCadence {
+    moving: bool,
     pose: Option<Transform>,
     still_since: Option<Duration>,
     dwell_reported: bool,
@@ -2431,6 +2441,7 @@ impl ViewportCadence {
                     previous.translation.distance_squared(pose.translation) > 0.000001
                         || angle_between(previous.rotation, pose.rotation) > MOVING_RADIANS
                 }));
+        self.moving = moving;
         self.pose = Some(*pose);
         if moving || !active {
             self.still_since = None;
