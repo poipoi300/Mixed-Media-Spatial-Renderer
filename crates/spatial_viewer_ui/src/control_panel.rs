@@ -81,6 +81,8 @@ const DROPDOWN_MARQUEE_RETURN_PX: f32 = 72.0;
 const PILL_COLLAPSED_WIDTH: f32 = 250.0;
 /// Width of the open panel for a flat list of widgets.
 const PILL_NARROW_WIDTH: f32 = 360.0;
+/// The narrowest the open panel gets to leave room for a message beside it.
+const PILL_MIN_WIDTH: f32 = 300.0;
 /// Width of the open panel when it holds section bays or the server asks
 /// for a wide layout: room for two trays side by side.
 const PILL_WIDE_WIDTH: f32 = 760.0;
@@ -2502,14 +2504,12 @@ pub(crate) struct PanelRoom {
 
 /// The room a panel whose top-left corner sits at `pill.min` has in a
 /// window of `window` logical pixels: up to the right-hand `column` or the
-/// gizmo, whichever it would reach first, less `trailing` for what follows
-/// it in its row, and down to just above the dock or its open `drawers`.
+/// gizmo, whichever it would reach first, and down to just above the dock or its open `drawers`.
 pub(crate) fn panel_room(
     window: Vec2,
     pill: Rect,
     column: Option<Rect>,
     drawers: Option<Rect>,
-    trailing: f32,
 ) -> PanelRoom {
     let frame = hud_safe_frame(window);
     let dock = hud_dock_rect(window).min.y;
@@ -2522,7 +2522,7 @@ pub(crate) fn panel_room(
         }
     }
     PanelRoom {
-        width: (right - pill.min.x - trailing).max(0.0),
+        width: (right - pill.min.x).max(0.0),
         body_height: (bottom - view::PILL_PADDING_Y - pill.min.y - view::PILL_BODY_TOP).max(0.0),
     }
 }
@@ -2537,6 +2537,7 @@ pub struct PanelFit<'w, 's> {
     columns:
         Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HudRightColumn>>,
     drawers: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<DockDrawers>>,
+    messages: Query<'w, 's, &'static ComputedNode, With<crate::score_hud::HudMessage>>,
     bodies: Query<
         'w,
         's,
@@ -2556,7 +2557,7 @@ impl PanelFit<'_, '_> {
     }
 
     /// The room a panel at `pill` has, once the window is known.
-    fn room(&self, pill: Rect, trailing: f32) -> Option<PanelRoom> {
+    fn room(&self, pill: Rect) -> Option<PanelRoom> {
         let window = self.windows.single().ok()?.resolution.size();
         let column = self
             .columns
@@ -2564,7 +2565,7 @@ impl PanelFit<'_, '_> {
             .map(|(node, transform)| logical_rect(node, transform))
             .next();
         let drawers = open_drawers(self.drawers.iter());
-        Some(panel_room(window, pill, column, drawers, trailing))
+        Some(panel_room(window, pill, column, drawers))
     }
 
     /// Scroll the body with the wheel while the pointer is over it, as the
@@ -2614,16 +2615,13 @@ pub fn update_control_panels(
         .iter()
         .find(|(_, panel, ..)| matches!(panel, ViewerUiPanel::ControlPanelPill))
         .map(|(_, _, node, transform)| logical_rect(node, transform));
-    // The edit pill shares the panel's row, so the panel leaves it room.
-    let trailing = shell_panels
-        .iter()
-        .find(|(node, panel, ..)| {
-            matches!(panel, ViewerUiPanel::EditPill) && node.display != Display::None
-        })
-        .map_or(0.0, |(_, _, computed, _)| {
-            computed.size().x * computed.inverse_scale_factor() + HUD_GAP
-        });
-    let room = pill_rect.and_then(|pill| fit.room(pill, trailing));
+    // A score or notice sits beside the panel, which gives way to it.
+    let trailing = if fit.messages.iter().any(|node| node.size().y > 0.0) {
+        crate::hud_chrome::MESSAGE_WIDTH + HUD_GAP
+    } else {
+        0.0
+    };
+    let room = pill_rect.and_then(|pill| fit.room(pill));
     let anchor_rect = state.open_dropdown_id().and_then(|open| {
         anchors
             .iter()
@@ -2652,7 +2650,10 @@ pub fn update_control_panels(
                 } else {
                     PILL_NARROW_WIDTH
                 };
-                let width = room.map_or(wanted, |room| room.width.min(wanted));
+                let width = room.map_or(wanted, |room| {
+                    let beside_message = (room.width - trailing).max(PILL_MIN_WIDTH);
+                    room.width.min(beside_message).min(wanted)
+                });
                 set_if_differs(&mut node, |n| &mut n.width, Val::Px(width));
             }
             ViewerUiPanel::ControlPanelExpanded => {
@@ -5479,12 +5480,42 @@ mod tests {
                     "the panel {pill:?} covers the gizmo {gizmo:?} at {size}"
                 );
             }
+            assert!(
+                edit.max.x < pill.min.x,
+                "undo and redo come first at {size}"
+            );
             for (name, rect) in [("panel", pill), ("edit pill", edit)] {
                 assert!(
                     rect.intersect(column).is_empty(),
                     "the {name} {rect:?} covers the right column {column:?} at {size}"
                 );
             }
+        }
+    }
+
+    /// Undo and redo stay under the pointer while the panel opens and closes.
+    #[test]
+    fn opening_the_panel_never_moves_undo_and_redo() {
+        for size in [UVec2::new(960, 600), UVec2::new(5120, 1440)] {
+            let mut app = laid_out_viewer_ui(size, tall_patchbay_panel());
+            let edit = |app: &mut App| {
+                let world = app.world_mut();
+                let edit = world
+                    .query::<(Entity, &ViewerUiPanel)>()
+                    .iter(world)
+                    .find(|(_, panel)| matches!(panel, ViewerUiPanel::EditPill))
+                    .map(|(entity, _)| entity)
+                    .expect("edit pill");
+                outer_rect(world, edit)
+            };
+            let open = edit(&mut app);
+            app.world_mut()
+                .resource_mut::<ControlPanelState>()
+                .pill_expanded = false;
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(edit(&mut app), open, "{size}");
         }
     }
 

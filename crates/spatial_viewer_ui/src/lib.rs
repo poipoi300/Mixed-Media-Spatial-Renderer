@@ -2414,8 +2414,10 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                                 ..default()
                             })
                             .with_children(|pills| {
-                                spawn_control_panel_pill(pills);
+                                // Undo and redo come first, so the panel
+                                // that grows beside them never moves them.
                                 spawn_edit_pill(pills);
+                                spawn_control_panel_pill(pills);
                             });
                         });
                     spawn_dock_drawers(bounds, |drawers| {

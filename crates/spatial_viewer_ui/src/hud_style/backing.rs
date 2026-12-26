@@ -105,7 +105,7 @@ fn soft_edged(color: Color) -> BoxShadow {
 
 /// Gives text on see-through surfaces its patch, and takes it away where the
 /// theme makes them solid. Menus darken the whole scene behind them instead.
-pub fn back_text(
+pub(super) fn back_text(
     mut commands: Commands,
     theme: Res<HudTheme>,
     new_surfaces: Query<(), Added<Chassis>>,

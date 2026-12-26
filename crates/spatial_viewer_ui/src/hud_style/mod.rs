@@ -33,7 +33,8 @@ use bevy::shader::load_shader_library;
 use bevy::ui::UiSystems;
 use bevy::ui_render::prelude::UiMaterialPlugin;
 
-pub use backing::{back_text, BackedMark, TextBacking};
+use backing::back_text;
+pub use backing::{BackedMark, TextBacking};
 pub use cap_button::{
     cap_button_uniform, CapButton, CapButtonMaterial, CapButtonUniform, CapLed, HudAccent,
     CAP_TO_SEAT,

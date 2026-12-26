@@ -250,8 +250,9 @@ fn discover_fills_its_world_surface_and_restores_the_overlay_limits() {
 #[test]
 fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
     for (size, overlaps) in [
-        (UVec2::new(960, 540), true),
-        (UVec2::new(1600, 1000), false),
+        // The speed readout reaches under the menu; undo and redo stay clear.
+        (UVec2::new(960, 540), [true, false]),
+        (UVec2::new(1600, 1000), [false, false]),
     ] {
         let mut app = layout_fixture();
         app.add_systems(
@@ -278,7 +279,8 @@ fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
         let menu_rect = rect(world, menu);
         assert_eq!(menu_rect.center().x, size.x as f32 * 0.5);
         let before_resume = [speed, edit].map(|pill| rect(world, pill));
-        for (pill, bounds) in [speed, edit].into_iter().zip(before_resume) {
+        for ((pill, bounds), overlaps) in [speed, edit].into_iter().zip(before_resume).zip(overlaps)
+        {
             assert_eq!(!bounds.intersect(menu_rect).is_empty(), overlaps);
             let visibility = if overlaps {
                 Visibility::Hidden

@@ -668,7 +668,7 @@ pub(crate) fn share_height_with_drawers(
     let Some(pill) = pill else { return };
     let size = window.resolution.size();
     let leaves_room = |drawn: Rect| {
-        let room = crate::control_panel::panel_room(size, pill, None, Some(drawn), 0.0);
+        let room = crate::control_panel::panel_room(size, pill, None, Some(drawn));
         room.body_height >= MIN_CATALOG_BODY
     };
     if leaves_room(all_drawers) {
@@ -914,6 +914,9 @@ fn record_measured_scale(
     }
 }
 
+/// Room for a short match count alongside both navigation keys.
+pub(crate) const MESSAGE_WIDTH: f32 = 194.0;
+
 /// Fit scores and notices separately so posting a notice never moves the navigation.
 fn fit_hud_messages(
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -932,36 +935,27 @@ fn fit_hud_messages(
     let frame = hud_safe_frame(size);
     let mut left = frame.min.x + HUD_INSET;
     let mut right = frame.max.x - HUD_INSET;
-    let mut edit = Rect::default();
+    let mut drop = 0.0;
     if !hud.hidden {
         right -= READOUT_WIDTH + HUD_GAP;
+        let (mut edit, mut catalog) = (Rect::default(), Rect::default());
         for (panel, node, transform) in &panels {
-            if node.size().x == 0.0 {
-                continue;
-            }
+            let rect = crate::choice_control::logical_rect(node, transform);
             match panel {
-                ViewerUiPanel::ControlPanelPill => {
-                    left = crate::choice_control::logical_rect(node, transform).max.x + HUD_GAP
-                }
-                ViewerUiPanel::EditPill => {
-                    edit = crate::choice_control::logical_rect(node, transform)
-                }
+                ViewerUiPanel::ControlPanelPill => catalog = rect,
+                ViewerUiPanel::EditPill => edit = rect,
                 _ => {}
             }
         }
-    }
-    // Leave space for a short match count alongside both navigation keys.
-    const SCORE_NAV_WIDTH: f32 = 194.0;
-    let below_edit = !edit.is_empty() && right - edit.max.x - HUD_GAP < SCORE_NAV_WIDTH;
-    if !below_edit {
-        left = left.max(edit.max.x + HUD_GAP);
+        let beside = left.max(edit.max.x + HUD_GAP).max(catalog.max.x + HUD_GAP);
+        // The open catalog panel makes room itself (see `update_control_panels`).
+        if right - beside < MESSAGE_WIDTH && catalog.max.y <= edit.max.y {
+            drop = edit.max.y + HUD_GAP - HUD_INSET;
+        } else {
+            left = beside;
+        }
     }
     let room = (right - left).max(0.0);
-    let drop = if below_edit {
-        edit.max.y + HUD_GAP - HUD_INSET
-    } else {
-        0.0
-    };
     for (mut node, score) in &mut messages {
         let max_width = if score { 340.0 } else { size.x * 0.4 };
         let width = room.min(max_width);
