@@ -246,19 +246,17 @@ pub(crate) fn level_looking_along(direction: Vec3, current: Quat) -> Quat {
     fly_camera_rotation(yaw, pitch)
 }
 
-/// The rotation `t` of the way from `from` to `to`, whose horizon tilts no
-/// more on the way than at the two ends.
+/// The rotation `t` of the way from `from` to `to`: between two level views
+/// the horizon stays level, and otherwise the turn is the shortest there is.
 pub(crate) fn turn_between(from: Quat, to: Quat, t: f32) -> Quat {
+    if !is_level(from) || !is_level(to) {
+        return from.slerp(to, t).normalize();
+    }
     let (from_yaw, from_pitch) = yaw_pitch_from_rotation(from);
     let (to_yaw, to_pitch) = yaw_pitch_from_rotation(to);
     let half_turn = std::f32::consts::PI;
     let yaw = (to_yaw - from_yaw + half_turn).rem_euclid(2.0 * half_turn) - half_turn;
-    let level = fly_camera_rotation(from_yaw + yaw * t, from_pitch.lerp(to_pitch, t));
-    if is_level(from) && is_level(to) {
-        return level;
-    }
-    let tilt = |rotation: Quat| level_rotation(rotation).inverse() * rotation;
-    (level * tilt(from).slerp(tilt(to), t)).normalize()
+    fly_camera_rotation(from_yaw + yaw * t, from_pitch.lerp(to_pitch, t))
 }
 
 /// The yaw and pitch of the level rotation closest to `rotation`: see
@@ -528,6 +526,40 @@ mod tests {
         for from in rotations() {
             assert!(angle_between(turn_between(from, to, 0.0), from) < 2e-3);
             assert!(angle_between(turn_between(from, to, 1.0), to) < 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_turn_from_or_to_a_tilt_takes_the_shortest_way() {
+        let view = |yaw: f32, pitch: f32, roll: f32| {
+            LookAngles {
+                yaw: yaw.to_radians(),
+                pitch: pitch.to_radians(),
+                roll: roll.to_radians(),
+            }
+            .rotation()
+        };
+        // Upside down, either side of where the heading is read differently.
+        let mut turns = vec![(view(0.0, 84.0, 179.0), view(0.0, 85.0, -179.0))];
+        for from in rotations().filter(|&from| !is_level(from)) {
+            for to in rotations() {
+                turns.push((from, to));
+                turns.push((to, from));
+            }
+        }
+        for (from, to) in turns {
+            let shown: Vec<Quat> = (0..=20)
+                .map(|step| turn_between(from, to, step as f32 / 20.0))
+                .collect();
+            let turned: f32 = shown
+                .windows(2)
+                .map(|pair| angle_between(pair[0], pair[1]))
+                .sum();
+            let shortest = angle_between(from, to);
+            assert!(
+                (turned - shortest).abs() < 0.01,
+                "turns {turned} for {shortest} from {from:?} to {to:?}"
+            );
         }
     }
 
