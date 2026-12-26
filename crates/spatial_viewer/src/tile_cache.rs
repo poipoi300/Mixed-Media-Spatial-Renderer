@@ -265,7 +265,16 @@ struct PendingWrite {
 /// so a second viewer instance opens the pack read-only instead of clobbering
 /// concurrent appends/compactions.
 struct PackWriteLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for PackWriteLock {
+    fn drop(&mut self) {
+        // On Unix a concurrent fork can keep the open file description
+        // alive until exec. Closing only our descriptor would leave the
+        // next cache session permanently read-only if it opens in that gap.
+        let _ = self.file.unlock();
+    }
 }
 
 impl PackWriteLock {
@@ -284,7 +293,7 @@ impl PackWriteLock {
         match file.try_lock() {
             Ok(()) => {
                 sweep_orphan_temp_files(pack_path);
-                Some(Self { _file: file })
+                Some(Self { file })
             }
             Err(_) => None,
         }
@@ -1958,6 +1967,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_keep_the_previous_session_locked() {
+        let (dir, pack) = temp_pack_path("inherited_lock");
+        let config = TileCacheConfig::new(true, 64);
+        let first = TileDiskCache::open(Some(pack.clone()), config);
+        // Duplicate the open file description just as a fork before exec
+        // would. Hold it through the second open, with no timing assumptions.
+        let inherited = first
+            .state
+            .lock()
+            .unwrap()
+            .write_lock
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()
+            .unwrap();
+        assert!(PackWriteLock::try_acquire(&pack).is_none());
+        drop(first);
+        let second = TileDiskCache::open(Some(pack.clone()), config);
+        assert!(second.put(
+            1,
+            TileStamp::default(),
+            &sample_bc1_tile(9, 512, 512, false)
+        ));
+        drop(inherited);
+        assert!(PackWriteLock::try_acquire(&pack).is_none());
+        drop(second);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
