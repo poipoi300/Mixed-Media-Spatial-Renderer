@@ -193,15 +193,31 @@ pub(crate) fn double_clicked_picture(
     points.any(is_picture).then_some(image_id)
 }
 
+/// Every way to ask for something to be fitted to the view.
+#[derive(SystemParam)]
+pub(crate) struct FitRequests<'w, 's> {
+    input: ControlInput<'w>,
+    pointer: Res<'w, ScenePointer>,
+    asked: MessageReader<'w, 's, FitPicture>,
+}
+
+impl FitRequests<'_, '_> {
+    /// The one picture to fit, whatever is selected.
+    fn picture(&mut self, scene: &ExplorerScene) -> Option<usize> {
+        let asked = self.asked.read().last();
+        asked
+            .map(|&FitPicture(image_id)| image_id)
+            .or_else(|| double_clicked_picture(&self.pointer, scene))
+    }
+}
+
 /// Starts a flight that fits something to the view: the selection when the
 /// fit key is pressed, everything the scene shows when nothing is selected or
 /// the fit-all key is, and a picture that is double-clicked or asked for by
 /// [`FitPicture`].
 pub(crate) fn fit_selection_to_view(
-    input: ControlInput,
+    mut requests: FitRequests,
     mode: Res<CameraMode>,
-    pointer: Res<ScenePointer>,
-    mut asked: MessageReader<FitPicture>,
     pause_menu: Res<PauseMenuState>,
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
@@ -213,10 +229,9 @@ pub(crate) fn fit_selection_to_view(
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
     mut flight: ResMut<CameraFlight>,
 ) {
-    let asked = asked.read().last().map(|&FitPicture(image_id)| image_id);
-    let picture = asked.or_else(|| double_clicked_picture(&pointer, &scene));
-    let fit_all = input.just_pressed(Action::FitAll);
-    let fits = picture.is_some() || fit_all || input.just_pressed(Action::FitSelection);
+    let picture = requests.picture(&scene);
+    let fit_all = requests.input.just_pressed(Action::FitAll);
+    let fits = picture.is_some() || fit_all || requests.input.just_pressed(Action::FitSelection);
     if pause_menu.paused || !fits {
         return;
     }
