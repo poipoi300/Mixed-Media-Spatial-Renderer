@@ -476,8 +476,16 @@ Menus are used from the keyboard through one focus (`focus.rs` in
 `FocusRegion`, whose order says when Tab gets to it. Any button, switch, text
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
-focus and returns it when it closes. A control that reads the arrows itself, such
-as Discover's picture grid, carries `OwnKeys`.
+focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
+the focus starts there, so a second Enter agrees to nothing. A control that reads
+the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
+
+Each key press has one owner, decided when the key goes down and kept until it is
+let go (`input_bindings/router.rs`): a binding being captured, an option list, the
+text being typed, the focused control, or the shortcuts of the page or scene. Read
+shortcuts through `ControlInput` and typed text through `TextShortcutInput`, which
+follow that; a system that reads `ButtonInput<KeyCode>` itself would act on keys
+that belong to something else.
 
 `spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
 offline into `<id>.png`, a composite `sheet.png`, `index.html`, and

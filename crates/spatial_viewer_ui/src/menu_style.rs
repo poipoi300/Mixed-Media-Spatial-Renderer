@@ -120,12 +120,15 @@ impl Plugin for MenuStylePlugin {
         app.init_resource::<UiCursor>()
             .init_resource::<ActiveMenuSlider>()
             .init_resource::<MenuFocus>()
+            .init_resource::<crate::KeyRouter>()
             .add_message::<bevy::input::keyboard::KeyboardInput>()
             .add_systems(
                 PreUpdate,
                 (sync_active_menu_slider, drive_menu_focus)
                     .chain()
                     .after(UiSystems::Focus)
+                    // Who has a key is settled before anything reads it.
+                    .before(crate::update_control_input_state)
                     .before(HudStateSystems),
             )
             .add_systems(
