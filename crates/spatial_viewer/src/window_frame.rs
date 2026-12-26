@@ -50,6 +50,8 @@ pub(crate) struct WindowFrame {
     pub(crate) hovered: bool,
     pub(crate) focused: bool,
     pub(crate) resizing: bool,
+    /// Outward normal of the hovered or held edge. Zero leaves the rim idle.
+    pub(crate) resize_edge: IVec2,
 }
 
 #[derive(Component)]
@@ -77,6 +79,7 @@ impl WindowFrame {
                 hovered: false,
                 focused: false,
                 resizing: false,
+                resize_edge: IVec2::ZERO,
             },
         ));
         let mut part = |part| {
@@ -109,6 +112,7 @@ pub(crate) struct FrameAssets {
     solid: Handle<StandardMaterial>,
     focus: Handle<StandardMaterial>,
     selected: Handle<StandardMaterial>,
+    resize: Handle<StandardMaterial>,
 }
 
 fn refresh_frame_assets(
@@ -143,6 +147,11 @@ fn refresh_frame_assets(
             None,
             AlphaMode::Opaque,
             ui_color(theme.search.domain.accent),
+        ),
+        resize: material(
+            None,
+            AlphaMode::Opaque,
+            ui_color(theme.search.domain.accent).mix(&ui_color(theme.ink.primary), 0.5),
         ),
     });
 }
@@ -183,14 +192,17 @@ pub(crate) fn draw_frames(
                 let selected = selection
                     .as_ref()
                     .is_some_and(|s| s.is_placeable_selected(parent.parent()));
-                visibility.set_if_neq(if selected || frame.focused {
+                let lit = frame.resize_edge.dot(*side) > 0;
+                visibility.set_if_neq(if lit || selected || frame.focused {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
                 });
                 (
                     geometry.side_pose(*side),
-                    if selected {
+                    if lit {
+                        &assets.resize
+                    } else if selected {
                         &assets.selected
                     } else {
                         &assets.focus
@@ -442,6 +454,47 @@ mod tests {
             assert_eq!(&material.0, expected);
         }
         assert_ne!(assets.idle, assets.hovered);
+    }
+
+    #[test]
+    fn a_corner_lights_just_its_two_sides() {
+        let mut app = crate::test_fixtures::bare_app();
+        app.init_resource::<HudTheme>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_plugins(WindowFramePlugin);
+        let root = app.world_mut().spawn_empty().id();
+        WindowFrame::attach(
+            &mut app.world_mut().commands(),
+            root,
+            &Handle::default(),
+            FramedSurfaceGeometry::from_pixel_size(UVec2::splat(400), FRAME_PIXEL),
+            Some(ResizeLimits::default()),
+            (),
+        );
+        app.world_mut().flush();
+        app.world_mut()
+            .get_mut::<WindowFrame>(root)
+            .unwrap()
+            .resize_edge = IVec2::new(-1, 1);
+        app.update();
+        let world = app.world_mut();
+        let mut parts =
+            world.query::<(&FramePart, &Visibility, &MeshMaterial3d<StandardMaterial>)>();
+        let assets = world.resource::<FrameAssets>();
+        let mut lit = 0;
+        for (part, visibility, material) in parts.iter(world) {
+            if let FramePart::Side(side) = part {
+                if *side == IVec2::NEG_X || *side == IVec2::Y {
+                    assert_eq!(*visibility, Visibility::Inherited);
+                    assert_eq!(material.0, assets.resize);
+                    lit += 1;
+                } else {
+                    assert_eq!(*visibility, Visibility::Hidden);
+                }
+            }
+        }
+        assert_eq!(lit, 2);
     }
 
     #[test]

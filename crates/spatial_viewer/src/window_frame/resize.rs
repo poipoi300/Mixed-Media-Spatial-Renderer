@@ -1,8 +1,20 @@
 //! A grab measures every sample in the original plane. Configure replies may
 //! arrive late or at a character-cell boundary, so they never reset the grab.
 use super::*;
+use bevy::window::SystemCursorIcon;
 
 const CONFIGURE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(34);
+
+/// World Y points up. Positive X and Y meet at the north-east corner.
+pub(super) fn cursor(edge: IVec2) -> SystemCursorIcon {
+    match (edge.x, edge.y) {
+        (0, 0) => SystemCursorIcon::Default,
+        (0, _) => SystemCursorIcon::NsResize,
+        (_, 0) => SystemCursorIcon::EwResize,
+        (x, y) if x == y => SystemCursorIcon::NeswResize,
+        _ => SystemCursorIcon::NwseResize,
+    }
+}
 
 #[derive(Message, Clone, Copy)]
 pub(crate) struct FrameResize {
@@ -108,6 +120,19 @@ impl FramedSurfaceGeometry {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn opposite_edges_show_the_same_cursor() {
+        for (edge, expected) in [
+            (IVec2::X, SystemCursorIcon::EwResize),
+            (IVec2::Y, SystemCursorIcon::NsResize),
+            (IVec2::ONE, SystemCursorIcon::NeswResize),
+            (IVec2::new(-1, 1), SystemCursorIcon::NwseResize),
+        ] {
+            assert_eq!(cursor(edge), expected);
+            assert_eq!(cursor(-edge), expected);
+        }
+    }
 
     #[test]
     fn every_edge_keeps_its_opposite_fixed_through_rounded_replies() {
