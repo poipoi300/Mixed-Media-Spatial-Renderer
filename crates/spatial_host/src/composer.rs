@@ -312,15 +312,15 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
                 "view",
             ));
             if !setting.is_empty() {
-                let (label, min, max, step, default) = if setting == "top" {
-                    ("Top items", 1.0, 100_000.0, 1.0, 100.0)
+                let (label, min, max, step, scale, default) = if setting == "top" {
+                    ("Top items", 1.0, 100_000.0, 1.0, "log", 100.0)
                 } else {
-                    ("Minimum score", -100.0, 100.0, 0.01, 0.0)
+                    ("Minimum score", -100.0, 100.0, 0.01, "linear", 0.0)
                 };
                 let id = filter_value_id(channel);
                 controls.push(json!({
                     "kind": "slider", "id": id, "label": label, "minimum": min, "maximum": max,
-                    "step": step, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
+                    "step": step, "scale": scale, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
                     "submits": true, "persist": "view"
                 }));
             }

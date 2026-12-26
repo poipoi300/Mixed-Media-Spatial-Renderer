@@ -1431,23 +1431,17 @@ impl ControlPanelState {
             minimum,
             maximum,
             step,
+            scale,
             ..
         }) = self.panel.find(control_id)
         else {
             return;
         };
-        let (minimum, maximum, step) = (*minimum, *maximum, *step);
-        let span = maximum - minimum;
-        if span <= 0.0 {
+        if maximum <= minimum {
             return;
         }
-        let raw = minimum + span * f64::from(normalized_x.clamp(0.0, 1.0));
-        let snapped = if step > 0.0 {
-            minimum + ((raw - minimum) / step).round() * step
-        } else {
-            raw
-        };
-        let value = ControlValue::Number(snapped.clamp(minimum, maximum));
+        let value =
+            ControlValue::Number(scale.value(f64::from(normalized_x), *minimum, *maximum, *step));
         // A drag is one gesture: the value tracks the cursor locally and the
         // submission waits for release, so dragging is not one request per
         // frame.
@@ -1474,21 +1468,21 @@ impl ControlPanelState {
     /// Where a slider's fill bar ends, as a percentage of its track.
     pub fn slider_percent(&self, control_id: &str) -> f32 {
         let Some(ControlWidget::Slider {
-            minimum, maximum, ..
+            minimum,
+            maximum,
+            step,
+            scale,
+            ..
         }) = self.panel.find(control_id)
         else {
             return 0.0;
         };
-        let span = maximum - minimum;
-        if span <= 0.0 {
-            return 0.0;
-        }
         let value = self
             .values
             .get(control_id)
             .and_then(ControlValue::as_number)
             .unwrap_or(*minimum);
-        (((value - minimum) / span) as f32).clamp(0.0, 1.0) * 100.0
+        scale.fraction(value, *minimum, *maximum, *step) as f32 * 100.0
     }
 
     #[cfg(test)]
@@ -3006,6 +3000,7 @@ mod tests {
                             minimum: 0.0,
                             maximum: 100.0,
                             step: 5.0,
+                            scale: Default::default(),
                             disabled: false,
                             submits: true,
                             unit: None,
@@ -3249,6 +3244,30 @@ mod tests {
         let submit = state.take_pending_submit().expect("release submitted");
         assert_eq!(submit.activated.as_deref(), Some("radius"));
         assert_eq!(state.slider_percent("radius"), 45.0);
+    }
+
+    /// The needle of a slider the server declares logarithmic stays under the
+    /// pointer, and what it submits is the plain value.
+    #[test]
+    fn a_logarithmic_slider_follows_the_pointer_and_submits_plain_values() {
+        let panel = serde_json::from_value(serde_json::json!({"revision": 1, "widgets": [
+            {"kind": "slider", "id": "columns", "label": "Columns", "value": 12.0,
+             "minimum": 1.0, "maximum": 512.0, "step": 1.0, "scale": "log"},
+        ]}))
+        .expect("panel parses");
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        for (x, columns) in [(0.0, 1.0), (0.4, 12.0), (0.5, 23.0), (1.0, 512.0)] {
+            state.drag_slider("columns", x);
+            assert_eq!(state.value("columns"), Some(&ControlValue::Number(columns)));
+            assert!((state.slider_percent("columns") / 100.0 - x).abs() < 0.01);
+        }
+        state.release_slider();
+        let submit = state.take_pending_submit().expect("release submitted");
+        assert_eq!(
+            submit.values.get("columns"),
+            Some(&ControlValue::Number(512.0))
+        );
     }
 
     #[test]

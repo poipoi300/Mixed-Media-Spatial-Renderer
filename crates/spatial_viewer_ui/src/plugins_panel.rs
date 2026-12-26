@@ -3457,6 +3457,7 @@ mod tests {
                     minimum: 0.0,
                     maximum: 3.0,
                     step: 1.0,
+                    scale: Default::default(),
                     disabled: false,
                     submits: false,
                     unit: Some("levels".to_owned()),

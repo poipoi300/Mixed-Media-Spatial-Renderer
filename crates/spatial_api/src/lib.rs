@@ -32,7 +32,7 @@ pub use video_dimensions::{
 pub use controls::{
     first_section_error, structural_revision, ButtonVariant, ControlOption, ControlPanel,
     ControlPersist, ControlSection, ControlValue, ControlValues, ControlWidget, GridColumns,
-    GroupStyle, LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine,
+    GroupStyle, LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, SliderScale, StatLine,
     TextCommitMode, WalkedWidget, WidgetAccent,
 };
 pub use plugins::{

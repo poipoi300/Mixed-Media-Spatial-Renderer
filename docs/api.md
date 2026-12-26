@@ -219,7 +219,10 @@ and the viewer then uses `position` as sent.
 
 **Widgets.** Six kinds: `group` (nests, optionally collapsible), `select`,
 `button`, `slider`, `text` and `toggle`. Each leaf carries an `id`, a `label`,
-its current `value`, and optionally `detail` and `disabled`.
+its current `value`, and optionally `detail` and `disabled`. A `slider` whose
+useful values crowd the low end of its range can say `"scale": "log"`: equal
+distances along it then multiply the value by equal amounts. Its `value`,
+`minimum`, `maximum` and `step` mean the same on either scale.
 
 With `panel_layout_v2`, a `local_action` key is handled by the viewer alone. Its
 `action` is `{"kind": "swap_values", "first": "...", "second": "..."}`, or
