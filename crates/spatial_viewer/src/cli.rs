@@ -632,9 +632,12 @@ CAPTURE OPTIONS (for repeatable screenshots):
                           Place the camera here whenever a view finishes loading,
                           instead of where it was left; flying during the load
                           cancels it for that view. X,Y,Z are relative to the layout
-                          origin; YAW and PITCH are degrees, PITCH clamped to the fly
-                          camera's ±84.8. With Remember camera on, the log
-                          shows where the camera comes to rest in this form
+                          origin and the angles are degrees. Without ROLL, PITCH
+                          is clamped to ±84.8, where a level camera stops; with
+                          it, to ±90, straight up or down. ROLL tilts the view
+                          counterclockwise, which a level horizon levels again.
+                          With Remember camera on, the log shows where the camera
+                          comes to rest in this form
     --scenery-time <SECONDS>
                           Hold clouds, water, fire and petals at this moment (at
                           least 0, under 3600) instead of animating them
