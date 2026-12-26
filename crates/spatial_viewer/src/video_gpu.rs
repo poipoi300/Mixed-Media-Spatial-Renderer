@@ -1,5 +1,6 @@
-//! One packed upload per displayed frame. All videos and mip levels share
-//! the same horizontal work buffer, ordered by the render queue.
+//! Videos of the same size share an array texture. Each billboard holds a
+//! stable one-layer view. Only layers with a new frame participate in a
+//! dispatch, so paused videos keep their previous pixels and mip chain.
 use crate::{
     media_decode::hero_mip_level_count,
     video_frame::{Frame, Planes},
@@ -20,15 +21,17 @@ struct Params {
     src: [u32; 2],
     dst: [u32; 2],
     planes: Planes,
+    stride_words: u32,
+    _pad: u32,
 }
 
-pub fn texture(device: &Device, size: UVec2) -> Texture {
+fn texture(device: &Device, size: UVec2, layers: u32) -> Texture {
     device.create_texture(&TextureDescriptor {
         label: Some("video"),
         size: Extent3d {
             width: size.x,
             height: size.y,
-            depth_or_array_layers: 1,
+            depth_or_array_layers: layers,
         },
         mip_level_count: hero_mip_level_count(size.x, size.y),
         sample_count: 1,
@@ -41,14 +44,35 @@ pub fn texture(device: &Device, size: UVec2) -> Texture {
     })
 }
 
-pub fn sampled(texture: &Texture, mip: Option<u32>) -> TextureView {
+pub fn sampled(texture: &Texture, layer: u32) -> TextureView {
     texture.create_view(&TextureViewDescriptor {
         format: Some(SRGB),
-        base_mip_level: mip.unwrap_or(0),
-        mip_level_count: mip.map(|_| 1),
+        dimension: Some(TextureViewDimension::D2),
+        base_array_layer: layer,
+        array_layer_count: Some(1),
         usage: Some(TextureUsages::TEXTURE_BINDING),
         ..Default::default()
     })
+}
+
+fn previous_mip(texture: &Texture, level: u32) -> TextureView {
+    texture.create_view(&TextureViewDescriptor {
+        format: Some(TextureFormat::Rgba8Unorm),
+        dimension: Some(TextureViewDimension::D2Array),
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        usage: Some(TextureUsages::TEXTURE_BINDING),
+        ..Default::default()
+    })
+}
+
+type Id = AssetId<Image>;
+
+struct Array {
+    texture: Texture,
+    size: UVec2,
+    layers: Vec<Option<Id>>,
+    plan: Option<Plan>,
 }
 
 pub struct Converter {
@@ -57,10 +81,10 @@ pub struct Converter {
     empty: TextureView,
     input: Buffer,
     scratch: Buffer,
-    pub plans: HashMap<AssetId<Image>, Plan>,
+    arrays: Vec<Array>,
 }
 
-pub struct Plan {
+struct Plan {
     source: UVec2,
     planes: Planes,
     steps: Vec<(BindGroup, UVec2, bool)>,
@@ -91,64 +115,175 @@ impl Converter {
         Self {
             horizontal: build("horizontal"),
             vertical: build("vertical"),
-            empty: sampled(&texture(device, UVec2::ONE), None),
+            empty: previous_mip(&texture(device, UVec2::ONE, 1), 0),
             input: buffer(device, 4),
             scratch: buffer(device, 16),
-            plans: HashMap::new(),
+            arrays: Vec::new(),
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.arrays.is_empty()
+    }
+
+    pub fn retain(&mut self, alive: impl Fn(Id) -> bool) {
+        self.arrays.retain_mut(|array| {
+            for id in &mut array.layers {
+                if id.is_some_and(|id| !alive(id)) {
+                    *id = None;
+                }
+            }
+            array.layers.iter().any(Option::is_some)
+        });
+    }
+
     pub fn workspace_bytes(&self) -> usize {
-        (self.input.size() + self.scratch.size()) as usize
+        // Each live layer is charged by the billboard. Empty layers still
+        // occupy VRAM until reused or the last billboard releases the array.
+        let mut bytes = (self.input.size() + self.scratch.size()) as usize;
+        for array in &self.arrays {
+            let unused = array.layers.iter().filter(|id| id.is_none()).count();
+            bytes += unused
+                * crate::media_decode::BillboardTextureFormat::Rgba8
+                    .surface_bytes(array.size.x, array.size.y);
+        }
+        bytes
+    }
+
+    /// Reuse holes before allocating. Never reserve layers speculatively.
+    pub fn allocate(
+        &mut self,
+        device: &Device,
+        missing: &mut [(Id, UVec2)],
+        mut publish: impl FnMut(Id, &Texture, u32),
+    ) {
+        missing.sort_unstable_by_key(|(_, size)| size.to_array());
+        for group in missing.chunk_by(|a, b| a.1 == b.1) {
+            let size = group[0].1;
+            let mut items = group.iter();
+            for array in self.arrays.iter_mut().filter(|a| a.size == size) {
+                for (layer, slot) in array.layers.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let Some(&(id, _)) = items.next() else { break };
+                        *slot = Some(id);
+                        publish(id, &array.texture, layer as u32);
+                    }
+                }
+                if items.len() == 0 {
+                    break;
+                }
+            }
+            // Bound the memory tied to one surviving layer of a large array.
+            let bytes =
+                crate::media_decode::BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y);
+            let capacity = (16 * 1024 * 1024 / bytes).clamp(1, 64);
+            for chunk in items.as_slice().chunks(capacity) {
+                let texture = texture(device, size, chunk.len() as u32);
+                let layers = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(id, _))| {
+                        publish(id, &texture, i as u32);
+                        Some(id)
+                    })
+                    .collect();
+                self.arrays.push(Array {
+                    texture,
+                    size,
+                    layers,
+                    plan: None,
+                });
+            }
+        }
     }
 
     pub fn encode(
         &mut self,
         device: &Device,
         encoder: &mut CommandEncoder,
-        id: AssetId<Image>,
-        frame: &Frame,
-        target: &Texture,
+        frames: &HashMap<Id, &Frame>,
     ) {
-        let input = device.create_buffer_init(&BufferInitDescriptor {
+        let mut active = Vec::new();
+        for index in 0..self.arrays.len() {
+            active.clear();
+            for (layer, id) in self.arrays[index].layers.iter().enumerate() {
+                if let Some(&frame) = id.as_ref().and_then(|id| frames.get(id)) {
+                    active.push((layer as u32, frame));
+                }
+            }
+            for group in
+                active.chunk_by(|a, b| a.1.source == b.1.source && a.1.planes == b.1.planes)
+            {
+                let frame = group[0].1;
+                let scratch = if frame.source == frame.size {
+                    0
+                } else {
+                    frame.source.y as usize * frame.size.x as usize * 16
+                };
+                // Bound shared staging even for very large or tall sources.
+                let count = (16 * 1024 * 1024 / scratch.max(frame.upload_bytes())).max(1);
+                for batch in group.chunks(count) {
+                    self.encode_batch(device, encoder, index, batch, scratch);
+                }
+            }
+        }
+    }
+
+    fn encode_batch(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        index: usize,
+        batch: &[(u32, &Frame)],
+        scratch: usize,
+    ) {
+        let frame = batch[0].1;
+        let stride = frame.upload_bytes();
+        let input = device.create_buffer(&BufferDescriptor {
             label: Some("video planes"),
-            contents: &frame.bytes,
+            size: (stride * batch.len()) as u64,
             usage: BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
         });
-        // Upload and reuse in command order. Queue writes here would overwrite
-        // all preceding videos with the final one's bytes before submission.
-        let rows = if frame.source == frame.size {
-            (frame.size.x / 2).max(1)
-        } else {
-            frame.size.x
-        };
-        let scratch = u64::from(rows) * u64::from(frame.source.y) * 16;
+        {
+            let mut mapped = input.slice(..).get_mapped_range_mut();
+            for ((layer, frame), dest) in batch.iter().zip(mapped.chunks_exact_mut(stride)) {
+                dest[..4].copy_from_slice(&layer.to_le_bytes());
+                dest[4..4 + frame.bytes.len()].copy_from_slice(&frame.bytes);
+            }
+        }
+        input.unmap();
+        // Reuse both buffers in command order. Queue writes would overwrite
+        // preceding batches with the last one's bytes before submission.
         for (slot, len) in [
             (&mut self.input, input.size()),
-            (&mut self.scratch, scratch),
+            (&mut self.scratch, (scratch * batch.len()) as u64),
         ] {
             if slot.size() < len {
                 *slot = buffer(device, len);
-                self.plans.clear();
+                for array in &mut self.arrays {
+                    array.plan = None;
+                }
             }
         }
         encoder.copy_buffer_to_buffer(&input, 0, &self.input, 0, input.size());
-        if self
-            .plans
-            .get(&id)
-            .is_none_or(|plan| plan.source != frame.source || plan.planes != frame.planes)
+        let array = &self.arrays[index];
+        if array
+            .plan
+            .as_ref()
+            .is_none_or(|p| p.source != frame.source || p.planes != frame.planes)
         {
-            self.plans.insert(id, self.prepare(device, frame, target));
+            self.arrays[index].plan = Some(self.prepare(device, frame, &array.texture));
         }
         let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
-        for (group, groups, vertical) in &self.plans[&id].steps {
+        for (group, groups, vertical) in &self.arrays[index].plan.as_ref().unwrap().steps {
             pass.set_pipeline(if *vertical {
                 &self.vertical
             } else {
                 &self.horizontal
             });
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(groups.x, groups.y, 1);
+            pass.dispatch_workgroups(groups.x, groups.y, batch.len() as u32);
         }
     }
 
@@ -163,14 +298,17 @@ impl Converter {
                 src: src.to_array(),
                 dst: dst.to_array(),
                 planes,
+                stride_words: (frame.upload_bytes() / 4) as u32,
+                _pad: 0,
             };
             let uniform = device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("video geometry"),
                 contents: bytemuck::bytes_of(&params),
                 usage: BufferUsages::UNIFORM,
             });
-            let previous = level.checked_sub(1).map(|mip| sampled(target, Some(mip)));
+            let previous = level.checked_sub(1).map(|mip| previous_mip(target, mip));
             let output = target.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
                 base_mip_level: level,
                 mip_level_count: Some(1),
                 usage: Some(TextureUsages::STORAGE_BINDING),
@@ -209,8 +347,12 @@ impl Converter {
                 let groups = UVec2::new(dst.x.div_ceil(8), height.div_ceil(8));
                 steps.push((group, groups, vertical));
             };
-            dispatch(&self.horizontal, src.y, false);
-            if scaled {
+            dispatch(
+                &self.horizontal,
+                if level == 0 { src.y } else { dst.y },
+                false,
+            );
+            if level == 0 && scaled {
                 dispatch(&self.vertical, dst.y, true);
             }
             src = dst;
@@ -247,5 +389,101 @@ mod tests {
             panic!("Params must be a struct")
         };
         assert_eq!(span as usize, std::mem::size_of::<Params>());
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan adapter"]
+    fn sparse_video_updates_preserve_paused_layers_and_reuse_vacancies() {
+        use futures_lite::future::block_on;
+        let instance = Instance::new(&InstanceDescriptor {
+            backends: Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut converter = Converter::new(&device);
+        let images = bevy::prelude::Assets::<Image>::default();
+        let handles = [(); 4].map(|_| images.reserve_handle());
+        let [a, b, c, d] = handles.each_ref().map(|h| h.id());
+        let size = UVec2::new(17, 9);
+        let mut slots = HashMap::new();
+        converter.allocate(
+            &device,
+            &mut [(a, size), (b, size), (c, size)],
+            |id, tex, layer| {
+                slots.insert(id, (tex.clone(), layer));
+            },
+        );
+        assert_eq!(converter.arrays.len(), 1);
+        let frame = |pixel: [u8; 4]| Frame::rgba(size, pixel.repeat(17 * 9));
+        let red = frame([255, 0, 0, 255]);
+        let green = frame([0, 255, 0, 255]);
+        let blue = frame([0, 0, 255, 255]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        converter.encode(
+            &device,
+            &mut encoder,
+            &HashMap::from([(a, &red), (b, &green), (c, &blue)]),
+        );
+        converter.encode(
+            &device,
+            &mut encoder,
+            &HashMap::from([(a, &blue), (c, &red)]),
+        );
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 12,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            let (texture, layer) = &slots[&id];
+            encoder.copy_texture_to_buffer(
+                TexelCopyTextureInfo {
+                    texture,
+                    mip_level: texture.mip_level_count() - 1,
+                    origin: Origin3d {
+                        z: *layer,
+                        ..Default::default()
+                    },
+                    aspect: TextureAspect::All,
+                },
+                TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: TexelCopyBufferLayout {
+                        offset: (i * 4) as u64,
+                        ..Default::default()
+                    },
+                },
+                Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        queue.submit([encoder.finish()]);
+        readback
+            .slice(..)
+            .map_async(MapMode::Read, |result| result.unwrap());
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        assert_eq!(
+            &*readback.slice(..).get_mapped_range(),
+            &[0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255]
+        );
+
+        let workspace = converter.workspace_bytes();
+        converter.retain(|id| id != b);
+        assert_eq!(
+            converter.workspace_bytes(),
+            workspace
+                + crate::media_decode::BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y)
+        );
+        converter.allocate(&device, &mut [(d, size)], |id, _, layer| {
+            assert_eq!((id, layer), (d, slots[&b].1));
+        });
+        assert_eq!(converter.workspace_bytes(), workspace);
+        converter.retain(|_| false);
+        assert!(converter.is_empty());
     }
 }

@@ -455,7 +455,7 @@ impl ActiveVideoPlayback {
         if self.applied_frame_index == Some(frame_index) {
             return None;
         }
-        if !admit(frame.bytes.len().next_multiple_of(4)) {
+        if !admit(frame.upload_bytes()) {
             self.stream
                 .as_mut()?
                 .pending
@@ -659,7 +659,7 @@ mod tests {
             let position = at(t, false);
             assert!(state
                 .take_frame_for_time(VIDEO, position, &MediaProbe::Pending, None, |bytes| {
-                    assert_eq!(bytes, 4);
+                    assert_eq!(bytes, 8);
                     false
                 })
                 .is_none());

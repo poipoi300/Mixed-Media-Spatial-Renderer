@@ -168,12 +168,11 @@ fn write_video_frames(
     mut converter: Local<Option<Converter>>,
 ) {
     if let Some(converter) = converter.as_mut() {
-        converter
-            .plans
-            .retain(|id, _| gpu_images.get(*id).is_some());
+        converter.retain(|id| gpu_images.get(id).is_some());
+        extracted.workspace_bytes = converter.workspace_bytes();
     }
     if extracted.frames.is_empty() {
-        if converter.as_ref().is_some_and(|c| c.plans.is_empty()) {
+        if converter.as_ref().is_some_and(|c| c.is_empty()) {
             *converter = None;
             extracted.workspace_bytes = 0;
         }
@@ -182,35 +181,43 @@ fn write_video_frames(
     let device = render_device.wgpu_device();
     let converter = converter.get_or_insert_with(|| Converter::new(device));
     let mut encoder = device.create_command_encoder(&Default::default());
-    for upload in extracted.frames.drain(..) {
+    let mut missing = Vec::new();
+    let mut frames = HashMap::with_capacity(extracted.frames.len());
+    for upload in &extracted.frames {
         let id = upload.handle.id();
         if gpu_images.get(id).is_none() {
-            let texture = video_gpu::texture(device, upload.frame.size);
-            let texture_view = video_gpu::sampled(&texture, None);
-            let sampler = render_device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
-                anisotropy_clamp: 16,
-                ..default()
-            });
-            gpu_images.insert(
-                id,
-                GpuImage {
-                    size: texture.size(),
-                    mip_level_count: texture.mip_level_count(),
-                    texture_format: texture.format(),
-                    texture_view_format: Some(video_gpu::SRGB),
-                    texture: texture.into(),
-                    texture_view: texture_view.into(),
-                    sampler,
-                    had_data: true,
-                },
-            );
+            missing.push((id, upload.frame.size));
         }
-        let image = gpu_images.get(id).unwrap();
-        converter.encode(device, &mut encoder, id, &upload.frame, &image.texture);
+        frames.insert(id, &upload.frame);
     }
+    converter.allocate(device, &mut missing, |id, texture, layer| {
+        let texture_view = video_gpu::sampled(texture, layer);
+        let sampler = render_device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..default()
+        });
+        gpu_images.insert(
+            id,
+            GpuImage {
+                size: wgpu::Extent3d {
+                    depth_or_array_layers: 1,
+                    ..texture.size()
+                },
+                mip_level_count: texture.mip_level_count(),
+                texture_format: texture.format(),
+                texture_view_format: Some(video_gpu::SRGB),
+                texture: texture.clone().into(),
+                texture_view: texture_view.into(),
+                sampler,
+                had_data: true,
+            },
+        );
+    });
+    converter.encode(device, &mut encoder, &frames);
+    extracted.frames.clear();
     render_queue.submit([encoder.finish()]);
     extracted.workspace_bytes = converter.workspace_bytes();
 }

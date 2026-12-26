@@ -129,8 +129,13 @@ pub struct Frame {
     pub bytes: Vec<u8>,
 }
 
-#[cfg(test)]
 impl Frame {
+    /// One array layer index followed by word-aligned packed pixels.
+    pub fn upload_bytes(&self) -> usize {
+        4 + self.bytes.len().next_multiple_of(4)
+    }
+
+    #[cfg(test)]
     pub fn rgba(size: UVec2, bytes: Vec<u8>) -> Self {
         Self {
             source: size,
@@ -225,7 +230,12 @@ pub fn spawn<T: Send + 'static>(
             let meta = rx
                 .recv_timeout(Duration::from_secs(30))
                 .map_err(|_| invalid())?;
-            let mut bytes = vec![0; meta.planes.len(meta.size).ok_or_else(invalid)?];
+            let len = meta
+                .planes
+                .len(meta.size)
+                .filter(|&len| len <= MAX_FRAME_BYTES - 4)
+                .ok_or_else(invalid)?;
+            let mut bytes = vec![0; len];
             bytes[0] = first[0];
             stdout.read_exact(&mut bytes[1..]).map_err(|_| invalid())?;
             let size = video_extent(meta.size, side);
