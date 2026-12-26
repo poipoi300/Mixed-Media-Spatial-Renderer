@@ -3279,6 +3279,40 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn the_close_key_keeps_the_ring_the_keyboard_gave_it() {
+        let mut app = rv_review(UVec2::new(1440, 900), 4);
+        let theme = app.world().resource::<crate::hud_style::HudTheme>().clone();
+        let world = app.world_mut();
+        let close = world
+            .query::<(Entity, &ViewerUiButton, &crate::hover_tip::HoverTip)>()
+            .iter(world)
+            .find(|(_, button, tip)| {
+                matches!(button, ViewerUiButton::PauseResume) && tip.0.starts_with("Close Discover")
+            })
+            .map(|(entity, ..)| entity)
+            .unwrap();
+        let outline = |app: &App| *app.world().get::<Outline>(close).unwrap();
+        let resting = outline(&app);
+        assert_ne!(resting.width, Val::Px(0.0), "it has a rim of its own");
+        for _ in 0..80 {
+            rv_tap(&mut app, KeyCode::Tab);
+            if app.world().resource::<crate::MenuFocus>().shows(close) {
+                break;
+            }
+        }
+        for frame in 0..4 {
+            assert_eq!(
+                outline(&app).offset,
+                Val::Px(theme.focus.offset_px),
+                "frame {frame}"
+            );
+            app.update();
+        }
+        rv_tap(&mut app, KeyCode::Tab);
+        assert_eq!(outline(&app), resting);
+    }
+
+    #[test]
     fn preview_keeps_the_scrolled_review_grid_stable_behind_it() {
         use crate::discovery_panel::review::ReviewGridPoolMeta;
         use crate::menu_style::MenuScrollBody;

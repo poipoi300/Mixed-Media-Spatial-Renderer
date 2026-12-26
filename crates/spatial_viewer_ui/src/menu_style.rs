@@ -319,15 +319,29 @@ impl FocusRing {
     }
 }
 
-/// Updates [`Outline`] on every [`FocusRing`] from `theme.focus`.
+/// The outline a [`FocusRing`] leaves its control while it does not show.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(FocusRing)]
+pub struct RestingRim(pub Outline);
+
+type RingItem = (
+    Entity,
+    Ref<'static, FocusRing>,
+    Option<Ref<'static, RestingRim>>,
+    &'static mut Outline,
+);
+
+/// Draws the [`Outline`] of every [`FocusRing`]: the ring from `theme.focus`,
+/// or else the control's [`RestingRim`]. Nothing else writes an outline.
 pub fn style_focus_rings(
     theme: Res<HudTheme>,
     focus: Option<Res<MenuFocus>>,
-    mut rings: Query<(Entity, Ref<FocusRing>, &mut Outline)>,
+    mut rings: Query<RingItem>,
 ) {
     let all_changed = theme.is_changed() || focus.as_ref().is_some_and(|focus| focus.is_changed());
-    for (entity, ring, mut outline) in &mut rings {
-        if !all_changed && !ring.is_changed() {
+    for (entity, ring, rim, mut outline) in &mut rings {
+        let has_new_rim = rim.as_ref().is_some_and(|rim| rim.is_changed());
+        if !all_changed && !ring.is_changed() && !has_new_rim {
             continue;
         }
         let is_focused = focus.as_deref().is_some_and(|focus| focus.shows(entity));
@@ -338,11 +352,14 @@ pub fn style_focus_rings(
                 color: ui_color(theme.focus.ring),
             }
         } else {
-            Outline {
-                width: Val::Px(0.0),
-                offset: Val::Px(0.0),
-                color: Color::NONE,
-            }
+            rim.map_or(
+                Outline {
+                    width: Val::Px(0.0),
+                    offset: Val::Px(0.0),
+                    color: Color::NONE,
+                },
+                |rim| rim.0,
+            )
         };
         outline.set_if_neq(next);
     }

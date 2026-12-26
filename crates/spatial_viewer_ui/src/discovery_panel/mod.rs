@@ -35,7 +35,7 @@ use crate::hud_style::{
 use crate::input_bindings::{Action as KeyAction, ControlInput};
 use crate::menu_style::{
     key_node, menu_chassis, spawn_chip_with, spawn_key, spawn_menu_head_slots,
-    spawn_segmented_with, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    spawn_segmented_with, MenuInk, MenuText, RestingRim, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::{
@@ -335,7 +335,7 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                             ViewerUiButton::PauseResume,
                             HoverTip::new("Close Discover (Esc)"),
                             CloseKey,
-                            Outline::default(),
+                            RestingRim(Outline::default()),
                         ))
                         .with_child((
                             CloseMark,
@@ -537,7 +537,7 @@ fn collapse_right_drawers(
 /// drag bar's rim and grip are in the world.
 fn style_close_key(
     theme: Res<HudTheme>,
-    mut keys: Query<(&HudInteraction, &mut Outline), With<CloseKey>>,
+    mut keys: Query<(&HudInteraction, &mut RestingRim), With<CloseKey>>,
     mut marks: Query<&mut ImageNode, With<CloseMark>>,
 ) {
     for (state, mut rim) in &mut keys {
@@ -546,11 +546,11 @@ fn style_close_key(
         } else {
             (theme.ink.secondary, 0.45)
         };
-        rim.set_if_neq(Outline {
+        rim.set_if_neq(RestingRim(Outline {
             width: Val::Px(1.5),
             offset: Val::Px(-1.5),
             color: ui_color(ink.with_alpha(strength)),
-        });
+        }));
         for mut mark in &mut marks {
             set!(mark.color = ui_color(ink));
         }
