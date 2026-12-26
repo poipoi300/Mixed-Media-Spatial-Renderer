@@ -1109,6 +1109,7 @@ fn build_app(
                 .after(bevy::input::InputSystems)
                 .after(update_ui_input_capture),
         )
+        .add_plugins(menu_keys)
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -1173,7 +1174,7 @@ fn build_app(
                     (
                         apply_source_typing,
                         handle_start_menu_buttons,
-                        spatial_viewer_ui::discovery_panel::input.before(toggle_pause_menu),
+                        spatial_viewer_ui::discovery_panel::input,
                     )
                         .chain(),
                     (
@@ -1226,9 +1227,6 @@ fn build_app(
             Update,
             (
                 (
-                    // A press or a wheel event can arrive with the pause
-                    // shortcut.
-                    (toggle_pause_menu, scene_pointer::yield_to_modal).chain(),
                     fit_hud_right_column,
                     toggle_hud,
                     show_look_crosshair,
@@ -2805,6 +2803,19 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
         .set(width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT));
 }
 
+/// Opens and closes menus by key before anything finds out who has the
+/// pointer: the press or the wheel that comes in the same frame came later,
+/// and is no more for a scene that a menu covers.
+fn menu_keys(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        toggle_pause_menu
+            .after(spatial_viewer_ui::UiInputCaptureSystems)
+            .after(update_control_input_state)
+            .before(scene_pointer::ScenePointerSystems::Aim),
+    );
+}
+
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
 /// clears, then the selection clears, then a question on the Plugins page is
@@ -4370,21 +4381,25 @@ mod tests {
     #[test]
     fn what_comes_with_the_pause_key_is_not_for_the_scene() {
         let mut app = crate::test_fixtures::scene_app();
-        app.add_plugins(scene_pointer::ScenePointerPlugin)
+        /// What was told whoever passes presses and the wheel on: windows,
+        /// plugins and the Discover panel with its cards.
+        #[derive(Resource, Default)]
+        struct Delivered(bool);
+
+        let deliver = |pointer: Res<ScenePointer>, mut delivered: ResMut<Delivered>| {
+            delivered.0 = pointer.pressed().is_some() || pointer.wheel() != 0.0;
+        };
+        app.add_plugins((scene_pointer::ScenePointerPlugin, menu_keys))
+            .init_resource::<Delivered>()
             .add_systems(
                 PreUpdate,
-                spatial_viewer_ui::update_ui_input_capture
-                    .in_set(spatial_viewer_ui::UiInputCaptureSystems),
-            )
-            .add_systems(
-                Update,
                 (
-                    toggle_pause_menu,
-                    scene_pointer::yield_to_modal,
-                    apply_fly_speed_wheel,
-                )
-                    .chain(),
-            );
+                    spatial_viewer_ui::update_ui_input_capture
+                        .in_set(spatial_viewer_ui::UiInputCaptureSystems),
+                    deliver.in_set(scene_pointer::ScenePointerSystems::Deliver),
+                ),
+            )
+            .add_systems(Update, apply_fly_speed_wheel);
         let size = UVec2::new(800, 600);
         let cursor = Some(size.as_vec2() * 0.5);
         crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
@@ -4416,6 +4431,7 @@ mod tests {
             assert_eq!(app.world().resource::<PauseMenuState>().paused, paused);
             let pointer = app.world().resource::<scene_pointer::ScenePointer>();
             assert_eq!(pointer.pressed().is_some(), scene_scrolls);
+            assert_eq!(app.world().resource::<Delivered>().0, scene_scrolls);
             assert_eq!(speed(&app) != before, scene_scrolls, "paused: {paused}");
         }
     }
@@ -4652,12 +4668,12 @@ mod tests {
             .add_systems(Startup, |mut commands: Commands| {
                 spawn_viewer_ui(&mut commands);
             })
+            .add_plugins(menu_keys)
             .add_systems(
                 Update,
                 (
                     handle_pause_menu_buttons,
                     handle_audio_buttons,
-                    toggle_pause_menu,
                     update_pause_panels,
                     update_start_panels,
                 )

@@ -75,19 +75,6 @@ use press::{Aim, Press, PressInput, PressPhase};
 /// below this it is a click.
 pub(crate) const DRAG_MOTION_THRESHOLD: f32 = 4.0;
 
-/// Takes the pointer from the scene as soon as a fullscreen modal is open. The
-/// key or button that opens one is read after this frame's pointer is
-/// resolved, and what else came in the same frame is not for the scene.
-pub(crate) fn yield_to_modal(
-    pause_menu: Res<PauseMenuState>,
-    capture: Res<UiInputCapture>,
-    mut pointer: ResMut<ScenePointer>,
-) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture)) {
-        pointer.take_away();
-    }
-}
-
 /// The steps of [`ScenePointerPlugin`], in `PreUpdate`, in this order.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ScenePointerSystems {
