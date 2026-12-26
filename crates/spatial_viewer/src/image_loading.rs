@@ -223,6 +223,7 @@ impl FrameUploadBudget {
         self.mid_reserved_floor = if mid_has_work { mid_floor } else { 0 };
     }
 
+    #[cfg(test)]
     pub fn total_uploaded_bytes(&self) -> usize {
         self.total_uploaded_bytes
     }
@@ -2897,7 +2898,10 @@ pub(crate) fn enforce_billboard_atlas_budget(
     }
 }
 
-fn billboard_work_paused(pause_menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
+pub(crate) fn billboard_work_paused(
+    pause_menu: &PauseMenuState,
+    catalog: Option<&StartMenuState>,
+) -> bool {
     pause_menu.paused
         && !(pause_menu.screen == PauseScreen::CatalogOptions
             && catalog.is_some_and(|catalog| catalog.loading))
@@ -4626,6 +4630,9 @@ pub fn receive_image_loads(
         }
     }
 
+    if uploaded_bytes != 0 {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     state.last_upload_count = uploaded_textures;
     state.last_upload_bytes = uploaded_bytes;
 

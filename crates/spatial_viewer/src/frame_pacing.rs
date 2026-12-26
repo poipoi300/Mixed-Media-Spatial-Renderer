@@ -22,7 +22,7 @@ use crate::{
     discover_world::DiscoverCardMinimize,
     fit_view::CameraFlight,
     folders::{BillboardMotion, RetiringBillboard, WithheldPlaceholders},
-    image_loading::{FrameUploadBudget, ImageLoadingState},
+    image_loading::{billboard_work_paused, ImageLoadingState},
     image_morph::ImageMorph,
     mid_tile_loader::MidTileLoader,
     performance::PerformanceHarness,
@@ -81,7 +81,8 @@ struct Media<'w> {
     loading: Res<'w, ImageLoadingState>,
     base: Res<'w, BaseTileLoader>,
     mid: Res<'w, MidTileLoader>,
-    uploads: Res<'w, FrameUploadBudget>,
+    catalog: Option<Res<'w, spatial_viewer_ui::StartMenuState>>,
+    renderer: Res<'w, crate::splat::SplatActive>,
     splats: Option<Res<'w, SplatLoadQueue>>,
     residency: Option<Res<'w, SplatResidency>>,
     controls: Res<'w, VideoControlsState>,
@@ -118,6 +119,8 @@ fn activity(
             previous.replace(*pose) != Some(*pose) || (navigation && fly.velocity != Vec3::ZERO);
     }
     let (sky, held, simulation) = scenery;
+    let receiving = crate::billboards_active(media.renderer)
+        && !billboard_work_paused(&pause, media.catalog.as_deref());
     pacing.active |= !motion.is_empty()
         || !withheld.waiting.is_empty()
         || morph.is_unsettled(&scene)
@@ -132,11 +135,11 @@ fn activity(
                 || sky.sakura
                 || simulation.has_any_fire()
                 || (sky.background == Background::Sky && sky.clouds > 0.)))
-        || media.uploads.total_uploaded_bytes() != 0
         || (!media.loading.uploads_paused()
-            && (media.loading.has_work_in_progress()
-                || !media.base.workers_idle()
-                || !media.mid.workers_idle()
+            && ((receiving
+                && (media.loading.has_work_in_progress()
+                    || !media.base.workers_idle()
+                    || !media.mid.workers_idle()))
                 || media.splats.is_some_and(|queue| queue.in_flight() != 0)
                 || media.residency.is_some_and(|cache| cache.uploads_pending())));
 }

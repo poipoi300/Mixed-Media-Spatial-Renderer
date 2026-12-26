@@ -23,7 +23,7 @@ use std::{
 
 use bevy::{ecs::system::SystemParam, prelude::*};
 use spatial_api::PointStatus;
-use spatial_viewer_ui::{BillboardControls, PauseMenuState, PauseScreen, StartMenuState};
+use spatial_viewer_ui::{BillboardControls, PauseMenuState, StartMenuState};
 
 use crate::{
     background_work::{spawn_background, CancelToken, CompletedWork},
@@ -33,7 +33,8 @@ use crate::{
     },
     broken_files::{FileProblem, FileRole},
     image_loading::{
-        BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
+        billboard_work_paused, BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge,
+        ImageLoadingState,
     },
     manual_spacing::ImagePointIndex,
     media_decode::{
@@ -820,12 +821,6 @@ pub(crate) fn video_still_seconds(
     )
 }
 
-fn work_paused(menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
-    menu.paused
-        && !(menu.screen == PauseScreen::CatalogOptions
-            && catalog.is_some_and(|catalog| catalog.loading))
-}
-
 fn decode_single_base_tile(
     meta: &BasePendingMeta,
     use_bc1: bool,
@@ -886,6 +881,7 @@ pub(crate) struct BaseReceiveSceneContext<'w> {
 /// background decodes) into [`BaseBillboardAtlas`] immediately with zero
 /// artificial coalescing delay, updating [`BillboardTierStore`] in lockstep.
 pub(crate) fn receive_base_tiles(
+    mut commands: Commands,
     mut loader: ResMut<BaseTileLoader>,
     mut atlas: ResMut<BaseBillboardAtlas>,
     mut bridge: ResMut<BaseAtlasRenderBridge>,
@@ -913,7 +909,7 @@ pub(crate) fn receive_base_tiles(
         }
         return;
     }
-    if work_paused(&pause_menu, catalog.as_deref()) {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         return;
     }
 
@@ -1090,6 +1086,9 @@ pub(crate) fn receive_base_tiles(
         }
     }
 
+    if uploaded_bytes != 0 {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     loader.last_upload_count = uploaded;
     loader.last_upload_bytes = uploaded_bytes;
 

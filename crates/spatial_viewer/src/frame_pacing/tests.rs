@@ -1,4 +1,5 @@
 use super::*;
+use crate::image_loading::FrameUploadBudget;
 use crate::test_fixtures::{
     advance_frames, camera_at, point, points, scene_app, spawn_primary_window, start_looking,
     stop_looking,
@@ -22,6 +23,7 @@ fn parked() -> App {
     .init_resource::<VideoControlsState>()
     .init_resource::<VideoPlaybackState>()
     .init_resource::<FrameUploadBudget>()
+    .init_resource::<crate::splat::SplatActive>()
     .insert_resource(BaseTileLoader::in_memory(1))
     .insert_resource(MidTileLoader::new())
     .add_message::<WindowEvent>()
@@ -216,12 +218,6 @@ fn loading_and_uploads_keep_drawing_until_drained() {
     active(&mut app);
     mid.store(0, Ordering::Release);
     settle(&mut app);
-    app.world_mut()
-        .resource_mut::<FrameUploadBudget>()
-        .record_hero(1);
-    active(&mut app);
-    app.insert_resource(FrameUploadBudget::default());
-    settle(&mut app);
     app.insert_resource(SplatLoadQueue::new(1))
         .insert_resource(SplatPointList(vec![point(1, -Vec3::Z)]))
         .insert_resource(SplatResidency::new(&SplatSettings::default()))
@@ -244,6 +240,38 @@ fn loading_and_uploads_keep_drawing_until_drained() {
     app.world_mut()
         .resource_mut::<SplatResidency>()
         .take_pending_uploads();
+    settle(&mut app);
+}
+
+#[test]
+fn paused_receivers_do_not_keep_the_menu_running() {
+    use spatial_viewer_ui::{PauseScreen, StartMenuState};
+
+    let mut app = parked();
+    let _cancel = app
+        .world_mut()
+        .resource_mut::<ImageLoadingState>()
+        .register_simulated_in_flight(point(1, Vec3::X), 0, vec![]);
+    app.world()
+        .resource::<BaseTileLoader>()
+        .push_completed_failure_for_test(1, 0);
+    active(&mut app);
+    app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+    settle(&mut app);
+    app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::CatalogOptions;
+    app.world_mut().resource_mut::<StartMenuState>().loading = true;
+    active(&mut app);
+    app.world_mut().resource_mut::<StartMenuState>().loading = false;
+    settle(&mut app);
+}
+
+#[test]
+fn a_leftover_upload_budget_during_splat_rendering_is_not_activity() {
+    let mut app = parked();
+    app.world_mut()
+        .resource_mut::<FrameUploadBudget>()
+        .record_hero(1);
+    app.insert_resource(crate::splat::SplatActive(true));
     settle(&mut app);
 }
 
