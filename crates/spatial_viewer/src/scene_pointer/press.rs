@@ -63,16 +63,18 @@ pub(super) struct Press {
     pub(super) phase: PressPhase,
     /// How far the pointer moved with it.
     pub(super) travelled: f32,
-    /// It ended as a click: quick and motionless.
-    pub(super) clicks: bool,
+    /// It is a click so far: quick and motionless, with no turn of the view or
+    /// of the wheel, which take what is held along.
+    pub(super) is_click: bool,
     /// What a click with it is on: its owner, or what an arrow of the
     /// translate gizmo covers, for which a click means nothing.
     pub(super) clicks_on: PointerOwner,
-    /// It adds to the selection, or the wheel turned while it was held: no
-    /// part of a double-click.
+    /// It adds to the selection: no part of a double-click.
     stands_alone: bool,
     /// Where it has the pointer.
     pub(super) aim: Aim,
+    /// How the view was turned when it was made.
+    view_turn: Quat,
     /// The plane through where it was made, square to the view then.
     square_on: GlobalTransform,
     /// Its last place on the window.
@@ -113,8 +115,9 @@ impl Press {
             since: 0.0,
             phase: PressPhase::Began,
             travelled: 0.0,
-            clicks: false,
+            is_click: true,
             aim,
+            view_turn: view.rotation,
             square_on: square_on.into(),
             cursor: aim.cursor,
             offset: Vec2::ZERO,
@@ -124,22 +127,36 @@ impl Press {
     }
 
     /// Goes on for a frame in which the pointer moved by `travelled` and the
-    /// `wheel` turned, or ends.
-    pub(super) fn go_on(&mut self, input: &PressInput, travelled: f32, wheel: &[f32]) {
+    /// `wheel` turned, in this `view`, or ends.
+    pub(super) fn go_on(
+        &mut self,
+        input: &PressInput,
+        travelled: f32,
+        wheel: &[f32],
+        view: &Transform,
+    ) {
         self.travelled += travelled;
-        self.stands_alone |= !wheel.is_empty();
-        self.phase = PressPhase::Held;
-        if !input.actions.is_down(self.by) {
-            self.phase = PressPhase::Ended;
-            self.clicks = self.travelled < DRAG_MOTION_THRESHOLD
-                && input.time.seconds() - self.since < CLICK_HOLD_SECONDS;
-        }
+        self.is_click &= self.travelled < DRAG_MOTION_THRESHOLD
+            && input.time.seconds() - self.since < CLICK_HOLD_SECONDS
+            && wheel.is_empty()
+            && view.rotation == self.view_turn;
+        self.phase = if input.actions.is_down(self.by) {
+            PressPhase::Held
+        } else {
+            PressPhase::Ended
+        };
+    }
+
+    /// Ends where it is, as no click.
+    pub(super) fn let_go(&mut self) {
+        self.phase = PressPhase::Ended;
+        self.is_click = false;
     }
 
     /// What in the scene it clicked and when it came, if the click can be part
     /// of a double-click.
     pub(super) fn plain_click(&self) -> Option<(PointerTarget, f64)> {
-        let is_plain = self.clicks && self.selects && !self.stands_alone;
+        let is_plain = self.is_click && self.selects && !self.stands_alone;
         let on = self.clicks_on.target().filter(|_| is_plain)?;
         Some((on.target.clone(), self.since))
     }

@@ -285,7 +285,9 @@ fn a_held_press_has_no_pointer_while_the_user_looks_around() {
             assert_eq!(Some(cursor), held_at, "{context}");
         }
         view.button(Action::Select, false);
-        assert!(view.frame().clicked(), "{context}: the mouse held still");
+        let pointer = view.frame();
+        assert!(pointer.ended(), "{context}");
+        assert!(!pointer.clicked(), "{context}: the view turned");
     }
 }
 
@@ -478,14 +480,12 @@ struct Model {
     center: f32,
     now: f64,
     cursor: f32,
-    /// The viewer moved the pointer since these events were reported.
-    is_moved: bool,
     with_shift: bool,
     press: Option<ModelPress>,
     looking: Option<ModelLook>,
     /// Since the last button: how far the mouse went, the way it took, and
-    /// where to.
-    motion: (f32, f32, f32),
+    /// where to, if it moved.
+    motion: (f32, f32, Option<f32>),
     heard: Heard,
 }
 
@@ -495,6 +495,7 @@ struct ModelPress {
     since: f64,
     at: f32,
     travelled: f32,
+    has_scrolled: bool,
 }
 
 #[derive(Default)]
@@ -506,23 +507,14 @@ struct ModelLook {
 }
 
 impl Model {
-    fn put(&mut self, cursor: f32) {
-        self.is_moved |= self.cursor != cursor;
-        self.cursor = cursor;
-    }
-
     /// Takes in what the mouse did up to here.
     fn settle(&mut self) {
-        let (delta, way, to) = self.motion;
-        self.motion = (0.0, 0.0, to);
-        if !self.is_moved {
-            self.cursor = to;
-        }
+        let (delta, way, to) = std::mem::take(&mut self.motion);
         if self.is_turning() {
             self.heard.looked += delta;
-            self.put(self.center);
             return;
         }
+        self.cursor = to.unwrap_or(self.cursor);
         let Some(look) = &mut self.looking else {
             if let Some(press) = &mut self.press {
                 press.travelled += way;
@@ -538,7 +530,7 @@ impl Model {
         if look.way >= 4.0 {
             look.turns = true;
             self.heard.looked += look.delta;
-            self.put(self.center);
+            self.cursor = self.center;
         }
     }
 
@@ -562,7 +554,7 @@ impl Model {
         } else if input == self.look {
             let look = self.looking.take().unwrap();
             if look.turns {
-                self.put(self.press.as_ref().map_or(self.center, |press| press.at));
+                self.cursor = self.press.as_ref().map_or(self.center, |press| press.at);
                 return;
             }
             let mut on_card = self.card.contains(&self.cursor);
@@ -582,6 +574,7 @@ impl Model {
                 since: self.now,
                 at,
                 travelled: 0.0,
+                has_scrolled: false,
             });
             if let Some(look) = &mut self.looking {
                 look.way_of_press = 0.0;
@@ -590,10 +583,22 @@ impl Model {
             let what = What::Press { selects, on_card };
             self.heard.tell(what, Some(at), shift);
         } else if let Some(press) = self.press.take_if(|press| !down && press.by == input) {
-            let clicks = press.travelled < 4.0 && self.now - press.since < 0.35;
+            let is_quick = self.now - press.since < 0.35;
+            let clicks = press.travelled < 4.0 && is_quick && !press.has_scrolled;
             let at = (!self.is_turning()).then_some(press.at);
             self.heard.tell(What::Release { clicks }, at, shift);
         }
+    }
+}
+
+/// Numbers below the one asked for, the same every run.
+pub(super) fn numbers(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut state = seed;
+    move |below| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % below
     }
 }
 
@@ -603,13 +608,7 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
     let mut clicks = 0;
     let mut drags = 0;
     for seed in 0..48_u64 {
-        let mut state = seed;
-        let mut random = move |below: u64| {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            (mixed ^ (mixed >> 31)) % below
-        };
+        let mut random = numbers(seed);
         let mut view = View::over(&[]);
         view.place(Kind::Card, NEAR);
         let mut live = Live::of(view);
@@ -646,11 +645,10 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
             center: 640.0,
             now: 0.0,
             cursor: live.cursor().x,
-            is_moved: false,
             with_shift: false,
             press: None,
             looking: None,
-            motion: (0.0, 0.0, live.cursor().x),
+            motion: default(),
             heard: Heard::default(),
         };
         let mut heard = Heard::default();
@@ -660,7 +658,6 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
         for _ in 0..60 {
             let seconds = [0.016, 0.4][usize::from(random(4) == 0)];
             model.now += seconds;
-            model.is_moved = false;
             let frame_of = |seconds| {
                 TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(seconds))
             };
@@ -668,6 +665,7 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
             let told = model.heard.told.len();
             let cursor = model.cursor;
             came += &format!("\n  {seconds} s, {told} told, at {cursor}:");
+            let mut has_looked = false;
             for _ in 0..random(7) {
                 match random(12) {
                     0 | 1 => {
@@ -675,7 +673,13 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
                         came += " wheel,";
                         // Before a press, it was for what the pointer was on.
                         model.heard.scrolled += 1.0;
+                        if let Some(press) = &mut model.press {
+                            press.has_scrolled = true;
+                        }
                     }
+                    // The cursor returns from a look as the viewer has a
+                    // frame. Where it went before that says nothing.
+                    2..=5 if has_looked => {}
                     2..=5 => {
                         let step = [1.0, 2.0, -1.0, -3.0, 37.0, -45.0][random(6) as usize];
                         let to = (live.cursor().x + step).clamp(3.0, 1277.0);
@@ -684,7 +688,7 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
                         came += &format!(" to {to},");
                         model.motion.0 += step;
                         model.motion.1 += step.abs();
-                        model.motion.2 = to;
+                        model.motion.2 = Some(to);
                     }
                     which => {
                         let input = [left, left, other, look, look, shift][which as usize - 6];
@@ -696,7 +700,10 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
                         }
                         live.turn(input, goes_down);
                         came += &format!(" {input:?} {goes_down},");
+                        model.settle();
+                        let was_turning = model.is_turning();
                         model.turn(input, goes_down);
+                        has_looked |= was_turning && !model.is_turning();
                     }
                 }
             }
@@ -708,7 +715,7 @@ fn whatever_comes_in_a_frame_is_told_as_it_happened() {
                 frames += 1;
                 assert!(frames < 20, "it is told in time");
             });
-            model.motion = (0.0, 0.0, live.cursor().x);
+            model.motion = default();
         }
         for heard in [&mut heard, &mut model.heard] {
             heard.tell(What::Nothing, None, false);

@@ -105,6 +105,40 @@ fn shift_or_the_wheel_makes_a_click_no_part_of_a_double_click() {
 }
 
 #[test]
+fn a_press_that_carried_something_is_no_click() {
+    let (mut view, picture) = over_picture();
+    let quiet = |view: &mut View| {
+        view.button(Action::Select, true);
+        view.frame();
+        view.button(Action::Select, false);
+        let pointer = view.frame();
+        (pointer.clicked(), pointer.double_clicked().cloned())
+    };
+    // With the view turned while it is held, as by the other button.
+    assert_eq!(quiet(&mut view), (true, None));
+    view.button(Action::Select, true);
+    view.frame();
+    view.turn(0.05);
+    view.frame();
+    view.turn(-0.05);
+    view.frame();
+    view.button(Action::Select, false);
+    let pointer = view.frame();
+    assert!(pointer.ended() && !pointer.clicked());
+    assert_eq!(pointer.double_clicked(), None);
+
+    // The wheel, turned between two clicks, ends the first.
+    for _ in 0..60 {
+        view.frame();
+    }
+    assert_eq!(quiet(&mut view), (true, None));
+    scroll(view.app.world_mut(), 1.0);
+    view.frame();
+    assert_eq!(quiet(&mut view), (true, None));
+    assert_eq!(quiet(&mut view), (true, Some(picture)));
+}
+
+#[test]
 fn clicks_that_come_within_one_slow_frame_are_a_double_click_all_the_same() {
     /// What `input` double-clicks when one frame gets all of it, for each
     /// frame that tells a part of it.

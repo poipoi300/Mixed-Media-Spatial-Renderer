@@ -361,10 +361,7 @@ impl ScenePointer {
         self.right_clicked = None;
         self.wheel.clear();
         match &mut self.press {
-            Some(press) => {
-                press.phase = PressPhase::Ended;
-                press.clicks = false;
-            }
+            Some(press) => press.let_go(),
             None => self.aim = self.free,
         }
     }
@@ -459,9 +456,19 @@ impl ScenePointer {
             .is_some_and(|press| press.travelled >= DRAG_MOTION_THRESHOLD)
     }
 
-    /// A press ended this frame as a click: quick and motionless.
+    /// A press ended this frame as a click: quick and motionless, and with the
+    /// view and the wheel unturned.
     pub(crate) fn clicked(&self) -> bool {
-        self.ended() && self.press.as_ref().is_some_and(|press| press.clicks)
+        self.ended() && self.is_click()
+    }
+
+    /// The press held would be a click, were it let go of now.
+    pub(crate) fn may_click(&self) -> bool {
+        self.holds() && self.is_click()
+    }
+
+    fn is_click(&self) -> bool {
+        self.press.as_ref().is_some_and(|press| press.is_click)
     }
 
     /// What in the scene was double-clicked, on the frame its second click
@@ -546,6 +553,7 @@ impl ScenePointer {
         let mut press = Press::new(owner, by, aim, &Transform::IDENTITY);
         press.phase = PressPhase::Held;
         press.travelled = if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 };
+        press.is_click = !dragging;
         self.press = Some(press);
     }
 }
@@ -785,9 +793,14 @@ fn resolve_scene_pointer(
         None => owner_among(&place, |_| true),
     };
 
+    // Turned between two clicks, it is no part of a double-click either.
+    if !pointer.wheel.is_empty() {
+        pointer.last_click = None;
+    }
     match &mut pointer.press {
         Some(press) => {
-            press.go_on(&input, right_drag.pointer_travel(), &pointer.wheel);
+            let travelled = right_drag.pointer_travel();
+            press.go_on(&input, travelled, &pointer.wheel, &pointer.view);
             if press.phase == PressPhase::Ended {
                 pointer.follow_clicks();
             }
