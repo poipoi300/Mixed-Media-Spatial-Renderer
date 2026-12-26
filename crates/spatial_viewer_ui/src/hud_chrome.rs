@@ -1559,21 +1559,9 @@ mod tests {
                         .then(|| rect(node, transform))
                 })
                 .unwrap();
-            let sharpness = readouts
-                .iter(world)
-                .find_map(|(text, node, transform)| {
-                    matches!(text, ViewerUiText::BillboardTextureSharpnessSummary)
-                        .then(|| rect(node, transform))
-                })
-                .unwrap();
             assert!(
                 label.width() > 0.0 && strength.width() > 0.0 && label.max.x < strength.min.x,
                 "{width}x{height}: {label:?} overlaps {strength:?}"
-            );
-            assert!(
-                (sharpness.min.y - strength.min.y).abs() <= 1.0
-                    && (sharpness.max.y - strength.max.y).abs() <= 1.0,
-                "{width}x{height}: misaligned percentages {sharpness:?} and {strength:?}"
             );
             let window = Rect::from_corners(Vec2::ZERO, Vec2::new(width as f32, height as f32));
             let gizmo = hud_gizmo_rect(window.size()).unwrap();

@@ -959,7 +959,7 @@ fn create_atlas_texture(
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
         mipmap_filter: FilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: 16,
         ..default()
     });
     (

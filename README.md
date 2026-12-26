@@ -359,8 +359,7 @@ undo or redo.
   see inside dense clusters.
 - **Billboards** shows texture counts and controls **Texture VRAM**, **Disk
   cache**, **Facing axis**, grid snapping, hover growth and coordinates.
-  **Texture sharpness** starts at 50%. Raise it for distant detail or lower
-  it if edges shimmer. At 0% the viewer uses unbiased mip sampling. In scored
+  Picture detail follows the display resolution automatically. In scored
   views, **Match highlighting** controls outlines and dimming. At 0% the
   ranking stays in effect with the highlighting off.
 - **Folders** shows folder counts and offers **Open all** and **Close all**.

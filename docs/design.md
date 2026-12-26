@@ -195,12 +195,11 @@ what's resident, decode time, camera motion, and available memory.
   the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
 
-The **Texture sharpness** slider sets the scene camera's mip bias from 0 to
-−1 in 0.05 steps, with −0.5 at the default 50%. Hero reads the bias through
-`StandardMaterial`. The Base and Mid shaders multiply both UV derivatives by
-`exp2(bias)` before computing the atlas edge inset and sampling. This keeps
-the color and alpha-mask passes in sync. Adjusting the slider takes effect
-on resident textures without re-encoding them or changing the tier budgets.
+The scene camera adjusts mip bias by the log₂ of the render-to-display
+resolution ratio, including whole-view DLSS when active. Hero reads that bias
+through `StandardMaterial`. Base and Mid scale both UV derivatives by
+`exp2(bias)` before edge inset and sampling in both color and alpha-mask
+passes. All three tiers use trilinear filtering with 16× anisotropy.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 

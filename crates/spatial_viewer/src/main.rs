@@ -1647,7 +1647,6 @@ fn setup_scene(
         );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
-        texture_sharpness: media_settings.texture_sharpness(),
         tile_cache_enabled,
         tile_cache_budget_mib,
         ..BillboardControls::new(
@@ -2923,13 +2922,30 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
-/// Hero's standard material and both atlas passes read the scene view's mip
-/// bias. Updating it after UI input also sharpens already resident textures.
+/// Both atlas passes and Hero must select detail at the final display
+/// resolution. A half-resolution viewport doubles derivatives, so subtract
+/// one mip. Layer-only DLSS leaves the billboard viewport unchanged.
+fn billboard_mip_bias(
+    scale: f32,
+    config: &splat::dlss::DlssConfig,
+    state: &splat::dlss::DlssState,
+) -> f32 {
+    let output = config.output_size;
+    let ratio = if config.view_upscaling && output.x > 0 {
+        state.render_size(output).x.max(1) as f32 / output.x as f32
+    } else {
+        1.0
+    };
+    (scale * ratio).log2()
+}
+
 fn sync_billboard_mip_bias(
-    controls: Res<BillboardControls>,
+    settings: Res<RenderResolutionSettings>,
+    config: Res<splat::dlss::DlssConfig>,
+    state: Res<splat::dlss::DlssState>,
     mut cameras: Query<&mut MipBias, With<FlyCamera>>,
 ) {
-    let bias = -controls.texture_sharpness();
+    let bias = billboard_mip_bias(settings.selected_scale(), &config, &state);
     for mut current in &mut cameras {
         if current.0 != bias {
             current.0 = bias;
@@ -4622,28 +4638,28 @@ mod tests {
         }
     }
 
-    /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
     #[test]
-    fn texture_sharpness_updates_only_the_scene_camera_live() {
-        let mut app = crate::test_fixtures::bare_app();
-        app.insert_resource(BillboardControls::new(512, 0))
-            .add_systems(PostUpdate, sync_billboard_mip_bias);
-        let scene = app
-            .world_mut()
-            .spawn(crate::test_fixtures::fly_camera())
-            .id();
-        let other = app.world_mut().spawn(MipBias(0.25)).id();
-        app.update();
-        assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -0.5);
-
-        for sharpness in [0.0, 0.75, 1.0, 0.0] {
-            app.world_mut()
-                .resource_mut::<BillboardControls>()
-                .texture_sharpness = sharpness;
-            app.update();
-            assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -sharpness);
-            assert_eq!(app.world().get::<MipBias>(other).unwrap().0, 0.25);
-        }
+    fn billboard_detail_tracks_only_active_whole_view_upscaling() {
+        use splat::dlss::{DlssConfig, DlssResolutions, DlssState};
+        let size = UVec2::new(1600, 1000);
+        let mut config = DlssConfig {
+            output_size: size,
+            view_upscaling: true,
+            ..default()
+        };
+        let active = DlssState::active_only(DlssResolutions {
+            render: size / 2,
+            upscaled: size,
+            feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+        });
+        let native = billboard_mip_bias(1.0, &config, &DlssState::OFF);
+        assert_eq!(billboard_mip_bias(1.0, &config, &active), native - 1.0);
+        assert_eq!(billboard_mip_bias(0.5, &config, &active), native - 2.0);
+        config.view_upscaling = false;
+        assert_eq!(billboard_mip_bias(1.0, &config, &active), native);
+        config.view_upscaling = true;
+        config.output_size = size * 2;
+        assert_eq!(billboard_mip_bias(1.0, &config, &active), native);
     }
 
     #[test]

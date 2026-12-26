@@ -2002,7 +2002,6 @@ mod tests {
             assert_eq!(visible(world, button), has_scores);
             let controls = world.resource::<crate::BillboardControls>();
             assert_eq!(controls.score_strength(), expected);
-            assert_eq!(controls.texture_sharpness(), 0.5);
             assert_eq!(
                 world.get::<Text>(readout).unwrap().0,
                 format!("{:.0}%", expected * 100.0)
@@ -2014,77 +2013,6 @@ mod tests {
                     .release(MouseButton::Left);
             }
         }
-    }
-
-    #[test]
-    fn billboard_texture_sharpness_tracks_a_held_drag_and_updates_its_display() {
-        use crate::BillboardControls;
-
-        let mut app = billboard_popup();
-        let world = app.world_mut();
-        let (button, children) = world
-            .query::<(Entity, &ViewerUiButton, &Children)>()
-            .iter(world)
-            .find_map(|(entity, kind, children)| {
-                matches!(kind, ViewerUiButton::SetTextureSharpnessFromSlider)
-                    .then_some((entity, children))
-            })
-            .expect("texture sharpness slider");
-        let display = children
-            .iter()
-            .find(|&child| world.get::<SliderDisplay>(child).is_some())
-            .expect("texture sharpness display");
-        let readout = world
-            .query::<(Entity, &ViewerUiText)>()
-            .iter(world)
-            .find_map(|(entity, kind)| {
-                matches!(kind, ViewerUiText::BillboardTextureSharpnessSummary).then_some(entity)
-            })
-            .expect("texture sharpness readout");
-        let assert_value = |app: &App, expected: f32, label: &str| {
-            let world = app.world();
-            assert_eq!(
-                world.resource::<BillboardControls>().texture_sharpness(),
-                expected
-            );
-            assert_eq!(world.get::<Text>(readout).unwrap().0, label);
-            assert!((fraction(app, display) - expected).abs() < 1e-6);
-            assert!(
-                (world.get::<DotMatrix>(display).unwrap().marker.unwrap() - expected).abs() < 1e-6
-            );
-        };
-        assert_value(&app, 0.5, "50%");
-
-        let world = app.world_mut();
-        world
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        *world.get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
-        for (cursor_x, expected, label) in [
-            (-0.6, 0.0, "0%"),
-            (-0.18, 0.3, "30%"),
-            (0.12, 0.6, "60%"),
-            (0.17, 0.65, "65%"),
-            (0.6, 1.0, "100%"),
-        ] {
-            app.world_mut()
-                .get_mut::<RelativeCursorPosition>(button)
-                .unwrap()
-                .normalized = Some(Vec2::new(cursor_x, 0.0));
-            app.update();
-            assert_value(&app, expected, label);
-        }
-
-        let world = app.world_mut();
-        world
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .release(MouseButton::Left);
-        world
-            .get_mut::<RelativeCursorPosition>(button)
-            .unwrap()
-            .normalized = Some(Vec2::ZERO);
-        app.update();
-        assert_value(&app, 1.0, "100%");
     }
 
     #[test]
