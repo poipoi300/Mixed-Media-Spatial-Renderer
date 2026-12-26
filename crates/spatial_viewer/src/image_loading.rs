@@ -223,7 +223,6 @@ impl FrameUploadBudget {
         self.mid_reserved_floor = if mid_has_work { mid_floor } else { 0 };
     }
 
-    #[cfg(test)]
     pub fn total_uploaded_bytes(&self) -> usize {
         self.total_uploaded_bytes
     }
@@ -308,12 +307,13 @@ impl FrameUploadBudget {
 /// Runs before anything uploads, so every tier and the renderer's own limit
 /// share one allowance.
 pub fn pace_gpu_uploads(
+    pacing: Option<Res<crate::frame_pacing::Pacing>>,
     time: Res<Time<Real>>,
     loading: Res<ImageLoadingState>,
     mut budget: ResMut<FrameUploadBudget>,
 ) {
-    // A yielded GPU waits between frames on purpose. Those are not slow frames.
-    if !loading.uploads_paused() {
+    // Skip the previous frame's intentional wait, including on the wake frame.
+    if !loading.uploads_paused() && !pacing.is_some_and(|p| p.resting) {
         budget.pace(time.delta());
     }
 }
@@ -2102,6 +2102,10 @@ impl ImageLoadingState {
                     .copied(),
             )
             .collect()
+    }
+
+    pub(crate) fn has_work_in_progress(&self) -> bool {
+        !self.in_flight.is_empty() || !self.completed.is_empty() || !self.pending_ready.is_empty()
     }
 
     /// Poster decodes currently running, counted against the decode budget.

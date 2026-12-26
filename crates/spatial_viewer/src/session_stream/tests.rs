@@ -10,6 +10,7 @@ use crate::{
     manual_spacing::SelectionState,
     test_fixtures::empty_scene as test_scene,
 };
+use bevy::winit::{UpdateMode, WinitSettings};
 use spatial_api::{ControlValue, ControlValues, PointStatus, SourceEntry, ViewKeyInput};
 use spatial_viewer_ui::StartMenuState;
 use std::{
@@ -132,6 +133,37 @@ fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate>
     session.source_request = Some(ProjectionRequest::new(10));
     app.insert_resource(session);
     send
+}
+
+#[test]
+fn host_snapshot_wakes_the_viewer_on_the_frame_that_applies_it() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    app.add_plugins(crate::frame_pacing::schedule_frames);
+    for _ in 0..24 {
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(50));
+        app.update();
+    }
+    assert!(matches!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        UpdateMode::Reactive { .. }
+    ));
+    send(&stream, snapshot(1, 1, &[(1, [0.; 3])]));
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<ExplorerScene>()
+            .projection
+            .points
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.world().resource::<WinitSettings>().focused_mode,
+        UpdateMode::Continuous
+    );
 }
 
 fn connect_test_stream(session: &mut SessionStreamTask) -> crossbeam_channel::Sender<StreamUpdate> {
@@ -1732,7 +1764,7 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     app.insert_resource(session)
         .insert_resource(BillboardControls::new(6144, 0))
         .insert_resource(menu)
-        .init_resource::<WinitSettings>()
+        .add_plugins(crate::frame_pacing::schedule_frames)
         .init_resource::<SessionHudState>()
         .init_resource::<ControlBindings>()
         .init_resource::<ControlInputState>()

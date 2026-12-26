@@ -364,6 +364,10 @@ impl Playback {
         }
     }
 
+    pub(crate) fn playing(&self) -> bool {
+        self.controls.clock_advancing(CHANNEL)
+    }
+
     pub fn duration(&self) -> f32 {
         self.controls
             .clock(CHANNEL)

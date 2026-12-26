@@ -34,11 +34,18 @@ impl DisplayProbe<'_, '_> {
         let Ok((entity, window)) = self.window.single() else {
             return Value::Null;
         };
-        let monitor = WINIT_WINDOWS.with_borrow(|windows| {
+        display_json(window, Self::monitor(entity))
+    }
+
+    pub(crate) fn refresh_millihertz(&self) -> Option<u32> {
+        Self::monitor(self.window.single().ok()?.0)?.1
+    }
+
+    fn monitor(entity: Entity) -> Option<(f64, Option<u32>)> {
+        WINIT_WINDOWS.with_borrow(|windows| {
             let monitor = windows.get_window(entity)?.current_monitor()?;
             Some((monitor.scale_factor(), monitor.refresh_rate_millihertz()))
-        });
-        display_json(window, monitor)
+        })
     }
 }
 

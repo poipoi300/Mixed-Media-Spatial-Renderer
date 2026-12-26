@@ -15,7 +15,7 @@ use bevy::{
     ecs::system::SystemParam,
     prelude::*,
     window::PrimaryWindow,
-    winit::{EventLoopProxy, EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent},
+    winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent},
 };
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use spatial_api::{
@@ -57,6 +57,7 @@ use crate::{
     drop_in_background,
     fit_view::CameraByHand,
     folders::{FolderLayoutInput, FolderViewState, PointKeys},
+    frame_pacing::wake,
     image_loading::ImageLoadingState,
     indexed_projection::{DeltaReport, ProjectionIndex},
     item_actions::ItemActions,
@@ -103,9 +104,9 @@ const PROJECTION_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 const INLINE_PAGE_POINTS: usize = 500;
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
 /// Shortest time between frames while the GPU is yielded.
-const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+pub(crate) const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Time between frames while the GPU is yielded and nothing happens.
-const YIELD_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const YIELD_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// Periodic stationary dwell heartbeat for reactive sessions so the host's
 /// `DwellGate` observes rising `dwell_ms` up to its configurable threshold.
 const REACTIVE_DWELL_HEARTBEAT: Duration = Duration::from_millis(500);
@@ -143,12 +144,6 @@ fn mib_bytes(mib: u32) -> usize {
 
 fn advertise_capabilities() -> Vec<String> {
     CAPABILITIES.into_iter().map(str::to_owned).collect()
-}
-
-fn wake(proxy: &Option<EventLoopProxy<WinitUserEvent>>) {
-    if let Some(proxy) = proxy {
-        let _ = proxy.send_event(WinitUserEvent::WakeUp);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -667,7 +662,7 @@ impl SessionStreamTask {
         self.server_wants_yield && self.lend_gpu_to_plugins
     }
 
-    fn yielding(&self) -> bool {
+    pub(crate) fn yielding(&self) -> bool {
         self.manual_yield || self.server_yield()
     }
 
@@ -1217,6 +1212,7 @@ impl SessionStreamTask {
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => StreamUpdate::Closed,
             };
+            changes.received = true;
             let StreamUpdate::Event(event) = update else {
                 self.disconnect_and_retry(&scene.client);
                 break;
@@ -1731,6 +1727,8 @@ struct OpenedView {
 
 #[derive(Default)]
 struct SessionChanges {
+    /// A message actually drained this frame, including progress-only updates.
+    received: bool,
     /// What turns the page on show into the next one, until it is laid out.
     steps: Vec<PageStep>,
     /// The next page, laid out.
@@ -1831,6 +1829,12 @@ pub(crate) fn poll_session_stream(
         queries.metadata_slots.as_deref(),
         now,
     );
+    if next
+        .as_ref()
+        .is_none_or(|changes| changes.received || changes.page.is_some())
+    {
+        commands.trigger(crate::frame_pacing::Draw);
+    }
     // These do not wait for the page they came with: the user can load again
     // before it is laid out, which drops it.
     if let Some(update) = session.sources_updated.take() {
@@ -2613,7 +2617,6 @@ pub(crate) fn report_session_viewport(
     camera: Query<(&Transform, &FlyCamera)>,
     by_hand: CameraByHand,
     pause: Res<PauseMenuState>,
-    mut winit: Option<ResMut<WinitSettings>>,
     mut hud: ResMut<SessionHudState>,
 ) {
     let Some(mut session) = session else {
@@ -2683,26 +2686,6 @@ pub(crate) fn report_session_viewport(
         atlas_telemetry.discover.as_deref(),
     );
 
-    if let Some(settings) = winit.as_mut() {
-        let next = if yielding {
-            let mode = UpdateMode::reactive(if moving {
-                YIELD_FRAME_INTERVAL
-            } else {
-                YIELD_IDLE_FRAME_INTERVAL
-            });
-            WinitSettings {
-                focused_mode: mode,
-                unfocused_mode: mode,
-            }
-        } else {
-            WinitSettings::game()
-        };
-        if settings.focused_mode != next.focused_mode
-            || settings.unfocused_mode != next.unfocused_mode
-        {
-            **settings = next;
-        }
-    }
     let status = session.load_status().or_else(|| {
         if yielding {
             Some(if session.manual_yield {

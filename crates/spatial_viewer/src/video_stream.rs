@@ -266,6 +266,21 @@ impl VideoPlaybackState {
         })
     }
 
+    pub(crate) fn playing_or_seeking(
+        &self,
+        controls: &crate::video_controls::VideoControlsState,
+    ) -> bool {
+        self.active.iter().any(|(&id, video)| {
+            // A failed probe may still try ffmpeg with a fallback rate. Only
+            // count that stream once it actually delivers a picture.
+            !video.broken
+                && (video.video_stream_index.is_some() || video.applied_frame_index.is_some())
+                && controls.clock(id).is_some_and(|clock| {
+                    controls.clock_advancing(id) || !self.shows_frame_at(id, clock.time_seconds())
+                })
+        })
+    }
+
     /// ffmpeg frame streams currently running across all videos.
     pub fn stream_count(&self) -> usize {
         self.active
@@ -571,6 +586,22 @@ mod tests {
 
     fn timing(state: &VideoPlaybackState) -> VideoTiming {
         state.active[&VIDEO].timing.expect("probed")
+    }
+
+    #[test]
+    fn playing_and_seeking_draw_until_paused_or_failed() {
+        let mut controls = crate::video_controls::VideoControlsState::default();
+        let path = std::sync::Arc::from(TEST_PATH);
+        controls.start_keyed_clock(VIDEO, &path, &path, 0, Some(60.), 0.);
+        let mut state = state_with_probed_video(30.);
+        assert!(state.playing_or_seeking(&controls));
+        state.active.get_mut(&VIDEO).unwrap().applied_frame_index = Some(0);
+        assert!(!state.playing_or_seeking(&controls));
+        controls.set_playing(VIDEO, true);
+        assert!(state.playing_or_seeking(&controls));
+        state.active.get_mut(&VIDEO).unwrap().broken = true;
+        assert!(!state.playing_or_seeking(&controls));
+        assert!(!state_with_probe(&MediaProbe::Failed).playing_or_seeking(&controls));
     }
 
     #[test]

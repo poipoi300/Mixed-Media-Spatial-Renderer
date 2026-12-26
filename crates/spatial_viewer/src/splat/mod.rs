@@ -501,6 +501,10 @@ impl SplatResidency {
         }
     }
 
+    pub(crate) fn uploads_pending(&self) -> bool {
+        !self.pending_uploads.is_empty()
+    }
+
     pub fn resident_count(&self) -> usize {
         self.images.len()
     }

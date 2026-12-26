@@ -102,6 +102,7 @@ mod file_dialog;
 mod fit_view;
 mod folder_labels;
 mod folders;
+mod frame_pacing;
 mod graphics;
 mod image_loading;
 #[cfg(test)]
@@ -1018,6 +1019,7 @@ fn build_app(
         .add_plugins(window_frame::WindowFramePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
+        .add_plugins(frame_pacing::FramePacingPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
         // throttled internally and runs off the main thread.
