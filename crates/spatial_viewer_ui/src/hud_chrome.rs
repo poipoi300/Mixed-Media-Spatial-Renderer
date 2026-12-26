@@ -15,6 +15,7 @@ use crate::hud_style::{
     HudLayoutSystems, HudTheme, HudToggle, LabelInk, TextRole,
 };
 use crate::kit::{switch, KeySize, SwitchSize};
+use crate::plugin_surfaces::PluginUiSurfaces;
 use crate::session_hud::SessionPillLane;
 use crate::{
     display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
@@ -162,6 +163,8 @@ pub(crate) enum ExpandArrowTarget {
     ControlGroup(String),
     /// A row of the Plugins page.
     PluginRow(usize),
+    /// The panel a plugin's module draws in the HUD, by its key.
+    PluginPanel(String),
 }
 
 /// Animated disclosure chevron: points right when collapsed (`progress = 0.0`)
@@ -367,6 +370,7 @@ fn sync_expand_arrows(
     navigation: Option<Res<NavigationSettings>>,
     billboards: Option<Res<BillboardControls>>,
     plugins: Option<Res<PluginsPanel>>,
+    surfaces: Option<Res<PluginUiSurfaces>>,
     added: Query<(), Added<ExpandArrowTarget>>,
     mut initialized: Local<bool>,
     mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
@@ -374,7 +378,8 @@ fn sync_expand_arrows(
     let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
         || navigation.as_ref().is_some_and(|r| r.is_changed())
         || billboards.as_ref().is_some_and(|r| r.is_changed())
-        || plugins.as_ref().is_some_and(|r| r.is_changed());
+        || plugins.as_ref().is_some_and(|r| r.is_changed())
+        || surfaces.as_ref().is_some_and(|r| r.is_changed());
     if *initialized && !any_changed && added.is_empty() {
         return;
     }
@@ -397,6 +402,9 @@ fn sync_expand_arrows(
             ExpandArrowTarget::PluginRow(index) => plugins
                 .as_deref()
                 .is_some_and(|panel| panel.is_open(*index)),
+            ExpandArrowTarget::PluginPanel(module_key) => surfaces
+                .as_deref()
+                .is_some_and(|surfaces| surfaces.is_expanded(module_key)),
         };
         if !arrow.initialized {
             arrow.expanded = expanded;

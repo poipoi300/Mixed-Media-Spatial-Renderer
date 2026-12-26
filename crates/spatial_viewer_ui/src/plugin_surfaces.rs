@@ -26,7 +26,7 @@ use bevy::window::PrimaryWindow;
 use spatial_theme::{Gradient, Rgba, Theme};
 
 use crate::ellipsize::{ellipsize_with, EllipsisMode};
-use crate::hud_chrome::READOUT_WIDTH;
+use crate::hud_chrome::{spawn_expand_arrow, ExpandArrowTarget, READOUT_WIDTH};
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, pause_menu_captures_input, HUD_GAP, HUD_INSET,
 };
@@ -473,6 +473,13 @@ impl PluginUiSurfaces {
             Some(&collapsed) => !collapsed,
             None => spec.expanded,
         }
+    }
+
+    /// Whether `module_key` has a panel and its body is expanded.
+    pub(crate) fn is_expanded(&self, module_key: &str) -> bool {
+        self.panels
+            .get(module_key)
+            .is_some_and(|spec| self.is_panel_expanded(spec))
     }
 
     /// Toggles the host-owned collapse override for `module_key`.
@@ -1246,7 +1253,6 @@ struct SpawnedNodeRecord {
 struct SpawnedPanelRecord {
     root: Entity,
     header_text: Entity,
-    collapse_label: Entity,
     body: Entity,
     anchor: PluginPanelAnchor,
     spec: PluginUiPanelSpec,
@@ -1832,12 +1838,6 @@ pub fn sync_plugin_ui_surfaces(
                     resolved_theme,
                 );
                 color.set_if_neq(TextColor(ui_color(ink)));
-            }
-            if let Ok((mut text, _, _)) = patch.texts_q.get_mut(record.collapse_label) {
-                let glyph = if expanded { "\u{2212}" } else { "+" };
-                if text.0 != glyph {
-                    text.0 = glyph.to_owned();
-                }
             }
 
             patch_node_in_place(
@@ -2578,7 +2578,6 @@ fn spawn_panel(
     }
 
     let mut header_text = Entity::PLACEHOLDER;
-    let mut collapse_label = Entity::PLACEHOLDER;
     let mut body = Entity::PLACEHOLDER;
     let mut nodes_map = HashMap::new();
     let mut node_budget = MAX_PLUGIN_UI_NODES_PER_PANEL;
@@ -2603,28 +2602,10 @@ fn spawn_panel(
                     width: Val::Percent(100.0),
                     min_height: Val::Px(24.0),
                     align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
                     column_gap: Val::Px(8.0),
                     ..default()
                 })
                 .with_children(|header| {
-                    let header_ink = resolve_tone_color(
-                        PluginUiTone::Header,
-                        PluginUiSurfaceStyle::Chassis,
-                        theme,
-                    );
-                    header_text = header
-                        .spawn((
-                            Text::new(spec.host_header_text()),
-                            fonts.text_font(theme, TextRole::Label),
-                            TextColor(ui_color(header_ink)),
-                            Node {
-                                flex_shrink: 1.0,
-                                overflow: Overflow::clip_x(),
-                                ..default()
-                            },
-                        ))
-                        .id();
                     header
                         .spawn((
                             Button,
@@ -2642,14 +2623,29 @@ fn spawn_panel(
                                 module_key: spec.module_key.clone(),
                             },
                         ))
-                        .with_children(|btn| {
-                            collapse_label = btn
-                                .spawn((
-                                    Text::new(if expanded { "\u{2212}" } else { "+" }),
-                                    HudKeyLabel,
-                                ))
-                                .id();
+                        .with_children(|key| {
+                            let target = ExpandArrowTarget::PluginPanel(spec.module_key.clone());
+                            spawn_expand_arrow(key, target);
                         });
+                    let header_ink = resolve_tone_color(
+                        PluginUiTone::Header,
+                        PluginUiSurfaceStyle::Chassis,
+                        theme,
+                    );
+                    header_text = header
+                        .spawn((
+                            Text::new(spec.host_header_text()),
+                            fonts.text_font(theme, TextRole::Label),
+                            TextColor(ui_color(header_ink)),
+                            Node {
+                                flex_grow: 1.0,
+                                flex_shrink: 1.0,
+                                min_width: Val::Px(0.0),
+                                overflow: Overflow::clip_x(),
+                                ..default()
+                            },
+                        ))
+                        .id();
                 });
 
             // Panel body container holding the plugin's retained widget tree.
@@ -2688,7 +2684,6 @@ fn spawn_panel(
     SpawnedPanelRecord {
         root,
         header_text,
-        collapse_label,
         body,
         anchor: spec.anchor,
         spec: spec.clone(),
@@ -4532,6 +4527,41 @@ mod tests {
                 "floating panel {panel_rect:?} overlapped gizmo {gizmo:?} at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn a_panel_folds_with_the_chevron_of_the_other_panels_on_its_left() {
+        use crate::hud_chrome::ExpandArrowTarget;
+        const KEY: &str = "minimap::radar";
+        let mut app = test_app();
+        let images = Assets::<Image>::default();
+        app.world_mut()
+            .resource_mut::<PluginUiSurfaces>()
+            .upsert_panel(all_14_widgets_spec(images.reserve_handle()));
+        app.update();
+
+        let world = app.world_mut();
+        let (arrow, target) = world
+            .query::<(Entity, &ExpandArrowTarget)>()
+            .single(world)
+            .expect("one chevron");
+        assert_eq!(*target, ExpandArrowTarget::PluginPanel(KEY.to_owned()));
+        let key = world.get::<ChildOf>(arrow).unwrap().parent();
+        assert_eq!(
+            world
+                .get::<PluginPanelCollapseButton>(key)
+                .unwrap()
+                .module_key,
+            KEY
+        );
+        let header = world.get::<ChildOf>(key).unwrap().parent();
+        assert_eq!(world.get::<Children>(header).unwrap().first(), Some(&key));
+
+        let was_expanded = world.resource::<PluginUiSurfaces>().is_expanded(KEY);
+        world.entity_mut(key).insert(Interaction::Pressed);
+        app.update();
+        let surfaces = app.world().resource::<PluginUiSurfaces>();
+        assert_eq!(surfaces.is_expanded(KEY), !was_expanded);
     }
 
     #[test]
