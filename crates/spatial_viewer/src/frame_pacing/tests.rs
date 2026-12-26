@@ -276,6 +276,15 @@ fn a_leftover_upload_budget_during_splat_rendering_is_not_activity() {
 }
 
 #[test]
+fn resting_refresh_is_rechecked_even_without_a_window_event() {
+    let mut app = parked();
+    app.world_mut().resource_mut::<WinitSettings>().focused_mode =
+        UpdateMode::reactive(resting_interval(Some(144_000)));
+    app.update();
+    assert_eq!(mode(&app), UpdateMode::reactive(resting_interval(None)));
+}
+
+#[test]
 fn a_resting_wait_does_not_change_the_upload_allowance() {
     let mut app = parked();
     let initial = app.world().resource::<FrameUploadBudget>().limit_bytes();

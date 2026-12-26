@@ -189,9 +189,6 @@ fn pace(
         next.focused_mode = UpdateMode::reactive(interval);
         next.unfocused_mode = next.focused_mode;
     } else if settled {
-        if pacing.resting {
-            return;
-        }
         let period = resting_interval(display.refresh_millihertz());
         next.focused_mode = UpdateMode::reactive(period);
         next.unfocused_mode =
