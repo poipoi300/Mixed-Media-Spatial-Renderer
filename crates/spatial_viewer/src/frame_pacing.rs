@@ -130,8 +130,7 @@ fn activity(
                 || morph.video().is_some_and(|video| video.playing())))
         || (held.0.is_none()
             && sky.enabled()
-            && (sky.water
-                || sky.physics
+            && ((sky.water && sky.waves > 0.)
                 || sky.sakura
                 || simulation.has_any_fire()
                 || (sky.background == Background::Sky && sky.clouds > 0.)))

@@ -306,7 +306,6 @@ fn only_animated_scenery_keeps_drawing() {
         |s: &mut ScenerySettings| s.clouds = 0.5,
         |s: &mut ScenerySettings| s.water = true,
         |s: &mut ScenerySettings| s.sakura = true,
-        |s: &mut ScenerySettings| s.physics = true,
     ] {
         let still = app.world().resource::<ScenerySettings>().clone();
         animate(&mut app.world_mut().resource_mut::<ScenerySettings>());
@@ -314,6 +313,21 @@ fn only_animated_scenery_keeps_drawing() {
         app.insert_resource(still);
         settle(&mut app);
     }
+}
+
+#[test]
+fn calm_water_and_stationary_physics_can_rest() {
+    let mut app = parked();
+    app.insert_resource(ScenerySettings {
+        background: Background::Sky,
+        clouds: 0.,
+        water: true,
+        waves: 0.,
+        ..default()
+    });
+    settle(&mut app);
+    app.world_mut().resource_mut::<ScenerySettings>().physics = true;
+    settle(&mut app);
 }
 
 #[test]
