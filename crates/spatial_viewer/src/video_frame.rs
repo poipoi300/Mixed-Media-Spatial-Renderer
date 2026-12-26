@@ -4,7 +4,8 @@
 use std::{
     ffi::OsString,
     io::{self, BufRead, BufReader, Read},
-    time::Duration,
+    process::Command,
+    time::{Duration, Instant},
 };
 
 use bevy::prelude::*;
@@ -39,6 +40,24 @@ pub const OUTPUT: [&str; 13] = [
     "rawvideo",
     "pipe:1",
 ];
+
+/// Probe once while probing a video, off the viewer thread. Old FFmpeg
+/// lacks fps_mode and recent releases have removed vsync.
+pub(crate) fn passthrough_args() -> [&'static str; 2] {
+    static ARGS: std::sync::OnceLock<[&str; 2]> = std::sync::OnceLock::new();
+    *ARGS.get_or_init(|| {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-fps_mode", "passthrough", "-version"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if crate::ffmpeg_pipe::run_command_bounded(command, 0, deadline)
+            .is_ok_and(|output| output.status.success())
+        {
+            ["-fps_mode", "passthrough"]
+        } else {
+            ["-vsync", "0"]
+        }
+    })
+}
 
 pub fn rgba_bytes(size: UVec2) -> Option<usize> {
     let pixels = u64::from(size.x) * u64::from(size.y);

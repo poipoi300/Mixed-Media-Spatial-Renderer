@@ -1016,7 +1016,7 @@ pub fn video_stream_arguments(
         ]
         .map(OsString::from),
     );
-    arguments.extend(["-fps_mode", "passthrough"].map(OsString::from));
+    arguments.extend(crate::video_frame::passthrough_args().map(OsString::from));
     arguments.extend(crate::video_frame::OUTPUT.map(OsString::from));
     arguments
 }
@@ -4750,6 +4750,9 @@ mod tests {
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
         assert!(arguments.windows(2).any(|pair| pair == ["-map", "0:0"]));
+        assert!(arguments
+            .windows(2)
+            .any(|pair| pair == crate::video_frame::passthrough_args()));
         let filters = &arguments[arguments.iter().position(|a| a == "-vf").expect("filters") + 1];
         assert!(filters.starts_with(
             "fps=10,setpts=PTS+3.750000/TB,subtitles=filename='a.mkv':si=2,setpts=PTS-3.750000/TB,"

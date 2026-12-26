@@ -1,13 +1,7 @@
 //! A bounded queue of camera-relative fits. Keep the source frames until
 //! shown, so changing the projection or catalog costs no seek or lost frame.
 
-use std::{
-    collections::VecDeque,
-    path::PathBuf,
-    process::Command,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use bevy::prelude::*;
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
@@ -47,24 +41,6 @@ struct Frame {
 }
 
 type Frames = FfmpegStream<Frame>;
-
-/// Probe once while choosing a target, off the viewer thread. Old FFmpeg
-/// lacks fps_mode and recent releases have removed vsync.
-pub(super) fn passthrough_args() -> [&'static str; 2] {
-    static ARGS: std::sync::OnceLock<[&str; 2]> = std::sync::OnceLock::new();
-    *ARGS.get_or_init(|| {
-        let mut command = Command::new("ffmpeg");
-        command.args(["-fps_mode", "passthrough", "-version"]);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        if crate::ffmpeg_pipe::run_command_bounded(command, 0, deadline)
-            .is_ok_and(|output| output.status.success())
-        {
-            ["-fps_mode", "passthrough"]
-        } else {
-            ["-vsync", "0"]
-        }
-    })
-}
 
 impl Clip {
     fn location(&self) -> MediaLocation {
@@ -580,7 +556,7 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{process::Command, time::Instant};
 
     use super::*;
     use crate::{

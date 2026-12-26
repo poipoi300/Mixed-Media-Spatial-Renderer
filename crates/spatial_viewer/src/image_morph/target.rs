@@ -132,7 +132,7 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
                 pixel_aspect,
                 settings_key: key.unwrap_or_else(|| file.to_string_lossy().into()),
                 info: Arc::new(info),
-                passthrough: super::video::passthrough_args(),
+                passthrough: crate::video_frame::passthrough_args(),
             },
             (still.rgba, still.content.size()),
         ))

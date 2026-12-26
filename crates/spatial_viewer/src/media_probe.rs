@@ -430,6 +430,8 @@ fn probe_entries() -> String {
 }
 
 fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
+    // Cache the installed FFmpeg's output options off the viewer thread.
+    crate::video_frame::passthrough_args();
     let entries = probe_entries();
     let output = Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
