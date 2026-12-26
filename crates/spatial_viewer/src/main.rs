@@ -414,10 +414,7 @@ fn lower_background_worker_priority() {
 }
 
 /// Bevy's default plugins as the viewer configures them.
-fn viewer_default_plugins(
-    decode_budget: usize,
-    render_creation: RenderCreation,
-) -> PluginGroupBuilder {
+fn viewer_default_plugins(decode_budget: usize, render_plugin: RenderPlugin) -> PluginGroupBuilder {
     DefaultPlugins
         .set(TaskPoolPlugin {
             task_pool_options: media_decode_task_pool_options(decode_budget),
@@ -440,10 +437,7 @@ fn viewer_default_plugins(
             }),
             ..default()
         })
-        .set(RenderPlugin {
-            render_creation,
-            ..default()
-        })
+        .set(render_plugin)
         // The viewer reads no gamepads and plays video sound through its own
         // rodio stream (`audio_stream`), so keep Bevy's gamepad and audio
         // plugins from opening host `/dev/input/event*` and audio devices.
@@ -598,7 +592,7 @@ fn main() -> Result<()> {
 fn build_app(
     args: ViewerArgs,
     create_render_device: impl FnOnce(Backends) -> (RenderCreation, splat::dlss::DlssCapability),
-    default_plugins: impl FnOnce(usize, RenderCreation) -> PluginGroupBuilder,
+    default_plugins: impl FnOnce(usize, RenderPlugin) -> PluginGroupBuilder,
 ) -> Result<App> {
     let gallery_mode = args.ui_gallery.is_some();
     let client = match &args.api_token {
@@ -771,6 +765,13 @@ fn build_app(
     // Create the render device before `DefaultPlugins` so NGX Vulkan instance
     // and device extensions are registered when compiled with `--features dlss`.
     let (render_creation, dlss_capability) = create_render_device(preferred_render_backends());
+    let render_plugin = RenderPlugin {
+        render_creation,
+        // What waits for its pipeline is not drawn, and a scripted run must
+        // not depend on how long that takes.
+        synchronous_pipeline_compilation: args.clock_step.is_some(),
+        ..default()
+    };
     let dlss5_capability = splat::dlss5::probe_dlss5_capability();
 
     let splat_quality = args
@@ -856,6 +857,9 @@ fn build_app(
         app.insert_resource(state_log::StateLog::create(path)?);
         // After this frame's places and layouts are final.
         app.add_systems(Last, state_log::write_state_log);
+    }
+    if let Some(step) = args.clock_step {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
     }
     if let Some(path) = args.screenshot.clone() {
         app.insert_resource(benchmark::HeadlessScreenshot::new(path));
@@ -958,7 +962,7 @@ fn build_app(
         // from the start so the scheduler can never miss the resource.
         .init_resource::<BillboardTextureEncoding>()
         .init_resource::<TranslateGizmo>()
-        .add_plugins(default_plugins(decode_budget, render_creation))
+        .add_plugins(default_plugins(decode_budget, render_plugin))
         .add_plugins(splat::SplatPlugin {
             settings: splat_settings,
             initially_active: gaussian_splats,

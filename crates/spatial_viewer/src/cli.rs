@@ -66,6 +66,10 @@ pub struct ViewerArgs {
     /// Where to write what each frame shows, from `--state-log`, for a
     /// script that drives the viewer (see `state_log`).
     pub state_log: Option<std::path::PathBuf>,
+    /// How far each frame moves the viewer's clock, from `--clock-step`,
+    /// however long it took to draw, so a scripted run repeats. Each frame
+    /// also waits for the pipelines it needs.
+    pub clock_step: Option<std::time::Duration>,
     /// Where every view places the camera, from `--camera`.
     pub camera: Option<CameraPin>,
     pub api: String,
@@ -197,6 +201,7 @@ impl ViewerArgs {
             solari: false,
             scenery_time: None,
             state_log: None,
+            clock_step: None,
             camera: None,
             api: "http://127.0.0.1:8765".to_owned(),
             api_token_file: None,
@@ -341,6 +346,14 @@ impl ViewerArgs {
                         &flag,
                         args.next(),
                     )?));
+                }
+                "--clock-step" => {
+                    let millis: f64 = parse_value(&flag, args.next())?;
+                    // Longer steps jump over what animations show.
+                    if !(1.0..=100.0).contains(&millis) {
+                        bail!("--clock-step must be from 1 to 100 milliseconds");
+                    }
+                    parsed.clock_step = Some(std::time::Duration::from_secs_f64(millis / 1000.0));
                 }
                 "--camera" => {
                     parsed.camera = Some(parse_camera(&required_value(&flag, args.next())?)?)
@@ -654,6 +667,11 @@ CAPTURE OPTIONS (for repeatable screenshots):
     --state-log <FILE>    Write what every frame shows (camera, pointer, open
                           panels, corners on screen) to FILE as JSON lines, for
                           a script that drives the viewer
+    --clock-step <MILLISECONDS>
+                          Move the viewer's clock this far each frame (1 to
+                          100), however long the frame took, and wait for the
+                          graphics pipelines it needs, so a scripted run
+                          repeats
 
 EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
@@ -802,10 +820,19 @@ mod tests {
     }
 
     #[test]
-    fn the_state_log_is_off_unless_asked_for() {
-        assert!(parse(&[]).unwrap().state_log.is_none());
-        let scripted = parse(&["--state-log", "state.jsonl"]).unwrap();
+    fn state_log_and_clock_step_are_off_unless_asked_for() {
+        let defaults = parse(&[]).unwrap();
+        assert!(defaults.state_log.is_none() && defaults.clock_step.is_none());
+
+        let scripted = parse(&["--state-log", "state.jsonl", "--clock-step", "16"]).unwrap();
         assert_eq!(scripted.state_log, Some("state.jsonl".into()));
+        assert_eq!(
+            scripted.clock_step,
+            Some(std::time::Duration::from_millis(16))
+        );
+        for bad in ["0", "-1", "nan", "101", "fast"] {
+            assert!(parse(&["--clock-step", bad]).is_err(), "{bad}");
+        }
         assert!(parse(&["--state-log"]).is_err());
     }
 
