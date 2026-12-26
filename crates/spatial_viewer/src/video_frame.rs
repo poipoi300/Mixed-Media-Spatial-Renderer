@@ -18,11 +18,35 @@ use crate::{
 
 pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 pub const FRAME_FILTER: &str = "format=rgba,showinfo=checksum=0";
-pub const NATIVE_FILTER: &str = concat!(
-    "format=pix_fmts=nv12|p010le|yuv420p|yuv422p|yuv444p|",
-    "yuv420p10le|yuv422p10le|yuv444p10le|yuvj420p|yuvj422p|yuvj444p|rgba,",
-    "showinfo=checksum=0"
-);
+/// The rawvideo encoder fixes its pixel format and colorimetry at startup.
+/// Convert subsequent changes before showinfo so only dimensions and PTS
+/// have to travel through stderr.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Native {
+    pub planes: Planes,
+    pub filter: String,
+}
+
+impl Native {
+    pub fn new(fmt: &str, location: &str, range: &str, space: &str) -> Option<Self> {
+        let mut planes = Planes::parse(fmt, location)?;
+        if planes.bytes == 0 || !planes.color(range, space) {
+            return None;
+        }
+        let matrix = match space {
+            "bt2020nc" => "bt2020",
+            "bt709" | "smpte240m" => space,
+            _ => "bt601",
+        };
+        let range = if planes.full == 1 { "pc" } else { "tv" };
+        let [x, y] = planes.origin.map(|c| (256. * c) as u32);
+        // Pin the *output* colorimetry only. swscale passes matching
+        // frames through, including 10-bit and interleaved formats.
+        let filter = format!("scale=iw:ih:out_color_matrix={matrix}:out_range={range}:out_h_chr_pos={x}:out_v_chr_pos={y},format={fmt},showinfo=checksum=0");
+        Some(Self { planes, filter })
+    }
+}
+
 /// Match the shader's chroma interpolation wherever CPU consumers need RGBA.
 pub const CHROMA_FILTER: &str = "bilinear+full_chroma_int+accurate_rnd";
 pub const OUTPUT: [&str; 13] = [
@@ -112,7 +136,7 @@ impl Planes {
         })
     }
 
-    pub fn color(&mut self, range: &str, space: &str) {
+    pub fn color(&mut self, range: &str, space: &str) -> bool {
         match range {
             "pc" | "jpeg" | "full" => self.full = 1,
             "tv" | "mpeg" | "limited" => self.full = 0,
@@ -120,9 +144,12 @@ impl Planes {
         }
         (self.kr, self.kb) = match space {
             "bt709" => (0.2126, 0.0722),
-            "bt2020nc" | "bt2020_ncl" => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
+            "bt2020nc" => (0.2627, 0.0593),
+            "smpte240m" => (0.212, 0.087),
+            "bt470bg" | "smpte170m" | "bt601" => (0.299, 0.114),
+            _ => return false,
         };
+        true
     }
 
     pub fn len(self, size: UVec2) -> Option<usize> {
@@ -169,7 +196,6 @@ impl Frame {
 struct Header {
     size: UVec2,
     pts: i64,
-    planes: Planes,
 }
 
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -180,18 +206,13 @@ fn header(line: &str) -> Option<Header> {
     let (w, h) = field(line, " s:")?.split_once('x')?;
     let size = UVec2::new(w.parse().ok()?, h.parse().ok()?);
     let pts = field(line, " pts:")?.parse().ok()?;
-    let planes = Planes::parse(
-        field(line, " fmt:")?,
-        field(line, " cl:").unwrap_or("center"),
-    )?;
-    Some(Header { size, pts, planes })
+    Some(Header { size, pts })
 }
 
 fn headers(stderr: impl Read, tx: Sender<Header>) -> String {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     let mut diagnostic = String::new();
-    let mut pending = None;
     loop {
         line.clear();
         match reader.by_ref().take(4096).read_until(b'\n', &mut line) {
@@ -199,23 +220,10 @@ fn headers(stderr: impl Read, tx: Sender<Header>) -> String {
             _ => {}
         }
         let line = String::from_utf8_lossy(&line);
-        if line.starts_with("[Parsed_showinfo_") {
+        if line.contains("[Parsed_showinfo_") {
             if let Some(meta) = header(&line) {
-                if meta.planes.bytes == 0 {
-                    if tx.send(meta).is_err() {
-                        break;
-                    }
-                } else {
-                    pending = Some(meta);
-                }
-            }
-            if let Some(range) = field(&line, " color_range:") {
-                if let Some(mut meta) = pending.take() {
-                    meta.planes
-                        .color(range, field(&line, " color_space:").unwrap_or(""));
-                    if tx.send(meta).is_err() {
-                        break;
-                    }
+                if tx.send(meta).is_err() {
+                    break;
                 }
             }
         } else if diagnostic.len() < 16384
@@ -235,6 +243,7 @@ pub fn spawn<T: Send + 'static>(
     args: Vec<OsString>,
     side: u32,
     ahead: usize,
+    planes: Planes,
     map: impl Fn(Frame, i64) -> T + Send + 'static,
 ) -> anyhow::Result<FfmpegStream<T>> {
     let (tx, rx) = bounded::<Header>(256);
@@ -249,8 +258,7 @@ pub fn spawn<T: Send + 'static>(
             let meta = rx
                 .recv_timeout(Duration::from_secs(30))
                 .map_err(|_| invalid())?;
-            let len = meta
-                .planes
+            let len = planes
                 .len(meta.size)
                 .filter(|&len| len <= MAX_FRAME_BYTES - 4)
                 .ok_or_else(invalid)?;
@@ -267,7 +275,7 @@ pub fn spawn<T: Send + 'static>(
                 Frame {
                     source: meta.size,
                     size,
-                    planes: meta.planes,
+                    planes,
                     bytes,
                 },
                 meta.pts,
@@ -312,26 +320,40 @@ mod tests {
     }
 
     #[test]
-    fn color_metadata_follows_each_frame_even_across_side_data() {
+    fn pinned_stream_ignores_midstream_color_and_pixel_format_changes() {
+        let native = Native::new("yuv420p", "left", "tv", "smpte170m").unwrap();
+        assert!(native
+            .filter
+            .contains("out_color_matrix=bt601:out_range=tv"));
+        assert!(native
+            .filter
+            .ends_with(",format=yuv420p,showinfo=checksum=0"));
         let (tx, rx) = bounded(2);
         let log = concat!(
-            "[Parsed_showinfo_1 @ 0x12] n: 0 pts: 0 fmt:p010le cl:left sar:1/1 s:5x3 i:P\n",
-            "[Parsed_showinfo_1 @ 0x12] side data\n",
-            "[Parsed_showinfo_1 @ 0x12] color_range:pc color_space:bt2020nc\n",
-            "[Parsed_showinfo_1 @ 0x12] n: 1 pts: 1 fmt:yuv422p cl:center sar:1/1 s:5x3 i:P\n",
-            "[Parsed_showinfo_1 @ 0x12] color_range:tv color_space:bt709\n",
+            "[Parsed_showinfo_1 @ 0x12] n: 0 pts: 0 fmt:yuv420p s:64x48 i:P\n",
+            "[Parsed_showinfo_1 @ 0x12] color_range:tv [h264] damaged slice\n",
+            "[Parsed_showinfo_1 @ 0x12] n: 1 pts: 1 fmt:yuv420p10le s:64x48 i:P\n",
+            "[Parsed_showinfo_1 @ 0x12] color_range:pc color_space:bt709\n",
         );
         headers(log.as_bytes(), tx);
-        let first = rx.recv().unwrap().planes;
         assert_eq!(
-            (first.kr, first.kb, first.origin, first.full),
-            (0.2627, 0.0593, [0., 0.5], 1)
+            rx.iter()
+                .map(|meta| native.planes.len(meta.size))
+                .collect::<Vec<_>>(),
+            [Some(4608); 2]
         );
-        let second = rx.recv().unwrap().planes;
+    }
+
+    #[test]
+    fn native_matrices_include_smpte240m_and_reject_unhandled_colorimetry() {
+        let native = Native::new("p010le", "left", "pc", "smpte240m").unwrap();
         assert_eq!(
-            (second.kr, second.kb, second.origin, second.full),
-            (0.2126, 0.0722, [0.5, 0.], 0)
+            (native.planes.kr, native.planes.kb, native.planes.full),
+            (0.212, 0.087, 1)
         );
+        for matrix in ["bt2020c", "fcc", "unknown", ""] {
+            assert!(Native::new("yuv422p", "center", "tv", matrix).is_none());
+        }
     }
 
     #[test]

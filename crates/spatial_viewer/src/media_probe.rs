@@ -87,8 +87,8 @@ pub struct VideoStreamInfo {
     /// Average rate, falling back to the nominal one; `None` when the file
     /// reports neither.
     pub frame_rate: Option<f32>,
-    /// The stream is known to have no alpha channel.
-    pub opaque: bool,
+    /// Only streams with a supported opaque format and matrix travel as planes.
+    pub native: Option<crate::video_frame::Native>,
 }
 
 /// One sound or subtitle track.
@@ -420,7 +420,7 @@ fn displayed_pixel_aspect(stream: &ProbeStream) -> f32 {
 
 fn probe_entries() -> String {
     format!(
-        "stream=index,codec_type,codec_name,pix_fmt,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
+        "stream=index,codec_type,codec_name,pix_fmt,color_range,color_space,chroma_location,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
          :stream_tags=language,title,alpha_mode\
          :stream_disposition=default,attached_pic\
          :{}\
@@ -449,15 +449,6 @@ fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
     Ok(media_info_from_report(report))
 }
 
-/// Whether FFmpeg's pixel format of this name has no alpha channel. One that
-/// is not listed counts as having one.
-fn is_opaque_format(name: &str) -> bool {
-    let starts_with = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
-    starts_with(&[
-        "yuv", "nv", "p0", "p2", "p4", "y21", "gray", "gbrp", "rgb", "bgr", "uyvy", "yuyv",
-    ]) && !starts_with(&["yuva", "rgba", "bgra"])
-}
-
 /// Reads an image's size on disk and, from its header alone, its dimensions
 /// and format. A header the viewer cannot read leaves the picture out.
 fn probe_image(path: &Path) -> Result<MediaInfo> {
@@ -475,7 +466,7 @@ fn probe_image(path: &Path) -> Result<MediaInfo> {
             height,
             frame_rate: None,
             // Only playback asks.
-            opaque: false,
+            native: None,
         })
     });
     Ok(MediaInfo {
@@ -511,15 +502,23 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     rotation,
                 );
                 // VP8 and VP9 have their alpha on the side, and say so in a tag.
-                let opaque = stream.tags.alpha_mode.is_none()
-                    && stream.pix_fmt.as_deref().is_some_and(is_opaque_format);
+                let native = if stream.tags.alpha_mode.is_none() {
+                    crate::video_frame::Native::new(
+                        stream.pix_fmt.as_deref().unwrap_or_default(),
+                        stream.chroma_location.as_deref().unwrap_or("center"),
+                        stream.color_range.as_deref().unwrap_or_default(),
+                        stream.color_space.as_deref().unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
                 video = Some(VideoStreamInfo {
                     stream_index: stream.index,
                     codec: stream.codec_name,
                     width,
                     height,
                     frame_rate,
-                    opaque,
+                    native,
                 });
                 continue;
             }
@@ -605,6 +604,9 @@ struct ProbeStream {
     #[serde(default)]
     codec_name: String,
     pix_fmt: Option<String>,
+    color_range: Option<String>,
+    color_space: Option<String>,
+    chroma_location: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     start_time: Option<String>,
@@ -754,7 +756,7 @@ mod tests {
     const EPISODE_REPORT: &str = r#"{
         "streams": [
             {"index": 0, "codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080,
-             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le",
+             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le", "color_space":"bt709",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"title": "Presented By EMBER"}},
             {"index": 1, "codec_name": "aac", "codec_type": "audio",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"language": "eng", "title": "Golumpa@FUNI"}},
@@ -798,7 +800,7 @@ mod tests {
     fn only_a_stream_known_to_have_no_alpha_is_opaque() {
         let opaque = |report: &str| {
             let info = media_info_from_report(serde_json::from_str(report).unwrap());
-            info.video.unwrap().opaque
+            info.video.unwrap().native.is_some()
         };
         assert!(opaque(EPISODE_REPORT));
         for format in [

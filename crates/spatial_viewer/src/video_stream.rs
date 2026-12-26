@@ -318,7 +318,7 @@ impl VideoPlaybackState {
             let native = probe
                 .info()
                 .and_then(|i| i.video.as_ref())
-                .is_some_and(|v| v.opaque);
+                .and_then(|v| v.native.as_ref());
             active.start_stream(image_id, timing, target, native);
         }
         let image = active.read_stream_to(image_id, target);
@@ -411,7 +411,7 @@ impl ActiveVideoPlayback {
         image_id: usize,
         timing: VideoTiming,
         start_frame_index: u64,
-        native: bool,
+        native: Option<&crate::video_frame::Native>,
     ) {
         self.stream = None;
         let side = video_decode_side(self.max_texture_side);
@@ -434,6 +434,7 @@ impl ActiveVideoPlayback {
             ),
             side,
             read_ahead_frames,
+            native.map(|format| format.planes).unwrap_or_default(),
             |frame, _| frame,
         ) {
             Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
@@ -540,7 +541,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 frame_rate,
-                opaque: true,
+                native: None,
             }),
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),

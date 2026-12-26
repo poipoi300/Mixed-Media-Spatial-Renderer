@@ -104,8 +104,13 @@ impl Clip {
         args.extend(crate::video_frame::OUTPUT.map(std::ffi::OsString::from));
         let size = self.size;
         let pixel_aspect = self.pixel_aspect;
-        let frames =
-            crate::video_frame::spawn("morph-video".into(), args, SIDE, 1, move |frame, pts| {
+        let frames = crate::video_frame::spawn(
+            "morph-video".into(),
+            args,
+            SIDE,
+            1,
+            Default::default(),
+            move |frame, pts| {
                 let image =
                     crate::media_decode::DecodedImage::video(frame.source, frame.bytes, SIDE);
                 let dimensions = image.content.size();
@@ -122,8 +127,9 @@ impl Clip {
                     target: Arc::new(target),
                     seconds: pts as f64 / 1_000_000.0 - origin,
                 }
-            })
-            .map_err(|_| FAILED)?;
+            },
+        )
+        .map_err(|_| FAILED)?;
         Ok(frames)
     }
 }
