@@ -35,6 +35,13 @@ impl CaptureSession {
         Err(Error::UnsupportedPlatform)
     }
 
+    pub(crate) fn resize_limits(&self) -> Option<crate::ResizeLimits> {
+        None
+    }
+    pub(crate) fn request_resize(&self, _: [u32; 2], _: bool) -> Result<(), Error> {
+        Err(Error::UnsupportedPlatform)
+    }
+
     pub(crate) fn request_fresh_frame(&self) {}
 }
 

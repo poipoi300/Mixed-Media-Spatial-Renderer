@@ -199,6 +199,55 @@ pub(super) fn layout_camera(size: UVec2) -> Camera {
 }
 
 #[test]
+fn discover_fills_its_world_surface_and_restores_the_overlay_limits() {
+    let mut app = layout_fixture();
+    app.init_resource::<crate::DiscoverInWorld>()
+        .init_resource::<crate::RenderResolutionSettings>()
+        .init_resource::<crate::AudioSettings>()
+        .add_systems(Update, crate::update_pause_panels);
+    app.world_mut()
+        .spawn((Camera2d, layout_camera(UVec2::new(2560, 1440))));
+    let root = app
+        .world_mut()
+        .commands()
+        .spawn(Node {
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            ..default()
+        })
+        .with_children(crate::discovery_panel::spawn)
+        .id();
+    app.world_mut().flush();
+    app.world_mut()
+        .resource_mut::<PauseMenuState>()
+        .open_discovery();
+    for (world, width, height, expected) in [
+        (true, 2200., 1210., Vec2::new(2200., 1210.)),
+        (true, 980., 620., Vec2::new(980., 620.)),
+        (false, 2200., 1210., Vec2::new(1640., 900.)),
+        (true, 2200., 1210., Vec2::new(2200., 1210.)),
+    ] {
+        app.world_mut()
+            .resource_mut::<crate::DiscoverInWorld>()
+            .enabled = world;
+        {
+            let mut node = app.world_mut().get_mut::<Node>(root).unwrap();
+            node.width = Val::Px(width);
+            node.height = Val::Px(height);
+        }
+        app.update();
+        app.update();
+        let w = app.world_mut();
+        let (_, node) = w
+            .query::<(&ViewerUiPanel, &ComputedNode)>()
+            .iter(w)
+            .find(|(panel, _)| matches!(panel, ViewerUiPanel::Discover))
+            .unwrap();
+        assert_eq!(node.size(), expected);
+    }
+}
+
+#[test]
 fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
     for (size, overlaps) in [
         (UVec2::new(960, 540), true),
@@ -5773,11 +5822,24 @@ mod discover_layout_tests {
             None
         );
 
-        // At the outermost corner of the gallery quad, outside any node.
-        {
-            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
-            pointer.cursor = Some(Vec2::new(0.5, 0.5));
-        }
+        // The in-world panel fills the quad right up to its outer edge.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::splat(0.5));
+        app.update();
+        assert_eq!(
+            app.world().get::<Interaction>(panel).copied(),
+            Some(Interaction::Hovered)
+        );
+        assert_eq!(
+            app.world().get::<Interaction>(button).copied(),
+            Some(Interaction::None)
+        );
+
+        // A held pointer can follow the surface plane outside its bounds.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(-0.5, 0.5));
         app.update();
         for node in [button, panel] {
             assert_eq!(

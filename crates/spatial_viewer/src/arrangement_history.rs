@@ -15,7 +15,7 @@ use spatial_viewer_ui::{Action, ControlInput, EditControls, EditRequest, PauseMe
 use crate::catalog_load::CatalogLoadTask;
 use crate::folders::{ArrangementSnapshot, FolderViewState, ManualArrangement};
 use crate::live_windows::{WindowArrangement, WindowArrangementSnapshot};
-use crate::manual_spacing::SelectionState;
+use crate::scene_pointer::ScenePointer;
 
 /// Most steps kept to undo.
 const MAX_UNDO_STEPS: usize = 100;
@@ -62,34 +62,50 @@ impl ArrangementHistory {
         !self.redo.is_empty()
     }
 
+    /// Consume application changes even while a selection drag defers the
+    /// next history step. The rest of the baseline stays at button-down.
+    pub(crate) fn adopt(&mut self, windows: &mut WindowArrangement) {
+        let Some(current) = self.current.as_mut() else {
+            return;
+        };
+        let changed = windows.adopt_into(&mut current.windows);
+        if current.windows.adopt_gallery_placement(windows.snapshot()) {
+            for state in self.undo.iter_mut().chain(&mut self.redo) {
+                state.windows.adopt_gallery_placement(windows.snapshot());
+            }
+        } else if !changed {
+            return;
+        }
+        // A refused resize, or a move belonging to a previous placement
+        // of Discover, can leave an empty step on the undo stack.
+        while self.undo.last().is_some_and(|step| step.same_as(current)) {
+            self.undo.pop();
+        }
+    }
+
     /// Takes a settled change as a step.
-    pub(crate) fn record(&mut self, arrangement: &ManualArrangement, windows: &WindowArrangement) {
+    pub(crate) fn record(
+        &mut self,
+        arrangement: &ManualArrangement,
+        windows: &mut WindowArrangement,
+    ) {
         if self.view != arrangement.view() || self.current.is_none() {
             self.view = arrangement.view();
             self.current = Some(ArrangedState::of(arrangement, windows));
             self.undo.clear();
             self.redo.clear();
-            return;
         }
-        // The windows are still being put back; that is no step.
         if windows.restoring() {
             return;
         }
-        let Some(current) = self.current.as_ref() else {
-            return;
-        };
+        self.adopt(windows);
+        let current = self.current.as_ref().expect("initialized above");
         if current.arrangement.revision == arrangement.revision()
             && current.windows_revision == windows.revision()
         {
             return;
         }
         let next = ArrangedState::of(arrangement, windows);
-        // What a restore or the applications did to the windows is taken as
-        // it is, with the catalog as it was.
-        if current.arrangement.revision == arrangement.revision() && windows.is_adopted() {
-            self.current = Some(next);
-            return;
-        }
         let previous = self.current.replace(next).expect("checked above");
         // A change that only renumbers the same arrangement is no step.
         if previous.same_as(self.current.as_ref().expect("just set")) {
@@ -137,13 +153,14 @@ impl ArrangementHistory {
         let Some(target) = from.pop() else {
             return false;
         };
-        if let Some(current) = self.current.take() {
-            to.push(current);
-        }
-        arrangement.restore(&target.arrangement);
-        if *windows.snapshot() != target.windows {
+        let current = self.current.take().expect("recorded before stepping");
+        // Redo may name the size still on display while an unanswered
+        // undo is in flight. Send it again to supersede that request.
+        if *windows.snapshot() != target.windows || current.same_as(&target) {
             windows.request_restore(target.windows.clone());
         }
+        to.push(current);
+        arrangement.restore(&target.arrangement);
         // The windows' revision moves on once they are put back, and
         // `record` takes the result as it is.
         self.current = Some(ArrangedState {
@@ -161,7 +178,7 @@ impl ArrangementHistory {
 pub(crate) fn apply_edit_requests(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
-    selection: Res<SelectionState>,
+    pointer: Res<ScenePointer>,
     task: Res<CatalogLoadTask>,
     mut history: ResMut<ArrangementHistory>,
     mut windows: ResMut<WindowArrangement>,
@@ -169,7 +186,7 @@ pub(crate) fn apply_edit_requests(
     mut folder_view: ResMut<FolderViewState>,
 ) {
     let key_request = || {
-        if pause_menu.paused || selection.pressing() {
+        if pause_menu.paused || pointer.holds() {
             None
         } else if input.just_pressed(Action::Redo) {
             Some(EditRequest::Redo)
@@ -223,9 +240,9 @@ mod tests {
         let mut arrangement = ManualArrangement::default();
         let mut windows = WindowArrangement::default();
         let mut history = ArrangementHistory::default();
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         arrangement.place(1, ManualPlacement::Loose(Vec3::X));
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         arrangement.place(1, ManualPlacement::Loose(Vec3::Y));
         // Not yet recorded: undo takes it as the newest step.
         assert!(history.undo(&mut arrangement, &mut windows));
@@ -243,7 +260,7 @@ mod tests {
             Some(&ManualPlacement::Loose(Vec3::X))
         );
         arrangement.place(2, ManualPlacement::Loose(Vec3::Z));
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         assert!(!history.can_redo());
         assert!(history.can_undo());
         assert!(
@@ -257,12 +274,12 @@ mod tests {
         let mut arrangement = ManualArrangement::default();
         let mut windows = WindowArrangement::default();
         let mut history = ArrangementHistory::default();
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         arrangement.place(1, ManualPlacement::Loose(Vec3::X));
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         assert!(history.can_undo());
         arrangement.start_view(Default::default(), 0);
-        history.record(&arrangement, &windows);
+        history.record(&arrangement, &mut windows);
         assert!(!history.can_undo());
         assert!(!history.undo(&mut arrangement, &mut windows));
     }

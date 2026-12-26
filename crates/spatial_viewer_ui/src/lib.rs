@@ -895,6 +895,12 @@ pub struct ViewSettings {
     pub remember_camera: bool,
     /// Whether Discover opens as an in-world 3D gallery or the 2D overlay.
     pub discover_ui_mode: DiscoverUiMode,
+    /// Logical layout size of the floating gallery, in UI pixels.
+    pub discover_size: UVec2,
+}
+
+impl ViewSettings {
+    pub const DEFAULT_DISCOVER_SIZE: UVec2 = UVec2::new(1600, 900);
 }
 
 impl Default for ViewSettings {
@@ -902,6 +908,7 @@ impl Default for ViewSettings {
         Self {
             remember_camera: true,
             discover_ui_mode: DiscoverUiMode::InWorld,
+            discover_size: Self::DEFAULT_DISCOVER_SIZE,
         }
     }
 }
@@ -3571,6 +3578,25 @@ pub fn update_pause_panels(
                 );
             }
             ViewerUiPanel::Discover => {
+                // In the world the surface itself sets both dimensions.
+                // Restore the modal limits when returning to the overlay.
+                let dimension = |limit| {
+                    if in_world_enabled {
+                        Val::Percent(100.)
+                    } else {
+                        Val::Px(limit)
+                    }
+                };
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    dimension(discovery_panel::MODAL_MAX_WIDTH),
+                );
+                set_field(
+                    &mut node,
+                    |node| &mut node.height,
+                    dimension(discovery_panel::MODAL_MAX_HEIGHT),
+                );
                 set_field(
                     &mut node,
                     |node| &mut node.display,

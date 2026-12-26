@@ -214,6 +214,7 @@ struct SettingsFile {
     remember_camera_position: bool,
     /// Whether Discover opens as the 3D in-world gallery or the 2D overlay.
     discover_ui_mode: SavedDiscoverUiMode,
+    discover_size: [u32; 2],
     master_volume: f32,
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
@@ -294,6 +295,7 @@ impl Default for SettingsFile {
             remember_playback_position: PlaybackSettings::default().remember_position,
             remember_camera_position: ViewSettings::default().remember_camera,
             discover_ui_mode: SavedDiscoverUiMode::of(ViewSettings::default().discover_ui_mode),
+            discover_size: ViewSettings::DEFAULT_DISCOVER_SIZE.to_array(),
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
@@ -355,6 +357,7 @@ struct AppSettings {
     remember_playback_position: bool,
     remember_camera_position: bool,
     discover_ui_mode: SavedDiscoverUiMode,
+    discover_size: [u32; 2],
     master_volume: f32,
     animations: SavedAnimations,
     download_destination: SavedDownloadDestination,
@@ -374,6 +377,7 @@ impl AppSettings {
             remember_playback_position: playback.remember_position,
             remember_camera_position: view.remember_camera,
             discover_ui_mode: SavedDiscoverUiMode::of(view.discover_ui_mode),
+            discover_size: view.discover_size.to_array(),
             master_volume: audio.volume(),
             animations: SavedAnimations::of(animations),
             download_destination: SavedDownloadDestination::of(&downloads.destination),
@@ -445,6 +449,9 @@ impl MediaSettings {
             view: ViewSettings {
                 remember_camera: saved.remember_camera_position,
                 discover_ui_mode: saved.discover_ui_mode.mode(),
+                discover_size: UVec2::from_array(
+                    crate::discover_world::GALLERY_LIMITS.clamp(saved.discover_size),
+                ),
             },
             downloads: DownloadSettings {
                 destination: saved.download_destination.destination(),
@@ -668,6 +675,7 @@ impl MediaSettings {
             remember_playback_position: app.remember_playback_position,
             remember_camera_position: app.remember_camera_position,
             discover_ui_mode: app.discover_ui_mode,
+            discover_size: app.discover_size,
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
@@ -1017,6 +1025,7 @@ mod tests {
             remember_playback_position: false,
             remember_camera_position: false,
             discover_ui_mode: SavedDiscoverUiMode::Overlay2d,
+            discover_size: [1900, 810],
             master_volume: 0.4,
             animations: SavedAnimations::of(&animations),
             download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
@@ -1045,6 +1054,7 @@ mod tests {
         assert_eq!(reloaded_check.splat_quality(), SplatQualityMode::Ultra);
         assert!(!decoded.remember_playback_position);
         assert!(!decoded.remember_camera_position);
+        assert_eq!(decoded.discover_size, [1900, 810]);
         assert_eq!(decoded.discover_ui_mode, SavedDiscoverUiMode::Overlay2d);
         assert_eq!(decoded.discover_ui_mode.mode(), DiscoverUiMode::Overlay2d);
         assert_eq!(decoded.master_volume, 0.4);
@@ -1057,6 +1067,7 @@ mod tests {
             serde_json::from_str(r#"{"videos": {"a.mp4": {"volume": 0.5}}}"#).expect("decodes");
         assert!(old.remember_playback_position);
         assert!(old.remember_camera_position);
+        assert_eq!(old.discover_size, [1600, 900]);
         assert_eq!(old.discover_ui_mode, SavedDiscoverUiMode::InWorld);
         assert_eq!(old.discover_ui_mode.mode(), DiscoverUiMode::InWorld);
         assert!(old.billboard_grow_on_hover);

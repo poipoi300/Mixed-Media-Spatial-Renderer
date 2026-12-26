@@ -28,12 +28,15 @@ use spatial_viewer_ui::{
     update_typing_focus, ContextMenuPlugin, ContextMenuSystems, WindowKeyboardFocus, WindowPicker,
 };
 
-use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable};
-use crate::scene_pointer::{
-    PointerSurface, Region, RegionShape, ScenePointer, ScenePointerSystems,
+use crate::manual_spacing::{handle_selection_and_drag, Placeable};
+use crate::scene_pointer::ScenePointerSystems;
+use crate::window_frame::{
+    FrameContent, FramePart, FramedSurfaceGeometry, WindowFrame, OUTLINE_DEPTH,
 };
 use crate::BILLBOARD_WORLD_SIZE;
-pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
+pub(crate) use arrangement::{
+    track_window_arrangement, WindowArrangement, WindowArrangementSnapshot,
+};
 pub(crate) use input::LivePassthrough;
 use menu::LiveWindowMenuCommand;
 
@@ -41,16 +44,6 @@ use menu::LiveWindowMenuCommand;
 /// their relative sizes from the desktop: a 1080-pixel-tall window stands
 /// two cubes tall.
 const WINDOW_PIXEL_WORLD_SIZE: f32 = BILLBOARD_WORLD_SIZE * 2.0 / 1080.0;
-const BAR_HEIGHT_PIXELS: f32 = 22.0;
-const BAR_GAP_PIXELS: f32 = 10.0;
-const BAR_MIN_WIDTH_PIXELS: f32 = 120.0;
-const BAR_MAX_WIDTH_PIXELS: f32 = 320.0;
-/// Share of the window's width the bar takes, between the bounds above.
-const BAR_WIDTH_SHARE: f32 = 0.3;
-const OUTLINE_PIXELS: f32 = 4.0;
-/// How far behind the content the outline and the screen's panel sit, so
-/// they never fight it for depth.
-const OUTLINE_DEPTH: f32 = 0.004;
 /// Frames a window keeps while it is in view but unfocused; a window with
 /// viewer keyboard focus or niri compositor focus keeps every frame.
 const IN_VIEW_FRAMES_PER_SECOND: u32 = 30;
@@ -93,6 +86,7 @@ impl Plugin for LiveWindowsPlugin {
                     placement::list_and_place_picked_windows,
                     arrangement::restore_window_arrangement,
                     show_live_window_frames,
+                    resize_live_windows,
                     input::route_live_window_right_clicks,
                     placement::follow_placeable_moves,
                     keyboard::follow_keyboard_focus,
@@ -101,7 +95,7 @@ impl Plugin for LiveWindowsPlugin {
                     style_live_window_chrome,
                     publish_keyboard_focus,
                     // Last, to see every change this frame made.
-                    arrangement::track_window_arrangement,
+                    track_window_arrangement.before(crate::folders::record_arrangement_history),
                 )
                     .chain()
                     // Reads the keyboard as actions, so after this frame's
@@ -141,29 +135,42 @@ pub(crate) struct LiveWindow {
     /// Size of the frames shown, in pixels; the content's world size
     /// follows it.
     frame_size: UVec2,
+    /// Last request, in case the client answers after button-up. A rounded
+    /// reply still anchors to the edge that initiated it.
+    pending: Option<PendingResize>,
     material: Handle<StandardMaterial>,
     content: Entity,
-    bar: Entity,
-    outline: Entity,
+}
+
+#[derive(Clone, Copy)]
+struct PendingResize {
+    // None once history accepts the displayed size. A paused capture can
+    // still deliver the requested frame much later.
+    waiting_since: Option<std::time::Duration>,
+    size: UVec2,
+    // Undo supplies the final pose itself. Only a drag needs anchoring.
+    edge: Option<IVec2>,
+}
+
+impl PendingResize {
+    fn pose(self, current: UVec2, pose: Transform) -> Transform {
+        self.edge.map_or(pose, |edge| {
+            window_geometry(current).resized_pose(&window_geometry(self.size), edge, pose)
+        })
+    }
 }
 
 /// The quad showing a window's frames.
 #[derive(Component)]
 struct LiveWindowContent;
 
-/// The bar under a window, which moves it and opens its menu.
-#[derive(Component)]
-struct LiveWindowBar;
-
-/// The frame drawn around the window that has the keyboard.
-#[derive(Component)]
-struct LiveWindowOutline;
-
 /// A screen: a flat panel holding windows side by side, in `members` order.
 #[derive(Component)]
 pub(crate) struct LiveScreen {
     members: Vec<Entity>,
     panel: Entity,
+    /// Hold this member in place during the next row layout.
+    resize_anchor: Option<(Entity, FramedSurfaceGeometry, IVec2)>,
 }
 
 /// The screen's backdrop, sized by its layout.
@@ -181,9 +188,6 @@ pub(crate) struct LiveWindowFrameBytes(pub(crate) usize);
 #[derive(Resource)]
 struct LiveWindowAssets {
     quad: Handle<Mesh>,
-    bar: Handle<StandardMaterial>,
-    bar_hovered: Handle<StandardMaterial>,
-    outline: Handle<StandardMaterial>,
     panel: Handle<StandardMaterial>,
 }
 
@@ -204,135 +208,13 @@ fn create_live_window_assets(
     #[allow(clippy::disallowed_methods)]
     let assets = LiveWindowAssets {
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
-        bar: materials.add(flat_material(Color::srgb(0.62, 0.66, 0.72))),
-        bar_hovered: materials.add(flat_material(Color::srgb(0.86, 0.89, 0.93))),
-        outline: materials.add(flat_material(Color::srgb(0.36, 0.72, 1.0))),
         panel: materials.add(flat_material(Color::srgb(0.045, 0.05, 0.062))),
     };
     commands.insert_resource(assets);
 }
 
-/// World sizes and offsets of an interactive world surface and its drag bar
-/// below it. The root entity's origin sits at the center of the drag bar.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FramedSurfaceGeometry {
-    pub(crate) content: Vec2,
-    pub(crate) bar: Vec2,
-    /// Height of the content's center above the bar's center.
-    pub(crate) bar_drop: f32,
-    /// Content and bar together, for laying surfaces out.
-    pub(crate) footprint: Vec2,
-}
-
-impl FramedSurfaceGeometry {
-    /// Builds framed surface geometry from a pixel size and world units per pixel.
-    pub(crate) fn from_pixel_size(pixel_size: UVec2, pixel_world_size: f32) -> Self {
-        let pixels = pixel_size.as_vec2();
-        let bar_width =
-            (pixels.x * BAR_WIDTH_SHARE).clamp(BAR_MIN_WIDTH_PIXELS, BAR_MAX_WIDTH_PIXELS);
-        let content = pixels * pixel_world_size;
-        let bar = Vec2::new(bar_width, BAR_HEIGHT_PIXELS) * pixel_world_size;
-        let bar_drop =
-            content.y * 0.5 + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS * 0.5) * pixel_world_size;
-        Self {
-            content,
-            bar,
-            bar_drop,
-            footprint: Vec2::new(
-                content.x,
-                content.y + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS) * pixel_world_size,
-            ),
-        }
-    }
-
-    /// Where the content's center is, from the bar's.
-    pub(crate) fn content_center(&self) -> Vec2 {
-        Vec2::new(0.0, self.bar_drop)
-    }
-
-    /// Where the pointer is the surface's: the bar moves it, and the content
-    /// is its own.
-    pub(crate) fn pointer_surface(&self) -> PointerSurface {
-        let quad = |center, size| RegionShape::Rect(Rect::from_center_size(center, size));
-        PointerSurface::default()
-            .with(Region::Handle, quad(Vec2::ZERO, self.bar))
-            .with(Region::Content, quad(self.content_center(), self.content))
-    }
-
-    /// The whole surface, as the selection takes it.
-    pub(crate) fn placeable(&self) -> Placeable {
-        let half_width = self.content.x.max(self.bar.x) * 0.5;
-        Placeable {
-            bounds: Rect::new(
-                -half_width,
-                -self.bar.y * 0.5,
-                half_width,
-                self.bar_drop + self.content.y * 0.5,
-            ),
-            facing: HeldFacing::Viewer,
-        }
-    }
-
-    /// Root pose (bar center) that puts the middle of the whole surface at
-    /// `middle`'s place, turned and scaled as it is.
-    pub(crate) fn pose_with_middle_at(&self, middle: Transform) -> Transform {
-        let offset = self.placeable().bounds.center().extend(0.0);
-        middle * Transform::from_translation(-offset)
-    }
-
-    pub(crate) fn content_pose(&self) -> Transform {
-        Transform::from_translation(self.content_center().extend(0.0))
-            .with_scale(self.content.extend(1.0))
-    }
-
-    pub(crate) fn bar_pose(&self) -> Transform {
-        Transform::from_scale(self.bar.extend(1.0))
-    }
-}
-
 fn window_geometry(frame_size: UVec2) -> FramedSurfaceGeometry {
     FramedSurfaceGeometry::from_pixel_size(frame_size, WINDOW_PIXEL_WORLD_SIZE)
-}
-
-type ChromeTransforms<'w, 's> = Query<
-    'w,
-    's,
-    &'static mut Transform,
-    Or<(
-        With<LiveWindowContent>,
-        With<LiveWindowBar>,
-        With<LiveWindowOutline>,
-    )>,
->;
-
-fn outline_pose(geometry: &FramedSurfaceGeometry) -> Transform {
-    let outline = geometry.content + Vec2::splat(2.0 * OUTLINE_PIXELS * WINDOW_PIXEL_WORLD_SIZE);
-    Transform::from_translation(geometry.content_center().extend(-OUTLINE_DEPTH))
-        .with_scale(outline.extend(1.0))
-}
-
-/// Sizes and places a window's parts for its frame size. Its bar stays
-/// where it is; the content grows or shrinks above it.
-fn apply_window_geometry(
-    entity: Entity,
-    window: &LiveWindow,
-    chrome: &mut ChromeTransforms,
-    items: &mut Query<(&mut Placeable, &mut PointerSurface), With<LiveWindow>>,
-) {
-    let geometry = window_geometry(window.frame_size);
-    for (part, pose) in [
-        (window.content, geometry.content_pose()),
-        (window.bar, geometry.bar_pose()),
-        (window.outline, outline_pose(&geometry)),
-    ] {
-        if let Ok(mut transform) = chrome.get_mut(part) {
-            *transform = pose;
-        }
-    }
-    if let Ok((mut placeable, mut surface)) = items.get_mut(entity) {
-        *placeable = geometry.placeable();
-        *surface = geometry.pointer_surface();
-    }
 }
 
 /// Spawns a window whose capture has started, at `transform`
@@ -354,34 +236,23 @@ fn spawn_live_window(
         .spawn((
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(material.clone()),
-            geometry.content_pose(),
+            FramePart::Content,
             LiveWindowContent,
         ))
         .id();
-    let bar = commands
-        .spawn((
-            Mesh3d(assets.quad.clone()),
-            MeshMaterial3d(assets.bar.clone()),
-            geometry.bar_pose(),
-            LiveWindowBar,
-        ))
-        .id();
-    let outline = commands
-        .spawn((
-            Mesh3d(assets.quad.clone()),
-            MeshMaterial3d(assets.outline.clone()),
-            outline_pose(&geometry),
-            Visibility::Hidden,
-            LiveWindowOutline,
-        ))
-        .id();
+    WindowFrame::attach(
+        commands,
+        root,
+        &assets.quad,
+        geometry,
+        started.capture.resize_limits(),
+        FrameContent::Client,
+    );
     commands
         .entity(root)
         .insert((
             transform,
             Visibility::default(),
-            geometry.placeable(),
-            geometry.pointer_surface(),
             Name::new(format!("live window {}", started.title)),
             LiveWindow {
                 id: started.id,
@@ -390,13 +261,12 @@ fn spawn_live_window(
                 capture: started.capture,
                 pacing: placement::STARTING_PACING,
                 frame_size: started.frame_size,
+                pending: None,
                 material,
                 content,
-                bar,
-                outline,
             },
         ))
-        .add_children(&[content, bar, outline]);
+        .add_child(content);
     root
 }
 
@@ -418,31 +288,103 @@ fn remove_window(
     commands.entity(window).despawn();
 }
 
+fn resize_live_windows(
+    clock: Res<Time<Real>>,
+    mut requests: MessageReader<crate::window_frame::FrameResize>,
+    mut windows: Query<(&mut LiveWindow, &mut WindowFrame)>,
+) {
+    for request in requests.read() {
+        let Ok((mut window, mut frame)) = windows.get_mut(request.root) else {
+            continue;
+        };
+        frame.resizing = request.dragging;
+        match window
+            .capture
+            .request_resize(request.size.to_array(), request.dragging)
+        {
+            Ok(size) => {
+                window.pending = Some(PendingResize {
+                    waiting_since: Some(clock.elapsed()),
+                    size: UVec2::from_array(size),
+                    edge: Some(request.edge),
+                })
+            }
+            Err(error) => {
+                frame.resizing = false;
+                frame.limits = None;
+                warn!("cannot resize {:?}: {error}", window.title);
+            }
+        }
+    }
+}
+
 /// Shows each window's newest frame and removes windows whose capture ended
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
 fn show_live_window_frames(
+    mut moves: MessageReader<crate::manual_spacing::PlaceableMoved>,
+    clock: Res<Time<Real>>,
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut windows: Query<(Entity, &mut LiveWindow)>,
-    mut chrome: ChromeTransforms,
-    mut items: Query<(&mut Placeable, &mut PointerSurface), With<LiveWindow>>,
+    mut windows: Query<(
+        Entity,
+        &mut LiveWindow,
+        &mut WindowFrame,
+        &mut Placeable,
+        &mut Transform,
+    )>,
     mut screens: Query<&mut LiveScreen>,
     mut keyboard: ResMut<keyboard::LiveWindowKeyboard>,
     mut arrangement: ResMut<WindowArrangement>,
 ) {
-    for (entity, mut window) in &mut windows {
+    for event in moves.read() {
+        if let crate::manual_spacing::PlaceableMoved::Lifted(entity) = *event {
+            if let Ok((_, mut window, ..)) = windows.get_mut(entity) {
+                window.pending = None;
+            }
+        }
+    }
+    for (entity, mut window, mut chrome, mut placeable, mut pose) in &mut windows {
         if let Some(end) = window.capture.ended() {
             info!("live window {:?} ended: {end:?}", window.title);
             remove_window(entity, &mut commands, &mut screens, &mut keyboard);
-            arrangement.adopt_this_frame();
+            arrangement.adopt_window(window.id);
             continue;
         }
-        let Some(frame) = window.capture.take_frame() else {
+        let limits = window.capture.resize_limits();
+        if limits != chrome.limits {
+            chrome.limits = limits;
+        }
+        let frame = window.capture.take_frame();
+        let size = frame
+            .as_ref()
+            .map_or(window.frame_size, |f| UVec2::new(f.width, f.height));
+        let changed = size != window.frame_size;
+        // A client may snap to cells or ignore a request completely. Settle
+        // on the last image even when the client has stopped painting.
+        let edge = window.pending.and_then(|pending| pending.edge);
+        if let Some(pending) = &mut window.pending {
+            let answered = frame.as_ref().is_some_and(|f| {
+                size == pending.size || f.configured_size == Some(pending.size.to_array())
+            });
+            if !chrome.resizing && answered {
+                window.pending = None;
+                arrangement.adopt_window(window.id);
+            } else if let Some(since) = pending.waiting_since {
+                if changed {
+                    pending.waiting_since = Some(clock.elapsed());
+                } else if !chrome.resizing
+                    && clock.elapsed() - since >= std::time::Duration::from_millis(500)
+                {
+                    pending.waiting_since = None;
+                    arrangement.adopt_window(window.id);
+                }
+            }
+        }
+        let Some(frame) = frame else {
             continue;
         };
-        let size = UVec2::new(frame.width, frame.height);
         // A fresh image per frame, as video frames do: the GPU copy of the
         // last one is dropped when this one is extracted.
         let image = images.add(Image::new(
@@ -460,9 +402,22 @@ fn show_live_window_frames(
             material.base_color = Color::WHITE;
             material.base_color_texture = Some(image);
         }
-        if size != window.frame_size {
+        if changed {
+            let next = window_geometry(size);
+            if let Some(edge) = edge {
+                *pose = chrome.geometry.resized_pose(&next, edge, *pose);
+                for mut screen in &mut screens {
+                    if screen.members.contains(&entity) {
+                        screen.resize_anchor = Some((entity, chrome.geometry, edge));
+                    }
+                }
+            }
+            if !chrome.resizing {
+                arrangement.adopt_window(window.id);
+            }
             window.frame_size = size;
-            apply_window_geometry(entity, &window, &mut chrome, &mut items);
+            chrome.geometry = next;
+            *placeable = chrome.geometry.placeable();
         }
     }
 }
@@ -501,33 +456,15 @@ fn pace_live_windows(
     frame_bytes.0 = bytes;
 }
 
-/// Lights the hovered bar and outlines the window with the keyboard.
+/// Mark the window with the keyboard for a focus outline.
 fn style_live_window_chrome(
-    assets: Res<LiveWindowAssets>,
-    pointer: Res<ScenePointer>,
     keyboard: Res<keyboard::LiveWindowKeyboard>,
-    windows: Query<(Entity, &LiveWindow)>,
-    mut bars: Query<&mut MeshMaterial3d<StandardMaterial>, With<LiveWindowBar>>,
-    mut outlines: Query<&mut Visibility, With<LiveWindowOutline>>,
+    mut windows: Query<(Entity, &mut WindowFrame), With<LiveWindow>>,
 ) {
-    for (entity, window) in &windows {
-        if let Ok(mut material) = bars.get_mut(window.bar) {
-            let hit = pointer.on(entity);
-            let handle = if hit.is_some_and(|hit| hit.region == Region::Handle) {
-                &assets.bar_hovered
-            } else {
-                &assets.bar
-            };
-            if material.0 != *handle {
-                material.0 = handle.clone();
-            }
-        }
-        if let Ok(mut visibility) = outlines.get_mut(window.outline) {
-            visibility.set_if_neq(if keyboard.focused == Some(entity) {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
+    for (entity, mut frame) in &mut windows {
+        let focused = keyboard.focused == Some(entity);
+        if frame.focused != focused {
+            frame.focused = focused;
         }
     }
 }
@@ -555,21 +492,32 @@ fn publish_keyboard_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene_pointer::Region;
+
+    #[test]
+    fn a_late_restore_reply_keeps_the_pose_supplied_by_undo() {
+        let before = UVec2::new(700, 540);
+        let after = UVec2::new(900, 620);
+        let pose = Transform::from_xyz(1.0, 2.0, 3.0);
+        let restore = PendingResize {
+            size: before,
+            waiting_since: Some(default()),
+            edge: None,
+        };
+        assert_eq!(restore.pose(after, pose), pose);
+        let drag = PendingResize {
+            size: before,
+            waiting_since: Some(default()),
+            edge: Some(IVec2::X),
+        };
+        assert_ne!(drag.pose(after, pose), pose);
+    }
 
     #[test]
     fn the_bar_hangs_below_the_content_and_stays_within_its_bounds() {
         let geometry = window_geometry(UVec2::new(1920, 1080));
         assert!((geometry.content.y - BILLBOARD_WORLD_SIZE * 2.0).abs() < 1e-4);
         assert!(geometry.bar_drop > geometry.content.y * 0.5 + geometry.bar.y * 0.5);
-        assert!(
-            (geometry.bar.x - BAR_MAX_WIDTH_PIXELS * WINDOW_PIXEL_WORLD_SIZE).abs() < 1e-5,
-            "a wide window's bar stops at its maximum"
-        );
-        let narrow = window_geometry(UVec2::new(200, 300));
-        assert!(
-            (narrow.bar.x - BAR_MIN_WIDTH_PIXELS * WINDOW_PIXEL_WORLD_SIZE).abs() < 1e-5,
-            "a narrow window's bar keeps its minimum"
-        );
         assert!(geometry.footprint.y > geometry.content.y);
     }
 

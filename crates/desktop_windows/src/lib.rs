@@ -28,7 +28,9 @@ mod pacing;
 mod passthrough;
 mod platform;
 
-pub use capture::{CaptureEnd, CaptureIndicator, CaptureOptions, CapturedFrame, WindowCapture};
+pub use capture::{
+    CaptureEnd, CaptureIndicator, CaptureOptions, CapturedFrame, ResizeLimits, WindowCapture,
+};
 pub use pacing::FramePacing;
 pub use passthrough::{
     Foreground, FrameProjection, Passthrough, PassthroughAim, PassthroughEvent, PointerButton,

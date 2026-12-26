@@ -4035,8 +4035,8 @@ fn a_large_page_swap_keeps_what_the_user_has_going() {
             .run_system_cached(
                 |mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
                  task: Res<CatalogLoadTask>,
-                 windows: Res<crate::live_windows::WindowArrangement>| {
-                    history.record(&task.arrangement(), &windows);
+                 mut windows: ResMut<crate::live_windows::WindowArrangement>| {
+                    history.record(&task.arrangement(), &mut windows);
                 },
             )
             .unwrap();

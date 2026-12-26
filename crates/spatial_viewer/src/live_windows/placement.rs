@@ -20,9 +20,10 @@ use super::{
     LiveWindow, LiveWindowAssets, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
     WINDOW_PIXEL_WORLD_SIZE,
 };
-use crate::manual_spacing::{PlaceableMoved, SelectionState};
+use crate::manual_spacing::{Placeable, PlaceableMoved, SelectionState};
 use crate::scene_pointer::ScenePointer;
 use crate::video_controls::ray_rect_hit;
+use crate::window_frame::WindowFrame;
 use crate::FlyCamera;
 
 /// The screen's panel is a unit square scaled to size.
@@ -440,6 +441,14 @@ pub(super) fn spawn_screen(
     members: Vec<Entity>,
 ) -> Entity {
     let screen = commands.spawn_empty().id();
+    WindowFrame::attach(
+        commands,
+        screen,
+        &assets.quad,
+        FramedSurfaceGeometry::centered(EMPTY_SCREEN_PIXELS * WINDOW_PIXEL_WORLD_SIZE),
+        None,
+        crate::window_frame::FrameContent::Backdrop,
+    );
     let panel = commands
         .spawn((
             Mesh3d(assets.quad.clone()),
@@ -454,7 +463,11 @@ pub(super) fn spawn_screen(
             pose,
             Visibility::default(),
             Name::new("live window screen"),
-            LiveScreen { members, panel },
+            LiveScreen {
+                members,
+                panel,
+                resize_anchor: None,
+            },
         ))
         .add_child(panel);
     screen
@@ -565,6 +578,15 @@ pub(super) struct ScreenLayout {
     pub(super) panel_size: Vec2,
 }
 
+impl ScreenLayout {
+    /// Keep the dragged window's key where the edge calculation placed it.
+    /// Recenter the backdrop around the new row, moving its neighbours.
+    fn anchor(&self, screen: &mut Transform, index: usize, origin: Vec3) {
+        let offset = self.origins[index].extend(0.0);
+        screen.translation = screen.transform_point(origin - offset);
+    }
+}
+
 pub(super) fn screen_layout(windows: &[FramedSurfaceGeometry]) -> ScreenLayout {
     let gap = SCREEN_GAP_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
     let margin = SCREEN_MARGIN_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
@@ -616,16 +638,26 @@ type ScreenPanelTransforms<'w, 's> = Query<
 pub(super) fn layout_live_screens(
     mut commands: Commands,
     selection: Res<SelectionState>,
-    screens: Query<(Entity, &LiveScreen, &Transform), Without<LiveWindow>>,
+    mut screens: Query<
+        (
+            Entity,
+            &mut LiveScreen,
+            &mut Transform,
+            &mut WindowFrame,
+            &mut Placeable,
+        ),
+        Without<LiveWindow>,
+    >,
     mut windows: Query<(&LiveWindow, &mut Transform), Without<LiveScreen>>,
     mut panels: ScreenPanelTransforms,
 ) {
-    for (screen_entity, screen, screen_transform) in &screens {
+    for (screen_entity, mut screen, mut screen_transform, mut frame, mut placeable) in &mut screens
+    {
         if screen.members.is_empty() && !selection.pressing() {
             commands.entity(screen_entity).despawn();
             continue;
         }
-        let (members, geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
+        let (members, mut geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
             .members
             .iter()
             .filter_map(|member| {
@@ -634,6 +666,20 @@ pub(super) fn layout_live_screens(
             })
             .unzip();
         let layout = screen_layout(&geometries);
+        if let Some((member, previous, edge)) = screen.resize_anchor.take() {
+            if let Some(index) = members.iter().position(|id| *id == member) {
+                // The screen may itself have moved since the previous layout.
+                // Compute both keys in its own plane before applying that move.
+                let next = std::mem::replace(&mut geometries[index], previous);
+                let old_key = screen_layout(&geometries).origins[index];
+                let origin = previous.resized_pose(
+                    &next,
+                    edge,
+                    Transform::from_translation(old_key.extend(0.0)),
+                );
+                layout.anchor(&mut screen_transform, index, origin.translation);
+            }
+        }
         for (member, origin) in members.into_iter().zip(&layout.origins) {
             if let Ok((_, mut transform)) = windows.get_mut(member) {
                 let placed = Transform {
@@ -643,6 +689,10 @@ pub(super) fn layout_live_screens(
                 };
                 transform.set_if_neq(placed);
             }
+        }
+        if frame.geometry.content != layout.panel_size {
+            frame.geometry = FramedSurfaceGeometry::centered(layout.panel_size);
+            *placeable = frame.geometry.placeable();
         }
         if let Ok(mut panel) = panels.get_mut(screen.panel) {
             let sized = Transform::from_xyz(0.0, 0.0, -PANEL_DEPTH)
@@ -678,6 +728,31 @@ mod tests {
         let row_right = second.x + short.footprint.x * 0.5;
         assert!((row_left + row_right).abs() < 1e-5);
         assert!(layout.panel_size.x > row_right - row_left);
+    }
+
+    #[test]
+    fn resizing_a_docked_window_keeps_the_far_edge_and_moves_its_neighbour() {
+        let old = window_geometry(UVec2::new(600, 400));
+        let new = window_geometry(UVec2::new(900, 400));
+        let mut screen = Transform::from_xyz(1., 2., 3.).with_rotation(Quat::from_rotation_y(0.72));
+        let before = screen_layout(&[old, old]);
+        let after = screen_layout(&[new, old]);
+        let first = Transform::from_translation(before.origins[0].extend(0.));
+        let next = old.resized_pose(&new, IVec2::X, first);
+        // A screen drag in the same frame as a late reply must survive.
+        screen.translation += Vec3::new(4., -3., 2.);
+        let neighbour = screen.transform_point(before.origins[1].extend(0.));
+        let fixed = (screen * first).transform_point(Vec3::NEG_X * old.content.x * 0.5);
+        after.anchor(&mut screen, 0, next.translation);
+
+        let left =
+            screen.transform_point(after.origins[0].extend(0.) - Vec3::X * new.content.x * 0.5);
+        assert!(fixed.distance(left) < 1e-5);
+        let moved = screen.transform_point(after.origins[1].extend(0.)) - neighbour;
+        assert!(moved.abs_diff_eq(
+            screen.rotation * Vec3::X * (new.content.x - old.content.x),
+            1e-5
+        ));
     }
 
     #[test]

@@ -331,6 +331,63 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .is_some_and(|entered| entered == &child_popup.surface)
             .then_some(())
     });
+    // Keep nested popups mapped while the parent delays and then rounds its reply.
+    win.toplevel.set_min_size(220, 120);
+    win.toplevel.set_max_size(600, 400);
+    win.surface.commit();
+    wait_for(&mut client, |_| {
+        capture
+            .resize_limits()
+            .filter(|l| l.min == [220, 120] && l.max == [600, 400])
+    });
+    assert_eq!(capture.request_resize([999, 10], true).unwrap(), [600, 120]);
+    wait_for(&mut client, |state| {
+        (state.size == Some((600, 120, true))).then_some(())
+    });
+    let before = listed_embedded("Embedded Parity Fixture").unwrap();
+    assert_eq!((before.width, before.height), (400, 200));
+    capture.request_resize([503, 241], false).unwrap();
+    wait_for(&mut client, |state| {
+        (state.size == Some((503, 241, false))).then_some(())
+    });
+    client.draw_split(&win, 496, 240, TOP_RED, BOTTOM_BLUE);
+    let rounded = wait_for(&mut client, |_| {
+        capture
+            .take_frame()
+            .filter(|f| (f.width, f.height) == (496, 240))
+    });
+    assert_eq!(rounded.configured_size, Some([503, 241]));
+    assert_pixel(&rounded, 100, 70, GREEN);
+    assert_pixel(&rounded, 495, 239, BOTTOM_BLUE);
+    client.draw_split(&win, 530, 275, TOP_RED, BOTTOM_BLUE);
+    wait_for(&mut client, |_| {
+        capture
+            .take_frame()
+            .filter(|f| (f.width, f.height) == (530, 275))
+    });
+    client.state.size = None;
+    capture.request_resize([503, 241], false).unwrap();
+    wait_for(&mut client, |state| {
+        (state.size == Some((503, 241, false))).then_some(())
+    });
+    capture.request_resize([496, 240], true).unwrap();
+    wait_for(&mut client, |state| {
+        (state.size == Some((496, 240, true))).then_some(())
+    });
+    win.toplevel.set_min_size(496, 240);
+    win.toplevel.set_max_size(496, 240);
+    win.surface.commit();
+    wait_for(&mut client, |_| {
+        capture.resize_limits().is_none().then_some(())
+    });
+    assert!(capture.request_resize([500, 300], true).is_err());
+    assert_eq!(
+        capture.request_resize([500, 300], false).unwrap(),
+        [496, 240]
+    );
+    wait_for(&mut client, |state| {
+        (state.size == Some((496, 240, false))).then_some(())
+    });
     client.close_popup(child_popup);
     client.close_popup(popup);
 
@@ -413,6 +470,7 @@ struct EmbeddedClient {
 #[derive(Default)]
 struct ClientState {
     configured: bool,
+    size: Option<(i32, i32, bool)>,
     pointer_pos: Option<(f64, f64)>,
     last_entered_surface: Option<wl_surface::WlSurface>,
     buttons: Vec<(u32, bool)>,
@@ -620,7 +678,28 @@ delegate_noop!(ClientState: ignore wl_surface::WlSurface);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ClientState: ignore wl_buffer::WlBuffer);
-delegate_noop!(ClientState: ignore xdg_toplevel::XdgToplevel);
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let resizing = states
+                .chunks_exact(4)
+                .any(|s| s == (xdg_toplevel::State::Resizing as u32).to_ne_bytes());
+            state.size = Some((width, height, resizing));
+        }
+    }
+}
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore wl_seat::WlSeat);

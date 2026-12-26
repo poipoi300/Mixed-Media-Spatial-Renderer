@@ -128,7 +128,7 @@ const RULES: &[Rule] = &[
         allowed: &[
             ("spatial_viewer/src/axis_gizmo.rs", 1),
             ("spatial_viewer/src/folders.rs", 2),
-            ("spatial_viewer/src/live_windows/mod.rs", 5),
+            ("spatial_viewer/src/live_windows/mod.rs", 2),
             ("spatial_viewer/src/main.rs", 1),
             ("spatial_viewer/src/manual_spacing.rs", 4),
             ("spatial_viewer/src/point_cloud.rs", 7),

@@ -46,6 +46,31 @@ pub struct CapturedFrame {
     /// Counts frames delivered by this capture, from 0. A gap means frames
     /// were replaced before they were taken.
     pub sequence: u64,
+    /// Final xdg configure that the client committed with this frame. Its
+    /// actual dimensions may differ when the client snaps to a grid.
+    pub configured_size: Option<[u32; 2]>,
+}
+
+/// Inclusive bounds in visible frame pixels. Equal endpoints lock one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeLimits {
+    pub min: [u32; 2],
+    pub max: [u32; 2],
+}
+
+impl Default for ResizeLimits {
+    fn default() -> Self {
+        Self {
+            min: [1; 2],
+            max: [8192; 2],
+        }
+    }
+}
+
+impl ResizeLimits {
+    pub fn clamp(self, size: [u32; 2]) -> [u32; 2] {
+        std::array::from_fn(|i| size[i].clamp(self.min[i], self.max[i]))
+    }
 }
 
 /// A running capture of one window. Frames arrive on a thread owned by the
@@ -57,11 +82,54 @@ pub struct WindowCapture {
     session: platform::CaptureSession,
 }
 
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+impl WindowCapture {
+    /// A resize-capable capture whose frames are delivered by the test.
+    pub fn for_tests() -> Self {
+        Self {
+            mailbox: Arc::new(FrameMailbox::new(FramePacing::Native)),
+            session: platform::CaptureSession::for_tests(),
+        }
+    }
+
+    pub fn close_for_tests(&self) {
+        self.mailbox.end(CaptureEnd::WindowClosed);
+    }
+
+    pub fn deliver_for_tests(&self, width: u32, height: u32) {
+        self.mailbox
+            .deliver(width, height, vec![0; width as usize * height as usize * 4]);
+    }
+}
+
 impl WindowCapture {
     pub fn start(window: WindowId, options: &CaptureOptions) -> Result<Self, Error> {
         let mailbox = Arc::new(FrameMailbox::new(options.pacing));
         let session = platform::CaptureSession::start(window.0, options, Arc::clone(&mailbox))?;
         Ok(Self { mailbox, session })
+    }
+
+    /// Current client constraints, absent for fixed-size or view-only windows.
+    pub fn resize_limits(&self) -> Option<ResizeLimits> {
+        self.session
+            .resize_limits()
+            .filter(|limits| limits.min != limits.max)
+    }
+
+    /// Ask the application to relayout. Send a final request with `dragging`
+    /// false on release. Returns the clamped request. Only a delivered
+    /// frame establishes the size the application actually drew.
+    pub fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<[u32; 2], Error> {
+        // A client can become fixed during a drag. It must still get the
+        // final configure that takes it out of the resizing state.
+        let limits = self
+            .session
+            .resize_limits()
+            .filter(|limits| !dragging || limits.min != limits.max)
+            .ok_or(Error::UnsupportedFeature("resizing this window"))?;
+        let requested = limits.clamp(size);
+        self.session.request_resize(requested, dragging)?;
+        Ok(requested)
     }
 
     /// Changes how many frames are kept, e.g. full rate while the user works
@@ -142,6 +210,16 @@ impl FrameMailbox {
     }
 
     pub(crate) fn deliver(&self, width: u32, height: u32, pixels: Vec<u8>) {
+        self.deliver_configured(width, height, pixels, None);
+    }
+
+    pub(crate) fn deliver_configured(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        configured_size: Option<[u32; 2]>,
+    ) {
         let mut state = self.lock();
         let sequence = state.next_sequence;
         state.next_sequence += 1;
@@ -150,6 +228,7 @@ impl FrameMailbox {
             height,
             pixels,
             sequence,
+            configured_size,
         });
     }
 

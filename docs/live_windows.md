@@ -63,7 +63,8 @@ Pointer and keyboard interaction work the same way on Windows and Wayland
   selects it (Shift adds, a click on a selected one deselects), a drag
   moves the selection, the wheel pushes and pulls it while dragging, the
   gizmo moves it along an axis, and box select, select all, fit and delete
-  take it like any other item. A selected window has a yellow rim. A
+  take it like any other item. The grip and the selected rim follow the
+  theme, just as they do on the 3D Discover panel. A
   right-click on the bar opens its menu: fit 1:1, pin here or dock to the
   screen, delete. Deleting takes the window out of the world; the
   application keeps running.
@@ -95,7 +96,7 @@ Every window has an **anchor**:
 
 - **Docked**: in a slot on a screen, a flat panel that lays out its windows
   in a row. The first window docked creates the screen in front of the
-  camera.
+  camera. Drag its key to move the entire row.
 - **Pinned**: free at a spot in the world.
 - *Later*: following the view, as a heads-up panel.
 
@@ -103,23 +104,40 @@ Moving a docked window takes it off the screen and pins it where it ends
 up; dropping a dragged window on the screen docks it, in the slot under
 the pointer.
 
-Undo and redo cover windows along with everything else arranged by hand:
-adding, moving, docking and deleting a window are steps. Undoing a delete
-brings the window back if it is still open; if it has closed, a notice says
-so. A window closing on its own is not a step.
+Undo and redo cover adding, moving, resizing, docking and deleting
+windows. Undoing a delete brings the window back if it is still open.
+If it has closed, a notice says so. A window closing on its own adds no
+step to the history.
 
-In code, any entity with the `Placeable` component is such an item (the
-selection moves it by its transform); a window's root entity sits at the
-center of its bar and carries it, with the content hanging above. Its
-`PointerSurface` says where the pointer is on it: the bar is its handle, by
-which it is grabbed, and the content is the application's. The
-`scene_pointer` module decides once per frame who has the pointer, for
-windows as for everything else in the world.
+In code, the selection moves a `Placeable` by its transform. A
+`WindowFrame` supplies that component, the key and the outline. Windows
+and Discover pivot at the key. Screens and popped-out cards pivot at the
+centre of their content.
 
 The screen is the first **place**: a persistent region of the room with its
 own transform. The catalog is meant to become another place later (and can
 then be scaled down into, say, a box beside the bed), so windows and places
 never depend on the catalog's layout, and a catalog reload never moves them.
+
+## Resizing
+
+The shared frame measures movement in the original plane and holds the
+opposite edge or corner still. Discover uses the new logical dimensions
+for its layout and remembers them in viewer settings. A docked window
+keeps its slot and its neighbours move to make room.
+
+A live window keeps displaying its last frame at its original pixel
+density until the application draws again. The built-in session sends
+xdg toplevel configures within the application's size limits. It sends at
+most one update per 34 ms while dragging and a final configure on release.
+The dimensions the client actually draws determine the new geometry, even
+if a terminal rounds to whole character cells. Undo keeps the size and
+placement together for the life of the arrangement.
+
+Windows uses the captured window's visible bounds to calculate the outer
+size for `SetWindowPos`. On niri, only floating windows can be resized
+independently. The capture worker converts pixel sizes to logical output
+units. Portable Wayland capture has no resize operation.
 
 ## Frame rate
 
@@ -264,5 +282,5 @@ Limits on Wayland:
 - Remembering windows across restarts. Window ids do not survive a
   restart, so slots will be keyed by executable and title and reattach when
   the application is running again.
-- Several screens, and moving or resizing the screen itself.
+- Several screens and resizing the screen independently of its windows.
 - macOS and X11 backends.

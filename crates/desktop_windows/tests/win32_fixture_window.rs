@@ -510,6 +510,19 @@ fn captured_frames_show_the_window_at_its_frame_bounds() {
         "expected red background, got {:?}",
         (red, green, blue)
     );
+
+    let size = [frame.width + 60, frame.height + 40];
+    capture
+        .request_resize(size, false)
+        .expect("resizable fixture");
+    assert!(wait_until(|| capture
+        .take_frame()
+        .is_some_and(|f| [f.width, f.height] == size)));
+    let bounds = fixture.frame_bounds();
+    assert_eq!(
+        [bounds.right - bounds.left, bounds.bottom - bounds.top],
+        size.map(|v| v as i32)
+    );
 }
 
 #[test]
