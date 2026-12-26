@@ -12,10 +12,7 @@ use bevy::{
 use spatial_morph::Target;
 use spatial_viewer_sandbox::MorphTarget;
 
-use super::{
-    thumbnails::{content_of, Face},
-    video::Clip,
-};
+use super::{thumbnails::Face, video::Clip};
 use crate::{
     broken_files::is_not_found,
     components::VIDEOS_NEED_FFMPEG,
@@ -118,16 +115,15 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
         let path = std::fs::canonicalize(file)?;
         anyhow::ensure!(path.is_file(), "Choose a local video file.");
         let (info, pixel_aspect, start) = probe_video_target(&path)?;
-        let mut still = single_video_preview(&path, VIDEO_STILL_SIDE)?;
+        let still = single_video_preview(&path, VIDEO_STILL_SIDE)?;
         let video = info.video.as_ref().expect("probed video track");
         let size = UVec2::new(video.width, video.height);
-        let (crop, displayed) = atlas_content_geometry(&still, Some(size));
+        let (_, displayed) = atlas_content_geometry(&still, Some(size));
         let pixel_aspect = if displayed == size {
             pixel_aspect
         } else {
             pixel_aspect.recip()
         };
-        still.content = crop;
         Ok((
             Clip {
                 path,
@@ -138,7 +134,7 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
                 info: Arc::new(info),
                 passthrough: super::video::passthrough_args(),
             },
-            content_of(&still),
+            (still.rgba, still.content.size()),
         ))
     };
     let (clip, (pixels, size)) = read().map_err(|error| {

@@ -141,6 +141,7 @@ mod target_viewport;
 mod trajectories;
 mod ui_gallery;
 mod video_controls;
+mod video_frame;
 mod video_stream;
 mod video_strip;
 mod video_strip_layout;

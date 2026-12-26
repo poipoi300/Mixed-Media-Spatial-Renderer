@@ -1245,11 +1245,12 @@ pub(crate) fn apply_video_playback_frame(
             continue;
         };
         let at_target = video_playback.shows_frame_at(image_id, clock.time_seconds);
+        let size = frame.content.size();
         let assets = &mut billboard.surface_assets;
         let drawn_texture = frame_texture.and_then(|frame_texture| {
             let texture = assets.texture_handle.as_ref()?;
             frame_texture
-                .is(texture, frame.side)
+                .is(texture, size)
                 .then_some((texture, frame_texture))
         });
         let (texture, refresh_geometry) = match drawn_texture {
@@ -1268,18 +1269,19 @@ pub(crate) fn apply_video_playback_frame(
                 };
                 let (frame_texture, texture) = VideoFrameTexture::reserve(
                     &images,
-                    frame.side,
+                    size,
                     at_target.then_some(clock.seek_generation),
                 );
                 material.base_color_texture = Some(texture.clone());
                 assets.texture_handle = Some(texture.clone());
-                // Playback frames already include their letterbox padding.
-                // A cropped poster's child transform would shrink them twice.
                 if let Some(surface) = assets.entity {
-                    commands.entity(surface).insert(Transform::IDENTITY);
+                    let scale = size.as_vec2() / size.max_element() as f32;
+                    commands
+                        .entity(surface)
+                        .insert(Transform::from_scale(scale.extend(1.0)));
                 }
                 commands.entity(entity).insert(frame_texture);
-                let frame_bytes = frame.side as usize * frame.side as usize * 4;
+                let frame_bytes = frame.rgba.len();
                 if let Some(loading) = loading.as_deref_mut() {
                     loading.update_resident_video_texture(
                         image_id,
@@ -1292,18 +1294,7 @@ pub(crate) fn apply_video_playback_frame(
                 (texture, true)
             }
         };
-        let video = probe.info().and_then(|info| info.video.as_ref());
-        let probed_size = video.map(|video| UVec2::new(video.width, video.height));
-        // Transparency of the video's own cannot be told from padding, so the
-        // bounds of a stream with an alpha channel only follow a seek. They
-        // would chase whatever moves in it otherwise.
-        let picture_size = if video.is_some_and(|video| video.opaque) {
-            frame.opaque_stream_picture_size(probed_size)
-        } else if refresh_geometry {
-            frame.video_picture_size(probed_size)
-        } else {
-            None
-        };
+        let picture_size = refresh_geometry.then_some(frame.video_size.unwrap_or(size));
         if let Some(size) = picture_size {
             if dragged == Some(image_id) {
                 *held_size = Some((image_id, size));
@@ -1471,14 +1462,19 @@ mod tests {
     fn picture_in_frame(world: &World, billboard: Entity) -> (URect, u32) {
         let billboard = world.get::<MediaBillboard>(billboard).unwrap();
         let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
-        let (pixels, side) = world
+        let (pixels, size) = world
             .resource::<VideoFrameUploads>()
             .queued_pixels(texture)
             .unwrap();
-        let picture = crate::media_decode::DecodedImage::video_letterboxed(side, pixels.to_vec())
-            .atlas_content
-            .expect("a fixture frame has visible pixels");
-        (picture, side)
+        assert_eq!(pixels.len(), (size.x * size.y * 4) as usize);
+        let surface = world
+            .get::<Transform>(billboard.surface_assets.entity.unwrap())
+            .unwrap();
+        assert_eq!(
+            surface.scale.truncate(),
+            size.as_vec2() / size.max_element() as f32
+        );
+        (URect::from_corners(UVec2::ZERO, size), size.max_element())
     }
 
     /// Checks the picking bounds and the control strip against the pixels of
@@ -1523,8 +1519,8 @@ mod tests {
             ("sei-90", true, (180, 320), None),
             ("sei-270", true, (180, 320), None),
             ("two-tracks", true, (180, 320), None),
-            ("two-tracks", false, (72, 128), None),
-            ("seek", true, (640, 360), Some((96, 128))),
+            ("two-tracks", false, (180, 320), None),
+            ("seek", true, (640, 360), Some((480, 640))),
         ] {
             let path = fixtures.join(format!("video-{name}.mp4"));
             let duration = if after_seek.is_some() { 4.0 } else { 1.0 };
@@ -1551,8 +1547,6 @@ mod tests {
                 );
                 let world = app.world();
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
-                let surface = shown.surface_assets.entity.unwrap();
-                assert_eq!(world.get::<Transform>(surface), Some(&Transform::IDENTITY));
                 assert_eq!(shown.source_size, Some(UVec2::new(width, height)), "{name}");
                 assert_bounds_fit_the_frame(world, billboard, name);
             }
@@ -1645,7 +1639,7 @@ mod tests {
             app.update();
         };
         let landscape = Some(UVec2::new(640, 360));
-        let portrait = Some(UVec2::new(96, 128));
+        let portrait = Some(UVec2::new(480, 640));
 
         play_to(&mut app, 1.0, |_, _| {});
         assert_eq!(source_size(&app), landscape);
@@ -1723,7 +1717,16 @@ mod tests {
             if world.get::<VideoFrameTexture>(billboard).is_some() {
                 let shown = world.get::<MediaBillboard>(billboard).unwrap();
                 assert_eq!(shown.source_size, Some(UVec2::new(128, 72)), "{seconds} s");
-                let shape = picture_in_frame(world, billboard).0.size();
+                let size = picture_in_frame(world, billboard).0.size();
+                let (pixels, _) = world
+                    .resource::<VideoFrameUploads>()
+                    .queued_pixels(shown.surface_assets.texture_handle.as_ref().unwrap())
+                    .unwrap();
+                let rows = pixels
+                    .chunks_exact(size.x as usize * 4)
+                    .filter(|row| row[3] != 0)
+                    .count();
+                let shape = UVec2::new(size.x, rows as u32);
                 if shapes.last() != Some(&shape) {
                     shapes.push(shape);
                 }

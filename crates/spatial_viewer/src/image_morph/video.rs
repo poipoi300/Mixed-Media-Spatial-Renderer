@@ -3,7 +3,6 @@
 
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::Command,
     sync::Arc,
@@ -16,14 +15,12 @@ use spatial_morph::{Framing, Target, VideoFit, View};
 
 use super::{
     run::{Item, Viewpoint},
-    thumbnails::{content_of, Thumbnails},
+    thumbnails::Thumbnails,
 };
 use crate::{
     audio_stream::{AudioClock, AudioClockSample, AudioPlaybackState},
-    ffmpeg_pipe::{spawn_ffmpeg_stream_with_stderr, FfmpegStream, StreamEnd, StreamItem},
-    media_decode::{
-        atlas_content_geometry, letterbox_filter, DecodedImage, MediaLocation, VideoStart,
-    },
+    ffmpeg_pipe::{FfmpegStream, StreamEnd, StreamItem},
+    media_decode::{MediaLocation, VideoStart},
     media_probe::{MediaInfo, MediaProbe},
     media_settings::VideoFileSettings,
     video_controls::{sound_choice, VideoControlsState},
@@ -50,37 +47,6 @@ struct Frame {
 }
 
 type Frames = FfmpegStream<Frame>;
-
-/// The framecrc muxer writes one timing record for each raw frame. Consume
-/// the two pipes independently so neither fills while the other is read.
-fn timestamps(reader: impl Read, sender: Sender<f64>) -> String {
-    let mut time_base = None;
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.by_ref().take(4096).read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            _ => {}
-        }
-        if let Some(scale) = line.strip_prefix("#tb 0: ") {
-            time_base = scale
-                .trim()
-                .split_once('/')
-                .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?));
-        } else if let Some(base) = time_base {
-            if let Some(pts) = line
-                .strip_prefix("0,")
-                .and_then(|line| line.split(',').nth(1)?.trim().parse::<f64>().ok())
-            {
-                if sender.send(pts * base).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    String::new()
-}
 
 /// Probe once while choosing a target, off the viewer thread. Old FFmpeg
 /// lacks fps_mode and recent releases have removed vsync.
@@ -155,50 +121,31 @@ impl Clip {
             "-filter_threads".into(),
             "1".into(),
             "-vf".into(),
-            letterbox_filter(SIDE).into(),
+            format!("settb=1/1000000,{}", crate::video_frame::FRAME_FILTER).into(),
             self.passthrough[0].into(),
             self.passthrough[1].into(),
-            "-enc_time_base".into(),
-            "1:1000000".into(),
-            "-c:v".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            "rgba".into(),
-            "-f".into(),
-            "tee".into(),
-            "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1".into(),
         ]);
+        args.extend(crate::video_frame::OUTPUT.map(std::ffi::OsString::from));
         let size = self.size;
         let pixel_aspect = self.pixel_aspect;
-        let (times, timestamps_rx) = bounded(LOOKAHEAD + 1);
-        let frames = spawn_ffmpeg_stream_with_stderr(
-            "morph-video".into(),
-            args,
-            (SIDE * SIDE * 4) as usize,
-            1,
-            move |rgba| {
-                let seconds = timestamps_rx.recv_timeout(Duration::from_secs(1)).ok()? - origin;
-                let mut image = DecodedImage::video_letterboxed(SIDE, rgba);
-                let (crop, displayed) = atlas_content_geometry(&image, Some(size));
-                image.content = crop;
-                let (pixels, dimensions) = content_of(&image);
-                let aspect = if displayed == size {
-                    pixel_aspect
-                } else {
+        let frames =
+            crate::video_frame::spawn("morph-video".into(), args, SIDE, 1, move |image, pts| {
+                let dimensions = image.content.size();
+                let aspect = if image.video_size == Some(size.yx()) && size.x != size.y {
                     pixel_aspect.recip()
+                } else {
+                    pixel_aspect
                 };
                 let target =
-                    Target::from_rgba(&pixels, dimensions.x as usize, dimensions.y as usize)
-                        .expect("fixed-size FFmpeg frame")
+                    Target::from_rgba(&image.rgba, dimensions.x as usize, dimensions.y as usize)
+                        .expect("complete FFmpeg frame")
                         .with_pixel_aspect(aspect);
-                Some(Frame {
+                Frame {
                     target: Arc::new(target),
-                    seconds,
-                })
-            },
-            move |stderr| timestamps(stderr, times),
-        )
-        .map_err(|_| FAILED)?;
+                    seconds: pts as f64 / 1_000_000.0 - origin,
+                }
+            })
+            .map_err(|_| FAILED)?;
         Ok(frames)
     }
 }
@@ -1036,13 +983,6 @@ mod tests {
         run.go_home();
         assert!(run.video.is_none());
         assert!(send.send(StreamItem::End(StreamEnd::Finished)).is_err());
-    }
-
-    #[test]
-    fn timestamp_pipe_uses_presentation_time_and_the_stream_time_base() {
-        let (send, times) = bounded(3);
-        timestamps(&b"#tb 0: 1/10240\n0, 10, 0, 0, 123, 0x000\n0, 11, 1024, 0, 123, 0x000\n0, 12, 30720, 0, 123, 0x000\n"[..], send);
-        assert_eq!(times.iter().collect::<Vec<_>>(), [0.0, 0.1, 3.0]);
     }
 
     #[test]

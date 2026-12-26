@@ -116,7 +116,7 @@ impl Face {
 
 /// The picture itself, without the square it was letterboxed into.
 pub(super) fn content_of(image: &DecodedImage) -> (Vec<u8>, UVec2) {
-    let stride = image.side as usize * 4;
+    let stride = image.stride();
     let content = image.content;
     let rgba = (content.min.y..content.max.y)
         .flat_map(|row| {

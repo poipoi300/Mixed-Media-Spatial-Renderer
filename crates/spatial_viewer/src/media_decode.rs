@@ -116,215 +116,62 @@ pub(crate) fn ffmpeg_cancelled_part_way(
 pub struct DecodedImage {
     pub side: u32,
     pub rgba: Vec<u8>,
-    /// Where the image itself sits on the square canvas.
-    ///
-    /// `fit_rgba_to_square` centres a non-square source on a transparent
-    /// square, so everything outside this rectangle is padding *this code*
-    /// added — not content. Encoding covers only this rectangle, which is
-    /// what keeps the surface free of transparency.
-    ///
-    /// Block-aligned on all four edges, so it is directly encodable.
+    /// Picture bounds in the decoded buffer. Stills may have a square canvas.
     pub content: URect,
-    /// Optional unpadded content bounds inside a full-square letterboxed video
-    /// still (`decode_video_still`), used as a fallback when `source_size` is
-    /// unknown. When `video_letterboxed` is true and `source_size` is known,
-    /// Base/Mid derive the exact crop mathematically from the FFmpeg scale/pad
-    /// geometry so source alpha transparency is never mistaken for padding.
-    pub atlas_content: Option<URect>,
-    /// True when this full-square RGBA image came from FFmpeg's
-    /// [`letterbox_filter`].
-    pub video_letterboxed: bool,
+    /// Original dimensions after autorotation. Video rows are tightly packed.
+    pub video_size: Option<UVec2>,
 }
 
 impl DecodedImage {
-    /// A decode that fills its whole square, with no padding around it.
     pub fn full(side: u32, rgba: Vec<u8>) -> Self {
         Self {
             side,
             rgba,
             content: URect::new(0, 0, side, side),
-            atlas_content: None,
-            video_letterboxed: false,
+            video_size: None,
         }
     }
 
-    /// A full-square video still whose FFmpeg `letterbox_filter` padded
-    /// non-square content with transparent black (`alpha == 0`). Keeps
-    /// `content` full-square so Hero playback frames share the exact surface
-    /// quad, while recording `video_letterboxed = true` (and fallback opaque
-    /// bounds in `atlas_content` for unprobed videos) so Base and Mid tiles
-    /// never double-letterbox and never crop source alpha transparency.
-    pub fn video_letterboxed(side: u32, rgba: Vec<u8>) -> Self {
-        let atlas_content = detect_opaque_letterbox_rect(&rgba, side);
-        Self {
-            side,
-            rgba,
-            content: URect::new(0, 0, side, side),
-            atlas_content,
-            video_letterboxed: true,
-        }
-    }
-
-    /// Picture size of a playback frame from a stream without an alpha channel.
-    /// All that is transparent is padding then, so the lines through the middle
-    /// tell exactly where the picture is, cheaply enough for every frame.
-    pub fn opaque_stream_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
-        let side = self.side as usize;
-        let middle = side / 2;
-        let visible = |x: usize, y: usize| self.rgba[(y * side + x) * 4 + 3] > 0;
-        let across = |x: &usize| visible(*x, middle);
-        let down = |y: &usize| visible(middle, *y);
-        let width = (0..side).rfind(across)? + 1 - (0..side).find(across)?;
-        let height = (0..side).rfind(down)? + 1 - (0..side).find(down)?;
-        let picture = UVec2::new(width as u32, height as u32);
-        // The dimensions of the file are more exact than those of the scaled
-        // picture, as long as this is the picture they are of.
-        source_size
-            .into_iter()
-            .flat_map(|size| [size, size.yx()])
-            .find(|size| scales_to(*size, self.side, picture))
-            .or(Some(picture))
-    }
-
-    /// Picture size of a padded still, or of a playback frame that may have
-    /// transparency of its own.
-    pub fn video_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
-        let visible = if self.video_letterboxed {
-            self.atlas_content
+    pub fn video(size: UVec2, rgba: Vec<u8>, limit: u32) -> Self {
+        let output = video_extent(size, limit);
+        let rgba = if output == size {
+            rgba
         } else {
-            detect_opaque_letterbox_rect(&self.rgba, self.side)
+            spatial_api::resample::downsample_rgba8_linear_antiring(
+                &rgba, size.x, size.y, output.x, output.y,
+            )
         };
-        video_picture(self, source_size, visible).map(|(_, size)| size)
+        Self {
+            side: output.max_element(),
+            rgba,
+            content: URect::from_corners(UVec2::ZERO, output),
+            video_size: Some(size),
+        }
+    }
+
+    pub fn stride(&self) -> usize {
+        (if self.video_size.is_some() {
+            self.content.width()
+        } else {
+            self.side
+        }) as usize
+            * 4
     }
 }
 
-/// Computes the exact unpadded content rectangle produced by FFmpeg's
-/// `scale=side:side:force_original_aspect_ratio=decrease,pad=side:side:(ow-iw)/2:(oh-ih)/2`
-/// from `source_size`. Returns `None` for square sources (`sw == sh`) so square
-/// videos with real alpha transparency are NEVER cropped!
-fn letterbox_content_rect(source_size: UVec2, side: u32) -> Option<URect> {
-    let sw = source_size.x;
-    let sh = source_size.y;
-    if sw == 0 || sh == 0 || side == 0 || sw == sh {
-        return None;
-    }
-    let (iw, ih) = if sw > sh {
-        let h = ((u64::from(sh) * u64::from(side) + u64::from(sw) / 2) / u64::from(sw))
-            .clamp(1, u64::from(side)) as u32;
-        (side, h)
-    } else {
-        let w = ((u64::from(sw) * u64::from(side) + u64::from(sh) / 2) / u64::from(sh))
-            .clamp(1, u64::from(side)) as u32;
-        (w, side)
-    };
-    if iw >= side && ih >= side {
-        return None;
-    }
-    let x = (side - iw) / 2;
-    let y = (side - ih) / 2;
-    Some(URect::new(x, y, x + iw, y + ih))
+pub fn video_extent(size: UVec2, limit: u32) -> UVec2 {
+    spatial_api::resample::fit_dimensions_in_cap(size.x, size.y, video_decode_side(limit)).into()
 }
 
-/// Whether a source of `source_size` is scaled to a picture of this size in
-/// the square, give or take the rounding.
-fn scales_to(source_size: UVec2, side: u32, picture: UVec2) -> bool {
-    let expected = letterbox_content_rect(source_size, side)
-        .map_or(UVec2::splat(side), |content| content.size());
-    let off = expected.as_ivec2() - picture.as_ivec2();
-    source_size.min_element() > 0 && off.abs().max_element() <= 1
-}
-
-#[inline]
-fn rect_contains(outer: URect, inner: URect) -> bool {
-    outer.min.x <= inner.min.x
-        && outer.min.y <= inner.min.y
-        && outer.max.x >= inner.max.x
-        && outer.max.y >= inner.max.y
-}
-
-/// Pick the scale-and-pad rectangle that contains the picture. A stale
-/// catalog may still supply coded dimensions for a quarter-turn video.
-fn video_letterbox_geometry(
-    decoded: &DecodedImage,
-    size: UVec2,
-    visible: Option<URect>,
-) -> Option<(URect, UVec2)> {
-    [size, UVec2::new(size.y, size.x)]
-        .into_iter()
-        .find_map(|size| {
-            let crop = letterbox_content_rect(size, decoded.side).unwrap_or(decoded.content);
-            visible
-                .is_none_or(|visible| rect_contains(crop, visible))
-                .then_some((crop, size))
-        })
-}
-
-/// Where the picture is in a letterboxed video frame and the dimensions it is
-/// drawn at: the file's where they agree with what is visible, else those of
-/// what is. Loaded pictures and their Base/Mid tiles both go by this.
-fn video_picture(
-    decoded: &DecodedImage,
-    source_size: Option<UVec2>,
-    visible: Option<URect>,
-) -> Option<(URect, UVec2)> {
-    source_size
-        .filter(|s| s.x > 0 && s.y > 0)
-        .and_then(|size| video_letterbox_geometry(decoded, size, visible))
-        .or_else(|| visible.map(|rect| (rect, rect.size())))
-}
-
-/// The crop and the dimensions used to draw that same crop in Base/Mid.
 pub(crate) fn atlas_content_geometry(
     decoded: &DecodedImage,
     source_size: Option<UVec2>,
 ) -> (URect, UVec2) {
-    if decoded.video_letterboxed {
-        return video_picture(decoded, source_size, decoded.atlas_content)
-            .unwrap_or((decoded.content, decoded.content.size()));
-    }
-    let crop = decoded.atlas_content.unwrap_or(decoded.content);
-    let size = source_size.filter(|s| s.x > 0 && s.y > 0);
-    (crop, size.unwrap_or(crop.size()))
-}
-
-/// Fallback full-frame scan of an FFmpeg `letterbox_filter` RGBA square for the
-/// exact bounding box of non-transparent pixels (`alpha > 0`), used only when
-/// `source_size` is unavailable. Scans all rows within `[min_y, max_y)` so an
-/// irregular alpha silhouette never clips visible pixels.
-fn detect_opaque_letterbox_rect(rgba: &[u8], side: u32) -> Option<URect> {
-    let s = side as usize;
-    if s == 0 || rgba.len() < s * s * 4 {
-        return None;
-    }
-    let stride = s * 4;
-    let mut min_y = s;
-    let mut max_y = 0usize;
-    let mut min_x = s;
-    let mut max_x = 0usize;
-    for y in 0..s {
-        let row = &rgba[y * stride..(y + 1) * stride];
-        let pixels = row.as_chunks::<4>().0;
-        if let Some(lx) = pixels.iter().position(|px| px[3] > 0) {
-            min_y = min_y.min(y);
-            max_y = y + 1;
-            min_x = min_x.min(lx);
-            if let Some(rx) = pixels.iter().rposition(|px| px[3] > 0) {
-                max_x = max_x.max(rx + 1);
-            }
-        }
-    }
-    if min_x >= max_x || min_y >= max_y {
-        return None;
-    }
-    if min_x == 0 && min_y == 0 && max_x == s && max_y == s {
-        return None;
-    }
-    Some(URect::new(
-        min_x as u32,
-        min_y as u32,
-        max_x as u32,
-        max_y as u32,
-    ))
+    let size = decoded
+        .video_size
+        .or(source_size)
+        .filter(|s| s.min_element() > 0);
+    (decoded.content, size.unwrap_or(decoded.content.size()))
 }
 
 /// Texel side of a block-compressed format's block. BC7 encodes 4x4 texels
@@ -1055,15 +902,13 @@ fn decode_video_still_with(
     max_texture_side: u32,
 ) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
-    let filter = letterbox_filter(side);
     decode_video_still_attempts(
         path,
         time_seconds,
-        side,
         timeout,
         Instant::now(),
         |seek_seconds, deadline| {
-            decode_rgba_video_frame(program, path, side, seek_seconds, &filter, deadline, &[])
+            decode_rgba_video_frame(program, path, side, seek_seconds, deadline, &[])
         },
     )
 }
@@ -1071,10 +916,9 @@ fn decode_video_still_with(
 fn decode_video_still_attempts(
     path: &Path,
     time_seconds: f32,
-    side: u32,
     timeout: Duration,
     started: Instant,
-    mut decode_frame: impl FnMut(Option<f32>, Instant) -> Result<Vec<u8>>,
+    mut decode_frame: impl FnMut(Option<f32>, Instant) -> Result<DecodedImage>,
 ) -> Result<DecodedImage> {
     let deadline = started + timeout;
     let timeout_context = || {
@@ -1087,7 +931,7 @@ fn decode_video_still_attempts(
 
     if time_seconds > 0.0 {
         match decode_frame(Some(time_seconds), deadline) {
-            Ok(frame) => return Ok(DecodedImage::video_letterboxed(side, frame)),
+            Ok(frame) => return Ok(frame),
             Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
                 return Err(error.context(timeout_context()));
             }
@@ -1105,11 +949,11 @@ fn decode_video_still_attempts(
         }
         Err(error) => return Err(error.context("failed to decode the first video frame")),
     };
-    Ok(DecodedImage::video_letterboxed(side, frame))
+    Ok(frame)
 }
 
 /// ffmpeg arguments that stream a video's frames from `start_frame_index` on
-/// as raw RGBA squares of `side`, one frame per playback frame at `timing`'s
+/// at their native dimensions, one frame per playback frame at `timing`'s
 /// rate. The seek is an input seek, so ffmpeg jumps to the preceding keyframe
 /// and decodes forward only from there; the first frame out is the start
 /// frame.
@@ -1128,7 +972,6 @@ pub fn video_stream_arguments(
     source: &VideoSource,
     timing: VideoTiming,
     start_frame_index: u64,
-    side: u32,
 ) -> Vec<OsString> {
     let start_seconds = timing.frame_seconds(start_frame_index);
     let mut arguments: Vec<OsString> = [
@@ -1150,7 +993,7 @@ pub fn video_stream_arguments(
     // playback rate drops are never drawn on or scaled.
     let mut filters = vec![format!("fps={}", timing.fps())];
     filters.extend(subtitle_filters(source, start_seconds));
-    filters.push(letterbox_filter(side));
+    filters.push(crate::video_frame::FRAME_FILTER.to_owned());
     arguments.extend(
         [
             "-an".to_owned(),
@@ -1160,14 +1003,11 @@ pub fn video_stream_arguments(
             "1".to_owned(),
             "-vf".to_owned(),
             filters.join(","),
-            "-f".to_owned(),
-            "rawvideo".to_owned(),
-            "-pix_fmt".to_owned(),
-            "rgba".to_owned(),
-            "pipe:1".to_owned(),
         ]
         .map(OsString::from),
     );
+    arguments.extend(["-fps_mode", "passthrough"].map(OsString::from));
+    arguments.extend(crate::video_frame::OUTPUT.map(OsString::from));
     arguments
 }
 
@@ -1323,12 +1163,6 @@ fn filter_graph_path(path: &Path) -> String {
     format!("'{}'", option_escaped.replace('\'', r"'\''"))
 }
 
-pub(crate) fn letterbox_filter(side: u32) -> String {
-    format!(
-        "scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
-    )
-}
-
 /// Has ffmpeg ask for the rest when a web host breaks off or goes silent.
 /// It pauses for longer each time and gives up at a pause of over 5 seconds.
 const WEB_RECONNECT_OPTIONS: [&str; 4] = ["-reconnect", "1", "-reconnect_delay_max", "5"];
@@ -1349,32 +1183,22 @@ pub(crate) fn single_video_preview(path: &Path, side: u32) -> Result<DecodedImag
         path,
         side,
         None,
-        &letterbox_filter(side),
         Instant::now() + VIDEO_STILL_TIMEOUT,
         &SINGLE_VIDEO_OPTIONS,
     )?;
-    Ok(DecodedImage::video_letterboxed(side, frame))
+    Ok(frame)
 }
 
-/// Runs `program` (normally `ffmpeg`) over `path` and returns one square raw
-/// RGBA frame of `side` within `deadline`. The seek is placed before `-i`,
-/// making it an input seek that jumps to the preceding keyframe instead of
-/// decoding from the start of the file.
+/// PAM carries the post-rotation dimensions in a short header. Unlike a raw
+/// square it preserves even fully transparent rows, including on a seek.
 fn decode_rgba_video_frame(
     program: &OsStr,
     path: &Path,
     side: u32,
     input_seek_seconds: Option<f32>,
-    filter: &str,
     deadline: Instant,
     input_options: &[&str],
-) -> Result<Vec<u8>> {
-    let frame_size = (side as usize)
-        .checked_mul(side as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .filter(|&bytes| bytes > 0)
-        .ok_or_else(|| anyhow::anyhow!("invalid video decode side {side}"))?;
-
+) -> Result<DecodedImage> {
     let mut command = Command::new(program);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     if let Some(seconds) = input_seek_seconds {
@@ -1384,27 +1208,50 @@ fn decode_rgba_video_frame(
         .args(input_options)
         .arg("-i")
         .arg(path)
-        .args(["-map", "0:V:0", "-frames:v", "1", "-vf", filter])
-        .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        .args(["-map", "0:V:0", "-frames:v", "1", "-c:v", "pam"])
+        .args(["-an", "-f", "image2pipe", "-pix_fmt", "rgba", "pipe:1"]);
 
-    let output = run_command_bounded(command, frame_size, deadline).map_err(|error| {
-        if error.downcast_ref::<CommandTimedOut>().is_some() {
-            error
-        } else {
-            error.context(format!(
-                "failed to run {} for {}",
-                program.to_string_lossy(),
-                path.display()
-            ))
-        }
-    })?;
+    let output = run_command_bounded(command, crate::video_frame::MAX_FRAME_BYTES + 256, deadline)
+        .map_err(|error| {
+            if error.downcast_ref::<CommandTimedOut>().is_some() {
+                error
+            } else {
+                error.context(format!(
+                    "failed to run {} for {}",
+                    program.to_string_lossy(),
+                    path.display()
+                ))
+            }
+        })?;
     if !output.status.success() {
         bail!("ffmpeg failed for {}: {}", path.display(), output.stderr);
     }
-    if output.stdout.len() < frame_size {
-        bail!("ffmpeg returned no frame for {}", path.display());
-    }
-    Ok(output.stdout)
+    let mut bytes = output.stdout;
+    let parse = || -> Option<(usize, UVec2)> {
+        let end = bytes[..bytes.len().min(256)]
+            .windows(7)
+            .position(|w| w == b"ENDHDR\n")?
+            + 7;
+        let header = std::str::from_utf8(&bytes[..end]).ok()?;
+        let value = |name| {
+            header
+                .lines()
+                .find_map(|line| line.strip_prefix(name))?
+                .parse::<u32>()
+                .ok()
+        };
+        let size = UVec2::new(value("WIDTH ")?, value("HEIGHT ")?);
+        (header.starts_with("P7\n")
+            && value("DEPTH ") == Some(4)
+            && value("MAXVAL ") == Some(255)
+            && crate::video_frame::rgba_bytes(size)? == bytes.len() - end)
+            .then_some((end, size))
+    };
+    let (start, size) =
+        parse().with_context(|| format!("ffmpeg returned no frame for {}", path.display()))?;
+    bytes.copy_within(start.., 0);
+    bytes.truncate(bytes.len() - start);
+    Ok(DecodedImage::video(size, bytes, side))
 }
 
 pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
@@ -1503,6 +1350,11 @@ pub fn encode_billboard_surface(
     decoded: &DecodedImage,
     format: BillboardTextureFormat,
 ) -> DecodedBillboardImage {
+    let format = if decoded.video_size.is_some() {
+        BillboardTextureFormat::Rgba8
+    } else {
+        format
+    };
     let mut side = decoded.side;
     let content = decoded.content;
     let mut encode_tally = SurfaceEncodeTally::default();
@@ -1520,7 +1372,7 @@ pub fn encode_billboard_surface(
     let mut width = content.width();
     let mut height = content.height();
 
-    let source_stride = side as usize * 4;
+    let source_stride = decoded.stride();
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for row in y..(y + height) {
         let start = row as usize * source_stride + x as usize * 4;
@@ -1562,10 +1414,37 @@ pub fn encode_billboard_surface(
         );
     }
 
+    if decoded.video_size.is_some() {
+        x = (side - width) / 2;
+        y = (side - height) / 2;
+    }
     let alpha = classify_surface_alpha(&rgba);
     let texels = u64::from(width) * u64::from(height);
     let encode_start = Instant::now();
-    let (pixels, mip_level_count) = encode_rgba_mip_chain(rgba, width, height, format, alpha);
+    let (pixels, mip_level_count) = if decoded.video_size.is_some() {
+        let levels = hero_mip_level_count(width, height);
+        let mut pixels = rgba;
+        pixels.reserve_exact(format.surface_bytes(width, height) - pixels.len());
+        let (mut w, mut h, mut start) = (width, height, 0);
+        for _ in 1..levels {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let next = pixels.len();
+            pixels.resize(next + (nw * nh * 4) as usize, 0);
+            let (prev, dst) = pixels.split_at_mut(next);
+            spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                &prev[start..],
+                w,
+                h,
+                nw,
+                nh,
+                dst,
+            );
+            (w, h, start) = (nw, nh, next);
+        }
+        (pixels, levels)
+    } else {
+        encode_rgba_mip_chain(rgba, width, height, format, alpha)
+    };
     let encode_nanos = encode_start.elapsed().as_nanos() as u64;
     match alpha {
         SurfaceAlpha::Opaque => {
@@ -2662,7 +2541,7 @@ pub fn encode_base_tile_from_decoded(
     }
     let width = content.width();
     let height = content.height();
-    if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
+    if content.min == UVec2::ZERO && decoded.rgba.len() == width as usize * height as usize * 4 {
         return Some(encode_base_tile_from_rgba(
             &decoded.rgba,
             width,
@@ -2671,7 +2550,7 @@ pub fn encode_base_tile_from_decoded(
             use_bc1,
         ));
     }
-    let stride = decoded.side as usize * 4;
+    let stride = decoded.stride();
     let row_bytes = width as usize * 4;
     let mut cropped = Vec::with_capacity(row_bytes * height as usize);
     for row in content.min.y..content.max.y {
@@ -3031,7 +2910,7 @@ pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
     }
     let width = content.width();
     let height = content.height();
-    if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
+    if content.min == UVec2::ZERO && decoded.rgba.len() == width as usize * height as usize * 4 {
         // Decoded video frames may already have been pre-scaled (up or down) by
         // FFmpeg before reaching us, so original source opacity and pre-scale
         // dimensions are unknown — always use the direct Base path.
@@ -3046,7 +2925,7 @@ pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
             &is_cancelled,
         );
     }
-    let stride = decoded.side as usize * 4;
+    let stride = decoded.stride();
     let row_bytes = width as usize * 4;
     let mut cropped = Vec::with_capacity(row_bytes * height as usize);
     for row in content.min.y..content.max.y {
@@ -4426,8 +4305,7 @@ fn fit_rgba_to_square(source: RgbaImage, max_texture_side: u32) -> Result<Decode
         side,
         rgba: canvas.into_raw(),
         content: URect::new(offset_x, offset_y, content_end_x, content_end_y),
-        atlas_content: None,
-        video_letterboxed: false,
+        video_size: None,
     })
 }
 
@@ -4457,7 +4335,7 @@ pub fn video_decode_side(max_texture_side: u32) -> u32 {
     if max_texture_side == 0 {
         1024
     } else {
-        block_aligned_side(max_texture_side.max(1))
+        max_texture_side
     }
 }
 
@@ -4857,7 +4735,7 @@ mod tests {
                 file_start_seconds: 0.25,
             }),
         };
-        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40, 64)
+        let arguments: Vec<String> = video_stream_arguments(&source, timing, 40)
             .into_iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -5354,7 +5232,7 @@ mod tests {
 
     #[test]
     fn video_poster_non_multiple_of_4_normalizes_for_bc7_full_mip_layout() {
-        assert_eq!(video_decode_side(66), 68);
+        assert_eq!(video_decode_side(66), 66);
         let raw_rgba = vec![180u8; 66 * 66 * 4];
         let decoded = DecodedImage::full(66, raw_rgba);
 
@@ -5433,169 +5311,48 @@ mod tests {
     }
 
     #[test]
-    fn letterboxed_16_9_video_poster_crops_bars_for_base_and_mid_without_altering_hero() {
-        let side = 512u32;
-        let bar_h = 112u32; // 512x288 (16:9) centered inside 512x512
-        let mut rgba = vec![0u8; (side * side * 4) as usize];
-        for y in bar_h..(side - bar_h) {
-            for x in 0..side {
-                let p = ((y * side + x) * 4) as usize;
-                rgba[p] = 200;
-                rgba[p + 1] = 120;
-                rgba[p + 2] = 60;
-                rgba[p + 3] = 255;
-            }
+    fn video_poster_and_tiles_use_the_displayed_rectangle_even_with_alpha() {
+        for size in [UVec2::new(1920, 1080), UVec2::new(1080, 1920)] {
+            let output = video_extent(size, 512);
+            let mut decoded =
+                DecodedImage::video(output, [200, 120, 60, 255].repeat(512 * 288), 512);
+            decoded.video_size = Some(size);
+            let hero = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8)
+                .surface
+                .unwrap();
+            assert_eq!((hero.width, hero.height), (output.x, output.y));
+            assert_eq!(
+                (hero.x, hero.y),
+                ((512 - output.x) / 2, (512 - output.y) / 2)
+            );
+            let base = encode_base_tile_from_decoded(&decoded, Some(size.yx()), false).unwrap();
+            let mid = encode_mid_tile_from_decoded(&decoded, None, false).unwrap();
+            assert_eq!((base.source_size, mid.source_size), (size, size));
+            assert!(!base.has_alpha && !mid.has_alpha);
+            assert_eq!(base.avg_rgba, [200, 120, 60, 255]);
+            assert_eq!(mid.avg_rgba, base.avg_rgba);
+            decoded.rgba.fill(0);
+            assert_eq!(
+                atlas_content_geometry(&decoded, None),
+                (decoded.content, size)
+            );
+            assert!(
+                encode_mid_tile_from_decoded(&decoded, None, false)
+                    .unwrap()
+                    .has_alpha
+            );
         }
-        let decoded = DecodedImage::video_letterboxed(side, rgba);
-        // Hero layout keeps the full square surface so live video playback
-        // swaps textures on the exact same quad without stretching.
-        assert_eq!(decoded.content, URect::new(0, 0, side, side));
-        assert_eq!(
-            decoded.atlas_content,
-            Some(URect::new(0, bar_h, side, side - bar_h))
-        );
-        let hero = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8);
-        let hero_surf = hero.surface.expect("hero surface");
-        assert_eq!(
-            (hero_surf.x, hero_surf.y, hero_surf.width, hero_surf.height),
-            (0, 0, side, side)
-        );
-
-        // Base and Mid crop out the transparent letterbox bars so they stay
-        // opaque (`has_alpha == false`) and never double-letterbox when the
-        // atlas quad applies the 16:9 source aspect ratio!
-        let base = encode_base_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
-            .expect("base tile");
-        let mid = encode_mid_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
-            .expect("mid tile");
-        assert!(
-            !base.has_alpha,
-            "cropped 16:9 video Base tile must be opaque"
-        );
-        assert!(!mid.has_alpha, "cropped 16:9 video Mid tile must be opaque");
-        assert_eq!(base.source_size, UVec2::new(1920, 1080));
-        assert_eq!(mid.source_size, UVec2::new(1920, 1080));
-        // Top-most row of Base and Mid mip-0 must be actual video orange, NOT black transparent bar!
-        assert_eq!(&base.mips[0..4], &[200, 120, 60, 255]);
-        assert_eq!(&mid.mips[0..4], &[200, 120, 60, 255]);
-        assert_eq!(base.avg_rgba, [200, 120, 60, 255]);
-        assert_eq!(mid.avg_rgba, [200, 120, 60, 255]);
-
-        // Square alpha video with transparent border + non-uniform silhouette:
-        // scale-and-pad geometry MUST NOT crop source alpha transparency!
-        let sq = 64u32;
-        let mut sq_rgba = vec![0u8; (sq * sq * 4) as usize];
-        // Narrow center at top/mid/bottom rows [22..42), wide arms on row 10 [4..60).
-        for y in 0..sq {
-            let (x0, x1) = if y == 10 { (4, 60) } else { (22, 42) };
-            for x in x0..x1 {
-                let p = ((y * sq + x) * 4) as usize;
-                sq_rgba[p] = 255;
-                sq_rgba[p + 3] = 255;
-            }
-        }
-        let sq_decoded = DecodedImage::video_letterboxed(sq, sq_rgba);
-        // With known square `source_size`, `atlas_content_rect` returns full 64x64.
-        assert_eq!(
-            atlas_content_geometry(&sq_decoded, Some(UVec2::new(64, 64))).0,
-            URect::new(0, 0, sq, sq)
-        );
-        // Even with unknown `source_size`, full-frame scan captures [4..60), NOT [22..42)!
-        assert_eq!(
-            atlas_content_geometry(&sq_decoded, None).0,
-            URect::new(4, 0, 60, sq)
-        );
-        let sq_mid = encode_mid_tile_from_decoded(&sq_decoded, Some(UVec2::new(64, 64)), false)
-            .expect("square alpha mid");
-        assert!(
-            sq_mid.has_alpha,
-            "square alpha video Mid tile must preserve transparent border"
-        );
-        // Top-left corner (0, 0) stays transparent (alpha == 0), proving no crop occurred.
-        assert_eq!(sq_mid.mips[3], 0);
-
-        // Rotated 90-degree 640x360 MP4: FFmpeg applies rotation before padding,
-        // so bars are on left/right [112..400) rather than top/bottom!
-        // `atlas_content_rect` MUST detect that coded-dimension crop would clip
-        // opaque pixels and pick the rotated (360x640 -> [112, 0, 400, 512]) rect!
-        let mut rot_rgba = vec![0u8; (side * side * 4) as usize];
-        for y in 0..side {
-            for x in bar_h..(side - bar_h) {
-                let p = ((y * side + x) * 4) as usize;
-                rot_rgba[p] = 80;
-                rot_rgba[p + 1] = 180;
-                rot_rgba[p + 2] = 240;
-                rot_rgba[p + 3] = 255;
-            }
-        }
-        let rot_decoded = DecodedImage::video_letterboxed(side, rot_rgba);
-        assert_eq!(
-            atlas_content_geometry(&rot_decoded, Some(UVec2::new(640, 360))),
-            (URect::new(bar_h, 0, side - bar_h, side), UVec2::new(360, 640)),
-            "90-degree rotated 640x360 video must crop left/right side bars, never top/bottom content"
-        );
-        let coded_size = Some(UVec2::new(640, 360));
-        let displayed_size = UVec2::new(360, 640);
-        assert_eq!(
-            rot_decoded.video_picture_size(coded_size),
-            Some(displayed_size)
-        );
-        let base = encode_base_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
-        let mid = encode_mid_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
-        assert_eq!(base.source_size, displayed_size);
-        assert_eq!(mid.source_size, displayed_size);
-        assert!(!base.has_alpha && !mid.has_alpha);
-    }
-
-    /// A letterboxed square with an opaque picture of this size.
-    fn letterboxed_rgba(side: u32, size: UVec2) -> Vec<u8> {
-        let corner = (UVec2::splat(side) - size) / 2;
-        let picture = URect::from_corners(corner, corner + size);
-        (0..side * side)
-            .flat_map(|index| {
-                let (x, y) = (index % side, index / side);
-                let inside = (picture.min.x..picture.max.x).contains(&x)
-                    && (picture.min.y..picture.max.y).contains(&y);
-                [0, 0, 0, if inside { u8::MAX } else { 0 }]
-            })
-            .collect()
     }
 
     #[test]
-    fn a_frame_without_alpha_tells_its_own_shape() {
-        const SIDE: u32 = 128;
-        let file = Some(UVec2::new(1920, 1080));
-        for (picture, size) in [
-            ((128, 72), (1920, 1080)),
-            ((128, 71), (1920, 1080)),
-            ((72, 128), (1080, 1920)),
-            // All of these have room for, or fit into, the file's own shape.
-            ((128, 54), (128, 54)),
-            ((54, 128), (54, 128)),
-            ((128, 96), (128, 96)),
-            ((128, 128), (128, 128)),
+    fn video_extent_respects_odd_device_caps_and_thin_frames() {
+        for (size, expected) in [
+            ((1, 16384), (1, 513)),
+            ((16384, 1), (513, 1)),
+            ((641, 359), (513, 287)),
+            ((21, 9), (21, 9)),
         ] {
-            let frame = DecodedImage::full(SIDE, letterboxed_rgba(SIDE, picture.into()));
-            let shown = frame.opaque_stream_picture_size(file);
-            assert_eq!(shown, Some(size.into()));
-            assert_eq!(frame.opaque_stream_picture_size(None), Some(picture.into()));
-        }
-        let nothing = DecodedImage::full(SIDE, vec![0; (SIDE * SIDE * 4) as usize]);
-        assert_eq!(nothing.opaque_stream_picture_size(file), None);
-    }
-
-    #[test]
-    fn a_loaded_video_still_and_its_tiles_have_one_shape() {
-        const SIDE: u32 = 128;
-        for picture in [(128, 72), (72, 128), (128, 54), (96, 128), (128, 96)] {
-            for file in [None, Some(UVec2::new(1920, 1080)), Some(UVec2::ONE)] {
-                let rgba = letterboxed_rgba(SIDE, picture.into());
-                let still = DecodedImage::video_letterboxed(SIDE, rgba);
-                let (crop, size) = atlas_content_geometry(&still, file);
-                assert_eq!(still.video_picture_size(file), Some(size), "{picture:?}");
-                let shape = |size: UVec2| size.x as f32 / size.y as f32;
-                assert!((shape(crop.size()) - shape(size)).abs() < 0.02);
-            }
+            assert_eq!(video_extent(size.into(), 513), UVec2::from(expected));
         }
     }
 
@@ -6128,7 +5885,6 @@ mod tests {
         let injected_error = decode_video_still_attempts(
             &fake_video,
             5.0,
-            video_decode_side(64),
             timeout,
             started,
             |seek_seconds, deadline| {
@@ -6205,7 +5961,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nprintf 'RGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
+                "#!/bin/sh\nprintf 'P7\nWIDTH 64\nHEIGHT 64\nDEPTH 4\nMAXVAL 255\nENDHDR\nRGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
                 frame_bytes - 4
             ),
         );
@@ -6223,7 +5979,7 @@ mod tests {
         assert_eq!(decoded.side, side);
         assert_eq!(decoded.rgba.len(), frame_bytes);
         assert_eq!(&decoded.rgba[..4], b"RGBA");
-        assert!(decoded.video_letterboxed);
+        assert_eq!(decoded.video_size, Some(UVec2::splat(64)));
     }
 
     #[cfg(unix)]
@@ -6238,7 +5994,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\nprintf 'P7\nWIDTH 64\nHEIGHT 64\nDEPTH 4\nMAXVAL 255\nENDHDR\n'\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
             ),
         );
         let fake_video = dir.path().join("short.mp4");

@@ -977,7 +977,13 @@ impl BillboardPoint {
     ) -> usize {
         if self.decodes_video_still() {
             let side = crate::media_decode::video_decode_side(max_texture_side);
-            return billboard_surface_bytes(UVec2::splat(side), format);
+            let size = crate::media_decode::video_extent(
+                self.source_size
+                    .filter(|s| s.min_element() > 0)
+                    .unwrap_or(UVec2::splat(side)),
+                side,
+            );
+            return BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y);
         }
         estimated_texture_bytes(self.source_size, format, max_texture_side)
     }
@@ -5855,8 +5861,8 @@ fn decode_and_encode_billboard(
                 cache.put(key, stamp, tile);
             }
         }
-        let mut encoded = encode_billboard_surface(&frame, texture_format);
-        encoded.video_source_size = frame.video_picture_size(point.source_size);
+        let mut encoded = encode_billboard_surface(&frame, BillboardTextureFormat::Rgba8);
+        encoded.video_source_size = frame.video_size;
         let mid_source = want_mid_source.then_some(MidPiggybackSource::VideoFrame {
             frame,
             source_size: point.source_size,
@@ -12209,13 +12215,12 @@ mod tests {
         video.path = "clip.mp4".into();
         video.display_face_path = Some("clip.mp4".into());
         video.source_size = Some(UVec2::new(1920, 1080));
-        let poster_bytes = billboard_surface_bytes(
-            UVec2::splat(BILLBOARD_VIDEO_TEXTURE_SIDE),
-            BillboardTextureFormat::Bc7,
+        let poster_bytes = BillboardTextureFormat::Rgba8.surface_bytes(1024, 576);
+        assert_eq!(
+            video.texture_bytes_capped(BillboardTextureFormat::Bc7, 1024),
+            poster_bytes
         );
-        let playback_rgba_bytes =
-            BILLBOARD_VIDEO_TEXTURE_SIDE as usize * BILLBOARD_VIDEO_TEXTURE_SIDE as usize * 4;
-        assert!(playback_rgba_bytes > poster_bytes * 2);
+        let playback_rgba_bytes = 1024 * 576 * 4;
 
         let mut app = deferred_readiness_test_app(vec![video.clone()], 64 * 1024 * 1024);
         {
@@ -12268,7 +12273,7 @@ mod tests {
             .push_ready_ack_for_test(1, gen1);
         app.update();
 
-        // Simulate live video playback switching to single-mip 1024x1024 RGBA8 (~4 MiB).
+        // Simulate a live frame replacing the poster.
         {
             let world = app.world_mut();
             let mut images = world.remove_resource::<Assets<Image>>().unwrap();
@@ -12288,7 +12293,7 @@ mod tests {
             Some(playback_rgba_bytes)
         );
 
-        // Evict the video billboard -> BillboardTierStore must restore the BC7 poster byte estimate.
+        // Evict the video billboard -> BillboardTierStore must restore the poster byte estimate.
         {
             let world = app.world_mut();
             let mut cmd_queue = bevy::ecs::world::CommandQueue::default();
@@ -12316,7 +12321,7 @@ mod tests {
             assert_eq!(
                 tiers.hero_bytes_for_test(1),
                 Some(poster_bytes),
-                "evicting a playing video must restore its BC7 poster byte estimate in BillboardTierStore"
+                "evicting a playing video must restore its poster byte estimate in BillboardTierStore"
             );
             world.insert_resource(state);
             world.insert_resource(images);

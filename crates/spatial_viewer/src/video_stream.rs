@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf};
 use bevy::prelude::*;
 use crossbeam_channel::TryRecvError;
 
-use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, FfmpegStream, StreamEnd, StreamItem};
+use crate::ffmpeg_pipe::{FfmpegStream, StreamEnd, StreamItem};
 use crate::media_decode::{
     video_decode_side, video_stream_arguments, DecodedImage, MediaLocation, SubtitleBurn,
     VideoSource, VideoTiming, DEFAULT_MAX_VIDEO_FPS,
@@ -78,18 +78,18 @@ struct ActiveVideoPlayback {
 /// One running ffmpeg frame stream.
 #[derive(Debug)]
 struct FrameStream {
-    decoder: FfmpegStream<Vec<u8>>,
+    decoder: FfmpegStream<DecodedImage>,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
     next_frame_index: u64,
     /// A frame read off the stream that is not due yet.
-    pending: Option<(u64, Vec<u8>)>,
+    pending: Option<(u64, DecodedImage)>,
     end: Option<StreamEnd>,
 }
 
 impl FrameStream {
-    fn new(records: FfmpegStream<Vec<u8>>, start_frame_index: u64) -> Self {
+    fn new(records: FfmpegStream<DecodedImage>, start_frame_index: u64) -> Self {
         Self {
             decoder: records,
             start_frame_index,
@@ -116,7 +116,7 @@ impl FrameStream {
 
     /// Reads frames up to `target`, keeping the latest one due and holding
     /// the first one past it. Returns whether the stream's end was read.
-    fn read_to(&mut self, target: u64, due: &mut Option<(u64, Vec<u8>)>) -> bool {
+    fn read_to(&mut self, target: u64, due: &mut Option<(u64, DecodedImage)>) -> bool {
         if self.end.is_some() {
             return false;
         }
@@ -393,7 +393,7 @@ impl ActiveVideoPlayback {
         let side = video_decode_side(self.max_texture_side);
         let read_ahead_frames = ((timing.fps() * VIDEO_READ_AHEAD_SECONDS).ceil() as usize)
             .clamp(VIDEO_MIN_READ_AHEAD_FRAMES, VIDEO_MAX_READ_AHEAD_FRAMES);
-        match spawn_ffmpeg_stream(
+        match crate::video_frame::spawn(
             format!("video-{image_id}"),
             video_stream_arguments(
                 &VideoSource {
@@ -406,11 +406,10 @@ impl ActiveVideoPlayback {
                 },
                 timing,
                 start_frame_index,
-                side,
             ),
-            side as usize * side as usize * 4,
+            side,
             read_ahead_frames,
-            |rgba| rgba,
+            |frame, _| frame,
         ) {
             Ok(records) => self.stream = Some(FrameStream::new(records, start_frame_index)),
             Err(error) => {
@@ -438,8 +437,7 @@ impl ActiveVideoPlayback {
             return None;
         }
         self.applied_frame_index = Some(frame_index);
-        let side = video_decode_side(self.max_texture_side);
-        Some(DecodedImage::full(side, rgba))
+        Some(rgba)
     }
 
     /// Records what a finished stream says about the file: where its frames
@@ -552,7 +550,7 @@ mod tests {
     fn attach_stream(
         state: &mut VideoPlaybackState,
         start_frame_index: u64,
-    ) -> Sender<StreamItem<Vec<u8>>> {
+    ) -> Sender<StreamItem<DecodedImage>> {
         let (sender, records) = bounded(16);
         state.active.get_mut(&VIDEO).expect("registered").stream = Some(FrameStream::new(
             FfmpegStream::for_test(records),
@@ -561,10 +559,10 @@ mod tests {
         sender
     }
 
-    fn send_frames(sender: &Sender<StreamItem<Vec<u8>>>, count: usize) {
+    fn send_frames(sender: &Sender<StreamItem<DecodedImage>>, count: usize) {
         for _ in 0..count {
             sender
-                .send(StreamItem::Record(vec![0; 4]))
+                .send(StreamItem::Record(DecodedImage::full(1, vec![0; 4])))
                 .expect("stream listening");
         }
     }

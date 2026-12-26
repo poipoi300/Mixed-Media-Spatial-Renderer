@@ -44,32 +44,32 @@ const VIDEO_FRAME_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 #[derive(Component, Clone, Debug)]
 pub struct VideoFrameTexture {
     id: AssetId<Image>,
-    side: u32,
+    size: UVec2,
     /// Seek whose target frame established the picture bounds.
     pub(crate) geometry_seek_generation: Option<u64>,
 }
 
 impl VideoFrameTexture {
-    /// Reserves a texture for frames of `side`, with the strong handle that
+    /// Reserves a texture for frames of `size`, with the strong handle that
     /// keeps it alive.
     pub fn reserve(
         images: &Assets<Image>,
-        side: u32,
+        size: UVec2,
         geometry_seek_generation: Option<u64>,
     ) -> (Self, Handle<Image>) {
         let handle = images.reserve_handle();
         let texture = Self {
             id: handle.id(),
-            side,
+            size,
             geometry_seek_generation,
         };
         (texture, handle)
     }
 
     /// Whether `surface_texture` is this texture, and it takes frames of
-    /// `side`.
-    pub fn is(&self, surface_texture: &Handle<Image>, side: u32) -> bool {
-        surface_texture.id() == self.id && side == self.side
+    /// `size`.
+    pub fn is(&self, surface_texture: &Handle<Image>, size: UVec2) -> bool {
+        surface_texture.id() == self.id && size == self.size
     }
 
     /// Measures intermediate frames too, and keeps refreshing until the
@@ -92,20 +92,20 @@ pub struct VideoFrameUploads {
 
 impl VideoFrameUploads {
     #[cfg(test)]
-    pub(crate) fn queued_pixels(&self, texture: &Handle<Image>) -> Option<(&[u8], u32)> {
+    pub(crate) fn queued_pixels(&self, texture: &Handle<Image>) -> Option<(&[u8], UVec2)> {
         self.frames
             .get(&texture.id())
-            .map(|frame| (frame.rgba.as_slice(), frame.side))
+            .map(|frame| (frame.rgba.as_slice(), frame.size))
     }
 
     /// Queues `frame` to be written into `texture`, which must have been
     /// reserved for frames of its size (see [`VideoFrameTexture::is`]).
     pub fn queue(&mut self, texture: &Handle<Image>, frame: DecodedImage) {
-        let side = frame.side as usize;
+        let size = frame.content.size();
         assert_eq!(
             frame.rgba.len(),
-            side * side * 4,
-            "a video frame must be a whole RGBA square"
+            size.x as usize * size.y as usize * 4,
+            "a video frame must be a whole RGBA rectangle"
         );
         self.frames.insert(
             texture.id(),
@@ -113,7 +113,7 @@ impl VideoFrameUploads {
                 // Kept strong until written, so the texture cannot be freed
                 // between queueing and writing.
                 handle: texture.clone(),
-                side: frame.side,
+                size,
                 rgba: frame.rgba,
             },
         );
@@ -122,7 +122,7 @@ impl VideoFrameUploads {
 
 struct VideoFrameUpload {
     handle: Handle<Image>,
-    side: u32,
+    size: UVec2,
     rgba: Vec<u8>,
 }
 
@@ -172,8 +172,8 @@ fn write_video_frames(
 ) {
     for upload in extracted.frames.drain(..) {
         let extent = Extent3d {
-            width: upload.side,
-            height: upload.side,
+            width: upload.size.x,
+            height: upload.size.y,
             depth_or_array_layers: 1,
         };
         let id = upload.handle.id();
@@ -188,8 +188,8 @@ fn write_video_frames(
                 &upload.rgba,
                 TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(upload.side * 4),
-                    rows_per_image: Some(upload.side),
+                    bytes_per_row: Some(upload.size.x * 4),
+                    rows_per_image: Some(upload.size.y),
                 },
                 extent,
             );
@@ -237,7 +237,8 @@ mod tests {
 
     #[test]
     fn buffered_frames_keep_seek_geometry_pending() {
-        let (mut texture, _) = VideoFrameTexture::reserve(&Assets::default(), 2, Some(0));
+        let (mut texture, _) =
+            VideoFrameTexture::reserve(&Assets::default(), UVec2::splat(2), Some(0));
         assert!(!texture.needs_geometry_refresh(0, false));
         assert!(texture.needs_geometry_refresh(1, false));
         assert!(texture.needs_geometry_refresh(1, false));
@@ -250,19 +251,19 @@ mod tests {
     #[test]
     fn a_reserved_texture_is_its_own_handle_at_its_own_size() {
         let images = Assets::<Image>::default();
-        let (texture, handle) = VideoFrameTexture::reserve(&images, 2, Some(0));
-        let (_, other_handle) = VideoFrameTexture::reserve(&images, 2, Some(0));
+        let (texture, handle) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
+        let (_, other_handle) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
 
-        assert!(texture.is(&handle, 2));
-        assert!(!texture.is(&handle, 4));
-        assert!(!texture.is(&other_handle, 2));
+        assert!(texture.is(&handle, UVec2::splat(2)));
+        assert!(!texture.is(&handle, UVec2::new(2, 4)));
+        assert!(!texture.is(&other_handle, UVec2::splat(2)));
     }
 
     #[test]
     fn a_newer_frame_replaces_one_never_written() {
         let images = Assets::<Image>::default();
-        let (_, texture) = VideoFrameTexture::reserve(&images, 2, Some(0));
-        let (_, other) = VideoFrameTexture::reserve(&images, 2, Some(0));
+        let (_, texture) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
+        let (_, other) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
         let mut uploads = VideoFrameUploads::default();
 
         uploads.queue(&texture, frame(2, 1));
@@ -275,10 +276,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a video frame must be a whole RGBA square")]
+    #[should_panic(expected = "a video frame must be a whole RGBA rectangle")]
     fn a_frame_short_of_its_side_is_refused() {
         let images = Assets::<Image>::default();
-        let (_, texture) = VideoFrameTexture::reserve(&images, 2, Some(0));
+        let (_, texture) = VideoFrameTexture::reserve(&images, UVec2::splat(2), Some(0));
         VideoFrameUploads::default().queue(&texture, DecodedImage::full(2, vec![0; 8]));
     }
 }

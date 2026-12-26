@@ -4,7 +4,7 @@
 //! Playback decodes a video's sound (and picture) as one ffmpeg process that
 //! runs from a start time onward, restarted only when playback jumps. A
 //! dedicated OS thread per stream — not the shared compute pool, which a
-//! stream would occupy for its whole lifetime — reads fixed-size records off
+//! stream would occupy for its whole lifetime — reads records off
 //! the pipe into a bounded channel. The bound is the read-ahead: once it
 //! fills, the thread blocks, ffmpeg blocks on the full pipe, and a paused
 //! stream costs no CPU. Dropping the player interrupts even a blocked read.
@@ -20,7 +20,7 @@ use std::{
     ffi::OsString,
     fmt,
     io::{self, ErrorKind, Read},
-    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -401,26 +401,28 @@ where
     spawn_ffmpeg_stream_with_stderr(
         thread_name,
         arguments,
-        record_bytes,
         read_ahead_records,
-        move |bytes| Some(into_record(bytes)),
+        move |stdout| {
+            let mut bytes = vec![0; record_bytes];
+            stdout.read_exact(&mut bytes)?;
+            Ok(into_record(bytes))
+        },
         read_stderr,
     )
 }
 
 /// Also consume a second output stream (for example, frame timestamps).
-/// Returning None aborts the stream when a record cannot be paired.
+/// Unexpected EOF ends the stream. Any other read error aborts it.
 pub(crate) fn spawn_ffmpeg_stream_with_stderr<T, F>(
     thread_name: String,
     arguments: Vec<OsString>,
-    record_bytes: usize,
     read_ahead_records: usize,
     into_record: F,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) -> Result<FfmpegStream<T>>
 where
     T: Send + 'static,
-    F: Fn(Vec<u8>) -> Option<T> + Send + 'static,
+    F: Fn(&mut ChildStdout) -> io::Result<T> + Send + 'static,
 {
     let mut command = Command::new("ffmpeg");
     command
@@ -429,7 +431,6 @@ where
     start_stream(
         command,
         thread_name,
-        record_bytes,
         read_ahead_records,
         into_record,
         stderr_reader,
@@ -439,9 +440,8 @@ where
 fn start_stream<T: Send + 'static>(
     mut command: Command,
     thread_name: String,
-    record_bytes: usize,
     read_ahead_records: usize,
-    into_record: impl Fn(Vec<u8>) -> Option<T> + Send + 'static,
+    into_record: impl Fn(&mut ChildStdout) -> io::Result<T> + Send + 'static,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) -> Result<FfmpegStream<T>> {
     configure_process_group(&mut command);
@@ -456,7 +456,7 @@ fn start_stream<T: Send + 'static>(
     let (sender, receiver) = bounded(read_ahead_records.max(1));
     thread::Builder::new()
         .name(thread_name)
-        .spawn(move || pump_records(&owner, &sender, record_bytes, into_record, stderr_reader))
+        .spawn(move || pump_records(&owner, &sender, into_record, stderr_reader))
         .context("failed to start an ffmpeg reader thread")?;
     Ok(FfmpegStream {
         records: receiver,
@@ -467,8 +467,7 @@ fn start_stream<T: Send + 'static>(
 fn pump_records<T>(
     owner: &Mutex<ChildGuard>,
     sender: &Sender<StreamItem<T>>,
-    record_bytes: usize,
-    into_record: impl Fn(Vec<u8>) -> Option<T>,
+    into_record: impl Fn(&mut ChildStdout) -> io::Result<T>,
     stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
 ) {
     let (mut stdout, stderr) = {
@@ -481,20 +480,13 @@ fn pump_records<T>(
     };
     let stderr_reader = thread::spawn(move || stderr_reader(stderr));
     loop {
-        let mut record = vec![0u8; record_bytes];
-        match stdout.read_exact(&mut record) {
-            Ok(()) => {}
+        let record = match into_record(&mut stdout) {
+            Ok(record) => record,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
             Err(error) => {
                 let _ = sender.send(StreamItem::End(StreamEnd::Failed(error.to_string())));
                 return;
             }
-        }
-        let Some(record) = into_record(record) else {
-            let _ = sender.send(StreamItem::End(StreamEnd::Failed(
-                "Incomplete FFmpeg record".into(),
-            )));
-            return;
         };
         if sender.send(StreamItem::Record(record)).is_err() {
             // Nobody listens any more.
@@ -748,9 +740,11 @@ mod tests {
         let stream = start_stream(
             Command::new(script),
             "blocked-stream".into(),
-            4,
             1,
-            Some,
+            |stdout| {
+                let mut bytes = [0; 4];
+                stdout.read_exact(&mut bytes).map(|_| bytes)
+            },
             read_stderr,
         )
         .unwrap();
