@@ -535,6 +535,14 @@ impl SelectionState {
             .is_some_and(|press| matches!(press.kind, PressKind::Item { dragging: true, .. }))
     }
 
+    /// A free drag moves the placeable, and turns it to the viewer.
+    pub(crate) fn drags_placeable(&self, entity: Entity) -> bool {
+        self.press.as_ref().is_some_and(|press| {
+            matches!(press.kind, PressKind::Item { dragging: true, .. })
+                && press.lifted_placeables.contains(&entity)
+        })
+    }
+
     /// A left press is currently holding an item (billboard, folder, or
     /// placeable), before or after crossing the drag motion threshold; the
     /// scroll wheel then adjusts distance instead of fly speed. (An axis-gizmo
@@ -1300,11 +1308,19 @@ pub fn handle_selection_and_drag(
                     let desired_depth =
                         scale_offset_depth(rotation * spot, distance_scale, min_distance).length();
                     let turn = turns.get(&entity).copied().unwrap_or_default();
+                    let seconds = real_time.delta_secs();
                     let solve_at_depth = |depth: f32| {
                         let spot = aim * depth.max(1e-4);
-                        let next_rotation = surface
-                            .rotation_at(spot, &view)
-                            .map_or(rotation * transform.rotation, |faced| faced * turn);
+                        let next_rotation = match surface.rotation_at(spot, &view) {
+                            Some(faced) if surface.turns_about_an_axis() => turned_over(
+                                transform.rotation,
+                                faced * turn,
+                                rotation_angle(rotation),
+                                seconds,
+                            ),
+                            Some(faced) => faced * turn,
+                            None => rotation * transform.rotation,
+                        };
                         let origin = spot - next_rotation * surface.anchor;
                         (next_rotation, origin - rot_offset(transform.translation))
                     };
@@ -1525,6 +1541,21 @@ const FACING_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// view's up axis.
 const FACING_LEVEL_REACH: f32 = 0.9;
 
+/// How fast a surface that turns about an axis of the world turns over, in
+/// radians per second. Seen along that axis, the smallest move asks for a
+/// half turn.
+const TURN_OVER_SPEED: f32 = 4.0 * std::f32::consts::PI;
+
+/// `from` turned toward `to`, by `free` radians and what [`TURN_OVER_SPEED`]
+/// allows in a frame of `seconds`.
+pub(crate) fn turned_over(from: Quat, to: Quat, free: f32, seconds: f32) -> Quat {
+    from.rotate_towards(to, free + TURN_OVER_SPEED * seconds.min(0.05))
+}
+
+fn rotation_angle(rotation: Quat) -> f32 {
+    rotation.angle_between(Quat::IDENTITY)
+}
+
 /// Share of a turn left to settle after a frame of `seconds`. A slow frame
 /// counts as a short one, so it is no jump either.
 fn hold_remaining(seconds: f32) -> f32 {
@@ -1571,6 +1602,11 @@ impl HeldSurface {
         }
     }
 
+    /// Kept upright along one axis of the world, as billboards can be.
+    fn turns_about_an_axis(&self) -> bool {
+        self.facing == HeldFacing::Billboard && self.billboard_axis != BillboardFacingAxis::All
+    }
+
     /// The item's rotation with its spot at `spot` from the viewer. `None`
     /// where no direction is level: a quarter turn above or below the middle
     /// of the view, out of sight.
@@ -1582,19 +1618,19 @@ impl HeldSurface {
                     .map(|rotation| view.rotation * rotation)
             }
             HeldFacing::Billboard => {
-                // Turned about an axis, it turns by where its origin is,
-                // which its turning moves by less than the item's size.
-                let mut rotation = view.rotation;
-                for _ in 0..4 {
-                    let to_viewer = (rotation * self.anchor - spot).try_normalize()?;
-                    rotation = billboard_rotation(
-                        to_viewer,
-                        view.rotation * Vec3::Z,
-                        view.rotation * Vec3::Y,
-                        self.billboard_axis,
-                    );
+                let any = billboard_rotation(
+                    Vec3::ZERO,
+                    view.rotation * Vec3::Z,
+                    view.rotation * Vec3::Y,
+                    self.billboard_axis,
+                );
+                if !self.turns_about_an_axis() {
+                    return Some(any);
                 }
-                Some(rotation)
+                // About its axis it turns so that its origin faces the
+                // viewer, which the billboard's owner goes by.
+                let yaw = facing_yaw(any.inverse() * spot, -self.anchor.x);
+                Some(any * Quat::from_rotation_y(yaw))
             }
         }
     }
@@ -1622,10 +1658,20 @@ fn facing_rotation_in_view(spot: Vec3, to_middle: Vec2) -> Option<Quat> {
         .min(FACING_LEVEL_REACH * across / to_middle.x.abs())
         .min(1.0);
     let to_faced = to_middle * reach;
-    let yaw = (-spot.x).atan2(-spot.z) - (to_faced.x / across).asin();
+    let yaw = facing_yaw(spot, to_faced.x);
     let ahead = (across * across - to_faced.x * to_faced.x).sqrt();
     let pitch = spot.y.atan2(ahead) + (to_faced.y / spot.y.hypot(ahead)).asin();
     Some(Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch))
+}
+
+/// How far about its up a surface with one spot at `spot` turns for what is
+/// `to_faced` to the right of that spot to face the viewer. With the spot
+/// too near the viewer's up axis for that, it turns as far as it can and
+/// still have the spot in front.
+fn facing_yaw(spot: Vec3, to_faced: f32) -> f32 {
+    let across = spot.x.hypot(spot.z).max(f32::MIN_POSITIVE);
+    let aside = (to_faced / across).clamp(-FACING_LEVEL_REACH, FACING_LEVEL_REACH);
+    (-spot.x).atan2(-spot.z) - aside.asin()
 }
 
 /// The pose of a held item, as `solve` gives it (rotation, and the shift it
@@ -4932,7 +4978,11 @@ mod tests {
                 .insert_resource(BillboardFacingSettings { axis })
                 .add_systems(
                     Update,
-                    (handle_selection_and_drag, turn_billboards_to_view).chain(),
+                    (
+                        handle_selection_and_drag,
+                        crate::discover_world::face_discover_cards,
+                    )
+                        .chain(),
                 );
             let single = bevy::ecs::schedule::ExecutorKind::SingleThreaded;
             app.edit_schedule(PreUpdate, |schedule| {
@@ -4953,15 +5003,17 @@ mod tests {
                 .with_viewport(size)
                 .spawn(app.world_mut());
             let window = crate::test_fixtures::spawn_primary_window(app.world_mut(), size, None);
-            let item = app
-                .world_mut()
-                .spawn((
-                    item,
-                    pose,
-                    GlobalTransform::from(pose),
-                    InheritedVisibility::VISIBLE,
-                ))
-                .id();
+            let is_card = item.0.facing == HeldFacing::Billboard;
+            let mut item = app.world_mut().spawn((
+                item,
+                pose,
+                GlobalTransform::from(pose),
+                InheritedVisibility::VISIBLE,
+            ));
+            if is_card {
+                item.insert(crate::discover_world::DiscoverWorldCard::default());
+            }
+            let item = item.id();
             let mut hold = Self {
                 app,
                 camera,
@@ -5065,20 +5117,6 @@ mod tests {
         fn rest(&mut self) -> Transform {
             settle_hold(&mut self.app);
             self.seen()
-        }
-    }
-
-    /// Keeps popped-out cards as their owner does, every frame.
-    fn turn_billboards_to_view(
-        facing: Res<BillboardFacingSettings>,
-        camera: Query<&Transform, (With<FlyCamera>, Without<Placeable>)>,
-        mut items: Query<(&Placeable, &mut Transform)>,
-    ) {
-        let Ok(camera) = camera.single() else { return };
-        for (item, mut transform) in &mut items {
-            if item.facing == HeldFacing::Billboard {
-                crate::folders::face_camera(&mut transform, camera, &facing);
-            }
         }
     }
 
@@ -5311,32 +5349,101 @@ mod tests {
     }
 
     #[test]
-    fn a_popped_out_card_stays_grabbed_where_it_was() {
+    fn a_popped_out_card_stays_grabbed_and_turns_without_a_jump() {
+        let size = crate::BILLBOARD_WORLD_SIZE;
+        let steep = crate::camera_look::MAX_CAMERA_PITCH;
+        // Nearly along each axis of the world, where a card that turns about
+        // that axis has the least to go by, and one view along none.
+        let views = [
+            (0.3, steep),
+            (0.3, -steep),
+            (0.09, 0.05),
+            (FRAC_PI_2 + 0.09, -0.05),
+            (0.4, 0.2),
+        ];
         for axis in [
             BillboardFacingAxis::All,
             BillboardFacingAxis::X,
             BillboardFacingAxis::Y,
+            BillboardFacingAxis::Z,
         ] {
-            let view =
-                Transform::from_xyz(2.0, 1.0, 5.0).with_rotation(fly_camera_rotation(0.4, 0.2));
-            let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::new(4.0, 3.0));
-            let (mut card, surface) = graspable(bounds, bounds);
-            card.facing = HeldFacing::Billboard;
-            let mut pose = Transform::from_translation(view.transform_point(Vec3::NEG_Z * 9.0));
-            let facing = BillboardFacingSettings { axis };
-            crate::folders::face_camera(&mut pose, &view, &facing);
-            let mut hold = Hold::grab(view, (card, surface), pose, Vec2::new(1.8, -1.3), axis);
-            for step in 0..60 {
-                let across = 0.5 + 0.4 * (step as f32 * 0.21).sin();
-                let down = 0.5 + 0.35 * (step as f32 * 0.13).cos();
-                let cursor = Hold::WINDOW * Vec2::new(across, down);
-                hold.point_at(cursor);
-                hold.update();
-                let slip = hold.slip(cursor);
-                assert!(
-                    slip < 4e-3,
-                    "{axis:?}: the card slipped {slip} at step {step}"
-                );
+            for (yaw, pitch) in views {
+                let context = format!("{axis:?} from yaw {yaw}, pitch {pitch}");
+                let view = Transform::from_xyz(2.0, 1.0, 5.0)
+                    .with_rotation(fly_camera_rotation(yaw, pitch));
+                let faced = |mut pose: Transform| {
+                    let facing = BillboardFacingSettings { axis };
+                    crate::folders::face_camera(&mut pose, &view, &facing);
+                    pose.rotation
+                };
+                let aside = Vec3::new(0.55, 0.0, -1.0).normalize() * 2.0 * size;
+                let mut pose = Transform::from_translation(view.transform_point(aside));
+                pose.rotation = faced(pose);
+                let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::splat(size));
+                let (mut card, surface) = graspable(bounds, bounds);
+                card.facing = HeldFacing::Billboard;
+                let spot = Vec2::new(0.45, 0.1) * size;
+                let mut hold = Hold::grab(view, (card, surface), pose, spot, axis);
+                let in_world = |seen: Transform| view * seen;
+
+                let start = hold.on_screen(pose.transform_point(spot.extend(0.0)));
+                let start = start.unwrap();
+                let center = Hold::WINDOW * 0.5;
+                // Where the axis is straight ahead, or anywhere.
+                let forward = view.rotation * Vec3::NEG_Z;
+                let ahead = Vec3::AXES
+                    .into_iter()
+                    .flat_map(|axis| [axis, -axis])
+                    .max_by(|left, right| left.dot(forward).total_cmp(&right.dot(forward)))
+                    .unwrap();
+                let along = hold.on_screen(view.translation + ahead * 10.0).unwrap();
+                let mut cursor = start;
+                let mut before = hold.update();
+                for target in [center, along, along * 2.0 - center, center, start, center] {
+                    let from = cursor;
+                    for step in 1..=40 {
+                        let ray_before = hold.spot_seen().normalize();
+                        cursor = from.lerp(target, step as f32 / 40.0);
+                        hold.point_at(cursor);
+                        let after = hold.update();
+                        let slip = hold.slip(cursor);
+                        assert!(slip < 1e-3, "{context}: it slipped by {slip} at {cursor}");
+                        let swept = ray_before.angle_between(hold.spot_seen().normalize());
+                        let turned = turned_by(before.rotation, after.rotation);
+                        assert!(
+                            turned <= swept * 1.1 + TURN_OVER_SPEED * 0.016 + 2e-3,
+                            "{context}: it jumped by {turned} at {cursor}"
+                        );
+                        before = after;
+                    }
+                    if target == start {
+                        // There it can both face the viewer and stay grabbed.
+                        before = hold.rest();
+                        let pose = in_world(before);
+                        let off = turned_by(pose.rotation, faced(pose));
+                        assert!(off < 2e-3, "{context}: it faces {off} aside");
+                    }
+                }
+
+                // Let go of, it stays there and turns to the viewer.
+                let select = mouse_button(&hold.app, Action::Select);
+                hold.app
+                    .world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .release(select);
+                for _ in 0..30 {
+                    let after = hold.update();
+                    let turned = turned_by(before.rotation, after.rotation);
+                    assert!(
+                        turned <= TURN_OVER_SPEED * 0.016 + 2e-3,
+                        "{context}: let go of, it jumped by {turned}"
+                    );
+                    assert!(after.translation.distance(before.translation) < 1e-3);
+                    before = after;
+                }
+                let pose = in_world(before);
+                let off = turned_by(pose.rotation, faced(pose));
+                assert!(off < 2e-3, "{context}: let go of, it faces {off} aside");
             }
         }
     }

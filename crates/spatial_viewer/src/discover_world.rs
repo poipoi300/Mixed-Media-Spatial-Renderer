@@ -53,7 +53,9 @@ use crate::discover_surface_mips::{
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::content_half_extents;
-use crate::manual_spacing::{handle_selection_and_drag, Placeable, PlaceableMoved};
+use crate::manual_spacing::{
+    handle_selection_and_drag, turned_over, Placeable, PlaceableMoved, SelectionState,
+};
 use crate::scene_obstacles::{allow_for_turning, Obstacle, SceneObstacles};
 use crate::scene_pointer::{
     PointerSurface, PointerTarget, Region, RegionShape, RightDragCursorState, ScenePointer,
@@ -264,7 +266,8 @@ struct DiscoverCardReturnArrow {
 
 /// One Review image card living in the world as a pure [`Placeable`].
 #[derive(Component)]
-struct DiscoverWorldCard {
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct DiscoverWorldCard {
     digest: String,
     material: Handle<StandardMaterial>,
     tile_rect: Rect,
@@ -2600,13 +2603,21 @@ fn drain_world_commands(
 }
 
 /// Keeps non-minimizing popped-out cards facing the camera identically to
-/// catalog billboards, honoring [`BillboardFacingSettings`].
+/// catalog billboards, honoring [`BillboardFacingSettings`]. The drag that
+/// holds a card turns it instead. Let go where it could not both face the
+/// camera and stay under the pointer, a card turns over to the camera.
 #[allow(clippy::type_complexity)]
-fn face_discover_cards(
+pub(crate) fn face_discover_cards(
+    time: Res<Time<Real>>,
     pause: Res<PauseMenuState>,
+    selection: Res<SelectionState>,
     facing: Option<Res<BillboardFacingSettings>>,
     cameras: Query<&Transform, (With<FlyCamera>, Without<DiscoverWorldCard>)>,
-    mut cards: Query<&mut Transform, (With<DiscoverWorldCard>, Without<DiscoverCardMinimize>)>,
+    mut cards: Query<
+        (Entity, &mut Transform),
+        (With<DiscoverWorldCard>, Without<DiscoverCardMinimize>),
+    >,
+    mut turning_over: Local<HashSet<Entity>>,
 ) {
     if pause.paused {
         return;
@@ -2616,12 +2627,23 @@ fn face_discover_cards(
     };
     let default_facing = BillboardFacingSettings::default();
     let facing = facing.as_deref().unwrap_or(&default_facing);
-    for mut transform in &mut cards {
+    turning_over.retain(|card| cards.contains(*card));
+    for (card, mut transform) in &mut cards {
+        if selection.drags_placeable(card) {
+            turning_over.insert(card);
+            continue;
+        }
         let mut faced = *transform;
         face_camera(&mut faced, camera, facing);
-        if !transform.rotation.abs_diff_eq(faced.rotation, 1e-5) {
-            transform.rotation = faced.rotation;
+        if transform.rotation.abs_diff_eq(faced.rotation, 1e-5) {
+            turning_over.remove(&card);
+            continue;
         }
+        transform.rotation = if turning_over.contains(&card) {
+            turned_over(transform.rotation, faced.rotation, 0.0, time.delta_secs())
+        } else {
+            faced.rotation
+        };
     }
 }
 
@@ -2802,7 +2824,7 @@ fn animate_minimizing_cards(
 mod tests {
     use super::*;
     use crate::image_loading::{billboard_rotation, BillboardWorldSize, MediaBillboard};
-    use crate::manual_spacing::{HeldFacing, SelectionState};
+    use crate::manual_spacing::HeldFacing;
     use crate::scene_pointer::ScenePointerPlugin;
     use crate::test_fixtures::{mouse_button, set_primary_cursor};
     use crate::video_controls::ray_rect_hit;
