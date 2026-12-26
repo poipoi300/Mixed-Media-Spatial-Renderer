@@ -26,6 +26,7 @@ use crate::image_loading::{
 };
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::ImagePointIndex;
+use crate::scene_pointer::ScenePointer;
 use crate::scenery::Simulation;
 use crate::{ExplorerScene, FlyCamera};
 
@@ -283,14 +284,34 @@ type ViewQuery<'w, 's> = Query<
     (With<FlyCamera>, Without<MediaBillboard>),
 >;
 
+/// The picture under the pointer.
+#[derive(SystemParam)]
+pub(crate) struct Hovered<'w> {
+    hover: Res<'w, BillboardHover>,
+    pointer: Option<Res<'w, ScenePointer>>,
+}
+
+impl Hovered<'_> {
+    fn growing_picture(&self) -> Option<usize> {
+        self.hover.image_id().filter(|_| self.hover.grows())
+    }
+
+    /// The button is down. What is pressed stays where it is under the
+    /// pointer, like the moment on a video's timeline.
+    fn is_pressed(&self) -> bool {
+        self.pointer.as_ref().is_some_and(|pointer| pointer.holds())
+    }
+}
+
 /// Draws the hovered picture as large as there is room for, and those the
 /// pointer left back at their own size, gradually while
-/// [`Animation::HoverGrowth`] plays. None is ever drawn past the room it has.
+/// [`Animation::HoverGrowth`] plays. None is ever drawn past the room it has,
+/// and one that is pressed waits to grow until it is let go.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grow_hovered_pictures(
     mut commands: Commands,
     mut growth: ResMut<HoverGrowth>,
-    hover: Res<BillboardHover>,
+    hover: Hovered,
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
     scene: Res<ExplorerScene>,
@@ -310,7 +331,7 @@ pub(crate) fn grow_hovered_pictures(
         Has<BillboardMotion>,
     )>,
 ) {
-    let hovered = hover.image_id().filter(|_| hover.grows());
+    let hovered = hover.growing_picture();
     if hovered.is_none() && growth.pictures.is_empty() {
         return;
     }
@@ -390,7 +411,14 @@ pub(crate) fn grow_hovered_pictures(
                 )
             });
         let most = room.clamp(1.0, MOST_GROWTH);
-        let target = if hovered == Some(image_id) { most } else { 1.0 };
+        let target = if hovered != Some(image_id) {
+            1.0
+        } else if hover.is_pressed() {
+            picture.velocity = 0.0;
+            picture.factor.min(most)
+        } else {
+            most
+        };
         let (mut factor, mut velocity) = if gradually {
             GROWTH_SPRING.advance_scalar(picture.factor, picture.velocity, target, seconds)
         } else {
@@ -675,6 +703,24 @@ mod tests {
             scale >= before && scale - before < 0.03,
             "{before} to {scale}"
         );
+    }
+
+    #[test]
+    fn a_picture_that_is_pressed_waits_to_grow_until_it_is_let_go() {
+        use crate::scene_pointer::PointerTarget;
+
+        let (mut app, _) = growing_app(true, false);
+        test_fixtures::advance_frames(&mut app, 4);
+        let pressed_at = drawn_factor(&app);
+        assert!(pressed_at > 1.0 && pressed_at < MOST_GROWTH, "{pressed_at}");
+        let mut pointer = ScenePointer::default();
+        pointer.hold_for_test(PointerTarget::Picture(ID), false);
+        app.insert_resource(pointer);
+        test_fixtures::advance_frames(&mut app, 30);
+        assert_eq!(drawn_factor(&app), pressed_at);
+        app.insert_resource(ScenePointer::default());
+        test_fixtures::advance_frames(&mut app, 60);
+        assert_eq!(drawn_factor(&app), MOST_GROWTH);
     }
 
     #[test]
