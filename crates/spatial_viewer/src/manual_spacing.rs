@@ -1531,7 +1531,15 @@ pub fn handle_selection_and_drag(
                     if let Some((surface, grabbed)) = in_hand {
                         let spot = hold.ray * desired_depth;
                         if let Some(faced) = surface.rotation_at(spot, &view) {
-                            hold.items[grabbed].seen = spot - faced * surface.anchor;
+                            let mut seen = spot - faced * surface.anchor;
+                            // Near a pole of its axis no way it faces has the
+                            // spot there, and it is drawn facing from where it
+                            // is. So it goes no further aside than that.
+                            if surface.turns_about_an_axis() {
+                                let right = faced * Vec3::X;
+                                seen -= right * right.dot(seen);
+                            }
+                            hold.items[grabbed].seen = seen;
                         }
                     }
                 }
@@ -5597,6 +5605,10 @@ mod tests {
 
     #[test]
     fn a_popped_out_card_stays_grabbed_and_turns_without_a_jump() {
+        /// Asked for at full speed since it was last cleared.
+        #[derive(Resource, Default)]
+        struct Drawn(bool);
+
         let size = crate::BILLBOARD_WORLD_SIZE;
         let steep = crate::camera_look::MAX_CAMERA_PITCH;
         // Nearly along each axis of the world, where a card that turns about
@@ -5631,6 +5643,9 @@ mod tests {
                 card.facing = HeldFacing::Billboard;
                 let spot = Vec2::new(0.45, 0.1) * size;
                 let mut hold = Hold::grab(view, (card, surface), pose, spot, axis);
+                hold.app.init_resource::<Drawn>().add_observer(
+                    |_: On<crate::frame_pacing::Draw>, mut drawn: ResMut<Drawn>| drawn.0 = true,
+                );
                 let in_world = |seen: Transform| view * seen;
 
                 let start = hold.on_screen(pose.transform_point(spot.extend(0.0)));
@@ -5679,11 +5694,17 @@ mod tests {
                     .resource_mut::<ButtonInput<MouseButton>>()
                     .release(select);
                 for _ in 0..30 {
+                    hold.app.world_mut().resource_mut::<Drawn>().0 = false;
                     let after = hold.update();
                     let turned = turned_by(before.rotation, after.rotation);
                     assert!(
                         turned <= TURN_OVER_SPEED * 0.016 + 2e-3,
                         "{context}: let go of, it jumped by {turned}"
+                    );
+                    let drawn = hold.app.world().resource::<Drawn>().0;
+                    assert!(
+                        drawn || turned < 2e-3,
+                        "{context}: it turned by {turned} at the speed of rest"
                     );
                     assert!(after.translation.distance(before.translation) < 1e-3);
                     before = after;

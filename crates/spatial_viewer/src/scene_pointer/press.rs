@@ -19,6 +19,9 @@ const CLICK_HOLD_SECONDS: f64 = 0.35;
 /// motion is in other units, before the system sped it up.
 const CURSOR_GAIN: f32 = 4.0;
 
+/// What a click is on, and where on it.
+pub(super) type Clicked = (PointerTarget, Region);
+
 /// The keys and buttons that press.
 #[derive(SystemParam)]
 pub(super) struct PressInput<'w> {
@@ -83,6 +86,9 @@ pub(super) struct Press {
     square_on: GlobalTransform,
     /// Its last place on the window.
     cursor: Option<Vec2>,
+    /// That place, as its direction in the view when a look-drag took the
+    /// cursor: the window may change its size meanwhile.
+    seen: Option<Vec3>,
     /// That place, from the window's cursor.
     offset: Vec2,
     /// A look-drag has had the cursor since the system last told its place.
@@ -126,6 +132,7 @@ impl Press {
             view_turn: view.rotation,
             square_on: square_on.into(),
             cursor: aim.cursor,
+            seen: None,
             offset: Vec2::ZERO,
             adrift: false,
             left_at: None,
@@ -162,10 +169,10 @@ impl Press {
 
     /// What in the scene it clicked and when it came, if the click can be part
     /// of a double-click.
-    pub(super) fn plain_click(&self) -> Option<(PointerTarget, f64)> {
+    pub(super) fn plain_click(&self) -> Option<(Clicked, f64)> {
         let is_plain = self.is_click && self.selects && !self.stands_alone;
         let on = self.clicks_on.target().filter(|_| is_plain)?;
-        Some((on.target.clone(), self.since))
+        Some(((on.target.clone(), on.region), self.since))
     }
 
     /// What it is to the interface, when that is what it is made with.
@@ -284,11 +291,21 @@ impl Press {
         cursor: Option<Vec2>,
         looked_from: Option<Vec2>,
         surfaces: &Query<&GlobalTransform>,
+        in_view: impl Fn(Vec3) -> Option<Vec2>,
     ) {
+        let was_adrift = std::mem::replace(&mut self.adrift, true);
+        if !was_adrift {
+            self.seen = self.aim.view_ray;
+        }
+        // Anything less is rounding, and would nudge what is held.
+        let is_elsewhere = |place: &Vec2| self.cursor.is_none_or(|at| at.distance(*place) > 0.01);
+        if let Some(place) = self.seen.and_then(in_view).filter(is_elsewhere) {
+            self.cursor = Some(place);
+        }
         self.aim = Aim::default();
         self.left_at = cursor;
         self.looked_from = looked_from;
-        if std::mem::replace(&mut self.adrift, true) {
+        if was_adrift {
             return;
         }
         // What it holds may have moved since the pointer was last on it, as a

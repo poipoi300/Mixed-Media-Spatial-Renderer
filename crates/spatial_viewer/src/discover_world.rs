@@ -2041,8 +2041,9 @@ fn route_discover_pointer(
         capture.pointer_over_ui = true;
     }
     // Discover's hovers and tooltips stay quiet while the view turns past it.
+    // A press is told all the same, up to its release.
     let looking = right_drag.is_some_and(|drag| drag.look_dragging());
-    pointer.cursor = cursor.filter(|_| !looking);
+    pointer.cursor = cursor.filter(|_| !looking || pointer.button != PanelButton::Up);
 }
 
 fn spawn_card(
@@ -2621,6 +2622,7 @@ fn drain_world_commands(
 /// camera and stay under the pointer, a card turns over to the camera.
 #[allow(clippy::type_complexity)]
 pub(crate) fn face_discover_cards(
+    mut commands: Commands,
     time: Res<Time<Real>>,
     pause: Res<PauseMenuState>,
     selection: Res<SelectionState>,
@@ -2653,6 +2655,7 @@ pub(crate) fn face_discover_cards(
             continue;
         }
         transform.rotation = if turning_over.contains(&card) {
+            commands.trigger(crate::frame_pacing::Draw);
             turned_over(transform.rotation, faced.rotation, 0.0, time.delta_secs())
         } else {
             faced.rotation
@@ -2898,6 +2901,47 @@ mod tests {
         camera
             .world_to_viewport(pose, point)
             .expect("it is in view")
+    }
+
+    #[test]
+    fn the_panel_is_told_a_press_while_the_view_turns_but_no_hover() {
+        use bevy::input::mouse::MouseMotion;
+        use spatial_viewer_ui::Action;
+
+        let mut app = pointer_app();
+        let middle = Vec2::new(400.0, 300.0);
+        let size = UVec2::new(800, 600);
+        let window =
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), size, Some(middle));
+        let _ = spawn_gallery(&mut app);
+        let turn = |app: &mut App, action: Action, state: ButtonState| {
+            let button = mouse_button(app, action);
+            app.world_mut()
+                .write_message(WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
+        };
+        // Once a frame has run: the button, and whether it has a place.
+        let told = |app: &mut App| {
+            app.update();
+            let pointer = app.world().resource::<DiscoverUiPointer>();
+            (pointer.button, pointer.cursor.is_some())
+        };
+        assert_eq!(told(&mut app), (PanelButton::Up, true), "it is hovered");
+        turn(&mut app, Action::Look, ButtonState::Pressed);
+        app.update();
+        let delta = Vec2::new(20.0, 0.0);
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion { delta }));
+        assert_eq!(told(&mut app), (PanelButton::Up, false), "it is quiet");
+        turn(&mut app, Action::Select, ButtonState::Pressed);
+        assert_eq!(told(&mut app), (PanelButton::Pressed, true));
+        assert_eq!(told(&mut app), (PanelButton::Held, true));
+        turn(&mut app, Action::Select, ButtonState::Released);
+        assert_eq!(told(&mut app), (PanelButton::Released, true));
+        assert_eq!(told(&mut app), (PanelButton::Up, false));
     }
 
     #[test]

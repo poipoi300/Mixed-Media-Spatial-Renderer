@@ -139,6 +139,35 @@ fn a_press_that_carried_something_is_no_click() {
 }
 
 #[test]
+fn a_right_click_ends_the_click_before_it() {
+    let (mut view, picture) = over_picture();
+    click(&mut view, 1, 0.0);
+    assert!(view.right_click().is_some());
+    assert_eq!(click(&mut view, 1, 0.0), None);
+    assert_eq!(click(&mut view, 1, 0.0), Some(picture));
+}
+
+#[test]
+fn a_double_click_is_twice_on_the_same_part_of_a_thing() {
+    let mut view = View::over(&[]);
+    let (card, _) = view.place(Kind::Card, FAR);
+    let on_body = view.cursor;
+    let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+    let button = crate::discover_world::card_return_button_center(half, BILLBOARD_WORLD_SIZE);
+    // The card is square to the view, and its middle under the pointer.
+    let pixels = View::SIZE.y as f32 * 0.5 / (std::f32::consts::FRAC_PI_8.tan() * FAR);
+    let on_button = on_body + button * Vec2::new(pixels, -pixels);
+    view.point_at(on_button);
+    let region = |view: &mut View| spot(view.frame().owner()).map(|(_, region)| region);
+    assert_eq!(region(&mut view), Some(Region::Control));
+    click(&mut view, 1, 0.0);
+    view.point_at(on_body);
+    assert_eq!(region(&mut view), Some(Region::Handle));
+    assert_eq!(click(&mut view, 1, 0.0), None);
+    assert_eq!(click(&mut view, 1, 0.0), Some(card));
+}
+
+#[test]
 fn clicks_that_come_within_one_slow_frame_are_a_double_click_all_the_same() {
     /// What `input` double-clicks when one frame gets all of it, for each
     /// frame that tells a part of it.

@@ -47,12 +47,22 @@ pub(super) fn route_input(
 ) {
     let looking = look.is_some_and(|state| state.look_dragging());
     for (root, mut frame, pose) in &mut frames {
-        let region = pointer.on(root).filter(|_| !looking).map(|hit| hit.region);
-        let hovered = region == Some(Region::Handle);
+        let region = pointer.on(root).map(|hit| hit.region);
         let edge = match region {
             Some(Region::Edge(edge)) if frame.limits.is_some() => edge,
             _ => IVec2::ZERO,
         };
+        if edge != IVec2::ZERO {
+            if let Some(hit) = pointer.pressed().and_then(|owner| owner.on(root)) {
+                *held = Some((
+                    root,
+                    ResizeDrag::begin(&frame.geometry, pose, edge, hit.point),
+                ));
+            }
+        }
+        // Its looks stay quiet while the view turns past it.
+        let hovered = !looking && region == Some(Region::Handle);
+        let edge = if looking { IVec2::ZERO } else { edge };
         if (frame.hovered, frame.resize_edge) != (hovered, edge) {
             frame.hovered = hovered;
             frame.resize_edge = edge;
@@ -66,14 +76,6 @@ pub(super) fn route_input(
                 });
             } else if edge != IVec2::ZERO {
                 ui.request(cursor(edge));
-            }
-        }
-        if edge != IVec2::ZERO {
-            if let Some(hit) = pointer.pressed().and_then(|owner| owner.on(root)) {
-                *held = Some((
-                    root,
-                    ResizeDrag::begin(&frame.geometry, pose, edge, hit.point),
-                ));
             }
         }
     }
