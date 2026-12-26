@@ -206,11 +206,17 @@ what's resident, decode time, camera motion, and available memory.
 Every picture is sampled with a mip bias of −0.5, at any spatial render scale:
 at zero, trilinear filtering leaves it about a fifth softer than a clean
 downscale to its size on screen. Whole-view DLSS uses log₂(render/output) for
-the resolution it reconstructs, with a second log₂ term adding up to one more mip of detail at 2×.
-Hero reads that bias
-through `StandardMaterial`. Base and Mid scale both UV derivatives by
-`exp2(bias)` before edge inset and sampling in both color and alpha-mask
-passes. All three tiers use trilinear filtering with 16× anisotropy.
+the resolution it reconstructs, with a second log₂ term adding up to one more
+mip of detail at 2×. Hero reads that bias through `StandardMaterial`. Base and
+Mid scale both UV derivatives by `exp2(bias)` before edge inset and sampling in
+both color and alpha-mask passes. All three tiers use trilinear filtering with
+16× anisotropy.
+
+Pictures in the interface, such as Discover's tiles, get the same bias
+(`ui_picture_bias.rs`). Bevy's interface shader has no place for one, so its one
+sampling call is replaced as it loads. After a Bevy update that changes the call,
+a test fails and says what to adapt; the viewer itself keeps Bevy's shader and
+logs a warning.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 
