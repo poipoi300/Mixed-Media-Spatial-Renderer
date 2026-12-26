@@ -88,13 +88,6 @@ impl Steering {
     ) -> Quat {
         let mut next = rotation;
         let free = mode != CameraMode::LevelHorizon;
-        if input.turn != Vec2::ZERO {
-            next = if free {
-                turned_freely(next, input.turn)
-            } else {
-                turned_level(next, input.turn)
-            };
-        }
         let roll = if free { input.roll } else { 0.0 };
         if input.turn != Vec2::ZERO || roll != 0.0 {
             self.by_hand = true;
@@ -108,7 +101,15 @@ impl Steering {
         }
         let steps = (seconds / MAX_STEP_SECONDS).ceil().max(1.0);
         let step = seconds / steps;
+        let turn = input.turn / steps;
         for _ in 0..steps as u32 {
+            if turn != Vec2::ZERO {
+                next = if free {
+                    turned_freely(next, turn)
+                } else {
+                    turned_level(next, turn)
+                };
+            }
             next = self.rolled(next, roll, step);
             next = self.eased_level(next, mode, step, input.instant);
             if roll == 0.0 {
@@ -695,6 +696,22 @@ mod tests {
                 }
             }
             tilts
+        }
+        // Turning at the same time, evenly for a second.
+        let turned = |hz: u32| {
+            let mut steering = Steering::default();
+            let input = LookInput {
+                turn: Vec2::new(1.2, -0.7) / hz as f32,
+                roll: 1.0,
+                ..default()
+            };
+            (0..hz).fold(Quat::IDENTITY, |rotation, _| {
+                steering.step(rotation, input, CameraMode::FreeLook, 1.0 / hz as f32)
+            })
+        };
+        for hz in [10, 30, 60, 144] {
+            let off = angle_between(turned(hz), turned(240)).to_degrees();
+            assert!(off < 0.2, "{off} degrees off at {hz} Hz");
         }
         for (mode, level) in [
             (CameraMode::FreeLook, false),
