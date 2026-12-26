@@ -455,45 +455,42 @@ mod tests {
 
     #[test]
     fn the_last_colors_do_not_undo_what_was_found_without_them() {
-        // Pin the low edge seeds plus a deterministic seeded sample spread
-        // across u64 space so regressions are caught without 200 serial solves.
-        let mut seeds: Vec<u64> = (0..8).collect();
-        let mut state = 0x517c_c1b7_2722_0a95u64;
-        for _ in 0..24 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seeds.push(state);
-        }
-        for seed in seeds {
-            let (problem, thumbnails) = problem(3, seed);
-            let latest = std::cell::RefCell::new(Vec::new());
-            let mut found = Vec::new();
-            let mut known = 0;
-            let _ = solve(
-                &problem,
-                |idle| {
-                    let arrived = if idle && known < 3 {
-                        found = latest.borrow().clone();
-                        known += 1;
-                        vec![(known - 1, thumbnails[known - 1])]
-                    } else {
-                        Vec::new()
-                    };
-                    Colors {
-                        arrived,
-                        complete: known == 3,
+        const THREADS: u64 = 8;
+        std::thread::scope(|scope| {
+            for first in 0..THREADS {
+                scope.spawn(move || {
+                    for seed in (first..200).step_by(THREADS as usize) {
+                        let (problem, thumbnails) = problem(3, seed);
+                        let latest = std::cell::RefCell::new(Vec::new());
+                        let mut found = Vec::new();
+                        let mut known = 0;
+                        let _ = solve(
+                            &problem,
+                            |idle| {
+                                let arrived = if idle && known < 3 {
+                                    found = latest.borrow().clone();
+                                    known += 1;
+                                    vec![(known - 1, thumbnails[known - 1])]
+                                } else {
+                                    Vec::new()
+                                };
+                                Colors {
+                                    arrived,
+                                    complete: known == 3,
+                                }
+                            },
+                            |progress| {
+                                latest.replace(progress.positions.to_vec());
+                                ControlFlow::Continue(())
+                            },
+                        );
+                        let before = loss_of(&problem, &thumbnails, &found);
+                        let after = loss_of(&problem, &thumbnails, &latest.borrow());
+                        assert!(after <= before * 1.0001, "seed {seed}: {before} to {after}");
                     }
-                },
-                |progress| {
-                    latest.replace(progress.positions.to_vec());
-                    ControlFlow::Continue(())
-                },
-            );
-            let before = loss_of(&problem, &thumbnails, &found);
-            let after = loss_of(&problem, &thumbnails, &latest.borrow());
-            assert!(after <= before * 1.0001, "seed {seed}: {before} to {after}");
-        }
+                });
+            }
+        });
     }
 
     #[test]

@@ -4784,8 +4784,10 @@ mod tests {
     /// landscape, and square) plus a seeded sample of non-block-aligned sizes.
     #[test]
     fn the_vram_estimate_matches_what_encoding_actually_produces() {
+        // One catalog-sized picture: small ones never reach the size limits.
         let mut cases = vec![
-            (128u32, 192u32),
+            (4031u32, 2887u32),
+            (128, 192),
             (192, 256),
             (300, 200),
             (256, 256),

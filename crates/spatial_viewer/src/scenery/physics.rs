@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn a_wall_of_pictures_can_settle_on_the_lake_without_stacking() {
         let unit = 4.;
-        let mut bodies: Vec<_> = (0..4 * 24)
+        let mut bodies: Vec<_> = (0..4 * 48)
             .map(|id| card(id, Vec3::new((id % 4) as f32, (id / 4) as f32, 0.) * unit))
             .collect();
         let basin = Basin::new(bounds_of(bodies.iter().map(|body| body.anchor)), unit);
@@ -321,7 +321,7 @@ mod tests {
         };
         surface.waves.set_amplitude(settings.waves);
         let mut solver = Solver::default();
-        for _ in 0..900 {
+        for _ in 0..1_200 {
             solver.tick(1. / 60., &mut bodies, &mut surface, basin, &settings);
         }
         for body in &bodies {
@@ -342,8 +342,8 @@ mod tests {
     #[test]
     fn very_high_3d_tower_collapses_completely_to_the_lake() {
         let unit = 4.;
-        // 2x2 footprint x 48 levels = 192 stacked billboards (192 world units high)
-        let mut bodies: Vec<_> = (0..192)
+        // 2x2 footprint x 120 levels = 480 stacked billboards (480 world units high)
+        let mut bodies: Vec<_> = (0..480)
             .map(|id| {
                 let col = id % 4;
                 let level = id / 4;
@@ -362,7 +362,7 @@ mod tests {
         };
         surface.waves.set_amplitude(settings.waves);
         let mut solver = Solver::default();
-        for _ in 0..600 {
+        for _ in 0..900 {
             solver.tick(1. / 60., &mut bodies, &mut surface, basin, &settings);
         }
         for body in &bodies {
