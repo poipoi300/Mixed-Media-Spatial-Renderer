@@ -487,14 +487,9 @@ impl ActiveVideoPlayback {
                 // On a downlevel device the decoder worker prepares the
                 // same linear-light RGBA mip chain as a still poster.
                 if storage_limit.is_none() {
-                    use crate::media_decode::{
-                        encode_billboard_surface, BillboardTextureFormat, DecodedImage,
-                    };
+                    use crate::media_decode::{video_mips, DecodedImage};
                     let image = DecodedImage::video(frame.source, frame.bytes, side);
-                    frame.bytes = encode_billboard_surface(&image, BillboardTextureFormat::Rgba8)
-                        .surface
-                        .expect("nonempty video frame")
-                        .pixels;
+                    frame.bytes = video_mips(image.rgba, frame.size).0;
                     frame.cpu_mips = true;
                 }
                 queue.reserve(frame.bytes.len());

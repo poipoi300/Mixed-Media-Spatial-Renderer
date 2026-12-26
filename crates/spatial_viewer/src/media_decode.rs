@@ -137,9 +137,9 @@ impl DecodedImage {
         let rgba = if output == size {
             rgba
         } else {
-            spatial_api::resample::downsample_rgba8_linear_antiring(
-                &rgba, size.x, size.y, output.x, output.y,
-            )
+            let mut pixels = vec![0; output.x as usize * output.y as usize * 4];
+            resample_video(&rgba, size, output, &mut pixels);
+            pixels
         };
         Self {
             side: output.max_element(),
@@ -157,6 +157,59 @@ impl DecodedImage {
         }) as usize
             * 4
     }
+}
+
+// Cap auxiliary workers across all posters and players. A decoder never
+// waits for another decoder and can always process a band on its own.
+fn resample_video(src: &[u8], source: UVec2, size: UVec2, dst: &mut [u8]) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    };
+    static SPARE: LazyLock<AtomicUsize> = LazyLock::new(|| {
+        AtomicUsize::new(std::thread::available_parallelism().map_or(0, |n| n.get() - 1))
+    });
+    // Small mips cost less than starting a thread. One worker per 64 Ki
+    // source pixels, up to eight including the caller, amortizes startup.
+    let extra = (src.len() / (4 * 65536)).saturating_sub(1).min(7);
+    let borrowed = if extra == 0 {
+        0
+    } else {
+        SPARE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(extra))
+            })
+            .unwrap()
+            .min(extra)
+    };
+    spatial_api::resample::downsample_rgba8_linear_antiring_parallel_into(
+        src,
+        source.x,
+        source.y,
+        size.x,
+        size.y,
+        dst,
+        borrowed + 1,
+    );
+    if borrowed > 0 {
+        SPARE.fetch_add(borrowed, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn video_mips(mut pixels: Vec<u8>, mut size: UVec2) -> (Vec<u8>, u32) {
+    let levels = hero_mip_level_count(size.x, size.y);
+    pixels
+        .reserve_exact(BillboardTextureFormat::Rgba8.surface_bytes(size.x, size.y) - pixels.len());
+    let mut start = 0;
+    for _ in 1..levels {
+        let next = (size / 2).max(UVec2::ONE);
+        let offset = pixels.len();
+        pixels.resize(offset + next.x as usize * next.y as usize * 4, 0);
+        let (prev, dst) = pixels.split_at_mut(offset);
+        resample_video(&prev[start..], size, next, dst);
+        (size, start) = (next, offset);
+    }
+    (pixels, levels)
 }
 
 pub fn video_extent(size: UVec2, limit: u32) -> UVec2 {
@@ -1440,26 +1493,7 @@ pub fn encode_billboard_surface(
     let texels = u64::from(width) * u64::from(height);
     let encode_start = Instant::now();
     let (pixels, mip_level_count) = if decoded.video_size.is_some() {
-        let levels = hero_mip_level_count(width, height);
-        let mut pixels = rgba;
-        pixels.reserve_exact(format.surface_bytes(width, height) - pixels.len());
-        let (mut w, mut h, mut start) = (width, height, 0);
-        for _ in 1..levels {
-            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-            let next = pixels.len();
-            pixels.resize(next + (nw * nh * 4) as usize, 0);
-            let (prev, dst) = pixels.split_at_mut(next);
-            spatial_api::resample::downsample_rgba8_linear_antiring_into(
-                &prev[start..],
-                w,
-                h,
-                nw,
-                nh,
-                dst,
-            );
-            (w, h, start) = (nw, nh, next);
-        }
-        (pixels, levels)
+        video_mips(rgba, UVec2::new(width, height))
     } else {
         encode_rgba_mip_chain(rgba, width, height, format, alpha)
     };
@@ -5365,6 +5399,31 @@ mod tests {
                     .has_alpha
             );
         }
+    }
+
+    #[test]
+    fn video_cpu_fallback_matches_serial_resampling_through_the_last_mip() {
+        let size = UVec2::new(641, 361);
+        let rgba = (0..size.x * size.y * 4)
+            .map(|i| (i.wrapping_mul(0x9e3779b9) >> 24) as u8)
+            .collect::<Vec<_>>();
+        let image = DecodedImage::video(size, rgba.clone(), 513);
+        let (pixels, levels) = video_mips(image.rgba, image.content.size());
+        let mut expected = rgba;
+        let mut source = size;
+        let mut output = image.content.size();
+        let mut rest = pixels.as_slice();
+        for _ in 0..levels {
+            expected = spatial_api::resample::downsample_rgba8_linear_antiring(
+                &expected, source.x, source.y, output.x, output.y,
+            );
+            assert!(rest.starts_with(&expected));
+            rest = &rest[expected.len()..];
+            source = output;
+            output = (output / 2).max(UVec2::ONE);
+        }
+        assert!(rest.is_empty());
+        assert_eq!(source, UVec2::ONE);
     }
 
     #[test]
