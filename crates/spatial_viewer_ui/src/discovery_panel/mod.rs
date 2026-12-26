@@ -1,4 +1,4 @@
-//! Discover & Semantic Target-Vector modal (`PauseScreen::Discover`), capability-
+//! Discover & Semantic Target-Vector modal, capability-
 //! gated entry point, and three-anchor shell (Header tabs + persistent Undo strip +
 //! fixed-CTA Action bar) hosting the Target, Pools & Search, Review, and In-Modal
 //! Preview workspaces.
@@ -37,6 +37,7 @@ use crate::menu_style::{
     key_node, menu_chassis, spawn_chip_with, spawn_key, spawn_menu_head_slots,
     spawn_segmented_with, MenuInk, MenuText, RestingRim, SMALL_KEY_HEIGHT,
 };
+use crate::pause_window::PageListKey;
 use crate::set;
 use crate::{
     display_if, ButtonInteractionQuery, ControlPanelState, PauseMenuState, TextEntry,
@@ -479,6 +480,7 @@ pub fn input(
     mut ui_capture: Option<ResMut<crate::UiInputCapture>>,
     mut entry: ResMut<TextEntry>,
     mut controls: ResMut<ControlPanelState>,
+    mut focus: Option<ResMut<crate::MenuFocus>>,
     buttons: ButtonInteractionQuery,
 ) {
     let pressed_open = buttons.iter().any(|(interaction, button)| {
@@ -495,6 +497,7 @@ pub fn input(
             ui_capture.as_deref_mut(),
             &mut entry,
             &mut controls,
+            focus.as_deref_mut(),
         );
     }
 }
@@ -507,6 +510,7 @@ pub(crate) fn open(
     ui_capture: Option<&mut crate::UiInputCapture>,
     entry: &mut TextEntry,
     controls: &mut ControlPanelState,
+    focus: Option<&mut crate::MenuFocus>,
 ) {
     if !panel.available() {
         return;
@@ -516,6 +520,10 @@ pub(crate) fn open(
     // not cover the in-world gallery billboard.
     controls.pill_expanded = false;
     entry.cancel();
+    // Discover's own keys work from the start, also when a key opened it.
+    if let Some(focus) = focus {
+        focus.leave();
+    }
     panel.open_plain();
     crate::open_discovery_with_capture(pause, in_world, ui_capture);
 }
@@ -574,18 +582,19 @@ fn style_close_key(
 /// Entry-button visibility and pending count badge (`Discover images…  (128)`).
 pub fn display(
     panel: Res<Panel>,
-    mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton)>,
+    mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton, Has<PageListKey>)>,
     mut labels: Query<&mut Text, With<OpenLabel>>,
 ) {
     if !panel.is_changed() {
         return;
     }
     let available = panel.available();
-    for (mut node, key, button) in &mut keys {
+    for (mut node, key, button, in_page_list) in &mut keys {
         if matches!(button, ViewerUiButton::Discover(Action::Open)) {
             key.map_unchanged(|key| &mut key.disabled)
                 .set_if_neq(!available);
-            set!(node.display = display_if(available));
+            // The page list keeps its places and only dims the key.
+            set!(node.display = display_if(available || in_page_list));
         }
     }
     let count = panel.effective_pending_count();
@@ -1228,5 +1237,36 @@ mod tests {
             app.world().resource::<crate::UiInputCapture>().menu_open,
             "opening 2D Discover must set menu_open immediately in the same Update frame"
         );
+    }
+
+    #[test]
+    fn the_page_list_keeps_its_discover_key_when_nothing_can_be_searched() {
+        let mut app = App::new();
+        app.init_resource::<Panel>().add_systems(Update, display);
+        let action = ViewerUiButton::Discover(Action::Open);
+        let world = app.world_mut();
+        let listed = world.spawn((Node::default(), HudKey::flat(), action, PageListKey));
+        let listed = listed.id();
+        let elsewhere = world
+            .spawn((Node::default(), HudKey::raised(), action))
+            .id();
+        for can_search in [false, true] {
+            if can_search {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+                    generation: (1, 1),
+                    plugin_id: "gallery".into(),
+                    label: "Gallery".into(),
+                });
+            }
+            app.update();
+            let world = app.world();
+            for key in [listed, elsewhere] {
+                assert_eq!(world.get::<HudKey>(key).unwrap().disabled, !can_search);
+            }
+            assert_eq!(world.get::<Node>(listed).unwrap().display, Display::Flex);
+            let display = world.get::<Node>(elsewhere).unwrap().display;
+            assert_eq!(display, display_if(can_search));
+        }
     }
 }

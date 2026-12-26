@@ -16,11 +16,11 @@ machine the viewer runs on, and windows are not catalog files.
 | Other Wayland compositors (outer windows) | With `ext-foreign-toplevel-list-v1` | Per-toplevel image-copy capture where exposed | View-only |
 | macOS and X11 | Unavailable | Unavailable | Unavailable |
 
-On Linux (Wayland), the **Windows** pause screen offers two complementary modes:
+On Linux (Wayland), the menu's **Windows** page offers two complementary modes:
 
 - **Built-in viewer session (unprivileged, compositor-agnostic):** The viewer hosts
   an embedded Wayland compositor (with optional `xwayland-satellite` support for
-  X11 apps). Launching an app from the Windows screen—or setting `WAYLAND_DISPLAY`
+  X11 apps). Launching an app from the Windows page—or setting `WAYLAND_DISPLAY`
   to the session socket—brings its windows directly into the world with full
   hover, 3D-projected drags, scroll, popups, right-drag look, and keyboard focus
   requiring no elevated permissions and no password prompt.

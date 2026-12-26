@@ -12,12 +12,13 @@ use crate::input_bindings::{
     capture_binding, read_controls, update_typing_focus, Chord, Input, Modifier, Modifiers,
 };
 use crate::menu_layout_tests::{
-    inherit_visibility, inside, layout_app, layout_camera, layout_fixture, rect, same, show,
-    SCREENS,
+    inherit_visibility, inside, layout_app, layout_camera, layout_fixture, rect, same, same_panel,
+    show, SCREENS,
 };
 use crate::menu_style::{
-    menu_chassis, spawn_menu_body, spawn_slider, ActiveMenuSlider, MenuSlider,
+    menu_chassis, spawn_menu_body, spawn_slider, ActiveMenuSlider, MenuScrollBody, MenuSlider,
 };
+use crate::pause_window::PageListKey;
 use crate::{
     dragged_sliders, handle_pause_menu_buttons, handle_text_entry_keyboard, update_pause_panels,
     Action, BindingEditor, ButtonInteractionQuery, ComboboxPlugin, ControlBindings, ControlInput,
@@ -463,14 +464,14 @@ fn arrows_move_a_slider_to_every_value_its_page_takes() {
 fn the_focused_control_is_scrolled_into_view() {
     let mut app = bare_menu();
     let mut keys = Vec::new();
-    let mut panel = menu_chassis(ViewerUiPanel::PauseSettings, 300.0);
+    let mut panel = menu_chassis(ViewerUiPanel::PauseWindow, 300.0);
     panel.0.display = Display::Flex;
     panel.0.height = Val::Px(200.0);
     app.world_mut()
         .commands()
         .spawn(panel)
         .with_children(|panel| {
-            spawn_menu_body(panel, PauseScreen::Settings, |body| {
+            spawn_menu_body(panel, MenuScrollBody::Page(PauseScreen::Settings), |body| {
                 for _ in 0..30 {
                     keys.push(body.spawn((key_node(), HudKey::raised())).id());
                 }
@@ -595,8 +596,11 @@ fn enter_opens_a_text_box_without_typing_and_tab_leaves_it() {
     }
 }
 
+/// Enter on a page's key opens the page and leaves the focus on the list, so
+/// the arrows go on to the next page. Right crosses to the page and Tab comes
+/// back around.
 #[test]
-fn a_page_opened_by_key_gives_the_focus_back_when_it_closes() {
+fn the_page_list_keeps_the_focus_while_it_opens_pages() {
     let mut app = layout_app(SIZE);
     with_keyboard(&mut app);
     app.init_resource::<crate::RenderResolutionSettings>()
@@ -612,53 +616,47 @@ fn a_page_opened_by_key_gives_the_focus_back_when_it_closes() {
         );
     app.update();
     app.update();
-    let settings = button(&mut app, ViewerUiButton::PauseSettings);
-    go_to(&mut app, KeyCode::ArrowDown, settings);
-    tap(&mut app, KeyCode::Enter);
-    assert_eq!(
-        app.world().resource::<PauseMenuState>().screen,
-        PauseScreen::Settings
-    );
-    let panel = |app: &mut App, wanted: ViewerUiPanel| {
-        let world = app.world_mut();
-        world
-            .query::<(Entity, &ViewerUiPanel)>()
-            .iter(world)
-            .find_map(|(entity, panel)| same(panel, &wanted).then_some(entity))
-            .unwrap()
-    };
-    let page = panel(&mut app, ViewerUiPanel::PauseSettings);
-    let first = ringed(&mut app).expect("the page has the focus");
-    assert!(inside(app.world(), first, page));
+    for page in [PauseScreen::Settings, PauseScreen::Animations] {
+        let key = page_key(&mut app, page);
+        go_to(&mut app, KeyCode::ArrowDown, key);
+        tap(&mut app, KeyCode::Enter);
+        assert!(app.world().resource::<PauseMenuState>().shows(page));
+        assert_eq!(ringed(&mut app), Some(key));
 
-    let footer = {
-        let world = app.world_mut();
-        world
-            .query::<(Entity, &ViewerUiButton)>()
-            .iter(world)
-            .find_map(|(entity, button)| {
-                (same(button, &ViewerUiButton::PauseBack) && inside(world, entity, page))
-                    .then_some(entity)
-            })
-            .unwrap()
-    };
-    // Back is a press like any other.
-    tap_with_shift(&mut app, KeyCode::Tab);
-    let back = ringed(&mut app).unwrap();
-    assert_eq!(back, footer);
-    tap(&mut app, KeyCode::Space);
-    assert_eq!(
-        app.world().resource::<PauseMenuState>().screen,
-        PauseScreen::Main
-    );
-    assert_eq!(ringed(&mut app), Some(settings));
-    tap(&mut app, KeyCode::Enter);
-    assert_eq!(ringed(&mut app), Some(first), "the page starts over");
+        tap(&mut app, KeyCode::ArrowRight);
+        let control = ringed(&mut app).expect("the page has the focus");
+        let node = {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find_map(|(entity, panel)| {
+                    same_panel(panel, &ViewerUiPanel::PausePage(page)).then_some(entity)
+                })
+                .unwrap()
+        };
+        assert!(inside(app.world(), control, node), "{page:?}");
+        // Not with Left, which moves the slider General starts with.
+        let general = page_key(&mut app, PauseScreen::Settings);
+        go_to(&mut app, KeyCode::Tab, general);
+    }
 
     app.world_mut().resource_mut::<PauseMenuState>().resume();
     app.update();
     app.update();
     assert_eq!(ringed(&mut app), None);
+}
+
+/// The key of `page` in the page list.
+fn page_key(app: &mut App, page: PauseScreen) -> Entity {
+    let world = app.world_mut();
+    world
+        .query_filtered::<(Entity, &ViewerUiButton), With<PageListKey>>()
+        .iter(world)
+        .find_map(|(entity, button)| {
+            matches!(button, ViewerUiButton::PausePage(to) if *to == page).then_some(entity)
+        })
+        .unwrap()
 }
 
 /// The texts in `control`, to name it in a failure.
@@ -685,16 +683,8 @@ fn tab_reaches_every_control_of_every_page_and_shows_it() {
         {
             let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
             menu.screen = match screen.panel {
-                ViewerUiPanel::PauseSettings => PauseScreen::Settings,
-                ViewerUiPanel::PauseAnimations => PauseScreen::Animations,
-                ViewerUiPanel::PauseWindows => PauseScreen::Windows,
-                ViewerUiPanel::PausePlugins => PauseScreen::Plugins,
-                ViewerUiPanel::PauseControls => PauseScreen::Controls,
-                ViewerUiPanel::PauseExperimental => PauseScreen::Experimental,
-                ViewerUiPanel::PauseScenery => PauseScreen::Scenery,
-                ViewerUiPanel::PauseComponents => PauseScreen::Components,
-                ViewerUiPanel::StartOverlay => PauseScreen::CatalogOptions,
-                _ => PauseScreen::Main,
+                ViewerUiPanel::PausePage(page) => page,
+                _ => PauseScreen::default(),
             };
             if same(&screen.panel, &ViewerUiPanel::Discover) {
                 menu.paused = false;
@@ -848,7 +838,10 @@ fn an_option_list_is_picked_from_with_the_arrows_and_typing() {
         .spawn(Node::default())
         .with_children(crate::choice_control::spawn_menu_combobox);
     app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::CatalogOptions;
-    show(&mut app, ViewerUiPanel::StartOverlay);
+    show(
+        &mut app,
+        ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
+    );
 
     let trigger = button(&mut app, ViewerUiButton::SourceTypeOpen);
     // The form shows its list key only once it knows what to offer.
@@ -960,6 +953,62 @@ fn discover_keeps_its_arrows_until_tab_and_gets_them_back() {
     app.update();
     tap(&mut app, KeyCode::ArrowDown);
     assert_eq!(app.world().resource::<Turned>().0, 3);
+}
+
+/// Discover opened with Enter from the page list has its own keys at once.
+#[test]
+fn discover_opened_from_the_page_list_has_its_arrows() {
+    use crate::discovery_panel::{Action as Discover, DiscoveryWorkspace, Panel};
+
+    #[derive(Resource, Default)]
+    struct Turned(usize);
+    let mut app = layout_app(SIZE);
+    with_keyboard(&mut app);
+    let mut panel = Panel {
+        pending: 1,
+        ..default()
+    };
+    panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+        generation: (1, 1),
+        plugin_id: "gallery".into(),
+        label: "Gallery".into(),
+    });
+    app.insert_resource(panel)
+        .init_resource::<Turned>()
+        .init_resource::<crate::DiscoverInWorld>()
+        .init_resource::<crate::UiInputCapture>()
+        .add_systems(PreUpdate, crate::update_ui_input_capture)
+        .add_systems(
+            Update,
+            (
+                crate::discovery_panel::input,
+                update_pause_panels,
+                |input: ControlInput, mut turned: ResMut<Turned>| {
+                    if input.just_pressed(Action::DiscoverFocusRight) {
+                        turned.0 += 1;
+                    }
+                },
+            )
+                .chain(),
+        );
+    app.update();
+    app.update();
+    let world = app.world_mut();
+    let discover = world
+        .query_filtered::<(Entity, &ViewerUiButton), With<PageListKey>>()
+        .iter(world)
+        .find_map(|(entity, button)| {
+            matches!(button, ViewerUiButton::Discover(Discover::Open)).then_some(entity)
+        })
+        .unwrap();
+    go_to(&mut app, KeyCode::ArrowDown, discover);
+    tap(&mut app, KeyCode::Enter);
+    assert!(app.world().resource::<PauseMenuState>().discovering());
+    let workspace = app.world().resource::<Panel>().workspace;
+    assert_eq!(workspace, DiscoveryWorkspace::Review);
+
+    tap(&mut app, KeyCode::ArrowRight);
+    assert_eq!(app.world().resource::<Turned>().0, 1);
 }
 
 /// A page whose first control is a box for `target`, holding "ab", with the

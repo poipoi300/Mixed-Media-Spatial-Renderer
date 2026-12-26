@@ -471,7 +471,7 @@ stays on the active UI family at every weight with zero fallback jumps across
 Latin, Greek, Cyrillic, arrows, and UI symbols, while any script absent from the
 active face (CJK, Arabic, Hebrew, emoji) resolves via `cosmic-text`'s platform
 fallback chain. Users can switch HUD and menu text between bundled presets and
-installed single-face system fonts live from **Settings > Display > Font**
+installed single-face system fonts live from **General > Display > Font**
 (persisted in `media_settings.json`; multi-face `.ttc` collections are omitted
 from the picker because Bevy loads a collection's trailing face, though they
 still participate in system fallback, and 3D world/gizmo labels use their own

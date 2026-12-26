@@ -143,20 +143,26 @@ pub(crate) fn resting_picture(
     Some((center, half))
 }
 
-type PlacedPanel = (
-    Entity,
-    &'static ComputedNode,
-    &'static UiGlobalTransform,
-    &'static InheritedVisibility,
-    Option<&'static CalculatedClip>,
-);
+/// The parts of the interface that take the pointer.
+type PanelQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        &'static InheritedVisibility,
+        Option<&'static CalculatedClip>,
+    ),
+    With<Interaction>,
+>;
 
 /// Where the interface covers the view.
 #[derive(SystemParam)]
 pub(crate) struct CoveredView<'w, 's> {
     window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     hud: Res<'w, HudVisibility>,
-    panels: Query<'w, 's, PlacedPanel, With<Interaction>>,
+    panels: PanelQuery<'w, 's>,
     parents: Query<'w, 's, &'static ChildOf>,
     roots: Query<'w, 's, (), With<HudPanels>>,
 }

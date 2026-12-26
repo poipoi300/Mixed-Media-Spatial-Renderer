@@ -4431,7 +4431,7 @@ mod tests {
             app.add_systems(PreUpdate, crate::update_ui_input_capture);
             let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
             menu.escape_pressed();
-            menu.open_plugins();
+            menu.open_page(crate::PauseScreen::Plugins);
             app.update();
 
             let host_display = if with_column {

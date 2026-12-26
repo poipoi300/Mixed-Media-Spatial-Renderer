@@ -54,7 +54,7 @@ use crate::menu_style::{
 use crate::set;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget, TARGET_POLE_COUNT};
 use crate::text_field_view::{spawn_text_field_with, FieldWidth, TextField, TextFieldBinding};
-use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
+use crate::{display_if, PauseMenuState, ViewerUiButton};
 
 const MAX_SAMPLER_SEGMENTS: usize = 5;
 const POLE_PLACEHOLDERS: [[&str; 2]; 3] = [
@@ -825,7 +825,7 @@ fn spawn_controls_column(parent: &mut ChildSpawnerCommands) {
             TargetControlsColumn,
         ))
         .with_children(|col| {
-            spawn_menu_body(col, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(col, MenuScrollBody::Discover, |scroll| {
                 // Provider lost notice (hidden unless ProviderLost).
                 scroll
                     .spawn((
@@ -3316,7 +3316,7 @@ pub(crate) fn sync_mix_a(
     if panel.target.scroll_mix_into_view {
         panel.target.scroll_mix_into_view = false;
         for (body, mut scroll, computed) in &mut scroll_bodies {
-            if body.0 == PauseScreen::Discover && computed.size().y > 0.0 {
+            if *body == MenuScrollBody::Discover && computed.size().y > 0.0 {
                 scroll.y += 140.0;
             }
         }

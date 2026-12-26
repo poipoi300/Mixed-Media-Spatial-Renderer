@@ -34,35 +34,35 @@ use spatial_viewer_ui::{
     handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
     handle_search_buttons, handle_session_hud_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, local_folder_entry,
-    navigation_status, read_controls, rebuild_control_widgets, scroll_controls_sheet,
-    scroll_experimental_screen, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui,
-    toggle_hud, update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_panels,
-    update_control_text, update_controls_sheet, update_controls_sheet_colors,
-    update_debug_button_colors, update_debug_text, update_edit_button_colors,
-    update_experimental_button_colors, update_experimental_text, update_folder_button_colors,
-    update_folder_panels, update_folder_text, update_font_settings_ui, update_hud_panels,
+    navigation_status, read_controls, rebuild_control_widgets, spawn_look_crosshair,
+    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
+    update_animation_panels, update_animation_text, update_audio_text,
+    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
+    update_control_button_colors, update_control_panels, update_control_text,
+    update_controls_sheet, update_controls_sheet_colors, update_debug_button_colors,
+    update_debug_text, update_edit_button_colors, update_experimental_button_colors,
+    update_experimental_text, update_folder_button_colors, update_folder_panels,
+    update_folder_text, update_font_settings_ui, update_hud_panels,
     update_navigation_button_colors, update_navigation_panels, update_navigation_text,
     update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
     update_performance_button_colors, update_performance_panels, update_performance_text,
     update_rename_prompt, update_resolution_button_colors, update_resolution_text,
     update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
-    update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
-    update_start_text, update_typing_focus, update_ui_input_capture, update_viewer_notices,
-    update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
-    Action, ActivePluginTextInput, Animation, AnimationSettings, AudioSettings, AxisGizmoState,
-    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin, ContextMenuSystems, ControlInput,
-    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
-    EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
-    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, MenuFocus,
-    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PauseScreen,
-    PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus, PluginUiEvent, PluginUiEvents,
-    PluginsPanel, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
-    SessionHudState, SourcesForm, StartMenuState, TextEntry, TextEntryTarget, TypingFocus,
-    UiInputCapture, ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS,
-    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    update_selection_box, update_session_hud, update_settings_sliders, update_start_button_colors,
+    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
+    update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
+    update_window_picker_text, Action, ActivePluginTextInput, Animation, AnimationSettings,
+    AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
+    BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
+    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
+    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
+    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
+    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
+    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
+    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
+    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
+    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 #[cfg(test)]
@@ -1149,21 +1149,18 @@ fn build_app(
                     handle_performance_buttons,
                     (
                         handle_pause_menu_buttons,
+                        // The page asks for its list on the frame it opens.
                         handle_window_picker_buttons,
                         handle_session_hud_buttons,
-                    ),
+                    )
+                        .chain(),
                     (
                         handle_resolution_buttons,
                         spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
                     ),
-                    (
-                        handle_animation_buttons,
-                        handle_experimental_buttons,
-                        scroll_experimental_screen,
-                    )
-                        .chain(),
+                    (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (
                         apply_source_typing,
@@ -1177,7 +1174,6 @@ fn build_app(
                         // After the sheet's buttons, so the click that begins
                         // a capture is not taken for the binding.
                         capture_binding,
-                        scroll_controls_sheet,
                     )
                         .chain(),
                     // Last, so keys stand down the frame typing starts.
@@ -1422,7 +1418,7 @@ fn build_app(
                 update_folder_panels,
                 update_search_panels,
                 update_performance_panels,
-                update_pause_panels,
+                (update_pause_panels, update_settings_sliders).chain(),
                 update_animation_panels,
                 update_start_panels,
                 update_window_picker_panels,
@@ -2802,7 +2798,7 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
 /// clears, then the selection clears, then a question on the Plugins page is
-/// cancelled, and only then does the pause menu open (or step back a level).
+/// cancelled, and only then does the pause menu open or close.
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2866,13 +2862,7 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
-        if pause_menu.paused {
-            pause_menu.resume();
-        } else if pause_menu.discovering() {
-            pause_menu.close_discovery();
-        } else {
-            pause_menu.escape_pressed();
-        }
+        pause_menu.escape_pressed();
         stop_camera(&mut query);
         return;
     }
@@ -2930,8 +2920,7 @@ fn toggle_pause_menu(
         }
         return;
     }
-    if pause_menu.paused
-        && pause_menu.screen == PauseScreen::Plugins
+    if pause_menu.shows(PauseScreen::Plugins)
         && plugins_panel.is_some_and(|mut panel| panel.cancel_question())
     {
         return;
@@ -4457,7 +4446,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_a_plugin_question_before_it_leaves_the_page() {
+    fn escape_cancels_a_plugin_question_before_it_closes_the_menu() {
         use spatial_api::PluginsListResponse;
         use spatial_viewer_ui::{ControlBindings, Input};
 
@@ -4488,7 +4477,7 @@ mod tests {
         else {
             panic!("the default pause binding is a keyboard key");
         };
-        for expected in [PauseScreen::Plugins, PauseScreen::Main] {
+        for paused in [true, false] {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
             keys.press(escape);
@@ -4498,7 +4487,39 @@ mod tests {
                 .resource::<PluginsPanel>()
                 .pending_rollback()
                 .is_none());
-            assert_eq!(world.resource::<PauseMenuState>().screen, expected);
+            assert_eq!(world.resource::<PauseMenuState>().paused, paused);
+        }
+    }
+
+    #[test]
+    fn the_controls_key_opens_and_closes_the_controls_page() {
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<PauseMenuState>()
+            .add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let chord = bindings.chords(Action::ShowControls).next().unwrap();
+        let Input::Key(controls_key) = chord.input else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(controls_key);
+            app.update();
+        };
+        for from in [None, Some(PauseScreen::Plugins)] {
+            if let Some(page) = from {
+                app.world_mut()
+                    .resource_mut::<PauseMenuState>()
+                    .open_page(page);
+            }
+            press(&mut app);
+            let menu = app.world().resource::<PauseMenuState>();
+            assert!(menu.shows(PauseScreen::Controls), "from {from:?}");
+            press(&mut app);
+            assert!(!app.world().resource::<PauseMenuState>().paused);
         }
     }
 
@@ -4568,7 +4589,7 @@ mod tests {
         fn open_settings(app: &mut App) -> impl Fn(f32) -> Vec2 {
             escape(app);
             let key = button_rect(app, |button| {
-                matches!(button, ViewerUiButton::PauseSettings)
+                matches!(button, ViewerUiButton::PausePage(PauseScreen::Settings))
             });
             point_at(app, key.center());
             click(app, ButtonState::Pressed);
@@ -4586,8 +4607,8 @@ mod tests {
             format!("{:.0}%", volume * 100.0)
         }
 
-        // One press of Escape leaves the Settings page, two close the menu.
-        for escapes in [1, 2] {
+        // Escape closes the menu; a key such as F1 changes the page.
+        for closes in [true, false] {
             let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((
                 MinimalPlugins,
@@ -4641,6 +4662,7 @@ mod tests {
                     handle_audio_buttons,
                     toggle_pause_menu,
                     update_pause_panels,
+                    update_settings_sliders,
                     update_start_panels,
                 )
                     .chain(),
@@ -4669,21 +4691,25 @@ mod tests {
             click(&mut app, ButtonState::Pressed);
             assert_eq!(volume(&app), "75%");
 
-            for _ in 0..escapes {
+            if closes {
                 escape(&mut app);
+            } else {
+                let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+                menu.toggle_controls();
+                app.update();
             }
             let menu = app.world().resource::<PauseMenuState>();
-            assert_eq!(menu.paused, escapes == 1);
-            assert!(menu.screen != PauseScreen::Settings);
+            assert_eq!(menu.paused, !closes);
+            assert!(!menu.shows(PauseScreen::Settings));
             for fraction in [0.5, 0.1, -0.5] {
                 point_at(&mut app, on_slider(fraction));
-                assert_eq!(volume(&app), "75%", "moved with the menu closed");
+                assert_eq!(volume(&app), "75%", "moved with the page closed");
             }
             click(&mut app, ButtonState::Released);
             app.update();
-            assert_eq!(volume(&app), "75%", "released with the menu closed");
+            assert_eq!(volume(&app), "75%", "released with the page closed");
 
-            if escapes == 1 {
+            if !closes {
                 escape(&mut app);
             }
             let on_slider = open_settings(&mut app);

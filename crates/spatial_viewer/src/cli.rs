@@ -115,7 +115,7 @@ pub struct ViewerArgs {
     /// `sheet.png`, `index.html`, `stamp.json`), then exit.
     pub ui_gallery: Option<std::path::PathBuf>,
     /// Initial image renderer (billboards by default; toggleable live from
-    /// Pause → Experimental).
+    /// Menu → Experimental).
     pub renderer: RendererKind,
     /// VRAM ceiling in MiB for the resident gaussian buffer when Gaussian
     /// splats are enabled.
@@ -639,13 +639,13 @@ OPTIONS:
     --ui-gallery <DIR>    Capture every UI page/panel offline into DIR (no API
                           required) and write sheet.png, index.html, and stamp.json
 
-SCENERY OPTIONS (also available in Pause -> Scenery):
+SCENERY OPTIONS (also available in Menu -> Scenery):
     --scenery <SCENE>     off, sky, lagoon, sunset, alpine, midnight, or blood-moon
     --background-image <PATH>  Fill the background with a stationary image
     --panorama <PATH>     Wrap an equirectangular image around the camera
     --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
 
-GRAPHICS OPTIONS (also available in Pause -> Settings -> Graphics):
+GRAPHICS OPTIONS (also available in Menu -> General -> Graphics):
     --solari              Request ray-traced terrain (integrated GPUs use raster)
 
 CAPTURE OPTIONS (for repeatable screenshots):
@@ -671,7 +671,7 @@ CAPTURE OPTIONS (for repeatable screenshots):
                           graphics pipelines it needs, so a scripted run
                           repeats
 
-EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
+EXPERIMENTAL OPTIONS (also toggleable live from Menu -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
                           precomputed .splat sidecars with stochastic gaussian point
                           splatting; run splat_encode over the catalog first

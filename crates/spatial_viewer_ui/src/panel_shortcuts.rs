@@ -1,6 +1,7 @@
 //! Keys that open and close the panels their buttons do: Search, Discover,
 //! Sources, Billboards and Folders.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::discovery_panel::Panel;
@@ -8,7 +9,7 @@ use crate::input_bindings::{Action, ControlInput};
 use crate::text_entry::{TextEntry, TextEntryTarget};
 use crate::{
     BillboardControls, ControlPanelState, DiscoverInWorld, FolderControls, HudVisibility,
-    MenuCombobox, PauseMenuState, SearchControls, UiInputCapture,
+    MenuCombobox, MenuFocus, PauseMenuState, PauseScreen, SearchControls, UiInputCapture,
 };
 
 /// The panel key pressed this frame. Read on its own because [`ControlInput`]
@@ -25,17 +26,22 @@ pub fn read_panel_shortcut(input: ControlInput, mut pressed: ResMut<PanelShortcu
     }
 }
 
-/// Takes the keyboard from whatever is typed into, before a panel opens or
-/// closes: a text box, or the filter of an open list.
-fn end_typing(
-    entry: &mut TextEntry,
-    catalog: &mut ControlPanelState,
-    combo: &mut Option<ResMut<MenuCombobox>>,
-) {
-    entry.commit_on_blur();
-    catalog.blur_text();
-    if let Some(combo) = combo.as_mut().filter(|combo| combo.is_open()) {
-        combo.close();
+/// What can be typed into: a text box, or the filter of an open list.
+#[derive(SystemParam)]
+pub struct Typing<'w> {
+    entry: ResMut<'w, TextEntry>,
+    catalog: ResMut<'w, ControlPanelState>,
+    combo: Option<ResMut<'w, MenuCombobox>>,
+}
+
+impl Typing<'_> {
+    /// Takes the keyboard back, before a panel opens or closes.
+    fn end(&mut self) {
+        self.entry.commit_on_blur();
+        self.catalog.blur_text();
+        if let Some(combo) = self.combo.as_mut().filter(|combo| combo.is_open()) {
+            combo.close();
+        }
     }
 }
 
@@ -49,38 +55,38 @@ pub fn apply_panel_shortcut(
     mut search: ResMut<SearchControls>,
     mut billboards: ResMut<BillboardControls>,
     mut folders: ResMut<FolderControls>,
-    mut catalog: ResMut<ControlPanelState>,
     mut discover: ResMut<Panel>,
-    mut entry: ResMut<TextEntry>,
-    mut combo: Option<ResMut<MenuCombobox>>,
+    mut typing: Typing,
     in_world: Option<Res<DiscoverInWorld>>,
     mut capture: Option<ResMut<UiInputCapture>>,
+    mut focus: Option<ResMut<MenuFocus>>,
 ) {
     let Some(action) = pressed.0 else { return };
     match action {
         Action::ToggleDiscover => {
             if pause.discovering() {
-                end_typing(&mut entry, &mut catalog, &mut combo);
+                typing.end();
                 pause.close_discovery();
             } else if discover.available() {
-                end_typing(&mut entry, &mut catalog, &mut combo);
+                typing.end();
                 crate::discovery_panel::open(
                     &mut discover,
                     &mut pause,
                     in_world.as_deref(),
                     capture.as_deref_mut(),
-                    &mut entry,
-                    &mut catalog,
+                    &mut typing.entry,
+                    &mut typing.catalog,
+                    focus.as_deref_mut(),
                 );
             }
             return;
         }
         Action::ToggleSources => {
-            end_typing(&mut entry, &mut catalog, &mut combo);
+            typing.end();
             if pause.catalog_options_open() {
                 pause.resume();
             } else {
-                pause.open_catalog_options_screen();
+                pause.open_page(PauseScreen::CatalogOptions);
             }
             return;
         }
@@ -105,10 +111,10 @@ pub fn apply_panel_shortcut(
         return;
     }
     if opened {
-        end_typing(&mut entry, &mut catalog, &mut combo);
-        entry.begin(TextEntryTarget::Search, search.query());
-    } else if entry.editing() == Some(TextEntryTarget::Search) {
-        entry.cancel();
+        typing.end();
+        typing.entry.begin(TextEntryTarget::Search, search.query());
+    } else if typing.entry.editing() == Some(TextEntryTarget::Search) {
+        typing.entry.cancel();
     }
 }
 
