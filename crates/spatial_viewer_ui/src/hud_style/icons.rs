@@ -5,6 +5,8 @@
 //! mask (`rgb = 255` everywhere, including transparent pixels, so bilinear
 //! filtering never produces dark edge fringes). Tint with [`ImageNode::color`].
 
+use std::sync::OnceLock;
+
 use bevy::asset::{uuid_handle, RenderAssetUsages};
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
@@ -194,20 +196,46 @@ pub(crate) fn rasterize_svg_icon(svg: &str, size_px: u32) -> Result<Image, Strin
     Ok(image)
 }
 
+struct CachedEmbeddedIcon {
+    icon: HudIcon,
+    handle: Handle<Image>,
+    result: Result<Image, String>,
+}
+
+/// Pre-rasterized embedded HUD icons, computed once per process from the
+/// compile-time SVG sources so repeated headless `App` setups in tests do not
+/// re-parse and re-rasterize all 18 SVGs on every test case.
+fn cached_embedded_icons() -> &'static [CachedEmbeddedIcon] {
+    static ICONS: OnceLock<Vec<CachedEmbeddedIcon>> = OnceLock::new();
+    ICONS.get_or_init(|| {
+        EMBEDDED_ICONS
+            .iter()
+            .map(|&(icon, ref handle, svg)| CachedEmbeddedIcon {
+                icon,
+                handle: handle.clone(),
+                result: rasterize_svg_icon(svg, ICON_RASTER_SIZE_PX),
+            })
+            .collect()
+    })
+}
+
 /// Populate `Assets<Image>` with every embedded SVG icon. Without image
 /// assets (e.g. minimal headless unit tests), this is a no-op.
 pub(super) fn add_embedded_icons(app: &mut App) {
     let Some(mut images) = app.world_mut().get_resource_mut::<Assets<Image>>() else {
         return;
     };
-    for (icon, handle, svg) in EMBEDDED_ICONS {
-        match rasterize_svg_icon(svg, ICON_RASTER_SIZE_PX) {
+    for entry in cached_embedded_icons() {
+        match &entry.result {
             Ok(image) => {
-                if let Err(error) = images.insert(handle.id(), image) {
-                    error!("Could not add the {icon:?} icon: {error}");
+                if let Err(error) = images.insert(entry.handle.id(), image.clone()) {
+                    error!("Could not add the {:?} icon: {error}", entry.icon);
                 }
             }
-            Err(error) => error!("Could not rasterize the embedded {icon:?} SVG icon: {error}"),
+            Err(error) => error!(
+                "Could not rasterize the embedded {:?} SVG icon: {error}",
+                entry.icon
+            ),
         }
     }
 }
@@ -239,13 +267,19 @@ mod tests {
 
     #[test]
     fn icons_load_into_the_app_at_their_handles() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<Image>();
-        add_embedded_icons(&mut app);
-        let images = app.world().resource::<Assets<Image>>();
-        for (icon, _, _) in EMBEDDED_ICONS {
-            assert!(images.get(icon.handle().id()).is_some(), "{icon:?}");
+        for _ in 0..2 {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Image>();
+            add_embedded_icons(&mut app);
+            let images = app.world().resource::<Assets<Image>>();
+            for (icon, _, svg) in EMBEDDED_ICONS {
+                let loaded = images
+                    .get(icon.handle().id())
+                    .unwrap_or_else(|| panic!("{icon:?} missing"));
+                let fresh = rasterize_svg_icon(svg, ICON_RASTER_SIZE_PX).unwrap();
+                assert_eq!(loaded.data, fresh.data, "{icon:?} cached bytes drifted");
+            }
         }
     }
 

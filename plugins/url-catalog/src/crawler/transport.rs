@@ -240,12 +240,16 @@ impl Clients {
         };
         let client = pooled.client.clone();
         self.0.push(pooled);
+        self.evict_idle_at(Instant::now());
+        Ok(client)
+    }
+
+    fn evict_idle_at(&mut self, now: Instant) {
         let idle = self
             .0
-            .partition_point(|pooled| pooled.used.elapsed() > CLIENT_IDLE);
+            .partition_point(|pooled| now.saturating_duration_since(pooled.used) > CLIENT_IDLE);
         self.0
             .drain(..idle.max(self.0.len().saturating_sub(MAX_CLIENTS)));
-        Ok(client)
     }
 
     /// Drops the client for `origin`, which closes its idle connections.
@@ -1494,10 +1498,10 @@ mod tests {
         assert_eq!(clients.0.len(), MAX_CLIENTS);
         assert_eq!(clients.0[0].origin.port, 1000);
 
-        for pooled in &mut clients.0 {
-            pooled.used = Instant::now() - CLIENT_IDLE * 2;
-        }
         let origin = Origin::new(&url, &[a]).unwrap();
+        let future = Instant::now() + CLIENT_IDLE * 2;
+        clients.evict_idle_at(future);
+        assert!(clients.0.is_empty());
         clients.client(&origin).unwrap();
         assert_eq!(clients.0.len(), 1);
         clients.forget(&origin);

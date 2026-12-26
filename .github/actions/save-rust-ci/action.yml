@@ -1,0 +1,60 @@
+name: Save Rust CI caches
+description: Save Cargo registry and target/ caches on exact cache misses only (zero upload overhead on warm runs and no per-commit cache growth).
+
+inputs:
+  target-cache-key:
+    required: true
+  target-cache-matched:
+    required: true
+  reg-cache-key:
+    required: true
+  reg-cache-hit:
+    required: true
+  save-target:
+    required: false
+    default: "true"
+  keep-incremental:
+    required: false
+    default: "true"
+  keep-executables:
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Save Cargo registry cache
+      if: inputs.reg-cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.reg-cache-key }}
+
+    - name: Prune bulky artifacts and record source mtimes before saving target cache
+      if: inputs.save-target == 'true' && inputs.target-cache-matched == ''
+      shell: bash
+      run: |
+        EXTRA_PRUNE=""
+        if [ "${{ inputs.keep-incremental }}" != "true" ]; then
+          EXTRA_PRUNE="$EXTRA_PRUNE --no-incremental"
+        fi
+        if [ "${{ inputs.keep-executables }}" = "true" ]; then
+          EXTRA_PRUNE="$EXTRA_PRUNE --keep-executables"
+        fi
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          python scripts/ci_prune_cache.py --target-dir target $EXTRA_PRUNE
+          python scripts/ci_cache_mtimes.py record --target-dir target
+        else
+          python3 scripts/ci_prune_cache.py --target-dir target $EXTRA_PRUNE
+          python3 scripts/ci_cache_mtimes.py record --target-dir target
+        fi
+
+    - name: Save Cargo target cache
+      if: inputs.save-target == 'true' && inputs.target-cache-matched == ''
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: target
+        key: ${{ inputs.target-cache-key }}
