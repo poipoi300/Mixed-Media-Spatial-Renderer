@@ -398,8 +398,8 @@ mod unix {
         assert_eq!(session.response(3).error.unwrap().code, RpcError::CANCELLED);
         session.finish();
     }
-    /// Returns a reply over the frame limit unless asked for one item.
-    struct Bulky;
+    /// Returns a reply over the configured frame limit unless asked for one item.
+    struct Bulky(usize);
     impl LayoutHandler for Bulky {
         fn project(
             &self,
@@ -409,7 +409,7 @@ mod unix {
             _: AttachmentMap,
         ) -> Result<LayoutProjectResult> {
             let summary = if params.limit > 1 {
-                "x".repeat(MAX_FRAME_BYTES)
+                "x".repeat(self.0)
             } else {
                 String::new()
             };
@@ -423,12 +423,14 @@ mod unix {
 
     #[test]
     fn an_oversized_reply_reports_a_typed_frame_error() {
+        const TEST_FRAME_LIMIT: usize = 4096;
         let server = PluginServer::new(Lifecycle)
             .with_identity(PluginIdentity {
                 plugin_dir: "/plugin".into(),
                 ..PluginIdentity::default()
             })
-            .with_layout(Bulky);
+            .with_max_frame_bytes(TEST_FRAME_LIMIT)
+            .with_layout(Bulky(TEST_FRAME_LIMIT));
         let mut session = spawn_session(server);
         session.request(1, PLUGIN_HELLO, json!({
             "protocol_version": PROTOCOL_VERSION, "host_version": "test", "plugin_id": "builtin:test", "alias": "test", "data_dir": "/data"
