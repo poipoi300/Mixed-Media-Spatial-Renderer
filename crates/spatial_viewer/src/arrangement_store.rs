@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use spatial_api::{
     ControlValue, ControlValues, PluginPreviewResponse, ProjectionPage, UrlCatalog, ViewKeyInput,
 };
@@ -144,6 +144,7 @@ struct StoreFile {
     /// By view key; see [`ArrangementStore::view_key`].
     views: BTreeMap<String, SavedArrangement>,
     /// Where the camera was left in each view, by view key.
+    #[serde(deserialize_with = "usable_cameras")]
     cameras: BTreeMap<String, SavedCamera>,
     /// How each view that was opened without an entry of its own got its
     /// arrangement from an older key. Kept so the lookup runs once.
@@ -210,6 +211,21 @@ pub(crate) struct SavedCamera {
     pub base_speed: f32,
 }
 
+/// The saved cameras a view can be placed at. One that cannot be read, or
+/// holds a number too large, is left out rather than losing the whole file.
+fn usable_cameras<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, SavedCamera>, D::Error> {
+    let cameras = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(cameras
+        .into_iter()
+        .filter_map(|(view, camera)| {
+            let camera: SavedCamera = serde_json::from_value(camera).ok()?;
+            camera.is_finite().then_some((view, camera))
+        })
+        .collect())
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
@@ -224,6 +240,19 @@ impl SavedCamera {
             roll,
             base_speed,
         }
+    }
+
+    fn is_finite(&self) -> bool {
+        let Self {
+            position: [x, y, z],
+            yaw,
+            pitch,
+            roll,
+            base_speed,
+        } = *self;
+        [x, y, z, yaw, pitch, roll, base_speed]
+            .iter()
+            .all(|value| value.is_finite())
     }
 
     pub(crate) fn rotation(&self) -> Quat {
@@ -1562,6 +1591,25 @@ mod tests {
         // A file from before the settings existed shows everything.
         let older: StoreFile = serde_json::from_str(r#"{"views": {}}"#).expect("decodes");
         assert_eq!(older.display(), FolderDisplay::default());
+    }
+
+    #[test]
+    fn an_unusable_saved_camera_is_dropped_and_the_rest_kept() {
+        let camera = |yaw: &str, x: &str| {
+            format!(r#"{{"position":[{x},0,0],"yaw":{yaw},"pitch":0,"base_speed":1}}"#)
+        };
+        let text = format!(
+            r#"{{"show_folder_tags":false,"views":{{"view":{{}}}},"cameras":{{"good":{},"turned":{},"placed":{},"null":{}}}}}"#,
+            camera("0.5", "2"),
+            camera("1e39", "2"),
+            camera("0.5", "-1e39"),
+            camera("null", "2"),
+        );
+        let read: StoreFile = serde_json::from_str(&text).expect("decodes");
+        assert_eq!(read.cameras.keys().collect::<Vec<_>>(), ["good"]);
+        assert_eq!(read.cameras["good"].yaw, 0.5);
+        assert!(read.views.contains_key("view"));
+        assert!(!read.show_folder_tags);
     }
 
     #[test]
