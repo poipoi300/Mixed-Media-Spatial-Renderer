@@ -280,7 +280,13 @@ impl Layout {
 /// autorotation changes the grid but FFmpeg keeps the coded location tag.
 pub type Chroma = Option<[i32; 2]>;
 
-pub fn rotated_chroma(fmt: &str, location: &str, size: UVec2, angle: Option<f64>) -> Chroma {
+pub fn rotated_chroma(
+    fmt: &str,
+    location: &str,
+    size: UVec2,
+    angle: Option<f64>,
+    matrix: Option<&str>,
+) -> Chroma {
     if !fmt.contains("420") && !matches!(fmt, "nv12" | "p010le") {
         return None;
     }
@@ -290,6 +296,31 @@ pub fn rotated_chroma(fmt: &str, location: &str, size: UVec2, angle: Option<f64>
     // On an odd axis the last chroma sample starts on the final luma
     // pixel. On an even axis a one-pixel offset remains after reflection.
     let reflect = |n: u32, c: i32| (n.saturating_sub(1) % 2) as i32 * 256 - c;
+    // FFprobe prints the two source axes as rows. The angle alone
+    // cannot distinguish a mirrored image from a plain rotation.
+    if let Some(matrix) = matrix {
+        let mut coefficients = matrix
+            .lines()
+            .filter_map(|row| row.split_once(':'))
+            .flat_map(|(_, numbers)| numbers.split_whitespace());
+        let mut next = || coefficients.next()?.parse::<i32>().ok();
+        if let (Some(a), Some(b), _, Some(c), Some(d)) = (next(), next(), next(), next(), next()) {
+            let axis = |horizontal: i32, vertical: i32| {
+                if horizontal.unsigned_abs() > vertical.unsigned_abs() {
+                    if horizontal < 0 {
+                        reflect(size.x, x)
+                    } else {
+                        x
+                    }
+                } else if vertical < 0 {
+                    reflect(size.y, y)
+                } else {
+                    y
+                }
+            };
+            return Some([axis(a, c), axis(b, d)]);
+        }
+    }
     match (angle?.round() as i32).rem_euclid(360) {
         90 => Some([y, reflect(size.x, x)]),
         180 => Some([reflect(size.x, x), reflect(size.y, y)]),
@@ -546,7 +577,7 @@ mod tests {
 
     #[test]
     fn video_chroma_rotates_with_the_luma_grid() {
-        let origin = |size, angle| rotated_chroma("yuv420p", "left", size, Some(angle));
+        let origin = |size, angle| rotated_chroma("yuv420p", "left", size, Some(angle), None);
         let size = UVec2::new(320, 180);
         for (angle, expected) in [(90., [128, 256]), (180., [256, 128]), (-90., [128, 0])] {
             let chroma = origin(size, angle);

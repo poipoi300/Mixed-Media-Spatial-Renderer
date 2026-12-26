@@ -541,6 +541,10 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     location,
                     UVec2::new(stream.width.unwrap_or(0), stream.height.unwrap_or(0)),
                     rotation,
+                    stream
+                        .side_data_list
+                        .iter()
+                        .find_map(|side| side.get("displaymatrix")?.as_str()),
                 );
                 // VP8 and VP9 have their alpha on the side, and say so in a tag.
                 let native = if stream.tags.alpha_mode.is_none() {
@@ -925,6 +929,35 @@ mod tests {
         assert_eq!(info.audio_tracks[1].label(), "Japanese");
         assert!(!info.subtitle_tracks[2].is_text_subtitle());
         assert!(info.subtitle_tracks[0].is_text_subtitle());
+    }
+
+    #[test]
+    fn mirrored_video_chroma_follows_both_display_axes() {
+        for (matrix, origin) in [
+            ([1, 0, 0, 1], [0, 0]),
+            ([-1, 0, 0, 1], [256, 0]),
+            ([1, 0, 0, -1], [0, 256]),
+            ([-1, 0, 0, -1], [256, 256]),
+            ([0, 1, 1, 0], [0, 0]),
+            ([0, 1, -1, 0], [256, 0]),
+            ([0, -1, 1, 0], [0, 256]),
+            ([0, -1, -1, 0], [256, 256]),
+        ] {
+            let [a, b, c, d] = matrix.map(|n| n * 65536);
+            let report = serde_json::from_value(serde_json::json!({"streams":[{
+                "index":0, "codec_type":"video", "width":320, "height":180, "pix_fmt":"yuv420p",
+                "chroma_location":"topleft", "side_data_list":[{
+                    "displaymatrix":format!("00000000: {a} {b} 0\n00000001: {c} {d} 0")
+                }]
+            }]}))
+            .unwrap();
+            let info = media_info_from_report(report).video.unwrap();
+            assert_eq!(
+                info.native.unwrap().planes.origin,
+                origin.map(|n| n as f32 / 256.),
+                "{matrix:?}"
+            );
+        }
     }
 
     #[test]
