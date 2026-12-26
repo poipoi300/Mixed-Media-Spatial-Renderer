@@ -194,6 +194,47 @@ type ScreenPoses<'w, 's> = Query<
     (With<LiveScreen>, Without<LiveWindow>, Without<FlyCamera>),
 >;
 
+type GalleryPose<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static mut WindowFrame,
+        &'static mut crate::manual_spacing::Placeable,
+    ),
+    (
+        With<DiscoverGalleryBillboard>,
+        Without<LiveWindow>,
+        Without<LiveScreen>,
+    ),
+>;
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct GalleryRestore<'w, 's> {
+    settings: ResMut<'w, ViewSettings>,
+    in_world: ResMut<'w, DiscoverInWorld>,
+    gallery: GalleryPose<'w, 's>,
+}
+
+impl GalleryRestore<'_, '_> {
+    fn restore(&mut self, target: &WindowArrangementSnapshot) {
+        if target.gallery_size != self.settings.discover_size {
+            self.settings.discover_size = target.gallery_size;
+            self.in_world.size = target.gallery_size;
+            if let Ok((mut pose, mut frame, mut placeable)) = self.gallery.single_mut() {
+                if let Some(saved) = target.gallery_pose {
+                    *pose = saved;
+                }
+                frame.geometry = super::FramedSurfaceGeometry::from_pixel_size(
+                    target.gallery_size,
+                    frame.geometry.pixel_world_size,
+                );
+                *placeable = frame.geometry.placeable();
+            }
+        }
+    }
+}
+
 /// Puts the world back as an undo or redo asked: takes out windows the
 /// record does not have, starts again the ones it has that are not in the
 /// world, and anchors each where the record says. A window that cannot be
@@ -209,39 +250,13 @@ pub(super) fn restore_window_arrangement(
     mut screen_poses: ScreenPoses,
     mut keyboard: ResMut<LiveWindowKeyboard>,
     mut pointer: ResMut<LiveWindowPointer>,
-    mut settings: ResMut<ViewSettings>,
-    mut in_world: ResMut<DiscoverInWorld>,
-    mut gallery: Query<
-        (
-            &mut Transform,
-            &mut WindowFrame,
-            &mut crate::manual_spacing::Placeable,
-        ),
-        (
-            With<DiscoverGalleryBillboard>,
-            Without<LiveWindow>,
-            Without<LiveScreen>,
-        ),
-    >,
+    mut gallery: GalleryRestore,
 ) {
     let Some(target) = arrangement.restore.take() else {
         return;
     };
     arrangement.adopt_this_frame();
-    if target.gallery_size != settings.discover_size {
-        settings.discover_size = target.gallery_size;
-        in_world.size = target.gallery_size;
-        if let Ok((mut pose, mut frame, mut placeable)) = gallery.single_mut() {
-            if let Some(saved) = target.gallery_pose {
-                *pose = saved;
-            }
-            frame.geometry = super::FramedSurfaceGeometry::from_pixel_size(
-                target.gallery_size,
-                frame.geometry.pixel_world_size,
-            );
-            *placeable = frame.geometry.placeable();
-        }
-    }
+    gallery.restore(&target);
     let mut present: HashMap<WindowId, Entity> = windows
         .iter()
         .map(|(entity, window, _)| (window.id, entity))
