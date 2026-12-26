@@ -678,6 +678,12 @@ impl ActionContext {
             _ => self == other,
         }
     }
+
+    /// Whether both are read at once only while Discover stands in the live
+    /// world. Its overlay pauses the world instead.
+    fn meets_in_the_world(self, other: Self) -> bool {
+        (self == Self::World && other.is_discover()) || (other == Self::World && self.is_discover())
+    }
 }
 
 /// Where an action's input comes from.
@@ -1099,6 +1105,11 @@ impl Action {
         )
     }
 
+    /// Turns the camera, so in the live world Discover leaves its chords alone.
+    fn turns_camera(self) -> bool {
+        matches!(self, Self::RollLeft | Self::RollRight | Self::LevelHorizon)
+    }
+
     pub fn context(self) -> ActionContext {
         match self {
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
@@ -1366,6 +1377,12 @@ impl Action {
         }
     }
 
+    /// Whether `chord` is one of its own defaults.
+    fn ships_with(self, chord: Chord) -> bool {
+        self.default_slots()
+            .is_some_and(|slots| slots.contains(&Some(chord)))
+    }
+
     /// Its own default slots, or `None` when it shares another's.
     fn default_slots(self) -> Option<Slots> {
         let BindingSource::Own(chords) = self.default_binding().source else {
@@ -1548,7 +1565,9 @@ impl ControlBindings {
     /// Every pair of actions one chord takes at once where they get in each
     /// other's way: read at the same time, and not both only changing what
     /// another action does. Actions sharing a binding share it on purpose,
-    /// so only the actions that own one are compared.
+    /// so only the actions that own one are compared. Left out too are the
+    /// chords that Discover and the world both ship with, listed in
+    /// `the_world_and_discover_share_only_known_defaults`.
     pub fn conflicts(&self) -> Vec<BindingConflict> {
         let owners: Vec<Action> = Action::ALL
             .iter()
@@ -1558,13 +1577,19 @@ impl ControlBindings {
         let mut conflicts = Vec::new();
         for (index, &first) in owners.iter().enumerate() {
             for &second in &owners[index + 1..] {
-                if !first.context().overlaps(second.context())
+                let in_the_world = first.context().meets_in_the_world(second.context());
+                if !(in_the_world || first.context().overlaps(second.context()))
                     || (first.modifies_another() && second.modifies_another())
                 {
                     continue;
                 }
                 for chord in self.chords(first) {
-                    if self.chords(second).any(|other| chord.overlaps(other)) {
+                    if self.chords(second).any(|other| {
+                        chord.overlaps(other)
+                            && !(in_the_world
+                                && first.ships_with(chord)
+                                && second.ships_with(other))
+                    }) {
                         conflicts.push(BindingConflict {
                             chord,
                             actions: [first, second],
@@ -1574,6 +1599,14 @@ impl ControlBindings {
             }
         }
         conflicts
+    }
+
+    /// Whether `chord` rolls or levels the camera.
+    fn turns_camera(&self, chord: Chord) -> bool {
+        Action::ALL
+            .iter()
+            .filter(|action| action.turns_camera())
+            .any(|&action| self.chords(action).any(|other| other.overlaps(chord)))
     }
 
     /// Whether a more specific chord bound elsewhere on `chord`'s input
@@ -1799,6 +1832,7 @@ impl InputReading<'_> {
         if self.modal_open && action.context() == ActionContext::World {
             return false;
         }
+        let in_world_panel = !self.modal_open && action.context().is_discover();
         if action.context() == ActionContext::TextEntry
             && (!self.focus.text_typing || self.focus.window_keyboard || self.focus.plugin_keyboard)
         {
@@ -1817,7 +1851,9 @@ impl InputReading<'_> {
                 && action.context().is_discover()
                 && chord.modifiers.is_within(Modifiers::SHIFT)
                 && matches!(chord.input, Input::Key(key) if MenuKey::of(key, false).is_some());
-            is_menu_key || (keys_stand_down && chord.input.is_keyboard())
+            is_menu_key
+                || (keys_stand_down && chord.input.is_keyboard())
+                || (in_world_panel && self.bindings.turns_camera(chord))
         };
         let held = Modifiers::held(self.keys);
         self.bindings.chords(action).any(|chord| {
@@ -2132,6 +2168,93 @@ mod tests {
         assert_eq!(ControlBindings::default().conflicts(), Vec::new());
     }
 
+    /// Pressing one of these does both while Discover stands in the live
+    /// world, except that the camera's own keys go to the camera alone.
+    #[test]
+    fn the_world_and_discover_share_only_known_defaults() {
+        let bindings = ControlBindings::default();
+        let mut shared = Vec::new();
+        for &world in Action::ALL {
+            for &discover in Action::ALL {
+                if world.context() != ActionContext::World
+                    || !discover.context().is_discover()
+                    || world.shares_with().is_some()
+                    || discover.shares_with().is_some()
+                    || (world.modifies_another() && discover.modifies_another())
+                {
+                    continue;
+                }
+                if bindings
+                    .chords(world)
+                    .any(|chord| bindings.chords(discover).any(|other| chord.overlaps(other)))
+                {
+                    shared.push((world, discover));
+                }
+            }
+        }
+        assert_eq!(
+            shared,
+            [
+                (Action::MoveUp, Action::DiscoverToggleSelect),
+                (Action::LevelHorizon, Action::DiscoverResetView),
+                (Action::StepRight, Action::DiscoverRotateRight),
+                (Action::StepRight, Action::DiscoverFocusRight),
+                (Action::StepRight, Action::DiscoverPreviewNext),
+                (Action::StepLeft, Action::DiscoverRotateLeft),
+                (Action::StepLeft, Action::DiscoverFocusLeft),
+                (Action::StepLeft, Action::DiscoverPreviewPrev),
+                (Action::StepUp, Action::DiscoverRotateUp),
+                (Action::StepUp, Action::DiscoverFocusUp),
+                (Action::StepDown, Action::DiscoverRotateDown),
+                (Action::StepDown, Action::DiscoverFocusDown),
+                (Action::SelectAll, Action::DiscoverSelectAll),
+                (Action::FitSelection, Action::DiscoverFlipDirection),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chord_moved_onto_one_discover_reads_in_the_world_is_a_conflict() {
+        let mut bindings = ControlBindings::default();
+        bindings
+            .set_slot(Action::RollLeft, 0, Some(key(KeyCode::KeyN)))
+            .unwrap();
+        assert_eq!(
+            bindings.conflicts(),
+            vec![BindingConflict {
+                chord: key(KeyCode::KeyN),
+                actions: [Action::RollLeft, Action::DiscoverToggleNeighbors],
+            }]
+        );
+    }
+
+    #[test]
+    fn in_the_live_world_discover_leaves_the_camera_its_keys() {
+        let mut bindings = ControlBindings::default();
+        let resets = |bindings: &ControlBindings, held: KeyCode, modal_open: bool| {
+            let mut keys = ButtonInput::default();
+            keys.press(held);
+            InputReading {
+                bindings,
+                keys: &keys,
+                mouse: &ButtonInput::default(),
+                taps: &InputTaps::default(),
+                focus: &TypingFocus::default(),
+                modal_open,
+            }
+            .action(Action::DiscoverResetView, Phase::JustPressed)
+        };
+        assert!(!resets(&bindings, KeyCode::KeyR, false));
+        assert!(resets(&bindings, KeyCode::Home, false));
+        // The overlay pauses the world, camera included.
+        assert!(resets(&bindings, KeyCode::KeyR, true));
+        // R is free again once the camera has another key.
+        bindings
+            .set_slot(Action::LevelHorizon, 0, Some(key(KeyCode::KeyH)))
+            .unwrap();
+        assert!(resets(&bindings, KeyCode::KeyR, false));
+    }
+
     #[test]
     fn a_shared_binding_follows_the_action_it_shares() {
         let mut bindings = ControlBindings::default();
@@ -2247,10 +2370,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             bindings.conflicts(),
-            vec![BindingConflict {
+            [
+                [Action::FitSelection, Action::PlayPause],
+                [Action::PlayPause, Action::DiscoverFlipDirection],
+            ]
+            .map(|actions| BindingConflict {
                 chord: key(KeyCode::KeyF),
-                actions: [Action::FitSelection, Action::PlayPause],
-            }]
+                actions,
+            })
         );
         bindings.reset_all();
         // Both only change what another action does.

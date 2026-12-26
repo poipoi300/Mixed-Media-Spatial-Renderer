@@ -745,7 +745,7 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
                     },
                     HudKey::raised(),
                     FocusRing::default(),
-                    HoverTip::new("Reset view (R)"),
+                    HoverTip::new("Reset view (Home)"),
                     TargetResetViewButton,
                 ))
                 .with_children(|btn| {
