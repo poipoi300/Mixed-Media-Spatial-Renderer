@@ -80,6 +80,7 @@ mod broken_files;
 mod camera_look;
 mod catalog_load;
 mod catalog_session;
+mod change_log;
 mod cli;
 mod kind_tile;
 mod label_font;
@@ -103,6 +104,7 @@ mod folder_labels;
 mod folders;
 mod frame_pacing;
 mod graphics;
+mod hover_growth;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
@@ -132,6 +134,7 @@ mod scene_pointer;
 mod scenery;
 mod scores;
 mod search;
+mod search_outline;
 mod session_stream;
 mod sources_client;
 mod sources_store;
@@ -175,8 +178,9 @@ use broken_files::show_broken_files;
 use camera_look::{level_looking_along, LookInput, Steering};
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
-    poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
-    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
+    poll_catalog_load_task, poll_folder_pick_task, reframe_overview, reset_catalog_layout,
+    restore_last_catalog, CatalogLoadTask, FolderPickTask, InitialPlayerPlacement,
+    LastPickedFolder, RestoredCatalog,
 };
 use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
@@ -288,6 +292,9 @@ struct ExplorerScene {
     projection: std::sync::Arc<spatial_api::ProjectionPage>,
     bounds: Bounds3,
     image_points: Vec<BillboardPoint>,
+    /// Those of `image_points` that moved or took another shape since they
+    /// were laid out ([`Self::folder_generation`]).
+    changed_pictures: change_log::ChangeLog,
     client: SpatialApiClient,
     projection_limit: usize,
     /// The folders `image_points` were laid out with. The folder state may
@@ -891,6 +898,7 @@ fn build_app(
             projection: projection.into(),
             bounds,
             image_points,
+            changed_pictures: default(),
             client,
             projection_limit: args.limit,
             folders: FolderScene::default(),
@@ -912,8 +920,10 @@ fn build_app(
         .insert_resource(restored_catalog)
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
+        .init_resource::<hover_growth::HoverGrowth>()
         .init_resource::<WithheldPlaceholders>()
         .add_message::<FolderCommand>()
+        .add_message::<fit_view::FitPicture>()
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()
@@ -1012,6 +1022,7 @@ fn build_app(
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(search_outline::SearchOutlinePlugin)
         .add_plugins(graphics::GraphicsPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
@@ -1190,7 +1201,7 @@ fn build_app(
                         apply_folder_requests,
                         apply_edit_requests,
                         poll_catalog_load_task,
-                        poll_session_stream,
+                        (poll_session_stream, reframe_overview).chain(),
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
@@ -1314,6 +1325,7 @@ fn build_app(
                             animate_billboards,
                             animate_retiring_billboards,
                             report_session_viewport,
+                            hover_growth::grow_hovered_pictures,
                             sync_folder_shells,
                             animate_folder_shells,
                             sync_folder_labels,
@@ -1535,7 +1547,6 @@ fn setup_scene(
     experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
     adapter: Option<Res<RenderAdapterInfo>>,
-    mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut point_cloud_materials: ResMut<Assets<PointCloudMaterial>>,
@@ -1824,23 +1835,8 @@ fn setup_scene(
         .map(|point| point.position)
         .collect();
     let dense_center = median_position(&image_positions);
-    let distance = scene.initial_view_distance;
-    let mut camera_transform = Transform::default();
-    let mut fly_camera = FlyCamera::default();
-    if !scene.projection.points.is_empty() {
-        place_camera_at_initial_view(
-            &mut camera_transform,
-            &mut fly_camera,
-            dense_center,
-            distance,
-        );
-        initial_player_placement.positioned = true;
-        initial_player_placement.record_placed(
-            camera_transform.translation,
-            camera_transform.rotation,
-            scene.camera_speed,
-        );
-    }
+    let camera_transform = Transform::default();
+    let fly_camera = FlyCamera::default();
     let scene_camera = commands
         .spawn((
             Camera3d::default(),
@@ -2771,17 +2767,6 @@ fn place_camera_at_pose(
 ) {
     transform.translation = translation;
     transform.rotation = rotation;
-    camera.placed();
-}
-
-fn place_camera_at_initial_view(
-    transform: &mut Transform,
-    camera: &mut FlyCamera,
-    center: Vec3,
-    distance: f32,
-) {
-    transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
-    transform.look_at(center, Vec3::Y);
     camera.placed();
 }
 

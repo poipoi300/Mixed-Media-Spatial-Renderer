@@ -55,6 +55,8 @@ use bevy::{
 use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings};
 
 use crate::{
+    change_log::ChangeLog,
+    hover_growth::HoverGrowth,
     image_loading::{BillboardPoint, MediaBillboard},
     image_morph::ImageMorph,
     media_decode::{
@@ -1766,6 +1768,7 @@ pub struct BaseBillboardAtlas {
     mid_tile_slots: Vec<u32>,
     /// Exact mirror of the GPU `array<GpuBaseInstance>` buffer.
     gpu_instances: Vec<GpuBaseInstance>,
+    reshaped: ChangeLog,
 
     // --- O(1) Tier-0 Base atlas tile free-list allocator ---
     /// Reverse lookup `tile_slot -> instance_slot` (`INVALID_TILE_SLOT` when free).
@@ -1837,6 +1840,7 @@ impl Default for BaseBillboardAtlas {
             mid_tile_owner: Vec::new(),
             mid_free_tile_slots: Vec::new(),
             mid_resident_tile_count: 0,
+            reshaped: ChangeLog::default(),
             dirty_slots: Vec::new(),
             dirty_bits: Vec::new(),
             moved_this_frame: Vec::new(),
@@ -2188,6 +2192,28 @@ impl BaseBillboardAtlas {
                 "chunk {c_idx} alpha_tiled_count drift"
             );
         }
+    }
+
+    /// Gives a picture the shape its tile turned out to have.
+    fn reshape(&mut self, slot_idx: usize, source_size: UVec2) {
+        let half_extents = half_extents_from_size(Some(source_size));
+        let instance = &mut self.gpu_instances[slot_idx];
+        if instance.half_extents != half_extents {
+            instance.half_extents = half_extents;
+            self.reshaped.note(self.image_ids[slot_idx]);
+        }
+    }
+
+    /// The pictures whose tile gave them another shape
+    /// ([`Self::half_extents_of`]).
+    pub(crate) fn reshaped(&self) -> &ChangeLog {
+        &self.reshaped
+    }
+
+    /// Half the size of a picture, as a share of the cube it stands in.
+    pub(crate) fn half_extents_of(&self, image_id: usize) -> Option<Vec2> {
+        let &slot = self.id_to_slot.get(&image_id)?;
+        Some(self.gpu_instances[slot as usize].half_extents.into())
     }
 
     pub fn visual_hash_of(&self, image_id: usize) -> Option<u64> {
@@ -3030,9 +3056,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_BASE;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].tile_slot = tile_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_TILE);
         self.gpu_instances[slot_idx].set_avg_rgb([
@@ -3263,9 +3288,8 @@ impl BaseBillboardAtlas {
         } else {
             self.slot_alpha_mask[slot_idx] &= !ALPHA_SRC_MID;
         }
-        let half_extents = half_extents_from_size(Some(tile.source_size));
+        self.reshape(slot_idx, tile.source_size);
         let old_flags = self.gpu_instances[slot_idx].flags();
-        self.gpu_instances[slot_idx].half_extents = half_extents;
         self.gpu_instances[slot_idx].mid_tile_slot = mid_slot;
         self.gpu_instances[slot_idx].set_flags(old_flags | BASE_FLAG_HAS_MID);
         if self.tile_slots[slot_idx] == INVALID_TILE_SLOT {
@@ -4161,6 +4185,7 @@ impl BaseBillboardAtlas {
         facing_axis: BillboardFacingAxis,
         slice_radius: f32,
         view_bounds: &ViewBounds,
+        growth: Option<&HoverGrowth>,
     ) -> Option<BillboardHit> {
         if !self.active || (self.resident_tile_count == 0 && self.mid_resident_tile_count == 0) {
             return None;
@@ -4219,12 +4244,14 @@ impl BaseBillboardAtlas {
                     continue;
                 }
                 let hit_offset = (ray_origin + ray_direction * t) - center;
-                let scale = inst.center_and_scale[3] * self.world_size;
+                let image_id = self.image_ids[slot as usize];
+                let reach = growth.map_or(1.0, |growth| growth.reach_of_drawn(image_id));
+                let scale = inst.center_and_scale[3] * self.world_size * reach;
                 let hx = inst.half_extents[0] * scale;
                 let hy = inst.half_extents[1] * scale;
                 if hit_offset.dot(right).abs() <= hx && hit_offset.dot(up).abs() <= hy {
                     best = Some(BillboardHit {
-                        image_id: self.image_ids[slot as usize],
+                        image_id,
                         distance: t,
                     });
                 }
@@ -4242,6 +4269,7 @@ pub(crate) struct BasePickContext<'w> {
     facing: Option<Res<'w, BillboardFacingSettings>>,
     controls: Option<Res<'w, spatial_viewer_ui::ControlPanelState>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
+    growth: Option<Res<'w, HoverGrowth>>,
 }
 
 impl BasePickContext<'_> {
@@ -4256,8 +4284,14 @@ impl BasePickContext<'_> {
         billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
         morph: Option<&ImageMorph>,
     ) -> Option<BillboardHit> {
-        let hero_hit =
-            nearest_picture_hit(ray_origin, ray_direction, billboard_size, billboards, morph);
+        let hero_hit = nearest_picture_hit(
+            ray_origin,
+            ray_direction,
+            billboard_size,
+            billboards,
+            morph,
+            self.growth.as_deref(),
+        );
         if morph.is_some_and(ImageMorph::is_displacing) {
             return hero_hit;
         }
@@ -4266,6 +4300,7 @@ impl BasePickContext<'_> {
             self.facing.as_deref(),
             self.controls.as_deref(),
             self.view_bounds.as_deref(),
+            self.growth.as_deref(),
             hero_hit,
             ray_origin,
             ray_direction,
@@ -4279,6 +4314,7 @@ fn combine_billboard_hit(
     facing: Option<&BillboardFacingSettings>,
     controls: Option<&spatial_viewer_ui::ControlPanelState>,
     view_bounds: Option<&ViewBounds>,
+    growth: Option<&HoverGrowth>,
     hero_hit: Option<BillboardHit>,
     ray_origin: Vec3,
     ray_direction: Vec3,
@@ -4300,6 +4336,7 @@ fn combine_billboard_hit(
             axis,
             slice_radius,
             bounds,
+            growth,
         )
     });
     match (hero_hit, base_hit) {
@@ -4578,6 +4615,10 @@ mod tests {
     }
 
     impl BaseBillboardAtlas {
+        pub(crate) fn drawn_scale_for_test(&self, image_id: usize) -> f32 {
+            self.gpu_instances[self.id_to_slot[&image_id] as usize].center_and_scale[3]
+        }
+
         /// Shows one square picture at `position`, from a mid tile or a base
         /// one.
         pub(crate) fn showing_picture_at(position: Vec3, world_size: f32, mid: bool) -> Self {
@@ -4634,6 +4675,17 @@ mod tests {
             }
             assert!(atlas.is_tile_visible_on_base(1));
             atlas
+        }
+    }
+
+    impl BaseBillboardAtlas {
+        /// Installs another tile for the picture of [`Self::showing_picture_at`]
+        /// in place of the one it has.
+        pub(crate) fn replace_tile_for_test(&mut self, source_size: UVec2) {
+            let tile = test_tile(source_size.x, source_size.y, false);
+            let mut bridge = BaseAtlasRenderBridge::default();
+            let mut tiers = BillboardTierStore::default();
+            self.install_tile(1, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
         }
     }
 
@@ -4845,6 +4897,7 @@ mod tests {
                 BillboardFacingAxis::All,
                 0.0,
                 &bounds,
+                None,
             )
             .expect("should hit near base billboard");
         assert_eq!(hit.image_id, 10);
@@ -4859,6 +4912,7 @@ mod tests {
                 BillboardFacingAxis::All,
                 0.0,
                 &bounds,
+                None,
             )
             .expect("should hit behind billboard");
         assert_eq!(hit2.image_id, 20);
@@ -5695,6 +5749,7 @@ mod tests {
             BillboardFacingAxis::All,
             0.0,
             &crate::point_cloud::ViewBounds::default(),
+            None,
         );
         assert_eq!(
             hit.map(|h| h.image_id),
@@ -5720,6 +5775,7 @@ mod tests {
             BillboardFacingAxis::All,
             0.0,
             &crate::point_cloud::ViewBounds::default(),
+            None,
         );
         assert_eq!(
             moved_hit.map(|h| h.image_id),

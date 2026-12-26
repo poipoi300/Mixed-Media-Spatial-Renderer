@@ -2075,7 +2075,7 @@ pub(crate) fn poll_session_stream(
         if let Some(placed) = placed {
             menu.initial_player_placement.placed = Some(placed);
         }
-    } else if let Some(placement) = menu.initial_player_placement.for_projection(
+    } else if let Some(placement) = menu.initial_player_placement.for_shown_projection(
         !scene.projection.points.is_empty(),
         session.load_complete,
         queries.camera.single().ok(),

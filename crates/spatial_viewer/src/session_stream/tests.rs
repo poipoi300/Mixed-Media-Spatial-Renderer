@@ -3,7 +3,7 @@ use crate::folders::{FolderKey, ManualPlacement};
 use crate::{
     catalog_load::{
         apply_control_submit_requests,
-        tests::{catalog_app, test_snapshot},
+        tests::{catalog_app, fills_the_view, part_of_view_filled, settle_folders, test_snapshot},
     },
     effects::absolute_test_path,
     image_loading::make_test_resident,
@@ -4739,4 +4739,73 @@ fn a_stopped_sessions_rejections_do_not_hide_the_next_ones() {
 
     let controls = app.world().resource::<ControlPanelState>();
     assert_eq!(controls.last_error.as_deref(), Some("new"));
+}
+
+fn camera(app: &mut App) -> Entity {
+    let world = app.world_mut();
+    let mut cameras = world.query_filtered::<Entity, With<FlyCamera>>();
+    cameras.single(world).unwrap()
+}
+
+#[test]
+fn resetting_the_layout_of_a_session_shows_the_whole_of_it_again() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let points = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(1, 1, &points));
+    app.update();
+    let camera = camera(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+
+    // One is dragged far off, so the view that shows it all is another one
+    // than after the reset.
+    let far = Vec3::new(3000.0, 0.0, 0.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().place(2, ManualPlacement::Loose(far));
+    let mut folders = app.world_mut().resource_mut::<FolderViewState>();
+    folders.relayout(None);
+    settle_folders(&mut app);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert!(scene.image_points.iter().any(|point| point.position == far));
+
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation = Vec3::new(1.0, 2.0, 300.0);
+    let catalog = app.world().resource::<CatalogLoadTask>();
+    catalog.arrangement().clear();
+    app.world_mut()
+        .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
+        .reset_with_relayout();
+    // The session has nothing new while the layout is worked out.
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .reset_to_first_open();
+    settle_folders(&mut app);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
+}
+
+#[test]
+fn a_session_fits_its_catalog_again_for_new_items_only() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let camera = camera(&mut app);
+    let last_placed = |app: &App| {
+        let camera = app.world().entity(camera);
+        camera.get_ref::<Transform>().unwrap().last_changed()
+    };
+    let first = last_placed(&app);
+    crate::test_fixtures::advance_frames(&mut app, 3);
+    assert!(last_placed(&app) == first, "nothing came, so nothing moves");
+    let more = [(1, [0.0; 3]), (2, [30.0, 0.0, 0.0])];
+    send(&stream, snapshot(2, 1, &more));
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .last_projection_rebuild = None;
+    app.update();
+    assert!(last_placed(&app) != first);
+    assert!(fills_the_view(part_of_view_filled(&app, camera)));
 }

@@ -55,7 +55,8 @@ use crate::{
     base_tile_loader::BaseTileLoader,
     broken_files::{BrokenFiles, FileProblem, FileRole, LoadError},
     decode_budget::{DecodeBudget, DecodeSlots},
-    folders::{BillboardGrowth, BillboardHover},
+    folders::BillboardHover,
+    hover_growth::BillboardGrowth,
     load_sampling::load_utility_at,
     media_decode::{
         billboard_surface_bytes, billboard_surface_to_bevy_image, decode_video_still,

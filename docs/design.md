@@ -20,9 +20,10 @@ The viewer renders through Vulkan by default. wgpu's DX12 backend removes the de
 (`COMMAND_ALLOCATOR_RESET`, then a frozen window) or exhausts its descriptor heap after
 sustained billboard streaming; set `WGPU_BACKEND=dx12` only to compare.
 
-The API streams catalog snapshots beginning with the first discovered media file;
-the camera starts at that coordinate while later snapshots update the coordinate
-space in place without moving the player or previously placed billboards again.
+The API streams catalog snapshots beginning with the first discovered media file. The
+camera starts straight in front of what has arrived, with all of it in view, and backs
+off as more does. Once the user moves it, later snapshots update the coordinate space in
+place without moving the player. They never move previously placed billboards again.
 Which image is decoded next is chosen by a weighted random draw rather than by a
 queue. Every point with no texture is scored by one utility: it falls with the fourth
 power of distance from the camera (or from where the camera is heading), and a point

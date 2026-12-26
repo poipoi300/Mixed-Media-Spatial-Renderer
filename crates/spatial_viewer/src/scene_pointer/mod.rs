@@ -43,10 +43,11 @@ mod tests;
 
 use bevy::camera::Camera;
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::ComputedNode;
 use bevy::window::{CursorOptions, PrimaryWindow};
+use spatial_viewer_ui::discovery_panel::review::DOUBLE_CLICK_SECONDS;
 use spatial_viewer_ui::{
     Action, ControlInput, PauseMenuState, RenderResolutionSettings, UiInputCapture,
     UiInputCaptureSystems, UiPointerInput, WorldRightClick,
@@ -87,6 +88,7 @@ impl Plugin for ScenePointerPlugin {
         app.init_resource::<ScenePointer>()
             .init_resource::<PointerOffers>()
             .init_resource::<RightDragCursorState>()
+            .add_message::<MouseButtonInput>()
             .add_message::<MouseMotion>()
             .add_message::<MouseWheel>()
             .add_message::<WorldRightClick>()
@@ -328,9 +330,15 @@ impl PointerOffers {
 #[derive(Clone, Debug)]
 struct Press {
     owner: PointerOwner,
+    /// What a click with it is on: its owner, or what an arrow of the
+    /// translate gizmo covers, for which a click means nothing.
+    clicks: PointerOwner,
     /// It was the action that selects, rather than another use of the left
     /// button by the interface.
     selects: bool,
+    /// It added to the selection, or the wheel turned while it was held: no
+    /// part of a double-click.
+    stands_alone: bool,
     began_at: f32,
     held_for: f32,
     travelled: f32,
@@ -353,6 +361,10 @@ pub(crate) struct ScenePointer {
     view_ray: Option<Vec3>,
     owner: PointerOwner,
     press: Option<Press>,
+    /// The last click on something in the scene, and when its press began,
+    /// while a second one would make it a double-click.
+    last_click: Option<(PointerTarget, f32)>,
+    double_clicked: Option<PointerTarget>,
     right_clicked: Option<PointerOwner>,
     /// This frame's wheel events, in notches, upward positive.
     wheel: Vec<f32>,
@@ -441,10 +453,40 @@ impl ScenePointer {
         })
     }
 
+    /// What in the scene was double-clicked, on the frame its second click
+    /// ends. Each of the two is a click of its own as well, and the first is
+    /// not held back to wait for the second. The arrows of the translate
+    /// gizmo, which the first may bring up right there, are not in the way.
+    pub(crate) fn double_clicked(&self) -> Option<&PointerTarget> {
+        self.double_clicked.as_ref()
+    }
+
     /// Who was right-clicked this frame: a right press released before it
     /// became a look-drag.
     pub(crate) fn right_clicked(&self) -> Option<&PointerOwner> {
         self.right_clicked.as_ref()
+    }
+
+    /// Takes in a press that ended this frame, as the first or the second
+    /// click of a double-click or as neither.
+    fn follow_clicks(&mut self) {
+        let previous = self.last_click.take();
+        let click = self
+            .press
+            .as_ref()
+            .filter(|press| press.selects && !press.stands_alone && self.clicked());
+        let Some((target, began_at)) =
+            click.and_then(|press| Some((press.clicks.target()?.target.clone(), press.began_at)))
+        else {
+            return;
+        };
+        if previous.is_some_and(|(on, since)| {
+            on == target && f64::from(began_at - since) <= DOUBLE_CLICK_SECONDS
+        }) {
+            self.double_clicked = Some(target);
+        } else {
+            self.last_click = Some((target, began_at));
+        }
     }
 
     /// This frame's wheel, in notches, upward positive.
@@ -479,15 +521,18 @@ impl ScenePointer {
 impl ScenePointer {
     /// Holds a press on `target`, begun before this frame.
     pub(crate) fn hold_for_test(&mut self, target: PointerTarget, dragging: bool) {
+        let owner = PointerOwner::Target(PointerHit {
+            target,
+            region: Region::Handle,
+            distance: 1.0,
+            point: Vec3::ZERO,
+            local: Vec2::ZERO,
+        });
         self.press = Some(Press {
-            owner: PointerOwner::Target(PointerHit {
-                target,
-                region: Region::Handle,
-                distance: 1.0,
-                point: Vec3::ZERO,
-                local: Vec2::ZERO,
-            }),
+            clicks: owner.clone(),
+            owner,
             selects: true,
+            stands_alone: false,
             began_at: 0.0,
             held_for: 0.0,
             travelled: if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 },
@@ -625,10 +670,12 @@ fn aim_scene_pointer(
 }
 
 /// Picks who has the pointer, and follows its press.
+#[allow(clippy::too_many_arguments)]
 fn resolve_scene_pointer(
     time: Option<Res<Time<Real>>>,
     input: ControlInput,
     ui_pointer: UiPointerInput,
+    mut buttons: MessageReader<MouseButtonInput>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
     mut right_clicks: MessageReader<WorldRightClick>,
@@ -641,12 +688,21 @@ fn resolve_scene_pointer(
 ) {
     let pointer = &mut *pointer;
     let travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
+    // On a slow frame both clicks of a double-click can arrive at once.
+    let mut pressed = Vec::new();
+    let mut pressed_twice = false;
+    for event in buttons.read().filter(|event| event.state.is_pressed()) {
+        pressed_twice |= pressed.contains(&event.button);
+        pressed.push(event.button);
+    }
     pointer.wheel.clear();
     pointer.wheel.extend(wheel.read().map(|wheel| wheel.y));
     let right_clicked = right_clicks.read().count() > 0;
     pointer.right_clicked = None;
+    pointer.double_clicked = None;
     if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), capture.as_deref()) {
         pointer.wheel.clear();
+        pointer.last_click = None;
         return;
     }
 
@@ -666,9 +722,32 @@ fn resolve_scene_pointer(
 
     let selects = input.just_pressed(Action::Select);
     if selects || ui_pointer.primary_just_pressed() {
+        let clicks = match hovered.target().map(|hit| &hit.target) {
+            Some(PointerTarget::TranslateGizmo(_)) => {
+                owner_among(&place, |layer| layer == PointerLayer::Scene)
+            }
+            _ => hovered.clone(),
+        };
+        // Or the first one's release with the second one's press.
+        if let Some(released) = pointer
+            .press
+            .take()
+            .filter(|press| press.phase != PressPhase::Ended)
+        {
+            pointer.press = Some(Press {
+                phase: PressPhase::Ended,
+                ..released
+            });
+            pointer.follow_clicks();
+        }
+        if pressed_twice && selects {
+            pointer.last_click = clicks.target().map(|hit| (hit.target.clone(), now));
+        }
         pointer.press = Some(Press {
             owner: hovered.clone(),
+            clicks,
             selects,
+            stands_alone: input.pressed(Action::AddToSelection) || !pointer.wheel.is_empty(),
             began_at: now,
             held_for: 0.0,
             travelled: 0.0,
@@ -680,13 +759,18 @@ fn resolve_scene_pointer(
         .filter(|press| press.phase != PressPhase::Ended)
     {
         press.held_for = now - press.began_at;
+        press.stands_alone |= !pointer.wheel.is_empty();
         if input.pressed(Action::Select) || ui_pointer.primary_pressed() {
             press.travelled += travelled;
             press.phase = PressPhase::Held;
         } else {
             press.phase = PressPhase::Ended;
         }
+        let ended = press.phase == PressPhase::Ended;
         pointer.press = Some(press);
+        if ended {
+            pointer.follow_clicks();
+        }
     }
 
     // A look-drag takes the cursor, so what is held stays where it was held.
