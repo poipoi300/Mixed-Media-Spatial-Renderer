@@ -231,6 +231,9 @@ enum Grabbed {
     /// [`SelectionState::press_billboard`]), and a click applies `release`.
     Billboard {
         image_id: usize,
+        /// Grabbed point in the picture's local XY plane, kept under the
+        /// cursor ray.
+        spot: Vec2,
         release: ClickRelease,
     },
     /// A selected folder, by its cube (a click opens or closes it, as on any
@@ -448,6 +451,7 @@ impl SelectionState {
             Grabbed::Billboard {
                 image_id,
                 release: ClickRelease::Deselect,
+                ..
             } => {
                 self.selected.remove(&image_id);
             }
@@ -738,6 +742,15 @@ pub struct SelectionDragStores<'w> {
     tiers: ResMut<'w, BillboardTierStore>,
 }
 
+impl SelectionDragStores<'_> {
+    /// Where an image is in the scene, loaded or not.
+    fn point_position(&self, image_id: usize) -> Option<Vec3> {
+        let index = self.index.get(image_id)?;
+        let point = self.scene.image_points.get(index)?;
+        (point.image_id == image_id).then_some(point.position)
+    }
+}
+
 /// Every placeable's transform and bounds, which the selection writes to move it.
 type PlaceableTransforms<'w, 's> = Query<
     'w,
@@ -789,6 +802,25 @@ pub struct SelectionDragQueries<'w, 's> {
     placeable_poses: PlaceablePoses<'w, 's>,
     placeable_transforms: PlaceableTransforms<'w, 's>,
     base_chunk_aabbs: Query<'w, 's, &'static mut Aabb, With<BaseAtlasChunkEntity>>,
+}
+
+/// The pose a picture is drawn with, seen from `view`.
+fn drawn_picture(
+    image_id: usize,
+    view: &Transform,
+    axis: BillboardFacingAxis,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> Option<Transform> {
+    let loaded = stores.loading.loaded_entity(image_id);
+    let loaded = loaded.and_then(|entity| queries.billboard_transforms.get(entity).ok());
+    let mut pose = match loaded {
+        Some((_, transform)) => *transform,
+        None => Transform::from_translation(stores.point_position(image_id)?),
+    };
+    let position = pose.translation;
+    DragPose::of(view, axis).place(&mut pose, position);
+    Some(pose)
 }
 
 /// Selects every picture the scene shows full size, every closed folder
@@ -1033,10 +1065,18 @@ pub fn handle_selection_and_drag(
                     release: selection.press_placeable(*entity, extend),
                 }
             }
-            (PointerTarget::Picture(image_id), _) => Grabbed::Billboard {
-                image_id: *image_id,
-                release: selection.press_billboard(*image_id, extend),
-            },
+            (PointerTarget::Picture(image_id), _) => {
+                let drawn =
+                    drawn_picture(*image_id, pointer.view(), facing.axis, &stores, &queries);
+                let to_local = |pose: Transform| pose.compute_affine().inverse();
+                Grabbed::Billboard {
+                    image_id: *image_id,
+                    spot: drawn.map_or(Vec2::ZERO, |pose| {
+                        to_local(pose).transform_point3(hit.point).truncate()
+                    }),
+                    release: selection.press_billboard(*image_id, extend),
+                }
+            }
             // Its owner's.
             _ => return,
         };
@@ -1135,10 +1175,20 @@ pub fn handle_selection_and_drag(
                 view.rotation * swept * view_before.rotation.inverse()
             };
 
-            // A held placeable faces the viewer, with the grabbed spot under
-            // the pointer. What it lacks of that (grabbed from the side, or
-            // flown past before the drag began) goes away smoothly.
+            // A held placeable or picture faces the viewer, with the grabbed
+            // spot under the pointer. What it lacks of that (grabbed from the
+            // side, or flown past before the drag began) goes away smoothly.
             let remaining = hold_remaining(real_time.delta_secs());
+            let mut settling = false;
+            let aim_from = |spot: Vec3, settling: &mut bool| {
+                let slip = (view_before.rotation.inverse() * spot)
+                    .try_normalize()
+                    .map_or(Quat::IDENTITY, |seen| {
+                        Quat::from_rotation_arc(ray_before, seen)
+                    });
+                *settling |= !is_settled(slip);
+                view.rotation * (settle(slip, remaining) * *last_ray)
+            };
             let surface_of = |entity: Entity, transform: &Transform, placeable: &Placeable| {
                 let spot = match *grabbed {
                     Grabbed::Placeable {
@@ -1150,7 +1200,6 @@ pub fn handle_selection_and_drag(
                 };
                 HeldSurface::of(placeable, transform.scale, spot, facing.axis)
             };
-            let mut settling = false;
             let mut turns: HashMap<Entity, Quat> = HashMap::new();
             let mut held = None;
             for &entity in &moving.placeables {
@@ -1166,15 +1215,27 @@ pub fn handle_selection_and_drag(
                 settling |= !is_settled(turn);
                 turns.insert(entity, settle(turn, remaining));
                 if matches!(*grabbed, Grabbed::Placeable { entity: held, .. } if held == entity) {
-                    let slip = (view_before.rotation.inverse() * spot)
-                        .try_normalize()
-                        .map_or(Quat::IDENTITY, |seen| {
-                            Quat::from_rotation_arc(ray_before, seen)
-                        });
-                    settling |= !is_settled(slip);
-                    let aim = view.rotation * (settle(slip, remaining) * *last_ray);
+                    let aim = aim_from(spot, &mut settling);
                     held = Some((entity, surface, *transform, spot, aim));
                 }
+            }
+
+            let min_distance = stores.scene.billboard_world_size;
+            // Pictures always face the viewer, so this one does at once.
+            let mut held_picture = None;
+            if let Grabbed::Billboard { image_id, spot, .. } = *grabbed {
+                let drawn = drawn_picture(image_id, &view_before, facing.axis, &stores, &queries);
+                held_picture = drawn.map(|pose| {
+                    let surface = HeldSurface::of_picture(pose.scale, spot, facing.axis);
+                    let spot =
+                        pose.translation + pose.rotation * surface.anchor - view_before.translation;
+                    let depth = scale_offset_depth(spot, distance_scale, min_distance).length();
+                    let spot = aim_from(spot, &mut settling) * depth;
+                    let faced = surface
+                        .rotation_at(spot, &view)
+                        .unwrap_or(rotation * pose.rotation);
+                    (image_id, camera_position + spot - faced * surface.anchor)
+                });
             }
 
             if rotation == Quat::IDENTITY
@@ -1185,7 +1246,6 @@ pub fn handle_selection_and_drag(
                 return;
             }
 
-            let min_distance = stores.scene.billboard_world_size;
             let rot_offset = |position: Vec3| rotation * (position - view_before.translation);
             // The grabbed spot stays on the cursor ray, at the first feasible
             // depth >= desired_depth where everything held with it clears its
@@ -1228,13 +1288,7 @@ pub fn handle_selection_and_drag(
                         if stores.loading.loaded_entity(image_id).is_some() {
                             continue;
                         }
-                        if let Some(current) = stores
-                            .index
-                            .get(image_id)
-                            .and_then(|idx| stores.scene.image_points.get(idx))
-                            .filter(|point| point.image_id == image_id)
-                            .map(|point| point.position)
-                        {
+                        if let Some(current) = stores.point_position(image_id) {
                             check(current);
                         }
                     }
@@ -1294,11 +1348,15 @@ pub fn handle_selection_and_drag(
                         + scale_offset_depth(rot_offset(position), distance_scale, min_distance)
                 }
             };
+            let picture_to = |image_id: usize, position: Vec3| match held_picture {
+                Some((held, held_to)) if held == image_id => held_to,
+                _ => dragged_to(position),
+            };
             for (billboard, mut transform) in &mut queries.billboard_transforms {
                 if !moving.images.contains(&billboard.image_id) {
                     continue;
                 }
-                let position = dragged_to(transform.translation);
+                let position = picture_to(billboard.image_id, transform.translation);
                 if position == transform.translation {
                     continue;
                 }
@@ -1316,16 +1374,10 @@ pub fn handle_selection_and_drag(
                 if stores.loading.loaded_entity(image_id).is_some() {
                     continue;
                 }
-                let Some(current) = stores
-                    .index
-                    .get(image_id)
-                    .and_then(|idx| stores.scene.image_points.get(idx))
-                    .filter(|point| point.image_id == image_id)
-                    .map(|point| point.position)
-                else {
+                let Some(current) = stores.point_position(image_id) else {
                     continue;
                 };
-                let position = dragged_to(current);
+                let position = picture_to(image_id, current);
                 if position == current {
                     continue;
                 }
@@ -1436,13 +1488,7 @@ pub fn handle_selection_and_drag(
                 if stores.loading.loaded_entity(image_id).is_some() {
                     continue;
                 }
-                let Some(current) = stores
-                    .index
-                    .get(image_id)
-                    .and_then(|idx| stores.scene.image_points.get(idx))
-                    .filter(|point| point.image_id == image_id)
-                    .map(|point| point.position)
-                else {
+                let Some(current) = stores.point_position(image_id) else {
                     continue;
                 };
                 let position = current + delta;
@@ -1549,6 +1595,17 @@ impl HeldSurface {
             billboard_axis,
             anchor: (spot * scale).extend(0.0),
             to_middle: (placeable.bounds.center() - spot) * scale,
+        }
+    }
+
+    /// A picture, held by `spot` in its own plane.
+    fn of_picture(scale: Vec3, spot: Vec2, axis: BillboardFacingAxis) -> Self {
+        let spot = spot * scale.truncate();
+        Self {
+            facing: HeldFacing::Billboard,
+            billboard_axis: axis,
+            anchor: spot.extend(0.0),
+            to_middle: -spot,
         }
     }
 
@@ -2609,7 +2666,11 @@ mod tests {
     fn click(selection: &mut SelectionState, image_id: usize, extend: bool) {
         let release = selection.press_billboard(image_id, extend);
         selection.release_click(
-            Grabbed::Billboard { image_id, release },
+            Grabbed::Billboard {
+                image_id,
+                spot: Vec2::ZERO,
+                release,
+            },
             &mut FolderViewState::default(),
             0.0,
         );
@@ -2724,6 +2785,7 @@ mod tests {
                 &mut app,
                 Grabbed::Billboard {
                     image_id: 1,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Deselect,
                 },
                 true,
@@ -2824,6 +2886,7 @@ mod tests {
                 &mut app,
                 Grabbed::Billboard {
                     image_id: 1,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
                 false,

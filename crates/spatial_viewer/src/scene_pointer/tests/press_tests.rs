@@ -990,6 +990,61 @@ fn what_is_grabbed_while_looking_around_stays_where_it_was_grabbed() {
 }
 
 #[test]
+fn a_picture_is_held_by_the_spot_it_was_grabbed_at() {
+    let middle = View::SIZE.as_vec2() * 0.5;
+    let axes = [
+        BillboardFacingAxis::All,
+        BillboardFacingAxis::X,
+        BillboardFacingAxis::Y,
+    ];
+    for (is_loaded, axis) in axes
+        .into_iter()
+        .flat_map(|axis| [true, false].map(|is_loaded| (is_loaded, axis)))
+    {
+        let context = format!("loaded: {is_loaded}, {axis:?}");
+        let mut view = view_with_draggers();
+        view.app.insert_resource(BillboardFacingSettings { axis });
+        view.point_at(middle);
+        let half = BILLBOARD_WORLD_SIZE * 0.5;
+        let at = under_pointer(&mut view) - Vec3::new(half * 0.9, half * -0.6, 0.0);
+        spawn_picture(view.app.world_mut(), at, is_loaded);
+
+        let mut live = Live::of(view);
+        let select = live.input(Action::Select);
+        live.turn(select, true);
+        let pointer = live.view.frame();
+        let hit = pointer.target().expect("it is under the pointer").clone();
+        assert_eq!(hit.target, PointerTarget::Picture(1), "{context}");
+        let to_local = |pose: Transform| pose.compute_affine().inverse();
+        let spot = to_local(picture_pose(live.view.app.world_mut())).transform_point3(hit.point);
+        assert!(
+            spot.x.hypot(spot.y) > half * 0.9,
+            "{context}: near its edge"
+        );
+        let assert_under = |live: &mut Live, cursor: Vec2| {
+            live.frames(|_| {});
+            let world = live.view.app.world_mut();
+            let grabbed = picture_pose(world).transform_point(spot);
+            let mut cameras =
+                world.query_filtered::<(&Camera, &GlobalTransform), With<FlyCamera>>();
+            let (camera, drawn_from) = cameras.single(world).unwrap();
+            let shown = camera.world_to_viewport(drawn_from, grabbed).unwrap();
+            let beside = shown.distance(cursor);
+            assert!(beside < 1.0, "{context}: {beside} pixels off");
+        };
+        assert_under(&mut live, middle);
+        for notches in [4.0, 6.0, -5.0] {
+            live.scroll(notches);
+            assert_under(&mut live, middle);
+        }
+        live.move_to(middle + Vec2::new(150.0, 40.0));
+        assert_under(&mut live, middle + Vec2::new(150.0, 40.0));
+        let position = picture_pose(live.view.app.world_mut()).translation;
+        assert!(position.length() > NEAR * 1.3, "{context}: it went away");
+    }
+}
+
+#[test]
 fn a_drag_ends_and_settles_also_when_something_else_takes_the_pointer() {
     let ways_out: [fn(&mut View); 2] = [
         |view| {
