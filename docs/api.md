@@ -219,7 +219,12 @@ and the viewer then uses `position` as sent.
 
 **Widgets.** Six kinds: `group` (nests, optionally collapsible), `select`,
 `button`, `slider`, `text` and `toggle`. Each leaf carries an `id`, a `label`,
-its current `value`, and optionally `detail` and `disabled`.
+its current `value`, and optionally `detail` and `disabled`. A `slider` whose
+useful values crowd the low end of its range can say `"scale": "log"`: equal
+distances along it then multiply the value by equal amounts. Its `value`,
+`minimum`, `maximum` and `step` mean the same on either scale. With
+`"editable": true` its value can also be typed, for a range with more values
+than a drag can land on; the viewer sends the nearest one the slider can hold.
 
 With `panel_layout_v2`, a `local_action` key is handled by the viewer alone. Its
 `action` is `{"kind": "swap_values", "first": "...", "second": "..."}`, or
@@ -331,6 +336,10 @@ response can report a rejected control submission in `panel.error`.
 A rejection can also sit on a section (`sections[].error`), and
 `clear_drafts: true` tells the client to drop the rejected values instead of
 keeping them for correction.
+
+`panel.withheld` holds the values the server keeps for controls it does not
+show for now, such as how to treat items without a position while every item
+has one. Send them back with the others when opening a session.
 
 With `session_load_control`, `POST /catalog/cancel` takes
 `{"session_id": "..."}` and stops that session's load. Open a stream with
@@ -565,7 +574,10 @@ following protocol methods:
 
 The viewer opens a rootless session on startup when the server offers it.
 The Billboards panel sets the active texture VRAM budget (`--texture-budget-mib`,
-6144 MiB by default). When `--session-vram-budget-mib` is passed, session mode
+overrides the saved slider value for one launch). The automatic limit is half
+the available Vulkan device memory rounded down to 256 MiB steps and clamped
+to 512–24576 MiB, with 6144 MiB as the fallback when unavailable.
+When `--session-vram-budget-mib` is passed, session mode
 also caps the budget at that ceiling.
 A shared-device activity request can temporarily lower this ceiling to zero.
 The viewer reports its actual ceiling and acknowledges the request after

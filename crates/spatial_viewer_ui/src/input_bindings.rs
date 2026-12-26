@@ -17,18 +17,25 @@
 //! ([`BindingSource::SharedWith`]), so they follow whatever it is bound to.
 
 mod capture;
+mod frames;
 mod keys;
+mod router;
 
 pub use capture::{capture_binding, BindingEditor, BindingSlot};
+pub use frames::{InputFrameSystems, InputFrames, InputFramesPlugin, InputTime};
+use router::Holders;
+pub use router::KeyRouter;
+pub(crate) use router::{KeyOwner, KeyQueue, KeyStroke, Lane};
 
 use std::collections::{HashMap, HashSet};
 
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::schedule::ScheduleConfigs;
+use bevy::ecs::system::{ScheduleSystem, SystemParam};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 
-use crate::{ControlPanelState, MenuFocus, TextEntry};
+use crate::{ControlPanelState, TextEntry};
 
 /// How many bindings each action can have.
 pub const SLOT_COUNT: usize = 2;
@@ -41,9 +48,10 @@ pub(crate) const DOUBLE_TAP_SECONDS: f64 = 0.3;
 
 /// Whether text is being typed somewhere (into a control panel field or a
 /// [`TextEntry`]), a binding is being captured, or a live window / sandboxed
-/// plugin surface holds the keyboard. Refreshed by [`update_typing_focus`] once
-/// the UI has handled this frame's presses, so [`ControlInput`] need not borrow
-/// the state it is read from, which the systems that end typing change.
+/// plugin surface holds the keyboard. Refreshed by [`update_typing_focus`] as
+/// the frame starts and once the UI has handled its presses, so
+/// [`ControlInput`] need not borrow the state it is read from, which the
+/// systems that end typing change.
 #[derive(Resource, Default)]
 pub struct TypingFocus {
     typing: bool,
@@ -58,12 +66,18 @@ pub struct TypingFocus {
     /// text entry): `PauseMenu` and `Step*` navigation stay readable while
     /// camera/world shortcuts stand down.
     plugin_keyboard: bool,
-    /// A menu control has the keyboard focus: the arrows, Enter and Space are
-    /// its, not Discover's.
-    menu_control: bool,
 }
 
 impl TypingFocus {
+    fn lane(&self, is_menu_open: bool) -> Lane {
+        Lane::of(Holders {
+            window: self.window_keyboard,
+            text: self.text_typing,
+            plugin: self.plugin_keyboard,
+            menu: is_menu_open,
+        })
+    }
+
     /// Whether a sandboxed plugin surface currently holds keyboard navigation focus.
     pub fn plugin_keyboard(&self) -> bool {
         self.plugin_keyboard
@@ -107,7 +121,6 @@ pub fn update_typing_focus(
     window_focus: Res<WindowKeyboardFocus>,
     plugin_focus: Option<Res<PluginKeyboardFocus>>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
-    menu_focus: Option<Res<MenuFocus>>,
     mut focus: ResMut<TypingFocus>,
 ) {
     let window_keyboard = window_focus.holder.is_some();
@@ -123,16 +136,13 @@ pub fn update_typing_focus(
     let typing = text_typing || window_keyboard || plugin_keyboard;
     let capturing = editor.holds_input();
     let text_entry_active = !window_keyboard && text_typing;
-    let menu_control = menu_focus.is_some_and(|focus| focus.takes_keys());
     if focus.typing != typing
-        || focus.menu_control != menu_control
         || focus.text_typing != text_entry_active
         || focus.capturing != capturing
         || focus.window_keyboard != window_keyboard
         || focus.plugin_keyboard != plugin_keyboard
     {
         focus.typing = typing;
-        focus.menu_control = menu_control;
         focus.text_typing = text_entry_active;
         focus.capturing = capturing;
         focus.window_keyboard = window_keyboard;
@@ -192,45 +202,6 @@ pub fn tab_key_events() -> [KeyboardInput; 2] {
     })
 }
 
-/// This frame's [`MenuKey`]s, with the repeats of a held arrow or Tab.
-#[derive(SystemParam)]
-pub(crate) struct MenuKeys<'w, 's> {
-    events: MessageReader<'w, 's, KeyboardInput>,
-    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
-    focus: Option<Res<'w, TypingFocus>>,
-}
-
-impl MenuKeys<'_, '_> {
-    /// Nothing while a binding is being captured or a window or plugin panel
-    /// has the keyboard, or with Ctrl or Alt held.
-    pub(crate) fn read(&mut self) -> Vec<MenuKey> {
-        let held = self
-            .keys
-            .as_deref()
-            .map(Modifiers::held)
-            .unwrap_or_default();
-        let is_taken = self
-            .focus
-            .as_deref()
-            .is_some_and(|focus| focus.capturing || focus.window_keyboard || focus.plugin_keyboard);
-        let shift = held == Modifiers::SHIFT;
-        self.events
-            .read()
-            .filter(|event| event.state.is_pressed() && !is_taken)
-            .filter(|_| shift || held.is_empty())
-            .filter_map(|event| {
-                MenuKey::of(event.key_code, shift)
-                    .filter(|key| !event.repeat || !matches!(key, MenuKey::Enter | MenuKey::Space))
-            })
-            .collect()
-    }
-
-    /// Text is being typed, or an option list is open.
-    pub(crate) fn is_typing(&self) -> bool {
-        self.focus.as_deref().is_some_and(|focus| focus.text_typing)
-    }
-}
-
 /// A modifier, pressed with either of its two keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Modifier {
@@ -278,7 +249,7 @@ pub struct Modifiers(u8);
 
 impl Modifiers {
     pub const NONE: Self = Self(0);
-    const CTRL: Self = Self(Modifier::Ctrl.bit());
+    pub const CTRL: Self = Self(Modifier::Ctrl.bit());
     const SHIFT: Self = Self(Modifier::Shift.bit());
     const CTRL_SHIFT: Self = Self(Modifier::Ctrl.bit() | Modifier::Shift.bit());
 
@@ -434,6 +405,9 @@ pub enum Input {
 }
 
 impl Input {
+    /// The button the interface is worked with, whatever selects.
+    pub const INTERFACE: Self = Self::Mouse(MouseButton::Left);
+
     /// Whether pressing one presses the other: they are the same, or one is
     /// a modifier and the other one of its keys.
     fn overlaps(self, other: Self) -> bool {
@@ -874,10 +848,25 @@ actions! {
     DiscoverPreviewSaveSelected,
     PauseMenu,
     ShowControls,
+    ToggleSearch,
+    ToggleDiscover,
+    ToggleSources,
+    ToggleBillboards,
+    ToggleFolders,
     ToggleHud,
 }
 
 impl Action {
+    /// The keys that open and close a panel. They answer while text is typed
+    /// too, as long as the press types nothing.
+    pub(crate) const PANEL_KEYS: [Self; 5] = [
+        Self::ToggleSearch,
+        Self::ToggleDiscover,
+        Self::ToggleSources,
+        Self::ToggleBillboards,
+        Self::ToggleFolders,
+    ];
+
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|action| action.key() == key)
     }
@@ -976,7 +965,14 @@ impl Action {
             | Self::DiscoverPreviewToggleSelect
             | Self::DiscoverPreviewOpenExternal
             | Self::DiscoverPreviewSaveSelected => ActionCategory::Discovery,
-            Self::PauseMenu | Self::ShowControls | Self::ToggleHud => ActionCategory::Interface,
+            Self::PauseMenu
+            | Self::ShowControls
+            | Self::ToggleSearch
+            | Self::ToggleDiscover
+            | Self::ToggleSources
+            | Self::ToggleBillboards
+            | Self::ToggleFolders
+            | Self::ToggleHud => ActionCategory::Interface,
         }
     }
 
@@ -1009,7 +1005,7 @@ impl Action {
             Self::FitAll => "Fit everything to the screen",
             Self::NextScoreMatch => "Fly to the next scored match",
             Self::PrevScoreMatch => "Fly to the previous scored match",
-            Self::ClearSelection => "Clear the selection, before the pause menu",
+            Self::ClearSelection => "Clear the selection, before the menu",
             Self::Undo => "Undo the last arrangement change",
             Self::Redo => "Redo",
             Self::TextSelectAll => "Select all text",
@@ -1078,16 +1074,35 @@ impl Action {
             Self::DiscoverPreviewToggleSelect => "Toggle selection in Discover preview",
             Self::DiscoverPreviewOpenExternal => "Open preview image in default app",
             Self::DiscoverPreviewSaveSelected => "Save selected images from preview",
-            Self::PauseMenu => "Pause menu; steps back through menus",
+            Self::PauseMenu => "Open or close the menu",
             Self::ShowControls => "Show these controls",
+            Self::ToggleSearch => "Open or close Search, ready to type",
+            Self::ToggleDiscover => "Open or close Discover",
+            Self::ToggleSources => "Open or close the catalog's sources",
+            Self::ToggleBillboards => "Open or close Billboards",
+            Self::ToggleFolders => "Open or close Folders",
             Self::ToggleHud => "Hide or show the interface",
         }
     }
 
     /// Answers even while something is being typed: the key that ends the
-    /// typing.
+    /// typing, and those of panels when they type nothing, which the
+    /// [`KeyRouter`] decides.
     fn reads_while_typing(self) -> bool {
-        matches!(self, Self::PauseMenu)
+        matches!(self, Self::PauseMenu | Self::ShowControls) || Self::PANEL_KEYS.contains(&self)
+    }
+
+    /// Only changes what another input does. Its key may already be down when
+    /// that input comes: nothing happens until then.
+    fn qualifies(self) -> bool {
+        matches!(
+            self,
+            Self::MoveFaster
+                | Self::AddToSelection
+                | Self::StepThroughDepth
+                | Self::DiscoverRotateFine
+                | Self::DiscoverRangeSelect
+        )
     }
 
     /// Answers while a window in the world has the keyboard; every other
@@ -1112,7 +1127,13 @@ impl Action {
 
     pub fn context(self) -> ActionContext {
         match self {
-            Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
+            Self::PauseMenu
+            | Self::ShowControls
+            | Self::ToggleSearch
+            | Self::ToggleDiscover
+            | Self::ToggleSources
+            | Self::ToggleBillboards
+            | Self::ToggleFolders => ActionContext::Everywhere,
             Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
             Self::TextSelectAll
             | Self::TextCopy
@@ -1195,6 +1216,12 @@ impl Action {
     pub fn rebindable(self) -> bool {
         let binding = self.default_binding();
         matches!(binding.source, BindingSource::Own(_)) && binding.gesture != Gesture::Scroll
+    }
+
+    /// Whether `chord` can trigger it. The panel keys take no mouse button: one
+    /// held with Ctrl would take the press from looking around or selecting.
+    fn takes(self, chord: Chord) -> bool {
+        chord.input.is_keyboard() || !Self::PANEL_KEYS.contains(&self)
     }
 
     /// It is held, so it can toggle instead.
@@ -1365,6 +1392,13 @@ impl Action {
             Self::DiscoverPreviewSaveSelected => shared(Press, Self::DiscoverSaveSelected),
             Self::PauseMenu => own(Press, const { &[key(KeyCode::Escape)] }),
             Self::ShowControls => own(Press, const { &[key(KeyCode::F1)] }),
+            Self::ToggleSearch => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyF)] }),
+            // I for images, O for open, G for groups: Ctrl with a letter that
+            // neither flies, selects nor edits text.
+            Self::ToggleDiscover => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyI)] }),
+            Self::ToggleSources => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyO)] }),
+            Self::ToggleBillboards => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyB)] }),
+            Self::ToggleFolders => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyG)] }),
             Self::ToggleHud => own(Press, const { &[key(KeyCode::KeyH)] }),
         }
     }
@@ -1401,6 +1435,8 @@ impl Action {
 pub enum BindingRefusal {
     /// The action follows another's binding, or scrolls.
     NotRebindable,
+    /// It opens a panel, and the chord uses a mouse button.
+    KeysOnly,
     /// It would leave a required action with nothing bound.
     LastRequiredBinding,
 }
@@ -1409,8 +1445,9 @@ impl BindingRefusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::NotRebindable => "That control cannot be rebound.",
+            Self::KeysOnly => "That control takes a key, not a mouse button.",
             Self::LastRequiredBinding => {
-                "The pause menu keeps at least one binding: it is the way out of every menu."
+                "The menu keeps at least one binding: it is the way out of every menu."
             }
         }
     }
@@ -1448,16 +1485,36 @@ impl ControlBindings {
     /// rebound and `toggled` for the held actions made to toggle. What
     /// cannot apply (an action that cannot be rebound, a required one left
     /// unbound) keeps its default.
+    ///
+    /// A default that a later viewer added may be a chord the user already
+    /// gave another action. The user's stays, and the default is left out.
     pub fn with_saved(
         slots: impl IntoIterator<Item = (Action, Slots)>,
         toggled: impl IntoIterator<Item = Action>,
     ) -> Self {
         let mut bindings = Self::default();
+        let mut chosen = HashSet::new();
         for (action, saved) in slots {
             let unbound = saved.iter().all(Option::is_none);
-            if action.rebindable() && !(unbound && action.required()) {
+            let takes_all = saved.iter().flatten().all(|&chord| action.takes(chord));
+            if action.rebindable() && takes_all && !(unbound && action.required()) {
                 bindings.slots.insert(action, saved);
+                chosen.insert(action);
             }
+        }
+        for &action in Action::ALL {
+            if chosen.contains(&action) || action.required() {
+                continue;
+            }
+            let Some(mut slots) = action.default_slots() else {
+                continue;
+            };
+            for slot in &mut slots {
+                if slot.is_some_and(|chord| bindings.user_took(action, chord)) {
+                    *slot = None;
+                }
+            }
+            bindings.slots.insert(action, slots);
         }
         bindings.toggled = toggled
             .into_iter()
@@ -1490,6 +1547,9 @@ impl ControlBindings {
     ) -> Result<(), BindingRefusal> {
         if !action.rebindable() || slot >= SLOT_COUNT {
             return Err(BindingRefusal::NotRebindable);
+        }
+        if chord.is_some_and(|chord| !action.takes(chord)) {
+            return Err(BindingRefusal::KeysOnly);
         }
         let mut slots = self.slots(action);
         slots[slot] = chord;
@@ -1546,12 +1606,39 @@ impl ControlBindings {
         *self = Self::default();
     }
 
-    /// The actions whose own slots differ from their defaults, with them.
+    /// What [`Self::with_saved`] needs to restore the slots: those that differ
+    /// from their defaults, and the defaults kept on a chord the user also
+    /// gave another action, which it would leave out.
     pub fn changed_slots(&self) -> impl Iterator<Item = (Action, Slots)> + '_ {
         Action::ALL.iter().filter_map(|&action| {
             let slots = *self.slots.get(&action)?;
-            (Some(slots) != action.default_slots()).then_some((action, slots))
+            let shared = |chord: &Chord| self.user_took(action, *chord);
+            let kept = Some(slots) == action.default_slots() && !slots.iter().flatten().any(shared);
+            (!kept).then_some((action, slots))
         })
+    }
+
+    /// Whether the user gave `chord` to another action, which `action` would
+    /// get in the way of.
+    fn user_took(&self, action: Action, chord: Chord) -> bool {
+        let owners = Action::ALL.iter().copied();
+        owners
+            .filter(|&other| other != action && other.shares_with().is_none())
+            .any(|other| {
+                self.chords(other).any(|bound| {
+                    !other.ships_with(bound) && Self::clash(action, chord, other, bound)
+                })
+            })
+    }
+
+    /// Whether `chord` for `first` and `other` for `second` are one press
+    /// that both answer to.
+    fn clash(first: Action, chord: Chord, second: Action, other: Chord) -> bool {
+        let in_the_world = first.context().meets_in_the_world(second.context());
+        (in_the_world || first.context().overlaps(second.context()))
+            && !(first.modifies_another() && second.modifies_another())
+            && chord.overlaps(other)
+            && !(in_the_world && first.ships_with(chord) && second.ships_with(other))
     }
 
     /// The held actions that toggle, in [`Action::ALL`] order.
@@ -1577,19 +1664,11 @@ impl ControlBindings {
         let mut conflicts = Vec::new();
         for (index, &first) in owners.iter().enumerate() {
             for &second in &owners[index + 1..] {
-                let in_the_world = first.context().meets_in_the_world(second.context());
-                if !(in_the_world || first.context().overlaps(second.context()))
-                    || (first.modifies_another() && second.modifies_another())
-                {
-                    continue;
-                }
                 for chord in self.chords(first) {
-                    if self.chords(second).any(|other| {
-                        chord.overlaps(other)
-                            && !(in_the_world
-                                && first.ships_with(chord)
-                                && second.ships_with(other))
-                    }) {
+                    if self
+                        .chords(second)
+                        .any(|other| Self::clash(first, chord, second, other))
+                    {
                         conflicts.push(BindingConflict {
                             chord,
                             actions: [first, second],
@@ -1620,7 +1699,9 @@ impl ControlBindings {
             !owner.modifies_another()
                 && owner.context().overlaps(action.context())
                 && slots.iter().flatten().any(|other| {
-                    let more_modifiers = other.double_tap == chord.double_tap
+                    // Also over a double-tap with fewer modifiers: Ctrl+F
+                    // pressed twice never fits the view as F twice does.
+                    let more_modifiers = (chord.double_tap || !other.double_tap)
                         && other.modifiers != chord.modifiers
                         && chord.modifiers.is_within(other.modifiers)
                         && other.modifiers.is_within(held);
@@ -1633,6 +1714,16 @@ impl ControlBindings {
         })
     }
 
+    /// Whether pressing `key` with `held` down is a press of `action`.
+    fn is_pressed_by(&self, action: Action, key: KeyCode, held: Modifiers, doubled: bool) -> bool {
+        self.chords(action).any(|chord| {
+            chord.input.overlaps(Input::Key(key))
+                && (!chord.double_tap || doubled)
+                && chord.modifiers.is_within(held)
+                && !self.outranked(action, chord, held, doubled)
+        })
+    }
+
     /// Resolves which [`ActionContext::TextEntry`] action (if any) a keyboard
     /// press event triggers under the current bindings, honoring modifier
     /// specificity (`outranked`) and double-taps.
@@ -1642,15 +1733,9 @@ impl ControlBindings {
         held: Modifiers,
         doubled: bool,
     ) -> Option<Action> {
-        let input = Input::Key(key_code);
         Action::ALL.iter().copied().find(|&action| {
             action.context() == ActionContext::TextEntry
-                && self.chords(action).any(|chord| {
-                    chord.input.overlaps(input)
-                        && (!chord.double_tap || doubled)
-                        && chord.modifiers.is_within(held)
-                        && !self.outranked(action, chord, held, doubled)
-                })
+                && self.is_pressed_by(action, key_code, held, doubled)
         })
     }
 
@@ -1712,16 +1797,20 @@ struct InputTaps {
 
 impl InputTaps {
     fn record(&mut self, input: Input, now: f64) {
-        let doubled = self
-            .last_press
-            .remove(&input)
-            .is_some_and(|at| now - at <= DOUBLE_TAP_SECONDS);
+        let doubled = self.would_double(input, now);
+        self.last_press.remove(&input);
         if doubled {
             self.doubled.insert(input);
         } else {
             self.doubled.remove(&input);
             self.last_press.insert(input, now);
         }
+    }
+
+    fn would_double(&self, input: Input, now: f64) -> bool {
+        self.last_press
+            .get(&input)
+            .is_some_and(|at| now - at <= DOUBLE_TAP_SECONDS)
     }
 
     fn doubled(&self, input: Input) -> bool {
@@ -1751,6 +1840,11 @@ pub struct ControlInputState {
 }
 
 impl ControlInputState {
+    /// Whether pressing `input` at `now` makes a double-tap.
+    fn would_double(&self, input: Input, now: f64) -> bool {
+        self.taps.would_double(input, now)
+    }
+
     pub(crate) fn is_key_doubled(&self, key_code: KeyCode) -> bool {
         self.taps.doubled(Input::Key(key_code))
     }
@@ -1760,19 +1854,29 @@ fn modal_open(ui_capture: Option<&crate::UiInputCapture>) -> bool {
     ui_capture.is_some_and(|capture| capture.menu_open)
 }
 
+/// Readies [`ControlInput`] for the frame, once it is settled who has each key:
+/// what was opened or closed since the last frame's end counts already.
+pub fn read_controls() -> ScheduleConfigs<ScheduleSystem> {
+    (update_typing_focus, update_control_input_state)
+        .chain()
+        .after(bevy::input::InputSystems)
+        .after(crate::update_ui_input_capture)
+}
+
 /// Records this frame's presses as taps and switches the toggling actions
 /// pressed. Runs after the input update and before anything reads
 /// [`ControlInput`].
 pub fn update_control_input_state(
-    real_time: Res<Time<Real>>,
+    time: InputTime,
     bindings: Res<ControlBindings>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     focus: Res<TypingFocus>,
     ui_capture: Option<Res<crate::UiInputCapture>>,
+    router: Option<Res<KeyRouter>>,
     mut state: ResMut<ControlInputState>,
 ) {
-    let now = real_time.elapsed_secs_f64();
+    let now = time.seconds();
     let ControlInputState { taps, toggles } = &mut *state;
     for &key in keys.get_just_pressed() {
         taps.record(Input::Key(key), now);
@@ -1790,6 +1894,7 @@ pub fn update_control_input_state(
         mouse: &mouse,
         taps,
         focus: &focus,
+        router: router.as_deref(),
         modal_open: modal_open(ui_capture.as_deref()),
     };
     for &action in Action::ALL {
@@ -1816,6 +1921,7 @@ struct InputReading<'a> {
     mouse: &'a ButtonInput<MouseButton>,
     taps: &'a InputTaps,
     focus: &'a TypingFocus,
+    router: Option<&'a KeyRouter>,
     modal_open: bool,
 }
 
@@ -1826,40 +1932,33 @@ impl InputReading<'_> {
     /// is typed, and [`ActionContext::TextEntry`] actions answer only while
     /// typing in a text field.
     fn action(&self, action: Action, phase: Phase) -> bool {
+        self.chord(action, phase).is_some()
+    }
+
+    /// The first chord of `action` in `phase`: see [`InputReading::action`].
+    fn chord(&self, action: Action, phase: Phase) -> Option<Chord> {
         if self.focus.capturing {
-            return false;
+            return None;
         }
         if self.modal_open && action.context() == ActionContext::World {
-            return false;
+            return None;
         }
         let in_world_panel = !self.modal_open && action.context().is_discover();
-        if action.context() == ActionContext::TextEntry
-            && (!self.focus.text_typing || self.focus.window_keyboard || self.focus.plugin_keyboard)
-        {
-            return false;
+        let lane = self.focus.lane(self.modal_open);
+        if action.context() == ActionContext::TextEntry && lane != Lane::Text {
+            return None;
         }
-        let reads_anyway = if self.focus.window_keyboard {
-            action.reads_while_window_has_keyboard()
-        } else if self.focus.plugin_keyboard {
-            action.reads_while_plugin_has_keyboard()
-        } else {
-            action.reads_while_typing() || action.context() == ActionContext::TextEntry
-        };
-        let keys_stand_down = self.focus.typing && !reads_anyway;
+        let held = Modifiers::held(self.keys);
         let is_taken = |chord: Chord| {
-            let is_menu_key = self.focus.menu_control
-                && action.context().is_discover()
-                && chord.modifiers.is_within(Modifiers::SHIFT)
-                && matches!(chord.input, Input::Key(key) if MenuKey::of(key, false).is_some());
-            is_menu_key
-                || (keys_stand_down && chord.input.is_keyboard())
+            (chord.input.is_keyboard() && !lane.allows(action))
                 || (in_world_panel && self.bindings.turns_camera(chord))
         };
-        let held = Modifiers::held(self.keys);
-        self.bindings.chords(action).any(|chord| {
+        let router = self.router;
+        let is_open = |key| router.is_none_or(|router| router.allows(key, action));
+        self.bindings.chords(action).find(|&chord| {
             !is_taken(chord)
                 && (!chord.double_tap || self.taps.doubled(chord.input))
-                && self.input(chord.input, phase)
+                && self.input(chord.input, phase, is_open)
                 // Modifiers start a press; letting go of one first still
                 // ends it.
                 && (phase == Phase::JustReleased
@@ -1873,20 +1972,23 @@ impl InputReading<'_> {
         })
     }
 
-    fn input(&self, input: Input, phase: Phase) -> bool {
+    /// Whether `input` is in `phase`, by a key that `is_open` to who asks.
+    fn input(&self, input: Input, phase: Phase, is_open: impl Fn(KeyCode) -> bool) -> bool {
+        let is_key = |key| {
+            is_open(key)
+                && match phase {
+                    Phase::Held => self.keys.pressed(key),
+                    Phase::JustPressed => self.keys.just_pressed(key),
+                    Phase::JustReleased => self.keys.just_released(key),
+                }
+        };
         match (input, phase) {
-            (Input::Key(key), Phase::Held) => self.keys.pressed(key),
-            (Input::Key(key), Phase::JustPressed) => self.keys.just_pressed(key),
-            (Input::Key(key), Phase::JustReleased) => self.keys.just_released(key),
-            (Input::Modifier(modifier), Phase::Held) => self.keys.any_pressed(modifier.keys()),
-            (Input::Modifier(modifier), Phase::JustPressed) => {
-                self.keys.any_just_pressed(modifier.keys())
-            }
+            (Input::Key(key), _) => is_key(key),
             // Released once neither key is held any more.
             (Input::Modifier(modifier), Phase::JustReleased) => {
-                self.keys.any_just_released(modifier.keys())
-                    && !self.keys.any_pressed(modifier.keys())
+                modifier.keys().into_iter().any(is_key) && !self.keys.any_pressed(modifier.keys())
             }
+            (Input::Modifier(modifier), _) => modifier.keys().into_iter().any(is_key),
             (Input::Mouse(button), Phase::Held) => self.mouse.pressed(button),
             (Input::Mouse(button), Phase::JustPressed) => self.mouse.just_pressed(button),
             (Input::Mouse(button), Phase::JustReleased) => self.mouse.just_released(button),
@@ -1908,10 +2010,17 @@ pub struct ControlInput<'w> {
     mouse: Res<'w, ButtonInput<MouseButton>>,
     focus: Res<'w, TypingFocus>,
     state: Res<'w, ControlInputState>,
+    router: Option<Res<'w, KeyRouter>>,
     ui_capture: Option<Res<'w, crate::UiInputCapture>>,
 }
 
 impl ControlInput<'_> {
+    /// Physical activity keeps rendering responsive even while typing or
+    /// rebinding. A toggled action alone does not mean a key is still down.
+    pub fn any_input_held(&self) -> bool {
+        self.keys.get_pressed().next().is_some() || self.mouse.get_pressed().next().is_some()
+    }
+
     fn modal_open(&self) -> bool {
         modal_open(self.ui_capture.as_deref())
     }
@@ -1953,6 +2062,24 @@ impl ControlInput<'_> {
         }
     }
 
+    /// The key or button that did `action` this frame, by being pressed.
+    pub fn pressed_by(&self, action: Action) -> Option<Input> {
+        let chord = self.reading().chord(action, Phase::JustPressed)?;
+        match chord.input {
+            Input::Modifier(modifier) => modifier
+                .keys()
+                .into_iter()
+                .find(|&key| self.keys.just_pressed(key))
+                .map(Input::Key),
+            input => Some(input),
+        }
+    }
+
+    /// Whether `input` itself is down, whatever it is bound to by now.
+    pub fn is_down(&self, input: Input) -> bool {
+        self.reading().input(input, Phase::Held, |_| true)
+    }
+
     /// Something is being typed: the keyboard belongs to it.
     pub fn typing(&self) -> bool {
         self.focus.typing
@@ -1986,13 +2113,14 @@ impl ControlInput<'_> {
         if self.just_pressed(Action::StepRight) {
             events.push(PluginKeyNav::StepRight);
         }
-        if self
-            .keys
-            .any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
-        {
+        let router = self.router.as_deref();
+        let is_pressed = |key| {
+            router.is_none_or(|router| router.is_shortcut(key)) && self.keys.just_pressed(key)
+        };
+        if is_pressed(KeyCode::Enter) || is_pressed(KeyCode::NumpadEnter) {
             events.push(PluginKeyNav::Confirm);
         }
-        if self.keys.just_pressed(KeyCode::Backspace) {
+        if is_pressed(KeyCode::Backspace) {
             events.push(PluginKeyNav::Backspace);
         }
         events
@@ -2009,6 +2137,7 @@ impl ControlInput<'_> {
             mouse: &self.mouse,
             taps: &self.state.taps,
             focus: &self.focus,
+            router: self.router.as_deref(),
             modal_open: self.modal_open(),
         }
     }
@@ -2074,6 +2203,13 @@ impl UiPointerInput<'_> {
         self.mouse
             .as_deref()
             .is_some_and(|mouse| mouse.just_released(MouseButton::Middle))
+    }
+
+    /// Any button went down.
+    pub fn any_just_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.get_just_pressed().next().is_some())
     }
 
     pub(crate) fn buttons(&self) -> Option<&ButtonInput<MouseButton>> {
@@ -2240,6 +2376,7 @@ mod tests {
                 mouse: &ButtonInput::default(),
                 taps: &InputTaps::default(),
                 focus: &TypingFocus::default(),
+                router: None,
                 modal_open,
             }
             .action(Action::DiscoverResetView, Phase::JustPressed)
@@ -2454,13 +2591,13 @@ mod tests {
     fn saved_bindings_apply_where_they_can() {
         let bindings = ControlBindings::with_saved(
             [
-                (Action::MoveDown, [Some(key(KeyCode::KeyQ)), None]),
+                (Action::MoveDown, [Some(key(KeyCode::KeyU)), None]),
                 (Action::BoxSelect, [Some(key(KeyCode::KeyB)), None]),
                 (Action::PauseMenu, [None, None]),
             ],
             [Action::MoveFaster, Action::FitSelection],
         );
-        assert_eq!(bindings.label(Action::MoveDown), "Q (hold)");
+        assert_eq!(bindings.label(Action::MoveDown), "U (hold)");
         assert_eq!(bindings.label(Action::BoxSelect), "Left mouse drag");
         assert_eq!(bindings.label(Action::PauseMenu), "Esc");
         assert_eq!(bindings.hold_mode(Action::MoveFaster), HoldMode::Toggle);
@@ -2468,12 +2605,53 @@ mod tests {
         assert_eq!(bindings.hold_mode(Action::FitSelection), HoldMode::Hold);
         assert_eq!(
             bindings.changed_slots().collect::<Vec<_>>(),
-            vec![(Action::MoveDown, [Some(key(KeyCode::KeyQ)), None])]
+            vec![(Action::MoveDown, [Some(key(KeyCode::KeyU)), None])]
         );
         assert_eq!(
             bindings.toggled().collect::<Vec<_>>(),
             vec![Action::MoveFaster]
         );
+    }
+
+    /// Ctrl with the right button would take the press from the camera look.
+    #[test]
+    fn a_panel_key_is_never_a_mouse_button() {
+        let ctrl_right = Chord {
+            modifiers: Modifiers::CTRL,
+            ..Chord::plain(Input::Mouse(MouseButton::Right))
+        };
+        for action in Action::PANEL_KEYS {
+            let shipped = ControlBindings::default();
+            let mut bindings = shipped.clone();
+            let refused = bindings.set_slot(action, 0, Some(ctrl_right));
+            assert_eq!(refused, Err(BindingRefusal::KeysOnly), "{action:?}");
+            assert_eq!(bindings, shipped);
+            let saved = [(action, [Some(ctrl_right), None])];
+            assert_eq!(ControlBindings::with_saved(saved, []), shipped);
+        }
+    }
+
+    /// A file from before Billboards had a key keeps Ctrl+B for what the user
+    /// put there. Keeping both on purpose, and emptying either, is remembered.
+    #[test]
+    fn a_new_default_never_takes_a_chord_the_user_saved() {
+        let ctrl_b = with(Modifiers::CTRL, KeyCode::KeyB);
+        let saved = [(Action::Undo, [Some(ctrl_b), None])];
+        let mut bindings = ControlBindings::with_saved(saved, []);
+        assert_eq!(bindings.label(Action::Undo), "Ctrl+B");
+        assert_eq!(bindings.label(Action::ToggleBillboards), "Unbound");
+        assert_eq!(bindings.label(Action::ToggleSearch), "Ctrl+F");
+        assert_eq!(bindings.conflicts(), vec![]);
+
+        let reload = |bindings: &ControlBindings| {
+            ControlBindings::with_saved(bindings.changed_slots(), bindings.toggled())
+        };
+        assert_eq!(reload(&bindings), bindings);
+        bindings.reset(Action::ToggleBillboards);
+        assert_eq!(bindings.label(Action::ToggleBillboards), "Ctrl+B");
+        assert_eq!(reload(&bindings), bindings);
+        bindings.reset(Action::Undo);
+        assert_eq!(bindings.changed_slots().count(), 0);
     }
 
     /// Keys are read through [`ControlInput`] alone, so every key the viewer
@@ -2811,8 +2989,6 @@ mod tests {
             keys.press(KeyCode::ControlLeft);
             keys.press(KeyCode::KeyZ);
             keys.press(KeyCode::ShiftLeft);
-            keys.press(KeyCode::KeyI);
-            keys.press(KeyCode::Escape);
         }
         app.update();
 
@@ -2821,6 +2997,13 @@ mod tests {
             !snap.trajectory && !snap.play_pause && !snap.undo && !snap.add_to_selection,
             "world actions must stay silent while a modal (such as 2D Discover) is open"
         );
+        // Without Ctrl: with it, I opens and closes Discover.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyI);
+        keys.press(KeyCode::Escape);
+        app.update();
+        let snap = app.world().resource::<Snapshot>();
         assert!(
             snap.discover_range_select && snap.discover_preview && snap.pause_menu,
             "Discovery and Everywhere actions must stay active while 2D Discover is open"

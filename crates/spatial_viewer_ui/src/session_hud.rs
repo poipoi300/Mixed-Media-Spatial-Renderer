@@ -771,7 +771,7 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
                         spawn_task_row(list, row);
                     }
                     list.spawn((
-                        hud_text(TextRole::Label, LabelInk::Muted),
+                        hud_text(TextRole::Label, LabelInk::Secondary),
                         Node {
                             display: Display::None,
                             flex_shrink: 0.0,
@@ -870,7 +870,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                     SessionPart::Badge(row),
                 ))
                 .with_child((
-                    hud_text(TextRole::Mono, LabelInk::Muted),
+                    hud_text(TextRole::Mono, LabelInk::Secondary),
                     SessionText::Badge(row),
                 ));
                 line.spawn((
@@ -899,7 +899,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 ));
             });
             task.spawn((
-                hud_text(TextRole::Body, LabelInk::Muted),
+                hud_text(TextRole::Body, LabelInk::Secondary),
                 Node {
                     display: Display::None,
                     width: Val::Percent(100.0),
@@ -1268,9 +1268,9 @@ pub fn update_session_hud(
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
                     detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Muted
-                    } else {
                         LabelInk::Secondary
+                    } else {
+                        LabelInk::Primary
                     });
                     detail.label.clone()
                 })
@@ -1280,9 +1280,9 @@ pub fn update_session_hud(
                 .and_then(|task| task.details.get(idx))
                 .map(|detail| {
                     detail_ink = Some(if detail_is_complete(detail) {
-                        LabelInk::Muted
-                    } else {
                         LabelInk::Secondary
+                    } else {
+                        LabelInk::Primary
                     });
                     format_detail_stats(detail)
                 })
@@ -2285,19 +2285,19 @@ mod tests {
         };
         assert_eq!(
             ink_of(&mut app, SessionText::DetailLabel(0, 0)),
-            HudInk::new(TextRole::Label, LabelInk::Muted)
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailStats(0, 0)),
-            HudInk::new(TextRole::Label, LabelInk::Muted)
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailLabel(0, 1)),
-            HudInk::new(TextRole::Label, LabelInk::Secondary)
+            HudInk::new(TextRole::Label, LabelInk::Primary)
         );
         assert_eq!(
             ink_of(&mut app, SessionText::DetailStats(0, 1)),
-            HudInk::new(TextRole::Label, LabelInk::Secondary)
+            HudInk::new(TextRole::Label, LabelInk::Primary)
         );
     }
 

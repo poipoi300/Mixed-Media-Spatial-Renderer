@@ -82,7 +82,11 @@ impl CaptureSession {
         resizable.then(crate::ResizeLimits::default)
     }
 
-    pub(crate) fn request_resize(&self, [width, height]: [u32; 2], _: bool) -> Result<(), Error> {
+    pub(crate) fn request_resize(
+        &self,
+        [width, height]: [u32; 2],
+        _: Option<u64>,
+    ) -> Result<(), Error> {
         // WGC omits the invisible sizing border that SetWindowPos includes.
         let frame = super::frame_bounds(self.window).ok_or(Error::WindowClosed)?;
         let mut outer = RECT::default();

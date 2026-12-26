@@ -289,8 +289,10 @@ impl Layout {
     }
 }
 
-/// Position of the first chroma sample, in 1/256 luma pixel units, when
-/// autorotation changes the grid but FFmpeg keeps the coded location tag.
+/// Position of the first chroma sample of the displayed picture, in 1/256
+/// luma pixel units. FFmpeg has to be told: autorotation changes the grid but
+/// keeps the coded location tag, and the default is not the coded location
+/// for an unrotated picture either.
 pub type Chroma = Option<[i32; 2]>;
 
 pub fn rotated_chroma(
@@ -303,9 +305,10 @@ pub fn rotated_chroma(
     if !fmt.contains("420") && !matches!(fmt, "nv12" | "p010le" | "p012le") {
         return None;
     }
-    let [x, y] = Planes::parse("yuv420p", location)?
+    let coded = Planes::parse("yuv420p", location)?
         .origin
         .map(|c| (c * 256.) as i32);
+    let [x, y] = coded;
     // On an odd axis the last chroma sample starts on the final luma
     // pixel. On an even axis a one-pixel offset remains after reflection.
     let reflect = |n: u32, c: i32| (n.saturating_sub(1) % 2) as i32 * 256 - c;
@@ -334,7 +337,8 @@ pub fn rotated_chroma(
             return Some([axis(a, c), axis(b, d)]);
         }
     }
-    match (angle?.round() as i32).rem_euclid(360) {
+    match (angle.unwrap_or(0.).round() as i32).rem_euclid(360) {
+        0 => Some(coded),
         90 => Some([y, reflect(size.x, x)]),
         180 => Some([reflect(size.x, x), reflect(size.y, y)]),
         270 => Some([reflect(size.y, y), x]),
@@ -351,16 +355,31 @@ pub fn input_chroma(chroma: Chroma) -> String {
 pub fn output_filter(native: Option<&Native>, chroma: Chroma) -> String {
     let filter = match native {
         Some(native) => format!("scale=iw:ih:{}", native.output),
-        None => poster_filter(chroma),
+        None => rgba_filter(chroma),
     };
     format!("{filter},showinfo=checksum=0")
 }
 
-pub fn poster_filter(chroma: Chroma) -> String {
+/// One step, for frames that have to keep up with playback.
+fn rgba_filter(chroma: Chroma) -> String {
     format!(
         "scale=iw:ih:flags={CHROMA_FILTER}{},format=rgba",
         input_chroma(chroma)
     )
+}
+
+/// Going straight to RGBA, FFmpeg 6.1 blends two chroma rows evenly or not at
+/// all, which is wrong for a sample between them. Bringing chroma to full
+/// size first blends them exactly in every version; 16 bits keep that exact.
+/// It takes tens of milliseconds for a 4K frame, so playback goes without.
+pub fn poster_filter(chroma: Chroma) -> String {
+    let full_chroma = chroma.map_or_else(String::new, |_| {
+        format!(
+            "scale=iw:ih:flags={CHROMA_FILTER}{},format=yuv444p16le|yuva444p16le,",
+            input_chroma(chroma)
+        )
+    });
+    full_chroma + &rgba_filter(None)
 }
 
 #[derive(Debug)]
@@ -617,9 +636,15 @@ mod tests {
             assert_eq!(chroma, Some(expected));
             let native = Native::new("yuv420p", "left", "tv", "bt709", chroma).unwrap();
             assert_eq!(native.planes.origin, expected.map(|c| c as f32 / 256.));
-            assert!(poster_filter(chroma).contains(&input_chroma(chroma)));
+            for filter in [poster_filter(chroma), rgba_filter(chroma)] {
+                assert!(filter.contains(&input_chroma(chroma)));
+            }
         }
         assert_eq!(origin(UVec2::new(321, 181), 90.), Some([128, 0]));
+        assert_eq!(
+            rotated_chroma("yuv420p", "left", size, None, None),
+            Some([0, 128])
+        );
     }
 
     #[test]

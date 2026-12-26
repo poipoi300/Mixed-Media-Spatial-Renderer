@@ -609,15 +609,22 @@ fn discovery_catalog_comparison_is_bounded_before_crawl_deadline() {
         Arc::default(),
         ["pool".into()],
     );
+    assert!(crawl.started().is_none());
     let start = Instant::now();
-    let catalog = prepare_catalog(&crawl, info, Duration::from_millis(20)).unwrap();
+    let budget = Duration::from_millis(20);
+    let catalog = prepare_catalog(&crawl, info, budget).unwrap();
+    let finished = Instant::now();
     assert!(catalog.partial);
-    assert!(start.elapsed() < Duration::from_secs(2));
-    // The comparison took none of the crawl's own time.
+    // The comparison finished before `crawl.begin()` started the crawl clock,
+    // so the comparison took none of the crawl's own budget.
+    let started = crawl
+        .started()
+        .expect("prepare_catalog must start the crawl clock");
+    assert!(started >= start + budget && started <= finished);
     assert!(crawl.deadline() >= start + Duration::from_millis(CrawlBudget::default().millis + 15));
     let job = crawl.snapshot(false);
     assert_eq!(job.message, "Partial catalog comparison");
-    assert!(job.elapsed_ms < 1_000 && job.budget == CrawlBudget::default());
+    assert_eq!(job.budget, CrawlBudget::default());
 }
 
 #[test]

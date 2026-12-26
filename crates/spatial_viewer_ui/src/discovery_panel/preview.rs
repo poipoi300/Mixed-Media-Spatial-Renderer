@@ -13,7 +13,7 @@ use super::state::{
     DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, Panel, PreviewTextureBank,
 };
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
-use crate::focus::FocusRegion;
+use crate::focus::{FocusRegion, SafeAnswer};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
     ui_color, Chassis, EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, LabelInk,
@@ -22,11 +22,11 @@ use crate::hud_style::{
 use crate::input_bindings::{Action, ControlInput};
 use crate::kit::section_label;
 use crate::menu_style::{
-    chevron, key_node, spawn_chip_with, spawn_key, spawn_menu_body, FocusRing, MenuInk, MenuText,
-    WheelCaptureArea, SMALL_KEY_HEIGHT,
+    chevron, key_node, spawn_chip_with, spawn_key, spawn_menu_body, FocusRing, MenuInk,
+    MenuScrollBody, MenuText, WheelCaptureArea, SMALL_KEY_HEIGHT,
 };
 use crate::set;
-use crate::{display_if, PauseMenuState, PauseScreen, Step};
+use crate::{display_if, PauseMenuState, Step};
 
 const MAX_PREVIEW_PILLS: usize = 3;
 const SOURCE_WELL_PAD_X: f32 = 10.0;
@@ -349,7 +349,11 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                         padding: UiRect::ZERO,
                         ..key_node()
                     },
-                    (PreviewCloseButton, HoverTip::new("Close preview (Esc)")),
+                    (
+                        PreviewCloseButton,
+                        SafeAnswer,
+                        HoverTip::new("Close preview (Esc)"),
+                    ),
                     Text::new("\u{00d7}"),
                 );
             });
@@ -363,7 +367,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 ..default()
             })
             .with_children(|mid_wrap| {
-                spawn_menu_body(mid_wrap, PauseScreen::Discover, |mid| {
+                spawn_menu_body(mid_wrap, MenuScrollBody::Discover, |mid| {
                     // Wide-width Display match score.
                     mid.spawn((
                         Node {

@@ -1,4 +1,4 @@
-//! The viewer-wide Graphics tray on the pause menu's Settings screen.
+//! The viewer-wide Graphics tray on the pause menu's General page.
 
 use bevy::prelude::*;
 use bevy::text::LineBreak;
@@ -71,7 +71,7 @@ pub fn handle_graphics_buttons(
     status: Res<GraphicsStatus>,
     presses: ButtonInteractionQuery,
 ) {
-    if !pause_menu.paused || pause_menu.screen != PauseScreen::Settings {
+    if !pause_menu.shows(PauseScreen::Settings) {
         return;
     }
     for (interaction, button) in &presses {

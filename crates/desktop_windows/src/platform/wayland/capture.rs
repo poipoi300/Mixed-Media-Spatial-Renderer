@@ -162,9 +162,13 @@ impl CaptureSession {
         }
     }
 
-    pub(crate) fn request_resize(&self, size: [u32; 2], dragging: bool) -> Result<(), Error> {
+    pub(crate) fn request_resize(
+        &self,
+        size: [u32; 2],
+        final_request: Option<u64>,
+    ) -> Result<(), Error> {
         match &self.0 {
-            CaptureBackend::Embedded(capture) => capture.request_resize(size, dragging),
+            CaptureBackend::Embedded(capture) => capture.request_resize(size, final_request),
             CaptureBackend::Worker { state, .. } => {
                 *state.pending_size.lock().unwrap_or_else(|p| p.into_inner()) = Some(size);
                 Ok(())

@@ -18,6 +18,7 @@ pub(super) fn cursor(edge: IVec2) -> SystemCursorIcon {
 
 #[derive(Message, Clone, Copy)]
 pub(crate) struct FrameResize {
+    pub(crate) before: (UVec2, Transform),
     pub(crate) root: Entity,
     pub(crate) edge: IVec2,
     pub(crate) size: UVec2,
@@ -27,6 +28,7 @@ pub(crate) struct FrameResize {
 pub(super) struct ResizeDrag {
     edge: IVec2,
     origin: Vec3,
+    pose: Transform,
     inverse: Mat3,
     size: UVec2,
     sent: Option<(UVec2, std::time::Duration)>,
@@ -45,12 +47,22 @@ pub(super) fn route_input(
 ) {
     let looking = look.is_some_and(|state| state.look_dragging());
     for (root, mut frame, pose) in &mut frames {
-        let region = pointer.on(root).filter(|_| !looking).map(|hit| hit.region);
-        let hovered = region == Some(Region::Handle);
+        let region = pointer.on(root).map(|hit| hit.region);
         let edge = match region {
             Some(Region::Edge(edge)) if frame.limits.is_some() => edge,
             _ => IVec2::ZERO,
         };
+        if edge != IVec2::ZERO {
+            if let Some(hit) = pointer.pressed().and_then(|owner| owner.on(root)) {
+                *held = Some((
+                    root,
+                    ResizeDrag::begin(&frame.geometry, pose, edge, hit.point),
+                ));
+            }
+        }
+        // Its looks stay quiet while the view turns past it.
+        let hovered = !looking && region == Some(Region::Handle);
+        let edge = if looking { IVec2::ZERO } else { edge };
         if (frame.hovered, frame.resize_edge) != (hovered, edge) {
             frame.hovered = hovered;
             frame.resize_edge = edge;
@@ -64,14 +76,6 @@ pub(super) fn route_input(
                 });
             } else if edge != IVec2::ZERO {
                 ui.request(cursor(edge));
-            }
-        }
-        if edge != IVec2::ZERO {
-            if let Some(hit) = pointer.pressed().and_then(|owner| owner.on(root)) {
-                *held = Some((
-                    root,
-                    ResizeDrag::begin(&frame.geometry, pose, edge, hit.point),
-                ));
             }
         }
     }
@@ -96,6 +100,7 @@ pub(super) fn route_input(
     };
     if let Some(size) = size {
         requests.write(FrameResize {
+            before: (drag.size, drag.pose),
             root: *root,
             edge: drag.edge,
             size,
@@ -117,6 +122,7 @@ impl ResizeDrag {
         Self {
             edge,
             origin: point,
+            pose: *pose,
             inverse: Mat3::from_diagonal(pose.scale.recip() / frame.pixel_world_size)
                 * Mat3::from_quat(pose.rotation.inverse()),
             size: frame.pixels,
@@ -150,17 +156,20 @@ impl ResizeDrag {
 }
 
 impl FramedSurfaceGeometry {
+    pub(crate) fn opposite(&self, edge: IVec2) -> Vec3 {
+        (self.content_center() - self.content * edge.as_vec2() * 0.5).extend(0.)
+    }
+
     /// The origin follows the key below the content. Move it by the exact
     /// change in the opposite side's offset, including any client rounding.
     pub(crate) fn resized_pose(&self, next: &Self, edge: IVec2, mut pose: Transform) -> Transform {
-        let fixed = |g: &Self| g.content_center() - g.content * edge.as_vec2() * 0.5;
-        pose.translation = pose.transform_point((fixed(self) - fixed(next)).extend(0.0));
+        pose.translation = pose.transform_point(self.opposite(edge) - next.opposite(edge));
         pose
     }
 
     /// Strips outside the client. Corners come first, so the resolver can
     /// give them priority without taking pixels away from the application.
-    pub(super) fn edges(&self, limits: ResizeLimits) -> impl Iterator<Item = (IVec2, Rect)> {
+    pub(crate) fn edges(&self, limits: ResizeLimits) -> impl Iterator<Item = (IVec2, Rect)> {
         let min = UVec2::from_array(limits.min);
         let max = UVec2::from_array(limits.max);
         let band = 9.0 * FRAME_PIXEL;
@@ -284,9 +293,10 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .clear();
-            app.world_mut().write_message(MouseMotion {
-                delta: Vec2::splat(60.),
-            });
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: Vec2::splat(60.),
+                }));
             let offset = edge.as_vec2() * 80. * FRAME_PIXEL;
             move_to(&mut app, rect.center() + offset);
             let sample = events

@@ -6,15 +6,16 @@
 //! carrying a [`FocusRegion`]: whatever control it holds can then be reached,
 //! in the order it was spawned, and nothing here knows which page it is. A
 //! dialog keeps the focus until it closes, and it then returns to the control
-//! that opened the dialog, as it does when a page closes over another.
+//! that opened the dialog, as it does when a page closes over another. It
+//! opens at its [`SafeAnswer`], so a second Enter agrees to nothing.
 //!
 //! A press from the keyboard is written as the [`Interaction`] a click makes,
 //! so a page handles both in one place. The ring shows only after a key moved
 //! the focus, and hides on the next click.
 //!
-//! None of this runs while flying: the keys belong to the scene until a menu
-//! that pauses it is open. Whatever is being typed into, and a binding being
-//! captured, keep their keys.
+//! [`drive_menu_focus`] also decides who gets every other key: whatever is
+//! being typed into, a binding being captured, or the shortcuts of the page or
+//! the scene. While flying, the menus take none.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -22,7 +23,7 @@ use bevy::ui::UiGlobalTransform;
 
 use crate::choice_control::{drawn_rect, logical_rect, ComboRow, ComboScrim, ComboSource};
 use crate::hud_style::{DotMatrix, HudKey, HudToggle, MatrixFill};
-use crate::input_bindings::{MenuKey, MenuKeys};
+use crate::input_bindings::{KeyOwner, KeyQueue, KeyStroke, Lane, MenuKey, UiPointerInput};
 use crate::menu_style::{ActiveMenuSlider, FocusRing, MenuSlider, SliderDisplay};
 use crate::{DiscoverInWorld, MenuCombobox, PauseMenuState, TextEntry, ViewerUiPanel};
 
@@ -61,13 +62,21 @@ impl FocusRegion {
     }
 
     /// A question or a layer over a page: nothing outside it can be reached
-    /// while it shows.
+    /// while it shows. The focus starts at the control marked [`SafeAnswer`],
+    /// and shows there even when the pointer opened it: Enter presses it.
+    /// Without one the ring stays hidden, and Enter presses nothing until
+    /// another key brings it up.
     pub const fn dialog() -> Self {
         Self {
             order: 20,
             modal: true,
             ..Self::list()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_dialog(&self) -> bool {
+        self.modal
     }
 
     /// The region has uses of its own for the arrows, Enter and Space, which
@@ -84,6 +93,21 @@ impl FocusRegion {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct OwnKeys;
 
+/// Goes on an [`OwnKeys`] control that draws the ring on one of its parts, and
+/// so gets none around itself.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct RingInside;
+
+/// The answer to a [dialog](FocusRegion::dialog) that changes nothing, such as
+/// Cancel or Back: the control its focus starts at.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct SafeAnswer;
+
+/// A control that is switched off only for a moment. It keeps the focus and
+/// can be reached, but takes no press.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub(crate) struct BrieflyOff;
+
 /// A control and where it was reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Spot {
@@ -92,14 +116,6 @@ struct Spot {
     /// Its place among the region's controls when it got the focus, to land
     /// close by when it goes away.
     index: usize,
-}
-
-/// A press from the keyboard. It is made the frame after its key, so the key
-/// that opens a text box is not typed into it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Press {
-    Asked(Entity),
-    Held(Entity),
 }
 
 /// A slider moved by keys. Its page may round the value it is given, so the
@@ -126,7 +142,8 @@ pub struct MenuFocus {
     option_row: Option<Entity>,
     /// What the open pages and dialogs were opened from.
     trail: Vec<Spot>,
-    press: Option<Press>,
+    /// The control a key pressed in the last frame, still to be let go.
+    pressed: Option<Entity>,
     slider: Option<SliderMove>,
 }
 
@@ -136,10 +153,30 @@ impl MenuFocus {
         self.is_shown && self.option_row.or(self.at.map(|spot| spot.control)) == Some(entity)
     }
 
+    /// Whether the focus is at `control`, which draws it itself.
+    pub(crate) fn is_inside(&self, control: Entity) -> bool {
+        self.is_shown && self.at.is_some_and(|spot| spot.control == control)
+    }
+
     /// Whether the arrows, Enter and Space go to the focused control rather
     /// than to the page's own shortcuts.
     pub(crate) fn takes_keys(&self) -> bool {
         self.is_shown && !self.is_own_keys
+    }
+
+    /// With the ring on `control`, which a key has just pressed.
+    #[cfg(test)]
+    pub(crate) fn pressing(control: Entity) -> Self {
+        Self {
+            is_shown: true,
+            pressed: Some(control),
+            ..default()
+        }
+    }
+
+    /// Whether `control` is pressed by a key, not by the pointer.
+    pub(crate) fn presses(&self, control: Entity) -> bool {
+        self.pressed == Some(control)
     }
 
     /// Hides the ring, which hands a page's own keys back to it. False when
@@ -159,7 +196,7 @@ type ControlItem = (
     Option<&'static HudKey>,
     Option<&'static HudToggle>,
     Option<&'static MenuSlider>,
-    Has<OwnKeys>,
+    (Has<OwnKeys>, Has<BrieflyOff>, Has<SafeAnswer>),
     &'static ComputedNode,
     &'static UiGlobalTransform,
     &'static InheritedVisibility,
@@ -225,22 +262,37 @@ impl MenuTree<'_, '_> {
             .find(|&node| self.regions.contains(node))
     }
 
-    /// Whether `control` can be reached: on screen and not switched off.
+    /// Whether `control` is on screen and not switched off, or only briefly.
     fn is_usable(&self, control: Entity) -> bool {
-        self.controls
-            .get(control)
-            .is_ok_and(|(key, toggle, slider, _, node, _, visibility)| {
+        self.controls.get(control).is_ok_and(
+            |(key, toggle, slider, (_, is_briefly_off, _), node, _, visibility)| {
                 let is_disabled = key.is_some_and(|key| key.disabled)
                     || toggle.is_some_and(|toggle| toggle.disabled)
                     || slider.is_some_and(|slider| slider.disabled);
-                !is_disabled && node.size().min_element() > 0.0 && visibility.get()
-            })
+                (!is_disabled || is_briefly_off)
+                    && node.size().min_element() > 0.0
+                    && visibility.get()
+            },
+        )
     }
 
     fn has_own_keys(&self, control: Entity) -> bool {
         self.controls
             .get(control)
-            .is_ok_and(|(_, _, _, own_keys, ..)| own_keys)
+            .is_ok_and(|(_, _, _, (own_keys, ..), ..)| own_keys)
+    }
+
+    fn is_briefly_off(&self, control: Entity) -> bool {
+        self.controls
+            .get(control)
+            .is_ok_and(|(_, _, _, (_, briefly_off, _), ..)| briefly_off)
+    }
+
+    /// Where a dialog's focus starts.
+    fn safe_answer(&self, dialog: Entity) -> Option<Spot> {
+        self.controls_of(dialog).into_iter().find(|spot| {
+            (self.controls.get(spot.control)).is_ok_and(|(_, _, _, (.., is_safe), ..)| is_safe)
+        })
     }
 
     fn is_slider(&self, control: Entity) -> bool {
@@ -341,7 +393,7 @@ impl MenuTree<'_, '_> {
 /// once it closes.
 fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegion)]) {
     let is_reachable = |region: Entity| regions.iter().any(|(entity, _)| *entity == region);
-    let Some(&(top, _)) = regions.last() else {
+    let Some(&(top, top_region)) = regions.last() else {
         return;
     };
     match focus.at {
@@ -349,28 +401,46 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
             if tree.is_usable(spot.control) {
                 return;
             }
+            if top_region.modal {
+                start_dialog(focus, tree, top, top_region);
+                return;
+            }
             let controls = tree.controls_of(spot.region);
             let index = spot.index.min(controls.len().saturating_sub(1));
             focus.at = controls.get(index).copied();
         }
-        None if !focus.is_shown => {}
+        None if !focus.is_shown && !top_region.modal => {}
         left => {
             let opened_from = focus
                 .trail
                 .iter()
                 .position(|spot| is_reachable(spot.region));
-            focus.at = if let Some(index) = opened_from {
+            if let Some(index) = opened_from {
                 let spot = focus.trail[index];
                 focus.trail.truncate(index);
-                tree.spot(spot.control)
-                    .or_else(|| tree.controls_of(spot.region).first().copied())
+                focus.at = tree
+                    .spot(spot.control)
+                    .or_else(|| tree.controls_of(spot.region).first().copied());
             } else {
                 focus.trail.extend(left);
-                tree.controls_of(top).first().copied()
-            };
+                if top_region.modal {
+                    start_dialog(focus, tree, top, top_region);
+                } else {
+                    focus.at = tree.controls_of(top).first().copied();
+                }
+            }
             focus.is_unvisited = true;
         }
     }
+}
+
+/// Puts the focus of `dialog` where Enter agrees to nothing, and shows it
+/// there, unless Enter is the dialog's own until Tab is pressed.
+fn start_dialog(focus: &mut MenuFocus, tree: &MenuTree, dialog: Entity, region: FocusRegion) {
+    let safe = tree.safe_answer(dialog);
+    focus.is_shown = safe.is_some() && (focus.is_shown || !region.keeps_arrows);
+    focus.is_unvisited = true;
+    focus.at = safe.or_else(|| tree.controls_of(dialog).first().copied());
 }
 
 type ScrollAreas<'w, 's> = Query<
@@ -383,6 +453,28 @@ type ScrollAreas<'w, 's> = Query<
         &'static UiGlobalTransform,
     ),
 >;
+
+/// Whether at least half of `control` shows in the areas that scroll it.
+fn is_in_view(control: Entity, tree: &MenuTree, areas: &ScrollAreas) -> bool {
+    let Ok((.., node, transform, _)) = tree.controls.get(control) else {
+        return false;
+    };
+    let whole = logical_rect(node, transform);
+    let mut shown = whole;
+    let mut most = whole.height();
+    for ancestor in tree.parents.iter_ancestors(control) {
+        let Ok((_, style, node, transform)) = areas.get(ancestor) else {
+            continue;
+        };
+        if style.overflow.y == OverflowAxis::Scroll {
+            let view = logical_rect(node, transform);
+            shown.min.y = shown.min.y.max(view.min.y);
+            shown.max.y = shown.max.y.min(view.max.y);
+            most = most.min(view.height());
+        }
+    }
+    shown.max.y - shown.min.y >= 0.5 * most
+}
 
 /// Scrolls the areas around `control` until it shows.
 fn reveal(control: Entity, tree: &MenuTree, areas: &mut ScrollAreas) {
@@ -400,6 +492,10 @@ fn reveal(control: Entity, tree: &MenuTree, areas: &mut ScrollAreas) {
         let view = logical_rect(node, transform);
         let past_end = rect.max.y + REVEAL_MARGIN - view.max.y;
         let before_start = rect.min.y - REVEAL_MARGIN - view.min.y;
+        // One taller than the view shows as much as it can already.
+        if before_start < 0.0 && past_end > 0.0 {
+            continue;
+        }
         // The start wins for a control taller than the view.
         let wanted = if before_start < 0.0 {
             before_start
@@ -418,14 +514,14 @@ fn reveal(control: Entity, tree: &MenuTree, areas: &mut ScrollAreas) {
     }
 }
 
-/// Moves the focus, presses the focused control and moves sliders, from this
-/// frame's keys. Runs once the pointer has been over the controls, and before
-/// anything reads what was pressed.
+/// Hands out this frame's keys, and moves the focus, presses the focused
+/// control and moves sliders with those the menus get. Runs once the pointer
+/// has been over the controls, and before anything reads what was pressed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_menu_focus(
     mut commands: Commands,
-    mut keys: MenuKeys,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    mut keys: KeyQueue,
+    pointer: UiPointerInput,
     pause_menu: Option<Res<PauseMenuState>>,
     mut combo: Option<ResMut<MenuCombobox>>,
     mut text_entry: Option<ResMut<TextEntry>>,
@@ -435,46 +531,30 @@ pub(crate) fn drive_menu_focus(
     sliders: Query<(&DotMatrix, &ChildOf), With<SliderDisplay>>,
     option_rows: Query<(Entity, &ComboRow), With<Button>>,
     mut interactions: Query<&mut Interaction>,
+    rings_inside: Query<(), With<RingInside>>,
     mut areas: ScrollAreas,
 ) {
-    let pressed_keys = keys.read();
     let mut focus = current.clone();
-    focus.press = match focus.press {
-        Some(Press::Asked(control)) if tree.is_usable(control) => {
-            if let Ok(mut interaction) = interactions.get_mut(control) {
-                *interaction = Interaction::Pressed;
-            }
-            Some(Press::Held(control))
+    // Let go on the control, as a click is. The pointer is elsewhere, so the
+    // next frame's hover check clears it.
+    if let Some(control) = focus.pressed.take() {
+        if let Ok(mut interaction) = interactions.get_mut(control) {
+            interaction.set_if_neq(Interaction::Hovered);
         }
-        // Let go on the control, as a click is. The pointer is elsewhere, so
-        // the next frame's hover check clears it.
-        Some(Press::Held(control)) => {
-            if let Ok(mut interaction) = interactions.get_mut(control) {
-                interaction.set_if_neq(Interaction::Hovered);
-            }
-            None
-        }
-        _ => None,
-    };
+    }
     let is_menu_open = pause_menu.as_deref().is_some_and(|menu| {
         menu.paused || crate::discover_modal_open(menu, tree.in_world.as_deref())
     });
-    if !is_menu_open {
-        focus = MenuFocus {
-            press: focus.press,
-            ..default()
-        };
-        current.set_if_neq(focus);
-        return;
-    }
-
-    let regions = tree.regions();
+    let regions = if is_menu_open {
+        tree.regions()
+    } else {
+        focus = MenuFocus::default();
+        Vec::new()
+    };
     settle(&mut focus, &tree, &regions);
 
-    let is_held = mouse
-        .as_deref()
-        .is_some_and(|mouse| mouse.pressed(MouseButton::Left));
-    if mouse.is_some_and(|mouse| mouse.just_pressed(MouseButton::Left)) {
+    let is_held = pointer.primary_pressed();
+    if is_menu_open && pointer.primary_just_pressed() {
         focus.is_shown = false;
         let clicked = regions
             .iter()
@@ -487,41 +567,108 @@ pub(crate) fn drive_menu_focus(
         }
     }
 
-    for key in pressed_keys {
-        let open_list = combo.as_mut().filter(|combo| combo.is_open());
-        if let Some(combo) = open_list {
-            match key {
-                MenuKey::Up | MenuKey::Down => {
-                    combo.step_highlight(if key == MenuKey::Up { -1 } else { 1 });
-                    focus.is_shown = true;
-                    continue;
+    let mut is_revealed = false;
+    let dialog = (regions.last()).and_then(|(top, region)| region.modal.then_some(*top));
+    keys.begin();
+    loop {
+        let is_list_open = combo.as_deref().is_some_and(MenuCombobox::is_open);
+        let is_typing = is_list_open
+            || text_entry.as_deref().is_some_and(TextEntry::is_active)
+            || keys.is_panel_typing();
+        let lane = keys.lane(is_typing, is_menu_open);
+        let Some(stroke) = keys.next(lane) else {
+            break;
+        };
+        let wanted = wanted_by(
+            stroke,
+            &keys,
+            Reading {
+                lane,
+                dialog,
+                is_menu_open,
+                is_typing,
+                is_held,
+                is_list_open,
+                text_entry: text_entry.as_deref(),
+                focus: &focus,
+                tree: &tree,
+                regions: &regions,
+            },
+        );
+        if !keys.give(stroke, wanted) {
+            break;
+        }
+        // Held, a key goes on only while what it works is still there.
+        let is_stale = stroke.owner.is_some_and(|owner| owner != wanted);
+        let is_press = matches!(stroke.menu_key, Some(MenuKey::Enter | MenuKey::Space));
+        let mut pressed = None;
+        match (wanted, stroke.menu_key) {
+            _ if is_stale || (is_press && stroke.is_repeat) => {}
+            (KeyOwner::List, Some(key)) => {
+                if let Some(combo) = combo.as_deref_mut() {
+                    if key == MenuKey::Enter {
+                        pressed = option_row(combo, &option_rows);
+                    } else {
+                        combo.step_highlight(if key == MenuKey::Up { -1 } else { 1 });
+                        focus.is_shown = true;
+                    }
                 }
-                MenuKey::Enter => {
-                    focus.press = option_row(combo, &option_rows).map(Press::Asked);
-                    continue;
-                }
-                MenuKey::Next | MenuKey::Previous => combo.close(),
-                // The rest edits the list's filter.
-                _ => continue,
             }
-        } else if keys.is_typing() {
-            let is_leaving = matches!(key, MenuKey::Next | MenuKey::Previous)
-                && text_entry
-                    .as_deref_mut()
-                    .is_some_and(TextEntry::leave_with_tab);
-            if !is_leaving {
-                continue;
+            (KeyOwner::Focus(_), Some(key)) => {
+                if is_list_open {
+                    if let Some(combo) = combo.as_deref_mut() {
+                        combo.close();
+                    }
+                } else if let Some(entry) = (text_entry.as_mut()).filter(|entry| entry.is_active())
+                {
+                    entry.leave_with_tab();
+                }
+                let acts_in_place = is_press
+                    || matches!(
+                        key,
+                        MenuKey::Left { .. }
+                            | MenuKey::Right { .. }
+                            | MenuKey::First
+                            | MenuKey::Last
+                    );
+                let unseen = focus.at.filter(|spot| {
+                    acts_in_place
+                        && focus.is_shown
+                        && (is_press || tree.is_slider(spot.control))
+                        && !is_in_view(spot.control, &tree, &areas)
+                });
+                if unseen.is_some() {
+                    is_revealed = true;
+                } else if is_press {
+                    pressed = (focus.at)
+                        .filter(|_| focus.is_shown)
+                        .map(|spot| spot.control)
+                        .filter(|&at| !tree.is_slider(at) && !tree.is_briefly_off(at));
+                } else {
+                    step(
+                        &mut focus,
+                        key,
+                        &tree,
+                        &regions,
+                        &sliders,
+                        &mut active_slider,
+                    );
+                }
+            }
+            _ => {}
+        }
+        if let Some(control) = pressed {
+            if let Ok(mut interaction) = interactions.get_mut(control) {
+                *interaction = Interaction::Pressed;
+                focus.pressed = Some(control);
             }
         }
-        step(
-            &mut focus,
-            key,
-            &tree,
-            &regions,
-            &sliders,
-            (!is_held).then_some(&mut *active_slider),
-        );
+        // What comes next may belong to what this opens or closes.
+        if pressed.is_some() || KeyQueue::ends_frame(stroke, wanted) {
+            break;
+        }
     }
+    keys.finish();
 
     focus.option_row = combo
         .as_deref()
@@ -534,14 +681,94 @@ pub(crate) fn drive_menu_focus(
             .map(|spot| spot.control)
             .into_iter()
             .chain(focus.option_row)
+            .filter(|control| !rings_inside.contains(*control))
         {
             commands.entity(control).insert_if_new(FocusRing::default());
         }
-        if let Some(spot) = focus.at.filter(|spot| !current.shows(spot.control)) {
+        let is_new = |spot: &Spot| is_revealed || !current.shows(spot.control);
+        if let Some(spot) = focus.at.filter(is_new) {
             reveal(spot.control, &tree, &mut areas);
         }
     }
     current.set_if_neq(focus);
+}
+
+/// What decides who a key goes to.
+struct Reading<'a, 'w, 's> {
+    lane: Lane,
+    /// The dialog that keeps the focus.
+    dialog: Option<Entity>,
+    is_menu_open: bool,
+    /// Into a text box, the catalog panel or a list's filter.
+    is_typing: bool,
+    /// The left button is down.
+    is_held: bool,
+    is_list_open: bool,
+    text_entry: Option<&'a TextEntry>,
+    focus: &'a MenuFocus,
+    tree: &'a MenuTree<'w, 's>,
+    regions: &'a [(Entity, FocusRegion)],
+}
+
+/// Who `stroke` goes to if its key goes down now.
+fn wanted_by(stroke: KeyStroke, keys: &KeyQueue, now: Reading) -> KeyOwner {
+    if keys.is_capturing() {
+        return KeyOwner::Capture;
+    }
+    let shortcut = KeyOwner::Shortcut(now.lane);
+    let focus = KeyOwner::Focus(now.dialog);
+    let is_tab = matches!(stroke.menu_key, Some(MenuKey::Next | MenuKey::Previous));
+    // The way out wins over what else its key does, but text can be typed
+    // whatever it is bound to.
+    let is_everywhere = if now.is_typing {
+        (stroke.is_pause && !stroke.is_typing) || stroke.is_panel
+    } else {
+        stroke.is_pause || stroke.is_controls
+    };
+    if is_everywhere {
+        return shortcut;
+    }
+    if now.is_typing {
+        let owner = match stroke.menu_key {
+            Some(MenuKey::Up | MenuKey::Down | MenuKey::Enter) if now.is_list_open => {
+                KeyOwner::List
+            }
+            _ if is_tab
+                && now.is_menu_open
+                && (now.is_list_open
+                    || now.text_entry.is_some_and(TextEntry::is_left_with_tab)) =>
+            {
+                focus
+            }
+            _ => KeyOwner::Text,
+        };
+        return if now.is_held && owner != KeyOwner::Text {
+            KeyOwner::Nobody
+        } else {
+            owner
+        };
+    }
+    let Some(key) = stroke.menu_key.filter(|_| now.lane == Lane::Menu) else {
+        return shortcut;
+    };
+    if !is_tab {
+        let is_press = matches!(key, MenuKey::Enter | MenuKey::Space);
+        let keeps_arrows = now.regions.iter().any(|(_, region)| region.keeps_arrows);
+        let is_own = (now.focus.at).is_some_and(|spot| now.tree.has_own_keys(spot.control));
+        let is_pages = if now.focus.is_shown {
+            is_own
+        } else {
+            is_press || keeps_arrows
+        };
+        if is_pages {
+            return shortcut;
+        }
+    }
+    if now.is_held {
+        KeyOwner::Nobody
+    } else {
+        focus
+    }
 }
 
 /// The drawn row an open option list is at.
@@ -555,24 +782,15 @@ fn option_row(
         .map(|(entity, _)| entity)
 }
 
-/// What one key does while nothing else reads it.
+/// Moves the focus, or the slider it is at.
 fn step(
     focus: &mut MenuFocus,
     key: MenuKey,
     tree: &MenuTree,
     regions: &[(Entity, FocusRegion)],
     sliders: &Query<(&DotMatrix, &ChildOf), With<SliderDisplay>>,
-    active_slider: Option<&mut ActiveMenuSlider>,
+    active_slider: &mut ActiveMenuSlider,
 ) {
-    let is_tab = matches!(key, MenuKey::Next | MenuKey::Previous);
-    let is_press = matches!(key, MenuKey::Enter | MenuKey::Space);
-    let keeps_arrows = regions.iter().any(|(_, region)| region.keeps_arrows);
-    if !is_tab {
-        let is_own = focus.is_shown && focus.at.is_some_and(|spot| tree.has_own_keys(spot.control));
-        if is_own || (!focus.is_shown && (is_press || keeps_arrows)) {
-            return;
-        }
-    }
     let Some(at) = focus.at else {
         let first = regions
             .iter()
@@ -592,13 +810,11 @@ fn step(
         focus.go(at);
         return;
     }
-    if is_press {
-        if !tree.is_slider(at.control) {
-            focus.press = Some(Press::Asked(at.control));
-        }
-        return;
-    }
-    if tree.is_slider(at.control) && !is_tab && !matches!(key, MenuKey::Up | MenuKey::Down) {
+    let moves_slider = !matches!(
+        key,
+        MenuKey::Next | MenuKey::Previous | MenuKey::Up | MenuKey::Down
+    );
+    if tree.is_slider(at.control) && moves_slider {
         focus.go(at);
         let shown = sliders
             .iter()
@@ -607,7 +823,7 @@ fn step(
                 MatrixFill::Fraction { fraction, .. } => Some(fraction),
                 MatrixFill::Levels(_) => None,
             });
-        let (Some(shown), Some(active_slider)) = (shown, active_slider) else {
+        let Some(shown) = shown else {
             return;
         };
         let from = focus

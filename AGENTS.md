@@ -47,6 +47,10 @@ clippy (name checks to run only those). In a fresh worktree it can take over ten
 minutes and 20 GB of memory, so run it in the background under a memory cap. If
 CI's tests fail but these pass, repeat them with `--cargo-test`.
 
+Before handing over a change to the 3D scene, run its matching scene with
+`python3 scripts/drive.py <scene>` ([scene driver](docs/scene_driver.md)) and
+look at the captures.
+
 ## Input rules
 
 - Never capture right click (`Action::Look` / `MouseButton::Right`) in UI
@@ -59,6 +63,10 @@ CI's tests fail but these pass, repeat them with `--cargo-test`.
   a cursor ray, read the left button or the wheel, or ask what is in front (a
   test fails on it). A new in-world surface carries a `PointerSurface`, and
   then takes the pointer from whatever is behind it.
+- A frame has at most one press or release, in the order they came
+  (`InputFrames`). The interface reads the mouse's buttons through
+  `UiPointerInput`, and what makes input up sends it as `WindowEvent`s before
+  `InputFrameSystems` (a test fails on raw reads and writes of either).
 - In-world surfaces that open a context menu or run a secondary-click action
   must act on `ScenePointer::right_clicked` (a release with pointer motion below
   the look-drag threshold), never raw right-button press events.

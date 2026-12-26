@@ -4,40 +4,28 @@
 //! [`BindingEditor`]), a held one can be made to toggle, and a filter box
 //! narrows the list.
 
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use bevy::ui::FocusPolicy;
 
 use crate::camera_mode::spawn_camera_mode_row;
-use crate::hud_style::{Chassis, HudKey, HudKeyLabel, HudTheme, TextRole};
+use crate::hud_style::{Chassis, HudKey, HudTheme, TextRole};
 use crate::input_bindings::{
     Action, ActionCategory, BindingEditor, BindingSlot, ControlBindings, HoldMode, SLOT_COUNT,
 };
-use crate::kit::{empty_note, section_label};
-use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_menu_head, spawn_menu_key, MenuInk, MenuText,
-};
+use crate::kit::{empty_note, section_label, spawn_readout_key, KeySize};
+use crate::menu_style::{key_node, spawn_key, spawn_menu_body, MenuInk, MenuScrollBody, MenuText};
+use crate::pause_window::spawn_page;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field, TextField, TextFieldBinding};
-use crate::{
-    display_if, set_button_color, set_disabled_button_color, ButtonFace, PauseMenuState,
-    PauseScreen, ViewerUiButton, ViewerUiPanel,
-};
+use crate::{display_if, set_button_color, set_disabled_button_color, ButtonFace, PauseScreen};
 
-const SHEET_WIDTH: f32 = 860.0;
 const SLOT_WIDTH: f32 = 124.0;
 const MODE_WIDTH: f32 = 62.0;
 const RESET_WIDTH: f32 = 52.0;
 const CELL_GAP: f32 = 6.0;
-const CELL_HEIGHT: f32 = 22.0;
 /// The slots side by side, where a row without its own shows what it
 /// follows.
 const BINDINGS_WIDTH: f32 = SLOT_WIDTH * SLOT_COUNT as f32 + CELL_GAP * (SLOT_COUNT as f32 - 1.0);
-/// Pixels one line of a mouse wheel scrolls the list.
-const WHEEL_LINE_PIXELS: f32 = 28.0;
-const SCROLLBAR_WIDTH: f32 = 8.0;
-/// Shortest the scrollbar's thumb gets, as a fraction of its track.
-const MIN_THUMB_FRACTION: f32 = 0.08;
 /// Most conflicts listed at once.
 const SHOWN_CONFLICTS: usize = 3;
 
@@ -110,27 +98,8 @@ pub enum ControlsSheetPart {
     CaptureShield,
 }
 
-/// The list the mouse wheel scrolls: a window onto its content.
-#[derive(Component)]
-pub struct ControlsSheetList;
-
-/// Everything the list holds, as tall as all of it.
-#[derive(Component)]
-pub struct ControlsSheetListContent;
-
-/// The scrollbar beside the list: its track, which a press or drag scrolls
-/// to, and the thumb showing which part of the list is in view.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlsSheetScrollbar {
-    Track,
-    Thumb,
-}
-
-pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
-    let mut panel = menu_chassis(ViewerUiPanel::PauseControls, SHEET_WIDTH);
-    panel.0.height = Val::Percent(100.0);
-    overlay.spawn(panel).with_children(|sheet| {
-        spawn_menu_head(sheet, "Controls", &[]);
+pub(crate) fn spawn_controls_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Controls, |sheet| {
         spawn_camera_mode_row(sheet);
         sheet.spawn((Text::new(EXPLAINER), MenuText::body(MUTED_INK)));
         spawn_text_field(
@@ -163,95 +132,43 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                 },
                 Chassis::tray(),
             ))
-            .with_children(|list_area| {
-                list_area
-                    .spawn((
-                        Node {
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Column,
-                            overflow: Overflow::scroll_y(),
-                            ..default()
-                        },
-                        ScrollPosition::default(),
-                        ControlsSheetList,
-                    ))
-                    .with_children(|list| {
-                        // Never shrunk to the window, so rows keep their
-                        // height and the window scrolls over them.
-                        list.spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                flex_shrink: 0.0,
-                                flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(2.0),
-                                padding: UiRect::horizontal(Val::Px(4.0)),
-                                ..default()
-                            },
-                            ControlsSheetListContent,
-                        ))
-                        .with_children(|content| {
-                            for category in ActionCategory::ALL {
-                                spawn_category(content, category);
-                            }
-                            content.spawn((
-                                empty_note("No control matches the filter."),
-                                ControlsSheetText::NoMatches,
-                            ));
-                        });
-                    });
-                list_area
-                    .spawn((
-                        Node {
-                            width: Val::Px(SCROLLBAR_WIDTH),
-                            height: Val::Percent(100.0),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        Chassis::well().with_radius(SCROLLBAR_WIDTH * 0.5),
-                        Interaction::default(),
-                        FocusPolicy::Block,
-                        RelativeCursorPosition::default(),
-                        ControlsSheetScrollbar::Track,
-                    ))
-                    .with_child((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            width: Val::Percent(100.0),
-                            ..default()
-                        },
-                        Chassis::raised().with_radius(SCROLLBAR_WIDTH * 0.5),
-                        ControlsSheetScrollbar::Thumb,
-                    ));
-            });
-        sheet
-            .spawn(Node {
-                width: Val::Percent(100.0),
-                column_gap: Val::Px(8.0),
-                ..default()
-            })
-            .with_children(|footer| {
-                spawn_key(
-                    footer,
-                    HudKey::raised(),
-                    Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
-                        ..key_node()
-                    },
-                    ControlsSheetButton::ResetAll,
-                    Text::new("Reset all"),
-                );
-                footer
-                    .spawn(Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::Px(0.0),
+            .with_children(|tray| {
+                let body = MenuScrollBody::Page(PauseScreen::Controls);
+                spawn_menu_body(tray, body, |body| {
+                    body.spawn(Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        padding: UiRect::horizontal(Val::Px(4.0)),
                         ..default()
                     })
-                    .with_children(|back| {
-                        spawn_menu_key(back, ViewerUiButton::PauseBack, "Back");
+                    .with_children(|rows| {
+                        for category in ActionCategory::ALL {
+                            spawn_category(rows, category);
+                        }
+                        rows.spawn((
+                            empty_note("No control matches the filter."),
+                            ControlsSheetText::NoMatches,
+                        ));
                     });
+                });
             });
+        spawn_key(
+            sheet,
+            HudKey::raised(),
+            Node {
+                width: Val::Percent(100.0),
+                ..key_node()
+            },
+            ControlsSheetButton::ResetAll,
+            Text::new("Reset all"),
+        );
     });
+}
+
+/// Shown while a binding is captured: takes every click on the menu, its page
+/// list included.
+pub(crate) fn spawn_capture_shield(overlay: &mut ChildSpawnerCommands) {
     overlay.spawn((
         Node {
             display: Display::None,
@@ -285,7 +202,7 @@ fn spawn_category(list: &mut ChildSpawnerCommands, category: ActionCategory) {
         list.spawn((
             Node {
                 width: Val::Percent(100.0),
-                min_height: Val::Px(CELL_HEIGHT + 4.0),
+                min_height: Val::Px(KeySize::Cell.height() + 4.0),
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(CELL_GAP),
                 ..default()
@@ -310,12 +227,12 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
     if action.rebindable() {
         for slot in 0..SLOT_COUNT {
             let slot = BindingSlot { action, slot };
-            spawn_cell_button(
+            spawn_readout_key(
                 row,
-                ControlsSheetButton::Slot(slot),
-                "",
-                Some(ControlsSheetText::Slot(slot)),
+                HudKey::raised(),
                 cell_node(SLOT_WIDTH),
+                ControlsSheetButton::Slot(slot),
+                binding_text(ControlsSheetText::Slot(slot)),
             );
         }
     } else {
@@ -326,11 +243,7 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
             ..default()
         })
         .with_children(|cell| {
-            cell.spawn((
-                Text::default(),
-                MenuText::font_only(TextRole::Mono),
-                ControlsSheetText::Follows(action),
-            ));
+            cell.spawn(binding_text(ControlsSheetText::Follows(action)));
             if let Some(other) = action.shares_with() {
                 cell.spawn((
                     Text::new(format!("same as: {}", other.description())),
@@ -340,75 +253,43 @@ fn spawn_row(row: &mut ChildSpawnerCommands, action: Action) {
         });
     }
     if action.can_toggle() {
-        spawn_cell_button(
+        spawn_readout_key(
             row,
-            ControlsSheetButton::HoldMode(action),
-            "",
-            Some(ControlsSheetText::HoldMode(action)),
+            HudKey::raised(),
             cell_node(MODE_WIDTH),
+            ControlsSheetButton::HoldMode(action),
+            binding_text(ControlsSheetText::HoldMode(action)),
         );
     } else {
         row.spawn(cell_node(MODE_WIDTH));
     }
     if action.rebindable() || action.can_toggle() {
-        spawn_cell_button(
+        spawn_key(
             row,
-            ControlsSheetButton::Reset(action),
-            "Reset",
-            None,
+            HudKey::flat(),
             cell_node(RESET_WIDTH),
+            ControlsSheetButton::Reset(action),
+            Text::new("Reset"),
         );
     } else {
         row.spawn(cell_node(RESET_WIDTH));
     }
 }
 
+/// A text the sheet keeps current, and colors by what it shows.
+fn binding_text(kind: ControlsSheetText) -> impl Bundle {
+    (Text::default(), MenuText::font_only(TextRole::Mono), kind)
+}
+
+/// The room a cell takes, with a key in it or not.
 fn cell_node(width: f32) -> Node {
     Node {
         width: Val::Px(width),
-        min_height: Val::Px(CELL_HEIGHT),
-        flex_shrink: 0.0,
-        ..default()
+        // A long binding takes a second line.
+        height: Val::Auto,
+        min_height: Val::Px(KeySize::Cell.height()),
+        ..KeySize::Cell.node()
     }
-}
-
-/// A keycap cell. A cell whose text the sheet keeps current colors it by
-/// what it shows; any other takes the key's own ink.
-fn spawn_cell_button(
-    parent: &mut ChildSpawnerCommands,
-    button: ControlsSheetButton,
-    label: &str,
-    text_kind: Option<ControlsSheetText>,
-    node: Node,
-) {
-    let key = match button {
-        ControlsSheetButton::Reset(_) => HudKey::flat(),
-        _ => HudKey::raised(),
-    };
-    let mut entity = parent.spawn((
-        Button,
-        Node {
-            padding: UiRect::horizontal(Val::Px(6.0)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            overflow: Overflow::clip(),
-            ..node
-        },
-        key,
-        button,
-    ));
-    entity.with_children(|cell| match text_kind {
-        Some(text_kind) => {
-            cell.spawn((
-                Text::new(label),
-                MenuText::font_only(TextRole::Mono),
-                text_kind,
-            ));
-        }
-        None => {
-            cell.spawn((Text::new(label), HudKeyLabel));
-        }
-    });
 }
 
 /// Carries out the sheet's buttons and takes the filter as it is typed.
@@ -459,125 +340,6 @@ pub fn handle_controls_sheet_buttons(
     let editing_filter = text_entry.editing() == Some(TextEntryTarget::ControlsFilter);
     if sheet.editing_filter != editing_filter {
         sheet.editing_filter = editing_filter;
-    }
-}
-
-/// How much of the list is in view and how far down it is scrolled, from
-/// the last layout.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ListView {
-    /// The window's height over the content's, at most 1.
-    shown_fraction: f32,
-    /// Farthest the list scrolls, in logical pixels.
-    max_offset: f32,
-}
-
-impl ListView {
-    fn of(window: &ComputedNode, content: &ComputedNode) -> Self {
-        let (window_height, content_height) = (window.size().y, content.size().y);
-        Self {
-            shown_fraction: if content_height > 0.0 {
-                (window_height / content_height).min(1.0)
-            } else {
-                1.0
-            },
-            max_offset: (content_height - window_height).max(0.0) * window.inverse_scale_factor(),
-        }
-    }
-
-    fn scrolls(self) -> bool {
-        self.max_offset >= 1.0
-    }
-
-    fn thumb_fraction(self) -> f32 {
-        self.shown_fraction.max(MIN_THUMB_FRACTION)
-    }
-
-    /// Where the thumb's top stands down its track, as a fraction of it.
-    fn thumb_top(self, offset: f32) -> f32 {
-        if !self.scrolls() {
-            return 0.0;
-        }
-        (offset / self.max_offset).clamp(0.0, 1.0) * (1.0 - self.thumb_fraction())
-    }
-
-    /// The offset that centers the thumb on `track_position` (0 at the
-    /// track's top, 1 at its bottom).
-    fn offset_at(self, track_position: f32) -> f32 {
-        let travel = 1.0 - self.thumb_fraction();
-        if travel <= 0.0 {
-            return 0.0;
-        }
-        let top = track_position - self.thumb_fraction() * 0.5;
-        (top / travel).clamp(0.0, 1.0) * self.max_offset
-    }
-}
-
-type ListQuery<'w, 's> =
-    Query<'w, 's, (&'static ComputedNode, &'static mut ScrollPosition), With<ControlsSheetList>>;
-
-/// Scrolls the list with the mouse wheel while the sheet shows, and to
-/// wherever its scrollbar's track is pressed or dragged; shows the
-/// scrollbar while the list is taller than its window, its thumb over the
-/// part in view.
-pub fn scroll_controls_sheet(
-    mut wheel: MessageReader<MouseWheel>,
-    pause_menu: Res<PauseMenuState>,
-    mut lists: ListQuery,
-    contents: Query<&ComputedNode, With<ControlsSheetListContent>>,
-    mut scrollbars: Query<(
-        &mut Node,
-        &ControlsSheetScrollbar,
-        Option<&Interaction>,
-        Option<&RelativeCursorPosition>,
-    )>,
-) {
-    let pixels: f32 = wheel
-        .read()
-        .map(|event| match event.unit {
-            MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
-            MouseScrollUnit::Pixel => event.y,
-        })
-        .sum();
-    let showing = pause_menu.paused && pause_menu.screen == PauseScreen::Controls;
-    let (Ok((window, mut position)), Ok(content)) = (lists.single_mut(), contents.single()) else {
-        return;
-    };
-    let view = ListView::of(window, content);
-    let dragged_to = scrollbars
-        .iter()
-        .find_map(|(_, part, interaction, cursor)| {
-            (*part == ControlsSheetScrollbar::Track && interaction == Some(&Interaction::Pressed))
-                .then(|| cursor.and_then(crate::cursor_fraction))
-                .flatten()
-        });
-    let offset = match dragged_to {
-        Some(cursor) if showing => view.offset_at(cursor.y),
-        _ if showing => (position.y - pixels).clamp(0.0, view.max_offset),
-        _ => position.y,
-    };
-    if position.y != offset {
-        position.y = offset;
-    }
-    for (mut node, part, _, _) in &mut scrollbars {
-        match part {
-            ControlsSheetScrollbar::Track => {
-                let display = display_if(view.scrolls());
-                if node.display != display {
-                    node.display = display;
-                }
-            }
-            ControlsSheetScrollbar::Thumb => {
-                let (top, height) = (
-                    Val::Percent(view.thumb_top(offset) * 100.0),
-                    Val::Percent(view.thumb_fraction() * 100.0),
-                );
-                if node.top != top || node.height != height {
-                    node.top = top;
-                    node.height = height;
-                }
-            }
-        }
     }
 }
 
@@ -806,29 +568,6 @@ mod tests {
             Action::AddToSelection,
             "move faster"
         ));
-    }
-
-    #[test]
-    fn the_thumb_spans_the_part_in_view_and_a_drag_scrolls_to_it() {
-        let view = ListView {
-            shown_fraction: 0.25,
-            max_offset: 300.0,
-        };
-        assert!(view.scrolls());
-        assert_eq!(view.thumb_top(0.0), 0.0);
-        assert_eq!(view.thumb_top(300.0), 0.75);
-        assert_eq!(view.thumb_top(150.0), 0.375);
-        // Pressing the track centers the thumb there.
-        assert_eq!(view.offset_at(0.5), 150.0);
-        assert_eq!(view.offset_at(0.0), 0.0);
-        assert_eq!(view.offset_at(1.0), 300.0);
-
-        let short = ListView {
-            shown_fraction: 1.0,
-            max_offset: 0.0,
-        };
-        assert!(!short.scrolls());
-        assert_eq!(short.offset_at(0.7), 0.0);
     }
 
     #[test]

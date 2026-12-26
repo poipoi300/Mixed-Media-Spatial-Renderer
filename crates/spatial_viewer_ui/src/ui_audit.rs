@@ -88,7 +88,7 @@ fn disallowed_method_allows(source: &str) -> usize {
 }
 
 /// Raw `TextFont { ... }` struct literals that bypass [`HudFonts`] and ignore
-/// theme typography and the user's Settings > Display > Font selection.
+/// theme typography and the user's General > Display > Font selection.
 fn raw_text_fonts(source: &str) -> usize {
     source.matches("TextFont {").count()
 }
@@ -110,7 +110,47 @@ fn hand_built_controls(source: &str) -> usize {
         + hand_sized_switches
 }
 
+/// Buttons spawned as a [`HudKey`](crate::hud_style::HudKey) without the kit:
+/// `(Button, …, HudKey::raised(), …)`, or with the key passed in.
+fn hand_built_keys(source: &str) -> usize {
+    let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let spawned = source.match_indices("Button,").filter(|(at, _)| {
+        source[..*at].trim_end().ends_with('(') && {
+            let rest = &source[*at..];
+            let mut depth = 1;
+            let end = rest.find(|character| {
+                depth += match character {
+                    '(' | '[' | '{' => 1,
+                    ')' | ']' | '}' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            });
+            let bundle = &rest[..end.unwrap_or(rest.len())];
+            bundle.contains("HudKey::") || bundle.lines().any(|line| line.trim() == "key,")
+        }
+    });
+    spawned.count()
+}
+
 const RULES: &[Rule] = &[
+    Rule {
+        name: "a key built by hand",
+        instead: "use `kit::spawn_key`, or `kit::spawn_readout_key` for a key whose text the page \
+                  keeps current, with a `KeySize`, and add what the kit is missing there",
+        count: hand_built_keys,
+        menus_only: true,
+        // Keys with an icon, or several parts, in them.
+        allowed: &[
+            ("spatial_viewer_ui/src/choice_control.rs", 1),
+            ("spatial_viewer_ui/src/context_menu.rs", 1),
+            ("spatial_viewer_ui/src/discovery_panel/mod.rs", 1),
+            ("spatial_viewer_ui/src/discovery_panel/preview.rs", 4),
+            ("spatial_viewer_ui/src/discovery_panel/target.rs", 3),
+            ("spatial_viewer_ui/src/plugin_surfaces.rs", 5),
+            ("spatial_viewer_ui/src/scenery_panel.rs", 1),
+        ],
+    },
     Rule {
         name: "a control built by hand",
         instead: "use `kit::spawn_dropdown_key`, `kit::section_label` or `kit::switch`, and add \
@@ -172,7 +212,6 @@ const RULES: &[Rule] = &[
         menus_only: true,
         allowed: &[
             ("spatial_viewer_ui/src/control_panel/view.rs", 2),
-            ("spatial_viewer_ui/src/controls_sheet.rs", 1),
             // The render-to-image 3D Target viewport: aims directly by pointer position.
             ("spatial_viewer_ui/src/discovery_panel/target.rs", 1),
             ("spatial_viewer_ui/src/lib.rs", 1),
@@ -189,7 +228,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "a raw `TextFont` struct literal",
-        instead: "use `MenuText`, `HudKeyLabel`, `HudInk`, `EngravedLabel`, or `HudFonts::text_font` so text follows the active theme and Settings > Display > Font",
+        instead: "use `MenuText`, `HudKeyLabel`, `HudInk`, `EngravedLabel`, or `HudFonts::text_font` so text follows the active theme and General > Display > Font",
         count: raw_text_fonts,
         menus_only: true,
         allowed: &[],
@@ -336,6 +375,21 @@ fn audit_detectors_catch_violations_and_pass_clean_code() {
         1
     );
     assert_eq!(raw_text_fonts("MenuText::font_only(TextRole::Body)"), 0);
+    let copied =
+        "parent.spawn((\n    Button,\n    Node { ..cell(1.0) },\n    key,\n    button,\n));";
+    assert_eq!(hand_built_keys(copied), 1);
+    assert_eq!(
+        hand_built_keys("row.spawn((Button, node, HudKey::flat()));"),
+        1
+    );
+    assert_eq!(
+        hand_built_keys("spawn_key(row, HudKey::flat(), node, Marker, Text::new(\"A\"));"),
+        0
+    );
+    assert_eq!(
+        hand_built_keys("row.spawn((Button, well)); row.spawn(HudKey::flat());"),
+        0
+    );
 }
 
 #[test]

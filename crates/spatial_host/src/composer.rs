@@ -312,15 +312,15 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
                 "view",
             ));
             if !setting.is_empty() {
-                let (label, min, max, step, default) = if setting == "top" {
-                    ("Top items", 1.0, 100_000.0, 1.0, 100.0)
+                let (label, min, max, step, scale, default) = if setting == "top" {
+                    ("Top items", 1.0, 100_000.0, 1.0, "log", 100.0)
                 } else {
-                    ("Minimum score", -100.0, 100.0, 0.01, 0.0)
+                    ("Minimum score", -100.0, 100.0, 0.01, "linear", 0.0)
                 };
                 let id = filter_value_id(channel);
                 controls.push(json!({
                     "kind": "slider", "id": id, "label": label, "minimum": min, "maximum": max,
-                    "step": step, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
+                    "step": step, "scale": scale, "editable": true, "value": crate::core_builtin::number(input.values, &id, default).clamp(min, max),
                     "submits": true, "persist": "view"
                 }));
             }
@@ -365,6 +365,13 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
         id: "__host_panel".into(),
         sections,
     }];
+    if !input.has_unplaced {
+        let kept = input.values.get(UNMAPPED).cloned();
+        composed.panel.withheld = kept
+            .map(|value| (UNMAPPED.into(), value))
+            .into_iter()
+            .collect();
+    }
     composed.panel.revision = structural_revision(&composed.panel.widgets);
     // Unknown widget kinds survive in the wire AST and also participate in the structure key.
     use sha2::{Digest, Sha256};

@@ -1,4 +1,4 @@
-//! The catalog options screen's sources: the ordered list the next load
+//! The Sources page's sources: the ordered list the next load
 //! reads, and a form, drawn from the host's source schemas, that adds to it.
 //!
 //! Nothing here knows what a source is. The host publishes one schema per
@@ -882,6 +882,9 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
     );
 }
 
+/// Narrowest a field of the source form gets, beside its label.
+const FIELD_MIN_WIDTH: f32 = 180.0;
+
 fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
     parent
         .spawn((
@@ -907,9 +910,9 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                     row.spawn((
                         Text::default(),
                         MenuText::body(MenuInk::PRIMARY),
+                        // A long label wraps and leaves the field its width.
                         Node {
                             min_width: Val::Px(96.0),
-                            flex_shrink: 0.0,
                             ..default()
                         },
                         ViewerUiText::SourceFieldLabel(field_index),
@@ -919,8 +922,7 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         justify_content: JustifyContent::FlexStart,
                         align_items: AlignItems::Center,
                         column_gap: Val::Px(4.0),
-                        min_width: Val::Px(0.0),
-                        flex_shrink: 1.0,
+                        min_width: Val::Px(FIELD_MIN_WIDTH),
                         ..default()
                     })
                     .with_children(|controls| {
@@ -928,7 +930,7 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                             controls,
                             TextField::new(TextFieldBinding::SourceField(field_index), "")
                                 .mono()
-                                .in_row(FieldWidth::Rest(160.0))
+                                .in_row(FieldWidth::Rest(FIELD_MIN_WIDTH))
                                 .hidden_if(true),
                             (
                                 ViewerUiButton::SourceFieldEdit(field_index),
@@ -1643,6 +1645,28 @@ mod tests {
         };
         assert_eq!(config["url"].as_text(), "example.com/gallery/*");
         assert_eq!(config["page_limit"].as_number(), Some(expected));
+    }
+
+    #[test]
+    fn tab_keeps_a_typed_address_and_enter_adds_it() {
+        let mut form = ready_form();
+        let mut entry = TextEntry::default();
+        let type_address = |form: &mut SourcesForm, entry: &mut TextEntry| {
+            entry.begin(TextEntryTarget::SourceField, "example.com/a");
+            form.editing_field = Some(0);
+            // What `apply_source_typing` does as it is typed.
+            form.set_text_field(0, "example.com/a".to_owned());
+        };
+        type_address(&mut form, &mut entry);
+        entry.leave_with_tab();
+        finish_source_edit(&mut form, &mut entry);
+        assert!(form.take_requests().is_empty(), "Tab adds nothing");
+        assert_eq!(form.values()["url"].as_text(), "example.com/a");
+
+        type_address(&mut form, &mut entry);
+        entry.submit_for_test();
+        finish_source_edit(&mut form, &mut entry);
+        assert_eq!(form.take_requests().len(), 1);
     }
 
     #[test]

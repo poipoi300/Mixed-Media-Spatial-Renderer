@@ -1,5 +1,5 @@
-//! Themed building blocks for the pause menu, its pages, the start overlay
-//! and the context menu: chassis panels over a scrim, engraved headers,
+//! Themed building blocks for the pause menu, its pages and the context
+//! menu: chassis panels over a scrim, engraved headers,
 //! trays, wells, keys, toggles and dot-matrix sliders. Every color comes
 //! from [`HudTheme`], so a theme change restyles them all.
 //!
@@ -24,7 +24,9 @@ use crate::hud_style::{
     LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
 use crate::kit::{self, KeySize, SwitchSize};
-use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{
+    PauseMenuState, PauseScreen, Step, UiPointerInput, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+};
 
 /// Opacity of the scrim over the scene behind an open menu.
 const SCRIM_ALPHA: f32 = 0.6;
@@ -62,7 +64,8 @@ pub struct ActiveMenuSlider {
     /// The held slider was hidden or disabled: nothing drags until the button
     /// is released.
     let_go: bool,
-    /// The captured track's left edge and width, in window pixels.
+    /// The captured track's left edge and width, in rendered pixels: dragging
+    /// the UI size changes the window's others.
     track: Option<(f32, f32)>,
     /// Where the pointer last was across that track, unclamped.
     fraction: Option<f32>,
@@ -120,12 +123,16 @@ impl Plugin for MenuStylePlugin {
         app.init_resource::<UiCursor>()
             .init_resource::<ActiveMenuSlider>()
             .init_resource::<MenuFocus>()
+            .init_resource::<crate::KeyRouter>()
             .add_message::<bevy::input::keyboard::KeyboardInput>()
             .add_systems(
                 PreUpdate,
                 (sync_active_menu_slider, drive_menu_focus)
                     .chain()
                     .after(UiSystems::Focus)
+                    // Who has a key is settled before anything reads it.
+                    .before(crate::update_typing_focus)
+                    .before(crate::update_control_input_state)
                     .before(HudStateSystems),
             )
             .add_systems(
@@ -316,30 +323,62 @@ impl FocusRing {
     }
 }
 
-/// Updates [`Outline`] on every [`FocusRing`] from `theme.focus`.
+/// The outline a [`FocusRing`] leaves its control while it does not show.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(FocusRing)]
+pub struct RestingRim(pub Outline);
+
+/// Whether the ring is on `entity`. There is one at a time, and the keyboard's
+/// is where the next key goes, so it wins over a `ring` that is active.
+pub(crate) fn is_ringed(
+    entity: Entity,
+    ring: Option<&FocusRing>,
+    focus: Option<&MenuFocus>,
+) -> bool {
+    let is_active = ring.is_some_and(|ring| ring.active);
+    match focus {
+        Some(focus) if focus.takes_keys() => focus.shows(entity),
+        Some(focus) => is_active || focus.shows(entity),
+        None => is_active,
+    }
+}
+
+type RingItem = (
+    Entity,
+    Ref<'static, FocusRing>,
+    Option<Ref<'static, RestingRim>>,
+    &'static mut Outline,
+);
+
+/// Draws the [`Outline`] of every [`FocusRing`]: the ring from `theme.focus`,
+/// or else the control's [`RestingRim`]. The keyboard focus's ring wins over
+/// those that are on for another reason. Nothing else writes an outline.
 pub fn style_focus_rings(
     theme: Res<HudTheme>,
     focus: Option<Res<MenuFocus>>,
-    mut rings: Query<(Entity, Ref<FocusRing>, &mut Outline)>,
+    mut rings: Query<RingItem>,
 ) {
     let all_changed = theme.is_changed() || focus.as_ref().is_some_and(|focus| focus.is_changed());
-    for (entity, ring, mut outline) in &mut rings {
-        if !all_changed && !ring.is_changed() {
+    for (entity, ring, rim, mut outline) in &mut rings {
+        let has_new_rim = rim.as_ref().is_some_and(|rim| rim.is_changed());
+        if !all_changed && !ring.is_changed() && !has_new_rim {
             continue;
         }
-        let is_focused = focus.as_deref().is_some_and(|focus| focus.shows(entity));
-        let next = if ring.active || is_focused {
+        let next = if is_ringed(entity, Some(&ring), focus.as_deref()) {
             Outline {
                 width: Val::Px(theme.focus.width_px),
                 offset: Val::Px(theme.focus.offset_px),
                 color: ui_color(theme.focus.ring),
             }
         } else {
-            Outline {
-                width: Val::Px(0.0),
-                offset: Val::Px(0.0),
-                color: Color::NONE,
-            }
+            rim.map_or(
+                Outline {
+                    width: Val::Px(0.0),
+                    offset: Val::Px(0.0),
+                    color: Color::NONE,
+                },
+                |rim| rim.0,
+            )
         };
         outline.set_if_neq(next);
     }
@@ -407,41 +446,9 @@ pub fn apply_ui_cursor(
     cursor.applied = next;
 }
 
-/// A panel header: a lit lamp, the engraved title, the speaker grille and
-/// any header keys at the right.
-pub(crate) fn spawn_menu_head(
-    parent: &mut ChildSpawnerCommands,
-    title: &str,
-    keys: &[(ViewerUiButton, &str)],
-) {
-    spawn_menu_head_with(parent, title, |_| {}, keys);
-}
-
-/// A panel header with custom `middle` content placed between the engraved
-/// title and the speaker grille (e.g. workspace tabs).
-pub fn spawn_menu_head_with(
-    parent: &mut ChildSpawnerCommands,
-    title: &str,
-    middle: impl FnOnce(&mut ChildSpawnerCommands),
-    keys: &[(ViewerUiButton, &str)],
-) {
-    let gap = if keys.is_empty() { 30.0 } else { 4.0 };
-    spawn_menu_head_slots(parent, title, middle, gap, |head| {
-        for (action, label) in keys {
-            spawn_key(
-                head,
-                HudKey::flat(),
-                Node {
-                    width: Val::Px(SMALL_KEY_HEIGHT + 4.0),
-                    height: Val::Px(SMALL_KEY_HEIGHT),
-                    flex_shrink: 0.0,
-                    ..key_node()
-                },
-                *action,
-                Text::new(*label),
-            );
-        }
-    });
+/// A panel header: a lit lamp, the engraved title and the speaker grille.
+pub(crate) fn spawn_menu_head(parent: &mut ChildSpawnerCommands, title: &str) {
+    spawn_menu_head_slots(parent, title, |_| {}, 30.0, |_| {});
 }
 
 /// A panel header with both `middle` content (between the title and grille)
@@ -502,11 +509,25 @@ const SCROLL_THUMB_WIDTH: f32 = 8.0;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct WheelCaptureArea;
 
-/// The part of a pause screen between its header and its footer, which
-/// scrolls when the screen is taller than the room above the dock; the
-/// header and footer keep their size.
+/// The part of a menu that scrolls when it is taller than its room; what is
+/// above and below it keeps its size.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MenuScrollBody(pub(crate) PauseScreen);
+pub(crate) enum MenuScrollBody {
+    PageList,
+    Page(PauseScreen),
+    Discover,
+}
+
+impl MenuScrollBody {
+    /// Whether it is on screen: the page list's is with any page.
+    fn shown(self, menu: &PauseMenuState) -> bool {
+        match self {
+            Self::PageList => menu.paused,
+            Self::Page(screen) => menu.shows(screen),
+            Self::Discover => menu.discovering(),
+        }
+    }
+}
 
 /// Everything a [`MenuScrollBody`] holds, as tall as all of it.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -519,10 +540,10 @@ enum MenuScrollBar {
     Thumb,
 }
 
-/// The scrolling body of the pause screen `screen`, filled by `content`.
+/// The scrolling body `body`, filled by `content`.
 pub(crate) fn spawn_menu_body(
     panel: &mut ChildSpawnerCommands,
-    screen: PauseScreen,
+    body: MenuScrollBody,
     content: impl FnOnce(&mut ChildSpawnerCommands),
 ) {
     panel
@@ -544,7 +565,7 @@ pub(crate) fn spawn_menu_body(
                         ..default()
                     },
                     ScrollPosition::default(),
-                    MenuScrollBody(screen),
+                    body,
                 ))
                 .with_children(|viewport| {
                     viewport
@@ -728,11 +749,8 @@ fn scroll_menu_bodies(
             bodies
                 .iter()
                 .filter(|(_, body, viewport, transform, vis, ..)| {
-                    (if body.0 == PauseScreen::Discover {
-                        pause_menu.discovering()
-                    } else {
-                        pause_menu.paused && pause_menu.screen == body.0
-                    }) && is_visible_rect(viewport, *vis)
+                    body.shown(&pause_menu)
+                        && is_visible_rect(viewport, *vis)
                         && logical_rect(viewport, transform).contains(pos)
                         && top_capture_stack.is_none_or(|cap_idx| viewport.stack_index > cap_idx)
                 })
@@ -744,12 +762,7 @@ fn scroll_menu_bodies(
     };
 
     for (entity, body, viewport, _transform, vis, mut scroll, children, frame) in &mut bodies {
-        let shown = if body.0 == PauseScreen::Discover {
-            pause_menu.discovering()
-        } else {
-            pause_menu.paused && pause_menu.screen == body.0
-        };
-        if !shown {
+        if !body.shown(&pause_menu) {
             if scroll.y != 0.0 {
                 scroll.y = 0.0;
             }
@@ -847,38 +860,7 @@ pub(crate) fn key_node() -> Node {
     KeySize::Page.node()
 }
 
-/// A key button carrying `marker`, labelled by the text bundle `label`,
-/// which takes the key's ink and font.
-pub(crate) fn spawn_key(
-    parent: &mut ChildSpawnerCommands,
-    key: HudKey,
-    node: Node,
-    marker: impl Bundle,
-    label: impl Bundle,
-) -> Entity {
-    parent
-        .spawn((Button, node, key, marker))
-        .with_child((label, HudKeyLabel))
-        .id()
-}
-
-/// A full-width raised menu key.
-pub(crate) fn spawn_menu_key(
-    parent: &mut ChildSpawnerCommands,
-    action: ViewerUiButton,
-    label: &str,
-) {
-    spawn_key(
-        parent,
-        HudKey::raised(),
-        Node {
-            width: Val::Percent(100.0),
-            ..key_node()
-        },
-        action,
-        Text::new(label),
-    );
-}
+pub(crate) use crate::kit::spawn_key;
 
 /// How a row of keys sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1298,20 +1280,17 @@ struct SliderEnd;
 /// pointer leaves the slider track vertically or horizontally. A slider that
 /// is hidden or disabled meanwhile is let go.
 fn sync_active_menu_slider(
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    buttons: UiPointerInput,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut active: ResMut<ActiveMenuSlider>,
     sliders: CapturableSliderQuery,
     ends: Query<(&Interaction, &ChildOf), With<SliderEnd>>,
 ) {
-    let cursor = windows.single().ok().and_then(Window::cursor_position);
-    let left_held = mouse_buttons
-        .as_deref()
-        .is_some_and(|buttons| buttons.pressed(MouseButton::Left));
-    let left_released = mouse_buttons
-        .as_deref()
-        .is_some_and(|buttons| buttons.just_released(MouseButton::Left));
+    let cursor = windows
+        .single()
+        .ok()
+        .and_then(Window::physical_cursor_position);
     let in_world_active = discover_pointer
         .as_deref()
         .is_some_and(|pointer| pointer.pressed.is_some() || pointer.released.is_some());
@@ -1326,7 +1305,7 @@ fn sync_active_menu_slider(
                 !slider.disabled && is_visible_rect(node, visibility)
             })
     };
-    if left_released {
+    if buttons.primary_just_released() {
         if let Some(entity) = active.entity.filter(|_| !active.released) {
             if usable(entity) {
                 active.released = true;
@@ -1337,7 +1316,7 @@ fn sync_active_menu_slider(
         active.clear();
         return;
     }
-    if !left_held {
+    if !buttons.primary_pressed() {
         active.clear();
         return;
     }
@@ -1365,7 +1344,10 @@ fn sync_active_menu_slider(
     for (entity, interaction, _, node, transform, _) in &sliders {
         if (*interaction == Interaction::Pressed || pressed_end == Some(entity)) && usable(entity) {
             let rect = drawn_rect(node, transform);
-            let track = (rect.width() > 0.0).then(|| (rect.min.x, rect.width()));
+            let track = (rect.width() > 0.0).then(|| {
+                let scale = node.inverse_scale_factor();
+                (rect.min.x / scale, rect.width() / scale)
+            });
             *active = ActiveMenuSlider {
                 entity: Some(entity),
                 track,
@@ -1399,7 +1381,7 @@ pub(crate) fn slider_drag_fraction(
     interaction: &Interaction,
     slider: &MenuSlider,
     cursor: Option<&RelativeCursorPosition>,
-    mouse_buttons: Option<&ButtonInput<MouseButton>>,
+    is_held: bool,
     active_slider: Option<&ActiveMenuSlider>,
     discover_pointer: Option<&crate::DiscoverUiPointer>,
 ) -> Option<f32> {
@@ -1408,8 +1390,7 @@ pub(crate) fn slider_drag_fraction(
     }
     let released_here = active_slider.is_some_and(|active| active.released_entity(entity))
         || discover_pointer.is_some_and(|pointer| pointer.released == Some(entity));
-    let left_held = mouse_buttons.is_none_or(|buttons| buttons.pressed(MouseButton::Left));
-    if !left_held && !released_here {
+    if !is_held && !released_here {
         return None;
     }
     let captured =
@@ -1750,9 +1731,13 @@ mod tests {
                 |mouse: Res<ButtonInput<MouseButton>>,
                  active: Res<ActiveMenuSlider>,
                  sliders: crate::MenuSliderQuery| {
-                    crate::dragged_sliders(&sliders, Some(&mouse), Some(&active))
-                        .next()
-                        .map(|(_, fraction)| fraction)
+                    crate::dragged_sliders(
+                        &sliders,
+                        mouse.pressed(MouseButton::Left),
+                        Some(&active),
+                    )
+                    .next()
+                    .map(|(_, fraction)| fraction)
                 },
             )
             .unwrap()
@@ -1865,6 +1850,26 @@ mod tests {
             .clear();
         *app.world_mut().get_mut::<Interaction>(slider).unwrap() = Interaction::None;
         assert_eq!(value(&mut app), None);
+    }
+
+    /// Dragging the UI size changes the window's scale under the pointer. The
+    /// value still goes only where the pointer does.
+    #[test]
+    fn a_held_slider_keeps_its_value_when_the_interface_scales() {
+        let (mut app, _) = held_slider();
+        for scale in [2.0, 0.75, 1.35] {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.resolution.set_scale_factor(scale);
+            for _ in 0..3 {
+                close(value(&mut app), 0.25);
+            }
+            // 200 rendered pixels in, half along the track as it was pressed.
+            point_at(&mut app, 200.0 / scale);
+            close(value(&mut app), 0.5);
+            point_at(&mut app, 150.0 / scale);
+        }
     }
 
     /// A needle at rest at either end is drawn half past the slider's
@@ -2002,7 +2007,6 @@ mod tests {
             assert_eq!(visible(world, button), has_scores);
             let controls = world.resource::<crate::BillboardControls>();
             assert_eq!(controls.score_strength(), expected);
-            assert_eq!(controls.texture_sharpness(), 0.5);
             assert_eq!(
                 world.get::<Text>(readout).unwrap().0,
                 format!("{:.0}%", expected * 100.0)
@@ -2014,77 +2018,6 @@ mod tests {
                     .release(MouseButton::Left);
             }
         }
-    }
-
-    #[test]
-    fn billboard_texture_sharpness_tracks_a_held_drag_and_updates_its_display() {
-        use crate::BillboardControls;
-
-        let mut app = billboard_popup();
-        let world = app.world_mut();
-        let (button, children) = world
-            .query::<(Entity, &ViewerUiButton, &Children)>()
-            .iter(world)
-            .find_map(|(entity, kind, children)| {
-                matches!(kind, ViewerUiButton::SetTextureSharpnessFromSlider)
-                    .then_some((entity, children))
-            })
-            .expect("texture sharpness slider");
-        let display = children
-            .iter()
-            .find(|&child| world.get::<SliderDisplay>(child).is_some())
-            .expect("texture sharpness display");
-        let readout = world
-            .query::<(Entity, &ViewerUiText)>()
-            .iter(world)
-            .find_map(|(entity, kind)| {
-                matches!(kind, ViewerUiText::BillboardTextureSharpnessSummary).then_some(entity)
-            })
-            .expect("texture sharpness readout");
-        let assert_value = |app: &App, expected: f32, label: &str| {
-            let world = app.world();
-            assert_eq!(
-                world.resource::<BillboardControls>().texture_sharpness(),
-                expected
-            );
-            assert_eq!(world.get::<Text>(readout).unwrap().0, label);
-            assert!((fraction(app, display) - expected).abs() < 1e-6);
-            assert!(
-                (world.get::<DotMatrix>(display).unwrap().marker.unwrap() - expected).abs() < 1e-6
-            );
-        };
-        assert_value(&app, 0.5, "50%");
-
-        let world = app.world_mut();
-        world
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        *world.get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
-        for (cursor_x, expected, label) in [
-            (-0.6, 0.0, "0%"),
-            (-0.18, 0.3, "30%"),
-            (0.12, 0.6, "60%"),
-            (0.17, 0.65, "65%"),
-            (0.6, 1.0, "100%"),
-        ] {
-            app.world_mut()
-                .get_mut::<RelativeCursorPosition>(button)
-                .unwrap()
-                .normalized = Some(Vec2::new(cursor_x, 0.0));
-            app.update();
-            assert_value(&app, expected, label);
-        }
-
-        let world = app.world_mut();
-        world
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .release(MouseButton::Left);
-        world
-            .get_mut::<RelativeCursorPosition>(button)
-            .unwrap()
-            .normalized = Some(Vec2::ZERO);
-        app.update();
-        assert_value(&app, 1.0, "100%");
     }
 
     #[test]
@@ -2125,7 +2058,7 @@ mod tests {
 
     fn spawn_test_body(
         world: &mut World,
-        screen: PauseScreen,
+        scroll_body: MenuScrollBody,
         view_size: Vec2,
         center: Vec2,
         content_height: f32,
@@ -2140,7 +2073,7 @@ mod tests {
                 vp_xform,
                 InheritedVisibility::VISIBLE,
                 ScrollPosition::default(),
-                MenuScrollBody(screen),
+                scroll_body,
                 ChildOf(frame),
             ))
             .id();
@@ -2170,7 +2103,7 @@ mod tests {
 
         let body_a = spawn_test_body(
             app.world_mut(),
-            PauseScreen::Discover,
+            MenuScrollBody::Discover,
             Vec2::new(300.0, 300.0),
             Vec2::new(150.0, 200.0),
             900.0,
@@ -2178,7 +2111,7 @@ mod tests {
         );
         let body_b = spawn_test_body(
             app.world_mut(),
-            PauseScreen::Discover,
+            MenuScrollBody::Discover,
             Vec2::new(300.0, 300.0),
             Vec2::new(550.0, 200.0),
             900.0,
@@ -2319,7 +2252,7 @@ mod tests {
         {
             let mut commands = world.commands();
             commands.spawn(Node::default()).with_children(|root| {
-                spawn_menu_head_with(
+                spawn_menu_head_slots(
                     root,
                     "Discover",
                     |head| {
@@ -2330,7 +2263,8 @@ mod tests {
                             TabMarker,
                         );
                     },
-                    &[(ViewerUiButton::PauseResume, "×")],
+                    4.0,
+                    |_| {},
                 );
                 spawn_chip(root, Some(LampTone::Live), "Searching · 64 staged");
                 spawn_chip(root, None, "17.6° from seed");
@@ -2403,7 +2337,7 @@ mod tests {
                     ))),
                     InheritedVisibility::VISIBLE,
                     ScrollPosition::default(),
-                    MenuScrollBody(PauseScreen::Discover),
+                    MenuScrollBody::Discover,
                     ChildOf(frame),
                 ))
                 .id();

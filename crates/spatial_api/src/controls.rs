@@ -121,6 +121,80 @@ impl ControlPersist {
     }
 }
 
+/// How a slider spreads its range over its track. The value it holds is the
+/// same either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliderScale {
+    /// Equal distances multiply by equal amounts, for a range whose useful
+    /// values crowd its low end. Single steps stay reachable there. A range
+    /// that starts at zero or below curves from its first step instead.
+    Log,
+    /// Equal distances add equal amounts.
+    #[default]
+    #[serde(other)]
+    Linear,
+}
+
+impl SliderScale {
+    fn is_default(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Log => "log",
+        }
+    }
+
+    /// The amount a logarithmic range grows by per e-fold, counted from its
+    /// minimum: `value = minimum + pivot * (e^k - 1)`.
+    fn pivot(minimum: f64, step: f64) -> Option<f64> {
+        [minimum, step].into_iter().find(|&pivot| pivot > 0.0)
+    }
+
+    /// Where `value` sits on the track, from 0 to 1.
+    pub fn fraction(self, value: f64, minimum: f64, maximum: f64, step: f64) -> f64 {
+        let span = maximum - minimum;
+        if span.is_nan() || span <= 0.0 {
+            return 0.0;
+        }
+        let along = (value - minimum).clamp(0.0, span);
+        match (self, Self::pivot(minimum, step)) {
+            (Self::Log, Some(pivot)) => (along / pivot).ln_1p() / (span / pivot).ln_1p(),
+            _ => along / span,
+        }
+    }
+
+    /// The value at `fraction` of the track, on a multiple of `step` from the
+    /// minimum when there is a step.
+    pub fn value(self, fraction: f64, minimum: f64, maximum: f64, step: f64) -> f64 {
+        let span = maximum - minimum;
+        if span.is_nan() || span <= 0.0 {
+            return minimum;
+        }
+        let fraction = fraction.clamp(0.0, 1.0);
+        let along = match (self, Self::pivot(minimum, step)) {
+            (Self::Log, Some(pivot)) => (fraction * (span / pivot).ln_1p()).exp_m1() * pivot,
+            _ => fraction * span,
+        };
+        nearest_step(minimum + along, minimum, maximum, step)
+    }
+}
+
+/// The value a slider can hold nearest to `value`: within its range, and on a
+/// multiple of `step` from the minimum when there is a step.
+pub fn nearest_step(value: f64, minimum: f64, maximum: f64, step: f64) -> f64 {
+    let along = value - minimum;
+    let along = if step > 0.0 {
+        (along / step).round() * step
+    } else {
+        along
+    };
+    (minimum + along).min(maximum).max(minimum)
+}
+
 /// Shell layout density hint for a [`ControlPanel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -494,12 +568,15 @@ pub enum ControlWidget {
         /// Granularity a drag snaps to; `0` means continuous.
         #[serde(default)]
         step: f64,
+        #[serde(default, skip_serializing_if = "SliderScale::is_default")]
+        scale: SliderScale,
         #[serde(default)]
         disabled: bool,
         #[serde(default = "submits_by_default")]
         submits: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
+        /// Its value can be typed too, for one no drag lands on.
         #[serde(default, skip_serializing_if = "is_false")]
         editable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +791,8 @@ enum KnownControlWidget {
         maximum: f64,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         step: f64,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        scale: SliderScale,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         disabled: bool,
         #[serde(
@@ -967,6 +1046,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 minimum,
                 maximum,
                 step,
+                scale,
                 disabled,
                 submits,
                 unit,
@@ -982,6 +1062,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 minimum,
                 maximum,
                 step,
+                scale,
                 disabled,
                 submits,
                 unit,
@@ -1334,6 +1415,15 @@ pub struct ControlPanel {
         deserialize_with = "deserialize_lenient_theme"
     )]
     pub theme: Option<ThemeSpec>,
+    /// Values the server keeps for controls it has no use for now, and so
+    /// leaves out of `widgets`: how to treat items without a position while
+    /// every item has one. A session opened later has to start from them too.
+    #[serde(
+        default,
+        skip_serializing_if = "ControlValues::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub withheld: ControlValues,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub widgets: Vec<ControlWidget>,
 }
@@ -1374,11 +1464,16 @@ impl ControlPanel {
 
     /// The server's own values for every control that has one, used to seed
     /// the viewer's value map when a panel first arrives.
+    /// Every value the server holds: those shown, and those of the controls it
+    /// leaves out for now.
     pub fn values(&self) -> ControlValues {
-        self.walk()
-            .into_iter()
-            .filter_map(|(widget, _)| widget.value().map(|value| (widget.id().to_owned(), value)))
-            .collect()
+        let mut values = self.withheld.clone();
+        values.extend(
+            self.walk().into_iter().filter_map(|(widget, _)| {
+                widget.value().map(|value| (widget.id().to_owned(), value))
+            }),
+        );
+        values
     }
 
     pub fn find(&self, control_id: &str) -> Option<&ControlWidget> {
@@ -1594,6 +1689,7 @@ fn hash_widgets(widgets: &[ControlWidget], depth: u32, hash: &mut u64) {
             ControlWidget::Slider {
                 submits,
                 editable,
+                scale,
                 unit,
                 submit_action,
                 meter_style,
@@ -1601,6 +1697,9 @@ fn hash_widgets(widgets: &[ControlWidget], depth: u32, hash: &mut u64) {
             } => {
                 fnv_bytes(hash, &[u8::from(*submits), u8::from(*editable)]);
                 fnv_opt_str(hash, meter_style.map(MeterDisplayStyle::as_wire_str));
+                if !scale.is_default() {
+                    fnv_str(hash, scale.as_wire_str());
+                }
                 fnv_opt_str(hash, unit.as_deref());
                 fnv_opt_str(hash, submit_action.as_deref());
             }
@@ -1729,6 +1828,66 @@ mod tests {
         let reencoded = serde_json::to_string(&panel).unwrap();
         let reparsed: ControlPanel = serde_json::from_str(&reencoded).unwrap();
         assert_eq!(panel, reparsed);
+    }
+
+    /// Halving a logarithmic range's track halves the ratio left, single
+    /// steps stay apart at its low end, and every value finds its place again.
+    #[test]
+    fn a_logarithmic_slider_spreads_ratios_and_keeps_single_steps() {
+        let log = SliderScale::Log;
+        let columns = |fraction| log.value(fraction, 1.0, 512.0, 1.0);
+        assert_eq!([0.0, 0.5, 1.0].map(columns), [1.0, 23.0, 512.0]);
+        assert_eq!(columns(1.0 / 9.0), 2.0);
+        assert_eq!(columns(2.0 / 9.0), 4.0);
+        // Two columns sit a ninth of the track from one, and twelve past a
+        // third of it; linear put them within its first fortieth.
+        assert!(log.fraction(12.0, 1.0, 512.0, 1.0) > 0.39);
+        for (minimum, maximum, step) in [(1.0, 512.0, 1.0), (0.0, 10_000.0, 10.0), (0.1, 60.0, 0.1)]
+        {
+            for scale in [SliderScale::Linear, log] {
+                assert_eq!(scale.value(0.0, minimum, maximum, step), minimum);
+                assert_eq!(scale.value(1.0, minimum, maximum, step), maximum);
+                let steps = ((maximum - minimum) / step).round() as u32;
+                for index in 0..=steps.min(600) {
+                    let value = minimum + f64::from(index) * step;
+                    let fraction = scale.fraction(value, minimum, maximum, step);
+                    let back = scale.value(fraction, minimum, maximum, step);
+                    assert!((back - value).abs() < 1e-9, "{scale:?} {value} {back}");
+                }
+            }
+        }
+        assert_eq!(log.fraction(3.0, 5.0, 5.0, 1.0), 0.0);
+        assert_eq!(log.value(0.5, 0.0, 8.0, 0.0), 4.0, "nothing to curve from");
+    }
+
+    #[test]
+    fn a_slider_declares_its_scale_and_unknown_ones_are_linear() {
+        let slider = |scale: &str| -> ControlWidget {
+            serde_json::from_str(&format!(
+                r#"{{"kind": "slider", "id": "n", "label": "N", "value": 2, "minimum": 1,
+                    "maximum": 9{scale}}}"#
+            ))
+            .unwrap()
+        };
+        let scale_of = |widget: &ControlWidget| match widget {
+            ControlWidget::Slider { scale, .. } => *scale,
+            other => panic!("{other:?}"),
+        };
+        for (wire, expected) in [
+            ("", SliderScale::Linear),
+            (r#", "scale": null"#, SliderScale::Linear),
+            (r#", "scale": "cubic""#, SliderScale::Linear),
+            (r#", "scale": "log""#, SliderScale::Log),
+        ] {
+            let widget = slider(wire);
+            assert_eq!(scale_of(&widget), expected, "{wire}");
+            let sent = serde_json::to_string(&widget).unwrap();
+            assert_eq!(sent.contains("\"scale\""), expected == SliderScale::Log);
+            assert_eq!(
+                serde_json::from_str::<ControlWidget>(&sent).unwrap(),
+                widget
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::{
 
 use bevy::{ecs::system::SystemParam, prelude::*, window::PrimaryWindow};
 use spatial_api::PointStatus;
-use spatial_viewer_ui::{PauseMenuState, PauseScreen, StartMenuState};
+use spatial_viewer_ui::{PauseMenuState, StartMenuState};
 
 use crate::{
     background_work::{spawn_background, CancelToken, CompletedWork},
@@ -35,8 +35,8 @@ use crate::{
     base_tile_loader::{video_still_seconds, BaseTileLoader},
     folders::BillboardHover,
     image_loading::{
-        camera_focal_length_px, scheduling_view, BillboardPoint, BillboardWorldSize,
-        FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
+        billboard_work_paused, camera_focal_length_px, scheduling_view, BillboardPoint,
+        BillboardWorldSize, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
     },
     manual_spacing::ImagePointIndex,
     media_decode::{
@@ -606,12 +606,6 @@ pub(crate) fn eligible_for_mid_tile(point: &BillboardPoint) -> bool {
     true
 }
 
-fn work_paused(menu: &PauseMenuState, catalog: Option<&StartMenuState>) -> bool {
-    menu.paused
-        && !(menu.screen == PauseScreen::CatalogOptions
-            && catalog.is_some_and(|catalog| catalog.loading))
-}
-
 fn decode_single_mid_tile(
     meta: &MidPendingMeta,
     use_bc7: bool,
@@ -668,6 +662,7 @@ fn decode_single_mid_tile(
 
 #[derive(SystemParam)]
 pub(crate) struct MidReceiveSceneContext<'w, 's> {
+    commands: Commands<'w, 's>,
     scene: Option<Res<'w, ExplorerScene>>,
     point_index: Option<Res<'w, ImagePointIndex>>,
     video_times: OptionalVideoStillTimes<'w>,
@@ -715,7 +710,7 @@ pub(crate) fn receive_mid_tiles(
         }
         return;
     }
-    if work_paused(&pause_menu, catalog.as_deref()) {
+    if billboard_work_paused(&pause_menu, catalog.as_deref()) {
         return;
     }
 
@@ -1101,6 +1096,9 @@ pub(crate) fn receive_mid_tiles(
     if loader.staged_tiles.is_empty() {
         atlas.clear_mid_growth_wait();
     }
+    if uploaded_bytes != 0 {
+        scene_ctx.commands.trigger(crate::frame_pacing::Draw);
+    }
     loader.last_upload_count = uploaded;
     loader.last_upload_bytes = uploaded_bytes;
 }
@@ -1186,6 +1184,16 @@ mod tests {
             point.display_face_path = Some(path);
             point.source_size = Some(UVec2::splat(side));
         })
+    }
+
+    // Receiving and installing a tile share a 3 ms frame budget. A preemption
+    // between them can leave it staged until the next update.
+    fn finish_mid_uploads(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !app.world().resource::<MidTileLoader>().workers_idle() {
+            assert!(Instant::now() < deadline, "Mid uploads did not drain");
+            app.update();
+        }
     }
 
     fn dummy_mid_tile() -> EncodedMidTile {
@@ -1337,7 +1345,7 @@ mod tests {
                 Some(dummy_mid_tile()),
                 Some(dummy_base_tile()),
             );
-        app.update();
+        finish_mid_uploads(&mut app);
 
         assert!(app.world().resource::<BaseBillboardAtlas>().has_mid_tile(1));
         assert!(
@@ -1423,8 +1431,6 @@ mod tests {
                                 let enf = atlas.enforce_budget_tiered(
                                     0,
                                     0,
-                                    true,
-                                    None,
                                     None,
                                     Vec3::ZERO,
                                     &mut bridge,
@@ -1552,7 +1558,7 @@ mod tests {
         app.world()
             .resource::<MidTileLoader>()
             .push_completed_for_test(258, hash258, true, Some(dummy_mid_tile()), None);
-        app.update();
+        finish_mid_uploads(&mut app);
         assert!(
             app.world().resource::<BaseBillboardAtlas>().has_mid_tile(0),
             "Hero->Mid piggyback must NOT evict uncovered out-of-bounds Mid tile with v_mid == 0"
@@ -1602,7 +1608,7 @@ mod tests {
                     "retry metadata must be preserved on staged collision"
                 );
             });
-        app.update();
+        finish_mid_uploads(&mut app);
         assert!(
             app.world()
                 .resource::<BaseBillboardAtlas>()
@@ -1646,7 +1652,8 @@ mod tests {
     #[test]
     fn decode_single_mid_tile_times_out_and_cleans_up_hanging_video() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, run_with_watchdog, until_stand_in_ran,
+            write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -1655,11 +1662,10 @@ mod tests {
 
         let pid_file = dir.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
         let video_path = dir.join("hang_mid.mp4");
         std::fs::write(&video_path, b"synthetic video").unwrap();
-        let meta = MidPendingMeta {
+        let meta = Arc::new(MidPendingMeta {
             image_id: 1,
             visual_hash: 1,
             face_path: Some(video_path.to_string_lossy().into()),
@@ -1667,16 +1673,17 @@ mod tests {
             video_still_seconds: Some(1.0),
             source_size: Some(UVec2::new(128, 128)),
             scale: 1.0,
-        };
+        });
 
-        let (mid, base) = run_with_watchdog(
-            crate::test_fixtures::TEST_HANG_TIMEOUT,
-            "decode_single_mid_tile hanging video",
-            move || {
-                let cancel = CancelToken::new();
-                decode_single_mid_tile(&meta, false, None, None, &cancel)
-            },
-        );
+        let (mid, base) = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let meta = meta.clone();
+            run_with_watchdog(
+                crate::test_fixtures::TEST_HANG_TIMEOUT,
+                "decode_single_mid_tile hanging video",
+                move || decode_single_mid_tile(&meta, false, None, None, &CancelToken::new()),
+            )
+        });
         assert!(mid.is_none() && base.is_none());
         assert_single_pid_reaped(&pid_file, "mid tile loader");
     }

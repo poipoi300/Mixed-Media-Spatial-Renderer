@@ -276,8 +276,6 @@ struct ActivePrimDrag {
     module_key: String,
     prim_id: u32,
     space: CoordSpace,
-    plane_normal: Vec3,
-    plane_point: Vec3,
     last_world_pos: Vec3,
 }
 
@@ -1033,12 +1031,22 @@ pub(crate) fn offer_plugin_primitives(
     state: Res<PluginScene3dState>,
     mut offers: ResMut<PointerOffers>,
 ) {
+    let suspended = plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref());
+    // Hidden since then, they are still not drawn the frame that ends.
+    if suspended || state.hidden_by_suspension {
+        return;
+    }
+    offers.keep_held(|held| match held {
+        PointerTarget::PluginPrimitive {
+            module_key,
+            prim_id,
+        } => (state.modules.get(module_key))
+            .is_some_and(|record| record.interactive.iter().any(|it| it.prim_id == *prim_id)),
+        _ => false,
+    });
     let Some((ray_origin, ray_dir)) = offers.ray() else {
         return;
     };
-    if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
-        return;
-    }
     let nearest = state
         .modules
         .iter()
@@ -1101,7 +1109,6 @@ pub(crate) fn handle_plugin_3d_interactions(
     capture: Option<Res<UiInputCapture>>,
     hud: Option<Res<HudVisibility>>,
     scene: Res<ExplorerScene>,
-    camera_query: Query<&GlobalTransform, With<FlyCamera>>,
     mut state: ResMut<PluginScene3dState>,
 ) {
     if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
@@ -1158,14 +1165,10 @@ pub(crate) fn handle_plugin_3d_interactions(
 
     // Handle active drag updates / completion.
     if let Some(mut drag) = state.active_drag.take() {
-        let mut world_pos = drag.last_world_pos;
-        if let Some(hit) = pointer.ray().and_then(|(ray_origin, ray_dir)| {
-            ray_plane_hit(ray_origin, ray_dir, drag.plane_point, drag.plane_normal)
-        }) {
-            world_pos = hit;
-            drag.last_world_pos = hit;
+        if let Some((.., point)) = primitive_under(pointer.owner()) {
+            drag.last_world_pos = point;
         }
-        let pos = world_to_space(world_pos, drag.space, &scene);
+        let pos = world_to_space(drag.last_world_pos, drag.space, &scene);
         if !pointer.holds() {
             state.pending_events.push((
                 ModuleKey::from_qualified(drag.module_key),
@@ -1186,9 +1189,9 @@ pub(crate) fn handle_plugin_3d_interactions(
             ));
             state.active_drag = Some(drag);
         }
-        return;
     }
 
+    // Never both in one frame.
     let clicked = [
         (pointer.pressed(), PointerButton::Primary),
         (pointer.right_clicked(), PointerButton::Secondary),
@@ -1215,16 +1218,10 @@ pub(crate) fn handle_plugin_3d_interactions(
         },
     ));
     if button == PointerButton::Primary && target.draggable {
-        let plane_normal = camera_query
-            .single()
-            .map(|camera| (camera.rotation() * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z))
-            .unwrap_or(Vec3::NEG_Z);
         state.active_drag = Some(ActivePrimDrag {
             module_key: module_key.to_owned(),
             prim_id,
             space: target.space,
-            plane_normal,
-            plane_point: point,
             last_world_pos: point,
         });
     }
@@ -1404,20 +1401,6 @@ fn ray_hit_target(ray_origin: Vec3, ray_dir: Vec3, shape: &HitShape) -> Option<(
             (tmin > 0.0).then(|| (tmin, ray_origin + ray_dir * tmin))
         }
     }
-}
-
-fn ray_plane_hit(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    plane_point: Vec3,
-    plane_normal: Vec3,
-) -> Option<Vec3> {
-    let denom = ray_dir.dot(plane_normal);
-    if denom.abs() < 1e-6 {
-        return None;
-    }
-    let t = (plane_point - ray_origin).dot(plane_normal) / denom;
-    (t > 0.0 && t.is_finite()).then(|| ray_origin + ray_dir * t)
 }
 
 // ---------------------------------------------------------------------------
@@ -1929,6 +1912,30 @@ mod tests {
     }
 
     #[test]
+    fn a_primitive_that_is_not_drawn_takes_no_pointer() {
+        for hidden in [false, true] {
+            let mut app = crate::test_fixtures::scene_app_with(test_scene());
+            let mut state = PluginScene3dState::showing_sphere("p/m", 7, Vec3::ZERO, 1.0);
+            state.hidden_by_suspension = hidden;
+            app.add_plugins(crate::scene_pointer::ScenePointerPlugin)
+                .insert_resource(state)
+                .add_systems(
+                    PreUpdate,
+                    offer_plugin_primitives.in_set(ScenePointerSystems::Offer),
+                );
+            let size = UVec2::new(800, 600);
+            let cursor = Some(size.as_vec2() * 0.5);
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+            crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 5.0))
+                .with_viewport(size)
+                .spawn(app.world_mut());
+            app.update();
+            let pointer = app.world().resource::<ScenePointer>();
+            assert_eq!(primitive_under(pointer.owner()).is_some(), !hidden);
+        }
+    }
+
+    #[test]
     fn pointer_over_3d_primitive_and_active_drag_survive_pre_update_and_update() {
         use bevy::input::mouse::MouseButtonInput;
         use bevy::input::ButtonState;
@@ -1975,18 +1982,66 @@ mod tests {
 
         // Dragged, it keeps the pointer past its own shape.
         let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Select);
-        app.world_mut().write_message(MouseButtonInput {
-            button,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         crate::test_fixtures::set_primary_cursor(app.world_mut(), Some(Vec2::new(5.0, 5.0)));
         for _ in 0..3 {
             app.update();
             assert!(reported(&app), "a dragged primitive has the pointer");
         }
-        let state = app.world().resource::<PluginScene3dState>();
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
         assert!(state.active_drag.is_some());
+
+        // A right-click meanwhile is told as well, and the drag goes on.
+        state.drain_events();
+        let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Look);
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
+            app.update();
+        }
+        let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+        assert!(state.active_drag.is_some());
+        let events = state.drain_events();
+        let clicks = events.iter().filter(|(_, event)| {
+            matches!(
+                event,
+                PluginEvent::ScenePrimClick {
+                    prim_id: 7,
+                    button: PointerButton::Secondary,
+                    ..
+                }
+            )
+        });
+        assert_eq!(clicks.count(), 1);
+
+        // Its plugin takes it away, which ends the drag.
+        for record in state.modules.values_mut() {
+            record.interactive.clear();
+        }
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            app.update();
+            let mut state = app.world_mut().resource_mut::<PluginScene3dState>();
+            ends.extend(
+                state
+                    .drain_events()
+                    .into_iter()
+                    .filter_map(|(_, event)| match event {
+                        PluginEvent::ScenePrimDrag { is_final, .. } => Some(is_final),
+                        _ => None,
+                    }),
+            );
+        }
+        assert_eq!(ends, [true]);
     }
 }

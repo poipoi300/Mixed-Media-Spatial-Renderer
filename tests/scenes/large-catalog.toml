@@ -1,0 +1,92 @@
+title = "The first view of 40,000 items, one of them, and many at once"
+
+[fixture]
+items = 40000
+
+[[steps]]
+wait = "loading.items == 40000 and loading.placed"
+
+[[steps]]
+wait = "loading.in_view == 40000"
+frames = 60
+why = "The first view takes in the whole catalog"
+
+[[steps]]
+capture = "first-view"
+frames = 5
+
+[[steps]]
+check = "camera.yaw == 0 and camera.pitch == 0 and not camera.flying"
+why = "It looks straight at the catalog's front"
+
+[[steps]]
+check = "loading.failed == 0 and loading.missing > 0 and not loading.quiet"
+why = "The view is there long before the pictures are"
+
+[[steps]]
+steady = "first-view"
+why = "Nothing blinks while they load"
+
+[[steps]]
+click = "ToggleSearchPill"
+
+[[steps]]
+click = "FocusSearch"
+
+[[steps]]
+type = "item-00001"
+
+[[steps]]
+wait = "search.query == 'item-00001' and search.matches == 1"
+
+[[steps]]
+click = "NextSearchMatch"
+
+[[steps]]
+settle = "view"
+
+[[steps]]
+fly = "s"
+until = "thing('picture:item-00001.jpg').corners[0][1] > 150"
+why = "Back until it is clear of the panels at the window's edges"
+
+[[steps]]
+move = [560, 40]
+
+[[steps]]
+settle = "view"
+why = "The rest of the catalog may go on loading"
+
+[[steps]]
+capture = "one"
+
+[[steps]]
+whole = "picture:item-00001.jpg"
+
+[[steps]]
+sharp = "picture:item-00001.jpg"
+in = "one"
+why = "What the camera went to comes first, and sharp"
+
+[[steps]]
+capture = "still"
+frames = 5
+
+[[steps]]
+steady = "still"
+why = "Nothing blinks while the rest loads"
+
+[[steps]]
+fly = "s"
+until = "loading.in_view > 200"
+
+[[steps]]
+wait = "loading.missing == 0"
+why = "What comes into view is textured while more is loading"
+
+[[steps]]
+capture = "from-afar"
+
+[[steps]]
+check = "loading.failed == 0 and not loading.quiet"
+why = "And it still is: this looks at a catalog that loads"

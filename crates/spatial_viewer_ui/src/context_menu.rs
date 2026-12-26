@@ -26,7 +26,7 @@ use crate::kit::{section_label, switch, SwitchSize};
 use crate::menu_style::{key_node, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::{
     update_ui_input_capture, Action, ControlBindings, ControlInput, ControlInputState, TypingFocus,
-    UiInputCapture, UiInputCaptureSystems,
+    UiInputCapture, UiInputCaptureSystems, UiPointerInput,
 };
 
 const MENU_WIDTH: f32 = 300.0;
@@ -363,7 +363,7 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
     input: ControlInput,
     ui_capture: Option<Res<UiInputCapture>>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     mut right_clicks: MessageReader<crate::WorldRightClick>,
     rows: RowQuery<C>,
     buttons: ButtonQuery<C>,
@@ -405,12 +405,9 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
         .as_deref()
         .is_some_and(|capture| capture.menu_open);
     let outside_click = if modal_open {
-        mouse_buttons.get_just_pressed().next().is_some()
+        pointer.any_just_pressed()
     } else {
-        mouse_buttons
-            .get_just_pressed()
-            .any(|button| *button != MouseButton::Right)
-            || has_right_click
+        pointer.any_just_pressed() && !pointer.secondary_just_pressed() || has_right_click
     };
     if outside_click
         && menu.is_open()

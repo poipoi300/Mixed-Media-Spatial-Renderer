@@ -1,0 +1,108 @@
+title = "A live window is clicked, typed into and dragged"
+
+[fixture]
+pictures = 2
+window = "Notes"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "empty"
+
+[[steps]]
+click = "PauseMenu"
+
+[[steps]]
+click = "Windows"
+
+[[steps]]
+click = "SessionCommandEdit"
+
+[[steps]]
+type = "fixture-window"
+
+[[steps]]
+click = "Launch ahead"
+
+[[steps]]
+wait = "shown('window:Notes')"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "opened"
+
+[[steps]]
+changed = ["opened", "empty"]
+within = "window:Notes"
+why = "The window is drawn as soon as it is there"
+
+[[steps]]
+whole = "window:Notes"
+why = "It opens entirely in view"
+
+[[steps]]
+reachable = "window-edge:Notes/bottom-right"
+why = "A corner resizes it, beside its content"
+
+[[steps]]
+click = "window:Notes"
+
+[[steps]]
+wait = "len(app.clicks) == 1"
+
+[[steps]]
+check = "distance(app.clicks[0], [360, 240]) < 1.5"
+why = "The click arrives where the pointer was: the middle of a 720x480 window"
+
+[[steps]]
+check = "panels.window_keyboard == 'Notes'"
+why = "A click gives the window the keyboard"
+
+[[steps]]
+type = "Hello, World 1!"
+
+[[steps]]
+wait = "app.text == 'Hello, World 1!'"
+why = "Every key arrives, in order, with shift"
+
+[[steps]]
+wheel = 2
+on = "window:Notes"
+
+[[steps]]
+wait = "app.wheel == 2"
+
+[[steps]]
+key = "right_ctrl"
+
+[[steps]]
+wait = "panels.window_keyboard is none"
+frames = 60
+why = "Right Ctrl gives the keyboard back"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "typed"
+
+[[steps]]
+remember = "before"
+
+[[steps]]
+drag = "window-bar:Notes"
+by = [-140, 50]
+
+[[steps]]
+capture = "dragged"
+
+[[steps]]
+check = "distance(center('window-bar:Notes'), pointer.at) < 6"
+why = "The bar stays under the pointer"
+
+[[steps]]
+check = "distance(thing('window:Notes').at, thing('window:Notes', before).at) > 0.2 and len(app.clicks) == 1"
+why = "Dragging the bar sends the window nothing"

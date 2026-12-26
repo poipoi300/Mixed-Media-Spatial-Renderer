@@ -6,11 +6,11 @@
 //! sound and subtitle tracks and their delays, the file's details, and a few
 //! file actions. Everything that changes is a per-file setting in
 //! [`MediaSettings`], so it applies whether or not the video is playing. On
-//! an image it offers the file's details and actions. On an item whose file
-//! cannot be shown it starts with why. Any of them can put the billboard in a
-//! new folder. What the host's plugins offer for an item (a download,
-//! its source address, a link to open) comes from the item actions, which
-//! the menu lists after the viewer's own rows. On a folder it offers to
+//! an image it offers the file's details and actions. Both start with fitting
+//! it to the view, and on an item whose file cannot be shown why comes next.
+//! Any of them can put the billboard in a new folder. What the host's plugins
+//! offer for an item (a download, its source address, a link to open) comes
+//! from the item actions, which the menu lists after the viewer's own rows. On a folder it offers to
 //! rename, move or delete the folder and whether it shows its tag, and on
 //! empty space to make an empty folder there.
 
@@ -32,6 +32,7 @@ use spatial_viewer_ui::{
 use crate::arrangement_history::ArrangementHistory;
 use crate::base_atlas::BaseBillboardAtlas;
 use crate::broken_files::FileProblem;
+use crate::fit_view::FitPicture;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard};
 use crate::image_morph::ImageMorph;
@@ -57,6 +58,7 @@ const SCREENSHOT_DIRECTORY_NAME: &str = "Mixed Media Spatial Renderer";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
     Discover,
+    FitToView,
     FindSimilar,
     SetLooping(bool),
     SetSpeed(f32),
@@ -506,6 +508,16 @@ fn billboard_menu_model(
             .sections
             .insert(0, problem_section(problem, &model.title));
     }
+    model.sections.insert(
+        0,
+        ContextMenuSection {
+            heading: None,
+            items: vec![ContextMenuItem::Action {
+                label: "Fit to view".to_owned(),
+                command: BillboardMenuCommand::FitToView,
+            }],
+        },
+    );
     let point = find_point(projection, item.image_id, item.point_key.as_deref());
     if discovery
         .is_some_and(|panel| panel.can_target(point.is_some_and(|p| p.semantic_target_eligible)))
@@ -590,6 +602,7 @@ pub(crate) fn apply_billboard_menu_commands(
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     mut folder_commands: MessageWriter<FolderCommand>,
+    mut fits: MessageWriter<FitPicture>,
     mut morph: ResMut<ImageMorph>,
     mut simulation: Option<ResMut<Simulation>>,
     mut loading: Option<ResMut<ImageLoadingState>>,
@@ -730,6 +743,9 @@ pub(crate) fn apply_billboard_menu_commands(
                         simulation.request(*image_id, tool);
                     }
                 }
+            }
+            BillboardMenuCommand::FitToView => {
+                fits.write(FitPicture(*image_id));
             }
             BillboardMenuCommand::UseAsMorphTarget => {
                 let point = scene
@@ -2034,7 +2050,14 @@ fn an_image_menu_shows_its_details_as_a_video_menu_does_and_why_it_is_broken() {
                 None,
                 problem,
             );
-            let items = model.sections.into_iter().flat_map(|section| section.items);
+            let mut items = model.sections.into_iter().flat_map(|section| section.items);
+            assert!(matches!(
+                items.next(),
+                Some(ContextMenuItem::Action {
+                    command: BillboardMenuCommand::FitToView,
+                    ..
+                })
+            ));
             items
                 .filter_map(|item| match item {
                     ContextMenuItem::Note(text) => Some((text, "note".to_owned())),

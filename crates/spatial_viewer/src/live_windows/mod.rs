@@ -8,7 +8,7 @@
 //! captured frames) above the bar, the bar's own quad and the outline that
 //! marks keyboard focus. Windows are never parented to a screen; a screen
 //! lays its windows out by writing their transforms, so docking and
-//! undocking only edit its member list.
+//! undocking only edit the row's order.
 
 mod arrangement;
 mod input;
@@ -19,13 +19,13 @@ mod scan_codes;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::CameraUpdateSystems;
-use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::transform::TransformSystems;
 use desktop_windows::{FramePacing, WindowCapture, WindowId};
 use spatial_viewer_ui::{
-    update_typing_focus, ContextMenuPlugin, ContextMenuSystems, WindowKeyboardFocus, WindowPicker,
+    update_typing_focus, ContextMenuPlugin, ContextMenuSystems, InputFrameSystems,
+    WindowKeyboardFocus, WindowPicker,
 };
 
 use crate::manual_spacing::{handle_selection_and_drag, Placeable};
@@ -34,9 +34,8 @@ use crate::window_frame::{
     FrameContent, FramePart, FramedSurfaceGeometry, WindowFrame, OUTLINE_DEPTH,
 };
 use crate::BILLBOARD_WORLD_SIZE;
-pub(crate) use arrangement::{
-    track_window_arrangement, WindowArrangement, WindowArrangementSnapshot,
-};
+use arrangement::{ArrangeWindows, Asked, LiveRow, Stand};
+pub(crate) use arrangement::{Client, WindowEdit};
 pub(crate) use input::LivePassthrough;
 use menu::LiveWindowMenuCommand;
 
@@ -52,6 +51,7 @@ pub(crate) struct LiveWindowsPlugin;
 
 impl Plugin for LiveWindowsPlugin {
     fn build(&self, app: &mut App) {
+        arrangement::arrange_windows(app);
         app.init_resource::<WindowPicker>()
             .init_resource::<WindowKeyboardFocus>()
             .init_resource::<placement::ListedWindows>()
@@ -60,7 +60,7 @@ impl Plugin for LiveWindowsPlugin {
             .init_resource::<keyboard::LiveWindowKeyboard>()
             .init_resource::<LiveWindowFrameBytes>()
             .init_resource::<menu::LiveWindowMenuTarget>()
-            .init_resource::<WindowArrangement>()
+            .init_resource::<crate::arrangement_history::ArrangementHistory>()
             .add_plugins(ContextMenuPlugin::<LiveWindowMenuCommand>::default())
             .add_systems(Startup, create_live_window_assets)
             .add_systems(
@@ -70,6 +70,12 @@ impl Plugin for LiveWindowsPlugin {
                     input::claim_held_pointer.in_set(ScenePointerSystems::Offer),
                     (
                         input::follow_scene_pointer,
+                        // Who has the keyboard is settled before anyone reads
+                        // this frame's keys: the windows next, and the viewer
+                        // in `Update`.
+                        input::hold_input_while_looking,
+                        keyboard::follow_keyboard_focus,
+                        publish_keyboard_focus,
                         input::forward_host_input_to_session,
                     )
                         .chain()
@@ -78,35 +84,32 @@ impl Plugin for LiveWindowsPlugin {
             )
             .add_systems(
                 PreUpdate,
-                input::deliver_passthrough_input.before(InputSystems),
+                input::deliver_passthrough_input.before(InputFrameSystems),
+            )
+            .add_systems(
+                Update,
+                placement::list_and_place_picked_windows
+                    .after(handle_selection_and_drag)
+                    .before(ArrangeWindows),
             )
             .add_systems(
                 Update,
                 (
-                    placement::list_and_place_picked_windows,
-                    arrangement::restore_window_arrangement,
-                    show_live_window_frames,
-                    resize_live_windows,
                     input::route_live_window_right_clicks,
-                    placement::follow_placeable_moves,
-                    keyboard::follow_keyboard_focus,
-                    placement::layout_live_screens,
                     pace_live_windows,
                     style_live_window_chrome,
-                    publish_keyboard_focus,
-                    // Last, to see every change this frame made.
-                    track_window_arrangement.before(crate::folders::record_arrangement_history),
                 )
                     .chain()
                     // Reads the keyboard as actions, so after this frame's
                     // typing state is settled; follows what the selection
                     // moved this frame.
                     .after(update_typing_focus)
-                    .after(handle_selection_and_drag),
+                    .after(ArrangeWindows),
             )
             .add_systems(
                 Update,
                 menu::live_window_menu_systems()
+                    .before(crate::folders::record_arrangement_history)
                     .after(input::route_live_window_right_clicks)
                     .after(ContextMenuSystems::Input)
                     .before(ContextMenuSystems::Render),
@@ -135,28 +138,16 @@ pub(crate) struct LiveWindow {
     /// Size of the frames shown, in pixels; the content's world size
     /// follows it.
     frame_size: UVec2,
-    /// Last request, in case the client answers after button-up. A rounded
-    /// reply still anchors to the edge that initiated it.
-    pending: Option<PendingResize>,
+    /// Where it stands while it is not docked.
+    stand: Stand,
+    asked: Option<Asked>,
     material: Handle<StandardMaterial>,
     content: Entity,
 }
 
-#[derive(Clone, Copy)]
-struct PendingResize {
-    // None once history accepts the displayed size. A paused capture can
-    // still deliver the requested frame much later.
-    waiting_since: Option<std::time::Duration>,
-    size: UVec2,
-    // Undo supplies the final pose itself. Only a drag needs anchoring.
-    edge: Option<IVec2>,
-}
-
-impl PendingResize {
-    fn pose(self, current: UVec2, pose: Transform) -> Transform {
-        self.edge.map_or(pose, |edge| {
-            window_geometry(current).resized_pose(&window_geometry(self.size), edge, pose)
-        })
+impl LiveWindow {
+    pub(crate) fn title(&self) -> &str {
+        &self.title
     }
 }
 
@@ -164,20 +155,15 @@ impl PendingResize {
 #[derive(Component)]
 struct LiveWindowContent;
 
-/// A screen: a flat panel holding windows side by side, in `members` order.
+/// The screen: a flat panel holding the windows of the [`LiveRow`].
 #[derive(Component)]
 pub(crate) struct LiveScreen {
-    members: Vec<Entity>,
     panel: Entity,
-    /// Hold this member in place during the next row layout.
-    resize_anchor: Option<(Entity, FramedSurfaceGeometry, IVec2)>,
 }
 
 /// The screen's backdrop, sized by its layout.
 #[derive(Component)]
-pub(crate) struct LiveScreenPanel {
-    screen: Entity,
-}
+pub(crate) struct LiveScreenPanel;
 
 /// Bytes of the frames live windows may upload in one frame, reserved in the
 /// GPU upload budget so a window frame is never deferred behind image
@@ -217,15 +203,15 @@ fn window_geometry(frame_size: UVec2) -> FramedSurfaceGeometry {
     FramedSurfaceGeometry::from_pixel_size(frame_size, WINDOW_PIXEL_WORLD_SIZE)
 }
 
-/// Spawns a window whose capture has started, at `transform`
-/// (the center of its bar).
+/// Spawns a window whose capture has started, and asks it for `size`.
 fn spawn_live_window(
     commands: &mut Commands,
     assets: &LiveWindowAssets,
     materials: &mut Assets<StandardMaterial>,
     started: placement::StartedWindow,
-    transform: Transform,
-) -> Entity {
+    stand: Stand,
+    size: Option<UVec2>,
+) {
     // Dark until the first frame arrives.
     #[allow(clippy::disallowed_methods)]
     let placeholder = Color::srgb(0.08, 0.085, 0.1);
@@ -248,26 +234,32 @@ fn spawn_live_window(
         started.capture.resize_limits(),
         FrameContent::Client,
     );
+    let mut window = LiveWindow {
+        id: started.id,
+        process_id: started.process_id,
+        title: started.title,
+        capture: started.capture,
+        pacing: placement::STARTING_PACING,
+        frame_size: started.frame_size,
+        stand,
+        asked: None,
+        material,
+        content,
+    };
+    if let Some(size) = size.filter(|&size| size != window.frame_size) {
+        if let Err(error) = window.ask(size, false) {
+            warn!("cannot resize {:?}: {error}", window.title);
+        }
+    }
     commands
         .entity(root)
         .insert((
-            transform,
+            stand.pose(window.frame_size),
             Visibility::default(),
-            Name::new(format!("live window {}", started.title)),
-            LiveWindow {
-                id: started.id,
-                process_id: started.process_id,
-                title: started.title,
-                capture: started.capture,
-                pacing: placement::STARTING_PACING,
-                frame_size: started.frame_size,
-                pending: None,
-                material,
-                content,
-            },
+            Name::new(format!("live window {}", window.title)),
+            window,
         ))
         .add_child(content);
-    root
 }
 
 /// Takes a window out of the world: forgets every reference to it and
@@ -275,116 +267,62 @@ fn spawn_live_window(
 /// application's window back where it was.
 fn remove_window(
     window: Entity,
+    client: Client,
     commands: &mut Commands,
-    screens: &mut Query<&mut LiveScreen>,
+    row: &mut LiveRow,
     keyboard: &mut keyboard::LiveWindowKeyboard,
 ) {
-    for mut screen in screens.iter_mut() {
-        screen.members.retain(|member| *member != window);
-    }
+    row.remove(client);
     if keyboard.focused == Some(window) {
         keyboard.focused = None;
     }
     commands.entity(window).despawn();
 }
 
-fn resize_live_windows(
-    clock: Res<Time<Real>>,
-    mut requests: MessageReader<crate::window_frame::FrameResize>,
-    mut windows: Query<(&mut LiveWindow, &mut WindowFrame)>,
-) {
-    for request in requests.read() {
-        let Ok((mut window, mut frame)) = windows.get_mut(request.root) else {
-            continue;
-        };
-        frame.resizing = request.dragging;
-        match window
-            .capture
-            .request_resize(request.size.to_array(), request.dragging)
-        {
-            Ok(size) => {
-                window.pending = Some(PendingResize {
-                    waiting_since: Some(clock.elapsed()),
-                    size: UVec2::from_array(size),
-                    edge: Some(request.edge),
-                })
-            }
-            Err(error) => {
-                frame.resizing = false;
-                frame.limits = None;
-                warn!("cannot resize {:?}: {error}", window.title);
-            }
-        }
-    }
-}
-
 /// Shows each window's newest frame and removes windows whose capture ended
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
 fn show_live_window_frames(
-    mut moves: MessageReader<crate::manual_spacing::PlaceableMoved>,
-    clock: Res<Time<Real>>,
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut windows: Query<(
-        Entity,
-        &mut LiveWindow,
-        &mut WindowFrame,
-        &mut Placeable,
-        &mut Transform,
-    )>,
-    mut screens: Query<&mut LiveScreen>,
+    proxy: Option<Res<bevy::winit::EventLoopProxyWrapper>>,
+    mut windows: Query<(Entity, &mut LiveWindow, &mut WindowFrame, &mut Placeable)>,
+    mut row: ResMut<LiveRow>,
     mut keyboard: ResMut<keyboard::LiveWindowKeyboard>,
-    mut arrangement: ResMut<WindowArrangement>,
+    mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
 ) {
-    for event in moves.read() {
-        if let crate::manual_spacing::PlaceableMoved::Lifted(entity) = *event {
-            if let Ok((_, mut window, ..)) = windows.get_mut(entity) {
-                window.pending = None;
+    for (entity, mut window, mut chrome, mut placeable) in &mut windows {
+        if window.is_added() {
+            if let Some(proxy) = proxy.as_deref() {
+                let proxy = Some((**proxy).clone());
+                window
+                    .capture
+                    .on_frame(move || crate::frame_pacing::wake(&proxy));
             }
         }
-    }
-    for (entity, mut window, mut chrome, mut placeable, mut pose) in &mut windows {
         if let Some(end) = window.capture.ended() {
+            commands.trigger(crate::frame_pacing::Draw);
             info!("live window {:?} ended: {end:?}", window.title);
-            remove_window(entity, &mut commands, &mut screens, &mut keyboard);
-            arrangement.adopt_window(window.id);
+            let client = window.client();
+            remove_window(entity, client, &mut commands, &mut row, &mut keyboard);
+            history.forget(client);
             continue;
         }
         let limits = window.capture.resize_limits();
         if limits != chrome.limits {
             chrome.limits = limits;
         }
-        let frame = window.capture.take_frame();
-        let size = frame
-            .as_ref()
-            .map_or(window.frame_size, |f| UVec2::new(f.width, f.height));
-        let changed = size != window.frame_size;
-        // A client may snap to cells or ignore a request completely. Settle
-        // on the last image even when the client has stopped painting.
-        let edge = window.pending.and_then(|pending| pending.edge);
-        if let Some(pending) = &mut window.pending {
-            let answered = frame.as_ref().is_some_and(|f| {
-                size == pending.size || f.configured_size == Some(pending.size.to_array())
-            });
-            if !chrome.resizing && answered {
-                window.pending = None;
-                arrangement.adopt_window(window.id);
-            } else if let Some(since) = pending.waiting_since {
-                if changed {
-                    pending.waiting_since = Some(clock.elapsed());
-                } else if !chrome.resizing
-                    && clock.elapsed() - since >= std::time::Duration::from_millis(500)
-                {
-                    pending.waiting_since = None;
-                    arrangement.adopt_window(window.id);
-                }
-            }
-        }
-        let Some(frame) = frame else {
+        let Some(frame) = window.capture.take_frame() else {
             continue;
         };
+        commands.trigger(crate::frame_pacing::Draw);
+        let size = UVec2::new(frame.width, frame.height);
+        if size != window.frame_size {
+            chrome.geometry = window_geometry(size);
+            *placeable = chrome.geometry.placeable();
+        }
+        window.take_size(size, frame.answers);
         // A fresh image per frame, as video frames do: the GPU copy of the
         // last one is dropped when this one is extracted.
         let image = images.add(Image::new(
@@ -401,23 +339,6 @@ fn show_live_window_frames(
         if let Some(material) = materials.get_mut(&window.material) {
             material.base_color = Color::WHITE;
             material.base_color_texture = Some(image);
-        }
-        if changed {
-            let next = window_geometry(size);
-            if let Some(edge) = edge {
-                *pose = chrome.geometry.resized_pose(&next, edge, *pose);
-                for mut screen in &mut screens {
-                    if screen.members.contains(&entity) {
-                        screen.resize_anchor = Some((entity, chrome.geometry, edge));
-                    }
-                }
-            }
-            if !chrome.resizing {
-                arrangement.adopt_window(window.id);
-            }
-            window.frame_size = size;
-            chrome.geometry = next;
-            *placeable = chrome.geometry.placeable();
         }
     }
 }
@@ -493,25 +414,6 @@ fn publish_keyboard_focus(
 mod tests {
     use super::*;
     use crate::scene_pointer::Region;
-
-    #[test]
-    fn a_late_restore_reply_keeps_the_pose_supplied_by_undo() {
-        let before = UVec2::new(700, 540);
-        let after = UVec2::new(900, 620);
-        let pose = Transform::from_xyz(1.0, 2.0, 3.0);
-        let restore = PendingResize {
-            size: before,
-            waiting_since: Some(default()),
-            edge: None,
-        };
-        assert_eq!(restore.pose(after, pose), pose);
-        let drag = PendingResize {
-            size: before,
-            waiting_since: Some(default()),
-            edge: Some(IVec2::X),
-        };
-        assert_ne!(drag.pose(after, pose), pose);
-    }
 
     #[test]
     fn the_bar_hangs_below_the_content_and_stays_within_its_bounds() {

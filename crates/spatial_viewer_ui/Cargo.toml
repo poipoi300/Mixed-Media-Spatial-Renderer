@@ -19,5 +19,8 @@ arboard = { version = "3", default-features = false }
 # Rasterize embedded SVG HUD icons cleanly into anti-aliased GPU textures.
 resvg = { version = "0.45.1", default-features = false }
 
+# Texts are cut between whole characters: a flag or a joined emoji is one.
+unicode-segmentation = "1.13"
+
 [dev-dependencies]
 tempfile = "3.27.0"

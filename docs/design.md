@@ -20,9 +20,10 @@ The viewer renders through Vulkan by default. wgpu's DX12 backend removes the de
 (`COMMAND_ALLOCATOR_RESET`, then a frozen window) or exhausts its descriptor heap after
 sustained billboard streaming; set `WGPU_BACKEND=dx12` only to compare.
 
-The API streams catalog snapshots beginning with the first discovered media file;
-the camera starts at that coordinate while later snapshots update the coordinate
-space in place without moving the player or previously placed billboards again.
+The API streams catalog snapshots beginning with the first discovered media file. The
+camera starts straight in front of what has arrived, with all of it in view, and backs
+off as more does. Once the user moves it, later snapshots update the coordinate space in
+place without moving the player. They never move previously placed billboards again.
 Which image is decoded next is chosen by a weighted random draw rather than by a
 queue. Every point with no texture is scored by one utility: it falls with the fourth
 power of distance from the camera (or from where the camera is heading), and a point
@@ -141,9 +142,16 @@ guard rather than a routine path.
 
 The resident set is bounded by a **VRAM byte budget**, not an image count — catalog
 images differ ~100x in size, so a count cannot bound the memory that actually runs out.
-It is the "Texture VRAM" slider in the Billboards panel (also `--texture-budget-mib`,
-default 6144). Eviction is unchanged: the worst-placed billboard goes first, and the
-last resident is never evicted. GPU transfers are byte-budgeted per frame, and
+The Billboards panel shows the limit and current use. At render cleanup the
+viewer reads wgpu allocation counters for textures, buffers and acceleration
+structures. It reports active view attachments separately along with any
+additional process usage. Linux NVIDIA builds read the selected GPU's
+per-process NVML counter to include native DLSS allocations. Vulkan heap
+usage is the fallback and may omit allocations made outside Vulkan.
+Non-picture allocations reduce the space available to the three picture
+tiers. The lowest-value pictures leave first, including the last one if
+necessary. Transfers and GPU retirement can span multiple frames. GPU
+transfers are byte-budgeted per frame, and
 coordinate labels are rasterized lazily only while their display option is enabled.
 
 ### Billboard texture tiers and sharpness
@@ -195,12 +203,20 @@ what's resident, decode time, camera motion, and available memory.
   the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
 
-The **Texture sharpness** slider sets the scene camera's mip bias from 0 to
-−1 in 0.05 steps, with −0.5 at the default 50%. Hero reads the bias through
-`StandardMaterial`. The Base and Mid shaders multiply both UV derivatives by
-`exp2(bias)` before computing the atlas edge inset and sampling. This keeps
-the color and alpha-mask passes in sync. Adjusting the slider takes effect
-on resident textures without re-encoding them or changing the tier budgets.
+Every picture is sampled with a mip bias of −0.5, at any spatial render scale:
+at zero, trilinear filtering leaves it about a fifth softer than a clean
+downscale to its size on screen. Whole-view DLSS uses log₂(render/output) for
+the resolution it reconstructs, with a second log₂ term adding up to one more
+mip of detail at 2×. Hero reads that bias through `StandardMaterial`. Base and
+Mid scale both UV derivatives by `exp2(bias)` before edge inset and sampling in
+both color and alpha-mask passes. All three tiers use trilinear filtering with
+16× anisotropy.
+
+Pictures in the interface, such as Discover's tiles, get the same bias
+(`ui_picture_bias.rs`). Bevy's interface shader has no place for one, so its one
+sampling call is replaced as it loads. After a Bevy update that changes the call,
+a test fails and says what to adapt; the viewer itself keeps Bevy's shader and
+logs a warning.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 
@@ -209,7 +225,7 @@ Tier-0 tiles are cached by default in a single bounded binary pack file
 (`base_tiles_v1.pack` in the user's cache directory) storing zstd-compressed BC1 tiles
 (~9–10 KiB per photographic tile, CRC32-verified with crash-safe appends, advisory lock so
 secondary instances open read-only, atomic compaction, and content-stamp invalidation on
-file size, mtime, and `media_rev`). The default cap is **128 MiB** (adjustable in the
+file size, mtime, and `media_rev`). The default cap is **512 MiB** (adjustable in the
 Billboards panel from `16..1024 MiB` or via `--tile-cache-mib`), evicting previous-session entries LRU to a
 90% low-water mark and demoting gracefully to RAM-only mode if the active session's
 working set fills the cap so disk writes never thrash. Users can switch to pure RAM-only
@@ -462,7 +478,7 @@ stays on the active UI family at every weight with zero fallback jumps across
 Latin, Greek, Cyrillic, arrows, and UI symbols, while any script absent from the
 active face (CJK, Arabic, Hebrew, emoji) resolves via `cosmic-text`'s platform
 fallback chain. Users can switch HUD and menu text between bundled presets and
-installed single-face system fonts live from **Settings > Display > Font**
+installed single-face system fonts live from **General > Display > Font**
 (persisted in `media_settings.json`; multi-face `.ttc` collections are omitted
 from the picker because Bevy loads a collection's trailing face, though they
 still participate in system fallback, and 3D world/gizmo labels use their own
@@ -471,13 +487,34 @@ advance table (bundled or dynamically loaded system font) and reserves wide
 (~1 em), emoji (~1.25 em), and zero-width combining advances for fallback
 characters.
 
+**General > Display > UI size** (75% to 200%, saved as `ui_size_percent` in
+`media_settings.json`) multiplies the desktop's own scale. `ui_size.rs` makes
+the product the window's scale factor, so a logical pixel of the window *is* an
+interface pixel for layout, pointer and placement alike. What is drawn in the
+scene works in rendered pixels and keeps its size; the few parts that need the
+desktop's pixels (video strips, input for live windows, the state log) take
+them from `InterfaceScale`. A size is only shown as far as the window still
+holds the 960 by 540 pixels the interface is made for, so no choice can put
+the setting itself out of reach, and a larger window shows more of it.
+
 Menus are used from the keyboard through one focus (`focus.rs` in
 `spatial_viewer_ui`). A list, page or dialog takes part by carrying a
 `FocusRegion`, whose order says when Tab gets to it. Any button, switch, text
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
-focus and returns it when it closes. A control that reads the arrows itself, such
-as Discover's picture grid, carries `OwnKeys`.
+focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
+the focus starts there, with its ring on even when the pointer opened the dialog,
+so a second Enter agrees to nothing. A control that reads
+the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
+
+Each key press has one owner, decided when the key goes down and kept until it is
+let go (`input_bindings/router.rs`): a binding being captured, an option list, the
+text being typed, the focused control, or the shortcuts of what has the keyboard
+(`Lane`: the scene, a menu, text, a plugin or a window). A key that went down in a
+menu is never the scene's, even when it is still held as the menu closes. Read
+shortcuts through `ControlInput` and typed text through `TextShortcutInput`, which
+follow that; a system that reads `ButtonInput<KeyCode>` itself would act on keys
+that belong to something else.
 
 `spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
 offline into `<id>.png`, a composite `sheet.png`, `index.html`, and

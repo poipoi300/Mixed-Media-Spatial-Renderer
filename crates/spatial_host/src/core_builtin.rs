@@ -1321,7 +1321,7 @@ pub fn grid_section(values: &ControlValues) -> serde_json::Value {
              "maximum": 10.0, "step": 0.1, "value": number(values, SPACING, 1.2).clamp(1.0, 10.0),
              "submits": true, "persist": "view"},
             {"kind": "slider", "id": COLUMNS, "label": "Columns", "minimum": 1.0,
-             "maximum": 512.0, "step": 1.0, "value": number(values, COLUMNS, 12.0).clamp(1.0, 512.0).floor(),
+             "maximum": 512.0, "step": 1.0, "scale": "log", "editable": true, "value": number(values, COLUMNS, 12.0).clamp(1.0, 512.0).floor(),
              "submits": true, "persist": "view"}
         ]
     })

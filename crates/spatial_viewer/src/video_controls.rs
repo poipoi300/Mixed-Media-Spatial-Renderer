@@ -1589,30 +1589,36 @@ mod tests {
         let Some(fixtures) = rotation_fixtures() else {
             return;
         };
-        // Rotate the same boundary sample with the picture, including
-        // orientation signalled only on the first decoded frame.
-        for (rotation, x, y) in [
-            ("0", 87, 20),
-            ("90", 20, 232),
-            ("180", 232, 159),
-            ("270", 159, 87),
-            ("sei-90", 20, 232),
-            ("sei-270", 159, 87),
-        ] {
-            let rgb = [218, 219, 255];
+        // Samples at a corner and two edges of the yellow box, as the shader
+        // draws them. They turn with the picture, including orientation
+        // signalled only on the first decoded frame.
+        let samples = [
+            ([87, 20], [218, 219, 255]),
+            ([50, 20], [239, 241, 115]),
+            ([87, 40], [226, 226, 227]),
+        ];
+        let mut wrong = Vec::new();
+        for rotation in ["0", "90", "180", "270", "sei-90", "sei-270"] {
             let path = fixtures.join(format!("video-{rotation}.mp4"));
             let (info, _, _) = crate::media_probe::probe_video_target(&path).unwrap();
             let video = info.video.unwrap();
             let poster =
                 crate::media_decode::single_video_preview(&path, 320, video.chroma).unwrap();
-            let index = poster.stride() * y + x * 4;
-            for (actual, expected) in poster.rgba[index..index + 3].iter().zip(rgb) {
-                assert!(
-                    actual.abs_diff(expected) <= 2,
-                    "{rotation}: {actual} vs {expected}"
-                );
+            for ([x, y], rgb) in samples {
+                let [x, y] = match rotation {
+                    "90" | "sei-90" => [y, 319 - x],
+                    "180" => [319 - x, 179 - y],
+                    "270" | "sei-270" => [179 - y, x],
+                    _ => [x, y],
+                };
+                let index = poster.stride() * y + x * 4;
+                let actual = &poster.rgba[index..index + 3];
+                if actual.iter().zip(rgb).any(|(a, b)| a.abs_diff(b) > 2) {
+                    wrong.push(format!("{rotation} at {x},{y}: {actual:?}, not {rgb:?}"));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("; "));
     }
 
     #[test]

@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn hanging_video_still_completes_reading_and_marks_video_unreadable() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
+            assert_single_pid_reaped, until_stand_in_ran, write_hanging_stand_in, TempDirGuard,
         };
         use crate::media_decode::VideoStillFfmpegGuard;
 
@@ -662,9 +662,7 @@ mod tests {
 
         let pid_file = directory.join("pids.txt");
         let (script, _cleanup) = write_hanging_stand_in(directory, &pid_file);
-        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
 
-        let cache = directory.join("cache.bin");
         let picture = directory.join("good.png");
         let video = directory.join("hang.mp4");
         image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 180, 90, 255]))
@@ -679,8 +677,13 @@ mod tests {
         };
         let faces = [video_face.clone(), image_face(&picture)];
 
-        let mut thumbnails = Thumbnails::with_cache_file(cache);
-        read_all(&mut thumbnails, &faces);
+        let thumbnails = until_stand_in_ran(&[&pid_file], |limit| {
+            let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
+            let cache = directory.join(format!("cache-{}.bin", limit.as_millis()));
+            let mut thumbnails = Thumbnails::with_cache_file(cache);
+            read_all(&mut thumbnails, &faces);
+            thumbnails
+        });
 
         assert!(!thumbnails.is_reading());
         assert_eq!(thumbnails.progress(), (2, 2));

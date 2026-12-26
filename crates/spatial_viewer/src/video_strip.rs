@@ -30,7 +30,7 @@ use spatial_viewer_ui::hud_style::{
     srgb, HudFonts, HudIcon, HudInteraction, HudKey, HudTheme, TextRole, NOTO_SANS_MONO,
 };
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, ContextMenu, HudVisibility, PlaybackSettings,
+    Animation, AnimationSettings, ContextMenu, HudVisibility, InterfaceScale, PlaybackSettings,
 };
 
 use crate::discovery_previews::discover_trilinear_sampler;
@@ -93,6 +93,16 @@ impl Plugin for VideoStripPlugin {
 #[derive(Component)]
 pub(crate) struct VideoStripRoot(VideoStripStatus);
 
+impl VideoStripRoot {
+    /// See [`VideoStripPart::pressable`].
+    pub(crate) fn controls<'a>(
+        &'a self,
+        layout: &'a StripLayout,
+    ) -> impl Iterator<Item = (VideoStripPart, Rect)> + 'a {
+        VideoStripPart::pressable(layout, &self.0)
+    }
+}
+
 impl VideoStripPart {
     /// The parts drawn apart, each with what is on it.
     const FACES: [Self; 3] = [Self::Panel, Self::VolumePopupPanel, Self::TimeBubble];
@@ -101,7 +111,17 @@ impl VideoStripPart {
     /// among them so a press between controls is still the strip's, never the
     /// video's behind it.
     fn at(point: Vec2, layout: &StripLayout, status: &VideoStripStatus) -> Option<Self> {
-        // Where they overlap, the first is on top.
+        Self::pressable(layout, status)
+            .find(|(_, region)| region.contains(point))
+            .map(|(part, _)| part)
+    }
+
+    /// The controls that are there and where. Where they overlap, the first
+    /// is on top.
+    fn pressable<'a>(
+        layout: &'a StripLayout,
+        status: &'a VideoStripStatus,
+    ) -> impl Iterator<Item = (Self, Rect)> + 'a {
         [
             Self::VolumePopupPanel,
             Self::TimelineKnob,
@@ -112,7 +132,7 @@ impl VideoStripPart {
         ]
         .into_iter()
         .filter(|part| part.shown(status))
-        .find(|part| layout.region(*part, status.normalized_time).contains(point))
+        .map(|part| (part, layout.region(part, status.normalized_time)))
     }
 
     /// Parts that open the volume popup, or keep it open, while hovered.
@@ -691,6 +711,7 @@ pub(crate) fn sync_video_strips(
     scene: Res<ExplorerScene>,
     menu: Res<ContextMenu<crate::billboard_menu::BillboardMenuCommand>>,
     window_query: Query<&Window, With<PrimaryWindow>>,
+    interface_scale: Res<InterfaceScale>,
     camera_query: StripCameraQuery,
     billboards: Query<(&MediaBillboard, &Transform, &Visibility), Without<VideoStripRoot>>,
     mut roots: StripRootQuery,
@@ -703,6 +724,7 @@ pub(crate) fn sync_video_strips(
     else {
         return;
     };
+    let window_size = interface_scale.desktop_size(window);
     let near = match projection {
         Projection::Perspective(perspective) => perspective.near,
         Projection::Orthographic(orthographic) => orthographic.near,
@@ -739,7 +761,7 @@ pub(crate) fn sync_video_strips(
                     near,
                     transform,
                     half_extents,
-                    window.size(),
+                    window_size,
                     place as f32 / strips,
                 )
             } else {
@@ -764,7 +786,13 @@ pub(crate) fn sync_video_strips(
     if let Some(video) = morph.video().filter(|video| {
         !hud.hidden && !menu.is_open() && video.controls.strip_revealed(MORPH_CHANNEL)
     }) {
-        let placement = place_morph_strip(camera, camera_transform, near, window.size());
+        let placement = place_morph_strip(
+            camera,
+            camera_transform,
+            near,
+            window_size,
+            interface_scale.ui(),
+        );
         let status = video.controls.strip_status(
             MORPH_CHANNEL,
             None,
@@ -903,11 +931,25 @@ impl StripSpawner<'_, '_> {
     }
 }
 
+/// The strip of a video that has not begun, and where its timeline is.
+#[cfg(test)]
+pub(crate) fn strip_for_test(id: usize) -> (impl Bundle, SliderSpan) {
+    let layout = tests::layout();
+    let status = VideoStripStatus {
+        volume_popup_open: false,
+        ..tests::status(0.0, 1.0)
+    };
+    let surface = pointer_surface(&layout, &status);
+    let owner = VideoControlsOwner::Billboard(id);
+    let timeline = layout.timeline();
+    ((owner, VideoStripRoot(status), layout, surface), timeline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn status(normalized_time: f32, volume: f32) -> VideoStripStatus {
+    pub(super) fn status(normalized_time: f32, volume: f32) -> VideoStripStatus {
         VideoStripStatus {
             normalized_time,
             playing: false,
@@ -921,7 +963,7 @@ mod tests {
         }
     }
 
-    fn layout() -> StripLayout {
+    pub(super) fn layout() -> StripLayout {
         StripLayout {
             width: 500.0,
             time_characters: 4,
@@ -1106,6 +1148,28 @@ mod tests {
             .with_viewport(size)
             .spawn(app.world_mut());
         (app, camera)
+    }
+
+    #[test]
+    fn a_strip_keeps_its_size_at_every_ui_size() {
+        let strip_at = |percent: f32| {
+            let (mut app, _) = strip_app();
+            let scale = InterfaceScale::new(1.0, spatial_viewer_ui::UiSize::new(percent));
+            app.insert_resource(scale);
+            let world = app.world_mut();
+            let mut windows = world.query::<&mut Window>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.resolution.set_scale_factor(scale.ui());
+            select_square_videos(&mut app, &[(1, Vec3::ZERO)]);
+            app.update();
+            let world = app.world_mut();
+            let mut strips = world.query_filtered::<&Transform, With<VideoStripRoot>>();
+            *strips.single(world).unwrap()
+        };
+        let usual = strip_at(100.0);
+        for percent in [75.0, 150.0, 200.0] {
+            assert_eq!(strip_at(percent), usual, "{percent}");
+        }
     }
 
     fn select_square_videos(app: &mut App, videos: &[(usize, Vec3)]) {
@@ -1443,7 +1507,7 @@ mod tests {
         let world = app.world_mut();
         world
             .resource_mut::<ScenePointer>()
-            .hold_for_test(PointerTarget::Picture(3), false);
+            .hold_for_test(PointerTarget::Picture(3), false, None);
         world
             .resource_mut::<VideoControlsState>()
             .begin_scrub(3, ScrubGrab::Knob(0.0));

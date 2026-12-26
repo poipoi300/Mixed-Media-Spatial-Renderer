@@ -19,13 +19,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::scenery::ScenerySettings;
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DiscoverUiMode,
     DownloadDestination, DownloadSettings, ExperimentalSettings, FontSettings, GraphicsSettings,
-    PlaybackSettings, SplatQualityMode, ViewSettings, DEFAULT_TILE_CACHE_ENABLED,
+    PlaybackSettings, SplatQualityMode, UiSize, ViewSettings, DEFAULT_TILE_CACHE_ENABLED,
     DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
 };
 
@@ -219,10 +220,16 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
-    billboard_texture_sharpness: f32,
+    /// Whether the billboards pill's counters are unfolded.
+    billboard_counters_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    texture_budget_mib: Option<u32>,
     /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
     tile_cache_enabled: bool,
-    /// Maximum size of the Tier-0 tile disk cache in MiB.
+    /// Earlier versions wrote 128 even when the user never touched the slider.
+    #[serde(rename = "tile_cache_budget_mib", skip_serializing)]
+    legacy_tile_cache_mib: Option<u32>,
+    #[serde(rename = "tile_cache_limit_mib")]
     tile_cache_budget_mib: u32,
     /// Last selected Gaussian splat quality preset (`performance`, `quality`, or `ultra`).
     splat_quality: String,
@@ -231,7 +238,16 @@ struct SettingsFile {
     /// User-selected UI font family (`None` uses the theme default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_font: Option<String>,
+    /// The interface's size in percent, on top of the desktop's scale.
+    #[serde(deserialize_with = "any_percent")]
+    ui_size_percent: u16,
     videos: BTreeMap<String, VideoFileSettings>,
+}
+
+/// Takes any number, which [`UiSize::new`] brings to a size there is. One typed
+/// into the file by hand must not cost the user every other setting.
+fn any_percent<'de, D: serde::Deserializer<'de>>(file: D) -> Result<u16, D::Error> {
+    Ok(f64::deserialize(file)?.round() as u16)
 }
 
 /// [`DiscoverUiMode`] as the file holds it.
@@ -299,12 +315,15 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
-            billboard_texture_sharpness: BillboardControls::DEFAULT_TEXTURE_SHARPNESS,
+            billboard_counters_open: false,
+            texture_budget_mib: None,
+            legacy_tile_cache_mib: None,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             splat_quality: SplatQualityMode::default().label().to_owned(),
             download_destination: SavedDownloadDestination::default(),
             ui_font: None,
+            ui_size_percent: UiSize::default().percent(),
             videos: BTreeMap::new(),
         }
     }
@@ -362,6 +381,7 @@ struct AppSettings {
     animations: SavedAnimations,
     download_destination: SavedDownloadDestination,
     ui_font: Option<String>,
+    ui_size_percent: u16,
 }
 
 impl AppSettings {
@@ -372,6 +392,7 @@ impl AppSettings {
         view: &ViewSettings,
         downloads: &DownloadSettings,
         font: &FontSettings,
+        ui_size: UiSize,
     ) -> Self {
         Self {
             remember_playback_position: playback.remember_position,
@@ -382,6 +403,7 @@ impl AppSettings {
             animations: SavedAnimations::of(animations),
             download_destination: SavedDownloadDestination::of(&downloads.destination),
             ui_font: font.family.clone(),
+            ui_size_percent: ui_size.percent(),
         }
     }
 }
@@ -395,6 +417,7 @@ pub struct LoadedSettings {
     pub view: ViewSettings,
     pub downloads: DownloadSettings,
     pub font: FontSettings,
+    pub ui_size: UiSize,
 }
 
 #[derive(Resource)]
@@ -408,7 +431,9 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
-    texture_sharpness: f32,
+    counters_open: bool,
+    texture_budget_mib: Option<u32>,
+    launch_texture_budget_mib: Option<u32>,
     /// Remembered Tier-0 single-file BC1+zstd tile disk cache toggle.
     tile_cache_enabled: bool,
     /// Remembered Tier-0 single-file tile disk cache cap in MiB.
@@ -459,6 +484,7 @@ impl MediaSettings {
                 dialog_error: None,
             },
             font: FontSettings::from_option_value(saved.ui_font.as_deref().unwrap_or("")),
+            ui_size: UiSize::new(f32::from(saved.ui_size_percent)),
             media: Self::from_file(saved, file),
         }
     }
@@ -475,10 +501,14 @@ impl MediaSettings {
             scenery: saved.scenery.scene,
             graphics: saved.graphics.unwrap_or(saved.scenery.legacy_graphics),
             grow_on_hover: saved.billboard_grow_on_hover,
-            texture_sharpness: saved.billboard_texture_sharpness.clamp(0.0, 1.0),
+            counters_open: saved.billboard_counters_open,
+            texture_budget_mib: saved.texture_budget_mib,
+            launch_texture_budget_mib: None,
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
-                .tile_cache_budget_mib
+                .legacy_tile_cache_mib
+                .filter(|&limit| limit != 128)
+                .unwrap_or(saved.tile_cache_budget_mib)
                 .clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB),
             tile_cache_enabled_override: None,
             tile_cache_budget_mib_override: None,
@@ -522,8 +552,27 @@ impl MediaSettings {
         self.grow_on_hover
     }
 
-    pub fn texture_sharpness(&self) -> f32 {
-        self.texture_sharpness
+    /// Whether the billboards pill's counters were unfolded.
+    pub fn counters_open(&self) -> bool {
+        self.counters_open
+    }
+
+    /// Only an edit to the live slider is persisted. Otherwise a CLI
+    /// override lasts one run and an automatic limit follows free VRAM.
+    pub fn launch_texture_budget(
+        &mut self,
+        cli: Option<u32>,
+        automatic: impl FnOnce() -> u32,
+    ) -> u32 {
+        let value = cli
+            .or(self.texture_budget_mib)
+            .unwrap_or_else(automatic)
+            .clamp(
+                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
+                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
+            );
+        self.launch_texture_budget_mib = Some(value);
+        value
     }
 
     /// Whether the Tier-0 tile disk cache was enabled when the viewer last closed.
@@ -569,10 +618,16 @@ impl MediaSettings {
             self.grow_on_hover = billboard_controls.grow_on_hover;
             self.mark_changed();
         }
-        let sharpness = billboard_controls.texture_sharpness();
-        if sharpness != self.texture_sharpness {
-            self.texture_sharpness = sharpness;
+        if billboard_controls.counters_open != self.counters_open {
+            self.counters_open = billboard_controls.counters_open;
             self.mark_changed();
+        }
+        if let Some(launch) = self.launch_texture_budget_mib {
+            if billboard_controls.texture_budget_mib != launch {
+                self.texture_budget_mib = Some(billboard_controls.texture_budget_mib);
+                self.launch_texture_budget_mib = self.texture_budget_mib;
+                self.mark_changed();
+            }
         }
         match self.tile_cache_enabled_override {
             Some(overridden) if billboard_controls.tile_cache_enabled == overridden => {}
@@ -679,12 +734,15 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
-            billboard_texture_sharpness: self.texture_sharpness,
+            billboard_counters_open: self.counters_open,
+            texture_budget_mib: self.texture_budget_mib,
+            legacy_tile_cache_mib: None,
             tile_cache_enabled: self.tile_cache_enabled,
             tile_cache_budget_mib: self.tile_cache_budget_mib,
             splat_quality: self.splat_quality.label().to_owned(),
             download_destination: app.download_destination,
             ui_font: app.ui_font,
+            ui_size_percent: app.ui_size_percent,
             videos: self
                 .videos
                 .iter()
@@ -835,17 +893,52 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
     fs::rename(&staging, file)
 }
 
+/// The app-wide settings the pause menu edits, where the UI keeps them.
+#[derive(SystemParam)]
+pub struct PauseMenuSettings<'w> {
+    playback: Res<'w, PlaybackSettings>,
+    audio: Res<'w, AudioSettings>,
+    animations: Res<'w, AnimationSettings>,
+    view: Res<'w, ViewSettings>,
+    downloads: Res<'w, DownloadSettings>,
+    font: Res<'w, FontSettings>,
+    ui_size: Res<'w, UiSize>,
+}
+
+impl PauseMenuSettings<'_> {
+    fn read(&self) -> AppSettings {
+        AppSettings::of(
+            &self.playback,
+            &self.audio,
+            &self.animations,
+            &self.view,
+            &self.downloads,
+            &self.font,
+            *self.ui_size,
+        )
+    }
+
+    /// Whether any changed since it was loaded.
+    fn are_edited(&self) -> bool {
+        fn edited<T: Resource>(setting: &Res<T>) -> bool {
+            setting.is_changed() && !setting.is_added()
+        }
+        edited(&self.playback)
+            || edited(&self.audio)
+            || edited(&self.animations)
+            || edited(&self.view)
+            || edited(&self.downloads)
+            || edited(&self.font)
+            || edited(&self.ui_size)
+    }
+}
+
 /// Saves the settings shortly after they change, including the app-wide
 /// ones the pause menu edits.
 pub fn save_media_settings(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,
-    playback_settings: Res<PlaybackSettings>,
-    audio_settings: Res<AudioSettings>,
-    animation_settings: Res<AnimationSettings>,
-    view_settings: Res<ViewSettings>,
-    download_settings: Res<DownloadSettings>,
-    font_settings: Res<FontSettings>,
+    settings: PauseMenuSettings,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -853,29 +946,10 @@ pub fn save_media_settings(
     media_settings.follow_render_settings(&scenery, &graphics);
     media_settings.follow_billboard_controls(&billboard_controls);
     media_settings.follow_splat_quality(experimental_settings.as_deref());
-    let edited = |changed: bool, added: bool| changed && !added;
-    if edited(playback_settings.is_changed(), playback_settings.is_added())
-        || edited(audio_settings.is_changed(), audio_settings.is_added())
-        || edited(
-            animation_settings.is_changed(),
-            animation_settings.is_added(),
-        )
-        || edited(view_settings.is_changed(), view_settings.is_added())
-        || edited(download_settings.is_changed(), download_settings.is_added())
-        || edited(font_settings.is_changed(), font_settings.is_added())
-    {
+    if settings.are_edited() {
         media_settings.mark_changed();
     }
-    media_settings.save_when_due(|| {
-        AppSettings::of(
-            &playback_settings,
-            &audio_settings,
-            &animation_settings,
-            &view_settings,
-            &download_settings,
-            &font_settings,
-        )
-    });
+    media_settings.save_when_due(|| settings.read());
 }
 
 /// Writes whatever is unsaved before the app closes. Runs after whatever
@@ -884,12 +958,7 @@ pub fn save_media_settings_on_exit(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,
     mut exit: MessageReader<AppExit>,
-    playback_settings: Res<PlaybackSettings>,
-    audio_settings: Res<AudioSettings>,
-    animation_settings: Res<AnimationSettings>,
-    view_settings: Res<ViewSettings>,
-    download_settings: Res<DownloadSettings>,
-    font_settings: Res<FontSettings>,
+    settings: PauseMenuSettings,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -898,17 +967,7 @@ pub fn save_media_settings_on_exit(
         media_settings.follow_render_settings(&scenery, &graphics);
         media_settings.follow_billboard_controls(&billboard_controls);
         media_settings.follow_splat_quality(experimental_settings.as_deref());
-        media_settings.save(
-            AppSettings::of(
-                &playback_settings,
-                &audio_settings,
-                &animation_settings,
-                &view_settings,
-                &download_settings,
-                &font_settings,
-            ),
-            true,
-        );
+        media_settings.save(settings.read(), true);
     }
 }
 
@@ -985,6 +1044,7 @@ mod tests {
                 &ViewSettings::default(),
                 &DownloadSettings::default(),
                 &FontSettings::from_option_value("Geist"),
+                UiSize::new(150.0),
             );
             serde_json::to_value(settings.snapshot(app)).unwrap()
         };
@@ -1030,10 +1090,11 @@ mod tests {
             animations: SavedAnimations::of(&animations),
             download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
             ui_font: None,
+            ui_size_percent: 100,
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
-        billboards.texture_sharpness = 0.75;
+        billboards.counters_open = true;
         billboards.tile_cache_enabled = false;
         billboards.tile_cache_budget_mib = 256;
         settings.follow_billboard_controls(&billboards);
@@ -1041,14 +1102,13 @@ mod tests {
         let encoded = serde_json::to_string(&settings.snapshot(app)).expect("encodes");
         let decoded: SettingsFile = serde_json::from_str(&encoded).expect("decodes");
         assert!(!decoded.billboard_grow_on_hover);
-        assert_eq!(decoded.billboard_texture_sharpness, 0.75);
         assert!(!decoded.tile_cache_enabled);
         assert_eq!(decoded.tile_cache_budget_mib, 256);
         assert_eq!(decoded.splat_quality, "ultra");
         let reloaded_check = MediaSettings::from_file(decoded.clone(), None);
         assert_eq!(reloaded_check.scenery(), settings.scenery());
         assert!(!reloaded_check.grow_on_hover());
-        assert_eq!(reloaded_check.texture_sharpness(), 0.75);
+        assert!(reloaded_check.counters_open());
         assert!(!reloaded_check.tile_cache_enabled());
         assert_eq!(reloaded_check.tile_cache_budget_mib(), 256);
         assert_eq!(reloaded_check.splat_quality(), SplatQualityMode::Ultra);
@@ -1071,30 +1131,25 @@ mod tests {
         assert_eq!(old.discover_ui_mode, SavedDiscoverUiMode::InWorld);
         assert_eq!(old.discover_ui_mode.mode(), DiscoverUiMode::InWorld);
         assert!(old.billboard_grow_on_hover);
+        assert!(!old.billboard_counters_open);
         assert_eq!(old.tile_cache_enabled, DEFAULT_TILE_CACHE_ENABLED);
         assert_eq!(old.tile_cache_budget_mib, DEFAULT_TILE_CACHE_MIB);
         assert_eq!(old.splat_quality, "quality");
         assert_eq!(old.animations.settings(), AnimationSettings::default());
         let old = MediaSettings::from_file(old, None);
-        assert_eq!(
-            old.texture_sharpness(),
-            BillboardControls::DEFAULT_TEXTURE_SHARPNESS
-        );
         assert_eq!(old.splat_quality(), SplatQualityMode::Quality);
         assert_eq!(old.video("a.mp4").volume, 0.5);
         assert!(old.video("a.mp4").looping);
     }
 
     #[test]
-    fn changing_only_texture_sharpness_schedules_a_save_and_keeps_zero() {
-        let mut settings = MediaSettings::in_memory();
-        let mut controls = BillboardControls::new(512, 0);
-        settings.follow_billboard_controls(&controls);
-        assert!(settings.unsaved_since.is_none());
-        controls.texture_sharpness = 0.0;
-        settings.follow_billboard_controls(&controls);
-        assert!(settings.unsaved_since.is_some());
-        assert_eq!(settings.texture_sharpness(), 0.0);
+    fn legacy_sharpness_is_ignored_and_never_written_back() {
+        let old: SettingsFile =
+            serde_json::from_str(r#"{"billboard_texture_sharpness":0.0,"master_volume":0.3}"#)
+                .unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("billboard_texture_sharpness").is_none());
+        assert_eq!(saved["master_volume"].as_f64().unwrap() as f32, 0.3);
     }
 
     #[test]
@@ -1112,6 +1167,7 @@ mod tests {
             &ViewSettings::default(),
             &DownloadSettings::default(),
             &FontSettings::from_option_value("Geist"),
+            UiSize::new(150.0),
         );
         settings.save(app, true);
         assert!(settings.unsaved_since.is_none());
@@ -1119,6 +1175,7 @@ mod tests {
         let saved: SettingsFile =
             serde_json::from_str(&fs::read_to_string(&file).expect("written")).expect("decodes");
         assert_eq!(saved.ui_font.as_deref(), Some("Geist"));
+        assert_eq!(saved.ui_size_percent, 150);
         let reloaded = MediaSettings::from_file(saved, None);
         assert!(!reloaded.video(&path).looping);
         let _ = fs::remove_dir_all(&directory);
@@ -1130,6 +1187,24 @@ mod tests {
         assert_eq!(saved.ui_font, None);
         let encoded = serde_json::to_string(&saved).expect("encodes");
         assert!(!encoded.contains("ui_font"));
+        assert_eq!(saved.ui_size_percent, 100);
+    }
+
+    #[test]
+    fn any_number_in_the_file_is_a_ui_size() {
+        for (written, percent) in [
+            ("150", 150),
+            ("112.5", 115),
+            ("999999", 200),
+            ("0", 75),
+            ("-40", 75),
+        ] {
+            let file = format!(r#"{{"master_volume": 0.25, "ui_size_percent": {written}}}"#);
+            let saved: SettingsFile = serde_json::from_str(&file).expect(written);
+            assert_eq!(saved.master_volume, 0.25);
+            let size = UiSize::new(f32::from(saved.ui_size_percent));
+            assert_eq!(size.percent(), percent, "{written}");
+        }
     }
 
     #[test]
@@ -1167,6 +1242,7 @@ mod tests {
             &ViewSettings::default(),
             &DownloadSettings::default(),
             &FontSettings::default(),
+            UiSize::default(),
         );
         settings.save(app.clone(), true);
         assert!(settings.unsaved_since.is_none());
@@ -1174,6 +1250,32 @@ mod tests {
         settings.save(app, true);
         assert!(settings.writer.take_failure());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn only_slider_edits_pin_the_automatic_texture_budget() {
+        let mut settings = MediaSettings::in_memory();
+        let mut controls = BillboardControls::new(settings.launch_texture_budget(None, || 4096), 0);
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.texture_budget_mib, None);
+        controls.texture_budget_mib = 6144;
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.launch_texture_budget(None, || 8192), 6144);
+        controls.texture_budget_mib = settings.launch_texture_budget(Some(2048), || 8192);
+        settings.follow_billboard_controls(&controls);
+        assert_eq!(settings.texture_budget_mib, Some(6144));
+    }
+
+    #[test]
+    fn only_the_legacy_disk_cache_default_is_upgraded() {
+        for (json, expected) in [
+            (r#"{"tile_cache_budget_mib":128}"#, 512),
+            (r#"{"tile_cache_budget_mib":256}"#, 256),
+            (r#"{"tile_cache_limit_mib":128}"#, 128),
+        ] {
+            let settings = MediaSettings::from_file(serde_json::from_str(json).unwrap(), None);
+            assert_eq!(settings.tile_cache_budget_mib(), expected);
+        }
     }
 
     #[test]

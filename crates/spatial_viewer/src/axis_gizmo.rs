@@ -27,7 +27,11 @@ const GIZMO_RENDER_LAYER: usize = 1;
 // with the HUD inset.
 const GIZMO_CAMERA_DISTANCE: f32 = 5.8;
 const GIZMO_CAMERA_FOV_DEGREES: f32 = 44.0;
-const GIZMO_TEXTURE_SIZE: u32 = 512;
+/// Texels of the gizmo's texture per screen pixel, each way: drawn at twice
+/// the size it is shown at, so its edges and captions come out smooth.
+const GIZMO_SUPERSAMPLING: f32 = 2.0;
+/// The texture's side until the window's size is known.
+const GIZMO_INITIAL_TEXTURE_SIZE: u32 = 512;
 const GIZMO_CANVAS_Z: f32 = 10.0;
 /// Half-extent of the invisible cube that the clickable face/edge/corner
 /// hit regions are laid out on. The rendered core is a sphere (see
@@ -56,17 +60,28 @@ const GIZMO_AXIS_CAP_HALF_EXTENT: f32 = 0.18;
 const GIZMO_ROD_RADIUS: f32 = 0.045;
 const GIZMO_LABEL_DISTANCE: f32 = 1.56;
 const GIZMO_LABEL_WORLD_HEIGHT: f32 = 0.58;
+/// The least height of an unhovered label on screen, in window pixels: a
+/// small window has a small gizmo, whose captions must still read.
+const GIZMO_LABEL_MIN_PIXELS: f32 = 27.0;
 /// Scale applied to a label's world size while the cursor hovers it. A
 /// hovered label's font size always matches this scale exactly — long text
 /// wraps onto more lines (see `wrap_text_to_pixel_width`) rather than
 /// shrinking the font or being truncated to fit.
 const GIZMO_LABEL_HOVER_SCALE: f32 = 2.2;
-// Label textures render at double the previous pixel size (same world size)
-// so the text stays crisp on the up-scaled gizmo canvas.
+// Proportions of a label's two lines; `GizmoLabelScale` sizes them.
 const GIZMO_AXIS_LABEL_FONT_SIZE: f32 = 72.0;
 const GIZMO_DIMENSION_LABEL_FONT_SIZE: f32 = 52.0;
 const GIZMO_LABEL_PADDING: u32 = 16;
-const GIZMO_LABEL_DEPTH_OFFSET: f32 = 0.018;
+/// Extra resolution of a label's texture, for the labels nearest the camera.
+const GIZMO_LABEL_OVERSAMPLING: f32 = 1.15;
+/// How far a label is drawn in front of its anchor. The cap beside it is
+/// see-through and may lie between it and the camera: this clears the cap's
+/// nearest corner.
+const GIZMO_LABEL_LIFT: f32 =
+    GIZMO_LABEL_DISTANCE - GIZMO_AXIS_CAP_DISTANCE + GIZMO_AXIS_CAP_HALF_EXTENT * 1.75;
+/// Makes up for the camera's tone mapping, which darkens the letters by about
+/// a third and leaves their black contour as it is.
+const GIZMO_LABEL_GAIN: f32 = 2.2;
 const GIZMO_FACE_PLATE_ALPHA: f32 = 0.88;
 const GIZMO_NEGATIVE_FACE_PLATE_ALPHA: f32 = 0.50;
 
@@ -111,10 +126,9 @@ pub(crate) struct AxisGizmoFacePlate {
 pub(crate) struct AxisGizmoLabel {
     face: AxisGizmoFace,
     anchor: Vec3,
-    camera_depth_offset: f32,
-    /// Dimension text the current `variants` were rendered for; `None`
-    /// until `refresh_axis_gizmo_labels` has rendered this label.
-    rendered_dimension_label: Option<String>,
+    /// Dimension text and size the current `variants` were rendered for;
+    /// `None` until `refresh_axis_gizmo_labels` has rendered this label.
+    rendered: Option<(String, GizmoLabelScale)>,
     variants: Option<AxisGizmoLabelVariants>,
     hovered: bool,
 }
@@ -161,11 +175,38 @@ struct AxisGizmoCanvasLayout {
     size: f32,
 }
 
+/// How big labels are for a gizmo of a given size on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GizmoLabelScale {
+    /// Height of an unhovered label's two lines in the gizmo's world.
+    world_height: f32,
+    /// Label texels per unit of the gizmo's world, at its center.
+    texels_per_unit: f32,
+}
+
+impl GizmoLabelScale {
+    /// For a canvas `size` window pixels wide, drawn `texture_size` texels
+    /// wide.
+    fn new(size: f32, texture_size: u32) -> Self {
+        let half_fov = (GIZMO_CAMERA_FOV_DEGREES * 0.5).to_radians();
+        let shown = 2.0 * GIZMO_CAMERA_DISTANCE * half_fov.tan();
+        Self {
+            world_height: GIZMO_LABEL_WORLD_HEIGHT.max(GIZMO_LABEL_MIN_PIXELS / size * shown),
+            texels_per_unit: texture_size as f32 / shown * GIZMO_LABEL_OVERSAMPLING,
+        }
+    }
+}
+
+/// The side of the texture a canvas `size` window pixels wide is drawn at.
+fn gizmo_texture_size(size: f32, scale_factor: f32) -> u32 {
+    (size * scale_factor * GIZMO_SUPERSAMPLING).round().max(1.0) as u32
+}
+
 fn create_axis_gizmo_render_target_image() -> Image {
     let mut image = Image::new_fill(
         Extent3d {
-            width: GIZMO_TEXTURE_SIZE,
-            height: GIZMO_TEXTURE_SIZE,
+            width: GIZMO_INITIAL_TEXTURE_SIZE,
+            height: GIZMO_INITIAL_TEXTURE_SIZE,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
@@ -312,8 +353,7 @@ pub fn spawn_axis_gizmo_3d(
             AxisGizmoLabel {
                 face,
                 anchor,
-                camera_depth_offset: GIZMO_LABEL_DEPTH_OFFSET,
-                rendered_dimension_label: None,
+                rendered: None,
                 variants: None,
                 hovered: false,
             },
@@ -383,6 +423,7 @@ impl AxisGizmoLabels {
 pub fn refresh_axis_gizmo_labels(
     labels_text: Res<AxisGizmoLabels>,
     font: Res<BillboardLabelFont>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -392,8 +433,17 @@ pub fn refresh_axis_gizmo_labels(
     let Some(font) = font.0.as_ref() else {
         return;
     };
+    let Some(scale) = windows.single().ok().and_then(|window| {
+        let layout = axis_gizmo_canvas_layout(window.resolution.size())?;
+        let texture_size = gizmo_texture_size(layout.size, window.scale_factor());
+        Some(GizmoLabelScale::new(layout.size, texture_size))
+    }) else {
+        return;
+    };
     let Some((entity, mut label)) = labels.iter_mut().find(|(_, label)| {
-        label.rendered_dimension_label.as_deref() != Some(labels_text.face_text(label.face))
+        label.rendered.as_ref().is_none_or(|(text, rendered)| {
+            text != labels_text.face_text(label.face) || *rendered != scale
+        })
     }) else {
         return;
     };
@@ -405,6 +455,7 @@ pub fn refresh_axis_gizmo_labels(
         font,
         label.face,
         &full_dimension_label,
+        scale,
     );
     if let Some(previous) = label.variants.take() {
         previous.remove(&mut meshes, &mut materials, &mut images);
@@ -420,7 +471,7 @@ pub fn refresh_axis_gizmo_labels(
         Visibility::Inherited,
     ));
     label.variants = Some(variants);
-    label.rendered_dimension_label = Some(full_dimension_label);
+    label.rendered = Some((full_dimension_label, scale));
 }
 
 /// Both display states of one gizmo label rendered for `dimension_label`.
@@ -475,13 +526,20 @@ fn build_gizmo_label_variants(
     font: &LabelFont,
     face: AxisGizmoFace,
     full_dimension_label: &str,
+    size: GizmoLabelScale,
 ) -> AxisGizmoLabelVariants {
     // Same anchor distance for every face and for both label variants, so
     // the safe extent (and thus the frustum-clipping guarantee) is identical
     // whether or not the label is currently hovered.
     let axis_label_max_width = gizmo_label_safe_half_extent(GIZMO_LABEL_DISTANCE) * 2.0;
     let dimension_label = truncate_label(full_dimension_label, 16);
-    let mut variant = |dimension_label: &str, scale: f32| {
+    let mut variant = |dimension_label: &str, world_height: f32| {
+        let design = gizmo_label_lines(face, dimension_label, 1.0);
+        let design_height: f32 = design
+            .iter()
+            .map(|line| label_line_height(font, line))
+            .sum();
+        let scale = world_height * size.texels_per_unit / design_height;
         let lines = gizmo_label_lines(face, dimension_label, scale);
         build_gizmo_label_variant(
             meshes,
@@ -489,12 +547,15 @@ fn build_gizmo_label_variants(
             images,
             font,
             &lines,
-            GIZMO_LABEL_WORLD_HEIGHT * scale,
+            world_height,
             axis_label_max_width,
         )
     };
-    let normal = variant(&dimension_label, 1.0);
-    let hovered = variant(full_dimension_label, GIZMO_LABEL_HOVER_SCALE);
+    let normal = variant(&dimension_label, size.world_height);
+    let hovered = variant(
+        full_dimension_label,
+        GIZMO_LABEL_WORLD_HEIGHT * GIZMO_LABEL_HOVER_SCALE,
+    );
     AxisGizmoLabelVariants { normal, hovered }
 }
 /// Sizes the gizmo's viewport to the window, or turns it off when the
@@ -503,6 +564,7 @@ pub fn update_axis_gizmo_viewport(
     hud: Res<HudVisibility>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cameras: Query<&mut Camera, With<AxisGizmoCamera>>,
+    mut images: ResMut<Assets<Image>>,
     mut canvases: Query<(&mut Sprite, &mut Transform, &mut Visibility), With<AxisGizmoCanvas>>,
 ) {
     let layout = windows
@@ -527,13 +589,24 @@ pub fn update_axis_gizmo_viewport(
             camera.is_active = true;
         }
     }
-    let window_size = windows
+    let (window_size, scale_factor) = windows
         .single()
-        .map(|window| window.resolution.size())
-        .unwrap_or(Vec2::ZERO);
+        .map(|window| (window.resolution.size(), window.scale_factor()))
+        .unwrap_or((Vec2::ZERO, 1.0));
+    let texture_size = UVec2::splat(gizmo_texture_size(layout.size, scale_factor));
     let target_size = Some(Vec2::splat(layout.size));
     let target_translation = axis_gizmo_canvas_translation(window_size, layout);
     for (mut sprite, mut transform, mut visibility) in &mut canvases {
+        let stale = images
+            .get(&sprite.image)
+            .is_some_and(|image| image.size() != texture_size);
+        if let Some(image) = stale.then(|| images.get_mut(&sprite.image)).flatten() {
+            image.resize(Extent3d {
+                width: texture_size.x,
+                height: texture_size.y,
+                depth_or_array_layers: 1,
+            });
+        }
         if sprite.custom_size != target_size {
             sprite.custom_size = target_size;
         }
@@ -572,15 +645,20 @@ pub fn sync_axis_gizmo_labels(
     let Ok(camera_transform) = camera.single() else {
         return;
     };
-    let camera_backward = camera_transform.rotation.mul_vec3(Vec3::Z);
     for (label, mut label_transform) in &mut labels {
-        let target_translation = label.anchor + camera_backward * label.camera_depth_offset;
-        if label_transform.translation != target_translation {
-            label_transform.translation = target_translation;
-        }
-        if label_transform.rotation != camera_transform.rotation {
-            label_transform.rotation = camera_transform.rotation;
-        }
+        label_transform.set_if_neq(gizmo_label_pose(label.anchor, camera_transform));
+    }
+}
+
+/// Faces the camera, `GIZMO_LABEL_LIFT` nearer to it than `anchor`, and as
+/// much smaller, so that it looks as if it were at the anchor.
+fn gizmo_label_pose(anchor: Vec3, camera: &Transform) -> Transform {
+    let to_camera = camera.translation - anchor;
+    let lift = GIZMO_LABEL_LIFT / to_camera.length();
+    Transform {
+        translation: anchor + to_camera * lift,
+        rotation: camera.rotation,
+        scale: Vec3::splat(1.0 - lift),
     }
 }
 
@@ -690,10 +768,12 @@ pub(crate) fn offer_axis_gizmo(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<&Camera, With<AxisGizmoCamera>>,
 ) {
+    let is_shown = camera.iter().any(|camera| camera.is_active);
+    offers.keep_held(|held| is_shown && *held == PointerTarget::AxisGizmo);
     let (Some(cursor), Ok(window)) = (offers.cursor(), windows.single()) else {
         return;
     };
-    if !camera.iter().any(|camera| camera.is_active) || cursor_in_canvas(window, cursor).is_none() {
+    if !is_shown || cursor_in_canvas(window, cursor).is_none() {
         return;
     }
     offers.offer(
@@ -722,7 +802,10 @@ fn gizmo_cursor_ray(
     let (camera, camera_transform) = camera.single().ok()?;
     let local_cursor = cursor_in_canvas(window, pointer.cursor()?)?;
     camera
-        .viewport_to_world(camera_transform, local_cursor)
+        .viewport_to_world(
+            camera_transform,
+            local_cursor * camera.logical_viewport_size()?,
+        )
         .ok()
 }
 
@@ -815,10 +898,17 @@ fn build_gizmo_label_variant(
     world_height: f32,
     max_world_width: f32,
 ) -> AxisGizmoLabelVariant {
-    let rendered = render_label_text(font, lines, world_height, max_world_width);
+    let rendered = render_label_text_with_shadow(
+        font,
+        lines,
+        world_height,
+        max_world_width,
+        LabelShadow::Contour,
+    );
     let texture = images.add(rendered.image);
     let mesh = meshes.add(Rectangle::new(rendered.world_size.x, rendered.world_size.y));
     let material = materials.add(StandardMaterial {
+        base_color: (LinearRgba::WHITE * GIZMO_LABEL_GAIN).into(),
         base_color_texture: Some(texture.clone()),
         // Texture is premultiplied (see `render_label_text`/`blend_label_pixel`).
         alpha_mode: AlphaMode::Premultiplied,
@@ -847,6 +937,19 @@ pub(crate) enum LabelShadow {
     /// A dark outline all around plus the drop shadow, for text that may
     /// sit over a bright picture.
     Halo,
+    /// A solid edge that hugs the text and closes the gaps between letters,
+    /// for small text drawn at the size it is shown at over any picture.
+    Contour,
+}
+
+impl LabelShadow {
+    /// Empty texels kept around the text, enough for the shadow.
+    const fn padding(self) -> u32 {
+        match self {
+            Self::Drop | Self::Halo => GIZMO_LABEL_PADDING,
+            Self::Contour => 9,
+        }
+    }
 }
 
 /// Dark copies drawn under the text for each shadow: pixel offsets and
@@ -865,10 +968,43 @@ fn shadow_passes(shadow: LabelShadow) -> &'static [(f32, f32, u8)] {
         (-1.8, 1.8, 170),
         (1.8, 1.8, 170),
     ];
+    // A faint ring, then two solid ones.
+    const CONTOUR: [(f32, f32, u8); 32] = {
+        const RING: [(f32, f32); 8] = [
+            (1.0, 0.0),
+            (0.924, 0.383),
+            (0.707, 0.707),
+            (0.383, 0.924),
+            (0.0, 1.0),
+            (-0.383, 0.924),
+            (-0.707, 0.707),
+            (-0.924, 0.383),
+        ];
+        let mut passes = [(0.0, 0.0, 0); 32];
+        let mut index = 0;
+        while index < 16 {
+            let (x, y) = RING[index / 2];
+            let side = if index % 2 == 0 { 1.0 } else { -1.0 };
+            passes[index] = (x * side * 7.0, y * side * 7.0, 90);
+            let radius = side * if index / 2 % 2 == 0 { 5.0 } else { 2.5 };
+            passes[index + 16] = (x * radius, y * radius, 255);
+            index += 1;
+        }
+        passes
+    };
     match shadow {
         LabelShadow::Drop => &DROP,
         LabelShadow::Halo => &HALO,
+        LabelShadow::Contour => &CONTOUR,
     }
+}
+
+/// Height a line takes, which depends only on its font size.
+fn label_line_height(font: &LabelFont, line: &LabelTextLine<'_>) -> f32 {
+    let scaled_font = font.primary().as_scaled(PxScale::from(line.font_size));
+    (scaled_font.height() + scaled_font.line_gap())
+        .ceil()
+        .max(1.0)
 }
 
 pub(crate) fn render_label_text(
@@ -909,14 +1045,7 @@ pub(crate) fn render_label_text_with_shadow(
     // height instead of shrinking every line's font size to compensate.
     let line_scales = lines
         .iter()
-        .map(|line| {
-            let scale = PxScale::from(line.font_size);
-            let scaled_font = font.primary().as_scaled(scale);
-            let line_height = (scaled_font.height() + scaled_font.line_gap())
-                .ceil()
-                .max(1.0);
-            (scale, line_height)
-        })
+        .map(|line| (PxScale::from(line.font_size), label_line_height(font, line)))
         .collect::<Vec<_>>();
     let reference_text_height_px = line_scales
         .iter()
@@ -956,10 +1085,10 @@ pub(crate) fn render_label_text_with_shadow(
         .fold(1.0, f32::max)
         .ceil() as u32;
     let text_height = total_pixel_height.ceil() as u32;
-    let width = text_width + GIZMO_LABEL_PADDING * 2;
-    let height = text_height + GIZMO_LABEL_PADDING * 2;
+    let width = text_width + shadow.padding() * 2;
+    let height = text_height + shadow.padding() * 2;
     let mut rgba = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
-    let mut baseline_cursor = GIZMO_LABEL_PADDING as f32;
+    let mut baseline_cursor = shadow.padding() as f32;
 
     for (text, scale, line_height, color) in &render_lines {
         let scaled_font = font.primary().as_scaled(*scale);
@@ -1303,7 +1432,7 @@ fn cursor_in_canvas(window: &Window, cursor_position: Vec2) -> Option<Vec2> {
     {
         return None;
     }
-    Some((cursor_position - viewport_min) / viewport_size * Vec2::splat(GIZMO_TEXTURE_SIZE as f32))
+    Some((cursor_position - viewport_min) / viewport_size)
 }
 
 /// Hit-tests only the 6 extremity cube caps. The sphere tiles have their own
@@ -1419,7 +1548,7 @@ fn ray_quad_hit(origin: Vec3, direction: Vec3, transform: &Transform, size: Vec2
     let relative = (origin + direction * distance) - transform.translation;
     let right = transform.rotation.mul_vec3(Vec3::X);
     let up = transform.rotation.mul_vec3(Vec3::Y);
-    let half_extent = size * 0.5;
+    let half_extent = size * transform.scale.truncate() * 0.5;
     if relative.dot(right).abs() <= half_extent.x && relative.dot(up).abs() <= half_extent.y {
         Some(distance)
     } else {
@@ -1479,7 +1608,7 @@ fn axis_label_text_rgba(face: AxisGizmoFace) -> [u8; 4] {
     if is_positive_face(face) {
         return [red, green, blue, alpha];
     }
-    let dim = |channel: u8| (f32::from(channel) * 0.9).round() as u8;
+    let dim = |channel: u8| (f32::from(channel) * 0.95).round() as u8;
     [dim(red), dim(green), dim(blue), alpha]
 }
 
@@ -1757,6 +1886,90 @@ mod tests {
         );
     }
 
+    /// The shortest canvas a window can have still shows captions tall enough
+    /// to read, at one label texel or more per texel of the gizmo's texture.
+    /// A label is in front of the whole cap beside it, whichever way the
+    /// gizmo is turned, yet shows at the same place and size.
+    #[test]
+    fn a_label_is_drawn_over_its_own_cap() {
+        for face in signed_faces() {
+            let axis = face_direction(face);
+            for view in [
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.6, 0.4, 0.7),
+                Vec3::new(-0.3, -0.9, 0.2),
+            ] {
+                let camera = Transform::from_translation(view.normalize() * GIZMO_CAMERA_DISTANCE)
+                    .looking_at(Vec3::ZERO, Vec3::Y);
+                let anchor = axis * GIZMO_LABEL_DISTANCE;
+                let pose = gizmo_label_pose(anchor, &camera);
+                let nearest_corner = [-1.0, 1.0]
+                    .into_iter()
+                    .flat_map(|x| [-1.0, 1.0].map(|y| (x, y)))
+                    .flat_map(|(x, y)| [-1.0, 1.0].map(|z| Vec3::new(x, y, z)))
+                    .map(|corner| {
+                        axis * GIZMO_AXIS_CAP_DISTANCE + corner * GIZMO_AXIS_CAP_HALF_EXTENT
+                    })
+                    .map(|corner| corner.distance(camera.translation))
+                    .fold(f32::INFINITY, f32::min);
+                let distance = pose.translation.distance(camera.translation);
+                assert!(distance < nearest_corner, "{face:?} from {view}");
+                let anchored = anchor.distance(camera.translation);
+                assert!((pose.scale.x / distance - 1.0 / anchored).abs() < 1e-5);
+                let [seen, real] = [pose.translation, anchor]
+                    .map(|point| (point - camera.translation).normalize());
+                assert!(seen.distance(real) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn labels_stay_readable_on_the_smallest_gizmo() {
+        let shown =
+            2.0 * GIZMO_CAMERA_DISTANCE * (GIZMO_CAMERA_FOV_DEGREES * 0.5).to_radians().tan();
+        for (size, scale_factor) in [(164.0, 1.0), (240.0, 1.0), (240.0, 2.0)] {
+            let texture = gizmo_texture_size(size, scale_factor);
+            assert_eq!(texture as f32, size * scale_factor * 2.0);
+            let scale = GizmoLabelScale::new(size, texture);
+            let pixels = scale.world_height / shown * size;
+            assert!(pixels >= 26.9, "{size}: {pixels}");
+            assert!(scale.texels_per_unit * shown >= texture as f32);
+            assert!(scale.world_height < gizmo_label_safe_half_extent(GIZMO_LABEL_DISTANCE) * 2.0);
+        }
+    }
+
+    /// Nothing behind a gizmo caption shows within two texels of its letters.
+    #[test]
+    fn a_contour_closes_the_picture_off_around_the_letters() {
+        let font = crate::label_font::load_label_font();
+        let lines = [LabelTextLine {
+            text: "+Y",
+            font_size: 40.0,
+            color: [255; 4],
+        }];
+        let label = render_label_text_with_shadow(&font, &lines, 1.0, 10.0, LabelShadow::Contour);
+        let (width, height) = (label.image.width() as i32, label.image.height() as i32);
+        let pixels = label.image.data.as_ref().expect("label pixels");
+        let pixel = |x: i32, y: i32| {
+            let at = ((y * width + x) * 4) as usize;
+            [pixels[at], pixels[at + 3]]
+        };
+        let mut letters = 0;
+        for y in 2..height - 2 {
+            for x in 2..width - 2 {
+                if pixel(x, y)[0] < 200 {
+                    continue;
+                }
+                letters += 1;
+                for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
+                    let alpha = pixel(x + dx, y + dy)[1];
+                    assert!(alpha > 240, "{x},{y}: {alpha}");
+                }
+            }
+        }
+        assert!(letters > 20, "{letters}");
+    }
+
     /// Relative luminance per WCAG, for contrast checks.
     fn luminance([red, green, blue, _]: [u8; 4]) -> f32 {
         let linear = |channel: u8| {
@@ -1798,13 +2011,13 @@ mod tests {
     }
 
     #[test]
-    fn cursor_inside_canvas_maps_to_gizmo_texture() {
+    fn cursor_inside_canvas_maps_to_a_fraction_of_it() {
         let window = crate::test_fixtures::window_with_cursor(UVec2::new(1000, 1000), None);
 
-        // Canvas spans 790..1000 on both axes; its center is texture center.
+        // Canvas spans 790..1000 on both axes.
         assert_eq!(
             cursor_in_canvas(&window, Vec2::new(895.0, 895.0)),
-            Some(Vec2::splat(256.0))
+            Some(Vec2::splat(0.5))
         );
         assert_eq!(cursor_in_canvas(&window, Vec2::new(789.0, 895.0)), None);
         assert_eq!(cursor_in_canvas(&window, Vec2::new(895.0, 1001.0)), None);

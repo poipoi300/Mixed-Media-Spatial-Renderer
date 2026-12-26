@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{
     base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas},
+    change_log::ChangeLog,
     folders::{face_camera, FolderKey, FolderScene, RetiringBillboard},
     image_loading::{content_half_extents, BillboardPoint, ImageLoadingState, MediaBillboard},
     image_morph::ImageMorph,
@@ -54,6 +55,8 @@ pub(crate) struct Simulation {
     /// Last displayed world position of loose bodies, to skip redundant display
     /// updates when a body has settled.
     last_placed: HashMap<usize, Vec3>,
+    /// The billboards displayed somewhere else than before.
+    moved: ChangeLog,
     /// Live world position of every billboard contained inside a physics folder
     /// (both closed-folder previews and open-folder members).
     contained_positions: HashMap<usize, Vec3>,
@@ -131,6 +134,23 @@ impl Simulation {
 
     pub(crate) fn is_displacing(&self) -> bool {
         !self.bodies.is_empty()
+    }
+
+    /// The billboards it moved, or let go back to where the layout has them.
+    pub(crate) fn moved(&self) -> &ChangeLog {
+        &self.moved
+    }
+
+    /// Every one of `points` afloat and at rest.
+    #[cfg(test)]
+    pub(crate) fn at_rest_for_test(points: &[BillboardPoint]) -> Self {
+        let mut simulation = Self::default();
+        for (slot, point) in points.iter().enumerate() {
+            let body = Body::new(point.image_id, point.position, Vec2::ONE);
+            simulation.bodies.push(body);
+            simulation.image_slots.insert(point.image_id, slot);
+        }
+        simulation
     }
 
     pub(crate) fn is_burning_image(&self, id: usize) -> bool {
@@ -681,6 +701,7 @@ type ActiveBillboard = (Without<FlyCamera>, Without<RetiringBillboard>);
 
 #[derive(SystemParam)]
 pub(super) struct Display<'w, 's> {
+    commands: Commands<'w, 's>,
     index: Res<'w, ImagePointIndex>,
     loading: ResMut<'w, ImageLoadingState>,
     cloud: ResMut<'w, PointCloud>,
@@ -793,6 +814,7 @@ pub(super) fn simulate(
                 .filter(|p| p.image_id == *old_id)
             {
                 display.place(*old_id, p.position, !morphing, &camera);
+                sim.moved.note(*old_id);
             }
         }
         if !running && !removed.is_empty() && !morphing {
@@ -827,6 +849,8 @@ pub(super) fn simulate(
         );
         sim.sync_contained_maps();
 
+        // A held swell still allows ripples to spread and fade.
+        let mut moving = settings.water && surface.waves.rings.iter().any(|ring| ring.w != 0.);
         for (slot, body) in sim.bodies.iter().enumerate() {
             if let BodyTarget::Image(id) = sim.targets[slot] {
                 let moved = rebuilt
@@ -835,8 +859,10 @@ pub(super) fn simulate(
                         .get(&id)
                         .is_none_or(|&prev| prev.distance_squared(body.position) > 1e-10);
                 if moved {
+                    moving = true;
                     display.place(id, body.position, true, &camera);
                     sim.last_placed.insert(id, body.position);
+                    sim.moved.note(id);
                 }
             }
         }
@@ -847,9 +873,14 @@ pub(super) fn simulate(
                     .get(&id)
                     .is_none_or(|&prev| prev.distance_squared(pos) > 1e-10);
             if moved {
+                moving = true;
                 display.place(id, pos, true, &camera);
                 sim.last_placed.insert(id, pos);
+                sim.moved.note(id);
             }
+        }
+        if moving {
+            display.commands.trigger(crate::frame_pacing::Draw);
         }
     }
     let description = if !enabled {
@@ -1064,6 +1095,52 @@ mod tests {
             world.resource::<ExplorerScene>().image_points[0].position,
             anchor
         );
+    }
+
+    #[test]
+    fn pacing_follows_body_motion_and_the_last_ripple() {
+        use bevy::winit::{UpdateMode, WinitSettings};
+
+        let mut app = floating_scene(Vec3::Y * 6.);
+        app.add_plugins(crate::frame_pacing::schedule_frames);
+        {
+            let mut settings = app.world_mut().resource_mut::<ScenerySettings>();
+            settings.gravity = 0.;
+            settings.water = false;
+            settings.waves = 0.;
+        }
+        let step = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+            app.world().resource::<WinitSettings>().focused_mode
+        };
+        for _ in 0..20 {
+            step(&mut app);
+        }
+        let resting = step(&mut app);
+        assert!(matches!(resting, UpdateMode::Reactive { .. }));
+        app.world_mut().write_message(SceneryRequest::Tool(Toss));
+        assert_eq!(step(&mut app), UpdateMode::Continuous);
+        {
+            let mut settings = app.world_mut().resource_mut::<ScenerySettings>();
+            settings.physics = false;
+            settings.water = true;
+        }
+        for _ in 0..20 {
+            step(&mut app);
+        }
+        assert_eq!(step(&mut app), resting);
+        app.world_mut()
+            .resource_mut::<Surface>()
+            .waves
+            .ripple(Vec2::ZERO, 0.3);
+        assert_eq!(step(&mut app), UpdateMode::Continuous);
+        for _ in 0..100 {
+            step(&mut app);
+        }
+        assert_eq!(step(&mut app), resting);
     }
 
     #[test]

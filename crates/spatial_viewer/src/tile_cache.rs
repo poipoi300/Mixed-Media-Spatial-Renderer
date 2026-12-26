@@ -6,7 +6,7 @@
 //!
 //! Two user-selectable modes:
 //! - **Disk-backed mode (default)**: enabled with a user-bounded disk cap
-//!   (default 128 MiB, sized for ~12–13k real images at ~9–10 KiB per BC1+zstd
+//!   (default 512 MiB, sized for ~50k real images at ~9–10 KiB per BC1+zstd
 //!   tile).
 //!   Old-session entries are evicted LRU; if the current session's active
 //!   working set fills the cap, new writes gracefully demote to RAM-only mode
@@ -265,7 +265,16 @@ struct PendingWrite {
 /// so a second viewer instance opens the pack read-only instead of clobbering
 /// concurrent appends/compactions.
 struct PackWriteLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for PackWriteLock {
+    fn drop(&mut self) {
+        // On Unix a concurrent fork can keep the open file description
+        // alive until exec. Closing only our descriptor would leave the
+        // next cache session permanently read-only if it opens in that gap.
+        let _ = self.file.unlock();
+    }
 }
 
 impl PackWriteLock {
@@ -284,7 +293,7 @@ impl PackWriteLock {
         match file.try_lock() {
             Ok(()) => {
                 sweep_orphan_temp_files(pack_path);
-                Some(Self { _file: file })
+                Some(Self { file })
             }
             Err(_) => None,
         }
@@ -493,7 +502,10 @@ impl TilePackState {
         let Ok(meta) = file.metadata() else {
             return;
         };
-        let file_len = meta.len();
+        self.read_index(&mut file, meta.len());
+    }
+
+    fn read_index(&mut self, file: &mut (impl Read + Seek), file_len: u64) {
         if file_len < (PACK_HEADER_BYTES + PACK_FOOTER_BYTES) as u64 {
             return;
         }
@@ -667,7 +679,7 @@ impl TilePackState {
         if candidates.is_empty() {
             return false;
         }
-        candidates.sort_unstable_by_key(|&(touched, access, _)| (touched, access));
+        candidates.sort_unstable();
         for (_, _, key) in candidates {
             if self.active_bytes <= target_bytes {
                 break;
@@ -1838,6 +1850,59 @@ mod tests {
     }
 
     #[test]
+    fn larger_default_keeps_pack_and_evicts_by_last_read_across_launches() {
+        let (dir, pack) = temp_pack_path("larger");
+        let stamp = TileStamp::default();
+        let tile = sample_bc1_tile(1, 128, 128, false);
+        let original = TileDiskCache::open(Some(pack.clone()), TileCacheConfig::new(true, 128));
+        for key in 1..=4 {
+            assert!(original.put(key, stamp, &tile));
+        }
+        original.get(1, stamp).unwrap();
+        original.flush_sync().unwrap();
+        drop(original);
+        let config = TileCacheConfig::new(true, spatial_viewer_ui::DEFAULT_TILE_CACHE_MIB);
+        assert_eq!(config.max_bytes, 512 << 20);
+        // A sparse uncommitted tail must not cause a payload-sized read or allocation.
+        let file = OpenOptions::new().write(true).open(&pack).unwrap();
+        file.set_len(config.max_bytes).unwrap();
+        drop(file);
+        struct CountReads(File, usize);
+        impl Read for CountReads {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buffer)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for CountReads {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let mut reader = CountReads(File::open(&pack).unwrap(), 0);
+        let mut reopened = TilePackState::new(None, config);
+        reopened.read_index(&mut reader, config.max_bytes);
+        assert_eq!(
+            reader.1,
+            PACK_HEADER_BYTES + 4 * PACK_ENTRY_BYTES + PACK_FOOTER_BYTES
+        );
+        drop(reader);
+        assert_eq!(reopened.file_end, 512 << 20);
+        assert_eq!(reopened.entries.len(), 4);
+        assert!(reopened.pending_writes.is_empty());
+        let target = reopened.active_bytes - 1;
+        assert!(reopened.evict_down_to(target, true));
+        assert!(!reopened.key_to_slot.contains_key(&2));
+        assert!(reopened.key_to_slot.contains_key(&1));
+        drop(reopened);
+        let cache = TileDiskCache::open(Some(pack), config);
+        assert_eq!(cache.get(1, stamp).unwrap().mips, tile.mips);
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn disk_cache_round_trips_bc1_zstd_tiles_across_reopen() {
         let (dir, pack) = temp_pack_path("roundtrip");
         let config = TileCacheConfig::new(true, 64);
@@ -1902,6 +1967,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_keep_the_previous_session_locked() {
+        let (dir, pack) = temp_pack_path("inherited_lock");
+        let config = TileCacheConfig::new(true, 64);
+        let first = TileDiskCache::open(Some(pack.clone()), config);
+        // Duplicate the open file description just as a fork before exec
+        // would. Hold it through the second open, with no timing assumptions.
+        let inherited = first
+            .state
+            .lock()
+            .unwrap()
+            .write_lock
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()
+            .unwrap();
+        assert!(PackWriteLock::try_acquire(&pack).is_none());
+        drop(first);
+        let second = TileDiskCache::open(Some(pack.clone()), config);
+        assert!(second.put(
+            1,
+            TileStamp::default(),
+            &sample_bc1_tile(9, 512, 512, false)
+        ));
+        drop(inherited);
+        assert!(PackWriteLock::try_acquire(&pack).is_none());
+        drop(second);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

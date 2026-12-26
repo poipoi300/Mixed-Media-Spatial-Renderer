@@ -10,7 +10,7 @@ use crate::choice_control::{
     combo_bounds, logical_rect, tip_limits, MenuCombobox, TIP_DWELL_SECS, TIP_GAP, TIP_MAX_WIDTH,
 };
 use crate::hud_style::{floating_drop_shadow, Chassis, TextRole};
-use crate::menu_style::{FocusRing, MenuInk, MenuText};
+use crate::menu_style::{is_ringed, FocusRing, MenuInk, MenuText};
 use crate::{display_if, MENU_COMBOBOX_Z_INDEX};
 
 /// Attaches a hover and keyboard-focus tooltip to any UI node.
@@ -176,9 +176,8 @@ pub fn present_hover_tip<'a>(
         }
     }
 
-    let text_h = layouts
-        .map(|l| l.size.y / l.scale_factor.max(f32::EPSILON))
-        .fold(0.0_f32, f32::max);
+    // Bevy has already divided this size by the scale factor.
+    let text_h = layouts.map(|l| l.size.y).fold(0.0_f32, f32::max);
 
     for (mut node, mut visibility, computed) in chips {
         let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
@@ -360,16 +359,8 @@ pub fn update_hover_tip(
     } else {
         let mut best_hover: Option<(u32, HoverTipTarget)> = None;
         let mut best_focus: Option<(u32, HoverTipTarget)> = None;
-        for (
-            entity,
-            tip,
-            anchor_override,
-            interaction,
-            focus,
-            computed,
-            transform,
-            inherited_vis,
-        ) in &sources
+        for (entity, tip, anchor_override, interaction, ring, computed, transform, inherited_vis) in
+            &sources
         {
             let trimmed = tip.0.trim();
             if trimmed.is_empty()
@@ -401,10 +392,7 @@ pub fn update_hover_tip(
                         },
                     ));
                 }
-            } else if (focus.is_some_and(|ring| ring.active)
-                || menu_focus
-                    .as_deref()
-                    .is_some_and(|focus| focus.shows(entity)))
+            } else if is_ringed(entity, ring, menu_focus.as_deref())
                 && best_focus
                     .as_ref()
                     .is_none_or(|(best_stack, ..)| stack >= *best_stack)
@@ -521,6 +509,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tip_too_tall_for_its_chip_widens_at_every_scale() {
+        for scale_factor in [1.0, 2.0] {
+            let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+            let (standard, room) = tip_limits(bounds);
+            let mut world = World::new();
+            let chip = world
+                .spawn((
+                    Node {
+                        display: Display::Flex,
+                        ..default()
+                    },
+                    Visibility::Hidden,
+                    computed_box(Vec2::new(standard, room)),
+                ))
+                .id();
+            let layout = bevy::text::TextLayoutInfo {
+                scale_factor,
+                size: Vec2::new(standard, room * 1.2),
+                ..default()
+            };
+            let mut dwell = HoverTipDwell::default();
+            let mut chips = world.query::<(&mut Node, &mut Visibility, &ComputedNode)>();
+            // The pointer rests, the tip appears, and its layout is known.
+            for _ in 0..3 {
+                let target = HoverTipTarget {
+                    entity: chip,
+                    anchor: Rect::new(100.0, 100.0, 200.0, 130.0),
+                    text: "A long address".to_owned(),
+                    keyboard: false,
+                };
+                present_hover_tip(
+                    Some(target),
+                    Some(bounds),
+                    TIP_DWELL_SECS,
+                    &mut dwell,
+                    chips.iter_mut(&mut world),
+                    std::iter::empty(),
+                    std::iter::once(&layout),
+                );
+            }
+            let width = world.get::<Node>(chip).unwrap().max_width;
+            assert!(
+                matches!(width, Val::Px(width) if width > standard),
+                "at {scale_factor}: {width:?}"
+            );
+        }
+    }
+
+    #[test]
     fn hover_tip_shows_after_dwell_for_hovered_and_focused_nodes() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
@@ -594,6 +631,17 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(chip_entity).unwrap(),
             Visibility::Inherited
+        );
+
+        // The keyboard goes on to another control: this one's ring is not
+        // drawn any more, and its tooltip goes with it.
+        let other = app.world_mut().spawn_empty().id();
+        app.insert_resource(crate::MenuFocus::pressing(other));
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(chip_entity).unwrap().display,
+            Display::None
         );
     }
 

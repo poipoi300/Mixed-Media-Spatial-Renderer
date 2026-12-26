@@ -34,8 +34,10 @@ use crate::kit::{
     KeySize, SwitchSize,
 };
 use crate::menu_style::spawn_slider_with_glass_height;
-use crate::text_field_view::{spawn_text_field_with, FieldWidth, TextField, TextFieldBinding};
-use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::text_field_view::{
+    spawn_text_field, spawn_text_field_with, FieldWidth, TextField, TextFieldBinding,
+};
+use crate::{PauseScreen, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Indent per group nesting level, in pixels.
 const GROUP_INDENT: f32 = 10.0;
@@ -349,7 +351,7 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
 /// The keys that act on the whole catalog, at the top of the open panel
 /// whatever the server's widgets are: its sources, Discover, and putting its
 /// layout back.
-fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
+pub(crate) fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
     expanded
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -363,7 +365,8 @@ fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
             row.spawn((
                 key_node(false),
                 HudKey::raised(),
-                ViewerUiButton::OpenCatalogSources,
+                ViewerUiButton::PausePage(PauseScreen::CatalogOptions),
+                crate::hover_tip::HoverTip::default(),
             ))
             .with_children(|key| {
                 key.spawn((
@@ -728,7 +731,9 @@ fn spawn_widget_in(
             spawn_action_button(parent, id, key, *compact, ControlAction::Activate, depth);
         }
         ControlWidget::Toggle { id, value, .. } => spawn_toggle_row(parent, id, *value, depth),
-        ControlWidget::Slider { id, .. } => spawn_slider_row(parent, id, depth),
+        ControlWidget::Slider { id, editable, .. } => {
+            spawn_slider_row(parent, id, *editable, depth);
+        }
         ControlWidget::Meter { id, segments, .. } => spawn_meter(parent, id, segments, depth),
         ControlWidget::LocalAction { id, .. } => spawn_action_button(
             parent,
@@ -1450,9 +1455,18 @@ pub(super) fn spawn_toggle_row(
         });
 }
 
-/// A label and value readout over a dot-matrix display with a needle; the
-/// display is the drag target.
-fn spawn_slider_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: usize) {
+/// Width of the box an editable slider's value is typed into, and the least
+/// it shrinks to.
+const SLIDER_VALUE_WIDTH: FieldWidth = FieldWidth::Fixed(84.0, 56.0);
+
+/// A label and value over a dot-matrix display with a needle; the display is
+/// the drag target. An `editable` slider's value is a box to type in.
+fn spawn_slider_row(
+    parent: &mut ChildSpawnerCommands,
+    control_id: &str,
+    editable: bool,
+    depth: usize,
+) {
     let mut column = indented_column(depth);
     column.row_gap = Val::Px(6.0 - NEEDLE_OVERHANG_PX);
     parent.spawn(column).with_children(|column| {
@@ -1460,7 +1474,11 @@ fn spawn_slider_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: 
             .spawn(Node {
                 width: Val::Percent(100.0),
                 column_gap: Val::Px(6.0),
-                align_items: AlignItems::Baseline,
+                align_items: if editable {
+                    AlignItems::Center
+                } else {
+                    AlignItems::Baseline
+                },
                 ..default()
             })
             .with_children(|head| {
@@ -1475,11 +1493,26 @@ fn spawn_slider_row(parent: &mut ChildSpawnerCommands, control_id: &str, depth: 
                         ..default()
                     },
                 ));
-                head.spawn(widget_text(
-                    control_id,
-                    ControlTextRole::Value,
-                    PanelInk::new(TextRole::Mono, PanelTone::Readout),
-                ));
+                if editable {
+                    let binding = TextFieldBinding::ControlPanel(control_id.to_owned());
+                    spawn_text_field(
+                        head,
+                        TextField::new(binding, "")
+                            .mono()
+                            .in_row(SLIDER_VALUE_WIDTH),
+                        widget_button(control_id, ControlAction::FocusText),
+                        super::ControlWidgetText {
+                            control_id: control_id.to_owned(),
+                            role: ControlTextRole::Value,
+                        },
+                    );
+                } else {
+                    head.spawn(widget_text(
+                        control_id,
+                        ControlTextRole::Value,
+                        PanelInk::new(TextRole::Mono, PanelTone::Readout),
+                    ));
+                }
                 head.spawn(widget_text(
                     control_id,
                     ControlTextRole::Unit,

@@ -2,8 +2,8 @@ mod animations_panel;
 mod camera_mode;
 mod choice_control;
 pub use choice_control::{
-    choice_form, combo_bounds, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim,
-    ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
+    choice_form, combo_bounds, drawn_rect, ChoiceForm, ComboChoices, ComboList, ComboOwner,
+    ComboScrim, ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
 mod components_page;
 mod context_menu;
@@ -23,7 +23,7 @@ mod experimental_panel;
 mod focus;
 #[cfg(test)]
 mod focus_tests;
-pub use focus::{FocusRegion, MenuFocus, OwnKeys};
+pub use focus::{FocusRegion, MenuFocus, OwnKeys, SafeAnswer};
 mod folder_panel;
 pub mod gallery_stamp;
 mod graphics;
@@ -40,24 +40,31 @@ mod hud_frame;
 pub mod hud_style;
 pub use hud_frame::{
     fit_hud_right_column, hud_dock_rect, hud_gizmo_rect, hud_right_column_max_height,
-    hud_safe_frame, pause_menu_captures_input, HudRightColumn, HUD_GIZMO_MAX, HUD_INSET,
-    HUD_MAX_ASPECT,
+    hud_safe_frame, pause_menu_captures_input, wheel_notches, HudRightColumn, HUD_GIZMO_MAX,
+    HUD_INSET, HUD_MAX_ASPECT,
 };
 pub use hud_style::FontSettings;
+pub use pause_window::{update_pause_panels, PAGE_LIST};
 mod input_bindings;
 mod kit;
 mod layout_audit;
 pub use layout_audit::{LayoutAudit, LayoutFault, LayoutFaultKind};
+pub use ui_size::{
+    handle_ui_size_controls, update_ui_size_text, InterfaceScale, UiSize, UiSizePlugin,
+    MIN_INTERFACE_SIZE,
+};
 mod look_crosshair;
 #[cfg(test)]
 mod menu_layout_tests;
 mod menu_style;
 pub use menu_style::{
-    apply_ui_cursor, spawn_chip, spawn_chip_with, spawn_menu_head_slots, spawn_menu_head_with,
-    spawn_segmented, spawn_segmented_with, spawn_slider_with_head, style_focus_rings, FocusRing,
-    MenuInk, MenuSlider, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
+    apply_ui_cursor, spawn_chip, spawn_chip_with, spawn_menu_head_slots, spawn_segmented,
+    spawn_segmented_with, spawn_slider_with_head, style_focus_rings, FocusRing, MenuInk,
+    MenuSlider, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
 };
 mod notices;
+mod panel_shortcuts;
+mod pause_window;
 pub mod plugin_surfaces;
 mod plugins_panel;
 pub mod scenery;
@@ -72,7 +79,7 @@ pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHud
 pub mod discovery_panel;
 pub use discovery_panel::{
     DiscoverInWorld, DiscoverPanelPlugin, DiscoverTileCommand, DiscoverUiPointer,
-    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, PanelButton,
     PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
 };
 mod search_panel;
@@ -88,6 +95,7 @@ pub use tile_grid::{
 };
 #[cfg(test)]
 mod ui_audit;
+mod ui_size;
 mod windows_page;
 
 pub use animations_panel::{
@@ -118,26 +126,28 @@ pub use folder_panel::{
 
 pub use camera_mode::{handle_camera_mode_buttons, update_camera_mode_ui, CameraMode};
 pub use controls_sheet::{
-    handle_controls_sheet_buttons, scroll_controls_sheet, update_controls_sheet,
-    update_controls_sheet_colors, ControlsSheetState,
+    handle_controls_sheet_buttons, update_controls_sheet, update_controls_sheet_colors,
+    ControlsSheetState,
 };
 pub use edit_panel::{handle_edit_buttons, update_edit_button_colors, EditControls, EditRequest};
 pub use experimental_panel::{
-    handle_experimental_buttons, scroll_experimental_screen, update_experimental_button_colors,
-    update_experimental_text, Dlss5Style, DlssFeature, DlssQuality, EffectiveDlss,
-    ExperimentalSettings, ExperimentalSlider, ExperimentalStatus, ExperimentalTonemapping,
-    SplatQualityMode, DEFAULT_DLSS5_INTENSITY, DEFAULT_DLSS5_PASSES, DEFAULT_SPLAT_BUDGET_MIB,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_DLSS5_PASSES,
-    MAX_SPLAT_FILL_RADIUS, MIN_DLSS5_PASSES, TONEMAPPING_NAMES,
+    handle_experimental_buttons, update_experimental_button_colors, update_experimental_text,
+    Dlss5Style, DlssFeature, DlssQuality, EffectiveDlss, ExperimentalSettings, ExperimentalSlider,
+    ExperimentalStatus, ExperimentalTonemapping, SplatQualityMode, DEFAULT_DLSS5_INTENSITY,
+    DEFAULT_DLSS5_PASSES, DEFAULT_SPLAT_BUDGET_MIB, DEFAULT_SPLAT_FILL_RADIUS,
+    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_DLSS5_PASSES, MAX_SPLAT_FILL_RADIUS, MIN_DLSS5_PASSES,
+    TONEMAPPING_NAMES,
 };
 pub use input_bindings::{
-    capture_binding, tab_key_events, update_control_input_state, update_typing_focus, Action,
-    ActionCategory, ActionContext, BindingConflict, BindingEditor, BindingRefusal, BindingSlot,
-    BindingSource, Chord, ControlBindings, ControlInput, ControlInputState, DefaultBinding,
-    Gesture, HoldMode, Input, Modifier, Modifiers, PluginKeyNav, PluginKeyboardFocus, Slots,
-    TypingFocus, UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
+    capture_binding, read_controls, tab_key_events, update_control_input_state,
+    update_typing_focus, Action, ActionCategory, ActionContext, BindingConflict, BindingEditor,
+    BindingRefusal, BindingSlot, BindingSource, Chord, ControlBindings, ControlInput,
+    ControlInputState, DefaultBinding, Gesture, HoldMode, Input, InputFrameSystems, InputFrames,
+    InputFramesPlugin, InputTime, KeyRouter, Modifier, Modifiers, PluginKeyNav,
+    PluginKeyboardFocus, Slots, TypingFocus, UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
+pub use panel_shortcuts::{apply_panel_shortcut, read_panel_shortcut, PanelShortcut};
 pub use plugin_surfaces::{
     handle_plugin_ui_interactions, plugin_hud_suspended, position_plugin_hud_slots,
     resolve_tone_color, sanitize_plugin_text, spawn_plugin_hud_layer,
@@ -154,9 +164,9 @@ pub use plugins_panel::{
     badges as plugin_badges, config_fields, format_viewer_permission, handle_plugins_buttons,
     surface_badge_label, tick_plugins_panel, update_plugins_button_colors, update_plugins_panels,
     update_plugins_text, ConfigField, FieldKind, PendingToggle, PendingUninstall, PlanReview,
-    PluginDetail, PluginPanelCommand, PluginsPanel, PluginsPanelPlugin, PluginsRequest,
-    ViewerModuleRuntimeInfo, ViewerModuleRuntimeStatus, OS_TRUST_DISCLOSURE, PLAN_ROWS,
-    PLUGIN_FIELD_ROWS, PLUGIN_ROWS, WASM_SANDBOX_DISCLOSURE,
+    PluginDetail, PluginPanelCommand, PluginRowPart, PluginsPanel, PluginsPanelPlugin,
+    PluginsRequest, ViewerModuleRuntimeInfo, ViewerModuleRuntimeStatus, OS_TRUST_DISCLOSURE,
+    PLAN_ROWS, PLUGIN_FIELD_ROWS, PLUGIN_ROWS, WASM_SANDBOX_DISCLOSURE,
 };
 pub use score_hud::{
     handle_score_buttons, update_score_hud, ScoreHud, ScoreHudNavigation, ScoreHudState,
@@ -197,12 +207,12 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 use spatial_api::SourceEntry;
 
-use animations_panel::spawn_animations_screen;
+use animations_panel::spawn_animations_page;
 use bevy::ecs::query::QueryData;
 use control_panel::spawn_control_panel_pill;
-use controls_sheet::spawn_controls_sheet;
+use controls_sheet::{spawn_capture_shield, spawn_controls_page};
 use edit_panel::spawn_edit_pill;
-use experimental_panel::spawn_experimental_screen;
+use experimental_panel::spawn_experimental_page;
 use folder_panel::spawn_folder_pill;
 use hud_chrome::{
     spawn_cruise_readout, spawn_dock, spawn_dock_drawers, spawn_expand_arrow, style_cruise,
@@ -210,15 +220,14 @@ use hud_chrome::{
 };
 use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
 use menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow, MenuScrim,
-    MENU_AREA_PADDING,
+    spawn_key_row, spawn_menu_body, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow,
+    MenuScrim, MenuScrollBody, MENU_AREA_PADDING,
 };
 pub use notices::{update_viewer_notices, ViewerNotices};
-use plugins_panel::spawn_plugins_screen;
+use plugins_panel::spawn_plugins_page;
 use search_panel::spawn_search_pill;
 use text_entry::spawn_rename_prompt;
-use windows_page::{spawn_window_keyboard_hint, spawn_windows_screen};
+use windows_page::{spawn_window_keyboard_hint, spawn_windows_page};
 
 const MIN_BASE_SPEED: f32 = 0.05;
 const MAX_BASE_SPEED: f32 = 5_000.0;
@@ -246,20 +255,17 @@ const DIRECTIONAL_ORTHOGONAL_WEIGHT: f32 = 2.0;
 /// is never the binding constraint on a big card.
 pub const MIN_TEXTURE_BUDGET_MIB: u32 = 512;
 pub const MAX_TEXTURE_BUDGET_MIB: u32 = 24576;
-/// ~350 average-sized BC7 textures, a fraction of a 32 GiB card, leaving
-/// room for the render targets and everything else on the GPU. Exported so
-/// the CLI default and the slider cannot drift apart.
+/// Fallback when the driver cannot report the available device budget.
 pub const DEFAULT_TEXTURE_BUDGET_MIB: u32 = 6144;
 /// Slider granularity, so a drag lands on round values.
-const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
+pub const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
 /// Tier-0 BC1+zstd single-file disk cache defaults and bounds, in MiB.
-/// 128 MiB comfortably holds ~12–13k real photographic/art images (~9–10 KiB
-/// each), while 512 MiB covers ~50k images. Disk-backed caching (`true`) is
+/// 512 MiB holds ~50k photographic tiles at 9–10 KiB each. Disk-backed caching is
 /// default; disabling selects pure RAM-only mode with zero disk cache I/O.
 pub const DEFAULT_TILE_CACHE_ENABLED: bool = true;
 pub const MIN_TILE_CACHE_MIB: u32 = 16;
 pub const MAX_TILE_CACHE_MIB: u32 = 1024;
-pub const DEFAULT_TILE_CACHE_MIB: u32 = 128;
+pub const DEFAULT_TILE_CACHE_MIB: u32 = 512;
 const TILE_CACHE_STEP_MIB: u32 = 16;
 const MIN_RENDER_SCALE: f32 = 0.25;
 const MAX_RENDER_SCALE: f32 = 1.5;
@@ -270,7 +276,6 @@ const AUDIO_VOLUME_STEP: f32 = 0.05;
 /// below viewer modals, comboboxes, and context menus (`ContextMenu` = 100).
 pub const PLUGIN_HUD_Z_INDEX: i32 = 0;
 pub const PAUSE_OVERLAY_Z_INDEX: i32 = 50;
-pub const START_OVERLAY_Z_INDEX: i32 = 51;
 pub const DOCK_MENU_CAP_Z_INDEX: i32 = 52;
 pub const MENU_COMBOBOX_Z_INDEX: i32 = 60;
 
@@ -342,8 +347,6 @@ pub struct BillboardFacingSettings {
 #[derive(Resource)]
 pub struct BillboardControls {
     pub max_texture_side: u32,
-    /// Normalized sharpness of billboard textures.
-    pub texture_sharpness: f32,
     /// VRAM ceiling, in MiB, for resident billboard textures.
     pub texture_budget_mib: u32,
     /// Disk-backed cache (`true`, default): persist Tier-0 BC1+zstd tiles in a
@@ -352,6 +355,8 @@ pub struct BillboardControls {
     /// User-bounded ceiling for the single-file BC1+zstd tile cache, in MiB.
     pub tile_cache_budget_mib: u32,
     pub billboards_pill_expanded: bool,
+    /// The pill's loading counters are unfolded.
+    pub counters_open: bool,
     pub show_coordinates: bool,
     /// Manually dragged billboards snap to the coordinate-spacing grid when
     /// the drag is released.
@@ -388,6 +393,7 @@ pub struct BillboardStats {
     /// held under. This is what bounds the cache now that every image is
     /// decoded at source resolution.
     pub texture_bytes_used: usize,
+    pub fixed_gpu_bytes: usize,
     pub texture_budget_bytes: usize,
     pub orientation_updated: usize,
     pub orientation_checked: usize,
@@ -492,7 +498,6 @@ impl BillboardCacheChurn {
 
 #[derive(Resource, Default)]
 pub struct DebugSettings {
-    pub debug_pill_expanded: bool,
     /// Colors the gaps between neighboring items by how far apart they were
     /// before grid snapping.
     pub show_distance_indicator: bool,
@@ -538,6 +543,13 @@ pub struct BenchmarkReport {
     pub upload_mib_per_second: f32,
     /// Where the full report landed, or why it could not be written.
     pub report_path: Result<std::path::PathBuf, String>,
+}
+
+impl BenchmarkReport {
+    /// Why the run says nothing about the catalog, if it does not.
+    fn invalid(&self) -> Option<&str> {
+        self.bottleneck.strip_prefix("INVALID: ")
+    }
 }
 
 #[derive(Resource)]
@@ -616,6 +628,25 @@ impl BenchmarkControls {
         }
     }
 
+    /// The finished run in a sentence or two: its frame rate, unless the run
+    /// says nothing about the catalog, and a report that was not written.
+    fn outcome(&self) -> String {
+        let summary = self.status_line();
+        let invalid = self.report.as_ref().and_then(BenchmarkReport::invalid);
+        let mut outcome = match invalid {
+            Some(reason) => format!("Benchmark invalid: {reason}."),
+            // The first line has the frame rate; the page has the rest.
+            None => format!(
+                "Benchmark done: {}.",
+                summary.lines().next().unwrap_or_default()
+            ),
+        };
+        if let Some(Err(error)) = self.report.as_ref().map(|report| &report.report_path) {
+            outcome.push_str(&format!(" Its report was not written: {error}."));
+        }
+        outcome + " Details are under Menu, Experimental."
+    }
+
     /// Multi-line detail for the expanded panel.
     pub fn detail_lines(&self) -> String {
         let Some(report) = self.report.as_ref() else {
@@ -684,36 +715,30 @@ macro_rules! define_pause_screens {
     (
         $(#[$meta:meta])*
         pub enum $name:ident {
-            #[default]
-            $first:ident,
-            $($rest:ident),* $(,)?
+            $($(#[$page_meta:meta])* $page:ident),* $(,)?
         }
     ) => {
         $(#[$meta])*
         pub enum $name {
-            #[default]
-            $first,
-            $($rest),*
+            $($(#[$page_meta])* $page),*
         }
 
         impl $name {
             /// Every variant of [`Self`] in declaration order.
-            pub const ALL: &'static [Self] = &[Self::$first, $(Self::$rest),*];
+            pub const ALL: &'static [Self] = &[$(Self::$page),*];
         }
     };
 }
 
 define_pause_screens! {
-    /// A level in the pause menu hierarchy. `Escape` and the on-screen back
-    /// controls both step back exactly one level, so the traversal order here is
-    /// the single source of truth for that structure.
+    /// A page of the pause menu's window.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
     pub enum PauseScreen {
+        /// The "General" page.
         #[default]
-        Main,
         Settings,
+        /// The "Sources" page.
         CatalogOptions,
-        Discover,
         Controls,
         Animations,
         Windows,
@@ -727,13 +752,14 @@ define_pause_screens! {
 #[derive(Resource, Default)]
 pub struct PauseMenuState {
     pub paused: bool,
+    /// The open page, or the one the menu opens on next: the last one used.
     pub screen: PauseScreen,
-    /// The components screen opened over the scene, because something in it
-    /// needs one, rather than from Settings.
-    pub components_over_scene: bool,
+    /// The page to go back to after the Components page opened by itself,
+    /// because something in the scene needs one.
+    pub asked_from: Option<PauseScreen>,
     /// Discover is open in the world without pausing flight, independent of
-    /// the pause overlay (`paused`). Kept separate so opening Discover from the
-    /// world or the catalog sources overlay never leaves a pause screen behind.
+    /// the menu (`paused`). Kept separate so opening Discover from the world or
+    /// the Sources page never leaves the menu open behind it.
     pub discover_open: bool,
     /// How many times Discover was asked for, open already or not. Whoever
     /// answers a request rather than the open state compares it with the
@@ -760,7 +786,7 @@ pub struct UiInputCapture {
     /// a control in the scene that acts as one (the Discover panel in the
     /// world), which adds itself after this snapshot is taken.
     pub pointer_over_ui: bool,
-    /// The pause or start menu was open when this frame's input was sampled;
+    /// The menu was open when this frame's input was sampled;
     /// stays true for the whole frame even if a button press closes the menu
     /// later in the same frame.
     pub menu_open: bool,
@@ -775,6 +801,10 @@ pub struct UiInputCapture {
     /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
     /// interactive 3D primitive).
     pub pointer_over_plugin_surface: bool,
+    /// A press that began in the scene is held, or ends this frame: the
+    /// wheel and a right-click belong to what it holds, whatever the pointer
+    /// is over. Set after this snapshot is taken, once the scene knows.
+    pub scene_holds_pointer: bool,
     /// True while right-drag camera look has crossed its drag threshold and is
     /// actively turning the camera. Updated by the viewer's look-drag system.
     pub look_dragging: bool,
@@ -819,11 +849,12 @@ pub fn update_ui_input_capture(
         });
         (world_camera, over)
     }));
-    // The catalog options screen only opens with the pause menu, while 2D
+    // The menu's pages only open with the pause menu, while 2D
     // Discover opens as a fullscreen modal without pausing; either one pauses
     // world navigation and right-drag camera look. Per-frame overlay flags
     // (`context_menu_open`, `pointer_over_live_window`,
-    // `pointer_over_plugin_surface`, `look_dragging`) reset here every frame
+    // `pointer_over_plugin_surface`, `scene_holds_pointer`, `look_dragging`)
+    // reset here every frame
     // before their owners re-assert them.
     let discover_modal_open = discover_modal_open(&pause_menu, in_world.as_deref());
     let next = UiInputCapture {
@@ -832,6 +863,7 @@ pub fn update_ui_input_capture(
         context_menu_open: false,
         pointer_over_live_window: false,
         pointer_over_plugin_surface: false,
+        scene_holds_pointer: false,
         look_dragging: false,
     };
     capture.set_if_neq(next);
@@ -1025,7 +1057,7 @@ pub struct StartMenuState {
     reset_layout_requested: bool,
 }
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, Debug)]
 pub enum ViewerUiButton {
     SetSpeedFromSlider,
     ToggleNavigationPill,
@@ -1035,13 +1067,14 @@ pub enum ViewerUiButton {
     SelectControlDropdownOption(usize),
     SetSliceDepthFromSlider,
     ToggleBillboardsPill,
+    /// Folds or unfolds the counters under the billboards pill's controls.
+    ToggleBillboardCounters,
     SetBillboardAxis(BillboardFacingAxis),
     ToggleBillboardCoordinates,
     ToggleBillboardGridSnap,
     ToggleBillboardHoverGrowth,
     SetScoreStrengthFromSlider,
     NavigateScores(ScoreNavigationRequest),
-    SetTextureSharpnessFromSlider,
     SetTextureBudgetFromSlider,
     ToggleTileDiskCache,
     SetTileCacheBudgetFromSlider,
@@ -1058,29 +1091,20 @@ pub enum ViewerUiButton {
     SelectSearchMatches,
     PrevSearchMatch,
     NextSearchMatch,
-    ToggleDebugPill,
     ToggleDistanceIndicator,
     StartBenchmark,
     CycleBenchmarkDuration,
     TogglePerformancePill,
     PauseMenu,
     PauseResume,
-    PauseSettings,
-    PauseBack,
-    /// The Sources key of the open catalog panel: opens the catalog's
-    /// sources screen.
-    OpenCatalogSources,
+    /// Opens a page of the pause menu, from its page list or, for Sources,
+    /// from the open catalog panel.
+    PausePage(PauseScreen),
     Discover(discovery_panel::Action),
     /// Opens the Discover Review workspace's destination picker combobox.
     DiscoverDestinationOpen,
     /// Opens the Discover Target workspace's overflow sampler picker combobox.
     DiscoverSamplerOpen,
-    PauseControls,
-    PauseAnimations,
-    PauseWindows,
-    PausePlugins,
-    PauseExperimental,
-    PauseScenery,
     PauseQuit,
     ToggleGaussianSplats,
     SetSplatQuality(SplatQualityMode),
@@ -1096,11 +1120,14 @@ pub enum ViewerUiButton {
     SetResolutionScaleFromSlider,
     ToggleRasterShadowMaps,
     ToggleSolariLighting,
-    /// Opens the Settings > Display > Font combobox.
+    /// Opens the General > Display > Font combobox.
     SettingsFontOpen,
     /// Opens the camera mode combobox on the controls sheet.
     CameraModeOpen,
     SetAudioVolumeFromSlider,
+    SetUiSizeFromSlider,
+    UiSizeEdit,
+    ResetUiSize,
     ToggleRememberPlaybackPosition,
     ToggleRememberCamera,
     SaveDownloadsToDownloadsFolder,
@@ -1136,7 +1163,7 @@ pub enum ViewerUiButton {
     SourceAdd,
     RefreshWindowList,
     PlaceWindow(usize, WindowPlacement),
-    /// The viewer-session command input box on the Windows screen.
+    /// The viewer-session command input box on the Windows page.
     SessionCommandEdit,
     /// Launches the typed command in the built-in Wayland session.
     LaunchSessionApp(WindowPlacement),
@@ -1144,8 +1171,10 @@ pub enum ViewerUiButton {
     StartWindowSession,
     PluginsRefresh,
     PluginsPage(Step),
-    PluginEnable(usize),
-    PluginDisable(usize),
+    /// Opens or closes a plugin's row.
+    PluginOpen(usize),
+    /// Turns a plugin on or off.
+    PluginSwitch(usize),
     PluginRestart(usize),
     PluginToggleConfig(usize),
     PluginToggleLogs(usize),
@@ -1182,7 +1211,7 @@ pub enum ViewerUiButton {
     MenuComboOption(usize),
     /// A key, switch or slider of the Scenery screen.
     Scenery(SceneryControl),
-    /// A key of the Components screen, or the one that opens it.
+    /// A key of the Components page.
     Components(ComponentsKey),
 }
 
@@ -1198,13 +1227,12 @@ pub enum ViewerUiText {
     ControlDropdownTitle,
     ControlDropdownOption(usize),
     BillboardsSummary,
-    BillboardsDetails,
     BillboardCoordinatesMark,
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
-    BillboardTextureSharpnessSummary,
     BillboardTextureLimit,
     BillboardTextureBudgetSummary,
+    BillboardFixedGpuSummary,
     BillboardTileCacheMark,
     BillboardTileCacheSummary,
     BillboardScoreStrength,
@@ -1217,8 +1245,6 @@ pub enum ViewerUiText {
     SearchSummary,
     SearchQuery,
     SearchResults,
-    DebugSummary,
-    DistanceIndicatorMark,
     BenchmarkStatus,
     BenchmarkDetails,
     PerformanceSummary,
@@ -1228,6 +1254,9 @@ pub enum ViewerUiText {
     CameraModeValue,
     CameraModeDescription,
     AudioVolumeSummary,
+    UiSizeValue,
+    /// What is shown of a UI size too large for the window.
+    UiSizeNote,
     RememberPlaybackPositionMark,
     RememberCameraMark,
     DownloadDestinationSummary,
@@ -1271,9 +1300,12 @@ pub enum ViewerUiText {
     PluginsStatus,
     PluginsPageLabel,
     PluginRowTitle(usize),
-    PluginRowBadges(usize),
-    PluginRowDetail(usize),
+    PluginRowVersion(usize),
+    PluginRowNote(usize),
     PluginRowStatus(usize),
+    PluginRowAbout(usize),
+    PluginRowMessage(usize),
+    PluginRowFacts(usize),
     PluginRowViewerModules(usize),
     PluginConfirmText(usize),
     PluginDetailTitle,
@@ -1283,7 +1315,7 @@ pub enum ViewerUiText {
     PluginFieldChoice(usize),
     /// A segment's label of a settings field's two-option switch.
     PluginFieldOption(usize, usize),
-    PluginLogText,
+    PluginLogLine(usize),
     PluginSpecValue,
     PluginRollbackText,
     PluginPlanSummary,
@@ -1322,9 +1354,9 @@ pub enum ViewerUiPanel {
     ControlDropdownOptionInfo(usize),
     BillboardsPill,
     BillboardsExpanded,
+    BillboardCounters,
     BillboardScoreStrength,
     BillboardScoreStrengthFill,
-    BillboardTextureSharpnessFill,
     BillboardTextureLimit,
     BillboardTextureBudgetFill,
     BillboardTileCacheFill,
@@ -1333,26 +1365,21 @@ pub enum ViewerUiPanel {
     SearchPill,
     SearchExpanded,
     EditPill,
-    DebugPill,
-    DebugExpanded,
+    DistanceLegend,
     PerformancePill,
     PerformanceExpanded,
+    /// The pause menu's scrim, which also centers Discover's 2D overlay.
     PauseOverlay,
-    PauseMain,
-    PauseSettings,
-    PauseControls,
-    PauseAnimations,
-    PauseExperimental,
-    PauseScenery,
+    PauseWindow,
+    PausePage(PauseScreen),
     /// A part of the Scenery screen that shows, hides or resizes.
     Scenery(SceneryPart),
-    PauseComponents,
     /// A part of the Components screen that shows or hides.
     Components(ComponentsPart),
     ResolutionScaleFill,
     AudioVolumeFill,
+    UiSizeFill,
     AnimationScaleFill,
-    StartOverlay,
     SourceRow(usize),
     /// A part of the source type picker.
     SourceTypePart(FieldPart),
@@ -1360,14 +1387,12 @@ pub enum ViewerUiPanel {
     SourceFieldDetail(usize),
     /// A part of a source field's controls.
     SourceFieldPart(usize, FieldPart),
-    PauseWindows,
     WindowSessionBar,
     WindowRow(usize),
     WindowKeyboardHint,
-    PausePlugins,
     PluginsPager,
     PluginRow(usize),
-    PluginRowViewerModules(usize),
+    PluginRowPart(usize, PluginRowPart),
     PluginConfirm(usize),
     PluginDetail,
     PluginField(usize),
@@ -1813,16 +1838,15 @@ impl BillboardControls {
     /// Whether billboards grow on hover before the user has chosen.
     pub const DEFAULT_GROW_ON_HOVER: bool = true;
     pub const DEFAULT_SCORE_STRENGTH: f32 = 0.85;
-    pub const DEFAULT_TEXTURE_SHARPNESS: f32 = 0.5;
 
     pub fn new(texture_budget_mib: u32, max_texture_side: u32) -> Self {
         Self {
             max_texture_side,
-            texture_sharpness: Self::DEFAULT_TEXTURE_SHARPNESS,
             texture_budget_mib,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             billboards_pill_expanded: false,
+            counters_open: false,
             show_coordinates: false,
             snap_to_grid: false,
             grow_on_hover: Self::DEFAULT_GROW_ON_HOVER,
@@ -1833,14 +1857,6 @@ impl BillboardControls {
     /// The VRAM ceiling in bytes, as the loader accounts for it.
     pub fn texture_budget_bytes(&self) -> usize {
         self.texture_budget_mib as usize * 1024 * 1024
-    }
-
-    pub fn texture_sharpness(&self) -> f32 {
-        if self.texture_sharpness.is_finite() {
-            self.texture_sharpness.clamp(0.0, 1.0)
-        } else {
-            Self::DEFAULT_TEXTURE_SHARPNESS
-        }
     }
 
     pub fn score_strength(&self) -> f32 {
@@ -1914,12 +1930,6 @@ impl BillboardControls {
     }
 }
 
-impl DebugSettings {
-    fn toggle_pill(&mut self) {
-        self.debug_pill_expanded = !self.debug_pill_expanded;
-    }
-}
-
 impl Default for PerformanceMetrics {
     fn default() -> Self {
         Self {
@@ -1933,120 +1943,81 @@ impl Default for PerformanceMetrics {
 }
 
 impl PauseMenuState {
-    /// `Escape`: closes Discover when it is open in the world, otherwise opens
-    /// the menu at the top level if it's closed, or steps back one level.
-    pub fn escape_pressed(&mut self) {
-        if !self.paused {
-            if self.discover_open {
-                self.close_discovery();
-            } else {
-                self.paused = true;
-                self.screen = PauseScreen::Main;
-            }
-            return;
-        }
-        self.back();
+    /// Whether the menu is open on the page `screen`.
+    pub fn shows(&self, screen: PauseScreen) -> bool {
+        self.paused && self.screen == screen
     }
 
-    /// Steps back one level in the menu hierarchy; closes the menu entirely
-    /// from the top level. Shared by `Escape` and every on-screen back button
-    /// so all of them navigate identically.
-    pub fn back(&mut self) {
-        match self.screen {
-            PauseScreen::Main => self.resume(),
-            PauseScreen::Settings
-            | PauseScreen::Controls
-            | PauseScreen::Animations
-            | PauseScreen::Windows
-            | PauseScreen::Plugins
-            | PauseScreen::Experimental
-            | PauseScreen::Scenery => self.screen = PauseScreen::Main,
-            PauseScreen::Components if !self.components_over_scene => {
-                self.screen = PauseScreen::Settings;
-            }
-            // Opened from the scene, not from a menu, so leaving returns
-            // straight to it.
-            PauseScreen::CatalogOptions | PauseScreen::Components => self.resume(),
-            PauseScreen::Discover => self.close_discovery(),
+    /// `Escape`: closes Discover when it is open in the world, otherwise opens
+    /// the menu on the page used last, or closes it.
+    pub fn escape_pressed(&mut self) {
+        if self.paused || self.discover_open {
+            self.resume();
+        } else {
+            self.paused = true;
         }
     }
 
     /// The controls shortcut: opens the menu on the controls sheet, or
     /// closes it from there.
     pub fn toggle_controls(&mut self) {
-        if self.paused && self.screen == PauseScreen::Controls {
+        if self.shows(PauseScreen::Controls) {
             self.resume();
         } else {
-            self.discover_open = false;
-            self.paused = true;
-            self.screen = PauseScreen::Controls;
+            self.open_page(PauseScreen::Controls);
         }
     }
 
+    /// Closes the menu and Discover, and returns to the scene.
     pub fn resume(&mut self) {
         self.paused = false;
-        self.screen = PauseScreen::Main;
         self.discover_open = false;
+        if let Some(screen) = self.asked_from.take() {
+            self.screen = screen;
+        }
     }
 
-    fn open_settings(&mut self) {
-        self.discover_open = false;
-        self.screen = PauseScreen::Settings;
-    }
-
-    pub(crate) fn open_windows(&mut self) {
-        self.discover_open = false;
-        self.screen = PauseScreen::Windows;
-    }
-
-    pub(crate) fn open_plugins(&mut self) {
-        self.discover_open = false;
-        self.screen = PauseScreen::Plugins;
-    }
-
-    /// Opens the components screen, over the scene or from Settings.
-    pub fn open_components(&mut self, over_scene: bool) {
+    /// Opens the menu on the page `screen`.
+    pub fn open_page(&mut self, screen: PauseScreen) {
         self.discover_open = false;
         self.paused = true;
-        self.screen = PauseScreen::Components;
-        self.components_over_scene = over_scene;
+        self.screen = screen;
+        self.asked_from = None;
+    }
+
+    /// Opens the Components page over the scene, because something in it
+    /// needs one. The menu then opens on the page it was on before.
+    pub fn ask_for_components(&mut self) {
+        let asked_from = self.asked_from.unwrap_or(self.screen);
+        self.open_page(PauseScreen::Components);
+        self.asked_from = Some(asked_from);
+    }
+
+    /// Whether the open Components page opened by itself.
+    pub fn asking_for_components(&self) -> bool {
+        self.asked_from.is_some()
     }
 
     /// Opens Discover in the world (or over the centered pause overlay when
     /// [`crate::DiscoverInWorld`] is disabled), without pausing flight.
     pub fn open_discovery(&mut self) {
-        self.paused = false;
+        self.resume();
         self.discover_open = true;
         self.discover_requests = self.discover_requests.wrapping_add(1);
-        self.screen = PauseScreen::Discover;
     }
 
     /// Closes Discover and returns to the scene.
     pub fn close_discovery(&mut self) {
         self.discover_open = false;
-        if self.screen == PauseScreen::Discover {
-            self.screen = PauseScreen::Main;
-            self.paused = false;
-        }
     }
 
     pub fn discovering(&self) -> bool {
         self.discover_open
     }
 
-    /// Opens the menu on the catalog's sources screen: from the catalog
-    /// panel's Sources key, or while the last session's catalog is being
-    /// restored at startup.
-    pub fn open_catalog_options_screen(&mut self) {
-        self.discover_open = false;
-        self.paused = true;
-        self.screen = PauseScreen::CatalogOptions;
-    }
-
-    /// True while the catalog's sources screen is on screen; only reachable
-    /// while paused.
+    /// True while the Sources page is on screen.
     pub fn catalog_options_open(&self) -> bool {
-        self.paused && self.screen == PauseScreen::CatalogOptions && !self.discover_open
+        self.shows(PauseScreen::CatalogOptions)
     }
 
     /// True while the shared source form is on screen: Catalog sources, or
@@ -2397,7 +2368,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                         .with_children(|menus| {
                             spawn_performance_pill(menus);
                             spawn_speed_pill(menus);
-                            spawn_debug_pill(menus);
+                            distance_legend::spawn(menus);
                             plugin_surfaces::spawn_plugin_right_column_host(menus);
                         });
                     hud_frame::spawn_panel_scroll_bar::<HudRightColumn>(
@@ -2420,8 +2391,10 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                                 ..default()
                             })
                             .with_children(|pills| {
-                                spawn_control_panel_pill(pills);
+                                // Undo and redo come first, so the panel
+                                // that grows beside them never moves them.
                                 spawn_edit_pill(pills);
+                                spawn_control_panel_pill(pills);
                             });
                         });
                     spawn_dock_drawers(bounds, |drawers| {
@@ -2445,7 +2418,6 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
             spawn_window_keyboard_hint(parent);
             score_hud::spawn_hud_messages(parent);
             spawn_pause_overlay_at(parent, Some(PAUSE_OVERLAY_Z_INDEX));
-            spawn_start_overlay_at(parent, Some(START_OVERLAY_Z_INDEX));
             // Last, above the menus: the menus' combobox and the tooltip
             // chips every combobox and HoverTip shares.
             choice_control::spawn_menu_combobox(parent);
@@ -2482,14 +2454,16 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
 
 pub fn handle_navigation_buttons(
     mut navigation: ResMut<NavigationSettings>,
-    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
-    for (button, fraction) in
-        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
-    {
+    for (button, fraction) in dragged_sliders(
+        &sliders,
+        pointer.primary_pressed(),
+        active_slider.as_deref(),
+    ) {
         if matches!(button, ViewerUiButton::SetSpeedFromSlider) {
             navigation.set_speed_from_slider(fraction);
         }
@@ -2542,7 +2516,7 @@ pub type MenuSliderQuery<'w, 's> = Query<
 /// is, through the frame the button is released.
 pub(crate) fn dragged_sliders<'a>(
     sliders: &'a MenuSliderQuery,
-    mouse_buttons: Option<&'a ButtonInput<MouseButton>>,
+    is_held: bool,
     active_slider: Option<&'a menu_style::ActiveMenuSlider>,
 ) -> impl Iterator<Item = (ViewerUiButton, f32)> + 'a {
     sliders
@@ -2553,7 +2527,7 @@ pub(crate) fn dragged_sliders<'a>(
                 interaction,
                 slider,
                 cursor,
-                mouse_buttons,
+                is_held,
                 active_slider,
                 None,
             )?;
@@ -2565,7 +2539,7 @@ pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
     mut billboard_controls: ResMut<BillboardControls>,
     scores: Res<ScoreHudState>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
     interaction_query: ButtonInteractionQuery,
@@ -2579,7 +2553,7 @@ pub fn handle_billboard_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2596,12 +2570,6 @@ pub fn handle_billboard_buttons(
                 let strength = stepped();
                 if billboard_controls.score_strength != strength {
                     billboard_controls.score_strength = strength;
-                }
-            }
-            ViewerUiButton::SetTextureSharpnessFromSlider if fraction.is_finite() => {
-                let sharpness = stepped();
-                if billboard_controls.texture_sharpness != sharpness {
-                    billboard_controls.texture_sharpness = sharpness;
                 }
             }
             ViewerUiButton::SetTextureBudgetFromSlider => {
@@ -2622,6 +2590,9 @@ pub fn handle_billboard_buttons(
         }
         match button {
             ViewerUiButton::ToggleBillboardsPill => billboard_controls.toggle_pill(),
+            ViewerUiButton::ToggleBillboardCounters => {
+                billboard_controls.counters_open = !billboard_controls.counters_open;
+            }
             ViewerUiButton::SetBillboardAxis(axis) => billboard_facing.axis = *axis,
             ViewerUiButton::ToggleBillboardCoordinates => {
                 billboard_controls.toggle_show_coordinates()
@@ -2637,6 +2608,8 @@ pub fn handle_billboard_buttons(
 pub fn handle_debug_buttons(
     mut debug_settings: ResMut<DebugSettings>,
     mut benchmark: ResMut<BenchmarkControls>,
+    mut pause_menu: ResMut<PauseMenuState>,
+    mut notices: ResMut<ViewerNotices>,
     interaction_query: ButtonInteractionQuery,
 ) {
     for (interaction, button) in &interaction_query {
@@ -2644,7 +2617,6 @@ pub fn handle_debug_buttons(
             continue;
         }
         match button {
-            ViewerUiButton::ToggleDebugPill => debug_settings.toggle_pill(),
             ViewerUiButton::ToggleDistanceIndicator => {
                 debug_settings.show_distance_indicator = !debug_settings.show_distance_indicator;
             }
@@ -2653,6 +2625,12 @@ pub fn handle_debug_buttons(
             // measurement would make the result unattributable.
             ViewerUiButton::StartBenchmark if benchmark.phase != BenchmarkPhase::Recording => {
                 benchmark.request_start();
+                // It measures flying, which an open menu would hold still.
+                pause_menu.resume();
+                notices.post(format!(
+                    "Recording a {} s benchmark. Fly through the catalog.",
+                    benchmark.duration_seconds()
+                ));
             }
             ViewerUiButton::CycleBenchmarkDuration
                 if benchmark.phase != BenchmarkPhase::Recording =>
@@ -2661,6 +2639,21 @@ pub fn handle_debug_buttons(
             }
             _ => {}
         }
+    }
+}
+
+/// Says that a benchmark started from the menu is done, since the page that
+/// shows its results is closed while it runs.
+pub fn announce_benchmark(
+    benchmark: Res<BenchmarkControls>,
+    pause_menu: Res<PauseMenuState>,
+    mut was_recording: Local<bool>,
+    mut notices: ResMut<ViewerNotices>,
+) {
+    let finished = *was_recording && benchmark.phase == BenchmarkPhase::Complete;
+    *was_recording = benchmark.phase == BenchmarkPhase::Recording;
+    if finished && !(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental) {
+        notices.post(benchmark.outcome());
     }
 }
 
@@ -2692,20 +2685,12 @@ pub fn handle_pause_menu_buttons(
         }
         match button {
             ViewerUiButton::PauseResume => pause_menu.resume(),
-            ViewerUiButton::PauseSettings => pause_menu.open_settings(),
-            // Every screen's "Back" key steps back one level. The sources
-            // screen has only its close key, `PauseResume`.
-            ViewerUiButton::PauseBack => pause_menu.back(),
-            ViewerUiButton::OpenCatalogSources => {
-                pause_menu.open_catalog_options_screen();
-                // An open dropdown floats above every menu, so it closes
-                // rather than draw over the sources screen.
+            ViewerUiButton::PausePage(screen) => {
+                pause_menu.open_page(*screen);
+                // An open dropdown of the catalog panel floats above every
+                // menu, so it closes rather than draw over the page.
                 controls.blur_text();
             }
-            ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
-            ViewerUiButton::PauseAnimations => pause_menu.screen = PauseScreen::Animations,
-            ViewerUiButton::PauseExperimental => pause_menu.screen = PauseScreen::Experimental,
-            ViewerUiButton::PauseScenery => pause_menu.screen = PauseScreen::Scenery,
             ViewerUiButton::ToggleRememberPlaybackPosition => {
                 playback_settings.remember_position = !playback_settings.remember_position;
             }
@@ -2828,7 +2813,7 @@ pub(crate) fn interface_cursor_position(
 
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2842,7 +2827,7 @@ pub fn handle_resolution_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -2916,7 +2901,7 @@ pub fn update_font_settings_ui(
 
 pub fn handle_audio_buttons(
     mut audio_settings: ResMut<AudioSettings>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    pointer: UiPointerInput,
     active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
     slider_query: SliderButtonQuery,
 ) {
@@ -2930,7 +2915,7 @@ pub fn handle_audio_buttons(
             interaction,
             slider.unwrap_or(&default_slider),
             cursor_position,
-            Some(&mouse_buttons),
+            pointer.primary_pressed(),
             active_slider.as_deref(),
             None,
         ) else {
@@ -3069,16 +3054,19 @@ pub fn update_billboard_text(
                     format!("{:.0}%", billboard_controls.score_strength() * 100.0),
                 );
             }
-            ViewerUiText::BillboardTextureSharpnessSummary => {
-                set_text_if_neq(
-                    &mut text,
-                    format!("{:.0}%", billboard_controls.texture_sharpness() * 100.0),
-                );
-            }
             ViewerUiText::BillboardTextureLimit => {
                 set_text_if_neq(
                     &mut text,
                     format!("{} px", billboard_controls.max_texture_side),
+                );
+            }
+            ViewerUiText::BillboardFixedGpuSummary => {
+                set_text_if_neq(
+                    &mut text,
+                    format!(
+                        "{:.0} MiB",
+                        billboard_stats.fixed_gpu_bytes as f64 / 1048576.0
+                    ),
                 );
             }
             ViewerUiText::BillboardTextureBudgetSummary => {
@@ -3089,11 +3077,11 @@ pub fn update_billboard_text(
                 let active_bytes = billboard_stats.texture_budget_bytes;
                 let summary = if active_bytes > 0 && active_bytes < slider_bytes {
                     format!(
-                        "{used_gib:.1}/{slider_gib:.1} GiB (cap {:.1})",
+                        "{used_gib:.2} of {slider_gib:.2} GiB\n(cap {:.2} GiB)",
                         active_bytes as f32 / (1024.0 * 1024.0 * 1024.0),
                     )
                 } else {
-                    format!("{used_gib:.1}/{slider_gib:.1} GiB")
+                    format!("{used_gib:.2} of {slider_gib:.2} GiB")
                 };
                 set_text_if_neq(&mut text, summary);
             }
@@ -3113,6 +3101,9 @@ pub fn update_billboard_text(
             }
             _ => {}
         }
+    }
+    if !billboard_controls.counters_open {
+        return;
     }
     let stats = &*billboard_stats;
     for (stat, mut text) in &mut stats_query {
@@ -3148,37 +3139,21 @@ pub fn update_billboard_text(
 
 pub fn update_debug_text(
     benchmark: Res<BenchmarkControls>,
-    debug_settings: Option<Res<DebugSettings>>,
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
-    mut was_expanded: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
-    let expanded = debug_settings
-        .as_deref()
-        .is_none_or(|settings| settings.debug_pill_expanded);
-    let expanded_edge = expanded != *was_expanded;
-    if *initialized && !benchmark.is_changed() && !expanded_edge && added.is_empty() {
+    if *initialized && !benchmark.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
-    *was_expanded = expanded;
 
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
-            ViewerUiText::DebugSummary => {
-                let summary = match benchmark.phase {
-                    BenchmarkPhase::Recording => {
-                        format!("Bench {:>3.0}%", benchmark.progress * 100.0)
-                    }
-                    _ => String::new(),
-                };
-                set_text_if_neq(&mut text, summary);
-            }
-            ViewerUiText::BenchmarkStatus if expanded => {
+            ViewerUiText::BenchmarkStatus => {
                 set_text_if_neq(&mut text, benchmark.status_line());
             }
-            ViewerUiText::BenchmarkDetails if expanded => {
+            ViewerUiText::BenchmarkDetails => {
                 set_text_if_neq(&mut text, benchmark.detail_lines());
             }
             _ => {}
@@ -3233,7 +3208,7 @@ pub fn update_resolution_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Settings);
+        .is_none_or(|menu| menu.shows(PauseScreen::Settings));
     if !open {
         *was_open = false;
         return;
@@ -3268,7 +3243,7 @@ pub fn update_audio_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Settings);
+        .is_none_or(|menu| menu.shows(PauseScreen::Settings));
     if !open {
         *was_open = false;
         return;
@@ -3438,6 +3413,13 @@ pub fn update_billboard_panels(
                     display_if(billboard_controls.billboards_pill_expanded),
                 );
             }
+            ViewerUiPanel::BillboardCounters => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(billboard_controls.counters_open),
+                );
+            }
             ViewerUiPanel::BillboardScoreStrength => {
                 set_field(
                     &mut node,
@@ -3474,46 +3456,6 @@ pub fn update_billboard_panels(
                 };
                 set_field(&mut node, |node| &mut node.width, Val::Percent(percent));
             }
-            ViewerUiPanel::BillboardTextureSharpnessFill => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.width,
-                    Val::Percent(billboard_controls.texture_sharpness() * 100.0),
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-pub fn update_debug_panels(
-    debug_settings: Res<DebugSettings>,
-    added: Query<(), Added<ViewerUiPanel>>,
-    mut initialized: Local<bool>,
-    mut panel_query: UiPanelQuery,
-) {
-    if *initialized && !debug_settings.is_changed() && added.is_empty() {
-        return;
-    }
-    *initialized = true;
-
-    for (mut node, panel) in &mut panel_query {
-        match panel {
-            ViewerUiPanel::DebugPill => {
-                let width = if debug_settings.debug_pill_expanded {
-                    Val::Px(300.0)
-                } else {
-                    Val::Px(164.0)
-                };
-                set_field(&mut node, |node| &mut node.width, width);
-            }
-            ViewerUiPanel::DebugExpanded => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(debug_settings.debug_pill_expanded),
-                );
-            }
             _ => {}
         }
     }
@@ -3538,128 +3480,31 @@ pub fn update_performance_panels(
     }
 }
 
-pub fn update_pause_panels(
+/// Fills the General page's sliders.
+pub fn update_settings_sliders(
     pause_menu: Res<PauseMenuState>,
-    in_world: Option<Res<DiscoverInWorld>>,
     render_resolution: Res<RenderResolutionSettings>,
     audio_settings: Res<AudioSettings>,
+    ui_size: Res<UiSize>,
     added: Query<(), Added<ViewerUiPanel>>,
-    mut initialized: Local<bool>,
-    mut was_settings_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
-    let settings_open = pause_menu.paused && pause_menu.screen == PauseScreen::Settings;
-    let settings_just_opened = settings_open && !*was_settings_open;
-    let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
     let changed = pause_menu.is_changed()
-        || in_world.as_ref().is_some_and(|world| world.is_changed())
-        || (settings_open && (render_resolution.is_changed() || audio_settings.is_changed()));
-    if *initialized && !changed && !settings_just_opened && added.is_empty() {
-        *was_settings_open = settings_open;
+        || render_resolution.is_changed()
+        || audio_settings.is_changed()
+        || ui_size.is_changed()
+        || !added.is_empty();
+    if !changed || !pause_menu.shows(PauseScreen::Settings) {
         return;
     }
-    *initialized = true;
-    *was_settings_open = settings_open;
-
     for (mut node, panel) in &mut panel_query {
-        match panel {
-            ViewerUiPanel::PauseOverlay => {
-                // Discover without a pause renders over the centered overlay
-                // when no in-world billboard is active; in live billboard mode
-                // the overlay stays hidden and the Discover panel lives on the
-                // world billboard instead.
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(
-                        pause_menu.paused || (pause_menu.discovering() && !in_world_enabled),
-                    ),
-                );
-            }
-            ViewerUiPanel::PauseMain => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Main),
-                );
-            }
-            ViewerUiPanel::Discover => {
-                // In the world the surface itself sets both dimensions.
-                // Restore the modal limits when returning to the overlay.
-                let dimension = |limit| {
-                    if in_world_enabled {
-                        Val::Percent(100.)
-                    } else {
-                        Val::Px(limit)
-                    }
-                };
-                set_field(
-                    &mut node,
-                    |node| &mut node.width,
-                    dimension(discovery_panel::MODAL_MAX_WIDTH),
-                );
-                set_field(
-                    &mut node,
-                    |node| &mut node.height,
-                    dimension(discovery_panel::MODAL_MAX_HEIGHT),
-                );
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.discovering()),
-                );
-            }
-            ViewerUiPanel::PauseSettings => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(settings_open),
-                );
-            }
-            ViewerUiPanel::PauseControls => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Controls),
-                );
-            }
-            ViewerUiPanel::PauseAnimations => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Animations),
-                );
-            }
-            ViewerUiPanel::PauseExperimental => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental),
-                );
-            }
-            ViewerUiPanel::PauseScenery => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Scenery),
-                );
-            }
-            ViewerUiPanel::ResolutionScaleFill if settings_open => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.width,
-                    Val::Percent(render_resolution.slider_percent()),
-                );
-            }
-            ViewerUiPanel::AudioVolumeFill if settings_open => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.width,
-                    Val::Percent(audio_settings.slider_percent()),
-                );
-            }
-            _ => {}
-        }
+        let percent = match panel {
+            ViewerUiPanel::ResolutionScaleFill => render_resolution.slider_percent(),
+            ViewerUiPanel::AudioVolumeFill => audio_settings.slider_percent(),
+            ViewerUiPanel::UiSizeFill => ui_size.slider_percent(),
+            _ => continue,
+        };
+        set_field(&mut node, |node| &mut node.width, Val::Percent(percent));
     }
 }
 
@@ -3668,49 +3513,25 @@ pub fn update_start_panels(
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,
     added: Query<(), Added<ViewerUiPanel>>,
-    mut initialized: Local<bool>,
     mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
     let open = pause_menu.source_form_open();
     if !open {
-        let needs_hide = !*initialized || *was_open || !added.is_empty();
-        *initialized = true;
         *was_open = false;
-        if !needs_hide {
-            return;
-        }
-        for (mut node, panel) in &mut panel_query {
-            if matches!(panel, ViewerUiPanel::StartOverlay) {
-                set_field(&mut node, |node| &mut node.display, Display::None);
-            }
-        }
         return;
     }
     let just_opened = !*was_open;
     let changed = pause_menu.is_changed() || start_menu.is_changed() || form.is_changed();
-    if *initialized && !just_opened && !changed && added.is_empty() {
+    if !just_opened && !changed && added.is_empty() {
         return;
     }
-    *initialized = true;
     *was_open = true;
 
     for (mut node, panel) in &mut panel_query {
-        match panel {
-            ViewerUiPanel::StartOverlay => {
-                set_field(
-                    &mut node,
-                    |node| &mut node.display,
-                    display_if(pause_menu.catalog_options_open() && !pause_menu.discovering()),
-                );
-            }
-            other => {
-                if let Some(display) =
-                    sources_panel::source_form_panel_display(*other, &start_menu, &form)
-                {
-                    set_field(&mut node, |node| &mut node.display, display);
-                }
-            }
+        if let Some(display) = sources_panel::source_form_panel_display(*panel, &start_menu, &form)
+        {
+            set_field(&mut node, |node| &mut node.display, display);
         }
     }
 }
@@ -3795,15 +3616,15 @@ pub fn update_debug_button_colors(
     added: AddedDebugButtonsQuery,
     mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
-    mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
+    mut toggles: Query<(&ViewerUiButton, &mut HudToggle)>,
 ) {
     if *initialized && !debug_settings.is_changed() && !benchmark.is_changed() && added.is_empty() {
         return;
     }
     *initialized = true;
 
-    for (mark, toggle) in &mut toggles {
-        if matches!(mark, ViewerUiText::DistanceIndicatorMark) {
+    for (button, toggle) in &mut toggles {
+        if matches!(button, ViewerUiButton::ToggleDistanceIndicator) {
             toggle
                 .map_unchanged(|toggle| &mut toggle.on)
                 .set_if_neq(debug_settings.show_distance_indicator);
@@ -3864,7 +3685,7 @@ pub fn update_pause_button_colors(
 
     for (button, interaction, color) in &mut button_query {
         let active = match button {
-            ViewerUiButton::PauseSettings => pause_menu.screen == PauseScreen::Settings,
+            ViewerUiButton::PausePage(screen) => pause_menu.shows(*screen),
             ViewerUiButton::SaveDownloadsToDownloadsFolder => {
                 download_settings.destination == DownloadDestination::DownloadsFolder
             }
@@ -3885,14 +3706,7 @@ pub fn update_pause_button_colors(
             }
             ViewerUiButton::ToggleRememberPlaybackPosition => playback_settings.remember_position,
             ViewerUiButton::ToggleRememberCamera => view_settings.remember_camera,
-            ViewerUiButton::PauseResume
-            | ViewerUiButton::PauseBack
-            | ViewerUiButton::OpenCatalogSources
-            | ViewerUiButton::PauseControls
-            | ViewerUiButton::PauseAnimations
-            | ViewerUiButton::PauseExperimental
-            | ViewerUiButton::PauseScenery
-            | ViewerUiButton::PauseQuit => false,
+            ViewerUiButton::PauseResume | ViewerUiButton::PauseQuit => false,
             _ => continue,
         };
         set_button_color(color, active, interaction);
@@ -4167,64 +3981,42 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
     }
     overlay_cmd.with_children(|overlay| {
         overlay.spawn((hud_chrome::ClosedMenu, Visibility::Hidden));
-        overlay
-            .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
-            .with_children(|menu| {
-                spawn_menu_head(menu, "Paused", &[]);
-                spawn_menu_body(menu, PauseScreen::Main, |body| {
-                    spawn_tray(body, None).with_children(|keys| {
-                        for (action, label) in [
-                            (ViewerUiButton::PauseResume, "Resume"),
-                            (ViewerUiButton::PauseSettings, "Settings"),
-                            (ViewerUiButton::PauseScenery, "Scenery"),
-                            (ViewerUiButton::PauseWindows, "Windows"),
-                            (ViewerUiButton::PausePlugins, "Plugins"),
-                            (ViewerUiButton::PauseAnimations, "Animations"),
-                            (ViewerUiButton::PauseControls, "Controls"),
-                            (ViewerUiButton::PauseExperimental, "Experimental"),
-                        ] {
-                            spawn_menu_key(keys, action, label);
-                        }
-                    });
-                });
-                spawn_key(
-                    menu,
-                    HudKey::flat(),
-                    Node {
-                        width: Val::Percent(100.0),
-                        ..key_node()
-                    },
-                    ViewerUiButton::PauseQuit,
-                    Text::new("Quit"),
-                );
-            });
+        pause_window::spawn_pause_window(overlay, |pages| {
+            for screen in PauseScreen::ALL {
+                match screen {
+                    PauseScreen::Settings => spawn_general_page(pages),
+                    PauseScreen::CatalogOptions => spawn_sources_page(pages),
+                    PauseScreen::Controls => spawn_controls_page(pages),
+                    PauseScreen::Animations => spawn_animations_page(pages),
+                    PauseScreen::Windows => spawn_windows_page(pages),
+                    PauseScreen::Plugins => spawn_plugins_page(pages),
+                    PauseScreen::Experimental => spawn_experimental_page(pages),
+                    PauseScreen::Scenery => scenery_panel::spawn_scenery_page(pages),
+                    PauseScreen::Components => components_page::spawn_components_page(pages),
+                }
+            }
+        });
+        spawn_capture_shield(overlay);
         discovery_panel::spawn(overlay);
-        spawn_controls_sheet(overlay);
-        spawn_animations_screen(overlay);
-        spawn_windows_screen(overlay);
-        spawn_plugins_screen(overlay);
-        spawn_experimental_screen(overlay);
-        scenery_panel::spawn_scenery_screen(overlay);
-        components_page::spawn_components_screen(overlay);
-        overlay
-            .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
-            .with_children(|settings| {
-                spawn_menu_head(settings, "Settings", &[]);
-                spawn_menu_body(settings, PauseScreen::Settings, spawn_settings_trays);
-                spawn_key_row(
-                    settings,
-                    &[(ViewerUiButton::PauseBack, "Back")],
-                    KeyRow::Raised,
-                );
-            });
     });
 }
 
-/// The settings screen's sections.
+fn spawn_general_page(pages: &mut ChildSpawnerCommands) {
+    pause_window::spawn_page(pages, PauseScreen::Settings, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::Settings),
+            spawn_settings_trays,
+        );
+    });
+}
+
+/// The General page's sections.
 fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
     graphics_panel::spawn_graphics_tray(settings);
     spawn_tray(settings, Some("Display")).with_children(|tray| {
         spawn_settings_font_row(tray);
+        ui_size::spawn_ui_size_row(tray);
     });
     spawn_tray(settings, Some("Sound")).with_children(|tray| {
         spawn_settings_slider(
@@ -4266,7 +4058,6 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
             KeyRow::Segmented,
         );
     });
-    components_page::spawn_components_tray(settings);
     spawn_tray(settings, Some("Behavior")).with_children(|tray| {
         spawn_menu_text(
             tray,
@@ -4284,7 +4075,7 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
     });
 }
 
-/// The Settings > Display > Font combobox row.
+/// The General > Display > Font combobox row.
 fn spawn_settings_font_row(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {
@@ -4322,66 +4113,29 @@ pub(crate) fn spawn_settings_slider(
     menu_style::spawn_slider(parent, summary, slider, fill);
 }
 
-#[cfg(test)]
-fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
-    spawn_start_overlay_at(parent, None);
-}
-
-fn spawn_start_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i32>) {
-    let mut overlay_cmd = parent.spawn((
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            right: Val::Px(0.0),
-            top: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            padding: MENU_AREA_PADDING,
-            ..default()
-        },
-        // Transparent: this screen only ever shows nested inside the
-        // pause menu, whose own scrim (`ViewerUiPanel::PauseOverlay`)
-        // already darkens the background. A second scrim here would
-        // double-darken it.
-        BackgroundColor(Color::NONE),
-        ViewerUiPanel::StartOverlay,
-        Interaction::default(),
-        FocusPolicy::Block,
-    ));
-    if let Some(z) = global_z {
-        overlay_cmd.insert(GlobalZIndex(z));
-    }
-    overlay_cmd.with_children(|overlay| {
-        overlay.spawn((hud_chrome::ClosedMenu, Visibility::Hidden));
-        overlay
-            .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
-            .with_children(|menu| {
-                // Only a close key: the screen opens from the catalog
-                // panel, so closing returns to the scene.
-                spawn_menu_head(
-                    menu,
-                    "Mixed Media Spatial Renderer",
-                    &[(ViewerUiButton::PauseResume, "\u{00d7}")],
-                );
-                spawn_menu_body(menu, PauseScreen::CatalogOptions, spawn_catalog_sources);
-                spawn_key_row(
-                    menu,
-                    &[
-                        (ViewerUiButton::StartLoadFolders, "Load these sources"),
-                        (ViewerUiButton::StartStopLoad, "Stop loading"),
-                        (
-                            ViewerUiButton::StartUseCurrentCatalog,
-                            "Keep the open catalog",
-                        ),
-                    ],
-                    KeyRow::Raised,
-                );
-            });
+fn spawn_sources_page(pages: &mut ChildSpawnerCommands) {
+    pause_window::spawn_page(pages, PauseScreen::CatalogOptions, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::CatalogOptions),
+            spawn_catalog_sources,
+        );
+        spawn_key_row(
+            page,
+            &[
+                (ViewerUiButton::StartLoadFolders, "Load these sources"),
+                (ViewerUiButton::StartStopLoad, "Stop loading"),
+                (
+                    ViewerUiButton::StartUseCurrentCatalog,
+                    "Keep the open catalog",
+                ),
+            ],
+            KeyRow::Raised,
+        );
     });
 }
 
-/// The catalog options screen's status, the ordered list of sources and the
+/// The Sources page's status, the ordered list of sources and the
 /// form that adds one.
 fn spawn_catalog_sources(menu: &mut ChildSpawnerCommands) {
     spawn_menu_text(menu, ViewerUiText::StartStatus, MenuInk::SECONDARY);
@@ -4399,7 +4153,7 @@ fn spawn_catalog_sources(menu: &mut ChildSpawnerCommands) {
     });
 }
 
-/// One half of the catalog options screen's sources: a tray sharing the
+/// One half of the Sources page: a tray sharing the
 /// width with the other.
 fn spawn_source_tray<'a>(
     sources: &'a mut ChildSpawnerCommands,
@@ -4408,6 +4162,7 @@ fn spawn_source_tray<'a>(
     let mut tray = spawn_tray(sources, Some(heading));
     tray.entry::<Node>().and_modify(|mut node| {
         node.width = Val::Auto;
+        node.min_width = Val::Px(0.0);
         node.flex_grow = 1.0;
         node.flex_basis = Val::Px(0.0);
     });
@@ -4508,7 +4263,6 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
             let (mut body, marker) = expanded_panel(ViewerUiPanel::BillboardsExpanded);
             body.row_gap = Val::Px(5.0);
             pill.spawn((body, marker)).with_children(|expanded| {
-                spawn_billboard_stats(expanded);
                 // Keep the percentage sliders together below the two columns of controls.
                 expanded
                     .spawn(Node {
@@ -4543,7 +4297,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiText::BillboardHoverGrowthMark,
                                 "Grow on hover",
                             );
-                            appearance.spawn(kit::section_label("Facing axis"));
+                            appearance.spawn((kit::section_label("Facing axis"), text_wide()));
                             appearance
                                 .spawn((
                                     kit::track_node(Node {
@@ -4569,13 +4323,27 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 });
                         });
                         grid.spawn(column).with_children(|detail| {
-                            detail.spawn(kit::section_label("Cache and detail"));
-                            spawn_hud_slider(
+                            detail.spawn((kit::section_label("Cache and detail"), text_wide()));
+                            menu_style::spawn_compact_slider_with_head(
                                 detail,
-                                "Texture VRAM",
-                                ViewerUiText::BillboardTextureBudgetSummary,
+                                |slider| {
+                                    slider.spawn(EngravedLabel::new("Texture VRAM"));
+                                    hud_chrome::spawn_hud_text(
+                                        slider,
+                                        ViewerUiText::BillboardTextureBudgetSummary,
+                                        TextRole::Mono,
+                                        LabelInk::Primary,
+                                    );
+                                },
                                 ViewerUiButton::SetTextureBudgetFromSlider,
                                 ViewerUiPanel::BillboardTextureBudgetFill,
+                            );
+                            detail.spawn(EngravedLabel::new("Targets + DLSS + driver"));
+                            hud_chrome::spawn_hud_text(
+                                detail,
+                                ViewerUiText::BillboardFixedGpuSummary,
+                                TextRole::Mono,
+                                LabelInk::Secondary,
                             );
                             // The limit has a line of its own: beside the
                             // switch and its label it has no room.
@@ -4593,13 +4361,6 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiPanel::BillboardTileCacheFill,
                             );
                         });
-                        spawn_hud_slider(
-                            grid,
-                            "Texture sharpness",
-                            ViewerUiText::BillboardTextureSharpnessSummary,
-                            ViewerUiButton::SetTextureSharpnessFromSlider,
-                            ViewerUiPanel::BillboardTextureSharpnessFill,
-                        );
                         grid.spawn((
                             Node {
                                 display: Display::None,
@@ -4617,6 +4378,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             );
                         });
                     });
+                spawn_billboard_stats(expanded);
             });
         });
 }
@@ -4650,13 +4412,30 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
     };
     parent
         .spawn((
+            Button,
             Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(22.0),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+            ViewerUiButton::ToggleBillboardCounters,
+        ))
+        .with_children(|header| {
+            spawn_expand_arrow(header, ExpandArrowTarget::BillboardCounters);
+            header.spawn(kit::section_label("Counters"));
+        });
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
                 column_gap: Val::Px(14.0),
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 ..default()
             },
             Chassis::well(),
-            ViewerUiText::BillboardsDetails,
+            ViewerUiPanel::BillboardCounters,
         ))
         .with_children(|stats| {
             for (column, limit) in [(COUNTS, false), (ACTIVITY, true)] {
@@ -4700,52 +4479,6 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
-
-    parent
-        .spawn(pill_node(164.0, ViewerUiPanel::DebugPill))
-        .with_children(|pill| {
-            spawn_pill_button(
-                pill,
-                ViewerUiButton::ToggleDebugPill,
-                ViewerUiText::DebugSummary,
-                13.0,
-            );
-            pill.spawn(expanded_panel(ViewerUiPanel::DebugExpanded))
-                .with_children(|expanded| {
-                    expanded.spawn(kit::section_label("Catalog benchmark"));
-                    spawn_hud_key_row(
-                        expanded,
-                        &[
-                            (ViewerUiButton::StartBenchmark, "Run"),
-                            (ViewerUiButton::CycleBenchmarkDuration, "Duration"),
-                        ],
-                    );
-                    spawn_hud_text(
-                        expanded,
-                        ViewerUiText::BenchmarkStatus,
-                        TextRole::Label,
-                        LabelInk::Primary,
-                    );
-                    spawn_hud_text(
-                        expanded,
-                        ViewerUiText::BenchmarkDetails,
-                        TextRole::Mono,
-                        LabelInk::Secondary,
-                    );
-                    expanded.spawn(kit::section_label("Overlays"));
-                    spawn_hud_toggle(
-                        expanded,
-                        ViewerUiButton::ToggleDistanceIndicator,
-                        ViewerUiText::DistanceIndicatorMark,
-                        "Distance fill",
-                    );
-                    distance_legend::spawn(expanded);
-                });
-        });
-}
-
 fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
     use hud_chrome::spawn_hud_text;
 
@@ -4768,7 +4501,7 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
             .with_children(spawn_cruise_readout);
             pill.spawn(expanded_panel(ViewerUiPanel::PerformanceExpanded))
                 .with_children(|expanded| {
-                    expanded.spawn(kit::section_label("Performance"));
+                    expanded.spawn((kit::section_label("Performance"), text_wide()));
                     spawn_hud_text(
                         expanded,
                         ViewerUiText::PerformanceDetails,
@@ -4836,6 +4569,14 @@ pub(crate) fn pill_node(
     )
 }
 
+/// A label in a column, no wider than its text, and so is the patch behind it.
+fn text_wide() -> Node {
+    Node {
+        align_self: AlignSelf::Start,
+        ..default()
+    }
+}
+
 pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
     (
         Node {
@@ -4870,12 +4611,12 @@ pub(crate) fn spawn_pill_button(
             TextColor::default(),
             HudInk::new(TextRole::Label, LabelInk::Header),
             text_kind,
+            text_wide(),
         ));
         return;
     }
     let heading = match action {
         ViewerUiButton::ToggleNavigationPill => Some(("Navigation", ExpandArrowTarget::Navigation)),
-        ViewerUiButton::ToggleDebugPill => Some(("Developer", ExpandArrowTarget::Debug)),
         _ => None,
     };
     if let Some((heading, arrow_target)) = heading {
@@ -4904,15 +4645,6 @@ pub(crate) fn spawn_pill_button(
                     spawn_expand_arrow(left, arrow_target);
                     left.spawn(kit::section_label(heading));
                 });
-                if matches!(action, ViewerUiButton::ToggleDebugPill) {
-                    row.spawn((
-                        Text::default(),
-                        TextFont::default(),
-                        TextColor::default(),
-                        HudInk::new(TextRole::Mono, LabelInk::Secondary),
-                        text_kind,
-                    ));
-                }
             });
         return;
     }
@@ -5104,23 +4836,6 @@ mod tests {
         assert_eq!(volume_after_press_at(-0.5), 0.0);
         assert_eq!(volume_after_press_at(0.0), 0.5);
         assert_eq!(volume_after_press_at(0.5), 1.0);
-    }
-
-    #[test]
-    fn billboard_texture_sharpness_sanitizes_stored_values() {
-        let mut controls = BillboardControls::new(512, 0);
-        assert_eq!(controls.texture_sharpness(), 0.5);
-        for (stored, expected) in [
-            (-0.1, 0.0),
-            (0.42, 0.42),
-            (1.1, 1.0),
-            (f32::NAN, 0.5),
-            (f32::INFINITY, 0.5),
-            (f32::NEG_INFINITY, 0.5),
-        ] {
-            controls.texture_sharpness = stored;
-            assert_eq!(controls.texture_sharpness(), expected);
-        }
     }
 
     /// The dot-matrix texture budget slider draws its own rounded glass; a
@@ -5393,6 +5108,7 @@ mod tests {
         app.init_resource::<DownloadSettings>();
         app.insert_resource(RenderResolutionSettings::default());
         app.insert_resource(AudioSettings::default());
+        app.init_resource::<UiSize>();
         app.insert_resource(PlaybackSettings::default());
         app.insert_resource(StartMenuState::default());
         app.init_resource::<TextEntry>();
@@ -5424,9 +5140,9 @@ mod tests {
                 update_control_panels,
                 update_billboard_panels,
                 update_folder_panels,
-                update_debug_panels,
                 update_performance_panels,
                 update_pause_panels,
+                update_settings_sliders,
                 update_start_panels,
                 update_animation_panels,
                 update_perf_graph_bars,
@@ -5454,6 +5170,185 @@ mod tests {
         app.update();
     }
 
+    /// Starting a benchmark leaves the menu so the user can fly, and its end
+    /// is announced, once, while the page with its results is closed.
+    #[test]
+    fn a_benchmark_closes_the_menu_and_announces_its_end() {
+        let mut app = App::new();
+        app.init_resource::<DebugSettings>()
+            .init_resource::<BenchmarkControls>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ViewerNotices>()
+            .add_systems(Update, (handle_debug_buttons, announce_benchmark).chain());
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        let run = app
+            .world_mut()
+            .spawn((Button, ViewerUiButton::StartBenchmark, Interaction::Pressed))
+            .id();
+        app.update();
+        app.world_mut().despawn(run);
+        let world = app.world_mut();
+        assert!(!world.resource::<PauseMenuState>().paused);
+        let mut benchmark = world.resource_mut::<BenchmarkControls>();
+        assert_eq!(
+            benchmark.take_start_request(),
+            Some(std::time::Duration::from_secs(15))
+        );
+        benchmark.report = Some(BenchmarkReport {
+            summary: "60 fps\n\n    more\n    details".to_owned(),
+            bottleneck: "none",
+            stages: Vec::new(),
+            fps: 60.0,
+            p95_ms: 17.0,
+            p99_ms: 18.0,
+            sampled_frames: 900,
+            decode_busy_fraction: 0.0,
+            starved_fraction: 0.0,
+            upload_mib_per_second: 0.0,
+            report_path: Ok("report.json".into()),
+        });
+        for (phase, notices) in [
+            (BenchmarkPhase::Recording, 1),
+            (BenchmarkPhase::Complete, 2),
+            (BenchmarkPhase::Complete, 2),
+        ] {
+            app.world_mut().resource_mut::<BenchmarkControls>().phase = phase;
+            app.update();
+            let shown = app.world().resource::<ViewerNotices>().text();
+            assert_eq!(shown.lines().count(), notices, "{shown}");
+        }
+        let benchmark = app.world().resource::<BenchmarkControls>();
+        assert!(app
+            .world()
+            .resource::<ViewerNotices>()
+            .text()
+            .contains(&benchmark.outcome()));
+    }
+
+    /// A run that measured nothing, or whose report is lost, never reads as a
+    /// plain result, and the page keeps the last run until the next starts.
+    #[test]
+    fn a_benchmark_says_when_it_is_invalid_or_was_not_saved() {
+        let mut benchmark = BenchmarkControls {
+            phase: BenchmarkPhase::Complete,
+            ..default()
+        };
+        let mut outcome = |bottleneck, report_path| {
+            benchmark.report = Some(BenchmarkReport {
+                summary: format!("240 fps\n\n    {bottleneck}"),
+                bottleneck,
+                stages: Vec::new(),
+                fps: 240.0,
+                p95_ms: 5.0,
+                p99_ms: 6.0,
+                sampled_frames: 900,
+                decode_busy_fraction: 0.0,
+                starved_fraction: 0.0,
+                upload_mib_per_second: 0.0,
+                report_path,
+            });
+            (benchmark.outcome(), benchmark.detail_lines())
+        };
+        let saved = || Ok(std::path::PathBuf::from("report.json"));
+        let end = "Details are under Menu, Experimental.";
+
+        let (good, page) = outcome("none", saved());
+        assert_eq!(good, format!("Benchmark done: 240 fps. {end}"));
+        assert!(page.contains("saved report.json"));
+        let (invalid, page) = outcome("INVALID: nothing was in view", saved());
+        let reason = "nothing was in view";
+        assert_eq!(invalid, format!("Benchmark invalid: {reason}. {end}"));
+        assert!(page.contains(reason));
+        let (unsaved, page) = outcome("none", Err("disk full".to_owned()));
+        let lost = "Its report was not written: disk full.";
+        assert_eq!(unsaved, format!("Benchmark done: 240 fps. {lost} {end}"));
+        assert!(page.contains("not saved: disk full"));
+
+        assert!(benchmark.status_line().starts_with("240 fps"));
+        benchmark.request_start();
+        assert!(benchmark.report.is_none());
+    }
+
+    /// The Billboards panel opens on its controls. The loading counters are
+    /// the last thing in it, folded away until their header is pressed.
+    #[test]
+    fn billboard_counters_follow_the_controls_and_start_folded() {
+        let mut app = App::new();
+        app.insert_resource(BillboardControls::new(1024, 0))
+            .init_resource::<BillboardFacingSettings>()
+            .init_resource::<BillboardStats>()
+            .init_resource::<ScoreHudState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands
+                    .spawn(Node::default())
+                    .with_children(spawn_billboards_pill);
+            })
+            .add_systems(
+                Update,
+                (
+                    handle_billboard_buttons,
+                    update_billboard_text,
+                    update_billboard_panels,
+                )
+                    .chain(),
+            );
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = true;
+        app.world_mut()
+            .resource_mut::<BillboardStats>()
+            .entity_count = 60;
+        app.update();
+
+        let world = app.world_mut();
+        let mut panels = world.query::<(Entity, &ViewerUiPanel, &Node)>();
+        let counters = panels
+            .iter(world)
+            .find(|(_, panel, _)| matches!(panel, ViewerUiPanel::BillboardCounters))
+            .map(|(entity, ..)| entity)
+            .expect("counters");
+        let body = world
+            .get::<ChildOf>(counters)
+            .expect("in the panel")
+            .parent();
+        let last = *world
+            .get::<Children>(body)
+            .expect("children")
+            .last()
+            .unwrap();
+        assert_eq!(last, counters, "nothing comes after the counters");
+        let header = world
+            .query::<(Entity, &ViewerUiButton)>()
+            .iter(world)
+            .find(|(_, button)| matches!(button, ViewerUiButton::ToggleBillboardCounters))
+            .map(|(entity, _)| entity)
+            .expect("header");
+        let entities = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query::<(&BillboardStat, &Text)>()
+                .iter(world)
+                .find(|(stat, _)| matches!(stat, BillboardStat::Entities))
+                .map(|(_, text)| text.0.clone())
+                .expect("entity count")
+        };
+        for (display, count) in [
+            (Display::None, ""),
+            (Display::Flex, "60"),
+            (Display::None, "60"),
+        ] {
+            assert_eq!(app.world().get::<Node>(counters).unwrap().display, display);
+            assert_eq!(entities(&mut app), count);
+            app.world_mut()
+                .entity_mut(header)
+                .insert(Interaction::Pressed);
+            app.update();
+            app.world_mut().entity_mut(header).insert(Interaction::None);
+            app.update();
+        }
+    }
+
     #[test]
     fn the_distance_fill_switch_starts_off_and_flips_the_setting() {
         assert!(!DebugSettings::default().show_distance_indicator);
@@ -5461,10 +5356,12 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<DebugSettings>()
             .init_resource::<BenchmarkControls>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ViewerNotices>()
             .add_systems(Startup, |mut commands: Commands| {
                 commands
                     .spawn(Node::default())
-                    .with_children(spawn_debug_pill);
+                    .with_children(experimental_panel::spawn_developer_tray);
             })
             .add_systems(
                 Update,
@@ -5476,7 +5373,7 @@ mod tests {
             .query_filtered::<(Entity, &ViewerUiButton), With<HudToggle>>()
             .iter(world)
             .find(|(_, button)| matches!(button, ViewerUiButton::ToggleDistanceIndicator))
-            .expect("the developer panel has the switch");
+            .expect("the developer tray has the switch");
         let shown = |app: &App| {
             (
                 app.world()
@@ -5506,21 +5403,21 @@ mod tests {
         pause.open_discovery();
         assert!(pause.discovering(), "Discover is open");
         assert!(!pause.paused, "Discover does not pause flight");
-        assert_eq!(pause.screen, PauseScreen::Discover);
+        assert_eq!(pause.screen, PauseScreen::Settings, "it is not a page");
         assert!(
             pause.source_form_open(),
             "Discover owns the shared source form"
         );
         assert!(!pause.catalog_options_open());
 
-        // Opening the catalog sources screen clears Discover rather than
-        // leaving both overlays active.
-        pause.open_catalog_options_screen();
+        // Opening the Sources page closes Discover rather than leaving both
+        // open.
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(!pause.discovering());
         assert!(pause.catalog_options_open());
         assert!(pause.source_form_open());
 
-        // Opening Discover clears the CatalogOptions overlay.
+        // Opening Discover closes the Sources page.
         pause.open_discovery();
         assert!(pause.discovering());
         assert!(!pause.catalog_options_open());
@@ -5528,13 +5425,6 @@ mod tests {
 
         // Escape closes in-world Discover without opening the pause menu.
         pause.escape_pressed();
-        assert!(!pause.discovering());
-        assert!(!pause.paused);
-        assert_eq!(pause.screen, PauseScreen::Main);
-
-        // Back and resume close Discover as well.
-        pause.open_discovery();
-        pause.back();
         assert!(!pause.discovering());
         assert!(!pause.paused);
 
@@ -5564,51 +5454,50 @@ mod tests {
     }
 
     #[test]
-    fn escape_steps_back_one_level_at_a_time() {
+    fn escape_closes_any_page_and_reopens_the_menu_on_it() {
         let mut pause = PauseMenuState::default();
-
         pause.escape_pressed();
-        assert!(pause.paused);
-        assert_eq!(pause.screen, PauseScreen::Main);
+        assert!(pause.shows(PauseScreen::Settings), "General comes first");
 
-        pause.open_settings();
-        assert_eq!(pause.screen, PauseScreen::Settings);
-
-        pause.escape_pressed();
-        assert!(pause.paused);
-        assert_eq!(pause.screen, PauseScreen::Main);
-
-        pause.escape_pressed();
-        assert!(!pause.paused);
+        for &screen in PauseScreen::ALL {
+            pause.open_page(screen);
+            pause.escape_pressed();
+            assert!(!pause.paused, "{screen:?} closes in one step");
+            // Discover, opened in between, is not a page to come back to.
+            pause.open_discovery();
+            pause.escape_pressed();
+            pause.escape_pressed();
+            assert!(pause.shows(screen), "the menu opens on {screen:?} again");
+        }
     }
 
     #[test]
-    fn escape_and_close_leave_the_sources_screen_for_the_scene() {
+    fn components_asked_for_leave_the_page_used_last_alone() {
         let mut pause = PauseMenuState::default();
-        pause.open_catalog_options_screen();
-        assert!(pause.catalog_options_open());
-        pause.escape_pressed();
-        assert!(!pause.paused, "Escape returns straight to the scene");
-        assert_eq!(pause.screen, PauseScreen::Main);
+        pause.open_page(PauseScreen::Windows);
+        pause.resume();
 
-        let mut app = App::new();
-        app.init_resource::<PlaybackSettings>()
-            .init_resource::<ViewSettings>()
-            .init_resource::<DownloadSettings>()
-            .init_resource::<ControlPanelState>()
-            .add_message::<AppExit>()
-            .insert_resource(PauseMenuState::default())
-            .add_systems(Update, handle_pause_menu_buttons);
-        app.world_mut()
-            .resource_mut::<PauseMenuState>()
-            .open_catalog_options_screen();
-        let close = app
-            .world_mut()
-            .spawn((Button, Interaction::Pressed, ViewerUiButton::PauseResume))
-            .id();
-        app.update();
-        assert!(!app.world().resource::<PauseMenuState>().paused);
-        app.world_mut().despawn(close);
+        for ask_again in [false, true] {
+            pause.ask_for_components();
+            if ask_again {
+                pause.ask_for_components();
+            }
+            assert!(pause.shows(PauseScreen::Components) && pause.asking_for_components());
+            pause.escape_pressed();
+            assert!(!pause.paused && !pause.asking_for_components());
+            pause.escape_pressed();
+            assert!(pause.shows(PauseScreen::Windows));
+            pause.resume();
+        }
+
+        // Choosing a page answers it, and is the page used last.
+        for chosen in [PauseScreen::Plugins, PauseScreen::Components] {
+            pause.ask_for_components();
+            pause.open_page(chosen);
+            assert!(!pause.asking_for_components());
+            pause.resume();
+            assert_eq!(pause.screen, chosen);
+        }
     }
 
     #[test]
@@ -5616,6 +5505,8 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<PlaybackSettings>()
             .init_resource::<AudioSettings>()
+            .init_resource::<UiSize>()
+            .init_resource::<InterfaceScale>()
             .init_resource::<ViewSettings>()
             .init_resource::<DownloadSettings>()
             .init_resource::<ControlPanelState>()
@@ -5733,7 +5624,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_key_opens_the_sources_screen_and_closes_any_dropdown() {
+    fn the_sources_key_opens_the_sources_page_and_closes_any_dropdown() {
         let mut app = App::new();
         let mut controls = ControlPanelState::default();
         controls.apply_panel(
@@ -5774,11 +5665,13 @@ mod tests {
             .insert_resource(controls)
             .add_message::<AppExit>()
             .add_systems(Update, handle_pause_menu_buttons);
-        app.world_mut().spawn((
-            Button,
-            Interaction::Pressed,
-            ViewerUiButton::OpenCatalogSources,
-        ));
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(control_panel::spawn_sources_key);
+        app.world_mut().flush();
+        let key = menu_layout_tests::key_labelled::<()>(app.world_mut(), "Sources");
+        app.world_mut().entity_mut(key).insert(Interaction::Pressed);
         app.update();
         let pause = app.world().resource::<PauseMenuState>();
         assert!(pause.catalog_options_open());
@@ -5868,7 +5761,6 @@ mod tests {
         let _ = plugin_layer;
 
         let mut pause_z = None;
-        let mut start_z = None;
         let mut combo_z = None;
         for (panel, z) in world
             .query::<(&ViewerUiPanel, &GlobalZIndex)>()
@@ -5876,7 +5768,6 @@ mod tests {
         {
             match panel {
                 ViewerUiPanel::PauseOverlay => pause_z = Some(z.0),
-                ViewerUiPanel::StartOverlay => start_z = Some(z.0),
                 ViewerUiPanel::MenuCombobox => combo_z = Some(z.0),
                 _ => {}
             }
@@ -5896,7 +5787,6 @@ mod tests {
             .iter(&world)
             .find_map(|(cap, z)| matches!(cap, DockCap::Menu).then_some(z.0));
         assert_eq!(pause_z, Some(50));
-        assert_eq!(start_z, Some(51));
         assert_eq!(dock_menu_cap_z, Some(52));
         assert_eq!(scrim_z, 59);
         assert_eq!(combo_z, Some(60));
@@ -5991,6 +5881,7 @@ mod tests {
     fn mid_atlas_stat_and_billboards_summary_reflect_three_tier_coverage() {
         let mut controls = BillboardControls::new(6144, 0);
         controls.billboards_pill_expanded = true;
+        controls.counters_open = true;
         let mut app = App::new();
         app.insert_resource(BillboardFacingSettings::default())
             .insert_resource(controls)
@@ -6117,6 +6008,8 @@ mod tests {
         .init_resource::<PauseMenuState>()
         .init_resource::<RenderResolutionSettings>()
         .init_resource::<AudioSettings>()
+        .init_resource::<UiSize>()
+        .init_resource::<InterfaceScale>()
         .init_resource::<PlaybackSettings>()
         .init_resource::<ViewSettings>()
         .init_resource::<DownloadSettings>()
@@ -6158,6 +6051,7 @@ mod tests {
                 update_performance_text,
                 update_resolution_text,
                 update_audio_text,
+                update_ui_size_text,
                 update_animation_text,
                 update_experimental_text,
                 update_start_text,
@@ -6176,9 +6070,9 @@ mod tests {
                 update_billboard_panels,
                 update_folder_panels,
                 update_search_panels,
-                update_debug_panels,
                 update_performance_panels,
                 update_pause_panels,
+                update_settings_sliders,
                 update_animation_panels,
                 update_start_panels,
                 update_window_picker_panels,
@@ -6190,7 +6084,6 @@ mod tests {
                 update_hud_panels,
                 update_selection_box,
                 choice_control::update_menu_combobox,
-                scroll_experimental_screen,
             )
                 .chain(),
         )
@@ -6363,7 +6256,7 @@ mod tests {
         // Steady-state 3D flight frame:
         // - Real time advances 50ms (< 200ms FPS throttle) while PerformanceMetrics samples,
         // - BillboardStats updates while Billboards drawer is collapsed,
-        // - RenderResolutionSettings changes while Settings screen is closed,
+        // - RenderResolutionSettings changes while the General page is closed,
         // - Discover job is STILL running (lit + LivePulse) while Discover is closed.
         let fps_before_throttle = app
             .world_mut()
@@ -6516,9 +6409,9 @@ mod tests {
 
         // Transition edge (closed -> open): opening Billboards drawer populates updated
         // stats on frame 1 (zero 1-frame stale text), and closing hides it cleanly.
-        app.world_mut()
-            .resource_mut::<BillboardControls>()
-            .billboards_pill_expanded = true;
+        let mut controls = app.world_mut().resource_mut::<BillboardControls>();
+        controls.billboards_pill_expanded = true;
+        controls.counters_open = true;
         app.update();
         let loaded_text = app
             .world_mut()
@@ -6590,7 +6483,7 @@ mod tests {
             .query::<(Entity, &ViewerUiPanel)>()
             .iter(app.world())
             .find_map(|(entity, kind)| {
-                matches!(kind, ViewerUiPanel::PauseSettings).then_some(entity)
+                matches!(kind, ViewerUiPanel::PausePage(PauseScreen::Settings)).then_some(entity)
             })
             .unwrap();
         let in_stack = |app: &App, entity| {
@@ -6608,7 +6501,8 @@ mod tests {
             .query_filtered::<(Entity, &ViewerUiPanel), Without<GlobalZIndex>>()
             .iter(app.world())
             .find_map(|(entity, kind)| {
-                matches!(kind, ViewerUiPanel::StartOverlay).then_some(entity)
+                matches!(kind, ViewerUiPanel::PausePage(PauseScreen::CatalogOptions))
+                    .then_some(entity)
             })
             .unwrap();
         assert!(!in_stack(&app, sources));
@@ -6671,7 +6565,7 @@ mod tests {
         assert!(!inherited(&app));
         app.world_mut()
             .resource_mut::<PauseMenuState>()
-            .open_catalog_options_screen();
+            .open_page(PauseScreen::CatalogOptions);
         app.update();
         assert!(in_stack(&app, sources));
         assert!(
@@ -6792,10 +6686,12 @@ mod tests {
         .init_resource::<PauseMenuState>()
         .init_resource::<RenderResolutionSettings>()
         .init_resource::<AudioSettings>()
+        .init_resource::<UiSize>()
+        .init_resource::<InterfaceScale>()
         .add_systems(Startup, |mut commands: Commands| {
             spawn_viewer_ui(&mut commands);
         })
-        .add_systems(Update, update_pause_panels)
+        .add_systems(Update, (update_pause_panels, update_settings_sliders))
         .add_systems(
             PostUpdate,
             (
@@ -6910,7 +6806,7 @@ mod tests {
                 .query::<(Entity, &ViewerUiPanel)>()
                 .iter(world)
                 .find_map(|(entity, kind)| {
-                    matches!(kind, ViewerUiPanel::PauseMain).then_some(entity)
+                    matches!(kind, ViewerUiPanel::PauseWindow).then_some(entity)
                 })
                 .unwrap();
             let mut children = world.query::<&Children>();

@@ -2,8 +2,9 @@
 //! the per-user state directory.
 //!
 //! Only how they differ from the defaults is kept, so a later viewer's new
-//! defaults still reach every control the user has not changed. A change is
-//! written as soon as it is made: they are rare, and small.
+//! defaults still reach every control the user has not changed, unless they
+//! use a chord the user already gave another. A change is written as soon as
+//! it is made: they are rare, and small.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -162,7 +163,11 @@ mod tests {
         bindings.switch_hold_mode(Action::MoveFaster);
 
         let saved = SavedControls::of(&bindings, CameraMode::FreeLook);
-        assert_eq!(saved.bindings.len(), 2);
+        // F is now down, fit and Discover's flip at once, and stays all three.
+        assert_eq!(saved.bindings.len(), 4);
+        for kept in ["FitSelection", "DiscoverFlipDirection"] {
+            assert_eq!(saved.bindings[kept][0].as_deref(), Some("KeyF"));
+        }
         assert_eq!(
             saved.bindings["Redo"],
             vec![Some("Ctrl+Shift+KeyZ".to_owned()), None]

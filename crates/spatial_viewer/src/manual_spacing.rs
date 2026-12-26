@@ -76,18 +76,19 @@ use spatial_viewer_ui::{
 
 use crate::base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas};
 use crate::catalog_load::CatalogLoadTask;
+use crate::fit_view::double_clicked_picture;
 use crate::folders::{
     settle_drops, DropTargets, FolderKey, FolderScene, FolderShell, FolderViewState,
     ManualPlacement,
 };
+use crate::hover_growth::HoverGrowth;
 use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard,
 };
 use crate::image_morph::ImageMorph;
 use crate::point_cloud::PointCloud;
 use crate::scene_pointer::{
-    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region,
-    RightDragCursorState, ScenePointer,
+    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region, ScenePointer,
 };
 use crate::tier_classifier::BillboardTierStore;
 use crate::{ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -155,6 +156,15 @@ pub(crate) enum HeldFacing {
 }
 
 impl Placeable {
+    /// A point of its plane, in shares of its bounds from their lower left.
+    fn share_of(&self, point: Vec2) -> Vec2 {
+        (point - self.bounds.min) / self.bounds.size().max(Vec2::splat(f32::MIN_POSITIVE))
+    }
+
+    fn at_share(&self, share: Vec2) -> Vec2 {
+        self.bounds.min + share * self.bounds.size()
+    }
+
     /// The corners of its bounds, in the world.
     pub(crate) fn world_corners(&self, pose: &GlobalTransform) -> [Vec3; 4] {
         let Rect { min, max } = self.bounds;
@@ -208,8 +218,8 @@ const TRANSLATE_GIZMO_MIN_SCREEN_LENGTH: f32 = 4.0;
 /// One active left press: what it grabbed and the state of its drag.
 struct PressState {
     kind: PressKind,
-    /// Any selected item actually moved during this press, so the navigation
-    /// targets need a rebuild on release.
+    /// Any selected item actually moved during this press: on release a click
+    /// puts it back, and else the navigation targets need a rebuild.
     moved_any: bool,
     /// The placeables moving with this press, once they have been told they
     /// were lifted ([`PlaceableMoved::Lifted`]); told they settled on release.
@@ -226,12 +236,15 @@ impl PressState {
     }
 }
 
-/// What a press on the selection grabbed.
+/// What a press on the selection grabbed. A `spot` of a thing is told in
+/// shares of its size, so it stays the same one as the thing grows or shrinks.
 enum Grabbed {
     /// A billboard: the selection changed on press (see
     /// [`SelectionState::press_billboard`]), and a click applies `release`.
     Billboard {
         image_id: usize,
+        /// Of its cube, from its middle.
+        spot: Vec2,
         release: ClickRelease,
     },
     /// A selected folder, by its cube (a click opens or closes it, as on any
@@ -240,47 +253,100 @@ enum Grabbed {
     /// A placeable, by its grab area: as a billboard.
     Placeable {
         entity: Entity,
-        /// Grabbed point in the placeable's local XY plane (`z = 0`), kept
-        /// under the cursor ray when orientation stays steady during a drag.
-        grab_local: Vec2,
+        /// Of its bounds ([`Placeable::share_of`]).
+        spot: Vec2,
         release: ClickRelease,
     },
 }
 
+impl Grabbed {
+    fn is(&self, item: &HeldItem) -> bool {
+        match (self, item) {
+            (Self::Billboard { image_id, .. }, HeldItem::Image(id)) => image_id == id,
+            (Self::Folder { key, .. }, HeldItem::Folder(of)) => key == of,
+            (Self::Placeable { entity, .. }, HeldItem::Placeable(of)) => entity == of,
+            _ => false,
+        }
+    }
+}
+
+/// Something a press on the selection moves.
+#[derive(Clone, Debug, PartialEq)]
+enum HeldItem {
+    Image(usize),
+    Folder(FolderKey),
+    Placeable(Entity),
+}
+
+struct HeldPlace {
+    item: HeldItem,
+    /// From the player, in the view's frame.
+    seen: Vec3,
+    /// Where it was in the world when the press began.
+    home: Transform,
+}
+
+/// What a press on an item holds, and where the player has it.
+///
+/// All of it is relative to the player, in the frame of their view: flying,
+/// turning and rolling change none of it, and so take everything held along.
+/// The world is only told what comes of it. Kept there instead, a place far
+/// from the origin would be rounded anew every frame, and drift.
+struct Grip {
+    grabbed: Grabbed,
+    /// It has gone along with something that makes it no click.
+    dragging: bool,
+    /// The cursor's ray when the hold began. Each frame's rotation is the
+    /// delta between total-from-anchor arcs, which telescopes to one
+    /// twist-free arc — chaining raw frame-to-frame arcs instead would
+    /// accumulate roll along curved cursor paths (spherical holonomy),
+    /// visibly orbiting off-center items around the grabbed one.
+    anchor_ray: Vec3,
+    /// The cursor's ray, along which the grabbed spot is `depth` away. It
+    /// stays while the cursor is outside the window or a look-drag has it.
+    ray: Vec3,
+    depth: f32,
+    /// Where the player was and looked last frame.
+    view: Transform,
+    /// From the middle of what is grabbed to the spot, at its size last
+    /// frame. A folder has none, and moves by its middle.
+    anchor: Option<Vec3>,
+    items: Vec<HeldPlace>,
+}
+
+impl Grip {
+    /// Takes `moving` by the `point` of what is grabbed that the cursor's
+    /// `ray` meets in this `view`.
+    fn new(
+        grabbed: Grabbed,
+        moving: &MovingSelection,
+        point: Vec3,
+        ray: Vec3,
+        view: Transform,
+        axis: BillboardFacingAxis,
+        stores: &SelectionDragStores,
+        queries: &SelectionDragQueries,
+    ) -> Self {
+        let surface = grabbed_surface(&grabbed, axis, stores, queries);
+        Self {
+            grabbed,
+            dragging: false,
+            anchor_ray: ray,
+            ray,
+            depth: point.distance(view.translation),
+            view,
+            anchor: surface.map(|surface| surface.anchor),
+            items: held_places(moving, &view, stores, queries),
+        }
+    }
+}
+
 enum PressKind {
     /// A press over a billboard or a selected folder: a quick motionless
-    /// release is a click on it, and a drag past the motion threshold
-    /// free-moves the selection around the player, glued to the cursor ray.
-    Item {
-        grabbed: Grabbed,
-        dragging: bool,
-        /// Cursor ray direction, in the view's frame, when the drag began.
-        /// Each frame's rotation is the delta between total-from-anchor
-        /// arcs, which telescopes to one twist-free arc — chaining raw
-        /// frame-to-frame arcs instead would accumulate roll along curved
-        /// cursor paths (spherical holonomy), visibly orbiting off-center
-        /// items around the grabbed one.
-        anchor_ray: Vec3,
-        /// Cursor ray direction, in the view's frame, last frame; the drag
-        /// rotation is the arc delta from here to the current frame's ray,
-        /// keeping the grabbed item glued under the cursor. Held unchanged
-        /// while the cursor is outside the window or a look-drag has it, so
-        /// what is held keeps its place in the view until it returns.
-        last_ray: Vec3,
-        /// Where the player was and looked last frame, so what is held is
-        /// carried along as they fly and look around.
-        last_view: Transform,
-        /// Logical window cursor position where the held item was last placed
-        /// by a non-look-drag frame (or initially pressed). Kept untouched
-        /// while look-drag warps or moves the pointer so releasing look-drag
-        /// restores the cursor onto the grabbed handle even when the first
-        /// right-drag motion arrived in the same frame as right press.
-        last_pointer_logical: Option<Vec2>,
-        /// Whether right-drag camera look was active last frame (locking and
-        /// warping the cursor to center), so the ray is re-anchored to
-        /// wherever the look-drag leaves the cursor.
-        was_look_dragging: bool,
-    },
+    /// release is a click on it, and until then it holds the selection, which
+    /// goes along with the player and, past the motion threshold, with the
+    /// cursor.
+    Item(Grip),
     /// A press on empty world: a click clears the selection (unless it
     /// extends it), and a drag selects what the box dragged out holds.
     Box {
@@ -459,6 +525,7 @@ impl SelectionState {
             Grabbed::Billboard {
                 image_id,
                 release: ClickRelease::Deselect,
+                ..
             } => {
                 self.selected.remove(&image_id);
             }
@@ -523,16 +590,26 @@ impl SelectionState {
         });
     }
 
-    /// Something selected has moved during the press still held.
+    /// Something selected has moved during the press still held, and stays
+    /// moved: a click would put it back.
     fn moved_this_press(&self) -> bool {
-        self.press.as_ref().is_some_and(|press| press.moved_any)
+        let clicks = |kind: &PressKind| matches!(kind, PressKind::Item(hold) if !hold.dragging);
+        (self.press.as_ref()).is_some_and(|press| press.moved_any && !clicks(&press.kind))
     }
 
     /// A free left-drag of the selection is currently live.
     pub fn drag_active(&self) -> bool {
         self.press
             .as_ref()
-            .is_some_and(|press| matches!(press.kind, PressKind::Item { dragging: true, .. }))
+            .is_some_and(|press| matches!(&press.kind, PressKind::Item(hold) if hold.dragging))
+    }
+
+    /// A free drag moves the placeable, and turns it to the viewer.
+    pub(crate) fn drags_placeable(&self, entity: Entity) -> bool {
+        self.press.as_ref().is_some_and(|press| {
+            matches!(&press.kind, PressKind::Item(hold) if hold.dragging)
+                && press.lifted_placeables.contains(&entity)
+        })
     }
 
     /// A left press is currently holding an item (billboard, folder, or
@@ -542,20 +619,7 @@ impl SelectionState {
     pub fn holds_item(&self) -> bool {
         self.press
             .as_ref()
-            .is_some_and(|press| matches!(press.kind, PressKind::Item { .. }))
-    }
-
-    /// Logical window cursor position of the held item before any right-drag
-    /// camera look began, so releasing look-drag restores the cursor directly
-    /// onto the carried handle.
-    pub(crate) fn drag_cursor_anchor(&self) -> Option<Vec2> {
-        match self.press.as_ref()?.kind {
-            PressKind::Item {
-                last_pointer_logical,
-                ..
-            } => last_pointer_logical,
-            _ => None,
-        }
+            .is_some_and(|press| matches!(press.kind, PressKind::Item(_)))
     }
 
     /// What a drag of the selection moves: the selected folders that show
@@ -605,6 +669,15 @@ struct MovingSelection {
 }
 
 impl MovingSelection {
+    fn has(&self, item: &HeldItem, stores: &SelectionDragStores) -> bool {
+        match item {
+            HeldItem::Image(image_id) => self.images.contains(image_id),
+            HeldItem::Folder(key) => (stores.scene.folders.index_of(key))
+                .is_some_and(|index| self.folders.contains(&index)),
+            HeldItem::Placeable(entity) => self.placeables.contains(entity),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.images.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
     }
@@ -752,6 +825,16 @@ pub struct SelectionDragStores<'w> {
     simulation: Option<Res<'w, crate::scenery::Simulation>>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     tiers: ResMut<'w, BillboardTierStore>,
+    growth: Res<'w, HoverGrowth>,
+}
+
+impl SelectionDragStores<'_> {
+    /// Where an image is in the scene, loaded or not.
+    fn point_position(&self, image_id: usize) -> Option<Vec3> {
+        let index = self.index.get(image_id)?;
+        let point = self.scene.image_points.get(index)?;
+        (point.image_id == image_id).then_some(point.position)
+    }
 }
 
 /// Every placeable's transform and bounds, which the selection writes to move it.
@@ -805,6 +888,171 @@ pub struct SelectionDragQueries<'w, 's> {
     placeable_poses: PlaceablePoses<'w, 's>,
     placeable_transforms: PlaceableTransforms<'w, 's>,
     base_chunk_aabbs: Query<'w, 's, &'static mut Aabb, With<BaseAtlasChunkEntity>>,
+}
+
+/// How many times its own size a picture is drawn.
+fn picture_scale(
+    image_id: usize,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> Option<f32> {
+    let loaded = stores.loading.loaded_entity(image_id);
+    let loaded = loaded.and_then(|entity| queries.billboard_transforms.get(entity).ok());
+    if let Some((_, transform)) = loaded {
+        return Some(transform.scale.x);
+    }
+    let point = stores.scene.image_points.get(stores.index.get(image_id)?)?;
+    Some(point.scale * stores.growth.factor(image_id))
+}
+
+/// The surface of what is `grabbed`, held by its spot, at the size it has now.
+/// `None` for a folder.
+fn grabbed_surface(
+    grabbed: &Grabbed,
+    axis: BillboardFacingAxis,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> Option<HeldSurface> {
+    match *grabbed {
+        Grabbed::Billboard { image_id, spot, .. } => {
+            let scale = picture_scale(image_id, stores, queries)?;
+            Some(HeldSurface::of_picture(scale, spot, axis))
+        }
+        Grabbed::Placeable { entity, spot, .. } => {
+            let (transform, placeable) = queries.placeable_transforms.get(entity).ok()?;
+            let spot = placeable.at_share(spot);
+            Some(HeldSurface::of(placeable, transform.scale, spot, axis))
+        }
+        Grabbed::Folder { .. } => None,
+    }
+}
+
+/// Where the player, whose view is `view`, has everything a drag moves.
+fn held_places(
+    moving: &MovingSelection,
+    view: &Transform,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> Vec<HeldPlace> {
+    let mut images: Vec<usize> = moving.images.iter().copied().collect();
+    images.sort_unstable();
+    let images = images.into_iter().filter_map(|image_id| {
+        let loaded = stores.loading.loaded_entity(image_id);
+        let loaded = loaded.and_then(|entity| queries.billboard_transforms.get(entity).ok());
+        let position = loaded.map(|(_, transform)| transform.translation);
+        let position = position.or_else(|| stores.point_position(image_id))?;
+        Some((
+            HeldItem::Image(image_id),
+            Transform::from_translation(position),
+        ))
+    });
+    let folders = moving.folders.iter().map(|&index| {
+        let folder = &stores.scene.folders.folders[index];
+        let home = Transform::from_translation(folder.home);
+        (HeldItem::Folder(folder.key.clone()), home)
+    });
+    let mut placeables: Vec<Entity> = moving.placeables.iter().copied().collect();
+    placeables.sort_unstable();
+    let placeables = placeables.into_iter().filter_map(|entity| {
+        let (transform, _) = queries.placeable_transforms.get(entity).ok()?;
+        Some((HeldItem::Placeable(entity), *transform))
+    });
+    let into_view = view.rotation.inverse();
+    images
+        .chain(folders)
+        .chain(placeables)
+        .map(|(item, home)| HeldPlace {
+            item,
+            seen: into_view * (home.translation - view.translation),
+            home,
+        })
+        .collect()
+}
+
+/// Puts a held item somewhere in the world, a placeable also turned some way.
+/// Whether that moved it.
+fn put(
+    item: &HeldItem,
+    place: Vec3,
+    rotation: Option<Quat>,
+    pose: &DragPose,
+    stores: &mut SelectionDragStores,
+    queries: &mut SelectionDragQueries,
+) -> bool {
+    match *item {
+        HeldItem::Image(image_id) => {
+            let loaded = stores.loading.loaded_entity(image_id);
+            let loaded =
+                loaded.and_then(|entity| queries.billboard_transforms.get_mut(entity).ok());
+            if let Some((_, mut transform)) = loaded {
+                if transform.translation == place {
+                    return false;
+                }
+                pose.place(&mut transform, place);
+            } else if stores.point_position(image_id).is_none_or(|at| at == place) {
+                return false;
+            }
+            let chunks = Some(&mut queries.base_chunk_aabbs);
+            move_point(image_id, place, stores, chunks);
+            true
+        }
+        HeldItem::Folder(ref key) => {
+            let Some(index) = stores.scene.folders.index_of(key) else {
+                return false;
+            };
+            let delta = place - stores.scene.folders.folders[index].home;
+            shift_folder(index, delta, pose, stores, queries);
+            delta != Vec3::ZERO
+        }
+        HeldItem::Placeable(entity) => {
+            let Ok((mut transform, _)) = queries.placeable_transforms.get_mut(entity) else {
+                return false;
+            };
+            let to = Transform {
+                translation: place,
+                rotation: rotation.unwrap_or(transform.rotation),
+                scale: transform.scale,
+            };
+            transform.set_if_neq(to)
+        }
+    }
+}
+
+/// Puts everything held back where it was when the press began.
+fn put_back(
+    items: &[HeldPlace],
+    axis: BillboardFacingAxis,
+    stores: &mut SelectionDragStores,
+    queries: &mut SelectionDragQueries,
+) {
+    let Ok((_, _, camera)) = queries.camera.single() else {
+        return;
+    };
+    let pose = DragPose::of(camera, axis);
+    for HeldPlace { item, home, .. } in items {
+        let rotation = Some(home.rotation);
+        put(item, home.translation, rotation, &pose, stores, queries);
+    }
+}
+
+/// The pose a picture is drawn with, seen from `view`.
+fn drawn_picture(
+    image_id: usize,
+    view: &Transform,
+    axis: BillboardFacingAxis,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> Option<Transform> {
+    let loaded = stores.loading.loaded_entity(image_id);
+    let loaded = loaded.and_then(|entity| queries.billboard_transforms.get(entity).ok());
+    let mut pose = match loaded {
+        Some((_, transform)) => *transform,
+        None => Transform::from_translation(stores.point_position(image_id)?)
+            .with_scale(Vec3::splat(picture_scale(image_id, stores, queries)?)),
+    };
+    let position = pose.translation;
+    DragPose::of(view, axis).place(&mut pose, position);
+    Some(pose)
 }
 
 /// Selects every picture the scene shows full size, every closed folder
@@ -870,7 +1118,6 @@ pub fn handle_selection_and_drag(
     real_time: Res<Time<Real>>,
     input: ControlInput,
     pointer: Res<ScenePointer>,
-    right_drag: Option<Res<RightDragCursorState>>,
     facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
     gizmo: Res<TranslateGizmo>,
@@ -894,7 +1141,8 @@ pub fn handle_selection_and_drag(
 
     if pointer.ended() {
         let selection = &mut *selection;
-        if let Some(press) = selection.press.take() {
+        let flown_to = double_clicked_picture(&pointer, &stores.scene);
+        if let Some(mut press) = selection.press.take() {
             if let PressKind::Box {
                 extend, dragging, ..
             } = press.kind
@@ -909,17 +1157,30 @@ pub fn handle_selection_and_drag(
             }
             let moving = selection.moving(&stores.scene.folders);
             let snap = billboard_controls.snap_to_grid;
-            let followed_pointer = matches!(press.kind, PressKind::Item { .. });
-            if let PressKind::Item {
-                grabbed, dragging, ..
-            } = press.kind
-            {
-                if !dragging && pointer.clicked() {
+            let followed_pointer = matches!(press.kind, PressKind::Item(_));
+            if let PressKind::Item(hold) = press.kind {
+                if pointer.clicked() {
+                    // It went along with a player who was flying.
+                    if press.moved_any {
+                        put_back(&hold.items, facing.axis, &mut stores, &mut queries);
+                        press.moved_any = false;
+                    }
                     selection.release_click(
-                        grabbed,
+                        hold.grabbed,
                         &mut stores.folder_view,
                         real_time.elapsed_secs(),
                     );
+                } else if press.moved_any {
+                    // Not yet told where it became no click only now.
+                    for held in &hold.items {
+                        if let HeldItem::Placeable(entity) = held.item {
+                            lift_placeable(
+                                entity,
+                                &mut press.lifted_placeables,
+                                &mut stores.placeable_moves,
+                            );
+                        }
+                    }
                 }
                 if press.moved_any
                     && snap
@@ -953,7 +1214,10 @@ pub fn handle_selection_and_drag(
                     .images
                     .iter()
                     .filter_map(|&image_id| {
-                        Some((image_id, stores.loading.loaded_point(image_id)?.position))
+                        let loaded = stores.loading.loaded_point(image_id);
+                        let position = loaded.map(|point| point.position);
+                        let position = position.or_else(|| stores.point_position(image_id))?;
+                        Some((image_id, position))
                     })
                     .collect();
                 let folders: Vec<(usize, Vec3)> = moving
@@ -978,15 +1242,16 @@ pub fn handle_selection_and_drag(
                 );
             }
         }
+        // The second click does not undo the first.
+        if let Some(image_id) = flown_to {
+            selection.select_only_images([image_id]);
+        }
         return;
     }
 
     let selection = &mut *selection;
 
     if let Some(owner) = pointer.pressed() {
-        let Ok((_, _, camera_transform)) = queries.camera.single() else {
-            return;
-        };
         let extend = input.pressed(Action::AddToSelection);
         let hit = match owner {
             PointerOwner::Nobody | PointerOwner::Interface => return,
@@ -1047,39 +1312,44 @@ pub fn handle_selection_and_drag(
             (PointerTarget::Surface(entity), Region::Handle)
                 if queries.placeable_poses.contains(*entity) =>
             {
+                let placeable = queries.placeable_transforms.get(*entity);
                 Grabbed::Placeable {
                     entity: *entity,
-                    grab_local: hit.local,
+                    spot: placeable.map_or(Vec2::ZERO, |(_, it)| it.share_of(hit.local)),
                     release: selection.press_placeable(*entity, extend),
                 }
             }
-            (PointerTarget::Picture(image_id), _) => Grabbed::Billboard {
-                image_id: *image_id,
-                release: selection.press_billboard(*image_id, extend),
-            },
+            (PointerTarget::Picture(image_id), _) => {
+                let drawn =
+                    drawn_picture(*image_id, pointer.view(), facing.axis, &stores, &queries);
+                let to_local = |pose: Transform| pose.compute_affine().inverse();
+                Grabbed::Billboard {
+                    image_id: *image_id,
+                    spot: drawn.map_or(Vec2::ZERO, |pose| {
+                        to_local(pose).transform_point3(hit.point).truncate()
+                    }),
+                    release: selection.press_billboard(*image_id, extend),
+                }
+            }
             // Its owner's.
             _ => return,
         };
-        let Some(view_ray) = pointer.view_ray() else {
+        let Some(ray) = pointer.view_ray() else {
             return;
         };
-        selection.press = Some(PressState::new(PressKind::Item {
+        let moving = selection.moving(&stores.scene.folders);
+        let held = Grip::new(
             grabbed,
-            dragging: false,
-            anchor_ray: view_ray,
-            last_ray: view_ray,
-            last_view: *camera_transform,
-            last_pointer_logical: pointer.cursor(),
-            was_look_dragging: right_drag
-                .as_deref()
-                .is_some_and(RightDragCursorState::cursor_locked_or_restoring),
-        }));
-        // If no wheel tick arrived on the grab frame itself, finish here; if
-        // one did, fall straight through so it adjusts distance immediately
-        // (`apply_fly_speed_wheel` runs after selection and sees the hold).
-        if pointer.wheel() == 0.0 {
-            return;
-        }
+            &moving,
+            hit.point,
+            ray,
+            *pointer.view(),
+            facing.axis,
+            &stores,
+            &queries,
+        );
+        selection.press = Some(PressState::new(PressKind::Item(held)));
+        return;
     }
 
     if selection.press.is_none() {
@@ -1105,308 +1375,218 @@ pub fn handle_selection_and_drag(
     let Ok((camera, _, camera_transform)) = queries.camera.single() else {
         return;
     };
-    let camera_position = camera_transform.translation;
     let fresh_camera_pose = GlobalTransform::from(*camera_transform);
     let pose = DragPose::of(camera_transform, facing.axis);
 
     match &mut press.kind {
-        PressKind::Item {
-            grabbed,
-            dragging,
-            anchor_ray,
-            last_ray,
-            last_view,
-            last_pointer_logical,
-            was_look_dragging,
-            ..
-        } => {
-            let look_dragging = right_drag
-                .as_deref()
-                .is_some_and(RightDragCursorState::cursor_locked_or_restoring);
+        PressKind::Item(hold) => {
             let scroll_steps = pointer.wheel();
-            if !*dragging {
-                if scroll_steps == 0.0 && !pointer.drags() {
-                    // Flight or camera look before the drag threshold is crossed
-                    // must not later count as a carry displacement or turn, so
-                    // keep the anchors fresh while still below the threshold.
-                    *last_view = *camera_transform;
-                    *was_look_dragging = look_dragging;
-                    return;
-                }
-                *dragging = true;
+            let view = *camera_transform;
+            let view_before = std::mem::replace(&mut hold.view, view);
+            let is_click =
+                pointer.may_click() && scroll_steps == 0.0 && view.rotation == view_before.rotation;
+            // While it may be a click, the mouse is only trembling. With the
+            // cursor outside the window, or looking around, the ray stays.
+            let ray_before = hold.ray;
+            if let Some(ray) = pointer.view_ray().filter(|_| !is_click) {
+                hold.ray = ray;
             }
-            if moving.is_empty() {
+            // The arc the cursor's ray swept in the view since last frame.
+            let swept = if hold.ray == ray_before {
+                Quat::IDENTITY
+            } else {
+                // Re-anchor before the anchor arc nears 180°, where
+                // `from_rotation_arc` degenerates; path independence is only
+                // interrupted across this rare boundary.
+                if hold.anchor_ray.dot(hold.ray) < 0.0 {
+                    hold.anchor_ray = ray_before;
+                }
+                cursor_drag_rotation(hold.anchor_ray, ray_before, hold.ray)
+            };
+            hold.items.retain(|held| moving.has(&held.item, &stores));
+            if hold.items.is_empty() {
                 return;
             }
 
-            let distance_scale = DRAG_DISTANCE_SCROLL_FACTOR.powf(scroll_steps);
-            let view = *camera_transform;
-            let view_before = std::mem::replace(last_view, view);
-            // A look-drag locks and warps the cursor to the screen's center,
-            // so what is held keeps its place in the view until it ends.
-            let view_ray = pointer.view_ray().filter(|_| !look_dragging);
-            let after_look = std::mem::replace(was_look_dragging, look_dragging);
-            // The arc the cursor ray swept in the view since last frame.
-            let swept = match view_ray {
-                Some(ray) if after_look => {
-                    *anchor_ray = ray;
-                    *last_ray = ray;
-                    Quat::IDENTITY
-                }
-                Some(ray) if ray != *last_ray => {
-                    // Re-anchor before the anchor arc nears 180°, where
-                    // `from_rotation_arc` degenerates; path independence
-                    // is only interrupted across this rare boundary.
-                    if anchor_ray.dot(ray) < 0.0 {
-                        *anchor_ray = *last_ray;
-                    }
-                    let swept = cursor_drag_rotation(*anchor_ray, *last_ray, ray);
-                    *last_pointer_logical = pointer.cursor();
-                    swept
-                }
-                // A still cursor (or one outside the window) contributes
-                // no rotation; flight, look and scroll still apply.
-                _ => Quat::IDENTITY,
-            };
-            let ray_before = std::mem::replace(last_ray, view_ray.unwrap_or(*last_ray));
-            // Everything held keeps its place in the view but for that arc:
-            // flying and looking around carry it along.
-            let rotation = if swept == Quat::IDENTITY && view.rotation == view_before.rotation {
-                Quat::IDENTITY
-            } else {
-                view.rotation * swept * view_before.rotation.inverse()
-            };
-
-            // A held placeable faces the viewer, with the grabbed spot under
-            // the pointer. What it lacks of that (grabbed from the side, or
-            // flown past before the drag began) goes away smoothly.
-            let remaining = hold_remaining(real_time.delta_secs());
-            let surface_of = |entity: Entity, transform: &Transform, placeable: &Placeable| {
-                let spot = match *grabbed {
-                    Grabbed::Placeable {
-                        entity: held,
-                        grab_local,
-                        ..
-                    } if held == entity => grab_local,
-                    _ => Vec2::ZERO,
-                };
-                HeldSurface::of(placeable, transform.scale, spot, facing.axis)
-            };
+            // A held placeable faces the viewer. What it lacks of that when it
+            // is grabbed goes away smoothly.
+            let gripped = grabbed_surface(&hold.grabbed, facing.axis, &stores, &queries);
+            let seconds = real_time.delta_secs();
+            let remaining = hold_remaining(seconds);
             let mut settling = false;
-            let mut turns: HashMap<Entity, Quat> = HashMap::new();
-            let mut held = None;
-            for &entity in &moving.placeables {
+            let mut turned: HashMap<Entity, (HeldSurface, Quat, Quat)> = HashMap::new();
+            for held in &hold.items {
+                let HeldItem::Placeable(entity) = held.item else {
+                    continue;
+                };
                 let Ok((transform, placeable)) = queries.placeable_transforms.get(entity) else {
                     continue;
                 };
-                let surface = surface_of(entity, transform, placeable);
-                let spot = transform.translation + transform.rotation * surface.anchor
-                    - view_before.translation;
+                let (surface, spot) = match gripped {
+                    Some(surface) if hold.grabbed.is(&held.item) => {
+                        (surface, ray_before * hold.depth)
+                    }
+                    _ => {
+                        let middle =
+                            HeldSurface::of(placeable, transform.scale, Vec2::ZERO, facing.axis);
+                        (middle, held.seen)
+                    }
+                };
+                let rotation = view_before.rotation.inverse() * transform.rotation;
                 let turn = surface
                     .rotation_at(spot, &view_before)
-                    .map_or(Quat::IDENTITY, |faced| faced.inverse() * transform.rotation);
+                    .map_or(Quat::IDENTITY, |faced| faced.inverse() * rotation);
                 settling |= !is_settled(turn);
-                turns.insert(entity, settle(turn, remaining));
-                if matches!(*grabbed, Grabbed::Placeable { entity: held, .. } if held == entity) {
-                    let slip = (view_before.rotation.inverse() * spot)
-                        .try_normalize()
-                        .map_or(Quat::IDENTITY, |seen| {
-                            Quat::from_rotation_arc(ray_before, seen)
-                        });
-                    settling |= !is_settled(slip);
-                    let aim = view.rotation * (settle(slip, remaining) * *last_ray);
-                    held = Some((entity, surface, *transform, spot, aim));
-                }
+                turned.insert(entity, (surface, rotation, settle(turn, remaining)));
             }
 
-            if rotation == Quat::IDENTITY
-                && view.translation == view_before.translation
-                && scroll_steps == 0.0
-                && !settling
-            {
+            let anchor = gripped.map(|surface| surface.anchor);
+            let goes = swept != Quat::IDENTITY
+                || view != view_before
+                || scroll_steps != 0.0
+                || anchor != hold.anchor;
+            // It is no click any more, and went along with a flight before.
+            let is_taken = !is_click && !hold.dragging && (press.moved_any || pointer.drags());
+            if !(goes || is_taken || hold.dragging && settling) {
                 return;
             }
+            hold.anchor = anchor;
+            hold.dragging |= !is_click;
+            let dragging = hold.dragging;
 
+            // The grabbed spot stays on the cursor's ray, at the first
+            // feasible depth from the desired one outward where everything
+            // held with it clears its minimum distance, and everything else
+            // moves with it (preserving rigid pairwise spacing and exact
+            // cursor alignment).
             let min_distance = stores.scene.billboard_world_size;
-            let rot_offset = |position: Vec3| rotation * (position - view_before.translation);
-            // The grabbed spot stays on the cursor ray, at the first feasible
-            // depth >= desired_depth where everything held with it clears its
-            // minimum camera distance floor, and everything else moves with
-            // it (preserving rigid pairwise spacing and exact cursor
-            // alignment).
-            let dominant_floor_blocker =
-                |total_shift: Vec3, dir: Vec3| -> Option<(Vec3, f32, f32)> {
-                    let mut worst: Option<(Vec3, f32, f32)> = None;
-                    let mut check = |position: Vec3| {
-                        let rot_before = rot_offset(position);
-                        let floor = min_distance.min(rot_before.length());
-                        let after = rot_before + total_shift;
-                        let dist_sq = after.length_squared();
-                        let floor_tol = (floor - 1e-5).max(0.0);
-                        if dist_sq < floor_tol * floor_tol {
-                            // Unique positive root of `|after + s * dir|^2 = floor^2`,
-                            // rationalized for `b >= 0` to avoid cancellation.
-                            let b = f64::from(after.dot(dir));
-                            let gap =
-                                (f64::from(floor) * f64::from(floor) - f64::from(dist_sq)).max(0.0);
-                            let root = (b * b + gap).sqrt();
-                            let s = if b >= 0.0 {
-                                gap / (b + root)
-                            } else {
-                                -b + root
-                            };
-                            let s = s.max(1e-5) as f32;
-                            if worst.is_none_or(|(_, _, prev)| s > prev) {
-                                worst = Some((rot_before, floor, s));
-                            }
-                        }
+            let distance_scale = DRAG_DISTANCE_SCROLL_FACTOR.powf(scroll_steps);
+            let desired_depth = scale_depth(hold.depth, distance_scale, min_distance);
+            for held in &mut hold.items {
+                held.seen = swept * held.seen;
+            }
+            let grabbed = hold
+                .items
+                .iter()
+                .position(|held| hold.grabbed.is(&held.item));
+            let in_hand = gripped.zip(grabbed);
+            let mut in_hand_rotation = None;
+            match in_hand {
+                Some((surface, grabbed)) if matches!(hold.grabbed, Grabbed::Placeable { .. }) => {
+                    let HeldItem::Placeable(entity) = hold.items[grabbed].item else {
+                        return;
                     };
-                    for (billboard, transform) in &queries.billboard_transforms {
-                        if moving.images.contains(&billboard.image_id) {
-                            check(transform.translation);
-                        }
-                    }
-                    for &image_id in &moving.images {
-                        if stores.loading.loaded_entity(image_id).is_some() {
-                            continue;
-                        }
-                        if let Some(current) = stores
-                            .index
-                            .get(image_id)
-                            .and_then(|idx| stores.scene.image_points.get(idx))
-                            .filter(|point| point.image_id == image_id)
-                            .map(|point| point.position)
-                        {
-                            check(current);
-                        }
-                    }
-                    for &folder in &moving.folders {
-                        check(stores.scene.folders.folders[folder].home);
-                    }
-                    for &entity in &moving.placeables {
-                        // The grabbed one keeps its distance by its spot.
-                        if held.is_some_and(|(held, ..)| held == entity) {
-                            continue;
-                        }
-                        if let Ok((transform, _)) = queries.placeable_transforms.get(entity) {
-                            check(transform.translation);
-                        }
-                    }
-                    worst
-                };
-            let moving_count = moving.images.len() + moving.folders.len() + moving.placeables.len();
-            let held_pose = match held {
-                Some((entity, surface, transform, spot, aim)) => {
-                    let desired_depth =
-                        scale_offset_depth(rotation * spot, distance_scale, min_distance).length();
-                    let turn = turns.get(&entity).copied().unwrap_or_default();
+                    let Some(&(_, rotation, turn)) = turned.get(&entity) else {
+                        return;
+                    };
+                    let from = hold.items[grabbed].seen;
+                    // How far the view and the cursor turn it in the world.
+                    let free =
+                        rotation_angle(view.rotation * swept * view_before.rotation.inverse());
+                    let now = view.rotation.inverse() * view_before.rotation * rotation;
+                    let ray = hold.ray;
                     let solve_at_depth = |depth: f32| {
-                        let spot = aim * depth.max(1e-4);
-                        let next_rotation = surface
-                            .rotation_at(spot, &view)
-                            .map_or(rotation * transform.rotation, |faced| faced * turn);
-                        let origin = spot - next_rotation * surface.anchor;
-                        (next_rotation, origin - rot_offset(transform.translation))
+                        let spot = ray * depth.max(1e-4);
+                        let rotation = match surface.rotation_at(spot, &view) {
+                            Some(faced) if surface.turns_about_an_axis() => {
+                                turned_over(now, faced * turn, free, seconds)
+                            }
+                            Some(faced) => faced * turn,
+                            None => swept * rotation,
+                        };
+                        (rotation, spot - rotation * surface.anchor - from)
                     };
-                    let Some((next_rotation, shift)) = nearest_clear_pose(
+                    let items = &hold.items;
+                    let dominant_floor_blocker = |shift: Vec3| {
+                        let others = items.iter().enumerate();
+                        // The grabbed one keeps its distance by its spot.
+                        others
+                            .filter(|(index, _)| *index != grabbed)
+                            .filter_map(|(_, held)| {
+                                floor_blocker(held.seen, shift, ray, min_distance)
+                            })
+                            .reduce(|worst, next| if next.2 > worst.2 { next } else { worst })
+                    };
+                    let Some((depth, (rotation, shift))) = nearest_clear_pose(
                         desired_depth,
                         min_distance,
-                        64 + moving_count.saturating_mul(2),
+                        64 + hold.items.len().saturating_mul(2),
                         solve_at_depth,
-                        |shift| dominant_floor_blocker(shift, aim),
+                        dominant_floor_blocker,
                     ) else {
                         return;
                     };
-                    Some((entity, next_rotation, shift))
+                    hold.depth = depth;
+                    in_hand_rotation = Some((entity, rotation));
+                    for held in &mut hold.items {
+                        held.seen += shift;
+                    }
                 }
-                None => None,
-            };
-            let dragged_to = |position: Vec3| match held_pose {
-                Some((_, _, shift)) => camera_position + rot_offset(position) + shift,
-                None => {
-                    camera_position
-                        + scale_offset_depth(rot_offset(position), distance_scale, min_distance)
+                _ => {
+                    hold.depth = desired_depth;
+                    for held in &mut hold.items {
+                        held.seen = scale_offset_depth(held.seen, distance_scale, min_distance);
+                    }
+                    // Pictures always face the viewer, so this one does at once.
+                    if let Some((surface, grabbed)) = in_hand {
+                        let spot = hold.ray * desired_depth;
+                        if let Some(faced) = surface.rotation_at(spot, &view) {
+                            let mut seen = spot - faced * surface.anchor;
+                            // Near a pole of its axis no way it faces has the
+                            // spot there, and it is drawn facing from where it
+                            // is. So it goes no further aside than that.
+                            if surface.turns_about_an_axis() {
+                                let right = faced * Vec3::X;
+                                seen -= right * right.dot(seen);
+                            }
+                            hold.items[grabbed].seen = seen;
+                        }
+                    }
                 }
-            };
-            for (billboard, mut transform) in &mut queries.billboard_transforms {
-                if !moving.images.contains(&billboard.image_id) {
-                    continue;
-                }
-                let position = dragged_to(transform.translation);
-                if position == transform.translation {
-                    continue;
-                }
-                place_item(
-                    &mut transform,
-                    billboard.image_id,
-                    position,
-                    &pose,
-                    &mut stores,
-                    Some(&mut queries.base_chunk_aabbs),
-                );
-                press.moved_any = true;
             }
-            for &image_id in &moving.images {
-                if stores.loading.loaded_entity(image_id).is_some() {
-                    continue;
-                }
-                let Some(current) = stores
-                    .index
-                    .get(image_id)
-                    .and_then(|idx| stores.scene.image_points.get(idx))
-                    .filter(|point| point.image_id == image_id)
-                    .map(|point| point.position)
-                else {
-                    continue;
+
+            for held in &hold.items {
+                let place = view.translation + view.rotation * held.seen;
+                let rotation = match held.item {
+                    HeldItem::Placeable(entity) => {
+                        let Some(&(surface, rotation, turn)) = turned.get(&entity) else {
+                            continue;
+                        };
+                        let seen = match in_hand_rotation {
+                            Some((in_hand, rotation)) if in_hand == entity => rotation,
+                            _ => surface
+                                .rotation_at(held.seen, &view)
+                                .map_or(swept * rotation, |faced| faced * turn),
+                        };
+                        Some(view.rotation * seen)
+                    }
+                    _ => None,
                 };
-                let position = dragged_to(current);
-                if position == current {
-                    continue;
-                }
-                move_point(
-                    image_id,
-                    position,
-                    &mut stores,
-                    Some(&mut queries.base_chunk_aabbs),
-                );
-                stores
-                    .catalog_load_task
-                    .arrangement()
-                    .place(image_id, ManualPlacement::Loose(position));
-                press.moved_any = true;
-            }
-            for &folder in &moving.folders {
-                let home = stores.scene.folders.folders[folder].home;
-                shift_folder(
-                    folder,
-                    dragged_to(home) - home,
+                let moved = put(
+                    &held.item,
+                    place,
+                    rotation,
                     &pose,
                     &mut stores,
                     &mut queries,
                 );
-                press.moved_any = true;
-            }
-            for &entity in &moving.placeables {
-                let Ok((mut transform, placeable)) = queries.placeable_transforms.get_mut(entity)
-                else {
+                press.moved_any |= moved;
+                if !dragging || !moved && !is_taken {
                     continue;
-                };
-                let new_translation = dragged_to(transform.translation);
-                transform.rotation = match held_pose {
-                    Some((held, next_rotation, _)) if held == entity => next_rotation,
-                    _ => surface_of(entity, &transform, placeable)
-                        .rotation_at(new_translation - camera_position, &view)
-                        .map_or(rotation * transform.rotation, |faced| {
-                            faced * turns.get(&entity).copied().unwrap_or_default()
-                        }),
-                };
-                transform.translation = new_translation;
-                lift_placeable(
-                    entity,
-                    &mut press.lifted_placeables,
-                    &mut stores.placeable_moves,
-                );
-                press.moved_any = true;
+                }
+                match held.item {
+                    // Out of every folder until it is dropped.
+                    HeldItem::Image(image_id) => {
+                        let mut arrangement = stores.catalog_load_task.arrangement();
+                        arrangement.place(image_id, ManualPlacement::Loose(place));
+                    }
+                    HeldItem::Placeable(entity) => lift_placeable(
+                        entity,
+                        &mut press.lifted_placeables,
+                        &mut stores.placeable_moves,
+                    ),
+                    HeldItem::Folder(_) => {}
+                }
             }
         }
         PressKind::Box { .. } => {}
@@ -1470,13 +1650,7 @@ pub fn handle_selection_and_drag(
                 if stores.loading.loaded_entity(image_id).is_some() {
                     continue;
                 }
-                let Some(current) = stores
-                    .index
-                    .get(image_id)
-                    .and_then(|idx| stores.scene.image_points.get(idx))
-                    .filter(|point| point.image_id == image_id)
-                    .map(|point| point.position)
-                else {
+                let Some(current) = stores.point_position(image_id) else {
                     continue;
                 };
                 let position = current + delta;
@@ -1525,6 +1699,21 @@ const FACING_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// view's up axis.
 const FACING_LEVEL_REACH: f32 = 0.9;
 
+/// How fast a surface that turns about an axis of the world turns over, in
+/// radians per second. Seen along that axis, the smallest move asks for a
+/// half turn.
+const TURN_OVER_SPEED: f32 = 4.0 * std::f32::consts::PI;
+
+/// `from` turned toward `to`, by `free` radians and what [`TURN_OVER_SPEED`]
+/// allows in a frame of `seconds`.
+pub(crate) fn turned_over(from: Quat, to: Quat, free: f32, seconds: f32) -> Quat {
+    from.rotate_towards(to, free + TURN_OVER_SPEED * seconds.min(0.05))
+}
+
+fn rotation_angle(rotation: Quat) -> f32 {
+    rotation.angle_between(Quat::IDENTITY)
+}
+
 /// Share of a turn left to settle after a frame of `seconds`. A slow frame
 /// counts as a short one, so it is no jump either.
 fn hold_remaining(seconds: f32) -> f32 {
@@ -1571,30 +1760,43 @@ impl HeldSurface {
         }
     }
 
-    /// The item's rotation with its spot at `spot` from the viewer. `None`
-    /// where no direction is level: a quarter turn above or below the middle
-    /// of the view, out of sight.
+    /// A picture, held by `spot` in its own plane.
+    fn of_picture(scale: f32, spot: Vec2, axis: BillboardFacingAxis) -> Self {
+        let spot = spot * scale;
+        Self {
+            facing: HeldFacing::Billboard,
+            billboard_axis: axis,
+            anchor: spot.extend(0.0),
+            to_middle: -spot,
+        }
+    }
+
+    /// Kept upright along one axis of the world, as billboards can be.
+    fn turns_about_an_axis(&self) -> bool {
+        self.facing == HeldFacing::Billboard && self.billboard_axis != BillboardFacingAxis::All
+    }
+
+    /// The item's rotation with its spot at `spot` from the viewer, both in
+    /// the view's frame. `None` where no direction is level: a quarter turn
+    /// above or below the middle of the view, out of sight.
     fn rotation_at(&self, spot: Vec3, view: &Transform) -> Option<Quat> {
         match self.facing {
-            HeldFacing::Viewer => {
-                let in_view = view.rotation.inverse() * spot;
-                facing_rotation_in_view(in_view, self.to_middle)
-                    .map(|rotation| view.rotation * rotation)
-            }
+            HeldFacing::Viewer => facing_rotation_in_view(spot, self.to_middle),
             HeldFacing::Billboard => {
-                // Turned about an axis, it turns by where its origin is,
-                // which its turning moves by less than the item's size.
-                let mut rotation = view.rotation;
-                for _ in 0..4 {
-                    let to_viewer = (rotation * self.anchor - spot).try_normalize()?;
-                    rotation = billboard_rotation(
-                        to_viewer,
+                let any = view.rotation.inverse()
+                    * billboard_rotation(
+                        Vec3::ZERO,
                         view.rotation * Vec3::Z,
                         view.rotation * Vec3::Y,
                         self.billboard_axis,
                     );
+                if !self.turns_about_an_axis() {
+                    return Some(any);
                 }
-                Some(rotation)
+                // About its axis it turns so that its origin faces the
+                // viewer, which the billboard's owner goes by.
+                let yaw = facing_yaw(any.inverse() * spot, -self.anchor.x);
+                Some(any * Quat::from_rotation_y(yaw))
             }
         }
     }
@@ -1622,10 +1824,20 @@ fn facing_rotation_in_view(spot: Vec3, to_middle: Vec2) -> Option<Quat> {
         .min(FACING_LEVEL_REACH * across / to_middle.x.abs())
         .min(1.0);
     let to_faced = to_middle * reach;
-    let yaw = (-spot.x).atan2(-spot.z) - (to_faced.x / across).asin();
+    let yaw = facing_yaw(spot, to_faced.x);
     let ahead = (across * across - to_faced.x * to_faced.x).sqrt();
     let pitch = spot.y.atan2(ahead) + (to_faced.y / spot.y.hypot(ahead)).asin();
     Some(Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch))
+}
+
+/// How far about its up a surface with one spot at `spot` turns for what is
+/// `to_faced` to the right of that spot to face the viewer. With the spot
+/// too near the viewer's up axis for that, it turns as far as it can and
+/// still have the spot in front.
+fn facing_yaw(spot: Vec3, to_faced: f32) -> f32 {
+    let across = spot.x.hypot(spot.z).max(f32::MIN_POSITIVE);
+    let aside = (to_faced / across).clamp(-FACING_LEVEL_REACH, FACING_LEVEL_REACH);
+    (-spot.x).atan2(-spot.z) - aside.asin()
 }
 
 /// The pose of a held item, as `solve` gives it (rotation, and the shift it
@@ -1645,7 +1857,7 @@ fn nearest_clear_pose(
     max_steps: usize,
     solve: impl Fn(f32) -> (Quat, Vec3),
     blocker: impl Fn(Vec3) -> Option<(Vec3, f32, f32)>,
-) -> Option<(Quat, Vec3)> {
+) -> Option<(f32, (Quat, Vec3))> {
     let bisect = |mut blocked: f32,
                   mut clear: f32,
                   mut best: (Quat, Vec3),
@@ -1666,7 +1878,7 @@ fn nearest_clear_pose(
     let mut pose = solve(depth);
     for _ in 0..max_steps {
         let Some((before, floor, step)) = blocker(pose.1) else {
-            return Some(pose);
+            return Some((depth, pose));
         };
         let floor = (floor - 1e-5).max(0.0);
         let clears = |shift: Vec3| (before + shift).length_squared() >= floor * floor;
@@ -1678,7 +1890,7 @@ fn nearest_clear_pose(
         };
     }
     if blocker(pose.1).is_none() {
-        return Some(pose);
+        return Some((depth, pose));
     }
     // Many overlapping items: go outward until everything clears, and back
     // to the boundary.
@@ -1687,12 +1899,37 @@ fn nearest_clear_pose(
     for _ in 0..24 {
         let candidate = solve(depth + step);
         if clears(candidate.1) {
-            return Some(bisect(depth, depth + step, candidate, &clears).1);
+            return Some(bisect(depth, depth + step, candidate, &clears));
         }
         depth += step;
         step *= 2.0;
     }
     None
+}
+
+/// Where a held item at `before`, moved by `shift`, is nearer the player than
+/// it may be: that, its floor, and how much further along `ray` clears it. One
+/// that already was nearer may stay as near.
+fn floor_blocker(
+    before: Vec3,
+    shift: Vec3,
+    ray: Vec3,
+    min_distance: f32,
+) -> Option<(Vec3, f32, f32)> {
+    let floor = min_distance.min(before.length());
+    let after = before + shift;
+    let dist_sq = after.length_squared();
+    let floor_tol = (floor - 1e-5).max(0.0);
+    if dist_sq >= floor_tol * floor_tol {
+        return None;
+    }
+    // Unique positive root of `|after + s * ray|^2 = floor^2`, rationalized
+    // for `b >= 0` to avoid cancellation.
+    let b = f64::from(after.dot(ray));
+    let gap = (f64::from(floor) * f64::from(floor) - f64::from(dist_sq)).max(0.0);
+    let root = (b * b + gap).sqrt();
+    let step = if b >= 0.0 { gap / (b + root) } else { root - b };
+    Some((before, floor, step.max(1e-5) as f32))
 }
 
 /// Tells a placeable's owner it started moving, the first time it moves
@@ -1892,7 +2129,17 @@ fn move_point(
                 point.position = position;
             }
         }
+        stores.scene.changed_pictures.note(image_id);
     }
+}
+
+/// Moves a picture as a drag of it does.
+#[cfg(test)]
+pub(crate) fn move_picture_for_test(
+    In((image_id, position)): In<(usize, Vec3)>,
+    mut stores: SelectionDragStores,
+) {
+    move_point(image_id, position, &mut stores, None);
 }
 
 /// Moves a folder by `delta` with everything in it: the folders nested in
@@ -2103,14 +2350,16 @@ pub(crate) fn offer_translate_gizmo(
     gizmo: Option<Res<TranslateGizmo>>,
     selection: Option<Res<SelectionState>>,
 ) {
-    let (Some((ray_origin, ray_direction)), Some(gizmo), Some(selection)) =
-        (offers.ray(), gizmo, selection)
-    else {
+    let (Some(gizmo), Some(selection)) = (gizmo, selection) else {
         return;
     };
     if gizmo.root.is_none() || selection.is_empty() {
         return;
     }
+    offers.keep_held(|held| matches!(held, PointerTarget::TranslateGizmo(_)));
+    let Some((ray_origin, ray_direction)) = offers.ray() else {
+        return;
+    };
     let axis = hit_translate_gizmo_axis(gizmo.origin, gizmo.scale, ray_origin, ray_direction);
     if let Some(axis) = axis {
         offers.offer(
@@ -2415,10 +2664,18 @@ fn cursor_drag_rotation(
         * Quat::from_rotation_arc(anchor_direction, previous_direction).inverse()
 }
 
-/// Rescales a camera-relative offset's length by `distance_scale` for the
+/// Rescales a distance from the camera by `distance_scale` for the
 /// scroll-wheel distance control. The depth never drops below `min_distance`
 /// — and an item already inside it only holds or grows — so the selection
 /// cannot be scrolled into the player.
+fn scale_depth(depth: f32, distance_scale: f32, min_distance: f32) -> f32 {
+    if distance_scale == 1.0 {
+        return depth;
+    }
+    (depth * distance_scale).max(min_distance.min(depth))
+}
+
+/// As [`scale_depth`], of a place from the player.
 fn scale_offset_depth(offset: Vec3, distance_scale: f32, min_distance: f32) -> Vec3 {
     if distance_scale == 1.0 {
         return offset;
@@ -2427,8 +2684,7 @@ fn scale_offset_depth(offset: Vec3, distance_scale: f32, min_distance: f32) -> V
     if depth <= f32::EPSILON {
         return offset;
     }
-    let scaled_depth = (depth * distance_scale).max(min_distance.min(depth));
-    offset * (scaled_depth / depth)
+    offset * (scale_depth(depth, distance_scale, min_distance) / depth)
 }
 
 /// On-screen direction (render-target pixels, unit length) of `axis` seen
@@ -2530,7 +2786,8 @@ mod tests {
     use crate::scene_pointer::{
         PointerSurface, RegionShape, ScenePointerPlugin, DRAG_MOTION_THRESHOLD,
     };
-    use crate::test_fixtures::{mouse_button, scroll, start_looking, stop_looking};
+    use crate::test_fixtures::{mouse_button, run_input, scroll, start_looking, stop_looking};
+    use bevy::ecs::system::RunSystemOnce;
     use bevy::input::mouse::MouseMotion;
 
     /// A surface that moves by `grab`, and is `bounds` big.
@@ -2544,16 +2801,17 @@ mod tests {
         )
     }
 
-    /// Holds `grabbed` since an earlier frame, when the pointer was at `ray`.
+    /// Holds `grabbed`, its spot told in the item's own units, since an
+    /// earlier frame, when the pointer was at `ray`.
     fn hold_item(
         app: &mut App,
-        grabbed: Grabbed,
+        mut grabbed: Grabbed,
         dragging: bool,
         ray: Vec3,
-        last_pointer_logical: Option<Vec2>,
+        cursor: Option<Vec2>,
     ) {
         let world = app.world_mut();
-        let last_view = *world
+        let view = *world
             .query_filtered::<&Transform, With<FlyCamera>>()
             .single(world)
             .unwrap();
@@ -2562,18 +2820,32 @@ mod tests {
             Grabbed::Folder { key, .. } => PointerTarget::Folder(key.clone()),
             Grabbed::Placeable { entity, .. } => PointerTarget::Surface(*entity),
         };
+        let mut point = Vec3::ZERO;
+        if let Grabbed::Placeable { entity, spot, .. } = &mut grabbed {
+            let pose = world.get::<Transform>(*entity).unwrap();
+            point = pose.transform_point(spot.extend(0.0));
+            *spot = world.get::<Placeable>(*entity).unwrap().share_of(*spot);
+        }
         world
             .resource_mut::<ScenePointer>()
-            .hold_for_test(target, dragging);
-        world.resource_mut::<SelectionState>().press = Some(PressState::new(PressKind::Item {
-            grabbed,
-            dragging,
-            anchor_ray: ray,
-            last_ray: ray,
-            last_view,
-            last_pointer_logical,
-            was_look_dragging: false,
-        }));
+            .hold_for_test(target, dragging, cursor);
+        let mut grabbed = Some(grabbed);
+        let hold = move |selection: Res<SelectionState>,
+                         facing: Res<BillboardFacingSettings>,
+                         stores: SelectionDragStores,
+                         queries: SelectionDragQueries| {
+            let grabbed = grabbed.take().unwrap();
+            if let Grabbed::Billboard { image_id, spot, .. } = grabbed {
+                let pose = drawn_picture(image_id, &view, facing.axis, &stores, &queries);
+                point = pose.unwrap().transform_point(spot.extend(0.0));
+            }
+            let moving = selection.moving(&stores.scene.folders);
+            let axis = facing.axis;
+            let hold = Grip::new(grabbed, &moving, point, ray, view, axis, &stores, &queries);
+            Grip { dragging, ..hold }
+        };
+        let hold = world.run_system_once(hold).unwrap();
+        world.resource_mut::<SelectionState>().press = Some(PressState::new(PressKind::Item(hold)));
         let select = mouse_button(app, Action::Select);
         let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
         buttons.press(select);
@@ -2621,7 +2893,11 @@ mod tests {
     fn click(selection: &mut SelectionState, image_id: usize, extend: bool) {
         let release = selection.press_billboard(image_id, extend);
         selection.release_click(
-            Grabbed::Billboard { image_id, release },
+            Grabbed::Billboard {
+                image_id,
+                spot: Vec2::ZERO,
+                release,
+            },
             &mut FolderViewState::default(),
             0.0,
         );
@@ -2632,7 +2908,7 @@ mod tests {
         selection.release_click(
             Grabbed::Placeable {
                 entity,
-                grab_local: Vec2::ZERO,
+                spot: Vec2::ZERO,
                 release,
             },
             &mut FolderViewState::default(),
@@ -2736,6 +3012,7 @@ mod tests {
                 &mut app,
                 Grabbed::Billboard {
                     image_id: 1,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Deselect,
                 },
                 true,
@@ -2805,7 +3082,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: placeable,
-                    grab_local: Vec2::ZERO,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
                 false,
@@ -2836,6 +3113,7 @@ mod tests {
                 &mut app,
                 Grabbed::Billboard {
                     image_id: 1,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
                 false,
@@ -2870,7 +3148,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: placeable,
-                    grab_local: Vec2::ZERO,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -2897,10 +3175,13 @@ mod tests {
             "free-drag release with snap_to_grid must snap placeable: got {snapped:?}, expected {expected_snap:?}"
         );
 
-        // Same-frame press + wheel tick on a Placeable must move it immediately
-        // instead of discarding the wheel tick on the grab frame.
+        // A wheel tick right after the press on a Placeable moves it.
         {
             use bevy::camera::RenderTargetInfo;
+
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
 
             crate::test_fixtures::spawn_primary_window(
                 app.world_mut(),
@@ -2933,6 +3214,7 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .press(select);
+            app.update();
             scroll(app.world_mut(), 1.0);
         }
         let speed_before_grab = app
@@ -2940,23 +3222,23 @@ mod tests {
             .resource::<spatial_viewer_ui::NavigationSettings>()
             .base_speed;
         app.update();
-        let same_frame_z = app
+        let next_frame_z = app
             .world()
             .get::<Transform>(placeable)
             .unwrap()
             .translation
             .z;
-        let expected_same_frame = -10.0 * DRAG_DISTANCE_SCROLL_FACTOR;
+        let expected = -10.0 * DRAG_DISTANCE_SCROLL_FACTOR;
         assert!(
-            (same_frame_z - expected_same_frame).abs() < 1e-4,
-            "same-frame grab + wheel must adjust distance immediately: got z={same_frame_z}, expected {expected_same_frame}"
+            (next_frame_z - expected).abs() < 1e-4,
+            "a wheel tick after the grab must adjust distance: got z={next_frame_z}, expected {expected}"
         );
         assert_eq!(
             app.world()
                 .resource::<spatial_viewer_ui::NavigationSettings>()
                 .base_speed,
             speed_before_grab,
-            "same-frame grab + wheel must not alter fly speed"
+            "a wheel tick after the grab must not alter fly speed"
         );
 
         // Same-frame empty-space press + wheel must NOT discard the wheel tick:
@@ -3309,7 +3591,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: placeable,
-                    grab_local: Vec2::ZERO,
+                    spot: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -3475,7 +3757,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: placeable,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -3593,7 +3875,10 @@ mod tests {
         );
 
         // Next left-drag frame after look-drag ends: grabbed bar point tracks the new cursor ray 1:1.
-        let next_cursor = restored_cursor + Vec2::new(140.0, -60.0);
+        let on = Vec2::new(140.0, -60.0);
+        let next_cursor = restored_cursor + on;
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseMotion { delta: on }));
         app.world_mut()
             .get_mut::<Window>(window_entity)
             .unwrap()
@@ -3746,7 +4031,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: grabbed_entity,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -3815,7 +4100,7 @@ mod tests {
     fn simultaneous_left_hold_and_right_drag_from_rest_and_deferred_restore() {
         use bevy::camera::CameraProjection;
         use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
-        use bevy::window::{CursorGrabMode, CursorOptions};
+        use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions};
 
         for defer_restore in [false, true] {
             let mut app = crate::test_fixtures::scene_app();
@@ -3917,11 +4202,12 @@ mod tests {
             let look = mouse_button_for(&app, Action::Look);
 
             // 1. Fresh left press on stationary gallery bar (`dragging` starts false!).
-            app.world_mut().write_message(MouseButtonInput {
-                button: select,
-                state: ButtonState::Pressed,
-                window: window_entity,
-            });
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: select,
+                    state: ButtonState::Pressed,
+                    window: window_entity,
+                }));
             app.update();
             assert!(
                 matches!(
@@ -3930,10 +4216,7 @@ mod tests {
                         .press
                         .as_ref()
                         .map(|press| &press.kind),
-                    Some(PressKind::Item {
-                        dragging: false,
-                        ..
-                    })
+                    Some(PressKind::Item(hold)) if !hold.dragging
                 ),
                 "fresh left press holds bar while still below drag threshold"
             );
@@ -3946,15 +4229,23 @@ mod tests {
                 .get_mut::<Window>(window_entity)
                 .unwrap()
                 .set_cursor_position(Some(start_screen + first_look_delta));
-            app.world_mut().write_message(MouseButtonInput {
-                button: look,
-                state: ButtonState::Pressed,
-                window: window_entity,
-            });
-            app.world_mut().write_message(MouseMotion {
-                delta: first_look_delta,
-            });
-            app.update();
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: look,
+                    state: ButtonState::Pressed,
+                    window: window_entity,
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(CursorMoved {
+                    window: window_entity,
+                    position: start_screen + first_look_delta,
+                    delta: Some(first_look_delta),
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: first_look_delta,
+                }));
+            run_input(&mut app);
 
             let cam_after_first = *app.world().get::<Transform>(camera_entity).unwrap();
             let bar_after_first = *app.world().get::<Transform>(placeable).unwrap();
@@ -3969,7 +4260,7 @@ mod tests {
                         .press
                         .as_ref()
                         .map(|press| &press.kind),
-                    Some(PressKind::Item { dragging: true, .. })
+                    Some(PressKind::Item(hold)) if hold.dragging
                 ),
                 "selection drag must enter dragging on the threshold-crossing frame"
             );
@@ -3993,15 +4284,17 @@ mod tests {
                     .rotation,
             )
             .0;
-            app.world_mut().write_message(MouseMotion {
-                delta: Vec2::new(14.0, 0.0),
-            });
-            app.world_mut().write_message(MouseButtonInput {
-                button: look,
-                state: ButtonState::Released,
-                window: window_entity,
-            });
-            app.update();
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: Vec2::new(14.0, 0.0),
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: look,
+                    state: ButtonState::Released,
+                    window: window_entity,
+                }));
+            run_input(&mut app);
 
             let yaw_after_release = crate::camera_look::yaw_pitch_from_rotation(
                 app.world()
@@ -4073,7 +4366,10 @@ mod tests {
             );
 
             // 4. Next left-drag frame after unlock/restore tracks the grabbed bar point 1:1.
-            let next_cursor = restored_pos + Vec2::new(110.0, -55.0);
+            let on = Vec2::new(110.0, -55.0);
+            let next_cursor = restored_pos + on;
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion { delta: on }));
             app.world_mut()
                 .get_mut::<Window>(window_entity)
                 .unwrap()
@@ -4178,7 +4474,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: placeable,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -4258,15 +4554,17 @@ mod tests {
         let look = mouse_button(&app, Action::Look);
 
         // Start and establish an ordinary look-drag with NO selection held.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(20.0, 0.0),
-        });
-        app.update();
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button: look,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                delta: Vec2::new(20.0, 0.0),
+            }));
+        run_input(&mut app);
         assert!(
             app.world()
                 .resource::<crate::RightDragCursorState>()
@@ -4276,11 +4574,12 @@ mod tests {
 
         // Release right button: cursor unlocks at center and must NOT queue a
         // deferred next-frame center warp.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button: look,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
         assert_eq!(
             app.world()
@@ -4289,13 +4588,6 @@ mod tests {
                 .grab_mode,
             CursorGrabMode::None
         );
-        assert!(
-            !app.world()
-                .resource::<crate::RightDragCursorState>()
-                .cursor_locked_or_restoring(),
-            "ordinary look release on Windows must not queue a deferred center warp"
-        );
-
         // Next frame: genuine free pointer movement must be preserved untouched.
         let free_pos = Vec2::new(820.0, 410.0);
         app.world_mut()
@@ -4310,6 +4602,12 @@ mod tests {
                 .cursor_position(),
             Some(free_pos),
             "post-release free pointer movement must not be discarded by a spurious center warp"
+        );
+        assert!(
+            !app.world()
+                .resource::<crate::RightDragCursorState>()
+                .has_pointer(),
+            "ordinary look release on Windows must not queue a deferred center warp"
         );
     }
 
@@ -4426,7 +4724,7 @@ mod tests {
                     &mut app,
                     Grabbed::Placeable {
                         entity: placeable,
-                        grab_local,
+                        spot: grab_local,
                         release: ClickRelease::Keep,
                     },
                     true,
@@ -4611,6 +4909,7 @@ mod tests {
                 GlobalTransform::from(gallery_tf),
                 InheritedVisibility::VISIBLE,
                 gallery_placeable,
+                gallery_geom.pointer_surface(),
             ))
             .id();
         let (bb_entity, _) = crate::image_loading::make_test_resident(app.world_mut(), pt);
@@ -4624,7 +4923,7 @@ mod tests {
                 &mut app,
                 Grabbed::Placeable {
                     entity: gallery_entity,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -4718,6 +5017,7 @@ mod tests {
                 GlobalTransform::from(gallery_tf),
                 InheritedVisibility::VISIBLE,
                 gallery_geom.placeable(),
+                gallery_geom.pointer_surface(),
             ))
             .id();
         let (bb_a_ent, _) =
@@ -4733,7 +5033,7 @@ mod tests {
                 &mut app2,
                 Grabbed::Placeable {
                     entity: gallery2,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -4821,6 +5121,7 @@ mod tests {
                 GlobalTransform::from(gallery_tf),
                 InheritedVisibility::VISIBLE,
                 gallery_geom.placeable(),
+                gallery_geom.pointer_surface(),
             ))
             .id();
         let mut bb12_entities = Vec::new();
@@ -4838,7 +5139,7 @@ mod tests {
                 &mut app12,
                 Grabbed::Placeable {
                     entity: gallery12,
-                    grab_local,
+                    spot: grab_local,
                     release: ClickRelease::Keep,
                 },
                 true,
@@ -4932,7 +5233,11 @@ mod tests {
                 .insert_resource(BillboardFacingSettings { axis })
                 .add_systems(
                     Update,
-                    (handle_selection_and_drag, turn_billboards_to_view).chain(),
+                    (
+                        handle_selection_and_drag,
+                        crate::discover_world::face_discover_cards,
+                    )
+                        .chain(),
                 );
             let single = bevy::ecs::schedule::ExecutorKind::SingleThreaded;
             app.edit_schedule(PreUpdate, |schedule| {
@@ -4953,15 +5258,17 @@ mod tests {
                 .with_viewport(size)
                 .spawn(app.world_mut());
             let window = crate::test_fixtures::spawn_primary_window(app.world_mut(), size, None);
-            let item = app
-                .world_mut()
-                .spawn((
-                    item,
-                    pose,
-                    GlobalTransform::from(pose),
-                    InheritedVisibility::VISIBLE,
-                ))
-                .id();
+            let is_card = item.0.facing == HeldFacing::Billboard;
+            let mut item = app.world_mut().spawn((
+                item,
+                pose,
+                GlobalTransform::from(pose),
+                InheritedVisibility::VISIBLE,
+            ));
+            if is_card {
+                item.insert(crate::discover_world::DiscoverWorldCard::default());
+            }
+            let item = item.id();
             let mut hold = Self {
                 app,
                 camera,
@@ -4985,9 +5292,9 @@ mod tests {
                 world.resource::<SelectionState>().holds_item(),
                 "the press takes the item"
             );
-            world.write_message(MouseMotion {
+            world.write_message(bevy::window::WindowEvent::from(MouseMotion {
                 delta: Vec2::splat(DRAG_MOTION_THRESHOLD),
-            });
+            }));
             hold
         }
 
@@ -5065,20 +5372,6 @@ mod tests {
         fn rest(&mut self) -> Transform {
             settle_hold(&mut self.app);
             self.seen()
-        }
-    }
-
-    /// Keeps popped-out cards as their owner does, every frame.
-    fn turn_billboards_to_view(
-        facing: Res<BillboardFacingSettings>,
-        camera: Query<&Transform, (With<FlyCamera>, Without<Placeable>)>,
-        mut items: Query<(&Placeable, &mut Transform)>,
-    ) {
-        let Ok(camera) = camera.single() else { return };
-        for (item, mut transform) in &mut items {
-            if item.facing == HeldFacing::Billboard {
-                crate::folders::face_camera(&mut transform, camera, &facing);
-            }
         }
     }
 
@@ -5311,32 +5604,114 @@ mod tests {
     }
 
     #[test]
-    fn a_popped_out_card_stays_grabbed_where_it_was() {
+    fn a_popped_out_card_stays_grabbed_and_turns_without_a_jump() {
+        /// Asked for at full speed since it was last cleared.
+        #[derive(Resource, Default)]
+        struct Drawn(bool);
+
+        let size = crate::BILLBOARD_WORLD_SIZE;
+        let steep = crate::camera_look::MAX_CAMERA_PITCH;
+        // Nearly along each axis of the world, where a card that turns about
+        // that axis has the least to go by, and one view along none.
+        let views = [
+            (0.3, steep),
+            (0.3, -steep),
+            (0.09, 0.05),
+            (FRAC_PI_2 + 0.09, -0.05),
+            (0.4, 0.2),
+        ];
         for axis in [
             BillboardFacingAxis::All,
             BillboardFacingAxis::X,
             BillboardFacingAxis::Y,
+            BillboardFacingAxis::Z,
         ] {
-            let view =
-                Transform::from_xyz(2.0, 1.0, 5.0).with_rotation(fly_camera_rotation(0.4, 0.2));
-            let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::new(4.0, 3.0));
-            let (mut card, surface) = graspable(bounds, bounds);
-            card.facing = HeldFacing::Billboard;
-            let mut pose = Transform::from_translation(view.transform_point(Vec3::NEG_Z * 9.0));
-            let facing = BillboardFacingSettings { axis };
-            crate::folders::face_camera(&mut pose, &view, &facing);
-            let mut hold = Hold::grab(view, (card, surface), pose, Vec2::new(1.8, -1.3), axis);
-            for step in 0..60 {
-                let across = 0.5 + 0.4 * (step as f32 * 0.21).sin();
-                let down = 0.5 + 0.35 * (step as f32 * 0.13).cos();
-                let cursor = Hold::WINDOW * Vec2::new(across, down);
-                hold.point_at(cursor);
-                hold.update();
-                let slip = hold.slip(cursor);
-                assert!(
-                    slip < 4e-3,
-                    "{axis:?}: the card slipped {slip} at step {step}"
+            for (yaw, pitch) in views {
+                let context = format!("{axis:?} from yaw {yaw}, pitch {pitch}");
+                let view = Transform::from_xyz(2.0, 1.0, 5.0)
+                    .with_rotation(fly_camera_rotation(yaw, pitch));
+                let faced = |mut pose: Transform| {
+                    let facing = BillboardFacingSettings { axis };
+                    crate::folders::face_camera(&mut pose, &view, &facing);
+                    pose.rotation
+                };
+                let aside = Vec3::new(0.55, 0.0, -1.0).normalize() * 2.0 * size;
+                let mut pose = Transform::from_translation(view.transform_point(aside));
+                pose.rotation = faced(pose);
+                let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::splat(size));
+                let (mut card, surface) = graspable(bounds, bounds);
+                card.facing = HeldFacing::Billboard;
+                let spot = Vec2::new(0.45, 0.1) * size;
+                let mut hold = Hold::grab(view, (card, surface), pose, spot, axis);
+                hold.app.init_resource::<Drawn>().add_observer(
+                    |_: On<crate::frame_pacing::Draw>, mut drawn: ResMut<Drawn>| drawn.0 = true,
                 );
+                let in_world = |seen: Transform| view * seen;
+
+                let start = hold.on_screen(pose.transform_point(spot.extend(0.0)));
+                let start = start.unwrap();
+                let center = Hold::WINDOW * 0.5;
+                // Where the axis is straight ahead, or anywhere.
+                let forward = view.rotation * Vec3::NEG_Z;
+                let ahead = Vec3::AXES
+                    .into_iter()
+                    .flat_map(|axis| [axis, -axis])
+                    .max_by(|left, right| left.dot(forward).total_cmp(&right.dot(forward)))
+                    .unwrap();
+                let along = hold.on_screen(view.translation + ahead * 10.0).unwrap();
+                let mut cursor = start;
+                let mut before = hold.update();
+                for target in [center, along, along * 2.0 - center, center, start, center] {
+                    let from = cursor;
+                    for step in 1..=40 {
+                        let ray_before = hold.spot_seen().normalize();
+                        cursor = from.lerp(target, step as f32 / 40.0);
+                        hold.point_at(cursor);
+                        let after = hold.update();
+                        let slip = hold.slip(cursor);
+                        assert!(slip < 1e-3, "{context}: it slipped by {slip} at {cursor}");
+                        let swept = ray_before.angle_between(hold.spot_seen().normalize());
+                        let turned = turned_by(before.rotation, after.rotation);
+                        assert!(
+                            turned <= swept * 1.1 + TURN_OVER_SPEED * 0.016 + 2e-3,
+                            "{context}: it jumped by {turned} at {cursor}"
+                        );
+                        before = after;
+                    }
+                    if target == start {
+                        // There it can both face the viewer and stay grabbed.
+                        before = hold.rest();
+                        let pose = in_world(before);
+                        let off = turned_by(pose.rotation, faced(pose));
+                        assert!(off < 2e-3, "{context}: it faces {off} aside");
+                    }
+                }
+
+                // Let go of, it stays there and turns to the viewer.
+                let select = mouse_button(&hold.app, Action::Select);
+                hold.app
+                    .world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .release(select);
+                for _ in 0..30 {
+                    hold.app.world_mut().resource_mut::<Drawn>().0 = false;
+                    let after = hold.update();
+                    let turned = turned_by(before.rotation, after.rotation);
+                    assert!(
+                        turned <= TURN_OVER_SPEED * 0.016 + 2e-3,
+                        "{context}: let go of, it jumped by {turned}"
+                    );
+                    let drawn = hold.app.world().resource::<Drawn>().0;
+                    assert!(
+                        drawn || turned < 2e-3,
+                        "{context}: it turned by {turned} at the speed of rest"
+                    );
+                    assert!(after.translation.distance(before.translation) < 1e-3);
+                    before = after;
+                }
+                let pose = in_world(before);
+                let off = turned_by(pose.rotation, faced(pose));
+                assert!(off < 2e-3, "{context}: let go of, it faces {off} aside");
             }
         }
     }

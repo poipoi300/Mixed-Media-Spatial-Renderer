@@ -34,13 +34,12 @@ use spatial_viewer_ui::{
     handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
     handle_search_buttons, handle_session_hud_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, local_folder_entry,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
-    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
-    update_controls_sheet_colors, update_debug_button_colors, update_debug_panels,
+    navigation_status, read_controls, rebuild_control_widgets, spawn_look_crosshair,
+    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
+    update_animation_panels, update_animation_text, update_audio_text,
+    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
+    update_control_button_colors, update_control_panels, update_control_text,
+    update_controls_sheet, update_controls_sheet_colors, update_debug_button_colors,
     update_debug_text, update_edit_button_colors, update_experimental_button_colors,
     update_experimental_text, update_folder_button_colors, update_folder_panels,
     update_folder_text, update_font_settings_ui, update_hud_panels,
@@ -49,21 +48,21 @@ use spatial_viewer_ui::{
     update_performance_button_colors, update_performance_panels, update_performance_text,
     update_rename_prompt, update_resolution_button_colors, update_resolution_text,
     update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
-    update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
-    update_start_text, update_typing_focus, update_ui_input_capture, update_viewer_notices,
-    update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
-    Action, ActivePluginTextInput, Animation, AnimationSettings, AudioSettings, AxisGizmoState,
-    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin, ContextMenuSystems, ControlInput,
-    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
-    EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
-    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, MenuFocus,
-    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PauseScreen,
-    PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus, PluginUiEvent, PluginUiEvents,
-    PluginsPanel, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
-    SessionHudState, SourcesForm, StartMenuState, TextEntry, TextEntryTarget, TypingFocus,
-    UiInputCapture, ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS,
-    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    update_selection_box, update_session_hud, update_settings_sliders, update_start_button_colors,
+    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
+    update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
+    update_window_picker_text, Action, ActivePluginTextInput, Animation, AnimationSettings,
+    AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
+    BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
+    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
+    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
+    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
+    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
+    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
+    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
+    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
+    TextEntryTarget, TypingFocus, UiInputCapture, UiSize, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MIN_INTERFACE_SIZE,
 };
 
 #[cfg(test)]
@@ -81,6 +80,7 @@ mod broken_files;
 mod camera_look;
 mod catalog_load;
 mod catalog_session;
+mod change_log;
 mod cli;
 mod kind_tile;
 mod label_font;
@@ -102,7 +102,9 @@ mod file_dialog;
 mod fit_view;
 mod folder_labels;
 mod folders;
+mod frame_pacing;
 mod graphics;
+mod hover_growth;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
@@ -132,14 +134,17 @@ mod scene_pointer;
 mod scenery;
 mod scores;
 mod search;
+mod search_outline;
 mod session_stream;
 mod sources_client;
 mod sources_store;
 mod splat;
+mod state_log;
 mod stream_relay;
 mod target_viewport;
 mod trajectories;
 mod ui_gallery;
+mod ui_picture_bias;
 mod video_controls;
 mod video_frame;
 mod video_gpu;
@@ -174,8 +179,9 @@ use broken_files::show_broken_files;
 use camera_look::{level_looking_along, LookInput, Steering};
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
-    poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
-    CatalogLoadTask, FolderPickTask, InitialPlayerPlacement, LastPickedFolder, RestoredCatalog,
+    poll_catalog_load_task, poll_folder_pick_task, reframe_overview, reset_catalog_layout,
+    restore_last_catalog, CatalogLoadTask, FolderPickTask, InitialPlayerPlacement,
+    LastPickedFolder, RestoredCatalog,
 };
 use cli::{RendererKind, ViewerArgs};
 use controls_store::{keep_control_bindings, ControlsStore};
@@ -227,6 +233,7 @@ use tile_cache::TileCacheConfig;
 use trajectories::{
     handle_trajectory_actions, sync_trajectory_overlay, Autopilot, TrajectoryPaths,
 };
+use ui_picture_bias::NATIVE_MIP_BIAS;
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
     handle_video_keyboard, release_slider_drag, remember_playback_positions,
@@ -287,6 +294,9 @@ struct ExplorerScene {
     projection: std::sync::Arc<spatial_api::ProjectionPage>,
     bounds: Bounds3,
     image_points: Vec<BillboardPoint>,
+    /// Those of `image_points` that moved or took another shape since they
+    /// were laid out ([`Self::folder_generation`]).
+    changed_pictures: change_log::ChangeLog,
     client: SpatialApiClient,
     projection_limit: usize,
     /// The folders `image_points` were laid out with. The folder state may
@@ -300,6 +310,7 @@ struct ExplorerScene {
     /// relayouts. Scenery physics & fires key off this so toggling folders
     /// never resets simulation time or extinguishes fires.
     catalog_generation: u64,
+    /// CLI value, or zero to select the saved or automatic budget once the device is ready.
     texture_budget_mib: u32,
     image_concurrency: usize,
     max_texture_side: u32,
@@ -376,8 +387,6 @@ const TELEPORT_MIN_ADVANCE_FACTOR: f32 = 0.25;
 /// previous arrow-key teleport is considered stale; anything the fly camera,
 /// gizmo, or focus buttons do moves the camera far more than this.
 const TELEPORT_ANCHOR_POSITION_EPSILON_SQUARED: f32 = 0.0001;
-const MIN_WINDOW_WIDTH: f32 = 960.0;
-const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// Threads left for everything that is not a media decode: rendering,
 /// systems, and Bevy's own parallel work. The async-compute pool is sized
 /// from the decode budget but never at the expense of this many cores.
@@ -413,10 +422,7 @@ fn lower_background_worker_priority() {
 }
 
 /// Bevy's default plugins as the viewer configures them.
-fn viewer_default_plugins(
-    decode_budget: usize,
-    render_creation: RenderCreation,
-) -> PluginGroupBuilder {
+fn viewer_default_plugins(decode_budget: usize, render_plugin: RenderPlugin) -> PluginGroupBuilder {
     DefaultPlugins
         .set(TaskPoolPlugin {
             task_pool_options: media_decode_task_pool_options(decode_budget),
@@ -431,18 +437,15 @@ fn viewer_default_plugins(
                 title: "Mixed Media Spatial Renderer".to_owned(),
                 resolution: (1600u32, 1000u32).into(),
                 resize_constraints: WindowResizeConstraints {
-                    min_width: MIN_WINDOW_WIDTH,
-                    min_height: MIN_WINDOW_HEIGHT,
+                    min_width: MIN_INTERFACE_SIZE.x,
+                    min_height: MIN_INTERFACE_SIZE.y,
                     ..default()
                 },
                 ..default()
             }),
             ..default()
         })
-        .set(RenderPlugin {
-            render_creation,
-            ..default()
-        })
+        .set(render_plugin)
         // The viewer reads no gamepads and plays video sound through its own
         // rodio stream (`audio_stream`), so keep Bevy's gamepad and audio
         // plugins from opening host `/dev/input/event*` and audio devices.
@@ -597,7 +600,7 @@ fn main() -> Result<()> {
 fn build_app(
     args: ViewerArgs,
     create_render_device: impl FnOnce(Backends) -> (RenderCreation, splat::dlss::DlssCapability),
-    default_plugins: impl FnOnce(usize, RenderCreation) -> PluginGroupBuilder,
+    default_plugins: impl FnOnce(usize, RenderPlugin) -> PluginGroupBuilder,
 ) -> Result<App> {
     let gallery_mode = args.ui_gallery.is_some();
     let client = match &args.api_token {
@@ -695,21 +698,14 @@ fn build_app(
             println!("  {}", describe_source(entry, None).replace('\n', " | "));
         }
     }
-    if let Some(session) = &session {
-        let (bytes, _) = session.gpu_policy(args.texture_budget_mib as usize * 1024 * 1024);
-        println!(
-            "Session texture VRAM ceiling: {} MiB",
-            bytes / (1024 * 1024)
-        );
-    }
     let texture_side = if args.max_texture_side == 0 {
         "source".to_owned()
     } else {
         format!("{} px max", args.max_texture_side)
     };
     println!(
-        "Media loading: {} MiB texture VRAM budget, {} local decode workers, {texture_side} resolution, billboard size {:.2}",
-        args.texture_budget_mib, args.image_concurrency, BILLBOARD_WORLD_SIZE
+        "Media loading: {} local decode workers, {texture_side} resolution, billboard size {:.2}",
+        args.image_concurrency, BILLBOARD_WORLD_SIZE
     );
 
     // Video playback streams on threads of its own (see `ffmpeg_pipe`), so
@@ -762,6 +758,7 @@ fn build_app(
             view: ViewSettings::default(),
             downloads: DownloadSettings::default(),
             font: FontSettings::default(),
+            ui_size: UiSize::default(),
         }
     } else {
         MediaSettings::load()
@@ -770,6 +767,13 @@ fn build_app(
     // Create the render device before `DefaultPlugins` so NGX Vulkan instance
     // and device extensions are registered when compiled with `--features dlss`.
     let (render_creation, dlss_capability) = create_render_device(preferred_render_backends());
+    let render_plugin = RenderPlugin {
+        render_creation,
+        // What waits for its pipeline is not drawn, and a scripted run must
+        // not depend on how long that takes.
+        synchronous_pipeline_compilation: args.clock_step.is_some(),
+        ..default()
+    };
     let dlss5_capability = splat::dlss5::probe_dlss5_capability();
 
     let splat_quality = args
@@ -851,6 +855,14 @@ fn build_app(
         splat::SplatSettings::default().with_budget_mib(experimental_settings.splat_budget_mib);
     apply_experimental_to_splat_settings(&experimental_settings, &mut splat_settings);
 
+    if let Some(path) = &args.state_log {
+        app.insert_resource(state_log::StateLog::create(path)?);
+        // After this frame's places and layouts are final.
+        app.add_systems(Last, state_log::write_state_log);
+    }
+    if let Some(step) = args.clock_step {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
+    }
     if let Some(path) = args.screenshot.clone() {
         app.insert_resource(benchmark::HeadlessScreenshot::new(path));
     }
@@ -870,6 +882,7 @@ fn build_app(
         .insert_resource(settings.view)
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
+        .insert_resource(settings.ui_size)
         .insert_resource(settings.media.graphics().with_launch_solari(args.solari))
         .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
@@ -887,12 +900,15 @@ fn build_app(
             projection: projection.into(),
             bounds,
             image_points,
+            changed_pictures: default(),
             client,
             projection_limit: args.limit,
             folders: FolderScene::default(),
             folder_generation: 0,
             catalog_generation: 0,
-            texture_budget_mib: args.texture_budget_mib,
+            texture_budget_mib: args
+                .texture_budget_mib
+                .map_or(0, |mib| mib.max(spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB)),
             image_concurrency: args.image_concurrency,
             max_texture_side: args.max_texture_side,
             billboard_world_size: BILLBOARD_WORLD_SIZE,
@@ -906,8 +922,10 @@ fn build_app(
         .insert_resource(restored_catalog)
         .init_resource::<FolderViewState>()
         .init_resource::<BillboardHover>()
+        .init_resource::<hover_growth::HoverGrowth>()
         .init_resource::<WithheldPlaceholders>()
         .add_message::<FolderCommand>()
+        .add_message::<fit_view::FitPicture>()
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()
@@ -952,7 +970,7 @@ fn build_app(
         // from the start so the scheduler can never miss the resource.
         .init_resource::<BillboardTextureEncoding>()
         .init_resource::<TranslateGizmo>()
-        .add_plugins(default_plugins(decode_budget, render_creation))
+        .add_plugins(default_plugins(decode_budget, render_plugin))
         .add_plugins(splat::SplatPlugin {
             settings: splat_settings,
             initially_active: gaussian_splats,
@@ -1006,6 +1024,7 @@ fn build_app(
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(search_outline::SearchOutlinePlugin)
         .add_plugins(graphics::GraphicsPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
@@ -1021,6 +1040,8 @@ fn build_app(
         .add_plugins(VideoStripPlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
+        .add_plugins(ui_picture_bias::UiPictureBiasPlugin)
+        .add_plugins(frame_pacing::FramePacingPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
         // throttled internally and runs off the main thread.
@@ -1031,7 +1052,13 @@ fn build_app(
         .init_resource::<benchmark::BenchmarkRun>()
         .add_systems(
             Startup,
-            (setup_scene, disable_camera_msaa, setup_audio_playback).chain(),
+            (
+                resolve_texture_budget,
+                setup_scene,
+                disable_camera_msaa,
+                setup_audio_playback,
+            )
+                .chain(),
         )
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
@@ -1079,12 +1106,9 @@ fn build_app(
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
-        .add_systems(
-            PreUpdate,
-            update_control_input_state
-                .after(bevy::input::InputSystems)
-                .after(update_ui_input_capture),
-        )
+        .add_systems(PreUpdate, read_controls())
+        .add_plugins(spatial_viewer_ui::UiSizePlugin)
+        .add_plugins(menu_keys)
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -1115,32 +1139,39 @@ fn build_app(
                     handle_billboard_buttons,
                     handle_folder_buttons,
                     handle_edit_buttons,
-                    (handle_search_buttons, handle_score_buttons).chain(),
+                    (
+                        handle_search_buttons,
+                        handle_score_buttons,
+                        (
+                            spatial_viewer_ui::read_panel_shortcut,
+                            spatial_viewer_ui::apply_panel_shortcut,
+                        )
+                            .chain(),
+                    )
+                        .chain(),
                     apply_search_typing,
-                    handle_debug_buttons,
+                    (handle_debug_buttons, spatial_viewer_ui::announce_benchmark).chain(),
                     handle_performance_buttons,
                     (
                         handle_pause_menu_buttons,
+                        // The page asks for its list on the frame it opens.
                         handle_window_picker_buttons,
                         handle_session_hud_buttons,
-                    ),
+                    )
+                        .chain(),
                     (
                         handle_resolution_buttons,
                         spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
+                        spatial_viewer_ui::handle_ui_size_controls,
                     ),
-                    (
-                        handle_animation_buttons,
-                        handle_experimental_buttons,
-                        scroll_experimental_screen,
-                    )
-                        .chain(),
+                    (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (
                         apply_source_typing,
                         handle_start_menu_buttons,
-                        spatial_viewer_ui::discovery_panel::input.before(toggle_pause_menu),
+                        spatial_viewer_ui::discovery_panel::input,
                     )
                         .chain(),
                     (
@@ -1149,7 +1180,6 @@ fn build_app(
                         // After the sheet's buttons, so the click that begins
                         // a capture is not taken for the binding.
                         capture_binding,
-                        scroll_controls_sheet,
                     )
                         .chain(),
                     // Last, so keys stand down the frame typing starts.
@@ -1168,7 +1198,7 @@ fn build_app(
                         apply_folder_requests,
                         apply_edit_requests,
                         poll_catalog_load_task,
-                        poll_session_stream,
+                        (poll_session_stream, reframe_overview).chain(),
                         // After the poll, so a finished load frees the task
                         // for a relayout in the same frame.
                         apply_folder_changes,
@@ -1193,8 +1223,6 @@ fn build_app(
             Update,
             (
                 (
-                    toggle_pause_menu,
-                    // A wheel event can arrive with the pause shortcut.
                     fit_hud_right_column,
                     toggle_hud,
                     show_look_crosshair,
@@ -1292,6 +1320,7 @@ fn build_app(
                             animate_billboards,
                             animate_retiring_billboards,
                             report_session_viewport,
+                            hover_growth::grow_hovered_pictures,
                             sync_folder_shells,
                             animate_folder_shells,
                             sync_folder_labels,
@@ -1368,7 +1397,11 @@ fn build_app(
                 update_performance_text,
                 update_resolution_text,
                 spatial_viewer_ui::update_graphics_ui,
-                update_font_settings_ui,
+                (
+                    update_font_settings_ui,
+                    spatial_viewer_ui::update_ui_size_text,
+                )
+                    .chain(),
                 update_audio_text,
                 update_animation_text,
                 update_experimental_text,
@@ -1392,9 +1425,8 @@ fn build_app(
                 update_billboard_panels,
                 update_folder_panels,
                 update_search_panels,
-                update_debug_panels,
                 update_performance_panels,
-                update_pause_panels,
+                (update_pause_panels, update_settings_sliders).chain(),
                 update_animation_panels,
                 update_start_panels,
                 update_window_picker_panels,
@@ -1494,6 +1526,19 @@ fn detect_billboard_texture_encoding(device: Option<&RenderDevice>) -> Billboard
     }
 }
 
+// Resolve once, before scene setup reads video positions from the same
+// settings resource and creates the initial atlas and session budgets.
+fn resolve_texture_budget(
+    mut scene: ResMut<ExplorerScene>,
+    mut settings: ResMut<MediaSettings>,
+    device: Option<Res<RenderDevice>>,
+) {
+    scene.texture_budget_mib = settings.launch_texture_budget(
+        (scene.texture_budget_mib != 0).then_some(scene.texture_budget_mib),
+        || graphics::memory::default_budget_mib(device.as_deref()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
@@ -1501,7 +1546,6 @@ fn setup_scene(
     experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
     adapter: Option<Res<RenderAdapterInfo>>,
-    mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut point_cloud_materials: ResMut<Assets<PointCloudMaterial>>,
@@ -1515,7 +1559,7 @@ fn setup_scene(
 ) {
     // DLSS can select the device before the file logger exists. Record the
     // final adapter here so a switch to an integrated GPU is visible in logs.
-    if let Some(adapter) = adapter {
+    if let Some(adapter) = adapter.as_deref() {
         info!(
             "Rendering on {} ({:?}, {:?}), driver {} {}",
             adapter.name, adapter.device_type, adapter.backend, adapter.driver, adapter.driver_info
@@ -1589,21 +1633,26 @@ fn setup_scene(
     ));
     commands.insert_resource(billboard_axis_labels(&scene.projection.axis_labels));
     commands.insert_resource(scene_render_target);
-    let slider_budget = scene.texture_budget_mib as usize * 1024 * 1024;
+    let texture_budget_mib = scene.texture_budget_mib;
+    let slider_budget = texture_budget_mib as usize * 1024 * 1024;
     let mut loading = ImageLoadingState::new(
         scene.image_points.clone(),
         slider_budget,
         scene.image_concurrency,
         scene.max_texture_side,
     );
+    loading.texture_backend = adapter.as_deref().map(|info| info.backend);
     loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
-        let (budget, yielding) = session.gpu_policy(slider_budget);
-        let constrained = session.gpu_policy_is_constrained(slider_budget);
-        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+        let (ceiling, yielding) = session.gpu_policy();
+        loading.apply_session_limit(ceiling, yielding, slider_budget);
     }
     let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
+    info!(
+        "Texture budget {texture_budget_mib} MiB, session limit {} MiB",
+        effective_budget >> 20
+    );
     let loading_uploads_paused = loading.uploads_paused();
     let any_scored = loading.any_scored();
     let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
@@ -1646,16 +1695,10 @@ fn setup_scene(
         );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
-        texture_sharpness: media_settings.texture_sharpness(),
+        counters_open: media_settings.counters_open(),
         tile_cache_enabled,
         tile_cache_budget_mib,
-        ..BillboardControls::new(
-            scene.texture_budget_mib.clamp(
-                spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
-                spatial_viewer_ui::MAX_TEXTURE_BUDGET_MIB,
-            ),
-            scene.max_texture_side,
-        )
+        ..BillboardControls::new(texture_budget_mib, scene.max_texture_side)
     });
     let mut base_loader = if in_memory_only {
         BaseTileLoader::in_memory(scene.image_concurrency)
@@ -1791,23 +1834,8 @@ fn setup_scene(
         .map(|point| point.position)
         .collect();
     let dense_center = median_position(&image_positions);
-    let distance = scene.initial_view_distance;
-    let mut camera_transform = Transform::default();
-    let mut fly_camera = FlyCamera::default();
-    if !scene.projection.points.is_empty() {
-        place_camera_at_initial_view(
-            &mut camera_transform,
-            &mut fly_camera,
-            dense_center,
-            distance,
-        );
-        initial_player_placement.positioned = true;
-        initial_player_placement.record_placed(
-            camera_transform.translation,
-            camera_transform.rotation,
-            scene.camera_speed,
-        );
-    }
+    let camera_transform = Transform::default();
+    let fly_camera = FlyCamera::default();
     let scene_camera = commands
         .spawn((
             Camera3d::default(),
@@ -2060,6 +2088,7 @@ fn apply_experimental_camera_pipeline_on_spawn(
 
 #[derive(SystemParam)]
 struct ExperimentalSyncInputs<'w, 's> {
+    billboards: Option<Res<'w, BillboardControls>>,
     splat_capability: Res<'w, splat::SplatCapability>,
     splat_stats: Res<'w, splat::SplatStats>,
     dlss_state: Res<'w, splat::dlss::DlssState>,
@@ -2208,6 +2237,19 @@ fn sync_experimental_settings(
         );
     }
 
+    // The splat pool is one indivisible allocation. Evicting individual
+    // sidecars cannot make it smaller. Avoid allocating it over the limit.
+    if experimental.splats_active()
+        && inputs.billboards.as_deref().is_some_and(|controls| {
+            splat_settings.residency_bytes() > controls.texture_budget_bytes()
+        })
+    {
+        experimental.gaussian_splats = false;
+        notices.post(format!(
+            "Gaussian splats need at least {} MiB of Texture VRAM. Using billboards.",
+            splat_settings.residency_bytes().div_ceil(1 << 20)
+        ));
+    }
     let mut want_splats = experimental.splats_active();
     let window_size = inputs
         .windows
@@ -2727,17 +2769,6 @@ fn place_camera_at_pose(
     camera.placed();
 }
 
-fn place_camera_at_initial_view(
-    transform: &mut Transform,
-    camera: &mut FlyCamera,
-    center: Vec3,
-    distance: f32,
-) {
-    transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
-    transform.look_at(center, Vec3::Y);
-    camera.placed();
-}
-
 /// `cell` is the distance between neighbouring layout cubes.
 fn navigation_speed(nearest_gap: f32, cell: f32) -> f32 {
     let cell = cell.max(1.0);
@@ -2762,20 +2793,34 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
-    let width = window.resolution.width();
-    let height = window.resolution.height();
-    if width >= MIN_WINDOW_WIDTH && height >= MIN_WINDOW_HEIGHT {
+    // A window of exactly that size may come out a hair smaller when its
+    // pixels are divided by the scale.
+    let least = MIN_INTERFACE_SIZE - 0.01;
+    if window.resolution.size().cmpge(least).all() {
         return;
     }
-    window
-        .resolution
-        .set(width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT));
+    let least = (MIN_INTERFACE_SIZE * window.scale_factor()).round();
+    let size = window.resolution.physical_size().max(least.as_uvec2());
+    window.resolution.set_physical_resolution(size.x, size.y);
+}
+
+/// Opens and closes menus by key before anything finds out who has the
+/// pointer: the press or the wheel that comes in the same frame came later,
+/// and is no more for a scene that a menu covers.
+fn menu_keys(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        toggle_pause_menu
+            .after(spatial_viewer_ui::UiInputCaptureSystems)
+            .after(spatial_viewer_ui::update_control_input_state)
+            .before(scene_pointer::ScenePointerSystems::Aim),
+    );
 }
 
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
 /// clears, then the selection clears, then a question on the Plugins page is
-/// cancelled, and only then does the pause menu open (or step back a level).
+/// cancelled, and only then does the pause menu open or close.
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2839,13 +2884,7 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
-        if pause_menu.paused {
-            pause_menu.resume();
-        } else if pause_menu.discovering() {
-            pause_menu.close_discovery();
-        } else {
-            pause_menu.escape_pressed();
-        }
+        pause_menu.escape_pressed();
         stop_camera(&mut query);
         return;
     }
@@ -2855,6 +2894,10 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
+        // The box or list being typed into is behind the sheet from now on.
+        text_entry.commit_on_blur();
+        controls.blur_text();
+        menu_combobox.close();
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
@@ -2899,8 +2942,7 @@ fn toggle_pause_menu(
         }
         return;
     }
-    if pause_menu.paused
-        && pause_menu.screen == PauseScreen::Plugins
+    if pause_menu.shows(PauseScreen::Plugins)
         && plugins_panel.is_some_and(|mut panel| panel.cancel_question())
     {
         return;
@@ -2921,13 +2963,28 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
-/// Hero's standard material and both atlas passes read the scene view's mip
-/// bias. Updating it after UI input also sharpens already resident textures.
+/// Spatial scaling already changes the texture derivatives. Only a temporal
+/// reconstruction can resolve detail above the rendered pixel grid.
+fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
+    let output = config.output_size;
+    let ratio = if config.view_upscaling && output.x > 0 {
+        state.render_size(output).x.max(1) as f32 / output.x as f32
+    } else {
+        1.0
+    };
+    // A moving 2:1 upscale resolves more fine strokes with one further
+    // mip of detail. Native frames shimmer with that extra bias. Taper it
+    // out at smaller upscales, down to what a native frame gets.
+    let bias = ratio.min(1.0).log2();
+    (bias + bias.max(-1.0)).min(NATIVE_MIP_BIAS)
+}
+
 fn sync_billboard_mip_bias(
-    controls: Res<BillboardControls>,
+    config: Res<splat::dlss::DlssConfig>,
+    state: Res<splat::dlss::DlssState>,
     mut cameras: Query<&mut MipBias, With<FlyCamera>>,
 ) {
-    let bias = -controls.texture_sharpness();
+    let bias = billboard_mip_bias(&config, &state);
     for mut current in &mut cameras {
         if current.0 != bias {
             current.0 = bias;
@@ -3493,14 +3550,6 @@ pub(crate) fn cursor_to_render_target_position(
         return None;
     }
 
-    if cursor_position.x < 0.0
-        || cursor_position.x > window_size.x
-        || cursor_position.y < 0.0
-        || cursor_position.y > window_size.y
-    {
-        return None;
-    }
-
     Some(cursor_position / window_size * render_size.as_vec2())
 }
 
@@ -3756,8 +3805,9 @@ mod tests {
             Some(Vec2::new(400.0, 25.0))
         );
         assert_eq!(
-            cursor_to_render_target_position(&window, Vec2::new(1601.0, 500.0), render_size),
-            None
+            cursor_to_render_target_position(&window, Vec2::new(1700.0, 500.0), render_size),
+            Some(Vec2::new(850.0, 250.0)),
+            "where a press can be held"
         );
     }
 
@@ -4327,6 +4377,94 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_with_the_pause_key_is_not_for_the_scene() {
+        let mut app = crate::test_fixtures::scene_app();
+        /// What was told whoever passes presses and the wheel on: windows,
+        /// plugins and the Discover panel with its cards.
+        #[derive(Resource, Default)]
+        struct Delivered(bool);
+
+        let deliver = |pointer: Res<ScenePointer>, mut delivered: ResMut<Delivered>| {
+            delivered.0 = pointer.pressed().is_some() || pointer.wheel() != 0.0;
+        };
+        app.add_plugins((scene_pointer::ScenePointerPlugin, menu_keys))
+            .init_resource::<Delivered>()
+            .add_systems(
+                PreUpdate,
+                (
+                    spatial_viewer_ui::update_ui_input_capture
+                        .in_set(spatial_viewer_ui::UiInputCaptureSystems),
+                    deliver.in_set(scene_pointer::ScenePointerSystems::Deliver),
+                ),
+            )
+            .add_systems(Update, apply_fly_speed_wheel);
+        let size = UVec2::new(800, 600);
+        let cursor = Some(size.as_vec2() * 0.5);
+        crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+        crate::test_fixtures::camera_at(Transform::IDENTITY)
+            .with_viewport(size)
+            .spawn(app.world_mut());
+        let select = crate::test_fixtures::mouse_button(&app, Action::Select);
+        let pause = crate::test_fixtures::key(&app, Action::PauseMenu);
+        let speed = |app: &App| app.world().resource::<NavigationSettings>().base_speed;
+        app.update();
+
+        // Opening the menu, closing it, and with it closed.
+        for (pauses, paused, scene_scrolls) in [
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let before = speed(&app);
+            let world = app.world_mut();
+            world.resource_mut::<ButtonInput<KeyCode>>().reset(pause);
+            if pauses {
+                world.resource_mut::<ButtonInput<KeyCode>>().press(pause);
+            }
+            let mut buttons = world.resource_mut::<ButtonInput<MouseButton>>();
+            buttons.reset(select);
+            buttons.press(select);
+            crate::test_fixtures::scroll(world, 1.0);
+            app.update();
+            assert_eq!(app.world().resource::<PauseMenuState>().paused, paused);
+            let pointer = app.world().resource::<scene_pointer::ScenePointer>();
+            assert_eq!(pointer.pressed().is_some(), scene_scrolls);
+            assert_eq!(app.world().resource::<Delivered>().0, scene_scrolls);
+            assert_eq!(speed(&app) != before, scene_scrolls, "paused: {paused}");
+        }
+    }
+
+    #[test]
+    fn the_controls_key_leaves_the_box_behind_the_sheet() {
+        use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let Some(Input::Key(key)) = bindings
+            .chords(Action::ShowControls)
+            .next()
+            .map(|chord| chord.input)
+        else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let world = app.world_mut();
+        let mut entry = world.resource_mut::<TextEntry>();
+        entry.begin(TextEntryTarget::TargetPole(2), "calm sea");
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world.resource::<PauseMenuState>().screen,
+            PauseScreen::Controls
+        );
+        let mut entry = world.resource_mut::<TextEntry>();
+        assert!(!entry.is_active());
+        let kept = vec![(2, "calm sea".to_owned())];
+        assert_eq!(entry.drain_submitted_poles(), kept);
+    }
+
+    #[test]
     fn pause_menu_button_and_escape_close_in_world_discover_without_pausing() {
         use spatial_viewer_ui::{ControlBindings, Input, ViewerUiButton};
 
@@ -4381,7 +4519,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_a_plugin_question_before_it_leaves_the_page() {
+    fn escape_cancels_a_plugin_question_before_it_closes_the_menu() {
         use spatial_api::PluginsListResponse;
         use spatial_viewer_ui::{ControlBindings, Input};
 
@@ -4412,7 +4550,7 @@ mod tests {
         else {
             panic!("the default pause binding is a keyboard key");
         };
-        for expected in [PauseScreen::Plugins, PauseScreen::Main] {
+        for paused in [true, false] {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
             keys.press(escape);
@@ -4422,7 +4560,39 @@ mod tests {
                 .resource::<PluginsPanel>()
                 .pending_rollback()
                 .is_none());
-            assert_eq!(world.resource::<PauseMenuState>().screen, expected);
+            assert_eq!(world.resource::<PauseMenuState>().paused, paused);
+        }
+    }
+
+    #[test]
+    fn the_controls_key_opens_and_closes_the_controls_page() {
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<PauseMenuState>()
+            .add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let chord = bindings.chords(Action::ShowControls).next().unwrap();
+        let Input::Key(controls_key) = chord.input else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(controls_key);
+            app.update();
+        };
+        for from in [None, Some(PauseScreen::Plugins)] {
+            if let Some(page) = from {
+                app.world_mut()
+                    .resource_mut::<PauseMenuState>()
+                    .open_page(page);
+            }
+            press(&mut app);
+            let menu = app.world().resource::<PauseMenuState>();
+            assert!(menu.shows(PauseScreen::Controls), "from {from:?}");
+            press(&mut app);
+            assert!(!app.world().resource::<PauseMenuState>().paused);
         }
     }
 
@@ -4492,7 +4662,7 @@ mod tests {
         fn open_settings(app: &mut App) -> impl Fn(f32) -> Vec2 {
             escape(app);
             let key = button_rect(app, |button| {
-                matches!(button, ViewerUiButton::PauseSettings)
+                matches!(button, ViewerUiButton::PausePage(PauseScreen::Settings))
             });
             point_at(app, key.center());
             click(app, ButtonState::Pressed);
@@ -4510,8 +4680,8 @@ mod tests {
             format!("{:.0}%", volume * 100.0)
         }
 
-        // One press of Escape leaves the Settings page, two close the menu.
-        for escapes in [1, 2] {
+        // Escape closes the menu; a key such as F1 changes the page.
+        for closes in [true, false] {
             let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((
                 MinimalPlugins,
@@ -4549,6 +4719,7 @@ mod tests {
             .init_resource::<TextEntry>()
             .init_resource::<SelectionState>()
             .init_resource::<RenderResolutionSettings>()
+            .init_resource::<UiSize>()
             .init_resource::<AudioSettings>()
             .init_resource::<PlaybackSettings>()
             .init_resource::<ViewSettings>()
@@ -4558,13 +4729,14 @@ mod tests {
             .add_systems(Startup, |mut commands: Commands| {
                 spawn_viewer_ui(&mut commands);
             })
+            .add_plugins(menu_keys)
             .add_systems(
                 Update,
                 (
                     handle_pause_menu_buttons,
                     handle_audio_buttons,
-                    toggle_pause_menu,
                     update_pause_panels,
+                    update_settings_sliders,
                     update_start_panels,
                 )
                     .chain(),
@@ -4593,21 +4765,25 @@ mod tests {
             click(&mut app, ButtonState::Pressed);
             assert_eq!(volume(&app), "75%");
 
-            for _ in 0..escapes {
+            if closes {
                 escape(&mut app);
+            } else {
+                let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+                menu.toggle_controls();
+                app.update();
             }
             let menu = app.world().resource::<PauseMenuState>();
-            assert_eq!(menu.paused, escapes == 1);
-            assert!(menu.screen != PauseScreen::Settings);
+            assert_eq!(menu.paused, !closes);
+            assert!(!menu.shows(PauseScreen::Settings));
             for fraction in [0.5, 0.1, -0.5] {
                 point_at(&mut app, on_slider(fraction));
-                assert_eq!(volume(&app), "75%", "moved with the menu closed");
+                assert_eq!(volume(&app), "75%", "moved with the page closed");
             }
             click(&mut app, ButtonState::Released);
             app.update();
-            assert_eq!(volume(&app), "75%", "released with the menu closed");
+            assert_eq!(volume(&app), "75%", "released with the page closed");
 
-            if escapes == 1 {
+            if !closes {
                 escape(&mut app);
             }
             let on_slider = open_settings(&mut app);
@@ -4626,27 +4802,58 @@ mod tests {
         }
     }
 
-    /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
     #[test]
-    fn texture_sharpness_updates_only_the_scene_camera_live() {
-        let mut app = crate::test_fixtures::bare_app();
-        app.insert_resource(BillboardControls::new(512, 0))
-            .add_systems(PostUpdate, sync_billboard_mip_bias);
-        let scene = app
-            .world_mut()
-            .spawn(crate::test_fixtures::fly_camera())
-            .id();
-        let other = app.world_mut().spawn(MipBias(0.25)).id();
-        app.update();
-        assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -0.5);
+    fn billboard_detail_tracks_only_active_whole_view_upscaling() {
+        use splat::dlss::{DlssConfig, DlssResolutions, DlssState};
+        for percent in [50, 75, 100, 150] {
+            let size = UVec2::new(1600, 1000) * percent / 100;
+            let mut config = DlssConfig {
+                output_size: size,
+                view_upscaling: true,
+                ..default()
+            };
+            let active = DlssState::active_only(DlssResolutions {
+                render: size / 2,
+                upscaled: size,
+                feature: spatial_viewer_ui::DlssFeature::SuperResolution,
+            });
+            assert_eq!(
+                billboard_mip_bias(&config, &DlssState::OFF),
+                NATIVE_MIP_BIAS
+            );
+            assert_eq!(billboard_mip_bias(&config, &active), -2.0);
+            config.view_upscaling = false;
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
+            config.view_upscaling = true;
+            config.output_size = size * 2;
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
+        }
+    }
 
-        for sharpness in [0.0, 0.75, 1.0, 0.0] {
-            app.world_mut()
-                .resource_mut::<BillboardControls>()
-                .texture_sharpness = sharpness;
-            app.update();
-            assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -sharpness);
-            assert_eq!(app.world().get::<MipBias>(other).unwrap().0, 0.25);
+    #[test]
+    fn only_a_window_below_the_minimum_grows_and_only_where_it_is_too_small() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        for (scale, before, after) in [
+            // 1152 pixels at 120% come out a hair below 960.
+            (1.2, [1152, 924], [1152, 924]),
+            (1.2, [1100, 924], [1152, 924]),
+            (1.0, [900, 500], [960, 540]),
+            (2.0, [1920, 900], [1920, 1080]),
+        ] {
+            let mut world = World::new();
+            let mut window = Window::default();
+            window.resolution.set_scale_factor(scale);
+            window
+                .resolution
+                .set_physical_resolution(before[0], before[1]);
+            let window = world.spawn((window, PrimaryWindow)).id();
+            // Every frame looks again: nothing may drift.
+            for _ in 0..5 {
+                world.run_system_once(enforce_min_window_size).unwrap();
+            }
+            let size = world.get::<Window>(window).unwrap().physical_size();
+            assert_eq!(size.to_array(), after, "{before:?} at {scale}");
         }
     }
 
