@@ -1188,6 +1188,16 @@ mod tests {
         })
     }
 
+    // Receiving and installing a tile share a 3 ms frame budget. A preemption
+    // between them can leave it staged until the next update.
+    fn finish_mid_uploads(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !app.world().resource::<MidTileLoader>().workers_idle() {
+            assert!(Instant::now() < deadline, "Mid uploads did not drain");
+            app.update();
+        }
+    }
+
     fn dummy_mid_tile() -> EncodedMidTile {
         EncodedMidTile {
             source_size: UVec2::splat(1024),
@@ -1337,7 +1347,7 @@ mod tests {
                 Some(dummy_mid_tile()),
                 Some(dummy_base_tile()),
             );
-        app.update();
+        finish_mid_uploads(&mut app);
 
         assert!(app.world().resource::<BaseBillboardAtlas>().has_mid_tile(1));
         assert!(
@@ -1552,7 +1562,7 @@ mod tests {
         app.world()
             .resource::<MidTileLoader>()
             .push_completed_for_test(258, hash258, true, Some(dummy_mid_tile()), None);
-        app.update();
+        finish_mid_uploads(&mut app);
         assert!(
             app.world().resource::<BaseBillboardAtlas>().has_mid_tile(0),
             "Hero->Mid piggyback must NOT evict uncovered out-of-bounds Mid tile with v_mid == 0"
@@ -1602,7 +1612,7 @@ mod tests {
                     "retry metadata must be preserved on staged collision"
                 );
             });
-        app.update();
+        finish_mid_uploads(&mut app);
         assert!(
             app.world()
                 .resource::<BaseBillboardAtlas>()
