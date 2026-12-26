@@ -2,7 +2,7 @@
 
 It lists what it was given (clicks with their place, typed text, wheel turns)
 and writes the same to `$FIXTURE_LOG`, so a scene can tell that input reached
-the window and not only the viewer.
+the window and not only the viewer. It takes any size it is asked for.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ class App:
 
     def __init__(self, title: str, log: Path):
         self.title, self.log = title, log
+        self.width, self.height = SIZE
         self.text, self.clicks, self.wheel, self.focused = "", [], 0, False
         self.pointer = (0.0, 0.0)
         self.shift = False
@@ -35,20 +36,20 @@ class App:
         return {"text": self.text, "clicks": self.clicks, "wheel": self.wheel, "focused": self.focused}
 
     def draw(self) -> bytes:
-        image = Image.new("RGB", SIZE, (246, 244, 238))
+        image = Image.new("RGB", (self.width, self.height), (246, 244, 238))
         draw = ImageDraw.Draw(image)
-        draw.rectangle([0, 0, SIZE[0], 64], fill=(35, 74, 92))
+        draw.rectangle([0, 0, self.width, 64], fill=(35, 74, 92))
         draw.text((24, 32), self.title, (255, 255, 255), ImageFont.load_default(30), anchor="lm")
         clicks = len(self.clicks)
         lines = [f"Typed: {self.text}", f"Clicks: {clicks}", f"Wheel: {self.wheel}"]
         for row, line in enumerate(lines):
             draw.text((24, 110 + row * 44), line, (24, 26, 30), ImageFont.load_default(24), anchor="lm")
-        for column in range(24, SIZE[0] - 24, 6):  # fine lines, which blur first
+        for column in range(24, self.width - 24, 6):  # fine lines, which blur first
             draw.line([column, 260, column, 330], fill=(24, 26, 30), width=2)
         for x, y in self.clicks:
             draw.ellipse([x - 9, y - 9, x + 9, y + 9], outline=(196, 60, 40), width=4)
-        if self.focused:
-            draw.rectangle([4, 344, SIZE[0] - 4, SIZE[1] - 4], outline=(35, 74, 92), width=4)
+        if self.focused and self.height > 348:
+            draw.rectangle([4, 344, self.width - 4, self.height - 4], outline=(35, 74, 92), width=4)
         red, green, blue = image.split()
         return Image.merge("RGBX", (blue, green, red, red)).tobytes()
 
@@ -117,8 +118,12 @@ class App:
             ready.append(True)
             self.stale = True
 
-        def window_event(event: int, _reader: Reader) -> None:
+        def window_event(event: int, reader: Reader) -> None:
             self.open &= event != 1
+            if event == 0:
+                width, height = reader.uint(), reader.uint()
+                if width and height:  # zero leaves the size to the window
+                    self.width, self.height = width, height
 
         xdg_surface = connection.new(configure)
         connection.send(shell[0], 2, xdg_surface, surface)
@@ -127,18 +132,27 @@ class App:
         connection.send(toplevel, 2, self.title)
         connection.send(toplevel, 3, "fixture-window")
         connection.send(surface, 6)
-        width, height = SIZE
-        # Two buffers in turn, so the one on screen is never drawn into.
-        buffers = [SharedBuffer(connection, shm, width, height, width * 4, 1) for _ in range(2)]
+
+        def new_buffers() -> list[SharedBuffer]:
+            """Two buffers to use in turn, so the one on screen is never drawn into."""
+            size = (self.width, self.height, self.width * 4)
+            return [SharedBuffer(connection, shm, *size, 1) for _ in range(2)]
+
+        drawn, buffers = (self.width, self.height), new_buffers()
         self.changed()
         while self.open:
             if self.stale and ready:
                 self.stale = False
+                old = []
+                if drawn != (self.width, self.height):
+                    drawn, old, buffers = (self.width, self.height), buffers, new_buffers()
                 buffers.reverse()
                 buffers[0].memory[:] = self.draw()
                 connection.send(surface, 1, buffers[0].id, 0, 0)
-                connection.send(surface, 9, 0, 0, width, height)
+                connection.send(surface, 9, 0, 0, self.width, self.height)
                 connection.send(surface, 6)
+                for buffer in old:
+                    buffer.destroy()
             connection.dispatch()
 
 
