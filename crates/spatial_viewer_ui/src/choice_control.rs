@@ -1149,6 +1149,8 @@ pub enum ComboOwner {
     DiscoverSampler,
     /// The Settings > Display > Font picker.
     SettingsFont,
+    /// The controls sheet's camera mode picker.
+    CameraMode,
 }
 
 impl ComboOwner {
@@ -1158,7 +1160,8 @@ impl ComboOwner {
             (Self::SourceType, ViewerUiButton::SourceTypeOpen)
             | (Self::DiscoverDestination, ViewerUiButton::DiscoverDestinationOpen)
             | (Self::DiscoverSampler, ViewerUiButton::DiscoverSamplerOpen)
-            | (Self::SettingsFont, ViewerUiButton::SettingsFontOpen) => true,
+            | (Self::SettingsFont, ViewerUiButton::SettingsFontOpen)
+            | (Self::CameraMode, ViewerUiButton::CameraModeOpen) => true,
             (Self::SourceField(owner), ViewerUiButton::SourceFieldOpen(index))
             | (Self::PluginField(owner), ViewerUiButton::PluginFieldOpen(index)) => owner == index,
             _ => false,
@@ -1174,6 +1177,7 @@ impl ComboOwner {
             Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
             Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
             Self::SettingsFont => pause_menu.paused && pause_menu.screen == PauseScreen::Settings,
+            Self::CameraMode => pause_menu.paused && pause_menu.screen == PauseScreen::Controls,
         }
     }
 }
@@ -1561,6 +1565,8 @@ pub fn close_stale_menu_combobox(
             }
             _ => None,
         },
+        // The modes never change.
+        ComboOwner::CameraMode => None,
     };
     if let Some(current) = current {
         if !combo.still_offered(current.as_ref()) {
@@ -1806,6 +1812,7 @@ impl Plugin for ComboboxPlugin {
                     // before the wheel or typing moves the list this frame.
                     .after(crate::handle_start_menu_buttons)
                     .after(crate::handle_font_settings_buttons)
+                    .after(crate::handle_camera_mode_buttons)
                     .after(crate::plugins_panel::handle_plugins_buttons),
             );
     }

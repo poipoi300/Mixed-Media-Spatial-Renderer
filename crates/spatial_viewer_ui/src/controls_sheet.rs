@@ -8,6 +8,7 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 
+use crate::camera_mode::spawn_camera_mode_row;
 use crate::hud_style::{Chassis, HudKey, HudKeyLabel, HudTheme, TextRole};
 use crate::input_bindings::{
     Action, ActionCategory, BindingEditor, BindingSlot, ControlBindings, HoldMode, SLOT_COUNT,
@@ -130,6 +131,7 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
     panel.0.height = Val::Percent(100.0);
     overlay.spawn(panel).with_children(|sheet| {
         spawn_menu_head(sheet, "Controls", &[]);
+        spawn_camera_mode_row(sheet);
         sheet.spawn((Text::new(EXPLAINER), MenuText::body(MUTED_INK)));
         spawn_text_field(
             sheet,

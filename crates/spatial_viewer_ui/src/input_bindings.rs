@@ -778,6 +778,9 @@ actions! {
     MoveFaster,
     ChangeSpeed,
     Look,
+    RollLeft,
+    RollRight,
+    LevelHorizon,
     StepRight,
     StepLeft,
     StepUp,
@@ -884,6 +887,9 @@ impl Action {
             | Self::MoveFaster
             | Self::ChangeSpeed
             | Self::Look
+            | Self::RollLeft
+            | Self::RollRight
+            | Self::LevelHorizon
             | Self::StepRight
             | Self::StepLeft
             | Self::StepUp
@@ -979,6 +985,9 @@ impl Action {
             Self::MoveFaster => "Move faster",
             Self::ChangeSpeed => "Change base speed",
             Self::Look => "Look around",
+            Self::RollLeft => "With a free look camera: roll left",
+            Self::RollRight => "With a free look camera: roll right",
+            Self::LevelHorizon => "With a free look camera: level the horizon",
             Self::StepRight => "Jump to the next image right",
             Self::StepLeft => "Jump to the next image left",
             Self::StepUp => "Jump to the next image up",
@@ -1195,6 +1204,9 @@ impl Action {
             Self::MoveFaster => own(Hold, const { &[SHIFT] }),
             Self::ChangeSpeed => own(Scroll, const { &[Chord::plain(Input::Wheel)] }),
             Self::Look => own(Drag, const { &[button(MouseButton::Right)] }),
+            Self::RollLeft => own(Hold, const { &[key(KeyCode::KeyQ)] }),
+            Self::RollRight => own(Hold, const { &[key(KeyCode::KeyE)] }),
+            Self::LevelHorizon => own(Press, const { &[key(KeyCode::KeyR)] }),
             Self::StepRight => own(Press, const { &[key(KeyCode::ArrowRight)] }),
             Self::StepLeft => own(Press, const { &[key(KeyCode::ArrowLeft)] }),
             Self::StepUp => own(Press, const { &[key(KeyCode::ArrowUp)] }),

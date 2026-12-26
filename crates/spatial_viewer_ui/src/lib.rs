@@ -1,4 +1,5 @@
 mod animations_panel;
+mod camera_mode;
 mod choice_control;
 pub use choice_control::{
     choice_form, combo_bounds, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim,
@@ -115,6 +116,7 @@ pub use folder_panel::{
     FolderControls, FolderDisplay, FolderRequest,
 };
 
+pub use camera_mode::{handle_camera_mode_buttons, update_camera_mode_ui, CameraMode};
 pub use controls_sheet::{
     handle_controls_sheet_buttons, scroll_controls_sheet, update_controls_sheet,
     update_controls_sheet_colors, ControlsSheetState,
@@ -1096,6 +1098,8 @@ pub enum ViewerUiButton {
     ToggleSolariLighting,
     /// Opens the Settings > Display > Font combobox.
     SettingsFontOpen,
+    /// Opens the camera mode combobox on the controls sheet.
+    CameraModeOpen,
     SetAudioVolumeFromSlider,
     ToggleRememberPlaybackPosition,
     ToggleRememberCamera,
@@ -1221,6 +1225,8 @@ pub enum ViewerUiText {
     PerformanceDetails,
     ResolutionSummary,
     SettingsFontValue,
+    CameraModeValue,
+    CameraModeDescription,
     AudioVolumeSummary,
     RememberPlaybackPositionMark,
     RememberCameraMark,
@@ -6129,6 +6135,7 @@ mod tests {
         .init_resource::<TypingFocus>()
         .init_resource::<BindingEditor>()
         .init_resource::<ControlsSheetState>()
+        .init_resource::<CameraMode>()
         .init_resource::<HudVisibility>()
         .init_resource::<SelectionBox>()
         .init_resource::<ViewerNotices>()
@@ -6179,6 +6186,7 @@ mod tests {
                 update_perf_graph_bars,
                 update_rename_prompt,
                 update_controls_sheet,
+                update_camera_mode_ui,
                 update_hud_panels,
                 update_selection_box,
                 choice_control::update_menu_combobox,
