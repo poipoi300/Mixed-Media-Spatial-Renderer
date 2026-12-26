@@ -136,6 +136,7 @@ impl Plugin for MenuStylePlugin {
                 PostUpdate,
                 (
                     (
+                        crate::kit::fit_texts,
                         style_menu_text,
                         style_scrims,
                         sync_menu_sliders,

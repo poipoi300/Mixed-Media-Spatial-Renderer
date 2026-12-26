@@ -277,7 +277,7 @@ type InkShapeQuery<'w, 's> = Query<
 type ChangedCapIconsQuery<'w, 's> =
     Query<'w, 's, (), (With<CapIcon>, Or<(Added<CapIcon>, Changed<ChildOf>)>)>;
 
-fn style_ink(
+pub(crate) fn style_ink(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
     changed_ink: Query<(), Changed<HudInk>>,

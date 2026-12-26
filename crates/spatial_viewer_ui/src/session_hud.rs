@@ -22,7 +22,7 @@ use crate::hud_frame::{hud_safe_frame, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET, WHEE
 use crate::hud_style::{
     floating_drop_shadow, Chassis, HudKey, HudKeyLabel, HudKeyPip, LabelInk, TextRole,
 };
-use crate::kit::{section_label, KeySize};
+use crate::kit::{section_label, FitText, KeySize};
 use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel};
 
 /// Task rows the popover holds inside its scrollable list; matches the host's
@@ -38,13 +38,14 @@ const ROW_BAR_HEIGHT: f32 = 2.0;
 const POPOVER_WIDTH: f32 = 400.0;
 /// Minimum width of the bottom status pill so brief task changes don't jitter it.
 const PILL_MIN_WIDTH: f32 = 220.0;
+const PILL_PADDING: f32 = 12.0;
 /// Width of the sliding segment of a bar with no known total.
 const PULSE_WIDTH_PERCENT: f32 = 30.0;
 /// Seconds the sliding segment takes to cross and come back.
 const PULSE_PERIOD_SECS: f32 = 1.6;
 /// Above the HUD's pills, below the comboboxes.
 const POPOVER_Z_INDEX: i32 = 10;
-/// Longest task label shown whole.
+/// Longest task label shown whole beside the counts.
 const TASK_LABEL_CHARS: usize = 40;
 /// Longest reason shown whole.
 const TASK_REASON_CHARS: usize = 60;
@@ -623,7 +624,7 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
                 max_width: Val::Percent(100.0),
                 max_height: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                padding: UiRect::axes(Val::Px(PILL_PADDING), Val::Px(5.0)),
                 overflow: Overflow::clip(),
                 ..default()
             },
@@ -636,6 +637,7 @@ fn spawn_pill(anchor: &mut ChildSpawnerCommands) {
         .with_children(|pill| {
             pill.spawn((
                 SessionPillText,
+                FitText::to_ancestor(TextRole::Body, 3, 2.0 * PILL_PADDING),
                 TextLayout::new_with_no_wrap(),
                 hud_text(TextRole::Body, LabelInk::Secondary),
             ));
@@ -854,6 +856,7 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                         overflow: Overflow::clip(),
                         ..default()
                     },
+                    FitText::to_node(TextRole::Body),
                     SessionText::Label(row),
                 ));
                 line.spawn((
@@ -1240,7 +1243,7 @@ pub fn update_session_hud(
                 .unwrap_or_default(),
             SessionText::Label(row) => tasks
                 .get(row)
-                .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
+                .map(|task| task.label.clone())
                 .unwrap_or_default(),
             SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
             SessionText::Reason(row) => tasks

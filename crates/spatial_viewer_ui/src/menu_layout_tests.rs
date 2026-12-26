@@ -6554,3 +6554,108 @@ fn every_text_box_shows_its_hint_dimmer_than_typed_text_in_every_theme() {
         }
     }
 }
+
+/// Long names and errors on the HUD used to run under what is beside them, or
+/// off both ends of their pill.
+#[test]
+fn long_hud_texts_end_in_an_ellipsis_where_their_room_ends() {
+    use crate::session_hud::{fit_session_popover, SessionPillLane, SessionPillText, SessionText};
+    use crate::{
+        update_control_text, update_session_hud, ControlPanelState, LayoutAudit, LayoutFaultKind,
+        SessionHudState,
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::ui::UiSystems;
+    use spatial_api::{TaskEntry, TaskState, TaskSummary};
+
+    let long = "2026-10-04_long-exposure-harbor-at-dusk_final-selection_v12_color-graded";
+    let mut app = layout_fixture();
+    crate::spawn_viewer_ui(&mut app.world_mut().commands());
+    app.world_mut().flush();
+    let world = app.world_mut();
+    *world.query::<&mut Camera>().single_mut(world).unwrap() = layout_camera(UVec2::new(1280, 720));
+    let mut lanes = world.query_filtered::<&mut Node, With<SessionPillLane>>();
+    let mut lane = lanes.single_mut(world).unwrap();
+    lane.left = Val::Px(340.0);
+    lane.width = Val::Px(600.0);
+    let mut catalog = ControlPanelState::default();
+    catalog.apply_panel(
+        serde_json::from_value(serde_json::json!({ "revision": 1, "title": long })).unwrap(),
+        0,
+        0,
+    );
+    app.insert_resource(catalog)
+        .insert_resource(SessionHudState {
+            status: Some(format!("Reconnecting: {}", [long; 4].join(" "))),
+            tasks: Some(TaskSummary {
+                rev: 1,
+                running: 1,
+                tasks: vec![TaskEntry {
+                    id: "read".into(),
+                    label: format!("Reading {long}"),
+                    state: TaskState::Paused,
+                    done: 1_204,
+                    total: 1_482_310,
+                    lane: "gpu".into(),
+                    can_pause: true,
+                    ..default()
+                }],
+                ..default()
+            }),
+            popover_open: true,
+            ..default()
+        })
+        .add_systems(Update, (update_session_hud, update_control_text))
+        .add_systems(
+            PostUpdate,
+            (
+                fit_session_popover.before(UiSystems::Prepare),
+                inherit_visibility,
+                crate::hud_chrome::style_ink,
+            ),
+        );
+    for _ in 0..6 {
+        app.update();
+    }
+
+    let world = app.world_mut();
+    let mut shown: Vec<String> = world
+        .query_filtered::<&Text, With<SessionPillText>>()
+        .iter(world)
+        .map(|text| text.0.clone())
+        .collect();
+    shown.extend(
+        world
+            .query::<(&SessionText, &Text)>()
+            .iter(world)
+            .filter(|(kind, _)| **kind == SessionText::Label(0))
+            .map(|(_, text)| text.0.clone()),
+    );
+    shown.extend(
+        world
+            .query::<(&ViewerUiText, &Text)>()
+            .iter(world)
+            .filter(|(kind, _)| matches!(kind, ViewerUiText::ControlPanelSummary))
+            .map(|(_, text)| text.0.clone()),
+    );
+    assert_eq!(shown.len(), 3);
+    for text in &shown {
+        assert!(
+            text.ends_with('\u{2026}'),
+            "{text:?} is not cut to its room"
+        );
+    }
+    let faults = world
+        .run_system_once(|audit: LayoutAudit| audit.faults())
+        .unwrap();
+    let long_faults: Vec<_> = faults
+        .iter()
+        .filter(|fault| {
+            matches!(
+                fault.kind,
+                LayoutFaultKind::CutText | LayoutFaultKind::OverlappingText
+            ) && fault.what.contains("2026-10-04")
+        })
+        .collect();
+    assert!(long_faults.is_empty(), "{long_faults:?}");
+}

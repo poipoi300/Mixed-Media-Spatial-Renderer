@@ -44,7 +44,7 @@ pub struct SearchControls {
     /// hold the query.
     pub current_folder: Option<String>,
     request: Option<SearchRequest>,
-    pub(crate) pill_expanded: bool,
+    pub pill_expanded: bool,
 }
 
 impl SearchControls {

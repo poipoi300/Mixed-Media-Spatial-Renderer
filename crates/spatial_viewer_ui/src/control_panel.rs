@@ -1694,10 +1694,10 @@ pub(crate) fn control_stats_text(state: &ControlPanelState) -> String {
 
 pub(crate) fn control_summary_text(state: &ControlPanelState) -> String {
     if !state.panel.title.is_empty() {
-        return truncate_ui_label(&state.panel.title, 30);
+        return state.panel.title.clone();
     }
     if !state.panel.summary.is_empty() {
-        return truncate_ui_label(&state.panel.summary, 30);
+        return state.panel.summary.clone();
     }
     format!("{:>6} pts", crate::compact_usize(state.projected_points))
 }

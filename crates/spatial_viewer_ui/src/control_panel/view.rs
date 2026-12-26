@@ -30,8 +30,8 @@ use crate::hud_style::{
     HudSegmented, HudToggle, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
 use crate::kit::{
-    fixed_choice, section_label, segment_node, spawn_dropdown_key, switch, track_node, KeySize,
-    SwitchSize,
+    fixed_choice, section_label, segment_node, spawn_dropdown_key, switch, track_node, FitText,
+    KeySize, SwitchSize,
 };
 use crate::menu_style::spawn_slider_with_glass_height;
 use crate::text_field_view::{spawn_text_field_with, FieldWidth, TextField, TextFieldBinding};
@@ -413,6 +413,8 @@ fn spawn_pill_header(pill: &mut ChildSpawnerCommands) {
                 flex_shrink: 0.0,
                 ..default()
             },
+            // The arrow, the padding and the gaps around both.
+            FitText::to_ancestor(TextRole::Mono, 1, 36.0),
             ViewerUiText::ControlPanelSummary,
         ));
         header.spawn((

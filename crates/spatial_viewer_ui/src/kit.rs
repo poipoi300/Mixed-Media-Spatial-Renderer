@@ -9,8 +9,9 @@
 
 use bevy::prelude::*;
 
+use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
 use crate::hud_style::{
-    EngravedLabel, HudIcon, HudKey, HudKeyLabel, HudToggle, LabelInk, TextRole,
+    EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, HudToggle, LabelInk, TextRole,
 };
 use crate::menu_style::{MenuInk, MenuText, MENU_KEY_HEIGHT, SMALL_KEY_HEIGHT};
 use crate::Step;
@@ -88,6 +89,97 @@ pub(crate) fn spawn_step_keys<M: Bundle>(
                 marker(step),
             ))
             .with_child((Text::new(glyph), HudKeyLabel));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// Widths are added up letter by letter, and a font draws some pairs closer.
+/// A text over its room by no more than this still fits.
+const KERNING_SLACK: f32 = 1.02;
+
+/// Cuts a line of text with an ellipsis where its room ends. Whoever writes
+/// the text writes all of it.
+#[derive(Component, Clone, Debug)]
+pub(crate) struct FitText {
+    role: TextRole,
+    room: TextRoom,
+    /// The text as written, and what is shown of it.
+    whole: String,
+    shown: String,
+}
+
+/// How wide a [`FitText`] may get.
+#[derive(Clone, Copy, Debug)]
+enum TextRoom {
+    /// Its own node, which the layout sizes without regard to the text.
+    Node,
+    /// The node `levels` above it, less `reserved` pixels for what is beside.
+    Ancestor { levels: usize, reserved: f32 },
+}
+
+impl FitText {
+    /// For a node that takes what its row leaves: it grows, and shrinks to
+    /// nothing.
+    pub(crate) fn to_node(role: TextRole) -> Self {
+        Self {
+            role,
+            room: TextRoom::Node,
+            whole: String::new(),
+            shown: String::new(),
+        }
+    }
+
+    /// For a node as wide as its text, inside the one `levels` above it.
+    pub(crate) fn to_ancestor(role: TextRole, levels: usize, reserved: f32) -> Self {
+        Self {
+            room: TextRoom::Ancestor { levels, reserved },
+            ..Self::to_node(role)
+        }
+    }
+}
+
+/// Fits every [`FitText`] to the room it had in the last layout.
+pub(crate) fn fit_texts(
+    theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
+    nodes: Query<&ComputedNode>,
+    parents: Query<&ChildOf>,
+    mut texts: Query<(Entity, &mut FitText, &mut Text)>,
+) {
+    for (entity, mut fit, mut text) in &mut texts {
+        if text.0 != fit.shown && text.0 != fit.whole {
+            fit.whole.clone_from(&text.0);
+        }
+        let (node, reserved) = match fit.room {
+            TextRoom::Node => (Some(entity), 0.0),
+            TextRoom::Ancestor { levels, reserved } => {
+                (parents.iter_ancestors(entity).nth(levels - 1), reserved)
+            }
+        };
+        let Some(node) = node.and_then(|node| nodes.get(node).ok()) else {
+            continue;
+        };
+        let room = node.size().x * node.inverse_scale_factor() - reserved;
+        // Not laid out yet.
+        if room <= 0.0 {
+            continue;
+        }
+        let width = measure_text_width_with_fonts(&fit.whole, fit.role, &theme, fonts.as_deref());
+        let shown = if width <= room * KERNING_SLACK {
+            fit.whole.clone()
+        } else {
+            let fonts = fonts.as_deref();
+            ellipsize_for_fonts(&fit.whole, room, fit.role, &theme, fonts, EllipsisMode::End).0
+        };
+        if text.0 != shown {
+            text.0.clone_from(&shown);
+        }
+        if fit.shown != shown {
+            fit.shown = shown;
+        }
     }
 }
 
@@ -174,6 +266,7 @@ pub(crate) fn spawn_dropdown_key(
                 Text::default(),
                 TextLayout::new_with_no_wrap(),
                 HudKeyLabel,
+                FitText::to_ancestor(TextRole::Control, 1, 0.0),
                 value,
             ));
             key.spawn((
