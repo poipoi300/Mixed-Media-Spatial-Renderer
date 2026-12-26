@@ -115,6 +115,7 @@ mod manual_spacing;
 mod media_decode;
 mod media_probe;
 mod media_settings;
+mod window_frame;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
 mod discover_surface_mips;
 mod discover_world;
@@ -984,6 +985,7 @@ fn build_app(
         .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(scene_pointer::ScenePointerPlugin)
+        .add_plugins(window_frame::WindowFramePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)

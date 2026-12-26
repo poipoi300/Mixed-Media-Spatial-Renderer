@@ -50,7 +50,6 @@ use crate::discover_surface_mips::{
     DiscoverPerspectiveSurfacePlugin, DiscoverSurfaceLook, DiscoverSurfaceMaterial,
     DiscoverSurfacePerspective, DISCOVER_SURFACE_FORMAT,
 };
-use crate::discovery_previews::discover_trilinear_sampler;
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::content_half_extents;
@@ -125,14 +124,6 @@ const CARD_RETURN_RING_CHILD_Z: f32 = 0.002;
 const CARD_RETURN_ARROW_CHILD_Z: f32 = 0.004;
 /// Resolution of the smooth anti-aliased disc and ring mask textures.
 const BADGE_TEXTURE_PX: u32 = 128;
-/// Drag bar texels per UI pixel, so its edge stays crisp when flown up to.
-const BAR_TEXELS_PER_PIXEL: f32 = 4.0;
-/// Rim thickness of the drag bar, in UI pixels.
-const BAR_RIM_PIXELS: f32 = 1.5;
-/// Dots of the drag bar's grip, their spacing and their radius in UI pixels.
-const BAR_GRIP_DOTS: UVec2 = UVec2::new(9, 2);
-const BAR_GRIP_PITCH: f32 = 6.0;
-const BAR_GRIP_RADIUS: f32 = 1.4;
 /// Default return arrow angle (-135 deg, down-left) when Discover is closed or
 /// no gallery direction can be projected into the card's plane.
 const CARD_RETURN_FALLBACK_ANGLE: f32 = -3.0 * std::f32::consts::FRAC_PI_4;
@@ -180,6 +171,7 @@ impl Plugin for DiscoverWorldPlugin {
                 PostUpdate,
                 (
                     sync_discover_perspective_surface
+                        .after(crate::window_frame::draw_frames)
                         .in_set(UiSystems::Prepare)
                         .after(bevy::camera::CameraUpdateSystems)
                         .before(bevy::ui::update::propagate_ui_target_cameras),
@@ -202,9 +194,6 @@ struct DiscoverWorldAssets {
     ui_edge_material: Option<Handle<DiscoverSurfaceMaterial>>,
     rt_image: Option<Handle<Image>>,
     rt_size: UVec2,
-    bar_material: Option<Handle<StandardMaterial>>,
-    bar_solid_material: Option<Handle<StandardMaterial>>,
-    bar_hovered_material: Option<Handle<StandardMaterial>>,
     return_badge_material: Option<Handle<StandardMaterial>>,
     return_badge_hovered_material: Option<Handle<StandardMaterial>>,
     return_ring_material: Option<Handle<StandardMaterial>>,
@@ -310,73 +299,6 @@ pub(crate) fn gallery_geometry(size: UVec2, world_size: f32) -> FramedSurfaceGeo
     let width = world_size * GALLERY_SCALE;
     let pixel_world = width / size.x.max(1) as f32;
     FramedSurfaceGeometry::from_pixel_size(size, pixel_world)
-}
-
-/// The drag bar: a raised key like the panel's own, with a grip in the middle.
-/// It is one picture on one quad, so no layer of it can fight another for
-/// depth. Each mip level is drawn at its own size rather than filtered down.
-fn bar_texture(theme: &HudTheme, hovered: bool) -> Image {
-    let bar = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
-    let pixel_world = bar.content.x / DISCOVER_UI_LOGICAL_SIZE.x as f32;
-    let pixels = bar.bar / pixel_world;
-    let size = (pixels * BAR_TEXELS_PER_PIXEL).round().as_uvec2();
-    let mip_level_count = hero_mip_level_count(size.x, size.y);
-
-    let opaque = |token| Vec3::from(ui_color(token).to_srgba().to_f32_array_no_alpha());
-    let raised = &theme.surface.raised;
-    let mark = opaque(if hovered {
-        theme.ink.primary
-    } else {
-        theme.ink.secondary
-    });
-    // Hovering lights the whole bar a little, and its rim and grip fully.
-    let lift = if hovered { 0.12 } else { 0.0 };
-    let rim_strength = if hovered { 0.9 } else { 0.45 };
-    let (top, bottom) = (opaque(raised.top), opaque(raised.bottom));
-
-    let mut data = Vec::new();
-    for mip in 0..mip_level_count {
-        let level = UVec2::new((size.x >> mip).max(1), (size.y >> mip).max(1));
-        let texel = pixels / level.as_vec2();
-        let coverage = |distance: f32| (0.5 - distance / texel.max_element()).clamp(0.0, 1.0);
-        for y in 0..level.y {
-            for x in 0..level.x {
-                let at = (UVec2::new(x, y).as_vec2() + 0.5) * texel - pixels * 0.5;
-                let radius = pixels.y * 0.5;
-                let along = (at.x.abs() - (pixels.x * 0.5 - radius)).max(0.0);
-                let edge = Vec2::new(along, at.y).length() - radius;
-                let grid = (BAR_GRIP_DOTS.as_vec2() - 1.0) * 0.5;
-                let dot = ((at / BAR_GRIP_PITCH + grid).round())
-                    .clamp(Vec2::ZERO, BAR_GRIP_DOTS.as_vec2() - 1.0);
-                let grip = at.distance((dot - grid) * BAR_GRIP_PITCH) - BAR_GRIP_RADIUS;
-
-                let color = top
-                    .lerp(bottom, at.y / pixels.y + 0.5)
-                    .lerp(mark, lift)
-                    .lerp(mark, rim_strength * coverage(-(edge + BAR_RIM_PIXELS)))
-                    .lerp(mark, coverage(grip));
-                let [r, g, b, a] = color
-                    .extend(coverage(edge))
-                    .to_array()
-                    .map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
-                data.extend_from_slice(&[r, g, b, a]);
-            }
-        }
-    }
-    let mut image = Image::new_uninit(
-        Extent3d {
-            width: size.x,
-            height: size.y,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    image.texture_descriptor.mip_level_count = mip_level_count;
-    image.data = Some(data);
-    image.sampler = discover_trilinear_sampler();
-    image
 }
 
 fn card_material(texture: Option<Handle<Image>>) -> StandardMaterial {
@@ -533,15 +455,6 @@ fn icon_material(texture: Handle<Image>, tint: Color) -> StandardMaterial {
     }
 }
 
-/// The pixels the drag bar covers whole, drawn as solid. Splats are drawn after
-/// everything that blends and would hide the bar without the depth this writes.
-fn bar_solid_material(texture: Handle<Image>) -> StandardMaterial {
-    StandardMaterial {
-        alpha_mode: AlphaMode::Mask(0.99),
-        ..icon_material(texture, Color::WHITE)
-    }
-}
-
 fn return_badge_idle_color(theme: &HudTheme) -> Color {
     ui_color(theme.surface.sunken.top.with_alpha(1.0))
 }
@@ -628,10 +541,6 @@ fn setup_discover_ui_surface(
     assets.ui_edge_material = Some(edge);
     assets.rt_image = Some(rt_texture.clone());
     assets.rt_size = rt_size;
-    let [bar, bar_hovered] = [false, true].map(|hovered| images.add(bar_texture(&theme, hovered)));
-    assets.bar_solid_material = Some(materials.add(bar_solid_material(bar.clone())));
-    assets.bar_material = Some(materials.add(icon_material(bar, Color::WHITE)));
-    assets.bar_hovered_material = Some(materials.add(icon_material(bar_hovered, Color::WHITE)));
     assets.return_badge_material = Some(materials.add(icon_material(
         badge_disc.clone(),
         return_badge_idle_color(&theme),
@@ -1330,11 +1239,7 @@ fn sync_gallery_billboard(
     if !gallery.is_empty() && *answered == pause.discover_requests {
         return;
     }
-    let (Some(quad), Some(ui_mat), Some(bar_mat)) = (
-        assets.quad.as_ref(),
-        assets.ui_material.as_ref(),
-        assets.bar_material.as_ref(),
-    ) else {
+    let (Some(quad), Some(ui_mat)) = (assets.quad.as_ref(), assets.ui_material.as_ref()) else {
         return;
     };
     let camera = cameras.single().ok().map(|(transform, projection)| {
@@ -1373,8 +1278,6 @@ fn sync_gallery_billboard(
             pose,
             DiscoverBillboard,
             Visibility::Inherited,
-            geometry.placeable(),
-            geometry.pointer_surface(),
             DiscoverGalleryBillboard,
             Name::new("discover gallery billboard"),
         ))
@@ -1383,7 +1286,7 @@ fn sync_gallery_billboard(
     commands.spawn((
         Mesh3d(surface_quad.clone()),
         MeshMaterial3d(ui_mat.clone()),
-        geometry.content_pose(),
+        FramePart::Content,
         DiscoverGallerySurface,
         ChildOf(root),
         Name::new("discover gallery UI surface"),
@@ -1392,28 +1295,22 @@ fn sync_gallery_billboard(
         commands.spawn((
             Mesh3d(surface_quad.clone()),
             MeshMaterial3d(edge.clone()),
-            geometry.content_pose(),
+            FramePart::Content,
             ChildOf(root),
             Name::new("discover gallery UI edge"),
         ));
     }
-    commands.spawn((
-        Mesh3d(quad.clone()),
-        MeshMaterial3d(bar_mat.clone()),
-        geometry.bar_pose(),
+    WindowFrame::attach(
+        &mut commands,
+        root,
+        quad,
+        geometry,
+        Some(desktop_windows::ResizeLimits {
+            min: [640, 400],
+            max: [5120, 2880],
+        }),
         DiscoverGalleryBar,
-        ChildOf(root),
-        Name::new("discover gallery drag bar"),
-    ));
-    if let Some(solid) = &assets.bar_solid_material {
-        commands.spawn((
-            Mesh3d(quad.clone()),
-            MeshMaterial3d(solid.clone()),
-            geometry.bar_pose(),
-            ChildOf(root),
-            Name::new("discover gallery drag bar, solid part"),
-        ));
-    }
+    );
 }
 
 /// Looks of the panel's solid and edge quads.
@@ -1426,13 +1323,10 @@ fn surface_looks(theme: &HudTheme) -> [DiscoverSurfaceLook; 2] {
     [0.0, 1.0].map(|edge| DiscoverSurfaceLook { backing, edge })
 }
 
-/// Follows a change of the theme with the gallery's drag bar and with what
-/// shows through its panel.
+/// Update the panel backing when the theme changes.
 fn restyle_gallery(
     theme: Res<HudTheme>,
     assets: Res<DiscoverWorldAssets>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     mut surface_materials: ResMut<Assets<DiscoverSurfaceMaterial>>,
 ) {
     if !theme.is_changed() {
@@ -1445,16 +1339,6 @@ fn restyle_gallery(
             .and_then(|it| surface_materials.get_mut(it))
         {
             material.look = look;
-        }
-    }
-    let [bar, bar_hovered] = [false, true].map(|hovered| images.add(bar_texture(&theme, hovered)));
-    for (material, texture) in [
-        (&assets.bar_solid_material, &bar),
-        (&assets.bar_material, &bar),
-        (&assets.bar_hovered_material, &bar_hovered),
-    ] {
-        if let Some(material) = material.as_ref().and_then(|it| materials.get_mut(it)) {
-            material.base_color_texture = Some(texture.clone());
         }
     }
 }
@@ -1515,14 +1399,8 @@ fn style_discover_chrome(
     hover: DiscoverChromeHover,
     mut ui_cursor: Option<ResMut<UiCursor>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut bars: Query<
-        &mut MeshMaterial3d<StandardMaterial>,
-        (
-            With<DiscoverGalleryBar>,
-            Without<DiscoverCardReturnBadge>,
-            Without<DiscoverCardReturnRing>,
-        ),
-    >,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut frames: Query<&mut WindowFrame, With<DiscoverGalleryBillboard>>,
     mut badges: Query<
         (
             &DiscoverCardReturnBadge,
@@ -1579,18 +1457,8 @@ fn style_discover_chrome(
             }
         }
     }
-    let bar_hovered = hover.on_gallery_bar();
-    let return_hovered = hover.return_button();
-    if let Some(wanted) = if bar_hovered {
-        assets.bar_hovered_material.as_ref()
-    } else {
-        assets.bar_material.as_ref()
-    } {
-        for mut material in &mut bars {
-            if material.0 != *wanted {
-                material.0 = wanted.clone();
-            }
-        }
+    for mut frame in &mut frames {
+        frame.hovered = bar_hover.hovered;
     }
     for (badge, mut material, mut transform) in &mut badges {
         let hovered = return_hovered == Some(badge.card);
@@ -2977,7 +2845,8 @@ mod tests {
 
     fn lifecycle_app() -> App {
         let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins(MinimalPlugins)
+        app.add_plugins((MinimalPlugins, crate::window_frame::WindowFramePlugin))
+            .init_resource::<HudTheme>()
             .add_message::<PlaceableMoved>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -3031,18 +2900,6 @@ mod tests {
                 look: default(),
             });
         let theme = HudTheme::default();
-        let bar_mat = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(icon_material(Handle::default(), Color::WHITE));
-        let bar_hovered_mat = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(icon_material(Handle::default(), Color::WHITE));
-        let bar_solid_mat = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(bar_solid_material(Handle::default()));
         let return_badge_mat = app
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
@@ -3076,9 +2933,7 @@ mod tests {
             let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
             assets.quad = Some(quad);
             assets.ui_material = Some(material);
-            assets.bar_solid_material = Some(bar_solid_mat);
-            assets.bar_material = Some(bar_mat);
-            assets.bar_hovered_material = Some(bar_hovered_mat);
+
             assets.return_badge_material = Some(return_badge_mat);
             assets.return_badge_hovered_material = Some(return_badge_hovered_mat);
             assets.return_ring_material = Some(return_ring_mat);
@@ -4211,14 +4066,6 @@ mod tests {
         let mut app = pointer_app();
         app.add_systems(Update, style_discover_chrome);
         let theme = HudTheme::default();
-        let bar_mat = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(icon_material(Handle::default(), Color::WHITE));
-        let bar_hovered_mat = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(icon_material(Handle::default(), Color::WHITE));
         let return_badge_mat = app
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
@@ -4249,8 +4096,7 @@ mod tests {
             ));
         {
             let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
-            assets.bar_material = Some(bar_mat.clone());
-            assets.bar_hovered_material = Some(bar_hovered_mat.clone());
+
             assets.return_badge_material = Some(return_badge_mat.clone());
             assets.return_badge_hovered_material = Some(return_badge_hovered_mat.clone());
             assets.return_ring_material = Some(return_ring_mat.clone());
@@ -6554,45 +6400,6 @@ mod tests {
         }
         assert!(overlaps > 0, "{context}: the obstacle must be in the way");
         pose
-    }
-
-    #[test]
-    fn the_drag_bar_follows_a_theme_change() {
-        let mut app = crate::test_fixtures::bare_app();
-        app.init_resource::<HudTheme>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<Assets<DiscoverSurfaceMaterial>>()
-            .init_resource::<DiscoverWorldAssets>()
-            .add_systems(Update, restyle_gallery);
-        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
-        let material = materials.add(icon_material(Handle::default(), Color::WHITE));
-        let solid = materials.add(bar_solid_material(Handle::default()));
-        let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
-        assets.bar_material = Some(material.clone());
-        assets.bar_solid_material = Some(solid.clone());
-        let mut drawn = |change: bool| {
-            if change {
-                let mut theme = app.world_mut().resource_mut::<HudTheme>();
-                theme.0.ink.secondary = theme.0.ink.disabled;
-            }
-            app.update();
-            let materials = app.world().resource::<Assets<StandardMaterial>>();
-            let [texture, solid] = [&material, &solid].map(|it| {
-                materials
-                    .get(it)
-                    .unwrap()
-                    .base_color_texture
-                    .clone()
-                    .unwrap()
-            });
-            assert_eq!(texture, solid);
-            let images = app.world().resource::<Assets<Image>>();
-            (texture.id(), images.get(&texture).unwrap().data.clone())
-        };
-        let before = drawn(false);
-        assert_eq!(drawn(false).0, before.0, "nothing is redrawn while idle");
-        assert_ne!(drawn(true).1, before.1);
     }
 
     #[test]

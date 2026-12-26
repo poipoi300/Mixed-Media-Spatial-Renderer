@@ -2478,7 +2478,7 @@ pub fn sync_selection_highlights(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     billboards: Query<(Entity, &MediaBillboard)>,
-    placeables: Query<&Placeable>,
+    placeables: Query<&Placeable, Without<crate::window_frame::WindowFrame>>,
     live_highlights: Query<(), With<SelectionHighlight>>,
     mut highlight_transforms: Query<&mut Transform, With<SelectionHighlight>>,
 ) {
@@ -2553,7 +2553,7 @@ fn sync_placeable_highlights(
     highlights: &mut SelectionHighlights,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    placeables: &Query<&Placeable>,
+    placeables: &Query<&Placeable, Without<crate::window_frame::WindowFrame>>,
     live_highlights: &Query<(), With<SelectionHighlight>>,
     highlight_transforms: &mut Query<&mut Transform, With<SelectionHighlight>>,
 ) {
