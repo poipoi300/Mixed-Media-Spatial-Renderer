@@ -384,6 +384,334 @@ impl Live {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum What {
+    Press { selects: bool, on_card: bool },
+    Release { clicks: bool },
+    RightClick { on_card: bool },
+    Nothing,
+}
+
+/// What was told, and all that led to it since the last time.
+#[derive(Clone, Debug, PartialEq)]
+struct Told {
+    what: What,
+    /// Where the pointer is to the right, for who has it.
+    at: Option<f32>,
+    with_shift: bool,
+    scrolled: f32,
+    looked: f32,
+}
+
+/// What the scene was told in the frames so far.
+#[derive(Default)]
+struct Heard {
+    told: Vec<Told>,
+    scrolled: f32,
+    looked: f32,
+}
+
+impl Heard {
+    fn tell(&mut self, what: What, at: Option<f32>, with_shift: bool) {
+        let scrolled = std::mem::take(&mut self.scrolled);
+        let looked = std::mem::take(&mut self.looked);
+        self.told.push(Told {
+            what,
+            at,
+            with_shift,
+            scrolled,
+            looked,
+        });
+    }
+
+    fn listen(&mut self, view: &View, shift: Input) {
+        let world = view.app.world();
+        let pointer = world.resource::<ScenePointer>();
+        self.scrolled += pointer.wheel();
+        self.looked += world.resource::<RightDragCursorState>().look_delta().x;
+        let Input::Key(shift) = shift else {
+            unreachable!("Shift is a key");
+        };
+        let with_shift = world.resource::<ButtonInput<KeyCode>>().pressed(shift);
+        let at = pointer.cursor().map(|cursor| cursor.x);
+        let on_card = |owner: &PointerOwner| owner.target().is_some();
+        if let Some(press) = &pointer.press {
+            match press.phase {
+                PressPhase::Began => {
+                    let on_card = on_card(&press.owner);
+                    let selects = press.selects;
+                    self.tell(What::Press { selects, on_card }, at, with_shift);
+                }
+                PressPhase::Held => {}
+                PressPhase::Ended => {
+                    let clicks = pointer.clicked();
+                    self.tell(What::Release { clicks }, at, with_shift);
+                }
+            }
+        }
+        if let Some(owner) = pointer.right_clicked() {
+            let on_card = on_card(owner);
+            self.tell(What::RightClick { on_card }, at, with_shift);
+        }
+    }
+}
+
+/// The rules of the pointer, one event after the other, along a line across
+/// the view.
+struct Model {
+    /// The inputs that press, and whether they select.
+    presses: Vec<(Input, bool)>,
+    look: Input,
+    shift: Input,
+    card: std::ops::Range<f32>,
+    center: f32,
+    now: f64,
+    cursor: f32,
+    /// The viewer moved the pointer since these events were reported.
+    is_moved: bool,
+    with_shift: bool,
+    press: Option<ModelPress>,
+    looking: Option<ModelLook>,
+    /// Since the last button: how far the mouse went, the way it took, and
+    /// where to.
+    motion: (f32, f32, f32),
+    heard: Heard,
+}
+
+struct ModelPress {
+    by: Input,
+    on_card: bool,
+    since: f64,
+    at: f32,
+    travelled: f32,
+}
+
+#[derive(Default)]
+struct ModelLook {
+    turns: bool,
+    delta: f32,
+    way: f32,
+    way_of_press: f32,
+}
+
+impl Model {
+    fn put(&mut self, cursor: f32) {
+        self.is_moved |= self.cursor != cursor;
+        self.cursor = cursor;
+    }
+
+    /// Takes in what the mouse did up to here.
+    fn settle(&mut self) {
+        let (delta, way, to) = self.motion;
+        self.motion = (0.0, 0.0, to);
+        if !self.is_moved {
+            self.cursor = to;
+        }
+        if self.is_turning() {
+            self.heard.looked += delta;
+            self.put(self.center);
+            return;
+        }
+        let Some(look) = &mut self.looking else {
+            if let Some(press) = &mut self.press {
+                press.travelled += way;
+                press.at = self.cursor;
+            }
+            return;
+        };
+        look.delta += delta;
+        look.way += way;
+        if self.press.is_some() {
+            look.way_of_press += way;
+        }
+        if look.way >= 4.0 {
+            look.turns = true;
+            self.heard.looked += look.delta;
+            self.put(self.center);
+        }
+    }
+
+    fn is_turning(&self) -> bool {
+        self.looking.as_ref().is_some_and(|look| look.turns)
+    }
+
+    fn turn(&mut self, input: Input, down: bool) {
+        if input == self.shift {
+            self.with_shift = down;
+            return;
+        }
+        let presses = self.presses.iter().find(|(by, _)| *by == input).copied();
+        if input != self.look && presses.is_none() {
+            return;
+        }
+        self.settle();
+        let shift = self.with_shift;
+        if input == self.look && down {
+            self.looking = Some(ModelLook::default());
+        } else if input == self.look {
+            let look = self.looking.take().unwrap();
+            if look.turns {
+                self.put(self.press.as_ref().map_or(self.center, |press| press.at));
+                return;
+            }
+            let mut on_card = self.card.contains(&self.cursor);
+            if let Some(press) = &mut self.press {
+                press.travelled += look.way_of_press;
+                press.at = self.cursor;
+                on_card = press.on_card;
+            }
+            let what = What::RightClick { on_card };
+            self.heard.tell(what, Some(self.cursor), shift);
+        } else if down && self.press.is_none() {
+            let at = self.cursor;
+            let on_card = self.card.contains(&at);
+            self.press = Some(ModelPress {
+                by: input,
+                on_card,
+                since: self.now,
+                at,
+                travelled: 0.0,
+            });
+            if let Some(look) = &mut self.looking {
+                look.way_of_press = 0.0;
+            }
+            let (_, selects) = presses.unwrap();
+            let what = What::Press { selects, on_card };
+            self.heard.tell(what, Some(at), shift);
+        } else if let Some(press) = self.press.take_if(|press| !down && press.by == input) {
+            let clicks = press.travelled < 4.0 && self.now - press.since < 0.35;
+            let at = (!self.is_turning()).then_some(press.at);
+            self.heard.tell(What::Release { clicks }, at, shift);
+        }
+    }
+}
+
+/// Any input, in any number of frames, against [`Model`].
+#[test]
+fn whatever_comes_in_a_frame_is_told_as_it_happened() {
+    let mut clicks = 0;
+    let mut drags = 0;
+    for seed in 0..48_u64 {
+        let mut state = seed;
+        let mut random = move |below: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (mixed ^ (mixed >> 31)) % below
+        };
+        let mut view = View::over(&[]);
+        view.place(Kind::Card, NEAR);
+        let mut live = Live::of(view);
+        let (left, look) = (live.input(Action::Select), live.input(Action::Look));
+        let other = Input::Key(key(&live.view.app, Action::PauseMenu));
+        let shift = Input::Key(Modifier::Shift.keys()[0]);
+        // The left button selects, both do, or the key alone does.
+        let presses = match seed % 3 {
+            0 => vec![(left, true)],
+            1 => vec![(left, true), (other, true)],
+            _ => vec![(left, false), (other, true)],
+        };
+        let world = live.view.app.world_mut();
+        let mut bindings = world.resource_mut::<ControlBindings>();
+        for (slot, by) in [left, other].into_iter().enumerate() {
+            let bound = presses.contains(&(by, true)).then_some(Chord::plain(by));
+            bindings.set_slot(Action::Select, slot, bound).unwrap();
+        }
+        world
+            .resource_mut::<RightDragCursorState>()
+            .set_defer_cursor_restore_for_test(false);
+        let half_width = {
+            let mut cameras =
+                world.query_filtered::<(&Camera, &GlobalTransform), With<FlyCamera>>();
+            let (camera, pose) = cameras.single(world).unwrap();
+            let edge = Vec3::new(BILLBOARD_WORLD_SIZE * 0.5, 0.0, -NEAR);
+            camera.world_to_viewport(pose, edge).unwrap().x - 640.0
+        };
+        let mut model = Model {
+            presses,
+            look,
+            shift,
+            card: 640.0 - half_width..640.0 + half_width,
+            center: 640.0,
+            now: 0.0,
+            cursor: live.cursor().x,
+            is_moved: false,
+            with_shift: false,
+            press: None,
+            looking: None,
+            motion: (0.0, 0.0, live.cursor().x),
+            heard: Heard::default(),
+        };
+        let mut heard = Heard::default();
+        let mut down: Vec<Input> = Vec::new();
+        // What came, for reading a failure.
+        let mut came = format!("seed {seed}:");
+        for _ in 0..60 {
+            let seconds = [0.016, 0.4][usize::from(random(4) == 0)];
+            model.now += seconds;
+            model.is_moved = false;
+            let frame_of = |seconds| {
+                TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(seconds))
+            };
+            live.view.app.insert_resource(frame_of(seconds));
+            let told = model.heard.told.len();
+            let cursor = model.cursor;
+            came += &format!("\n  {seconds} s, {told} told, at {cursor}:");
+            for _ in 0..random(7) {
+                match random(12) {
+                    0 | 1 => {
+                        live.scroll(1.0);
+                        came += " wheel,";
+                        // Before a press, it was for what the pointer was on.
+                        model.heard.scrolled += 1.0;
+                    }
+                    2..=5 => {
+                        let step = [1.0, 2.0, -1.0, -3.0, 37.0, -45.0][random(6) as usize];
+                        let to = (live.cursor().x + step).clamp(3.0, 1277.0);
+                        let step = to - live.cursor().x;
+                        live.move_to(Vec2::new(to, 360.0));
+                        came += &format!(" to {to},");
+                        model.motion.0 += step;
+                        model.motion.1 += step.abs();
+                        model.motion.2 = to;
+                    }
+                    which => {
+                        let input = [left, left, other, look, look, shift][which as usize - 6];
+                        let goes_down = !down.contains(&input);
+                        if goes_down {
+                            down.push(input);
+                        } else {
+                            down.retain(|held| *held != input);
+                        }
+                        live.turn(input, goes_down);
+                        came += &format!(" {input:?} {goes_down},");
+                        model.turn(input, goes_down);
+                    }
+                }
+            }
+            model.settle();
+            let mut frames = 0;
+            live.frames(|view| {
+                heard.listen(view, shift);
+                view.app.insert_resource(frame_of(0.0));
+                frames += 1;
+                assert!(frames < 20, "it is told in time");
+            });
+            model.motion = (0.0, 0.0, live.cursor().x);
+        }
+        for heard in [&mut heard, &mut model.heard] {
+            heard.tell(What::Nothing, None, false);
+        }
+        assert_eq!(heard.told.len(), model.heard.told.len(), "{came}");
+        for (index, (told, right)) in heard.told.iter().zip(&model.heard.told).enumerate() {
+            assert_eq!(told, right, "{index} of {came}");
+            clicks += usize::from(told.what == What::Release { clicks: true });
+            drags += usize::from(told.what == What::Release { clicks: false });
+        }
+    }
+    assert!(clicks > 50 && drags > 50, "{clicks} clicks, {drags} drags");
+}
+
 #[test]
 fn another_button_takes_nothing_over_from_the_one_held() {
     for key_first in [true, false] {
@@ -565,6 +893,53 @@ fn shift_and_the_wheel_stay_with_their_click() {
     live.scroll(-20.0);
     live.frames(|_| {});
     assert!(distance(&mut live) > from * 1.5);
+}
+
+#[test]
+fn the_first_pixels_of_a_right_drag_go_to_what_is_held_or_to_the_view() {
+    for dragged in Dragged::ALL {
+        for looks in [false, true] {
+            let mut view = view_with_draggers();
+            dragged.place(&mut view);
+            let mut live = Live::of(view);
+            let (select, look) = (live.input(Action::Select), live.input(Action::Look));
+            live.turn(select, true);
+            live.move_to(ASIDE + Vec2::X * 20.0);
+            live.frames(|_| {});
+            let before = dragged.dragged_to(&mut live.view);
+            assert!(before.is_some(), "{dragged:?} is dragged");
+            let now = |live: &mut Live| match dragged.dragged_to(&mut live.view) {
+                // It only tells when it moves.
+                None if dragged == Dragged::Primitive => before,
+                now => now,
+            };
+
+            live.turn(look, true);
+            live.move_to(ASIDE + Vec2::X * 23.0);
+            live.frames(|_| {});
+            assert_eq!(now(&mut live), before, "{dragged:?}: it isn't clear yet");
+            let turned = |live: &Live| {
+                let look = live.view.app.world().resource::<RightDragCursorState>();
+                look.look_delta().x
+            };
+            assert_eq!(turned(&live), 0.0);
+            if looks {
+                live.move_to(ASIDE + Vec2::X * 25.0);
+                live.frames(|_| {});
+                assert_eq!(turned(&live), 5.0, "the view has all of it");
+            }
+            live.turn(look, false);
+            live.frames(|_| {});
+            live.frames(|_| {});
+            let after = now(&mut live);
+            if looks {
+                let slip = after.unwrap() - before.unwrap();
+                assert!(slip.abs() < 1e-3, "{dragged:?} slipped by {slip}");
+            } else {
+                assert!(after > before, "{dragged:?} follows after all");
+            }
+        }
+    }
 }
 
 #[test]

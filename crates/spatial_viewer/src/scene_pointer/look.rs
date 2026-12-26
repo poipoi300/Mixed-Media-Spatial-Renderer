@@ -23,9 +23,13 @@ pub(crate) struct RightDragCursorState {
     /// What is held down to look around, over the live scene; `None` while
     /// nothing is, or a fullscreen modal (`menu_open`) is open.
     held: Option<Input>,
-    /// The mouse's motion since, until it is enough for a look-drag.
+    /// Whose the mouse's motion is will only show: the view's when this
+    /// becomes a look-drag, or else the pointer's. Until then it is held back.
+    is_undecided: bool,
     held_back: Vec2,
     held_back_length: f32,
+    /// As much of that as came while something in the scene was pressed.
+    held_back_travel: f32,
     /// This frame's motion that turns the view.
     look_delta: Vec2,
     /// How far the mouse moved the pointer this frame.
@@ -50,8 +54,10 @@ impl Default for RightDragCursorState {
     fn default() -> Self {
         Self {
             held: None,
+            is_undecided: false,
             held_back: Vec2::ZERO,
             held_back_length: 0.0,
+            held_back_travel: 0.0,
             look_delta: Vec2::ZERO,
             pointer_travel: 0.0,
             has_pointer: false,
@@ -74,6 +80,11 @@ impl RightDragCursorState {
     /// back.
     pub(crate) fn has_pointer(&self) -> bool {
         self.has_pointer
+    }
+
+    /// The mouse's motion is held back, so nothing held follows it.
+    pub(super) fn is_undecided(&self) -> bool {
+        self.is_undecided
     }
 
     /// Classified camera-look motion delta for this frame.
@@ -120,6 +131,7 @@ pub(crate) fn manage_right_drag_cursor(
             (length + motion.delta.length(), sum + motion.delta)
         });
     state.look_delta = Vec2::ZERO;
+    state.is_undecided = false;
     state.has_pointer = state.dragging || state.pending_cursor_restore.is_some();
     state.pointer_travel = if state.has_pointer { 0.0 } else { length };
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
@@ -136,6 +148,7 @@ pub(crate) fn manage_right_drag_cursor(
         state.held = input.pressed_by(Action::Look).filter(|_| !menu_open);
         state.held_back = Vec2::ZERO;
         state.held_back_length = 0.0;
+        state.held_back_travel = 0.0;
         return;
     };
     if input.is_down(held) && !menu_open {
@@ -144,12 +157,18 @@ pub(crate) fn manage_right_drag_cursor(
             window.set_cursor_position(Some(center));
             return;
         }
+        state.pointer_travel = 0.0;
         state.held_back += delta;
         state.held_back_length += length;
-        if state.held_back_length >= RIGHT_DRAG_MOTION_THRESHOLD {
+        state.held_back_travel = if pointer.holds() {
+            state.held_back_travel + length
+        } else {
+            0.0
+        };
+        state.is_undecided = state.held_back_length < RIGHT_DRAG_MOTION_THRESHOLD;
+        if !state.is_undecided {
             state.dragging = true;
             state.has_pointer = true;
-            state.pointer_travel = 0.0;
             state.look_delta = state.held_back;
             // Move to the center before flipping grab/visibility: bevy's
             // window sync applies a cursor-position change before grab
@@ -186,6 +205,7 @@ pub(crate) fn manage_right_drag_cursor(
         }
     } else if !menu_open {
         // A click, not a look.
+        state.pointer_travel += state.held_back_travel;
         right_clicks.write(WorldRightClick);
     }
 }

@@ -163,6 +163,11 @@ impl Press {
         }
     }
 
+    /// The window's cursor as last followed.
+    pub(super) fn followed(&self) -> Option<Vec2> {
+        self.cursor.map(|cursor| cursor - self.offset)
+    }
+
     /// Follows the window's cursor for a frame. After a look-drag, which
     /// leaves the cursor somewhere else and the view turned, the pointer goes
     /// on as if it were still on what it holds.

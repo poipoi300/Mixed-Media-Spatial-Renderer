@@ -669,7 +669,12 @@ fn aim_scene_pointer(
                 let viewport = camera.world_to_viewport(drawn_from, point).ok()?;
                 Some(viewport / size.as_vec2() * window.size())
             };
-            press.follow(host_cursor, &surfaces, on_window, aim_at);
+            let cursor = if view.right_drag.is_undecided() {
+                press.followed()
+            } else {
+                host_cursor
+            };
+            press.follow(cursor, &surfaces, on_window, aim_at);
         }
     }
 
