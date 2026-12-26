@@ -2,6 +2,10 @@
 //! 3D-projected pointer, scroll, drag, right-click, look-around, and keyboard
 //! passthrough using a real `wayland-client` fixture application over the real
 //! Unix socket.
+//!
+//! It replaces this process's display and runtime directory, so it has a test
+//! program to itself.
+#![cfg(target_os = "linux")]
 
 use std::fs::File;
 use std::io::Write;
