@@ -956,7 +956,7 @@ fn drive_timeline(
                     };
                     transform.translation = scene.bounds.center;
                     transform.look_to(facing.direction(), Vec3::Y);
-                    fly_camera.stop();
+                    fly_camera.placed();
                     action.status = ActionStatus::Checking {
                         deadline: elapsed + grace,
                         baseline: None,
@@ -1140,7 +1140,7 @@ fn place_patrol_camera(
     path: &PatrolPath,
     progress: f32,
 ) {
-    fly_camera.stop();
+    fly_camera.placed();
     transform.translation = path.position(progress);
     transform.rotation = Quat::IDENTITY;
 }

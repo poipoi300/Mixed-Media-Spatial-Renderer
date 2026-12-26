@@ -2615,6 +2615,7 @@ pub(crate) fn report_session_viewport(
     atlas_telemetry: SessionAtlasTelemetry,
     camera: Query<(&Transform, &FlyCamera)>,
     input: ControlInput,
+    mode: Res<spatial_viewer_ui::CameraMode>,
     pause: Res<PauseMenuState>,
     mut winit: Option<ResMut<WinitSettings>>,
     mut hud: ResMut<SessionHudState>,
@@ -2630,9 +2631,10 @@ pub(crate) fn report_session_viewport(
     };
     let now = time.elapsed();
     let active = !pause.paused;
-    let moving = session
-        .cadence
-        .update_motion(now, camera, active, manual_camera_input(&input));
+    let moving =
+        session
+            .cadence
+            .update_motion(now, camera, active, manual_camera_input(&input, *mode));
     let budget = loading.total_texture_budget_bytes();
     let committed_vram_bytes = loading
         .committed_vram_bytes()

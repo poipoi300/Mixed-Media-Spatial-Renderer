@@ -79,6 +79,7 @@ fn active_path(paths: &[TrajectoryPath]) -> Option<(usize, &TrajectoryPath)> {
 pub(crate) fn handle_trajectory_actions(
     session: Option<Res<SessionStreamTask>>,
     input: ControlInput,
+    mode: Res<spatial_viewer_ui::CameraMode>,
     pause: Res<PauseMenuState>,
     ui_capture: Option<Res<spatial_viewer_ui::UiInputCapture>>,
     scene: Res<ExplorerScene>,
@@ -97,7 +98,7 @@ pub(crate) fn handle_trajectory_actions(
     {
         controls.submit(Some("record_waypoint".to_owned()));
     }
-    if manual_camera_input(&input) {
+    if manual_camera_input(&input, *mode) {
         if paths.playing {
             paths.playing = false;
             flight.cancel();
@@ -447,6 +448,7 @@ mod tests {
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
+            .insert_resource(spatial_viewer_ui::CameraMode::FreeLook)
             .add_systems(Update, handle_trajectory_actions);
         crate::test_fixtures::camera_at(Transform::default())
             .with_projection(Projection::default())
@@ -485,6 +487,20 @@ mod tests {
         press(&mut app, Action::MoveForward);
         app.update();
         assert!(!app.world().resource::<TrajectoryPaths>().playing);
+
+        // Rolling takes over from playback like flying does.
+        for action in [Action::RollLeft, Action::RollRight, Action::LevelHorizon] {
+            press(&mut app, Action::TrajectoryPlayPause);
+            app.update();
+            assert!(app.world().resource::<TrajectoryPaths>().playing);
+            press(&mut app, action);
+            app.update();
+            assert!(
+                !app.world().resource::<TrajectoryPaths>().playing,
+                "{action:?}"
+            );
+            assert!(!app.world().resource::<CameraFlight>().is_active());
+        }
 
         press(&mut app, Action::TrajectoryBookmark);
         app.update();

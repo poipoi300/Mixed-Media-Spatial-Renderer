@@ -35,7 +35,7 @@ use spatial_api::{
 };
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, Bounds3};
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, BillboardControls, BillboardStats, ControlPanelState,
+    Animation, AnimationSettings, BillboardControls, BillboardStats, CameraMode, ControlPanelState,
     NavigationSettings, NavigationTargets, PauseMenuState, PendingSubmit, StartMenuState,
     ViewSettings, ViewerNotices,
 };
@@ -47,6 +47,7 @@ use crate::base_atlas::{
 };
 use crate::base_tile_loader::BaseTileLoader;
 use crate::broken_files::BrokenFiles;
+use crate::camera_look::placed_rotation;
 use crate::file_dialog::{pick_folder_dialog, FolderPickOutcome};
 use crate::folders::{
     lay_out_points, ArrangementReader, BillboardGrowth, BillboardMotion, FolderLayoutInput,
@@ -572,6 +573,7 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     billboard_motion: BillboardMotionQuery<'w, 's>,
     /// Whether a toggled folder's images leave in a stagger.
     animations: Res<'w, AnimationSettings>,
+    camera_mode: Res<'w, CameraMode>,
     pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
     pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
@@ -1868,13 +1870,13 @@ pub(crate) fn place_player(
             &mut transform,
             &mut camera,
             scene.folders.origin + Vec3::from_array(saved.position),
-            saved.rotation(),
+            placed_rotation(saved.rotation(), *queries.camera_mode),
         ),
         PlayerPlacement::Pinned(pin) => place_camera_at_pose(
             &mut transform,
             &mut camera,
             scene.folders.origin + Vec3::from_array(pin.position),
-            pin.rotation,
+            placed_rotation(pin.rotation, *queries.camera_mode),
         ),
     }
     Some(PlacedCamera {
@@ -2356,6 +2358,88 @@ pub(crate) mod tests {
         assert_eq!(app.world().resource::<NavigationSettings>().base_speed, 9.0);
         let placement = app.world().resource::<InitialPlayerPlacement>();
         assert!(placement.settled());
+    }
+
+    #[test]
+    fn a_tilted_view_is_placed_once_and_then_never_moves_by_itself() {
+        use crate::arrangement_store::remember_camera_pose;
+        use crate::camera_look::is_level;
+
+        let tilted = SavedCamera {
+            position: [3.0, -2.0, 40.0],
+            yaw: 0.7,
+            pitch: -0.3,
+            roll: 0.5,
+            base_speed: 9.0,
+        };
+        let pin = CameraPin {
+            position: tilted.position,
+            rotation: tilted.rotation(),
+        };
+        for mode in CameraMode::ALL {
+            for pinned in [false, true] {
+                let (mut app, camera, sender) = catalog_app();
+                app.insert_resource(mode)
+                    .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                        std::time::Duration::from_millis(50),
+                    ))
+                    .init_resource::<spatial_viewer_ui::AxisGizmoState>()
+                    .add_systems(
+                        Update,
+                        (crate::fly_camera_controls, remember_camera_pose)
+                            .chain()
+                            .after(apply_folder_changes),
+                    );
+                app.world_mut()
+                    .resource_mut::<ViewSettings>()
+                    .remember_camera = true;
+                app.insert_resource(if pinned {
+                    InitialPlayerPlacement::with_pin(Some(pin))
+                } else {
+                    InitialPlayerPlacement {
+                        remembered: Some(tilted),
+                        ..default()
+                    }
+                });
+                let mut store = ArrangementStore::in_memory();
+                store.switch_view(
+                    "view".to_owned(),
+                    &mut ManualArrangement::default(),
+                    &test_scene().projection,
+                    Vec3::ZERO,
+                );
+                store.insert_test_camera("view".to_owned(), tilted);
+                app.insert_resource(store);
+                let input = FolderViewState::default().layout_input(
+                    test_scene().billboard_world_size,
+                    &FolderScene::default(),
+                    &ManualArrangement::default(),
+                );
+                assert!(prepare_loaded_catalog(
+                    |loaded| sender.send(loaded).is_ok(),
+                    &mut HashMap::new(),
+                    test_snapshot(&[(0, [100.0, 20.0, 30.0])], true),
+                    &input,
+                ));
+                app.update();
+                let placed = *app.world().get::<Transform>(camera).unwrap();
+                assert_eq!(
+                    is_level(placed.rotation),
+                    mode == CameraMode::LevelHorizon,
+                    "{mode:?}"
+                );
+                for _ in 0..60 {
+                    app.update();
+                    let shown = *app.world().get::<Transform>(camera).unwrap();
+                    assert_eq!(shown, placed, "the view moved by itself in {mode:?}");
+                }
+                assert_eq!(
+                    app.world().resource::<ArrangementStore>().current_camera(),
+                    Some(tilted),
+                    "nobody moved the camera in {mode:?}"
+                );
+            }
+        }
     }
 
     const PIN: CameraPin = CameraPin {

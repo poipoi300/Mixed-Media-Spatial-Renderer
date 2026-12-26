@@ -349,10 +349,16 @@ impl Default for FlyCamera {
 }
 
 impl FlyCamera {
-    /// Forgets all motion, for a camera moved by something else.
-    fn stop(&mut self) {
+    /// Halts where the camera is, as a menu opens over it.
+    fn halt(&mut self) {
         self.velocity = Vec3::ZERO;
-        self.steering.stop();
+        self.steering.halt();
+    }
+
+    /// Forgets all motion, for a camera placed by something else.
+    fn placed(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.steering.placed();
     }
 }
 
@@ -2716,7 +2722,7 @@ fn place_camera_at_pose(
 ) {
     transform.translation = translation;
     transform.rotation = rotation;
-    camera.stop();
+    camera.placed();
 }
 
 fn place_camera_at_initial_view(
@@ -2727,7 +2733,7 @@ fn place_camera_at_initial_view(
 ) {
     transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
     transform.look_at(center, Vec3::Y);
-    camera.stop();
+    camera.placed();
 }
 
 /// `cell` is the distance between neighbouring layout cubes.
@@ -2789,7 +2795,7 @@ fn toggle_pause_menu(
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
         if let Ok(mut camera) = query.single_mut() {
-            camera.stop();
+            camera.halt();
         }
     };
     let blur_plugin_focus = |plugin_focus: &mut Option<ResMut<PluginKeyboardFocus>>,
@@ -3018,7 +3024,7 @@ fn apply_navigation_ui_requests(
         .max(1.0);
     transform.translation = target + direction.normalize() * distance;
     transform.rotation = level_looking_along(-direction, transform.rotation);
-    camera.stop();
+    camera.placed();
 }
 
 fn navigation_request_target(
@@ -3054,7 +3060,7 @@ fn fly_camera_controls(
     };
 
     if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        camera.stop();
+        camera.halt();
         return;
     }
 
@@ -3346,7 +3352,7 @@ fn apply_axis_gizmo_requests(
     // it is: rotate in place to face `direction` rather than repositioning
     // the camera to orbit some scene-derived center.
     transform.look_to(-direction, up);
-    camera.stop();
+    camera.placed();
 }
 
 type SliceBillboards<'w, 's> = Query<

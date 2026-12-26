@@ -45,6 +45,9 @@ const RIGHTING: Easing = Easing {
 };
 /// How quickly the easing picks up speed.
 const EASE_IN_PER_SECOND: f32 = 10.0;
+/// Longer frames are taken in steps this long, so easing looks the same at
+/// any frame rate.
+const MAX_STEP_SECONDS: f32 = 1.0 / 240.0;
 
 /// What this frame's input asks of the camera's rotation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,11 +69,16 @@ pub(crate) struct Steering {
     level_speed: f32,
     /// The level key was pressed and the horizon is on its way back.
     righting: bool,
+    /// The user turned or rolled the view since something else placed it, so
+    /// it may level itself.
+    by_hand: bool,
+    /// Since the last turn or held roll key.
     still_seconds: f32,
 }
 
 impl Steering {
-    /// The rotation one frame of `seconds` after `rotation`.
+    /// The rotation one frame of `seconds` after `rotation`. However the same
+    /// time is cut into frames, the same input ends in the same place.
     pub(crate) fn step(
         &mut self,
         rotation: Quat,
@@ -88,26 +96,48 @@ impl Steering {
             };
         }
         let roll = if free { input.roll } else { 0.0 };
-        let blend = 1.0 - (-ROLL_RESPONSE_PER_SECOND * seconds).exp();
-        self.roll_speed += (roll * ROLL_SPEED - self.roll_speed) * blend;
-        if roll == 0.0 && self.roll_speed.abs() < 1e-3 {
+        if input.turn != Vec2::ZERO || roll != 0.0 {
+            self.by_hand = true;
+            self.righting = false;
+            self.still_seconds = 0.0;
+        }
+        if input.level {
+            self.righting = true;
+            // What is left of a roll would work against it.
             self.roll_speed = 0.0;
         }
-        if self.roll_speed != 0.0 {
-            next = (next * Quat::from_rotation_z(self.roll_speed * seconds)).normalize();
+        let steps = (seconds / MAX_STEP_SECONDS).ceil().max(1.0);
+        let step = seconds / steps;
+        for _ in 0..steps as u32 {
+            next = self.rolled(next, roll, step);
+            next = self.eased_level(next, mode, step, input.instant);
+            if roll == 0.0 {
+                self.still_seconds += step;
+            }
         }
-
-        if input.turn != Vec2::ZERO || self.roll_speed != 0.0 {
-            self.still_seconds = 0.0;
-            self.righting = false;
-        } else {
-            self.still_seconds += seconds;
-        }
-        self.righting |= input.level;
-        self.ease_level(next, mode, seconds, input.instant)
+        next
     }
 
-    fn ease_level(
+    /// Rolls for `seconds` at a speed closing in on `roll` times
+    /// [`ROLL_SPEED`].
+    fn rolled(&mut self, rotation: Quat, roll: f32, seconds: f32) -> Quat {
+        let wanted = roll * ROLL_SPEED;
+        if wanted == 0.0 && self.roll_speed == 0.0 {
+            return rotation;
+        }
+        let from = self.roll_speed - wanted;
+        let left = from * (-ROLL_RESPONSE_PER_SECOND * seconds).exp();
+        let mut angle = wanted * seconds + (from - left) / ROLL_RESPONSE_PER_SECOND;
+        self.roll_speed = wanted + left;
+        if wanted == 0.0 && self.roll_speed.abs() < 1e-3 {
+            // The rest of the glide, too little to see.
+            angle += self.roll_speed / ROLL_RESPONSE_PER_SECOND;
+            self.roll_speed = 0.0;
+        }
+        (rotation * Quat::from_rotation_z(angle)).normalize()
+    }
+
+    fn eased_level(
         &mut self,
         rotation: Quat,
         mode: CameraMode,
@@ -115,9 +145,13 @@ impl Steering {
         instant: bool,
     ) -> Quat {
         let righting = self.righting || mode == CameraMode::LevelHorizon;
+        let drifting = mode == CameraMode::SelfLevelling
+            && self.by_hand
+            && self.roll_speed == 0.0
+            && self.still_seconds >= STILL_SECONDS;
         let share = if righting {
             1.0
-        } else if mode == CameraMode::SelfLevelling && self.still_seconds >= STILL_SECONDS {
+        } else if drifting {
             let elevation = (rotation * Vec3::NEG_Z).y.clamp(-1.0, 1.0).asin().abs();
             let (from, to) = SELF_LEVELLING_FADE;
             1.0 - ((elevation - from) / (to - from)).clamp(0.0, 1.0)
@@ -144,8 +178,14 @@ impl Steering {
         }
     }
 
-    /// Forgets all motion, for a camera moved by something else.
-    pub(crate) fn stop(&mut self) {
+    /// Halts where the view is, as a menu opens over it.
+    pub(crate) fn halt(&mut self) {
+        self.roll_speed = 0.0;
+        self.level_speed = 0.0;
+    }
+
+    /// Forgets all motion, for a view placed by something else.
+    pub(crate) fn placed(&mut self) {
         *self = Self::default();
     }
 }
@@ -172,7 +212,7 @@ fn turned_level(rotation: Quat, turn: Vec2) -> Quat {
     if is_level(rotation) {
         turned
     } else {
-        turned * level_rotation(rotation).inverse() * rotation
+        (turned * level_rotation(rotation).inverse() * rotation).normalize()
     }
 }
 
@@ -235,6 +275,16 @@ pub(crate) fn yaw_pitch_from_rotation(rotation: Quat) -> (f32, f32) {
     };
     let heading = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
     (yaw, forward.y.atan2(forward.dot(heading).max(0.0)))
+}
+
+/// The rotation a view is placed with in `mode`: a level horizon leaves no
+/// tilt to ease out of later.
+pub(crate) fn placed_rotation(rotation: Quat, mode: CameraMode) -> Quat {
+    if mode == CameraMode::LevelHorizon && !is_level(rotation) {
+        level_rotation(rotation)
+    } else {
+        rotation
+    }
 }
 
 pub(crate) fn fly_camera_rotation(yaw: f32, pitch: f32) -> Quat {
@@ -417,7 +467,9 @@ mod tests {
             roll: 0.8,
         }
         .rotation();
-        let settled = settle(&mut Steering::default(), up, CameraMode::SelfLevelling);
+        let mut steering = Steering::default();
+        let up = steering.step(up, turn(1e-3, 0.0), CameraMode::SelfLevelling, FRAME);
+        let settled = settle(&mut steering, up, CameraMode::SelfLevelling);
         assert!(angle_between(up, settled) < 1e-3);
     }
 
@@ -488,5 +540,145 @@ mod tests {
         let ahead = level_looking_along(Vec3::new(1.0, 0.5, -2.0), current);
         assert!(is_level(ahead));
         assert!((ahead * Vec3::NEG_Z).dot(Vec3::new(1.0, 0.5, -2.0).normalize()) > 0.9999);
+    }
+
+    #[test]
+    fn angles_near_the_poles_give_back_the_rotation() {
+        let near_down = Quat::from_xyzw(0.18574499, -0.682276, 0.6822756, 0.18573748).normalize();
+        let sweep = (0..400).map(|step| {
+            LookAngles {
+                yaw: step as f32 * 0.37,
+                pitch: FRAC_PI_2 - step as f32 * 1e-4,
+                roll: step as f32 * 0.73,
+            }
+            .rotation()
+        });
+        for rotation in std::iter::once(near_down).chain(sweep) {
+            let back = LookAngles::of(rotation).rotation();
+            let off = angle_between(rotation, back);
+            assert!(off < 2e-5, "{rotation:?} is off by {off}");
+        }
+    }
+
+    #[test]
+    fn the_level_key_stops_a_roll_still_gliding() {
+        for mode in [CameraMode::FreeLook, CameraMode::SelfLevelling] {
+            let mut steering = Steering::default();
+            let mut rotation = Quat::IDENTITY;
+            let roll = LookInput {
+                roll: 1.0,
+                ..default()
+            };
+            for _ in 0..30 {
+                rotation = steering.step(rotation, roll, mode, FRAME);
+            }
+            let level = LookInput {
+                level: true,
+                ..default()
+            };
+            rotation = steering.step(rotation, level, mode, FRAME);
+            // Well before drifting back could have done it.
+            for _ in 0..60 {
+                rotation = steering.step(rotation, LookInput::default(), mode, FRAME);
+            }
+            assert!(is_level(rotation), "{mode:?} ends at {rotation:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_or_a_held_roll_key_interrupts_levelling() {
+        let tilted = Quat::from_rotation_z(2.0);
+        let level = LookInput {
+            level: true,
+            ..default()
+        };
+        let roll = LookInput {
+            roll: 1.0,
+            ..default()
+        };
+        for interruption in [turn(0.01, 0.0), roll] {
+            let mut steering = Steering::default();
+            let mode = CameraMode::FreeLook;
+            let mut rotation = steering.step(tilted, level, mode, FRAME);
+            rotation = steering.step(rotation, interruption, mode, FRAME);
+            assert!(!is_level(settle(&mut steering, rotation, mode)));
+        }
+    }
+
+    #[test]
+    fn a_placed_tilt_stays_until_the_user_turns() {
+        let tilted = LookAngles {
+            yaw: 0.4,
+            pitch: 0.2,
+            roll: 0.6,
+        }
+        .rotation();
+        for mode in CameraMode::ALL {
+            let mut steering = Steering::default();
+            let placed = placed_rotation(tilted, mode);
+            assert_eq!(is_level(placed), mode == CameraMode::LevelHorizon);
+            assert_eq!(settle(&mut steering, placed, mode), placed, "{mode:?}");
+            let nudged = steering.step(placed, turn(0.01, 0.0), mode, FRAME);
+            assert_eq!(
+                is_level(settle(&mut steering, nudged, mode)),
+                mode != CameraMode::FreeLook
+            );
+        }
+    }
+
+    #[test]
+    fn a_menu_over_a_view_drifting_back_only_pauses_it() {
+        let mut steering = Steering::default();
+        let mode = CameraMode::SelfLevelling;
+        let tilted = steering.step(Quat::from_rotation_z(0.6), turn(0.01, 0.0), mode, FRAME);
+        steering.halt();
+        assert!(is_level(settle(&mut steering, tilted, mode)));
+    }
+
+    #[test]
+    fn rolling_and_levelling_do_not_depend_on_the_frame_rate() {
+        /// Holds Q for a second at one rate, then lets go for as long at
+        /// another, and gives the tilt in degrees all along the second part.
+        fn tilts(mode: CameraMode, held_hz: u32, idle_hz: u32, level: bool) -> [f32; 5] {
+            let mut steering = Steering::default();
+            let mut rotation = Quat::IDENTITY;
+            let roll = LookInput {
+                roll: 1.0,
+                ..default()
+            };
+            for _ in 0..held_hz {
+                rotation = steering.step(rotation, roll, mode, 1.0 / held_hz as f32);
+            }
+            let mut tilts = [0.0; 5];
+            for frame in 0..idle_hz {
+                let input = LookInput {
+                    level: level && frame == 0,
+                    ..default()
+                };
+                rotation = steering.step(rotation, input, mode, 1.0 / idle_hz as f32);
+                let fifth = idle_hz / 5;
+                if (frame + 1) % fifth == 0 {
+                    let tilt = angle_between(rotation, level_rotation(rotation));
+                    tilts[(frame / fifth) as usize] = tilt.to_degrees();
+                }
+            }
+            tilts
+        }
+        for (mode, level) in [
+            (CameraMode::FreeLook, false),
+            (CameraMode::FreeLook, true),
+            (CameraMode::SelfLevelling, false),
+        ] {
+            let smooth = tilts(mode, 240, 240, level);
+            for (held, idle) in [(30, 240), (240, 30), (10, 10), (60, 145)] {
+                let shown = tilts(mode, held, idle, level);
+                for (shown, smooth) in shown.into_iter().zip(smooth) {
+                    assert!(
+                        (shown - smooth).abs() < 0.2,
+                        "{mode:?} at {held} and {idle} Hz: {shown} instead of {smooth}"
+                    );
+                }
+            }
+        }
     }
 }

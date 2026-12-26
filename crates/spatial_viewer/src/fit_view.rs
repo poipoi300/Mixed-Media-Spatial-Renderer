@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use spatial_viewer_ui::{
-    Action, Animation, AnimationSettings, ControlInput, PauseMenuState, UiInputCapture,
+    Action, Animation, AnimationSettings, CameraMode, ControlInput, PauseMenuState, UiInputCapture,
 };
 
-use crate::camera_look::{angle_between, is_level, level_rotation, turn_between};
+use crate::camera_look::{angle_between, is_level, level_rotation, placed_rotation, turn_between};
 use crate::folders::BillboardHover;
 use crate::image_loading::{billboard_rotation, content_half_extents, MediaBillboard};
 use crate::image_morph::ImageMorph;
@@ -53,6 +53,17 @@ enum Path {
 }
 
 impl Flight {
+    /// Ends in a view `mode` would keep.
+    fn settle_in(&mut self, mode: CameraMode) {
+        if let Path::Straight {
+            turn: Some((_, to)),
+        }
+        | Path::Orbit { to, .. } = &mut self.path
+        {
+            *to = placed_rotation(*to, mode);
+        }
+    }
+
     fn duration(&self) -> f32 {
         match self.path {
             Path::Straight { turn: None } => FLIGHT_SECONDS,
@@ -122,10 +133,20 @@ impl CameraFlight {
     }
 }
 
-pub(crate) fn manual_camera_input(input: &ControlInput) -> bool {
+/// The user flies or turns the camera. A level horizon answers to neither the
+/// roll keys nor the level key.
+fn flies_by_hand(input: &ControlInput, mode: CameraMode) -> bool {
     FLIGHT_ENDING_ACTIONS
         .iter()
         .any(|&action| input.pressed(action))
+        || (mode != CameraMode::LevelHorizon
+            && (input.pressed(Action::RollLeft)
+                || input.pressed(Action::RollRight)
+                || input.just_pressed(Action::LevelHorizon)))
+}
+
+pub(crate) fn manual_camera_input(input: &ControlInput, mode: CameraMode) -> bool {
+    flies_by_hand(input, mode)
         || [
             Action::StepRight,
             Action::StepLeft,
@@ -391,6 +412,7 @@ pub(crate) fn fly_camera_to_fit(
     pause_menu: Option<Res<PauseMenuState>>,
     ui_capture: Option<Res<UiInputCapture>>,
     input: ControlInput,
+    mode: Res<CameraMode>,
     mut flight: ResMut<CameraFlight>,
     mut camera: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
@@ -403,14 +425,12 @@ pub(crate) fn fly_camera_to_fit(
     let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
         return;
     };
-    if FLIGHT_ENDING_ACTIONS
-        .iter()
-        .any(|&action| input.pressed(action))
-    {
+    if flies_by_hand(&input, *mode) {
         flight.flight = None;
         return;
     }
-    fly_camera.stop();
+    fly_camera.halt();
+    active.settle_in(*mode);
     active.elapsed += animations.animation_seconds(real_time.delta_secs());
     let progress = if animations.plays(Animation::CameraFlights) {
         (active.elapsed / active.duration()).min(1.0)
@@ -423,6 +443,7 @@ pub(crate) fn fly_camera_to_fit(
         transform.rotation = rotation;
     }
     if progress >= 1.0 {
+        fly_camera.placed();
         flight.flight = None;
     }
 }
@@ -551,6 +572,65 @@ mod tests {
     }
 
     #[test]
+    fn roll_and_level_keys_end_a_flight_in_the_free_modes() {
+        use spatial_viewer_ui::{ControlBindings, ControlInputState, Input, TypingFocus};
+
+        let bindings = ControlBindings::default();
+        for (action, mode, ends) in [
+            (Action::MoveForward, CameraMode::LevelHorizon, true),
+            (Action::RollLeft, CameraMode::LevelHorizon, false),
+            (Action::RollLeft, CameraMode::FreeLook, true),
+            (Action::RollRight, CameraMode::SelfLevelling, true),
+            (Action::LevelHorizon, CameraMode::FreeLook, true),
+            (Action::LevelHorizon, CameraMode::LevelHorizon, false),
+        ] {
+            let Some(Input::Key(key)) = bindings.slots(action)[0].map(|chord| chord.input) else {
+                panic!("{action:?} has a key");
+            };
+            let mut app = crate::test_fixtures::bare_app();
+            app.insert_resource(mode)
+                .init_resource::<Time<Real>>()
+                .init_resource::<AnimationSettings>()
+                .init_resource::<ControlBindings>()
+                .init_resource::<ControlInputState>()
+                .init_resource::<TypingFocus>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<CameraFlight>()
+                .add_systems(Update, fly_camera_to_fit);
+            crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
+            fly_to_pose(
+                &mut app.world_mut().resource_mut::<CameraFlight>(),
+                &Transform::IDENTITY,
+                Vec3::X,
+                Quat::IDENTITY,
+            );
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            assert_eq!(
+                app.world().resource::<CameraFlight>().is_active(),
+                !ends,
+                "{action:?} in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flight_to_a_tilted_view_ends_level_under_a_level_horizon() {
+        let tilted = Quat::from_rotation_z(0.5);
+        for mode in CameraMode::ALL {
+            let mut flight = CameraFlight::default();
+            fly_to_pose(&mut flight, &Transform::IDENTITY, Vec3::X, tilted);
+            let mut flight = flight.flight.unwrap();
+            flight.settle_in(mode);
+            let (_, end) = flight.sample(1.0);
+            assert_eq!(is_level(end.unwrap()), mode == CameraMode::LevelHorizon);
+        }
+    }
+
+    #[test]
     fn a_turn_keeps_the_horizon_level_all_the_way() {
         use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
 
@@ -565,6 +645,7 @@ mod tests {
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
+            .init_resource::<CameraMode>()
             .add_systems(Update, fly_camera_to_fit);
         let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
@@ -698,6 +779,7 @@ mod tests {
                 ..default()
             })
             .init_resource::<CameraFlight>()
+            .init_resource::<CameraMode>()
             .add_systems(Update, fly_camera_to_fit);
         let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
