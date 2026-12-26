@@ -19,13 +19,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::scenery::ScenerySettings;
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DiscoverUiMode,
     DownloadDestination, DownloadSettings, ExperimentalSettings, FontSettings, GraphicsSettings,
-    PlaybackSettings, SplatQualityMode, ViewSettings, DEFAULT_TILE_CACHE_ENABLED,
+    PlaybackSettings, SplatQualityMode, UiSize, ViewSettings, DEFAULT_TILE_CACHE_ENABLED,
     DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
 };
 
@@ -237,6 +238,8 @@ struct SettingsFile {
     /// User-selected UI font family (`None` uses the theme default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_font: Option<String>,
+    /// The interface's size in percent, on top of the desktop's scale.
+    ui_size_percent: u16,
     videos: BTreeMap<String, VideoFileSettings>,
 }
 
@@ -313,6 +316,7 @@ impl Default for SettingsFile {
             splat_quality: SplatQualityMode::default().label().to_owned(),
             download_destination: SavedDownloadDestination::default(),
             ui_font: None,
+            ui_size_percent: UiSize::default().percent(),
             videos: BTreeMap::new(),
         }
     }
@@ -370,6 +374,7 @@ struct AppSettings {
     animations: SavedAnimations,
     download_destination: SavedDownloadDestination,
     ui_font: Option<String>,
+    ui_size_percent: u16,
 }
 
 impl AppSettings {
@@ -380,6 +385,7 @@ impl AppSettings {
         view: &ViewSettings,
         downloads: &DownloadSettings,
         font: &FontSettings,
+        ui_size: UiSize,
     ) -> Self {
         Self {
             remember_playback_position: playback.remember_position,
@@ -390,6 +396,7 @@ impl AppSettings {
             animations: SavedAnimations::of(animations),
             download_destination: SavedDownloadDestination::of(&downloads.destination),
             ui_font: font.family.clone(),
+            ui_size_percent: ui_size.percent(),
         }
     }
 }
@@ -403,6 +410,7 @@ pub struct LoadedSettings {
     pub view: ViewSettings,
     pub downloads: DownloadSettings,
     pub font: FontSettings,
+    pub ui_size: UiSize,
 }
 
 #[derive(Resource)]
@@ -469,6 +477,7 @@ impl MediaSettings {
                 dialog_error: None,
             },
             font: FontSettings::from_option_value(saved.ui_font.as_deref().unwrap_or("")),
+            ui_size: UiSize::new(f32::from(saved.ui_size_percent)),
             media: Self::from_file(saved, file),
         }
     }
@@ -726,6 +735,7 @@ impl MediaSettings {
             splat_quality: self.splat_quality.label().to_owned(),
             download_destination: app.download_destination,
             ui_font: app.ui_font,
+            ui_size_percent: app.ui_size_percent,
             videos: self
                 .videos
                 .iter()
@@ -876,17 +886,52 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
     fs::rename(&staging, file)
 }
 
+/// The app-wide settings the pause menu edits, where the UI keeps them.
+#[derive(SystemParam)]
+pub struct PauseMenuSettings<'w> {
+    playback: Res<'w, PlaybackSettings>,
+    audio: Res<'w, AudioSettings>,
+    animations: Res<'w, AnimationSettings>,
+    view: Res<'w, ViewSettings>,
+    downloads: Res<'w, DownloadSettings>,
+    font: Res<'w, FontSettings>,
+    ui_size: Res<'w, UiSize>,
+}
+
+impl PauseMenuSettings<'_> {
+    fn read(&self) -> AppSettings {
+        AppSettings::of(
+            &self.playback,
+            &self.audio,
+            &self.animations,
+            &self.view,
+            &self.downloads,
+            &self.font,
+            *self.ui_size,
+        )
+    }
+
+    /// Whether any changed since it was loaded.
+    fn are_edited(&self) -> bool {
+        fn edited<T: Resource>(setting: &Res<T>) -> bool {
+            setting.is_changed() && !setting.is_added()
+        }
+        edited(&self.playback)
+            || edited(&self.audio)
+            || edited(&self.animations)
+            || edited(&self.view)
+            || edited(&self.downloads)
+            || edited(&self.font)
+            || edited(&self.ui_size)
+    }
+}
+
 /// Saves the settings shortly after they change, including the app-wide
 /// ones the pause menu edits.
 pub fn save_media_settings(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,
-    playback_settings: Res<PlaybackSettings>,
-    audio_settings: Res<AudioSettings>,
-    animation_settings: Res<AnimationSettings>,
-    view_settings: Res<ViewSettings>,
-    download_settings: Res<DownloadSettings>,
-    font_settings: Res<FontSettings>,
+    settings: PauseMenuSettings,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -894,29 +939,10 @@ pub fn save_media_settings(
     media_settings.follow_render_settings(&scenery, &graphics);
     media_settings.follow_billboard_controls(&billboard_controls);
     media_settings.follow_splat_quality(experimental_settings.as_deref());
-    let edited = |changed: bool, added: bool| changed && !added;
-    if edited(playback_settings.is_changed(), playback_settings.is_added())
-        || edited(audio_settings.is_changed(), audio_settings.is_added())
-        || edited(
-            animation_settings.is_changed(),
-            animation_settings.is_added(),
-        )
-        || edited(view_settings.is_changed(), view_settings.is_added())
-        || edited(download_settings.is_changed(), download_settings.is_added())
-        || edited(font_settings.is_changed(), font_settings.is_added())
-    {
+    if settings.are_edited() {
         media_settings.mark_changed();
     }
-    media_settings.save_when_due(|| {
-        AppSettings::of(
-            &playback_settings,
-            &audio_settings,
-            &animation_settings,
-            &view_settings,
-            &download_settings,
-            &font_settings,
-        )
-    });
+    media_settings.save_when_due(|| settings.read());
 }
 
 /// Writes whatever is unsaved before the app closes. Runs after whatever
@@ -925,12 +951,7 @@ pub fn save_media_settings_on_exit(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,
     mut exit: MessageReader<AppExit>,
-    playback_settings: Res<PlaybackSettings>,
-    audio_settings: Res<AudioSettings>,
-    animation_settings: Res<AnimationSettings>,
-    view_settings: Res<ViewSettings>,
-    download_settings: Res<DownloadSettings>,
-    font_settings: Res<FontSettings>,
+    settings: PauseMenuSettings,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -939,17 +960,7 @@ pub fn save_media_settings_on_exit(
         media_settings.follow_render_settings(&scenery, &graphics);
         media_settings.follow_billboard_controls(&billboard_controls);
         media_settings.follow_splat_quality(experimental_settings.as_deref());
-        media_settings.save(
-            AppSettings::of(
-                &playback_settings,
-                &audio_settings,
-                &animation_settings,
-                &view_settings,
-                &download_settings,
-                &font_settings,
-            ),
-            true,
-        );
+        media_settings.save(settings.read(), true);
     }
 }
 
@@ -1026,6 +1037,7 @@ mod tests {
                 &ViewSettings::default(),
                 &DownloadSettings::default(),
                 &FontSettings::from_option_value("Geist"),
+                UiSize::new(150.0),
             );
             serde_json::to_value(settings.snapshot(app)).unwrap()
         };
@@ -1071,6 +1083,7 @@ mod tests {
             animations: SavedAnimations::of(&animations),
             download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
             ui_font: None,
+            ui_size_percent: 100,
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
@@ -1147,6 +1160,7 @@ mod tests {
             &ViewSettings::default(),
             &DownloadSettings::default(),
             &FontSettings::from_option_value("Geist"),
+            UiSize::new(150.0),
         );
         settings.save(app, true);
         assert!(settings.unsaved_since.is_none());
@@ -1154,6 +1168,7 @@ mod tests {
         let saved: SettingsFile =
             serde_json::from_str(&fs::read_to_string(&file).expect("written")).expect("decodes");
         assert_eq!(saved.ui_font.as_deref(), Some("Geist"));
+        assert_eq!(saved.ui_size_percent, 150);
         let reloaded = MediaSettings::from_file(saved, None);
         assert!(!reloaded.video(&path).looping);
         let _ = fs::remove_dir_all(&directory);
@@ -1165,6 +1180,7 @@ mod tests {
         assert_eq!(saved.ui_font, None);
         let encoded = serde_json::to_string(&saved).expect("encodes");
         assert!(!encoded.contains("ui_font"));
+        assert_eq!(saved.ui_size_percent, 100);
     }
 
     #[test]
@@ -1202,6 +1218,7 @@ mod tests {
             &ViewSettings::default(),
             &DownloadSettings::default(),
             &FontSettings::default(),
+            UiSize::default(),
         );
         settings.save(app.clone(), true);
         assert!(settings.unsaved_since.is_none());

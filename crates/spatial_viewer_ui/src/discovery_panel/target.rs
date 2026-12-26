@@ -782,7 +782,7 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
             .with_children(|bot| {
                 bot.spawn((
                     Text::new(
-                        "Drag the handle or the sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom",
+                        "Drag handle or sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom",
                     ),
                     TextLayout::new_with_no_wrap(),
                     MenuText::new(TextRole::Label, MenuInk::MUTED),
@@ -2867,9 +2867,9 @@ pub(crate) fn sync_bottom_and_phase(
     let phase = &panel.target.phase;
     let vp_w = overlay_layout.viewport_size.x.max(298.0);
     let hint_text = if crate::discover_in_world_active(in_world.as_deref(), &pause) {
-        "Drag the handle or the sphere: aim \u{00b7} Drag outside / middle-drag: orbit \u{00b7} Scroll: zoom"
+        "Drag handle or sphere: aim \u{00b7} Drag outside / middle-drag: orbit \u{00b7} Scroll: zoom"
     } else {
-        "Drag the handle or the sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom"
+        "Drag handle or sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom"
     };
 
     for (mut node, mut text) in &mut bottom_and_phase_q.p0() {

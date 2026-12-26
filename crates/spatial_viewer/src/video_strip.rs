@@ -30,7 +30,7 @@ use spatial_viewer_ui::hud_style::{
     srgb, HudFonts, HudIcon, HudInteraction, HudKey, HudTheme, TextRole, NOTO_SANS_MONO,
 };
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, ContextMenu, HudVisibility, PlaybackSettings,
+    Animation, AnimationSettings, ContextMenu, HudVisibility, InterfaceScale, PlaybackSettings,
 };
 
 use crate::discovery_previews::discover_trilinear_sampler;
@@ -711,6 +711,7 @@ pub(crate) fn sync_video_strips(
     scene: Res<ExplorerScene>,
     menu: Res<ContextMenu<crate::billboard_menu::BillboardMenuCommand>>,
     window_query: Query<&Window, With<PrimaryWindow>>,
+    interface_scale: Res<InterfaceScale>,
     camera_query: StripCameraQuery,
     billboards: Query<(&MediaBillboard, &Transform, &Visibility), Without<VideoStripRoot>>,
     mut roots: StripRootQuery,
@@ -723,6 +724,7 @@ pub(crate) fn sync_video_strips(
     else {
         return;
     };
+    let window_size = interface_scale.desktop_size(window);
     let near = match projection {
         Projection::Perspective(perspective) => perspective.near,
         Projection::Orthographic(orthographic) => orthographic.near,
@@ -759,7 +761,7 @@ pub(crate) fn sync_video_strips(
                     near,
                     transform,
                     half_extents,
-                    window.size(),
+                    window_size,
                     place as f32 / strips,
                 )
             } else {
@@ -784,7 +786,13 @@ pub(crate) fn sync_video_strips(
     if let Some(video) = morph.video().filter(|video| {
         !hud.hidden && !menu.is_open() && video.controls.strip_revealed(MORPH_CHANNEL)
     }) {
-        let placement = place_morph_strip(camera, camera_transform, near, window.size());
+        let placement = place_morph_strip(
+            camera,
+            camera_transform,
+            near,
+            window_size,
+            interface_scale.ui(),
+        );
         let status = video.controls.strip_status(
             MORPH_CHANNEL,
             None,
@@ -1126,6 +1134,28 @@ mod tests {
             .with_viewport(size)
             .spawn(app.world_mut());
         (app, camera)
+    }
+
+    #[test]
+    fn a_strip_keeps_its_size_at_every_ui_size() {
+        let strip_at = |percent: f32| {
+            let (mut app, _) = strip_app();
+            let scale = InterfaceScale::new(1.0, spatial_viewer_ui::UiSize::new(percent));
+            app.insert_resource(scale);
+            let world = app.world_mut();
+            let mut windows = world.query::<&mut Window>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.resolution.set_scale_factor(scale.ui());
+            select_square_videos(&mut app, &[(1, Vec3::ZERO)]);
+            app.update();
+            let world = app.world_mut();
+            let mut strips = world.query_filtered::<&Transform, With<VideoStripRoot>>();
+            *strips.single(world).unwrap()
+        };
+        let usual = strip_at(100.0);
+        for percent in [75.0, 150.0, 200.0] {
+            assert_eq!(strip_at(percent), usual, "{percent}");
+        }
     }
 
     fn select_square_videos(app: &mut App, videos: &[(usize, Vec3)]) {
