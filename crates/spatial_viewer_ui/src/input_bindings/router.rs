@@ -2,8 +2,9 @@
 //!
 //! It is decided once, when the key goes down ([`KeyOwner`]), and holds until
 //! the key is let go: the repeats of an Enter that opened a text box are not
-//! typed into it, and a letter held while a box closes does not fly the
-//! camera. [`drive_menu_focus`](crate::focus::drive_menu_focus) decides, since
+//! typed into it, and a letter held while a box or a menu closes does not fly
+//! the camera. Which actions a press may be is part of that ([`Lane`]).
+//! [`drive_menu_focus`](crate::focus::drive_menu_focus) decides, since
 //! only it knows where the menus' focus is; the keys come from [`KeyQueue`].
 //!
 //! Keys are taken in the order they came. The keys of one frame all go to one
@@ -18,11 +19,59 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 
+use super::keys::{text_use, TextUse};
 use super::{
-    Action, BindingEditor, ControlBindings, ControlInputState, Gesture, Input, MenuKey, Modifiers,
-    PluginKeyboardFocus, TextModifierState, WindowKeyboardFocus,
+    Action, ActionContext, BindingEditor, ControlBindings, ControlInputState, Gesture, Input,
+    MenuKey, Modifiers, PluginKeyboardFocus, TextModifierState, WindowKeyboardFocus,
 };
 use crate::ControlPanelState;
+
+/// What has the keyboard, which decides the actions a key can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Nothing but the scene, and whatever stands in it.
+    Scene,
+    /// An open menu, which covers the scene.
+    Menu,
+    /// The text being typed.
+    Text,
+    /// A plugin's panel.
+    Plugin,
+    /// A window in the world.
+    Window,
+}
+
+/// What may have the keyboard now.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Holders {
+    pub window: bool,
+    pub text: bool,
+    pub plugin: bool,
+    pub menu: bool,
+}
+
+impl Lane {
+    pub(super) fn of(holders: Holders) -> Self {
+        match holders {
+            Holders { window: true, .. } => Self::Window,
+            Holders { text: true, .. } => Self::Text,
+            Holders { plugin: true, .. } => Self::Plugin,
+            Holders { menu: true, .. } => Self::Menu,
+            _ => Self::Scene,
+        }
+    }
+
+    pub(super) fn allows(self, action: Action) -> bool {
+        let context = action.context();
+        match self {
+            Self::Scene => context != ActionContext::TextEntry,
+            Self::Menu => !matches!(context, ActionContext::TextEntry | ActionContext::World),
+            Self::Text => context == ActionContext::TextEntry || action.reads_while_typing(),
+            Self::Plugin => action.reads_while_plugin_has_keyboard(),
+            Self::Window => action.reads_while_window_has_keyboard(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyOwner {
@@ -32,11 +81,11 @@ pub(crate) enum KeyOwner {
     List,
     /// Whatever text is being typed.
     Text,
-    /// The control the menus' focus is at.
-    Focus,
-    /// The shortcuts of a page or of the scene, read as actions.
-    Shortcut,
-    /// Nobody: the pointer is holding something.
+    /// The control the menus' focus is at, in this dialog if one is open.
+    Focus(Option<Entity>),
+    /// The shortcuts of what has the keyboard, read as actions.
+    Shortcut(Lane),
+    /// Nobody: the pointer is holding something, or what had it is gone.
     Nobody,
 }
 
@@ -49,6 +98,8 @@ pub struct KeyRouter {
     waiting: VecDeque<KeyboardInput>,
     /// What this frame types, with every modifier.
     typed: Vec<KeyboardInput>,
+    /// The modifiers held before the first of `typed`.
+    typed_from: TextModifierState,
     /// Who has this frame's presses.
     frame_owner: Option<KeyOwner>,
     /// Pressed in this frame.
@@ -57,14 +108,25 @@ pub struct KeyRouter {
 }
 
 impl KeyRouter {
-    /// Whether shortcuts may read `key`.
-    pub(super) fn is_shortcut(&self, key: KeyCode) -> bool {
-        (self.owners.get(&key)).is_none_or(|owner| *owner == KeyOwner::Shortcut)
+    /// Whether `action` may be read from `key`, going by where the key went
+    /// down.
+    pub(super) fn allows(&self, key: KeyCode, action: Action) -> bool {
+        match self.owners.get(&key) {
+            None => true,
+            Some(KeyOwner::Shortcut(lane)) => action.qualifies() || lane.allows(action),
+            Some(_) => false,
+        }
     }
 
-    /// The events for the text being typed, with every modifier's.
-    pub(crate) fn typed(&self) -> &[KeyboardInput] {
-        &self.typed
+    /// Whether shortcuts may read `key`.
+    pub(super) fn is_shortcut(&self, key: KeyCode) -> bool {
+        matches!(self.owners.get(&key), None | Some(KeyOwner::Shortcut(_)))
+    }
+
+    /// The events for the text being typed, with every modifier's, and the
+    /// modifiers held before them.
+    pub(crate) fn typed(&self) -> (&[KeyboardInput], &TextModifierState) {
+        (&self.typed, &self.typed_from)
     }
 }
 
@@ -82,6 +144,9 @@ pub(crate) struct KeyStroke {
     pub is_pause: bool,
     /// It is bound to the controls sheet, which opens from everywhere.
     pub is_controls: bool,
+    /// It is bound to a panel or the controls sheet, and would do nothing to
+    /// text being typed.
+    pub is_panel: bool,
     /// It is a shortcut that acts once, and may open something.
     acts: bool,
     ends_text: bool,
@@ -98,7 +163,7 @@ pub(crate) struct KeyQueue<'w, 's> {
     bindings: Option<Res<'w, ControlBindings>>,
     input_state: Option<Res<'w, ControlInputState>>,
     time: Option<Res<'w, Time<Real>>>,
-    editor: Option<Res<'w, BindingEditor>>,
+    editor: Option<ResMut<'w, BindingEditor>>,
     control_panel: Option<Res<'w, ControlPanelState>>,
     window_focus: Option<Res<'w, WindowKeyboardFocus>>,
     plugin_focus: Option<Res<'w, PluginKeyboardFocus>>,
@@ -108,6 +173,9 @@ impl KeyQueue<'_, '_> {
     /// Takes in what the keyboard sent. Call [`Self::next`] until it has no
     /// more, then [`Self::finish`].
     pub(crate) fn begin(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            BindingEditor::begin_frame(editor);
+        }
         let router = &mut *self.router;
         for key in router.released.drain(..) {
             router.owners.remove(&key);
@@ -123,35 +191,54 @@ impl KeyQueue<'_, '_> {
         if is_focus_lost {
             *router = KeyRouter::default();
         }
+        router.typed_from.clone_from(&router.modifiers);
     }
 
     /// The next press nobody has yet, or the repeat of one the menus have.
-    /// Hand it out with [`Self::give`].
-    pub(crate) fn next(&mut self) -> Option<KeyStroke> {
+    /// Hand it out with [`Self::give`]. Modifiers are everyone's, but as
+    /// actions they are `lane`'s.
+    pub(crate) fn next(&mut self, lane: Lane) -> Option<KeyStroke> {
+        let modifiers_owner = if self.is_capturing() {
+            KeyOwner::Capture
+        } else {
+            KeyOwner::Shortcut(lane)
+        };
         loop {
             let event = self.router.waiting.front()?;
             let key = event.key_code;
             let owner = self.router.owners.get(&key).copied();
             let is_pressed = event.state.is_pressed();
             let event = event.clone();
-            if self.router.modifiers.observe_key_event(&event) {
+            if TextModifierState::default().observe_key_event(&event) {
+                // Actions are read with the modifiers of the frame's end.
+                if matches!(self.router.frame_owner, Some(KeyOwner::Shortcut(_))) {
+                    return None;
+                }
+                self.router.modifiers.observe_key_event(&event);
                 self.router.typed.push(event);
-                self.take(is_pressed, KeyOwner::Shortcut);
+                self.take(is_pressed, modifiers_owner);
                 continue;
             }
             if !is_pressed {
-                self.take(false, KeyOwner::Shortcut);
+                self.take(false, KeyOwner::Nobody);
                 continue;
             }
-            match owner.filter(|_| event.repeat) {
+            if !event.repeat {
+                return Some(self.describe(&event, None));
+            }
+            match owner {
+                Some(KeyOwner::List | KeyOwner::Focus(_)) => {
+                    return Some(self.describe(&event, owner));
+                }
                 Some(KeyOwner::Text) => {
                     self.router.typed.push(event);
                     self.router.waiting.pop_front();
                 }
-                Some(KeyOwner::Capture | KeyOwner::Shortcut | KeyOwner::Nobody) => {
+                Some(KeyOwner::Capture | KeyOwner::Shortcut(_) | KeyOwner::Nobody) => {
                     self.router.waiting.pop_front();
                 }
-                owner => return Some(self.describe(&event, owner)),
+                // It went down while another application had the keyboard.
+                None => self.take(true, KeyOwner::Nobody),
             }
         }
     }
@@ -176,16 +263,26 @@ impl KeyQueue<'_, '_> {
         let writes =
             matches!(event.logical_key, Key::Character(_) | Key::Space) || key == KeyCode::Space;
         let is_plain = held.is_empty() || held == Modifiers::SHIFT;
+        let is_text_action = bindings
+            .text_action_for_key(key, held, is_doubled)
+            .is_some();
+        let is_command = modifiers.blocks_character_input(None);
+        let leaves_text_alone = !is_text_action
+            && match text_use(key) {
+                TextUse::None => true,
+                TextUse::Edits => false,
+                TextUse::Types => is_command,
+            };
+        let is_controls = is_bound(Action::ShowControls);
         KeyStroke {
             menu_key: MenuKey::of(key, held == Modifiers::SHIFT).filter(|_| is_plain),
             is_repeat: event.repeat,
             owner,
-            is_typing: writes && !modifiers.blocks_character_input(None)
-                || bindings
-                    .text_action_for_key(key, held, is_doubled)
-                    .is_some(),
+            is_typing: writes && !is_command || is_text_action,
             is_pause: is_bound(Action::PauseMenu),
-            is_controls: is_bound(Action::ShowControls),
+            is_controls,
+            is_panel: leaves_text_alone
+                && (is_controls || Action::PANEL_KEYS.into_iter().any(is_bound)),
             acts: Action::ALL.iter().any(|&action| {
                 action.default_binding().gesture == Gesture::Press && is_bound(action)
             }),
@@ -193,13 +290,17 @@ impl KeyQueue<'_, '_> {
         }
     }
 
-    /// Hands `stroke` to `owner`, who keeps it until it is let go. False when
+    /// Hands `stroke` to `owner`, who keeps it until it is let go. A repeat
+    /// stays with who had it, or is nobody's from now on. False when
     /// this frame's presses are another owner's: it then waits its turn, and
     /// nothing more is to be taken.
     pub(crate) fn give(&mut self, stroke: KeyStroke, owner: KeyOwner) -> bool {
         let router = &mut *self.router;
         if stroke.owner.is_some() {
-            router.waiting.pop_front();
+            let repeat = router.waiting.pop_front();
+            if let Some(event) = repeat.filter(|_| stroke.owner != Some(owner)) {
+                router.owners.insert(event.key_code, KeyOwner::Nobody);
+            }
             return true;
         }
         if router.frame_owner.is_some_and(|had| had != owner) {
@@ -218,9 +319,9 @@ impl KeyQueue<'_, '_> {
     pub(crate) fn ends_frame(stroke: KeyStroke, owner: KeyOwner) -> bool {
         match owner {
             KeyOwner::Text => stroke.ends_text,
-            KeyOwner::Shortcut => stroke.acts,
+            KeyOwner::Shortcut(_) => stroke.acts,
             KeyOwner::Capture => true,
-            KeyOwner::List | KeyOwner::Focus | KeyOwner::Nobody => false,
+            KeyOwner::List | KeyOwner::Focus(_) | KeyOwner::Nobody => false,
         }
     }
 
@@ -276,10 +377,14 @@ impl KeyQueue<'_, '_> {
         (self.control_panel.as_deref()).is_some_and(ControlPanelState::input_focused)
     }
 
-    /// A window in the world or a plugin's panel has the keyboard, and reads
-    /// it for itself.
-    pub(crate) fn is_elsewhere(&self) -> bool {
-        (self.window_focus.as_deref()).is_some_and(|focus| focus.holder.is_some())
-            || (self.plugin_focus.as_deref()).is_some_and(|focus| focus.holder.is_some())
+    /// What has the keyboard, which a window in the world or a plugin's panel
+    /// reads for itself.
+    pub(crate) fn lane(&self, is_typing: bool, is_menu_open: bool) -> Lane {
+        Lane::of(Holders {
+            window: (self.window_focus.as_deref()).is_some_and(|focus| focus.holder.is_some()),
+            text: is_typing,
+            plugin: (self.plugin_focus.as_deref()).is_some_and(|focus| focus.holder.is_some()),
+            menu: is_menu_open,
+        })
     }
 }

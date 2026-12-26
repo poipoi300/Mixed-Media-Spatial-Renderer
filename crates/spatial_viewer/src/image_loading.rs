@@ -14811,7 +14811,7 @@ mod tests {
         tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
         tiers.set_hero_in_flight(point.image_id, true);
 
-        let (limit, mut state) = until_stand_in_ran(&[&pid_file], |limit| {
+        let (limit, state) = until_stand_in_ran(&[&pid_file], |limit| {
             let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, limit);
             let mut state = ImageLoadingState::new(vec![point.clone()], 64 * 1024 * 1024, 2, 0);
             state.ignore_receive_time_budget = true;

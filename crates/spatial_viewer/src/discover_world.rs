@@ -4753,7 +4753,7 @@ mod tests {
                     height: Val::Px(600.0),
                     ..default()
                 },
-                ViewerUiPanel::PauseControls,
+                ViewerUiPanel::PausePage(spatial_viewer_ui::PauseScreen::Controls),
                 ChildOf(pause_overlay),
             ))
             .id();
@@ -4827,7 +4827,7 @@ mod tests {
             in_world.size = DISCOVER_UI_LOGICAL_SIZE;
         }
 
-        // Initial closed frames: real `sync_menu_layout` parks both pause screens in `ClosedMenu`,
+        // Initial closed frames: real `sync_menu_layout` parks the closed menu in `ClosedMenu`,
         // and `sync_discover_ui_surface` must not ping-pong Discover back out.
         app.update();
         app.update();

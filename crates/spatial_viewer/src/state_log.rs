@@ -44,6 +44,7 @@ use crate::manual_spacing::{SelectionState, TranslateGizmoRoot};
 use crate::scene_obstacles::box_faces;
 use crate::scene_pointer::{PointerOwner, PointerSurface, PointerTarget, Region, ScenePointer};
 use crate::video_controls::{VideoControlsOwner, VideoControlsState};
+use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::VideoStripRoot;
 use crate::video_strip_layout::StripLayout;
 use crate::{ExplorerScene, FlyCamera};
@@ -249,6 +250,7 @@ pub(crate) struct CatalogView<'w, 's> {
     handles: Res<'w, FolderHandles>,
     selection: Res<'w, SelectionState>,
     videos: Res<'w, VideoControlsState>,
+    playback: Res<'w, VideoPlaybackState>,
     small_tiles: Res<'w, BaseBillboardAtlas>,
     loaded: Query<
         'w,
@@ -390,6 +392,8 @@ impl CatalogView<'_, '_> {
             .collect()
     }
 
+    /// `current` while a video's picture is the one for its clock: a jump
+    /// moves the clock at once, and its picture has to be decoded first.
     fn playing(&self) -> Value {
         let mut videos: Vec<_> = self
             .loaded
@@ -402,6 +406,9 @@ impl CatalogView<'_, '_> {
                     json!({
                         "seconds": rounded(clock.time_seconds(), 1e3),
                         "playing": self.videos.clock_advancing(picture.image_id),
+                        "current": self
+                            .playback
+                            .shows_frame_at(picture.image_id, clock.time_seconds()),
                     }),
                 ))
             })

@@ -203,9 +203,10 @@ what's resident, decode time, camera motion, and available memory.
   the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
 
-Spatial render scale leaves the mip bias at zero. Whole-view DLSS uses
-log₂(render/output) for the resolution it reconstructs, with a second
-log₂ term adding up to one more mip of detail at 2×.
+Every picture is sampled with a mip bias of −0.5, at any spatial render scale:
+at zero, trilinear filtering leaves it about a fifth softer than a clean
+downscale to its size on screen. Whole-view DLSS uses log₂(render/output) for
+the resolution it reconstructs, with a second log₂ term adding up to one more mip of detail at 2×.
 Hero reads that bias
 through `StandardMaterial`. Base and Mid scale both UV derivatives by
 `exp2(bias)` before edge inset and sampling in both color and alpha-mask
@@ -471,7 +472,7 @@ stays on the active UI family at every weight with zero fallback jumps across
 Latin, Greek, Cyrillic, arrows, and UI symbols, while any script absent from the
 active face (CJK, Arabic, Hebrew, emoji) resolves via `cosmic-text`'s platform
 fallback chain. Users can switch HUD and menu text between bundled presets and
-installed single-face system fonts live from **Settings > Display > Font**
+installed single-face system fonts live from **General > Display > Font**
 (persisted in `media_settings.json`; multi-face `.ttc` collections are omitted
 from the picker because Bevy loads a collection's trailing face, though they
 still participate in system fallback, and 3D world/gizmo labels use their own
@@ -486,12 +487,15 @@ Menus are used from the keyboard through one focus (`focus.rs` in
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
 focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
-the focus starts there, so a second Enter agrees to nothing. A control that reads
+the focus starts there, with its ring on even when the pointer opened the dialog,
+so a second Enter agrees to nothing. A control that reads
 the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
 
 Each key press has one owner, decided when the key goes down and kept until it is
 let go (`input_bindings/router.rs`): a binding being captured, an option list, the
-text being typed, the focused control, or the shortcuts of the page or scene. Read
+text being typed, the focused control, or the shortcuts of what has the keyboard
+(`Lane`: the scene, a menu, text, a plugin or a window). A key that went down in a
+menu is never the scene's, even when it is still held as the menu closes. Read
 shortcuts through `ControlInput` and typed text through `TextShortcutInput`, which
 follow that; a system that reads `ButtonInput<KeyCode>` itself would act on keys
 that belong to something else.

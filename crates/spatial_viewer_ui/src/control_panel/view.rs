@@ -37,7 +37,7 @@ use crate::menu_style::spawn_slider_with_glass_height;
 use crate::text_field_view::{
     spawn_text_field, spawn_text_field_with, FieldWidth, TextField, TextFieldBinding,
 };
-use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
+use crate::{PauseScreen, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Indent per group nesting level, in pixels.
 const GROUP_INDENT: f32 = 10.0;
@@ -351,7 +351,7 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
 /// The keys that act on the whole catalog, at the top of the open panel
 /// whatever the server's widgets are: its sources, Discover, and putting its
 /// layout back.
-fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
+pub(crate) fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
     expanded
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -365,7 +365,7 @@ fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
             row.spawn((
                 key_node(false),
                 HudKey::raised(),
-                ViewerUiButton::OpenCatalogSources,
+                ViewerUiButton::PausePage(PauseScreen::CatalogOptions),
                 crate::hover_tip::HoverTip::default(),
             ))
             .with_children(|key| {

@@ -163,10 +163,27 @@ def check(environment: Mapping[str, str], run: Path, runtime: Path, compositor: 
         raise Refused("refusing to start: " + "; ".join(wrong))
 
 
+def _environment_of(pid: int) -> str:
+    """What a process was started with.
+
+    The kernel shows nothing for a program it is still loading, which on a busy
+    machine can take a while.
+
+    Raises:
+        OSError: It has ended.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if raw := Path(f"/proc/{pid}/environ").read_bytes():
+            return raw.decode(errors="replace")
+        time.sleep(0.005)
+    raise Stopped(f"process {pid} never got going")
+
+
 def check_running(pid: int, run: Path, runtime: Path) -> None:
     """Refuses to go on when a started process can reach outside the sandbox."""
     try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+        raw = _environment_of(pid)
         files = list(Path(f"/proc/{pid}/fd").iterdir())
     except OSError as error:  # it has just ended
         raise Stopped(f"process {pid} cannot be checked: {error}") from error

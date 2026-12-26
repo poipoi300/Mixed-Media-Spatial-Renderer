@@ -23,7 +23,7 @@ use bevy::ui::UiGlobalTransform;
 
 use crate::choice_control::{drawn_rect, logical_rect, ComboRow, ComboScrim, ComboSource};
 use crate::hud_style::{DotMatrix, HudKey, HudToggle, MatrixFill};
-use crate::input_bindings::{KeyOwner, KeyQueue, KeyStroke, MenuKey, UiPointerInput};
+use crate::input_bindings::{KeyOwner, KeyQueue, KeyStroke, Lane, MenuKey, UiPointerInput};
 use crate::menu_style::{ActiveMenuSlider, FocusRing, MenuSlider, SliderDisplay};
 use crate::{DiscoverInWorld, MenuCombobox, PauseMenuState, TextEntry, ViewerUiPanel};
 
@@ -62,7 +62,8 @@ impl FocusRegion {
     }
 
     /// A question or a layer over a page: nothing outside it can be reached
-    /// while it shows. The focus starts at the control marked [`SafeAnswer`].
+    /// while it shows. The focus starts at the control marked [`SafeAnswer`],
+    /// and shows there even when the pointer opened it: Enter presses it.
     /// Without one the ring stays hidden, and Enter presses nothing until
     /// another key brings it up.
     pub const fn dialog() -> Self {
@@ -401,14 +402,14 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
                 return;
             }
             if top_region.modal {
-                start_dialog(focus, tree, top);
+                start_dialog(focus, tree, top, top_region);
                 return;
             }
             let controls = tree.controls_of(spot.region);
             let index = spot.index.min(controls.len().saturating_sub(1));
             focus.at = controls.get(index).copied();
         }
-        None if !focus.is_shown => {}
+        None if !focus.is_shown && !top_region.modal => {}
         left => {
             let opened_from = focus
                 .trail
@@ -423,7 +424,7 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
             } else {
                 focus.trail.extend(left);
                 if top_region.modal {
-                    start_dialog(focus, tree, top);
+                    start_dialog(focus, tree, top, top_region);
                 } else {
                     focus.at = tree.controls_of(top).first().copied();
                 }
@@ -433,10 +434,11 @@ fn settle(focus: &mut MenuFocus, tree: &MenuTree, regions: &[(Entity, FocusRegio
     }
 }
 
-/// Puts the focus of `dialog` where Enter agrees to nothing.
-fn start_dialog(focus: &mut MenuFocus, tree: &MenuTree, dialog: Entity) {
+/// Puts the focus of `dialog` where Enter agrees to nothing, and shows it
+/// there, unless Enter is the dialog's own until Tab is pressed.
+fn start_dialog(focus: &mut MenuFocus, tree: &MenuTree, dialog: Entity, region: FocusRegion) {
     let safe = tree.safe_answer(dialog);
-    focus.is_shown &= safe.is_some();
+    focus.is_shown = safe.is_some() && (focus.is_shown || !region.keeps_arrows);
     focus.is_unvisited = true;
     focus.at = safe.or_else(|| tree.controls_of(dialog).first().copied());
 }
@@ -566,14 +568,25 @@ pub(crate) fn drive_menu_focus(
     }
 
     let mut is_revealed = false;
+    let dialog = (regions.last()).and_then(|(top, region)| region.modal.then_some(*top));
     keys.begin();
-    while let Some(stroke) = keys.next() {
+    loop {
         let is_list_open = combo.as_deref().is_some_and(MenuCombobox::is_open);
+        let is_typing = is_list_open
+            || text_entry.as_deref().is_some_and(TextEntry::is_active)
+            || keys.is_panel_typing();
+        let lane = keys.lane(is_typing, is_menu_open);
+        let Some(stroke) = keys.next(lane) else {
+            break;
+        };
         let wanted = wanted_by(
             stroke,
             &keys,
             Reading {
+                lane,
+                dialog,
                 is_menu_open,
+                is_typing,
                 is_held,
                 is_list_open,
                 text_entry: text_entry.as_deref(),
@@ -601,7 +614,7 @@ pub(crate) fn drive_menu_focus(
                     }
                 }
             }
-            (KeyOwner::Focus, Some(key)) => {
+            (KeyOwner::Focus(_), Some(key)) => {
                 if is_list_open {
                     if let Some(combo) = combo.as_deref_mut() {
                         combo.close();
@@ -682,7 +695,12 @@ pub(crate) fn drive_menu_focus(
 
 /// What decides who a key goes to.
 struct Reading<'a, 'w, 's> {
+    lane: Lane,
+    /// The dialog that keeps the focus.
+    dialog: Option<Entity>,
     is_menu_open: bool,
+    /// Into a text box, the catalog panel or a list's filter.
+    is_typing: bool,
     /// The left button is down.
     is_held: bool,
     is_list_open: bool,
@@ -697,15 +715,20 @@ fn wanted_by(stroke: KeyStroke, keys: &KeyQueue, now: Reading) -> KeyOwner {
     if keys.is_capturing() {
         return KeyOwner::Capture;
     }
+    let shortcut = KeyOwner::Shortcut(now.lane);
+    let focus = KeyOwner::Focus(now.dialog);
     let is_tab = matches!(stroke.menu_key, Some(MenuKey::Next | MenuKey::Previous));
-    let is_editing = now.text_entry.is_some_and(TextEntry::is_active);
-    let is_typing = now.is_list_open || is_editing || keys.is_panel_typing();
     // The way out wins over what else its key does, but text can be typed
     // whatever it is bound to.
-    if (stroke.is_pause && !(is_typing && stroke.is_typing)) || (stroke.is_controls && !is_typing) {
-        return KeyOwner::Shortcut;
+    let is_everywhere = if now.is_typing {
+        (stroke.is_pause && !stroke.is_typing) || stroke.is_panel
+    } else {
+        stroke.is_pause || stroke.is_controls
+    };
+    if is_everywhere {
+        return shortcut;
     }
-    if is_typing {
+    if now.is_typing {
         let owner = match stroke.menu_key {
             Some(MenuKey::Up | MenuKey::Down | MenuKey::Enter) if now.is_list_open => {
                 KeyOwner::List
@@ -715,7 +738,7 @@ fn wanted_by(stroke: KeyStroke, keys: &KeyQueue, now: Reading) -> KeyOwner {
                 && (now.is_list_open
                     || now.text_entry.is_some_and(TextEntry::is_left_with_tab)) =>
             {
-                KeyOwner::Focus
+                focus
             }
             _ => KeyOwner::Text,
         };
@@ -725,12 +748,9 @@ fn wanted_by(stroke: KeyStroke, keys: &KeyQueue, now: Reading) -> KeyOwner {
             owner
         };
     }
-    let Some(key) = stroke.menu_key else {
-        return KeyOwner::Shortcut;
+    let Some(key) = stroke.menu_key.filter(|_| now.lane == Lane::Menu) else {
+        return shortcut;
     };
-    if keys.is_elsewhere() || !now.is_menu_open {
-        return KeyOwner::Shortcut;
-    }
     if !is_tab {
         let is_press = matches!(key, MenuKey::Enter | MenuKey::Space);
         let keeps_arrows = now.regions.iter().any(|(_, region)| region.keeps_arrows);
@@ -741,13 +761,13 @@ fn wanted_by(stroke: KeyStroke, keys: &KeyQueue, now: Reading) -> KeyOwner {
             is_press || keeps_arrows
         };
         if is_pages {
-            return KeyOwner::Shortcut;
+            return shortcut;
         }
     }
     if now.is_held {
         KeyOwner::Nobody
     } else {
-        KeyOwner::Focus
+        focus
     }
 }
 

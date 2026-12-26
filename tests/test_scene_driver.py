@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -103,6 +104,11 @@ class IsolationTests(unittest.TestCase):
     def test_a_running_process_is_checked_by_what_it_got(self) -> None:
         with self.assertRaisesRegex(sandbox.Refused, "is not isolated"):
             sandbox.check_running(os.getpid(), self.run_folder, self.runtime)
+
+    def test_a_program_still_being_loaded_is_waited_for(self) -> None:
+        shown = Path("/proc/self/environ").read_bytes()
+        with mock.patch.object(sandbox.Path, "read_bytes", side_effect=[b"", b"", shown]):
+            self.assertEqual(sandbox._environment_of(os.getpid()), shown.decode(errors="replace"))
 
     def test_a_program_that_ended_is_said_to_have(self) -> None:
         gone = subprocess.Popen(["true"])
@@ -259,6 +265,40 @@ class SceneFileTests(unittest.TestCase):
         for path in paths:
             with self.subTest(path.stem):
                 self.assertTrue(scene.load(path).steps)
+
+
+@needs_numpy
+class SettleTests(unittest.TestCase):
+    """What a view waits for before it counts as settled."""
+
+    def _frames_until_settled(self, videos: list[dict[str, object]]) -> int:
+        state = mock.Mock(sections={
+            "loading": {"quiet": True, "placed": True, "missing": 0},
+            "camera": {"flying": False}, "things": [], "buttons": [],
+        })  # fmt: skip
+        asked = 0
+
+        def until(holds: Callable[[], bool]) -> bool:
+            nonlocal asked
+            for asked, video in enumerate(videos, 1):
+                state.sections["videos"] = {"clip.mp4": video}
+                if holds():
+                    return True
+            return False
+
+        state.until = until
+        scene.Player(None, None, state, None, Path()).settle()
+        return asked
+
+    def test_a_paused_video_that_still_shows_the_moment_before_a_jump_is_waited_for(self) -> None:
+        shown = {"seconds": 15.0, "playing": False, "current": True}
+        late = shown | {"current": False}
+        self.assertEqual(self._frames_until_settled([late] * 20 + [shown] * 20), 20 + scene.STILL_FRAMES)
+
+    def test_a_playing_video_is_not(self) -> None:
+        shown = {"seconds": 1.0, "playing": False, "current": True}
+        late = {"seconds": 1.0, "playing": True, "current": False}
+        self.assertEqual(self._frames_until_settled([late] * 40), self._frames_until_settled([shown] * 40))
 
 
 @needs_numpy

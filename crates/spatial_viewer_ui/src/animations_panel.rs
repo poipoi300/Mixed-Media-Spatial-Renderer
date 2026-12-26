@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use bevy::prelude::*;
 
 use crate::menu_style::{
-    menu_chassis, spawn_menu_body, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
-    ActiveMenuSlider,
+    spawn_menu_body, spawn_toggle_row, spawn_tray, ActiveMenuSlider, MenuScrollBody,
 };
+use crate::pause_window::spawn_page;
 use crate::{
     dragged_sliders, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
     set_text_if_neq, spawn_settings_slider, ButtonInteractionQuery, MenuSliderQuery,
@@ -198,14 +198,14 @@ type DimmableTextQuery<'w, 's> = Query<
     Or<(With<ViewerUiText>, With<DimmedWhileAnimationsDisabled>)>,
 >;
 
-pub(crate) fn spawn_animations_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseAnimations, 380.0))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Animations", &[]);
-            spawn_menu_body(screen, PauseScreen::Animations, spawn_animation_trays);
-            spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
-        });
+pub(crate) fn spawn_animations_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Animations, |page| {
+        spawn_menu_body(
+            page,
+            MenuScrollBody::Page(PauseScreen::Animations),
+            spawn_animation_trays,
+        );
+    });
 }
 
 /// The animations screen's switches and scale.
@@ -285,7 +285,7 @@ pub fn update_animation_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+        .is_none_or(|menu| menu.shows(PauseScreen::Animations));
     if !open {
         *was_open = false;
         return;
@@ -330,7 +330,7 @@ pub fn update_animation_panels(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+        .is_none_or(|menu| menu.shows(PauseScreen::Animations));
     if !open {
         *was_open = false;
         return;

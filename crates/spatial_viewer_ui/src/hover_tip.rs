@@ -10,7 +10,7 @@ use crate::choice_control::{
     combo_bounds, logical_rect, tip_limits, MenuCombobox, TIP_DWELL_SECS, TIP_GAP, TIP_MAX_WIDTH,
 };
 use crate::hud_style::{floating_drop_shadow, Chassis, TextRole};
-use crate::menu_style::{FocusRing, MenuInk, MenuText};
+use crate::menu_style::{is_ringed, FocusRing, MenuInk, MenuText};
 use crate::{display_if, MENU_COMBOBOX_Z_INDEX};
 
 /// Attaches a hover and keyboard-focus tooltip to any UI node.
@@ -360,16 +360,8 @@ pub fn update_hover_tip(
     } else {
         let mut best_hover: Option<(u32, HoverTipTarget)> = None;
         let mut best_focus: Option<(u32, HoverTipTarget)> = None;
-        for (
-            entity,
-            tip,
-            anchor_override,
-            interaction,
-            focus,
-            computed,
-            transform,
-            inherited_vis,
-        ) in &sources
+        for (entity, tip, anchor_override, interaction, ring, computed, transform, inherited_vis) in
+            &sources
         {
             let trimmed = tip.0.trim();
             if trimmed.is_empty()
@@ -401,10 +393,7 @@ pub fn update_hover_tip(
                         },
                     ));
                 }
-            } else if (focus.is_some_and(|ring| ring.active)
-                || menu_focus
-                    .as_deref()
-                    .is_some_and(|focus| focus.shows(entity)))
+            } else if is_ringed(entity, ring, menu_focus.as_deref())
                 && best_focus
                     .as_ref()
                     .is_none_or(|(best_stack, ..)| stack >= *best_stack)
@@ -594,6 +583,17 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(chip_entity).unwrap(),
             Visibility::Inherited
+        );
+
+        // The keyboard goes on to another control: this one's ring is not
+        // drawn any more, and its tooltip goes with it.
+        let other = app.world_mut().spawn_empty().id();
+        app.insert_resource(crate::MenuFocus::pressing(other));
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(chip_entity).unwrap().display,
+            Display::None
         );
     }
 

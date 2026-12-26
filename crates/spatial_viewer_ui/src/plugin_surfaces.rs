@@ -25,6 +25,7 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 use spatial_theme::{Gradient, Rgba, Theme};
 
+use crate::ellipsize::{ellipsize_with, EllipsisMode};
 use crate::hud_chrome::READOUT_WIDTH;
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, pause_menu_captures_input, HUD_GAP, HUD_INSET,
@@ -34,7 +35,7 @@ use crate::hud_style::{
     HudInteraction, HudKey, HudKeyLabel, HudSegmented, HudTheme, HudToggle, TextRole,
 };
 use crate::input_bindings::{PluginKeyboardFocus, UiPointerInput};
-use crate::kit::{fixed_choice, segment_node, switch, track_node, KeySize, SwitchSize};
+use crate::kit::{fixed_choice, segment_node, switch, track_node, FitText, KeySize, SwitchSize};
 use crate::text_entry::{
     ActivePluginTextInput, PluginTextEntryBox, TextEntry, TextEntryBox, TextEntryTarget,
     MAX_PLUGIN_SURFACE_CHARS,
@@ -397,7 +398,7 @@ impl PluginUiPanelSpec {
         } else {
             alias
         };
-        let title = sanitize_single_line(&self.title, MAX_LABEL_CHARS);
+        let title = single_line_label(&self.title);
         if title.is_empty() || title.eq_ignore_ascii_case(&alias) {
             format!("Plugin \u{00b7} {alias}")
         } else {
@@ -709,6 +710,15 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out.trim().to_owned()
+}
+
+/// `input` as a label: one line, cut between characters as people see them,
+/// with an ellipsis, when it is too long.
+fn single_line_label(input: &str) -> String {
+    // Enough over the limit to tell that it is.
+    let line = sanitize_single_line(input, 2 * MAX_LABEL_CHARS);
+    let count = |text: &str| text.chars().count() as f32;
+    ellipsize_with(&line, MAX_LABEL_CHARS as f32, EllipsisMode::End, count).0
 }
 
 fn is_forbidden_char(ch: char) -> bool {
@@ -2907,7 +2917,7 @@ fn spawn_widget_node(
                 .with_children(|badge| {
                     text_entity = badge
                         .spawn((
-                            Text::new(sanitize_single_line(text, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(text)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(color)),
                         ))
@@ -2941,14 +2951,14 @@ fn spawn_widget_node(
                 .with_children(|row| {
                     label_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(label_ink)),
                         ))
                         .id();
                     value_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(value, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(value)),
                             fonts.text_font(theme, TextRole::Mono),
                             TextColor(ui_color(value_ink)),
                         ))
@@ -2994,10 +3004,7 @@ fn spawn_widget_node(
                 ))
                 .with_children(|btn| {
                     label_entity = btn
-                        .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
-                            HudKeyLabel,
-                        ))
+                        .spawn((Text::new(single_line_label(label)), HudKeyLabel))
                         .id();
                 })
                 .id();
@@ -3053,7 +3060,7 @@ fn spawn_widget_node(
                         .id();
                     label_entity = row
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Body),
                             TextColor(ui_color(label_ink)),
                         ))
@@ -3108,7 +3115,7 @@ fn spawn_widget_node(
                     .with_children(|head| {
                         label_entity = head
                             .spawn((
-                                Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                                Text::new(single_line_label(label)),
                                 fonts.text_font(theme, TextRole::Label),
                                 TextColor(ui_color(label_ink)),
                             ))
@@ -3190,14 +3197,15 @@ fn spawn_widget_node(
                 .with_children(|col| {
                     label_entity = col
                         .spawn((
-                            Text::new(sanitize_single_line(label, MAX_LABEL_CHARS)),
+                            Text::new(single_line_label(label)),
                             fonts.text_font(theme, TextRole::Label),
                             TextColor(ui_color(label_ink)),
                         ))
                         .id();
                     if let [only] = options_capped {
-                        let label = Text::new(sanitize_single_line(only, MAX_LABEL_CHARS));
-                        option_labels.push(col.spawn(fixed_choice(())).insert(label).id());
+                        let label = Text::new(single_line_label(only));
+                        let fit = FitText::to_ancestor(TextRole::Body, 1, 0.0);
+                        option_labels.push(col.spawn(fixed_choice(fit)).insert(label).id());
                     } else if options_capped.len() <= 3 {
                         col.spawn((
                             track_node(Node {
@@ -3226,13 +3234,7 @@ fn spawn_widget_node(
                                     ))
                                     .with_children(|btn_parent| {
                                         opt_label = btn_parent
-                                            .spawn((
-                                                Text::new(sanitize_single_line(
-                                                    opt,
-                                                    MAX_LABEL_CHARS,
-                                                )),
-                                                HudKeyLabel,
-                                            ))
+                                            .spawn((Text::new(single_line_label(opt)), HudKeyLabel))
                                             .id();
                                     })
                                     .id();
@@ -3273,10 +3275,7 @@ fn spawn_widget_node(
                             option_buttons.push(prev_btn);
                             value_text = Some(
                                 row.spawn((
-                                    Text::new(sanitize_single_line(
-                                        &options_capped[selected_idx],
-                                        MAX_LABEL_CHARS,
-                                    )),
+                                    Text::new(single_line_label(&options_capped[selected_idx])),
                                     fonts.text_font(theme, TextRole::Control),
                                     TextColor(ui_color(value_ink)),
                                 ))
@@ -3325,7 +3324,7 @@ fn spawn_widget_node(
             enabled,
         } => {
             let clean_val = sanitize_single_line(value, MAX_PLUGIN_SURFACE_CHARS);
-            let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
+            let clean_placeholder = single_line_label(placeholder);
             let TextFieldEntities { well, text } = spawn_text_field(
                 parent,
                 TextField::new(
@@ -3395,7 +3394,7 @@ fn spawn_widget_node(
                         .with_children(|head| {
                             label_entity = Some(
                                 head.spawn((
-                                    Text::new(sanitize_single_line(label_text, MAX_LABEL_CHARS)),
+                                    Text::new(single_line_label(label_text)),
                                     fonts.text_font(theme, TextRole::Label),
                                     TextColor(ui_color(label_ink)),
                                 ))
@@ -3644,7 +3643,7 @@ fn patch_node_in_place(
                 border.set_if_neq(BorderColor::all(ui_color(ink.with_alpha(0.45))));
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*entity) {
-                let next = sanitize_single_line(text, MAX_LABEL_CHARS);
+                let next = single_line_label(text);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3660,7 +3659,7 @@ fn patch_node_in_place(
             },
         ) => {
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3669,7 +3668,7 @@ fn patch_node_in_place(
                 c.set_if_neq(TextColor(ui_color(ink)));
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*val_ent) {
-                let next = sanitize_single_line(value, MAX_LABEL_CHARS);
+                let next = single_line_label(value);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3698,7 +3697,7 @@ fn patch_node_in_place(
                 ctrl.enabled = *enabled;
             }
             if let Ok((mut t, _, _)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3728,7 +3727,7 @@ fn patch_node_in_place(
                 ctrl.enabled = *enabled;
             }
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3757,7 +3756,7 @@ fn patch_node_in_place(
             let clamped = finite_clamped(*value, min, max, min);
             let frac = slider_fraction(clamped, min, max);
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3801,7 +3800,7 @@ fn patch_node_in_place(
             },
         ) => {
             if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*label_ent) {
-                let next = sanitize_single_line(label, MAX_LABEL_CHARS);
+                let next = single_line_label(label);
                 if t.0 != next {
                     t.0 = next;
                 }
@@ -3831,7 +3830,7 @@ fn patch_node_in_place(
                 for (idx, lbl_ent) in option_labels.iter().enumerate() {
                     if let Some(opt) = options_capped.get(idx) {
                         if let Ok((mut t, _, _)) = patch.texts_q.get_mut(*lbl_ent) {
-                            let next = sanitize_single_line(opt, MAX_LABEL_CHARS);
+                            let next = single_line_label(opt);
                             if t.0 != next {
                                 t.0 = next;
                             }
@@ -3860,7 +3859,7 @@ fn patch_node_in_place(
                 if let Some(val_ent) = value_text {
                     if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*val_ent) {
                         if let Some(opt) = options_capped.get(selected_idx) {
-                            let next = sanitize_single_line(opt, MAX_LABEL_CHARS);
+                            let next = single_line_label(opt);
                             if t.0 != next {
                                 t.0 = next;
                             }
@@ -3885,7 +3884,7 @@ fn patch_node_in_place(
             },
         ) => {
             let clean_val = sanitize_single_line(value, MAX_PLUGIN_SURFACE_CHARS);
-            let clean_placeholder = sanitize_single_line(placeholder, MAX_LABEL_CHARS);
+            let clean_placeholder = single_line_label(placeholder);
             if let Ok(mut ctrl) = patch.text_input_controls_q.get_mut(*btn_ent) {
                 ctrl.value.clone_from(&clean_val);
                 ctrl.max_len = (*max_len).clamp(1, MAX_PLUGIN_SURFACE_CHARS as u32);
@@ -3917,7 +3916,7 @@ fn patch_node_in_place(
             let clamped = finite_clamped(*fraction, 0.0, 1.0, 0.0);
             if let (Some(text), Some(ent)) = (label, label_ent) {
                 if let Ok((mut t, mut f, mut c)) = patch.texts_q.get_mut(*ent) {
-                    let next = sanitize_single_line(text, MAX_LABEL_CHARS);
+                    let next = single_line_label(text);
                     if t.0 != next {
                         t.0 = next;
                     }
@@ -4431,7 +4430,7 @@ mod tests {
             app.add_systems(PreUpdate, crate::update_ui_input_capture);
             let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
             menu.escape_pressed();
-            menu.open_plugins();
+            menu.open_page(crate::PauseScreen::Plugins);
             app.update();
 
             let host_display = if with_column {
@@ -4659,6 +4658,48 @@ mod tests {
                 .map(|text| text.0.clone())
                 .collect();
             assert!(texts.iter().any(|text| text == options[0]), "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_too_long_is_cut_between_whole_characters() {
+        const FLAG: &str = "\u{1F1E8}\u{1F1E6}";
+        let mut app = test_app();
+        let room = MAX_LABEL_CHARS - 1;
+        // As created, and named anew. A bidi mark is no part of the length.
+        for letter in ["a", "b"] {
+            let start = letter.repeat(room - 1);
+            let only = format!("\u{202E}{start}{FLAG}{}", letter.repeat(MAX_LABEL_CHARS));
+            app.world_mut()
+                .resource_mut::<PluginUiSurfaces>()
+                .upsert_panel(PluginUiPanelSpec {
+                    module_key: "mod::long".to_owned(),
+                    plugin_alias: "long".to_owned(),
+                    title: "Long".to_owned(),
+                    anchor: PluginPanelAnchor::LeftStack,
+                    max_size: Vec2::new(300.0, 300.0),
+                    collapsible: true,
+                    expanded: true,
+                    visible: true,
+                    root: PluginUiNode::new(
+                        "select",
+                        PluginUiWidget::Select {
+                            label: "Mode".to_owned(),
+                            options: vec![only],
+                            selected: 0,
+                            enabled: true,
+                        },
+                    ),
+                });
+            app.update();
+            app.update();
+            let world = app.world_mut();
+            let shown: Vec<_> = world
+                .query_filtered::<&Text, With<FitText>>()
+                .iter(world)
+                .map(|text| text.0.clone())
+                .collect();
+            assert_eq!(shown, [format!("{start}\u{2026}")]);
         }
     }
 

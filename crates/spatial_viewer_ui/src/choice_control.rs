@@ -31,9 +31,7 @@ use crate::hud_style::{
     floating_drop_shadow, Chassis, FontSettings, HudFonts, HudKey, HudKeyLabel, HudKeyPip,
     HudSegmented, HudTheme, HudToggle, TextRole,
 };
-use crate::kit::{
-    fixed_choice, segment_node, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize,
-};
+use crate::kit::{segment_node, spawn_dropdown_key, switch, track_node, KeySize, SwitchSize};
 use crate::menu_style::{MenuInk, MenuText};
 use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
 use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
@@ -1147,7 +1145,7 @@ pub enum ComboOwner {
     DiscoverDestination,
     /// The Target workspace's overflow sampler picker on Discover.
     DiscoverSampler,
-    /// The Settings > Display > Font picker.
+    /// The General > Display > Font picker.
     SettingsFont,
     /// The controls sheet's camera mode picker.
     CameraMode,
@@ -1174,10 +1172,10 @@ impl ComboOwner {
             Self::SourceType | Self::SourceField(_) => {
                 pause_menu.catalog_options_open() || pause_menu.discovering()
             }
-            Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
+            Self::PluginField(_) => pause_menu.shows(PauseScreen::Plugins),
             Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
-            Self::SettingsFont => pause_menu.paused && pause_menu.screen == PauseScreen::Settings,
-            Self::CameraMode => pause_menu.paused && pause_menu.screen == PauseScreen::Controls,
+            Self::SettingsFont => pause_menu.shows(PauseScreen::Settings),
+            Self::CameraMode => pause_menu.shows(PauseScreen::Controls),
         }
     }
 }
@@ -1891,9 +1889,11 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
         KeySize::Row,
         Node {
             display: Display::None,
+            // As wide as its row allows, whatever the value: the value is cut
+            // to the key.
+            flex_grow: 1.0,
             min_width: Val::Px(180.0),
             max_width: Val::Px(360.0),
-            flex_shrink: 0.0,
             ..default()
         },
         (keys.open, (keys.part)(FieldPart::Combo)),
@@ -1906,12 +1906,16 @@ pub(crate) fn spawn_choice_parts(controls: &mut ChildSpawnerCommands, keys: &Cho
                 min_width: Val::Px(0.0),
                 min_height: Val::Px(KeySize::Row.height()),
                 align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
                 ..default()
             },
             (keys.part)(FieldPart::Fixed),
         ))
-        .with_child(fixed_choice(keys.choice_text));
+        // Nothing to press here, so a long value takes a second line.
+        .with_child((
+            Text::default(),
+            MenuText::body(MenuInk::PRIMARY),
+            keys.choice_text,
+        ));
 }
 
 /// Whether a menu key takes presses, and whether it shows as selected.
@@ -3225,18 +3229,18 @@ fn discovery_combo_owners_follow_active_screen() {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
         assert!(!ComboOwner::PluginField(0).on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!pause.paused && !owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
     }
     for owner in [ComboOwner::DiscoverDestination, ComboOwner::DiscoverSampler] {
         pause.open_discovery();
         assert!(owner.on_screen(&pause));
-        pause.open_catalog_options_screen();
+        pause.open_page(PauseScreen::CatalogOptions);
         assert!(!owner.on_screen(&pause));
-        pause.back();
+        pause.escape_pressed();
         assert!(!owner.on_screen(&pause));
     }
     assert!(ComboOwner::DiscoverDestination.opened_by(&ViewerUiButton::DiscoverDestinationOpen));

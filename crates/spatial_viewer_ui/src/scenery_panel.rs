@@ -15,10 +15,11 @@ use crate::hover_tip::HoverTip;
 use crate::hud_style::{ui_color, HudFonts, HudKey, HudKeyLabel, HudSegmented, HudTheme, TextRole};
 use crate::kit::{segment_node, track_node, KeySize};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_slider_with_head, spawn_small_key_content,
-    spawn_toggle_row, spawn_tray, well_row, ActiveMenuSlider, KeyRow, MenuInk, MenuText,
+    key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text, spawn_slider_with_head,
+    spawn_small_key_content, spawn_toggle_row, spawn_tray, well_row, ActiveMenuSlider, KeyRow,
+    MenuInk, MenuScrollBody, MenuText,
 };
+use crate::pause_window::spawn_page;
 use crate::scenery::{
     Background, Preset, SceneryRequest, ScenerySettings, SceneryStatus, SceneryTool, SceneryView,
     PRESETS,
@@ -29,8 +30,6 @@ use crate::{
     UiPointerInput, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
-/// Width of the Scenery screen's panel.
-const PANEL_WIDTH: f32 = 520.0;
 /// Opacity of labels and swatches whose control has no effect right now.
 const DIMMED_ALPHA: f32 = 0.35;
 /// How close, as a share of its range, a slider must come to a detent to
@@ -509,19 +508,15 @@ fn press(
     }
 }
 
-pub(crate) fn spawn_scenery_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PauseScenery, PANEL_WIDTH))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Scenery", &[]);
-            spawn_menu_body(screen, PauseScreen::Scenery, |body| {
-                spawn_scene_tray(body);
-                spawn_light_tray(body);
-                spawn_world_tray(body);
-                spawn_simulation_tray(body);
-            });
-            spawn_menu_key(screen, ViewerUiButton::PauseBack, "Back");
+pub(crate) fn spawn_scenery_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Scenery, |page| {
+        spawn_menu_body(page, MenuScrollBody::Page(PauseScreen::Scenery), |body| {
+            spawn_scene_tray(body);
+            spawn_light_tray(body);
+            spawn_world_tray(body);
+            spawn_simulation_tray(body);
         });
+    });
 }
 
 fn button(control: SceneryControl) -> ViewerUiButton {
@@ -591,11 +586,8 @@ fn spawn_light_tray(body: &mut ChildSpawnerCommands) {
             SceneryDim(SceneryControl::Slider(Dial::Red)),
         ));
         spawn_dials(tray, &[Dial::Red, Dial::Green, Dial::Blue], THIRD_CELL);
-        spawn_dials(
-            tray,
-            &[Dial::Azimuth, Dial::Elevation, Dial::Sunlight, Dial::Clouds],
-            HALF_CELL,
-        );
+        spawn_dials(tray, &[Dial::Azimuth, Dial::Elevation], HALF_CELL);
+        spawn_dials(tray, &[Dial::Sunlight, Dial::Clouds], HALF_CELL);
         spawn_switch(tray, Switch::BloodMoon);
     });
 }

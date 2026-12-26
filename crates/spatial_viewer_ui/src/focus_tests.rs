@@ -8,20 +8,23 @@ use spatial_api::ControlOption;
 
 use crate::choice_control::{ComboChoices, ComboOwner, MenuCombobox};
 use crate::hud_style::HudKey;
-use crate::input_bindings::{update_control_input_state, update_typing_focus, Chord, Input};
+use crate::input_bindings::{
+    capture_binding, read_controls, update_typing_focus, Chord, Input, Modifier, Modifiers,
+};
 use crate::menu_layout_tests::{
-    inherit_visibility, inside, layout_app, layout_camera, layout_fixture, rect, same, show,
-    SCREENS,
+    inherit_visibility, inside, layout_app, layout_camera, layout_fixture, rect, same, same_panel,
+    show, SCREENS,
 };
 use crate::menu_style::{
-    menu_chassis, spawn_menu_body, spawn_slider, ActiveMenuSlider, MenuSlider,
+    menu_chassis, spawn_menu_body, spawn_slider, ActiveMenuSlider, MenuScrollBody, MenuSlider,
 };
+use crate::pause_window::PageListKey;
 use crate::{
     dragged_sliders, handle_pause_menu_buttons, handle_text_entry_keyboard, update_pause_panels,
     Action, BindingEditor, ButtonInteractionQuery, ComboboxPlugin, ControlBindings, ControlInput,
     ControlInputState, ControlPanelState, FocusRegion, MenuFocus, MenuSliderQuery, OwnKeys,
-    PauseMenuState, PauseScreen, SafeAnswer, TextEntry, TextEntryBox, TextEntryTarget, TypingFocus,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
+    PauseMenuState, PauseScreen, PluginKeyboardFocus, SafeAnswer, TextEntry, TextEntryBox,
+    TextEntryTarget, TypingFocus, ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
 };
 
 const SIZE: UVec2 = UVec2::new(1280, 720);
@@ -49,6 +52,8 @@ fn with_keyboard(app: &mut App) {
         .init_resource::<TextEntry>()
         .init_resource::<BindingEditor>()
         .init_resource::<WindowKeyboardFocus>()
+        .init_resource::<PluginKeyboardFocus>()
+        .init_resource::<crate::UiInputCapture>()
         .init_resource::<MenuCombobox>()
         .init_resource::<Presses>()
         .init_resource::<Click>()
@@ -60,13 +65,20 @@ fn with_keyboard(app: &mut App) {
         )
         .add_systems(
             PreUpdate,
-            update_control_input_state.after(bevy::input::InputSystems),
+            (
+                crate::update_ui_input_capture.after(bevy::ui::UiSystems::Focus),
+                read_controls(),
+            ),
         )
         .add_systems(Update, note_presses)
         .add_systems(PostUpdate, inherit_visibility)
         .add_systems(
             Update,
-            (handle_text_entry_keyboard, update_typing_focus)
+            (
+                handle_text_entry_keyboard,
+                capture_binding,
+                update_typing_focus,
+            )
                 .chain()
                 .after(note_presses),
         );
@@ -119,8 +131,10 @@ fn send(app: &mut App, key_code: KeyCode, state: ButtonState, repeat: bool) {
         KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
         KeyCode::Tab => Key::Tab,
         KeyCode::Space => Key::Space,
-        KeyCode::KeyX => Key::Character("x".into()),
-        _ => Key::Unidentified(NativeKey::Unidentified),
+        _ => match format!("{key_code:?}").strip_prefix("Key") {
+            Some(letter) => Key::Character(letter.to_lowercase().into()),
+            None => Key::Unidentified(NativeKey::Unidentified),
+        },
     };
     app.world_mut().write_message(KeyboardInput {
         key_code,
@@ -452,14 +466,14 @@ fn arrows_move_a_slider_to_every_value_its_page_takes() {
 fn the_focused_control_is_scrolled_into_view() {
     let mut app = bare_menu();
     let mut keys = Vec::new();
-    let mut panel = menu_chassis(ViewerUiPanel::PauseSettings, 300.0);
+    let mut panel = menu_chassis(ViewerUiPanel::PauseWindow, 300.0);
     panel.0.display = Display::Flex;
     panel.0.height = Val::Px(200.0);
     app.world_mut()
         .commands()
         .spawn(panel)
         .with_children(|panel| {
-            spawn_menu_body(panel, PauseScreen::Settings, |body| {
+            spawn_menu_body(panel, MenuScrollBody::Page(PauseScreen::Settings), |body| {
                 for _ in 0..30 {
                     keys.push(body.spawn((key_node(), HudKey::raised())).id());
                 }
@@ -526,9 +540,9 @@ fn flying_and_whatever_reads_the_keyboard_itself_keep_their_keys() {
         action: Action::ToggleHud,
         slot: 0,
     };
-    app.world_mut().resource_mut::<BindingEditor>().begin(slot);
-    app.update();
     for key in all {
+        app.world_mut().resource_mut::<BindingEditor>().begin(slot);
+        app.update();
         tap(&mut app, key);
         assert_eq!(ringed(&mut app), Some(keys[0]), "{key:?} being bound");
     }
@@ -584,8 +598,11 @@ fn enter_opens_a_text_box_without_typing_and_tab_leaves_it() {
     }
 }
 
+/// Enter on a page's key opens the page and leaves the focus on the list, so
+/// the arrows go on to the next page. Right crosses to the page and Tab comes
+/// back around.
 #[test]
-fn a_page_opened_by_key_gives_the_focus_back_when_it_closes() {
+fn the_page_list_keeps_the_focus_while_it_opens_pages() {
     let mut app = layout_app(SIZE);
     with_keyboard(&mut app);
     app.init_resource::<crate::RenderResolutionSettings>()
@@ -601,53 +618,47 @@ fn a_page_opened_by_key_gives_the_focus_back_when_it_closes() {
         );
     app.update();
     app.update();
-    let settings = button(&mut app, ViewerUiButton::PauseSettings);
-    go_to(&mut app, KeyCode::ArrowDown, settings);
-    tap(&mut app, KeyCode::Enter);
-    assert_eq!(
-        app.world().resource::<PauseMenuState>().screen,
-        PauseScreen::Settings
-    );
-    let panel = |app: &mut App, wanted: ViewerUiPanel| {
-        let world = app.world_mut();
-        world
-            .query::<(Entity, &ViewerUiPanel)>()
-            .iter(world)
-            .find_map(|(entity, panel)| same(panel, &wanted).then_some(entity))
-            .unwrap()
-    };
-    let page = panel(&mut app, ViewerUiPanel::PauseSettings);
-    let first = ringed(&mut app).expect("the page has the focus");
-    assert!(inside(app.world(), first, page));
+    for page in [PauseScreen::Settings, PauseScreen::Animations] {
+        let key = page_key(&mut app, page);
+        go_to(&mut app, KeyCode::ArrowDown, key);
+        tap(&mut app, KeyCode::Enter);
+        assert!(app.world().resource::<PauseMenuState>().shows(page));
+        assert_eq!(ringed(&mut app), Some(key));
 
-    let footer = {
-        let world = app.world_mut();
-        world
-            .query::<(Entity, &ViewerUiButton)>()
-            .iter(world)
-            .find_map(|(entity, button)| {
-                (same(button, &ViewerUiButton::PauseBack) && inside(world, entity, page))
-                    .then_some(entity)
-            })
-            .unwrap()
-    };
-    // Back is a press like any other.
-    tap_with_shift(&mut app, KeyCode::Tab);
-    let back = ringed(&mut app).unwrap();
-    assert_eq!(back, footer);
-    tap(&mut app, KeyCode::Space);
-    assert_eq!(
-        app.world().resource::<PauseMenuState>().screen,
-        PauseScreen::Main
-    );
-    assert_eq!(ringed(&mut app), Some(settings));
-    tap(&mut app, KeyCode::Enter);
-    assert_eq!(ringed(&mut app), Some(first), "the page starts over");
+        tap(&mut app, KeyCode::ArrowRight);
+        let control = ringed(&mut app).expect("the page has the focus");
+        let node = {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find_map(|(entity, panel)| {
+                    same_panel(panel, &ViewerUiPanel::PausePage(page)).then_some(entity)
+                })
+                .unwrap()
+        };
+        assert!(inside(app.world(), control, node), "{page:?}");
+        // Not with Left, which moves the slider General starts with.
+        let general = page_key(&mut app, PauseScreen::Settings);
+        go_to(&mut app, KeyCode::Tab, general);
+    }
 
     app.world_mut().resource_mut::<PauseMenuState>().resume();
     app.update();
     app.update();
     assert_eq!(ringed(&mut app), None);
+}
+
+/// The key of `page` in the page list.
+fn page_key(app: &mut App, page: PauseScreen) -> Entity {
+    let world = app.world_mut();
+    world
+        .query_filtered::<(Entity, &ViewerUiButton), With<PageListKey>>()
+        .iter(world)
+        .find_map(|(entity, button)| {
+            matches!(button, ViewerUiButton::PausePage(to) if *to == page).then_some(entity)
+        })
+        .unwrap()
 }
 
 /// The texts in `control`, to name it in a failure.
@@ -674,16 +685,8 @@ fn tab_reaches_every_control_of_every_page_and_shows_it() {
         {
             let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
             menu.screen = match screen.panel {
-                ViewerUiPanel::PauseSettings => PauseScreen::Settings,
-                ViewerUiPanel::PauseAnimations => PauseScreen::Animations,
-                ViewerUiPanel::PauseWindows => PauseScreen::Windows,
-                ViewerUiPanel::PausePlugins => PauseScreen::Plugins,
-                ViewerUiPanel::PauseControls => PauseScreen::Controls,
-                ViewerUiPanel::PauseExperimental => PauseScreen::Experimental,
-                ViewerUiPanel::PauseScenery => PauseScreen::Scenery,
-                ViewerUiPanel::PauseComponents => PauseScreen::Components,
-                ViewerUiPanel::StartOverlay => PauseScreen::CatalogOptions,
-                _ => PauseScreen::Main,
+                ViewerUiPanel::PausePage(page) => page,
+                _ => PauseScreen::default(),
             };
             if same(&screen.panel, &ViewerUiPanel::Discover) {
                 menu.paused = false;
@@ -837,7 +840,10 @@ fn an_option_list_is_picked_from_with_the_arrows_and_typing() {
         .spawn(Node::default())
         .with_children(crate::choice_control::spawn_menu_combobox);
     app.world_mut().resource_mut::<PauseMenuState>().screen = PauseScreen::CatalogOptions;
-    show(&mut app, ViewerUiPanel::StartOverlay);
+    show(
+        &mut app,
+        ViewerUiPanel::PausePage(PauseScreen::CatalogOptions),
+    );
 
     let trigger = button(&mut app, ViewerUiButton::SourceTypeOpen);
     // The form shows its list key only once it knows what to offer.
@@ -949,6 +955,60 @@ fn discover_keeps_its_arrows_until_tab_and_gets_them_back() {
     app.update();
     tap(&mut app, KeyCode::ArrowDown);
     assert_eq!(app.world().resource::<Turned>().0, 3);
+}
+
+/// Discover opened with Enter from the page list has its own keys at once.
+#[test]
+fn discover_opened_from_the_page_list_has_its_arrows() {
+    use crate::discovery_panel::{Action as Discover, DiscoveryWorkspace, Panel};
+
+    #[derive(Resource, Default)]
+    struct Turned(usize);
+    let mut app = layout_app(SIZE);
+    with_keyboard(&mut app);
+    let mut panel = Panel {
+        pending: 1,
+        ..default()
+    };
+    panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+        generation: (1, 1),
+        plugin_id: "gallery".into(),
+        label: "Gallery".into(),
+    });
+    app.insert_resource(panel)
+        .init_resource::<Turned>()
+        .init_resource::<crate::DiscoverInWorld>()
+        .add_systems(
+            Update,
+            (
+                crate::discovery_panel::input,
+                update_pause_panels,
+                |input: ControlInput, mut turned: ResMut<Turned>| {
+                    if input.just_pressed(Action::DiscoverFocusRight) {
+                        turned.0 += 1;
+                    }
+                },
+            )
+                .chain(),
+        );
+    app.update();
+    app.update();
+    let world = app.world_mut();
+    let discover = world
+        .query_filtered::<(Entity, &ViewerUiButton), With<PageListKey>>()
+        .iter(world)
+        .find_map(|(entity, button)| {
+            matches!(button, ViewerUiButton::Discover(Discover::Open)).then_some(entity)
+        })
+        .unwrap();
+    go_to(&mut app, KeyCode::ArrowDown, discover);
+    tap(&mut app, KeyCode::Enter);
+    assert!(app.world().resource::<PauseMenuState>().discovering());
+    let workspace = app.world().resource::<Panel>().workspace;
+    assert_eq!(workspace, DiscoveryWorkspace::Review);
+
+    tap(&mut app, KeyCode::ArrowRight);
+    assert_eq!(app.world().resource::<Turned>().0, 1);
 }
 
 /// A page whose first control is a box for `target`, holding "ab", with the
@@ -1376,4 +1436,364 @@ fn a_control_off_for_a_moment_keeps_the_focus_and_takes_no_press() {
         .remove::<crate::focus::BrieflyOff>();
     tap(&mut app, KeyCode::Enter);
     assert_eq!(app.world().resource::<Presses>().0, [keys[0]]);
+}
+
+/// The actions pressed in the last frame.
+#[derive(Resource, Default)]
+struct Read(Vec<Action>);
+
+fn read_actions(input: ControlInput, mut read: ResMut<Read>) {
+    let all = Action::ALL.iter().copied();
+    read.0 = all.filter(|&action| input.just_pressed(action)).collect();
+}
+
+/// The actions `key` is read as while `held` are down.
+fn actions_of(app: &mut App, held: &[KeyCode], key: KeyCode) -> Vec<Action> {
+    for &modifier in held {
+        send(app, modifier, ButtonState::Pressed, false);
+    }
+    send(app, key, ButtonState::Pressed, false);
+    app.update();
+    let read = std::mem::take(&mut app.world_mut().resource_mut::<Read>().0);
+    for &key in held.iter().chain([&key]) {
+        send(app, key, ButtonState::Released, false);
+    }
+    app.update();
+    read
+}
+
+/// The scene, with nothing open in it.
+fn scene() -> App {
+    let mut app = bare_menu();
+    app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+    app.init_resource::<Read>()
+        .add_systems(Update, read_actions.before(handle_text_entry_keyboard));
+    app.update();
+    app
+}
+
+/// A panel's key still closes the box it opened, and the controls sheet opens
+/// from one, unless the press belongs to the text: AltGr is Ctrl+Alt on some
+/// keyboards.
+#[test]
+fn a_panel_key_answers_while_typing_only_if_it_types_nothing() {
+    use KeyCode::{AltLeft, AltRight, ControlLeft};
+    let none = Modifiers::NONE;
+    let alt = none.with(Modifier::Alt);
+    let ctrl = none.with(Modifier::Ctrl);
+    let ctrl_alt = ctrl.with(Modifier::Alt);
+    let cases: [(Action, Modifiers, KeyCode, &[KeyCode], bool); 17] = [
+        (
+            Action::ToggleSearch,
+            ctrl,
+            KeyCode::KeyF,
+            &[ControlLeft, AltRight],
+            false,
+        ),
+        (
+            Action::ToggleSearch,
+            ctrl,
+            KeyCode::KeyF,
+            &[ControlLeft],
+            true,
+        ),
+        (
+            Action::ToggleDiscover,
+            ctrl,
+            KeyCode::KeyI,
+            &[ControlLeft],
+            true,
+        ),
+        (
+            Action::ToggleSources,
+            ctrl,
+            KeyCode::KeyO,
+            &[ControlLeft],
+            true,
+        ),
+        (
+            Action::ToggleBillboards,
+            ctrl,
+            KeyCode::KeyB,
+            &[ControlLeft],
+            true,
+        ),
+        (
+            Action::ToggleFolders,
+            ctrl,
+            KeyCode::KeyG,
+            &[ControlLeft],
+            true,
+        ),
+        (Action::ShowControls, none, KeyCode::F1, &[], true),
+        (Action::ShowControls, none, KeyCode::KeyJ, &[], false),
+        (Action::ToggleSearch, none, KeyCode::F8, &[], true),
+        (Action::ToggleSearch, none, KeyCode::PageUp, &[], true),
+        (Action::ToggleSearch, none, KeyCode::KeyJ, &[], false),
+        (Action::ToggleSearch, none, KeyCode::Home, &[], false),
+        (Action::ToggleSearch, none, KeyCode::Backspace, &[], false),
+        (Action::ToggleSearch, alt, KeyCode::KeyJ, &[AltLeft], true),
+        (Action::ToggleSearch, alt, KeyCode::KeyJ, &[AltRight], false),
+        (
+            Action::ToggleSearch,
+            ctrl_alt,
+            KeyCode::KeyJ,
+            &[ControlLeft, AltRight],
+            false,
+        ),
+        (
+            Action::ToggleSearch,
+            ctrl_alt,
+            KeyCode::F8,
+            &[ControlLeft, AltRight],
+            true,
+        ),
+    ];
+    let target = TextEntryTarget::Search;
+    let mut app = scene();
+    for (action, modifiers, key, held, expected) in cases {
+        let chord = Chord {
+            modifiers,
+            ..Chord::plain(Input::Key(key))
+        };
+        let mut bindings = ControlBindings::default();
+        bindings.set_slot(action, 0, Some(chord)).unwrap();
+        app.insert_resource(bindings);
+        for is_typing in [true, false] {
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            if is_typing {
+                entry.begin(target, "ab");
+            } else {
+                entry.cancel();
+            }
+            let case = format!("{action:?} {} {held:?}, typing: {is_typing}", chord.name());
+            let read = actions_of(&mut app, held, key);
+            assert_eq!(read.contains(&action), expected || !is_typing, "{case}");
+            if is_typing && expected {
+                let entry = app.world().resource::<TextEntry>();
+                assert_eq!(entry.text(target), Some("ab"), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_panel_key_leaves_the_bare_key_and_a_window_alone() {
+    let mut app = scene();
+    let ctrl = [KeyCode::ControlLeft];
+    for (key, action) in [
+        (KeyCode::KeyF, Action::ToggleSearch),
+        (KeyCode::KeyI, Action::ToggleDiscover),
+        (KeyCode::KeyO, Action::ToggleSources),
+        (KeyCode::KeyB, Action::ToggleBillboards),
+        (KeyCode::KeyG, Action::ToggleFolders),
+    ] {
+        for _ in 0..2 {
+            let read = actions_of(&mut app, &ctrl, key);
+            assert!(read.contains(&action));
+            assert!(!read.contains(&Action::FitAll), "not a double-tapped F");
+        }
+        assert!(!actions_of(&mut app, &[], key).contains(&action), "{key:?}");
+        app.world_mut().resource_mut::<WindowKeyboardFocus>().holder = Some("a window".into());
+        assert_eq!(actions_of(&mut app, &ctrl, key), [], "{key:?}");
+        app.world_mut().resource_mut::<WindowKeyboardFocus>().holder = None;
+    }
+}
+
+#[test]
+fn a_held_arrow_stops_where_a_dialog_opens() {
+    let mut app = bare_menu();
+    let (_, list) = column(&mut app, FocusRegion::list(), 0.0, 1);
+    let (_, page) = column(&mut app, FocusRegion::page(), 200.0, 3);
+    let (dialog, answers) = column(&mut app, FocusRegion::dialog(), 400.0, 2);
+    app.world_mut().entity_mut(answers[1]).insert(SafeAnswer);
+    let show = |app: &mut App, open: bool| {
+        app.world_mut().get_mut::<Node>(dialog).unwrap().display = crate::display_if(open);
+        app.update();
+        app.update();
+    };
+    let repeat = |app: &mut App, key: KeyCode| {
+        for _ in 0..3 {
+            send(app, key, ButtonState::Pressed, true);
+            app.update();
+        }
+    };
+    show(&mut app, false);
+    send(&mut app, KeyCode::Tab, ButtonState::Pressed, false);
+    app.update();
+    assert_eq!(ringed(&mut app), Some(list[0]));
+    repeat(&mut app, KeyCode::Tab);
+    send(&mut app, KeyCode::Tab, ButtonState::Released, false);
+    assert_eq!(ringed(&mut app), Some(page[2]), "held, it crosses regions");
+
+    send(&mut app, KeyCode::ArrowUp, ButtonState::Pressed, false);
+    app.update();
+    assert_eq!(ringed(&mut app), Some(page[1]));
+    show(&mut app, true);
+    repeat(&mut app, KeyCode::ArrowUp);
+    assert_eq!(ringed(&mut app), Some(answers[1]), "the safe answer");
+    show(&mut app, false);
+    repeat(&mut app, KeyCode::ArrowUp);
+    assert_eq!(ringed(&mut app), Some(page[1]), "nor does it go on after");
+    send(&mut app, KeyCode::ArrowUp, ButtonState::Released, false);
+    tap(&mut app, KeyCode::ArrowUp);
+    assert_eq!(ringed(&mut app), Some(page[0]));
+}
+
+/// Whether the camera would fly on, and faster.
+#[derive(Resource, Default, Debug, PartialEq)]
+struct Flies {
+    forward: bool,
+    faster: bool,
+}
+
+fn note_flight(input: ControlInput, mut flies: ResMut<Flies>) {
+    *flies = Flies {
+        forward: input.pressed(Action::MoveForward),
+        faster: input.pressed(Action::MoveFaster),
+    };
+}
+
+#[test]
+fn a_key_held_when_a_menu_a_plugin_or_a_window_lets_go_flies_nowhere() {
+    let hold = |app: &mut App, holder: usize, on: bool| {
+        let world = app.world_mut();
+        let name = on.then(|| "holder".to_owned());
+        match holder {
+            0 => world.resource_mut::<PauseMenuState>().paused = on,
+            1 => world.resource_mut::<PluginKeyboardFocus>().holder = name,
+            _ => world.resource_mut::<WindowKeyboardFocus>().holder = name,
+        }
+    };
+    let mut app = scene();
+    app.init_resource::<Flies>()
+        .add_systems(Update, note_flight.after(update_typing_focus));
+    let by_ctrl = Chord::plain(Input::Modifier(Modifier::Ctrl));
+    app.world_mut()
+        .resource_mut::<ControlBindings>()
+        .set_slot(Action::MoveForward, 1, Some(by_ctrl))
+        .unwrap();
+    let flies = |app: &mut App| {
+        app.update();
+        app.update();
+        std::mem::take(&mut *app.world_mut().resource_mut::<Flies>())
+    };
+    for holder in 0..3 {
+        for key in [KeyCode::KeyW, KeyCode::ControlLeft] {
+            let case = format!("{key:?} into {holder}");
+            hold(&mut app, holder, true);
+            app.update();
+            for key in [key, KeyCode::ShiftLeft] {
+                send(&mut app, key, ButtonState::Pressed, false);
+            }
+            assert_eq!(flies(&mut app), Flies::default(), "{case}");
+            hold(&mut app, holder, false);
+            let faster = Flies {
+                faster: true,
+                ..default()
+            };
+            assert_eq!(flies(&mut app), faster, "{case}: Shift is for later keys");
+            send(&mut app, KeyCode::ShiftLeft, ButtonState::Released, false);
+            send(&mut app, key, ButtonState::Released, false);
+            app.update();
+
+            send(&mut app, key, ButtonState::Pressed, false);
+            assert!(flies(&mut app).forward, "{case}: pressed anew");
+            hold(&mut app, holder, true);
+            assert!(!flies(&mut app).forward, "{case}: interrupted");
+            hold(&mut app, holder, false);
+            assert!(flies(&mut app).forward, "{case}: still the scene's");
+            send(&mut app, key, ButtonState::Released, false);
+            app.update();
+        }
+    }
+    // The first the viewer sees of a key held as its window gets the keyboard.
+    send(&mut app, KeyCode::KeyW, ButtonState::Pressed, true);
+    assert!(!flies(&mut app).forward);
+}
+
+#[test]
+fn an_escape_right_after_one_that_ends_a_recording_pauses() {
+    let mut app = bare_menu();
+    with_shortcuts(&mut app);
+    let slot = crate::BindingSlot {
+        action: Action::ToggleHud,
+        slot: 0,
+    };
+    app.world_mut().resource_mut::<BindingEditor>().begin(slot);
+    app.update();
+    app.update();
+    let pauses = |app: &App| app.world().resource::<Shortcuts>().pause;
+    send(&mut app, KeyCode::Escape, ButtonState::Pressed, false);
+    app.update();
+    let editor = app.world().resource::<BindingEditor>();
+    assert!(editor.capturing().is_none());
+    assert_eq!(pauses(&app), 0, "the first only ends the recording");
+    send(&mut app, KeyCode::Escape, ButtonState::Released, false);
+    send(&mut app, KeyCode::Escape, ButtonState::Pressed, false);
+    app.update();
+    assert_eq!(pauses(&app), 1);
+}
+
+#[test]
+fn a_letter_is_read_with_what_was_held_when_it_was_pressed() {
+    let target = TextEntryTarget::SourceField;
+    let (mut app, _) = page_with_box(target);
+    tap(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::KeyX, ButtonState::Released, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Pressed, false);
+    app.update();
+    let text = |app: &App| {
+        let entry = app.world().resource::<TextEntry>();
+        entry.text(target).map(str::to_owned)
+    };
+    assert_eq!(text(&app).as_deref(), Some("abx"));
+    // Ctrl is still down, and lets go in the frame of the next letter.
+    send(&mut app, KeyCode::KeyX, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::KeyX, ButtonState::Released, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Released, false);
+    app.update();
+    assert_eq!(text(&app).as_deref(), Some("abx"), "Ctrl+X");
+
+    let mut app = scene();
+    send(&mut app, KeyCode::KeyZ, ButtonState::Pressed, false);
+    send(&mut app, KeyCode::ControlLeft, ButtonState::Pressed, false);
+    for _ in 0..2 {
+        app.update();
+        assert!(!app.world().resource::<Read>().0.contains(&Action::Undo));
+    }
+}
+
+#[test]
+fn a_dialog_the_pointer_opened_shows_what_enter_presses() {
+    for keeps_arrows in [false, true] {
+        let mut app = bare_menu();
+        let (_, page) = column(&mut app, FocusRegion::page(), 0.0, 1);
+        let region = if keeps_arrows {
+            FocusRegion::dialog().keeping_arrows()
+        } else {
+            FocusRegion::dialog()
+        };
+        let (dialog, answers) = column(&mut app, region, 200.0, 2);
+        app.world_mut().entity_mut(answers[1]).insert(SafeAnswer);
+        app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::None;
+        app.update();
+        app.update();
+        click(&mut app, page[0]);
+        assert_eq!(ringed(&mut app), None);
+        app.world_mut().get_mut::<Node>(dialog).unwrap().display = Display::Flex;
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<Presses>().0.clear();
+        let shown = ringed(&mut app);
+        tap(&mut app, KeyCode::Enter);
+        // One with uses of its own for Enter presses nothing, and shows none.
+        let expected = (!keeps_arrows).then_some(answers[1]);
+        assert_eq!(shown, expected);
+        assert_eq!(
+            app.world().resource::<Presses>().0.first().copied(),
+            expected
+        );
+    }
 }

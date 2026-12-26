@@ -38,7 +38,7 @@ use crate::menu_style::{
 };
 use crate::set;
 use crate::tile_grid::{pool_item_for_slot, TileGrid, TileVirtualWindow};
-use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
+use crate::{display_if, PauseMenuState, ViewerUiButton};
 
 const TILE_GAP_PX: f32 = 8.0;
 const GRID_PAD_PX: f32 = 10.0;
@@ -416,7 +416,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             ReviewGridViewport,
         ))
         .with_children(|wrap| {
-            spawn_menu_body(wrap, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(wrap, MenuScrollBody::Discover, |scroll| {
                 scroll.spawn((
                     Node {
                         width: Val::Percent(100.0),

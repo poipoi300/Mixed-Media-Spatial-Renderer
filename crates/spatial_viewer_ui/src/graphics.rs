@@ -30,7 +30,7 @@ impl GraphicsSettings {
         self
     }
 
-    /// The choice shown in Settings, even when this device can only use raster.
+    /// The choice shown on the General page, even when this device can only use raster.
     pub fn solari_requested(&self) -> bool {
         self.solari || self.launch_solari
     }

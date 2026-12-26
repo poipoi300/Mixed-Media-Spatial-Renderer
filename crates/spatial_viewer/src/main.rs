@@ -34,21 +34,21 @@ use spatial_viewer_ui::{
     handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
     handle_search_buttons, handle_session_hud_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, local_folder_entry,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
-    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
-    update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
-    update_controls_sheet_colors, update_debug_button_colors, update_debug_text,
-    update_edit_button_colors, update_experimental_button_colors, update_experimental_text,
-    update_folder_button_colors, update_folder_panels, update_folder_text, update_font_settings_ui,
-    update_hud_panels, update_navigation_button_colors, update_navigation_panels,
-    update_navigation_text, update_pause_button_colors, update_pause_panels,
-    update_perf_graph_bars, update_performance_button_colors, update_performance_panels,
-    update_performance_text, update_rename_prompt, update_resolution_button_colors,
-    update_resolution_text, update_score_hud, update_search_button_colors, update_search_panels,
-    update_search_text, update_selection_box, update_session_hud, update_start_button_colors,
+    navigation_status, read_controls, rebuild_control_widgets, spawn_look_crosshair,
+    spawn_selection_box, spawn_viewer_ui, toggle_hud, update_animation_button_colors,
+    update_animation_panels, update_animation_text, update_audio_text,
+    update_billboard_button_colors, update_billboard_panels, update_billboard_text,
+    update_control_button_colors, update_control_panels, update_control_text,
+    update_controls_sheet, update_controls_sheet_colors, update_debug_button_colors,
+    update_debug_text, update_edit_button_colors, update_experimental_button_colors,
+    update_experimental_text, update_folder_button_colors, update_folder_panels,
+    update_folder_text, update_font_settings_ui, update_hud_panels,
+    update_navigation_button_colors, update_navigation_panels, update_navigation_text,
+    update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
+    update_performance_button_colors, update_performance_panels, update_performance_text,
+    update_rename_prompt, update_resolution_button_colors, update_resolution_text,
+    update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
+    update_selection_box, update_session_hud, update_settings_sliders, update_start_button_colors,
     update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
     update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
     update_window_picker_text, Action, ActivePluginTextInput, Animation, AnimationSettings,
@@ -1103,12 +1103,7 @@ fn build_app(
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
-        .add_systems(
-            PreUpdate,
-            update_control_input_state
-                .after(bevy::input::InputSystems)
-                .after(update_ui_input_capture),
-        )
+        .add_systems(PreUpdate, read_controls())
         .add_plugins(menu_keys)
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
@@ -1155,21 +1150,18 @@ fn build_app(
                     handle_performance_buttons,
                     (
                         handle_pause_menu_buttons,
+                        // The page asks for its list on the frame it opens.
                         handle_window_picker_buttons,
                         handle_session_hud_buttons,
-                    ),
+                    )
+                        .chain(),
                     (
                         handle_resolution_buttons,
                         spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
                     ),
-                    (
-                        handle_animation_buttons,
-                        handle_experimental_buttons,
-                        scroll_experimental_screen,
-                    )
-                        .chain(),
+                    (handle_animation_buttons, handle_experimental_buttons).chain(),
                     // Typing reaches the URL draft before the buttons read it.
                     (
                         apply_source_typing,
@@ -1183,7 +1175,6 @@ fn build_app(
                         // After the sheet's buttons, so the click that begins
                         // a capture is not taken for the binding.
                         capture_binding,
-                        scroll_controls_sheet,
                     )
                         .chain(),
                     // Last, so keys stand down the frame typing starts.
@@ -1426,7 +1417,7 @@ fn build_app(
                 update_folder_panels,
                 update_search_panels,
                 update_performance_panels,
-                update_pause_panels,
+                (update_pause_panels, update_settings_sliders).chain(),
                 update_animation_panels,
                 update_start_panels,
                 update_window_picker_panels,
@@ -2811,7 +2802,7 @@ fn menu_keys(app: &mut App) {
         PreUpdate,
         toggle_pause_menu
             .after(spatial_viewer_ui::UiInputCaptureSystems)
-            .after(update_control_input_state)
+            .after(spatial_viewer_ui::update_control_input_state)
             .before(scene_pointer::ScenePointerSystems::Aim),
     );
 }
@@ -2819,7 +2810,7 @@ fn menu_keys(app: &mut App) {
 /// The pause key steps back one thing at a time: an open right-click menu
 /// closes itself, then whatever is being typed stops, then plugin surface focus
 /// clears, then the selection clears, then a question on the Plugins page is
-/// cancelled, and only then does the pause menu open (or step back a level).
+/// cancelled, and only then does the pause menu open or close.
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2883,13 +2874,7 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
-        if pause_menu.paused {
-            pause_menu.resume();
-        } else if pause_menu.discovering() {
-            pause_menu.close_discovery();
-        } else {
-            pause_menu.escape_pressed();
-        }
+        pause_menu.escape_pressed();
         stop_camera(&mut query);
         return;
     }
@@ -2899,6 +2884,10 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
+        // The box or list being typed into is behind the sheet from now on.
+        text_entry.commit_on_blur();
+        controls.blur_text();
+        menu_combobox.close();
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
@@ -2943,8 +2932,7 @@ fn toggle_pause_menu(
         }
         return;
     }
-    if pause_menu.paused
-        && pause_menu.screen == PauseScreen::Plugins
+    if pause_menu.shows(PauseScreen::Plugins)
         && plugins_panel.is_some_and(|mut panel| panel.cancel_question())
     {
         return;
@@ -2965,6 +2953,12 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
+/// Trilinear filtering blends in the next smaller mip, which leaves a picture
+/// about a fifth softer than a clean downscale to its size on screen. Half a
+/// mip more detail undoes that and flickers no more in motion; a whole mip
+/// shimmers.
+const NATIVE_MIP_BIAS: f32 = -0.5;
+
 /// Spatial scaling already changes the texture derivatives. Only a temporal
 /// reconstruction can resolve detail above the rendered pixel grid.
 fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::DlssState) -> f32 {
@@ -2976,9 +2970,9 @@ fn billboard_mip_bias(config: &splat::dlss::DlssConfig, state: &splat::dlss::Dls
     };
     // A moving 2:1 upscale resolves more fine strokes with one further
     // mip of detail. Native frames shimmer with that extra bias. Taper it
-    // out at smaller upscales and leave DLAA and layer-only DLSS alone.
+    // out at smaller upscales, down to what a native frame gets.
     let bias = ratio.min(1.0).log2();
-    bias + bias.max(-1.0)
+    (bias + bias.max(-1.0)).min(NATIVE_MIP_BIAS)
 }
 
 fn sync_billboard_mip_bias(
@@ -4437,6 +4431,36 @@ mod tests {
     }
 
     #[test]
+    fn the_controls_key_leaves_the_box_behind_the_sheet() {
+        use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let Some(Input::Key(key)) = bindings
+            .chords(Action::ShowControls)
+            .next()
+            .map(|chord| chord.input)
+        else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let world = app.world_mut();
+        let mut entry = world.resource_mut::<TextEntry>();
+        entry.begin(TextEntryTarget::TargetPole(2), "calm sea");
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world.resource::<PauseMenuState>().screen,
+            PauseScreen::Controls
+        );
+        let mut entry = world.resource_mut::<TextEntry>();
+        assert!(!entry.is_active());
+        let kept = vec![(2, "calm sea".to_owned())];
+        assert_eq!(entry.drain_submitted_poles(), kept);
+    }
+
+    #[test]
     fn pause_menu_button_and_escape_close_in_world_discover_without_pausing() {
         use spatial_viewer_ui::{ControlBindings, Input, ViewerUiButton};
 
@@ -4491,7 +4515,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_a_plugin_question_before_it_leaves_the_page() {
+    fn escape_cancels_a_plugin_question_before_it_closes_the_menu() {
         use spatial_api::PluginsListResponse;
         use spatial_viewer_ui::{ControlBindings, Input};
 
@@ -4522,7 +4546,7 @@ mod tests {
         else {
             panic!("the default pause binding is a keyboard key");
         };
-        for expected in [PauseScreen::Plugins, PauseScreen::Main] {
+        for paused in [true, false] {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
             keys.press(escape);
@@ -4532,7 +4556,39 @@ mod tests {
                 .resource::<PluginsPanel>()
                 .pending_rollback()
                 .is_none());
-            assert_eq!(world.resource::<PauseMenuState>().screen, expected);
+            assert_eq!(world.resource::<PauseMenuState>().paused, paused);
+        }
+    }
+
+    #[test]
+    fn the_controls_key_opens_and_closes_the_controls_page() {
+        use spatial_viewer_ui::{ControlBindings, Input};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<PauseMenuState>()
+            .add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let chord = bindings.chords(Action::ShowControls).next().unwrap();
+        let Input::Key(controls_key) = chord.input else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(controls_key);
+            app.update();
+        };
+        for from in [None, Some(PauseScreen::Plugins)] {
+            if let Some(page) = from {
+                app.world_mut()
+                    .resource_mut::<PauseMenuState>()
+                    .open_page(page);
+            }
+            press(&mut app);
+            let menu = app.world().resource::<PauseMenuState>();
+            assert!(menu.shows(PauseScreen::Controls), "from {from:?}");
+            press(&mut app);
+            assert!(!app.world().resource::<PauseMenuState>().paused);
         }
     }
 
@@ -4602,7 +4658,7 @@ mod tests {
         fn open_settings(app: &mut App) -> impl Fn(f32) -> Vec2 {
             escape(app);
             let key = button_rect(app, |button| {
-                matches!(button, ViewerUiButton::PauseSettings)
+                matches!(button, ViewerUiButton::PausePage(PauseScreen::Settings))
             });
             point_at(app, key.center());
             click(app, ButtonState::Pressed);
@@ -4620,8 +4676,8 @@ mod tests {
             format!("{:.0}%", volume * 100.0)
         }
 
-        // One press of Escape leaves the Settings page, two close the menu.
-        for escapes in [1, 2] {
+        // Escape closes the menu; a key such as F1 changes the page.
+        for closes in [true, false] {
             let mut app = crate::test_fixtures::bare_app();
             app.add_plugins((
                 MinimalPlugins,
@@ -4675,6 +4731,7 @@ mod tests {
                     handle_pause_menu_buttons,
                     handle_audio_buttons,
                     update_pause_panels,
+                    update_settings_sliders,
                     update_start_panels,
                 )
                     .chain(),
@@ -4703,21 +4760,25 @@ mod tests {
             click(&mut app, ButtonState::Pressed);
             assert_eq!(volume(&app), "75%");
 
-            for _ in 0..escapes {
+            if closes {
                 escape(&mut app);
+            } else {
+                let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+                menu.toggle_controls();
+                app.update();
             }
             let menu = app.world().resource::<PauseMenuState>();
-            assert_eq!(menu.paused, escapes == 1);
-            assert!(menu.screen != PauseScreen::Settings);
+            assert_eq!(menu.paused, !closes);
+            assert!(!menu.shows(PauseScreen::Settings));
             for fraction in [0.5, 0.1, -0.5] {
                 point_at(&mut app, on_slider(fraction));
-                assert_eq!(volume(&app), "75%", "moved with the menu closed");
+                assert_eq!(volume(&app), "75%", "moved with the page closed");
             }
             click(&mut app, ButtonState::Released);
             app.update();
-            assert_eq!(volume(&app), "75%", "released with the menu closed");
+            assert_eq!(volume(&app), "75%", "released with the page closed");
 
-            if escapes == 1 {
+            if !closes {
                 escape(&mut app);
             }
             let on_slider = open_settings(&mut app);
@@ -4751,13 +4812,16 @@ mod tests {
                 upscaled: size,
                 feature: spatial_viewer_ui::DlssFeature::SuperResolution,
             });
-            assert_eq!(billboard_mip_bias(&config, &DlssState::OFF), 0.0);
+            assert_eq!(
+                billboard_mip_bias(&config, &DlssState::OFF),
+                NATIVE_MIP_BIAS
+            );
             assert_eq!(billboard_mip_bias(&config, &active), -2.0);
             config.view_upscaling = false;
-            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
             config.view_upscaling = true;
             config.output_size = size * 2;
-            assert_eq!(billboard_mip_bias(&config, &active), 0.0);
+            assert_eq!(billboard_mip_bias(&config, &active), NATIVE_MIP_BIAS);
         }
     }
 

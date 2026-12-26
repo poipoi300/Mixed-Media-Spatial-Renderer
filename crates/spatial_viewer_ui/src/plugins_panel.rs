@@ -27,11 +27,11 @@ use crate::focus::{FocusRegion, SafeAnswer};
 use crate::hud_style::HudKey;
 use crate::hud_style::{Chassis, TextRole};
 use crate::kit::spawn_step_keys;
-use crate::menu_style::menu_chassis;
 use crate::menu_style::{
-    chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head, spawn_menu_text,
-    spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+    chevron, key_node, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_text,
+    spawn_small_key_content, KeyRow, MenuInk, MenuScrollBody, MenuText, SMALL_KEY_HEIGHT,
 };
+use crate::pause_window::spawn_page;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{
     set_field_hints, spawn_text_field, FieldWidth, TextField, TextFieldBinding, TextFieldViewport,
@@ -1970,58 +1970,52 @@ fn detail_line(plugin: &PluginSummary) -> String {
     truncated(&line, 110)
 }
 
-pub(crate) fn spawn_plugins_screen(overlay: &mut ChildSpawnerCommands) {
-    overlay
-        .spawn(menu_chassis(ViewerUiPanel::PausePlugins, 720.0))
-        .with_children(|screen| {
-            spawn_menu_head(screen, "Plugins", &[]);
-            spawn_menu_body(screen, PauseScreen::Plugins, |body| {
-                spawn_menu_text(body, ViewerUiText::PluginsStatus, MenuInk::SECONDARY);
-                spawn_install_bar(body);
-                spawn_plan_panel(body);
-                spawn_install_progress(body);
-                body.spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(6.0),
-                    ..default()
-                })
-                .with_children(|rows| {
-                    for row_index in 0..PLUGIN_ROWS {
-                        spawn_plugin_row(rows, row_index);
-                    }
-                });
-                body.spawn((
-                    Node {
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(8.0),
-                        ..default()
-                    },
-                    ViewerUiPanel::PluginsPager,
-                ))
-                .with_children(|pager| {
-                    spawn_small_key_content(
-                        pager,
-                        ViewerUiButton::PluginsPage(Step::Lower),
-                        chevron(Step::Lower),
-                    );
-                    spawn_menu_text(pager, ViewerUiText::PluginsPageLabel, MenuInk::SECONDARY);
-                    spawn_small_key_content(
-                        pager,
-                        ViewerUiButton::PluginsPage(Step::Higher),
-                        chevron(Step::Higher),
-                    );
-                });
-                spawn_plugin_detail(body);
+pub(crate) fn spawn_plugins_page(pages: &mut ChildSpawnerCommands) {
+    spawn_page(pages, PauseScreen::Plugins, |screen| {
+        spawn_menu_body(screen, MenuScrollBody::Page(PauseScreen::Plugins), |body| {
+            spawn_menu_text(body, ViewerUiText::PluginsStatus, MenuInk::SECONDARY);
+            spawn_install_bar(body);
+            spawn_plan_panel(body);
+            spawn_install_progress(body);
+            body.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|rows| {
+                for row_index in 0..PLUGIN_ROWS {
+                    spawn_plugin_row(rows, row_index);
+                }
             });
-            spawn_key_row(
-                screen,
-                &[
-                    (ViewerUiButton::PauseBack, "Back"),
-                    (ViewerUiButton::PluginsRefresh, "Refresh"),
-                ],
-                KeyRow::Raised,
-            );
+            body.spawn((
+                Node {
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                },
+                ViewerUiPanel::PluginsPager,
+            ))
+            .with_children(|pager| {
+                spawn_small_key_content(
+                    pager,
+                    ViewerUiButton::PluginsPage(Step::Lower),
+                    chevron(Step::Lower),
+                );
+                spawn_menu_text(pager, ViewerUiText::PluginsPageLabel, MenuInk::SECONDARY);
+                spawn_small_key_content(
+                    pager,
+                    ViewerUiButton::PluginsPage(Step::Higher),
+                    chevron(Step::Higher),
+                );
+            });
+            spawn_plugin_detail(body);
         });
+        spawn_key_row(
+            screen,
+            &[(ViewerUiButton::PluginsRefresh, "Refresh")],
+            KeyRow::Raised,
+        );
+    });
 }
 
 /// One plugin: name, status, badges, its keys, and the confirmation that
@@ -2484,11 +2478,14 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                 },
                 ViewerUiText::PluginFieldLabel(field_index),
             ));
+            // What the label leaves, however wide the value in it is.
             row.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_width: Val::Px(180.0),
+                justify_content: JustifyContent::FlexEnd,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
-                min_width: Val::Px(0.0),
-                flex_shrink: 1.0,
                 ..default()
             })
             .with_children(|controls| {
@@ -2533,14 +2530,24 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
         });
 }
 
-/// Opening the screen asks for the list; each key queues what it asks.
+/// Opening the page asks for the list, and leaving it cancels an open
+/// question, as Escape does; each key queues what it asks.
 pub fn handle_plugins_buttons(
-    mut pause_menu: ResMut<PauseMenuState>,
+    pause_menu: Res<PauseMenuState>,
     mut panel: ResMut<PluginsPanel>,
     mut text_entry: ResMut<TextEntry>,
     mut combo: ResMut<MenuCombobox>,
+    mut was_open: Local<bool>,
     interaction_query: ButtonInteractionQuery,
 ) {
+    let open = pause_menu.shows(PauseScreen::Plugins);
+    let was_open = std::mem::replace(&mut *was_open, open);
+    if open && !was_open {
+        panel.request_list();
+    }
+    if was_open && !open {
+        panel.cancel_question();
+    }
     if let Some(typed) = text_entry.take_submitted(TextEntryTarget::PluginField) {
         if let Some(field_index) = panel.editing_field.take() {
             panel.set_text_field(field_index, typed);
@@ -2554,10 +2561,6 @@ pub fn handle_plugins_buttons(
             continue;
         }
         match *button {
-            ViewerUiButton::PausePlugins => {
-                pause_menu.open_plugins();
-                panel.request_list();
-            }
             ViewerUiButton::PluginsRefresh => panel.request_list(),
             ViewerUiButton::PluginsPage(step) => panel.step_page(step),
             ViewerUiButton::PluginEnable(index) => panel.begin_toggle(index, true),
@@ -2659,7 +2662,7 @@ pub fn tick_plugins_panel(
     pause_menu: Res<PauseMenuState>,
     mut panel: ResMut<PluginsPanel>,
 ) {
-    let open = pause_menu.paused && pause_menu.screen == PauseScreen::Plugins;
+    let open = pause_menu.shows(PauseScreen::Plugins);
     if open || panel.detail.is_some() {
         panel.tick(time.elapsed_secs_f64(), open);
     }
@@ -2677,7 +2680,7 @@ pub fn update_plugins_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Plugins);
+        .is_none_or(|menu| menu.shows(PauseScreen::Plugins));
     if !open {
         *was_open = false;
         return;
@@ -2999,35 +3002,18 @@ pub fn update_plugins_panels(
     pause_menu: Res<PauseMenuState>,
     panel: Res<PluginsPanel>,
     added: Query<(), Added<ViewerUiPanel>>,
-    mut initialized: Local<bool>,
     mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
-    let open = pause_menu.paused && pause_menu.screen == PauseScreen::Plugins;
+    let open = pause_menu.shows(PauseScreen::Plugins);
     if !open {
-        let needs_hide = !*initialized || *was_open || !added.is_empty();
-        *initialized = true;
         *was_open = false;
-        if !needs_hide {
-            return;
-        }
-        for (mut node, kind) in &mut panel_query {
-            if matches!(kind, ViewerUiPanel::PausePlugins) {
-                set_field(&mut node, |node| &mut node.display, Display::None);
-            }
-        }
         return;
     }
     let just_opened = !*was_open;
-    if *initialized
-        && !just_opened
-        && !pause_menu.is_changed()
-        && !panel.is_changed()
-        && added.is_empty()
-    {
+    if !just_opened && !pause_menu.is_changed() && !panel.is_changed() && added.is_empty() {
         return;
     }
-    *initialized = true;
     *was_open = true;
 
     let config = panel.open_config();
@@ -3035,9 +3021,6 @@ pub fn update_plugins_panels(
     let detail = panel.detail.as_ref().map(|(_, kind)| *kind);
     for (mut node, kind) in &mut panel_query {
         match *kind {
-            ViewerUiPanel::PausePlugins => {
-                set_field(&mut node, |node| &mut node.display, Display::Flex);
-            }
             ViewerUiPanel::PluginRow(index) => {
                 set_field(
                     &mut node,
@@ -3190,7 +3173,6 @@ pub fn update_plugins_button_colors(
                 && panel.plugin_at(plugin_index).is_some_and(applies)
         };
         match *button {
-            ViewerUiButton::PausePlugins => set_button_color(color, false, interaction),
             ViewerUiButton::PluginsRefresh => {
                 if panel.connected && panel.support == Support::Supported {
                     set_button_color(color, false, interaction);
@@ -3400,7 +3382,8 @@ impl Plugin for PluginsPanelPlugin {
             .add_systems(
                 Update,
                 (
-                    handle_plugins_buttons,
+                    // The page asks for its list on the frame it opens.
+                    handle_plugins_buttons.after(crate::handle_pause_menu_buttons),
                     tick_plugins_panel,
                     (
                         update_plugins_text,
@@ -4760,5 +4743,33 @@ mod tests {
         let disabled_summary = panel.viewer_modules_summary_text(&panel.plugins()[0]);
         assert!(disabled_summary.contains("Disabled"), "{disabled_summary}");
         assert!(!disabled_summary.contains("Fault:"), "{disabled_summary}");
+    }
+
+    /// A question left open is asked again, not found still open, whether the
+    /// menu closes or shows another page.
+    #[test]
+    fn leaving_the_page_cancels_its_question() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<TextEntry>()
+            .add_plugins(PluginsPanelPlugin);
+        let leave: [fn(&mut PauseMenuState); 2] = [PauseMenuState::resume, |menu| {
+            menu.open_page(PauseScreen::Settings);
+        }];
+        for leave in leave {
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_page(PauseScreen::Plugins);
+            let mut panel = ready(vec![]);
+            panel.show_plan(plan(vec![node("github.com/o/app", "1.0.0")]));
+            app.insert_resource(panel);
+            app.update();
+            assert!(app.world().resource::<PluginsPanel>().plan().is_some());
+
+            leave(&mut app.world_mut().resource_mut::<PauseMenuState>());
+            app.update();
+            assert!(app.world().resource::<PluginsPanel>().plan().is_none());
+        }
     }
 }

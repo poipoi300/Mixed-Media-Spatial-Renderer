@@ -27,13 +27,13 @@ use crate::hud_style::{
 use crate::kit::{empty_note, section_label, switch, SwitchSize};
 use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
-    ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
+    ActiveMenuSlider, FocusRing, MenuInk, MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::set;
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field_with, TextField, TextFieldBinding};
-use crate::{display_if, PauseMenuState, PauseScreen, UiPointerInput};
+use crate::{display_if, PauseMenuState, UiPointerInput};
 
 /// Pooled capacity for the read-only Latest staged strip (§7.3).
 pub const LATEST_STAGED_CAP: usize = 24;
@@ -272,7 +272,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             PoolsLeftCol,
         ))
         .with_children(|left| {
-            spawn_menu_body(left, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(left, MenuScrollBody::Discover, |scroll| {
                 spawn_pools_tray(scroll);
             });
         });
@@ -292,7 +292,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             PoolsRightCol,
         ))
         .with_children(|right| {
-            spawn_menu_body(right, PauseScreen::Discover, |scroll| {
+            spawn_menu_body(right, MenuScrollBody::Discover, |scroll| {
                 spawn_search_tray(scroll);
                 spawn_run_tray(scroll);
             });
