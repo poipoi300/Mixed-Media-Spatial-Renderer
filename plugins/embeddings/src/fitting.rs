@@ -323,7 +323,16 @@ impl Fitter<'_> {
 
     /// Returns the fitted layout of this catalog, starting and briefly awaiting
     /// a fit when one is due.
-    pub fn manifold(&self, controls: &Controls, mut refit: bool) -> Result<Progress> {
+    pub fn manifold(&self, controls: &Controls, refit: bool) -> Result<Progress> {
+        self.manifold_with_wait(controls, refit, thread::sleep)
+    }
+
+    fn manifold_with_wait(
+        &self,
+        controls: &Controls,
+        mut refit: bool,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<Progress> {
         let Some(method) = controls.active_manifold_method() else {
             return Ok(Progress::default());
         };
@@ -459,7 +468,7 @@ impl Fitter<'_> {
                 return Ok(progress);
             }
             refit = false;
-            thread::sleep(FIT_POLL);
+            wait(FIT_POLL);
             self.scope.check()?;
         }
     }
@@ -753,7 +762,14 @@ mod tests {
             false,
             |_, _, reply| unanswered = Some(reply),
         );
-        let progress = fitter.manifold(&controls, false).unwrap();
+        let mut waits = 0usize;
+        let progress = fitter
+            .manifold_with_wait(&controls, false, |step| {
+                waits += 1;
+                panic!("expired projection waited for a fit ({step:?})");
+            })
+            .unwrap();
+        assert_eq!(waits, 0);
         assert_eq!(progress.fitting.map(|fitting| fitting.id), Some(1));
     }
 }
