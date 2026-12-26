@@ -23,7 +23,6 @@ mod store;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -146,9 +145,38 @@ impl Config {
 #[derive(PartialEq, Eq)]
 struct Config;
 
+/// Wait budgets for daemon-backed layout and text work. Production callers use
+/// [`Default`]; integration tests override these through [`server_with_timings`]
+/// instead of waiting tens of seconds on wall-clock timeouts.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Timings {
+    pub fit_wait: Duration,
+    pub refit_wait: Duration,
+    pub projection_budget: Duration,
+    pub exemplar_timeout: Duration,
+    pub text_wait: Duration,
+    pub text_long_wait: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            fit_wait: Duration::from_secs(3),
+            refit_wait: Duration::from_millis(250),
+            projection_budget: Duration::from_secs(20),
+            exemplar_timeout: Duration::from_secs(10),
+            text_wait: Duration::from_secs(3),
+            text_long_wait: Duration::from_secs(20),
+        }
+    }
+}
+
 struct Runtime {
     axis_apply_mode: Mutex<TextCommitMode>,
     config: Config,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    timings: Timings,
     store: Mutex<store::Store>,
     layout: Mutex<layout::LayoutState>,
     #[cfg(unix)]
@@ -168,6 +196,7 @@ struct Runtime {
 impl Runtime {
     fn new(
         (config, mode): (Config, TextCommitMode),
+        timings: Timings,
         #[cfg(unix)] gpu: Arc<client::GpuGate>,
     ) -> Self {
         Self {
@@ -175,6 +204,7 @@ impl Runtime {
             #[cfg(unix)]
             daemon: Arc::new(client::Daemon::new(config.clone(), gpu)),
             config,
+            timings,
             store: Mutex::default(),
             layout: Mutex::default(),
             #[cfg(unix)]
@@ -246,6 +276,7 @@ impl PluginLifecycle for Embeddings {
                 }
                 let runtime = Arc::new(Runtime::new(
                     (config, mode),
+                    current.runtime.timings,
                     #[cfg(unix)]
                     Arc::clone(&current.runtime.daemon.gpu),
                 ));
@@ -327,8 +358,14 @@ impl PluginLifecycle for Embeddings {
 }
 
 pub fn server() -> PluginServer {
+    server_with_timings(Timings::default())
+}
+
+#[doc(hidden)]
+pub fn server_with_timings(timings: Timings) -> PluginServer {
     let runtime = Runtime::new(
         Config::read(&ControlValues::new()).expect("default config"),
+        timings,
         #[cfg(unix)]
         Arc::default(),
     );

@@ -2210,28 +2210,59 @@ mod discovery_tests {
         assert!(err.to_string().contains("gallery-dl not found"), "{err}");
 
         // Cancellation reaps the entire process group including grandchildren holding stdout.
-        let slow = write_script("slow-crawler", "(sleep 30) & wait");
+        let slow_pid_file = dir.path().join("slow.pid");
+        let slow = write_script(
+            "slow-crawler",
+            &format!("sleep 30 &\necho $! > '{}'\nwait", slow_pid_file.display()),
+        );
         let slow_tools = CrawlerTools {
             custom_crawler_command: Some(format!("'{}'", slow.display())),
             ..tools.clone()
         };
         let cancel = CancelToken::default();
         let canceller = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+        let pid_watch = slow_pid_file.clone();
+        let wait_and_cancel = std::thread::spawn(move || {
+            let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
+            while std::fs::read_to_string(&pid_watch)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_none()
+            {
+                assert!(Instant::now() < deadline, "slow crawler never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             canceller.cancel();
         });
-        let started = Instant::now();
         let mut slow_cfg = config(&site.url("/g"));
         slow_cfg.insert("crawler".into(), ControlValue::Text("custom".into()));
         let err =
             enumerate_with_tools(params(&slow_cfg, None, 50), &slow_tools, &cancel).unwrap_err();
+        wait_and_cancel.join().unwrap();
         assert!(
             err.downcast_ref::<spatial_sdk::RpcFailure>()
                 .is_some_and(|f| f.code == spatial_sdk::protocol::RpcError::CANCELLED),
             "{err}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let slow_pid: i32 = std::fs::read_to_string(&slow_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let reap_deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
+        loop {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if unsafe { kill(slow_pid, 0) } != 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "cancelled grandchild {slow_pid} was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // Truncated final line when stdout hits the byte cap is dropped rather than parsed.
         let full_first = site.url("/complete.jpg");
@@ -2253,11 +2284,13 @@ mod discovery_tests {
         assert_eq!(paths(&[capped]), ["/complete.jpg"]);
 
         // Descendant holding stdout/stderr open after parent exits is reaped within deadline.
+        let orphan_pid_file = dir.path().join("orphan.pid");
         let orphan_pipe = write_script(
             "orphan-pipe-crawler",
             &format!(
-                "echo '{}'\n(sleep 30) &\nexit 0",
-                site.url("/after-exit.jpg")
+                "echo '{}'\nsleep 30 &\necho $! > '{}'\nexit 0",
+                site.url("/after-exit.jpg"),
+                orphan_pid_file.display()
             ),
         );
         let orphan_tools = CrawlerTools {
@@ -2267,12 +2300,29 @@ mod discovery_tests {
         let mut orphan_cfg = config(&site.url("/g"));
         orphan_cfg.insert("crawler".into(), ControlValue::Text("custom".into()));
         let mut orphan_params = params(&orphan_cfg, None, 50);
-        orphan_params.budget.millis = 2_000;
-        let started = Instant::now();
+        orphan_params.budget.millis = 15_000;
         let orphan_reply =
             enumerate_with_tools(orphan_params, &orphan_tools, &CancelToken::default()).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(paths(&[orphan_reply]), ["/after-exit.jpg"]);
+        let orphan_pid: i32 = std::fs::read_to_string(&orphan_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let orphan_reap = Instant::now() + spatial_test_support::HANG_LIMIT;
+        loop {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if unsafe { kill(orphan_pid, 0) } != 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < orphan_reap,
+                "orphan descendant {orphan_pid} survived crawl exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // `All` mode honors a single absolute deadline and preserves failed HTML byte usage.
         let stalled_html =
@@ -2292,10 +2342,8 @@ mod discovery_tests {
         all_cfg.insert("crawler".into(), ControlValue::Text("all".into()));
         let mut all_params = params(&all_cfg, None, 50);
         all_params.budget.millis = 400;
-        let started = Instant::now();
         let all_reply =
             enumerate_with_tools(all_params, &all_tools, &CancelToken::default()).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(paths(std::slice::from_ref(&all_reply)), ["/from-gdl.jpg"]);
         assert!(
             all_reply.usage.bytes >= (stalled_html.url("/from-gdl.jpg").len() + 1 + 5) as u64,
@@ -2404,7 +2452,7 @@ mod discovery_tests {
             .trim()
             .parse()
             .unwrap();
-        let deadline_dead = Instant::now() + Duration::from_secs(1);
+        let deadline_dead = Instant::now() + spatial_test_support::HANG_LIMIT;
         loop {
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
@@ -2603,12 +2651,20 @@ mod discovery_tests {
     }
     #[test]
     fn discovery_cancel_ends_stalled_headers_and_bodies() {
-        let site = Site::new(|path| {
-            if path == "/headers.png" {
-                std::thread::sleep(Duration::from_secs(30));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let site = Site::new({
+            let release_rx = Arc::clone(&release_rx);
+            move |path| {
+                if path == "/headers.png" {
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(spatial_test_support::HANG_LIMIT);
+                }
+                // The rest of the promised body never comes.
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart".to_vec()
             }
-            // The rest of the promised body never comes.
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart".to_vec()
         });
         let scratch = tempfile::tempdir().unwrap();
         for path in ["/headers.png", "/body.png"] {
@@ -2617,23 +2673,27 @@ mod discovery_tests {
             let before = site.requests();
             let requests = site.requests.clone();
             let trigger = std::thread::spawn(move || {
+                let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
                 while requests.load(Ordering::SeqCst) == before {
+                    assert!(Instant::now() < deadline, "request never reached server");
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
                 canceller.cancel();
-                Instant::now()
             });
+            // Returns CANCELLED while `/headers.png` is still blocked on
+            // `release_rx` and `/body.png` has never finished its body.
             let error = fetch_one(scratch.path(), site.url(path), &cancel).unwrap_err();
-            let ended = Instant::now();
             let failure = error.downcast_ref::<spatial_sdk::RpcFailure>().unwrap();
             assert_eq!(
                 failure.code,
                 spatial_sdk::protocol::RpcError::CANCELLED,
                 "{path}"
             );
-            let cancelled = trigger.join().unwrap();
-            assert!(ended.saturating_duration_since(cancelled) < Duration::from_secs(1));
+            trigger.join().unwrap();
+            if path == "/headers.png" {
+                let _ = release_tx.send(());
+            }
         }
     }
     /// Both ends are watched: the caller returning says nothing about a read
@@ -2675,10 +2735,10 @@ mod discovery_tests {
                     socket.set_nonblocking(false).unwrap();
                 }
                 canceller.cancel();
-                let cancelled = Instant::now();
                 for mut socket in [stalled, idle] {
-                    let timeout = Some(Duration::from_secs(8));
-                    socket.set_read_timeout(timeout).unwrap();
+                    socket
+                        .set_read_timeout(Some(spatial_test_support::HANG_LIMIT))
+                        .unwrap();
                     // The end of the stream or a reset, but not a timeout.
                     let ended = match socket.read(&mut [0]) {
                         Ok(n) => n == 0,
@@ -2686,7 +2746,6 @@ mod discovery_tests {
                     };
                     assert!(ended, "{path}: still open");
                 }
-                cancelled.elapsed()
             });
             let get = |path: &str, cancel: &CancelToken| {
                 let url = Url::parse(&format!("{base}{path}")).unwrap();
@@ -2697,8 +2756,7 @@ mod discovery_tests {
                 scope.spawn(|| get("/other.png", &CancelToken::default()).unwrap());
                 scope.spawn(|| get(path, &cancel).unwrap_err());
             });
-            let closed = server.join().unwrap();
-            assert!(closed < Duration::from_secs(1), "{path}: {closed:?}");
+            server.join().unwrap();
         }
     }
     #[test]

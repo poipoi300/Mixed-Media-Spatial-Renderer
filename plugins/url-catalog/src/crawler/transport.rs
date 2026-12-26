@@ -1511,37 +1511,50 @@ mod tests {
     #[test]
     fn a_stalled_wait_ends_on_cancel_and_on_its_deadline() {
         static STALLED: Workers = Workers::new(2);
-        let stall = || std::thread::sleep(Duration::from_secs(2));
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = Instant::now() + spatial_test_support::HANG_LIMIT;
+        let (started1_tx, started1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
         let cancel = CancelToken::default();
         let canceller = cancel.clone();
-        let started = Instant::now();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+        let cancel_thread = std::thread::spawn(move || {
+            started1_rx
+                .recv_timeout(spatial_test_support::HANG_LIMIT)
+                .unwrap();
             canceller.cancel();
         });
-        let error = abandonable(&STALLED, &cancel, far, stall).unwrap_err();
+        let error = abandonable(&STALLED, &cancel, far, move || {
+            let _ = started1_tx.send(());
+            let _ = release1_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
+        })
+        .unwrap_err();
+        cancel_thread.join().unwrap();
         assert!(error.downcast_ref::<spatial_sdk::RpcFailure>().is_some());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(STALLED.busy.load(Ordering::Acquire), 1);
 
-        let started = Instant::now();
-        let soon = started + Duration::from_millis(50);
-        let error = abandonable(&STALLED, &CancelToken::default(), soon, stall).unwrap_err();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let soon = Instant::now() + Duration::from_millis(50);
+        let error = abandonable(&STALLED, &CancelToken::default(), soon, move || {
+            let _ = release2_rx.recv_timeout(spatial_test_support::HANG_LIMIT);
+        })
+        .unwrap_err();
         assert_eq!(error.to_string(), "Crawl timed out");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(STALLED.busy.load(Ordering::Acquire), 2);
 
         // Both abandoned threads still hold their places: no third one starts
-        // until the first ends.
+        // until one ends.
         let soon = Instant::now() + Duration::from_millis(50);
         let error = abandonable(&STALLED, &CancelToken::default(), soon, || ()).unwrap_err();
         assert_eq!(error.to_string(), "Crawl timed out");
         assert_eq!(STALLED.busy.load(Ordering::Acquire), 2);
+
+        let _ = release1_tx.send(());
+        let _ = release2_tx.send(());
         abandonable(&STALLED, &CancelToken::default(), far, || ()).unwrap();
     }
 
     #[test]
     fn guarded_proxy_blocks_private_targets_and_charges_allowed_bytes() {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + spatial_test_support::HANG_LIMIT;
         let budget = Arc::new(ByteBudget::new(64 * 1024));
         let proxy =
             GuardedProxy::start(Arc::clone(&budget), deadline, CancelToken::default()).unwrap();

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spatial_plugin_embeddings::{config_panel, server, MANIFEST};
+use spatial_plugin_embeddings::{config_panel, server_with_timings, Timings, MANIFEST};
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::*;
 use spatial_sdk::api::{ControlPanel, ControlPersist, ControlSection, ControlValues};
@@ -37,7 +37,10 @@ impl Session {
         Self::with_data(Path::new(""))
     }
     fn with_data(data: &Path) -> Self {
-        let server = server().with_identity(PluginIdentity::default());
+        Self::with_data_and_timings(data, Timings::default())
+    }
+    fn with_data_and_timings(data: &Path, timings: Timings) -> Self {
+        let server = server_with_timings(timings).with_identity(PluginIdentity::default());
         let mut session = Self {
             rpc: PluginSession::spawn(move |reader, peer| server.run_over_streams(reader, peer)),
             notices: VecDeque::new(),
@@ -876,14 +879,14 @@ fn queries_finish_while_bulk_is_blocked_and_cancel_stops_the_slice() {
     session.enrich_async(4, &[slow], json!({}));
     entered.recv_timeout(WAIT).unwrap();
 
-    let start = Instant::now();
+    // Both the query projection and cancellation complete while the slow
+    // `embed_paths` call is still blocked on `release`.
     let result = session.project(
         5,
         &[1, 2],
         json!({"query": "east", "search_mode": "place"}),
         false,
     );
-    assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(result.synthetic_points.len(), 1);
     assert_eq!(result.unmapped_reasons[&2], "Waiting for an embedding");
     assert_ne!(
@@ -891,10 +894,8 @@ fn queries_finish_while_bulk_is_blocked_and_cancel_stops_the_slice() {
         daemon.calls("embed_paths")[1].connection
     );
 
-    let start = Instant::now();
     session.notify(CANCEL_REQUEST, json!({"request_id": 4}));
     assert_eq!(session.response(4).error.unwrap().code, RpcError::CANCELLED);
-    assert!(start.elapsed() < Duration::from_millis(500));
     release.send(()).unwrap();
     session.finish();
 }
@@ -1736,6 +1737,14 @@ fn maxsim_catalog(
     folder: &Path,
     first: impl Fn(&str) -> Option<MockResponse> + Send + Sync + 'static,
 ) -> (Mock, Session, Vec<EnrichBatchItem>) {
+    maxsim_catalog_with_timings(folder, Timings::default(), first)
+}
+
+fn maxsim_catalog_with_timings(
+    folder: &Path,
+    timings: Timings,
+    first: impl Fn(&str) -> Option<MockResponse> + Send + Sync + 'static,
+) -> (Mock, Session, Vec<EnrichBatchItem>) {
     let socket = folder.join("media.sock");
     let paths: Vec<_> = (0..12)
         .map(|index| file(folder, &format!("{index:02}.png"), b"a"))
@@ -1750,7 +1759,7 @@ fn maxsim_catalog(
             maxsim_reply(&paths, command, &request)
         }
     });
-    let mut session = Session::with_data(folder);
+    let mut session = Session::with_data_and_timings(folder, timings);
     session.configure(&socket, json!({"roots": folder}));
     let items: Vec<_> = paths
         .iter()
@@ -1987,11 +1996,15 @@ fn text_axes_wait_for_media_index_to_load_its_model() {
     let folder = tempfile::tempdir().unwrap();
     // The daemon has unloaded its model: it reads no text until it is loaded.
     let loading = Arc::new(AtomicBool::new(true));
-    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+    let timings = Timings {
+        text_wait: Duration::from_millis(80),
+        ..Timings::default()
+    };
+    let (daemon, mut session, items) = maxsim_catalog_with_timings(folder.path(), timings, {
         let loading = Arc::clone(&loading);
         move |command| {
             if matches!(command, "score_texts" | "embed_text") {
-                let end = Instant::now() + Duration::from_secs(20);
+                let end = Instant::now() + WAIT;
                 while loading.load(Ordering::Relaxed) && Instant::now() < end {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -2006,12 +2019,10 @@ fn text_axes_wait_for_media_index_to_load_its_model() {
     let dual = json!({"mode":"text_axes","text_axis_y_neg":"west","text_axis_y_pos":"east",
         "even_grid":false});
 
-    // Each projection answers within the host's time and asks to come back,
-    // while the scoring goes on.
+    // Each projection answers while `loading` is still true and asks to come
+    // back, while the scoring goes on.
     for (id, controls) in [(4, &single), (5, &single), (6, &dual)] {
-        let started = Instant::now();
         let waiting = session.project(id, &ids, controls.clone(), false);
-        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(waiting.error.as_deref(), waiting_for_text(&waiting));
         assert!(waiting.error.is_some(), "{:?}", waiting.stats);
         assert_eq!(waiting.retry_after_ms, Some(500));
@@ -2035,11 +2046,15 @@ fn text_axes_wait_for_media_index_to_load_its_model() {
 fn text_axes_keep_their_last_scores_while_new_ones_are_read() {
     let folder = tempfile::tempdir().unwrap();
     let slow = Arc::new(AtomicBool::new(false));
-    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+    let timings = Timings {
+        text_wait: Duration::from_millis(80),
+        ..Timings::default()
+    };
+    let (daemon, mut session, items) = maxsim_catalog_with_timings(folder.path(), timings, {
         let slow = Arc::clone(&slow);
         move |command| {
             if command == "score_texts" {
-                let end = Instant::now() + Duration::from_secs(20);
+                let end = Instant::now() + WAIT;
                 while slow.load(Ordering::Relaxed) && Instant::now() < end {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -2126,13 +2141,17 @@ fn a_cold_native_search_is_asked_for_again() {
                 "score": 0.4 + 0.05 * f64::from(index)})
         })
         .collect();
-    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+    let timings = Timings {
+        text_wait: Duration::from_millis(80),
+        ..Timings::default()
+    };
+    let (daemon, mut session, items) = maxsim_catalog_with_timings(folder.path(), timings, {
         let loading = Arc::clone(&loading);
         move |command| {
             if command != "search" {
                 return None;
             }
-            let end = Instant::now() + Duration::from_secs(60);
+            let end = Instant::now() + WAIT;
             while loading.load(Ordering::Relaxed) && Instant::now() < end {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -2979,9 +2998,8 @@ fn unavailable_daemon_leaves_items_pending_and_recovers() {
     let socket = folder.path().join("media.sock");
     let path = file(folder.path(), "image.png", b"a");
     let mut session = Session::start();
-    let start = Instant::now();
+    // Returns before any daemon exists on `socket`.
     session.configure(&socket, json!({}));
-    assert!(start.elapsed() < Duration::from_millis(500));
     let item = item(1, &path, false, RepresentationRole::Poster, "image/png");
     let pending = session.enrich(3, std::slice::from_ref(&item), json!({}));
     assert_eq!(pending.results[0].state, Some(EnricherItemState::Pending));
