@@ -128,6 +128,7 @@ impl Plugin for MenuStylePlugin {
                     .chain()
                     .after(UiSystems::Focus)
                     // Who has a key is settled before anything reads it.
+                    .before(crate::update_typing_focus)
                     .before(crate::update_control_input_state)
                     .before(HudStateSystems),
             )
@@ -324,6 +325,21 @@ impl FocusRing {
 #[require(FocusRing)]
 pub struct RestingRim(pub Outline);
 
+/// Whether the ring is on `entity`. There is one at a time, and the keyboard's
+/// is where the next key goes, so it wins over a `ring` that is active.
+pub(crate) fn is_ringed(
+    entity: Entity,
+    ring: Option<&FocusRing>,
+    focus: Option<&MenuFocus>,
+) -> bool {
+    let is_active = ring.is_some_and(|ring| ring.active);
+    match focus {
+        Some(focus) if focus.takes_keys() => focus.shows(entity),
+        Some(focus) => is_active || focus.shows(entity),
+        None => is_active,
+    }
+}
+
 type RingItem = (
     Entity,
     Ref<'static, FocusRing>,
@@ -332,7 +348,8 @@ type RingItem = (
 );
 
 /// Draws the [`Outline`] of every [`FocusRing`]: the ring from `theme.focus`,
-/// or else the control's [`RestingRim`]. Nothing else writes an outline.
+/// or else the control's [`RestingRim`]. The keyboard focus's ring wins over
+/// those that are on for another reason. Nothing else writes an outline.
 pub fn style_focus_rings(
     theme: Res<HudTheme>,
     focus: Option<Res<MenuFocus>>,
@@ -344,8 +361,7 @@ pub fn style_focus_rings(
         if !all_changed && !ring.is_changed() && !has_new_rim {
             continue;
         }
-        let is_focused = focus.as_deref().is_some_and(|focus| focus.shows(entity));
-        let next = if ring.active || is_focused {
+        let next = if is_ringed(entity, Some(&ring), focus.as_deref()) {
             Outline {
                 width: Val::Px(theme.focus.width_px),
                 offset: Val::Px(theme.focus.offset_px),

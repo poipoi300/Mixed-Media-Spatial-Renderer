@@ -132,11 +132,12 @@ pub use experimental_panel::{
     MAX_SPLAT_FILL_RADIUS, MIN_DLSS5_PASSES, TONEMAPPING_NAMES,
 };
 pub use input_bindings::{
-    capture_binding, tab_key_events, update_control_input_state, update_typing_focus, Action,
-    ActionCategory, ActionContext, BindingConflict, BindingEditor, BindingRefusal, BindingSlot,
-    BindingSource, Chord, ControlBindings, ControlInput, ControlInputState, DefaultBinding,
-    Gesture, HoldMode, Input, KeyRouter, Modifier, Modifiers, PluginKeyNav, PluginKeyboardFocus,
-    Slots, TypingFocus, UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
+    capture_binding, read_controls, tab_key_events, update_control_input_state,
+    update_typing_focus, Action, ActionCategory, ActionContext, BindingConflict, BindingEditor,
+    BindingRefusal, BindingSlot, BindingSource, Chord, ControlBindings, ControlInput,
+    ControlInputState, DefaultBinding, Gesture, HoldMode, Input, KeyRouter, Modifier, Modifiers,
+    PluginKeyNav, PluginKeyboardFocus, Slots, TypingFocus, UiPointerInput, WindowKeyboardFocus,
+    SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
 pub use panel_shortcuts::{apply_panel_shortcut, read_panel_shortcut, PanelShortcut};

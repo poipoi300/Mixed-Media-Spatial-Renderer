@@ -34,35 +34,35 @@ use spatial_viewer_ui::{
     handle_performance_buttons, handle_resolution_buttons, handle_score_buttons,
     handle_search_buttons, handle_session_hud_buttons, handle_start_menu_buttons,
     handle_text_entry_keyboard, handle_window_picker_buttons, local_folder_entry,
-    navigation_status, rebuild_control_widgets, scroll_controls_sheet, scroll_experimental_screen,
-    spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui, toggle_hud,
-    update_animation_button_colors, update_animation_panels, update_animation_text,
+    navigation_status, read_controls, rebuild_control_widgets, scroll_controls_sheet,
+    scroll_experimental_screen, spawn_look_crosshair, spawn_selection_box, spawn_viewer_ui,
+    toggle_hud, update_animation_button_colors, update_animation_panels, update_animation_text,
     update_audio_text, update_billboard_button_colors, update_billboard_panels,
-    update_billboard_text, update_control_button_colors, update_control_input_state,
-    update_control_panels, update_control_text, update_controls_sheet,
-    update_controls_sheet_colors, update_debug_button_colors, update_debug_text,
-    update_edit_button_colors, update_experimental_button_colors, update_experimental_text,
-    update_folder_button_colors, update_folder_panels, update_folder_text, update_font_settings_ui,
-    update_hud_panels, update_navigation_button_colors, update_navigation_panels,
-    update_navigation_text, update_pause_button_colors, update_pause_panels,
-    update_perf_graph_bars, update_performance_button_colors, update_performance_panels,
-    update_performance_text, update_rename_prompt, update_resolution_button_colors,
-    update_resolution_text, update_score_hud, update_search_button_colors, update_search_panels,
-    update_search_text, update_selection_box, update_session_hud, update_start_button_colors,
-    update_start_panels, update_start_text, update_typing_focus, update_ui_input_capture,
-    update_viewer_notices, update_window_picker_button_colors, update_window_picker_panels,
-    update_window_picker_text, Action, ActivePluginTextInput, Animation, AnimationSettings,
-    AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls, BillboardFacingAxis,
-    BillboardFacingSettings, BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin,
-    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
-    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, FolderControls, FontSettings, HudVisibility, LookCrosshair,
-    MenuCombobox, MenuFocus, NavigationRequest, NavigationSettings, NavigationTargets,
-    PauseMenuState, PauseScreen, PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus,
-    PluginUiEvent, PluginUiEvents, PluginsPanel, RenderResolutionSettings, ScoreHudState,
-    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
-    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
-    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    update_billboard_text, update_control_button_colors, update_control_panels,
+    update_control_text, update_controls_sheet, update_controls_sheet_colors,
+    update_debug_button_colors, update_debug_text, update_edit_button_colors,
+    update_experimental_button_colors, update_experimental_text, update_folder_button_colors,
+    update_folder_panels, update_folder_text, update_font_settings_ui, update_hud_panels,
+    update_navigation_button_colors, update_navigation_panels, update_navigation_text,
+    update_pause_button_colors, update_pause_panels, update_perf_graph_bars,
+    update_performance_button_colors, update_performance_panels, update_performance_text,
+    update_rename_prompt, update_resolution_button_colors, update_resolution_text,
+    update_score_hud, update_search_button_colors, update_search_panels, update_search_text,
+    update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
+    update_start_text, update_typing_focus, update_ui_input_capture, update_viewer_notices,
+    update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
+    Action, ActivePluginTextInput, Animation, AnimationSettings, AudioSettings, AxisGizmoState,
+    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
+    BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin, ContextMenuSystems, ControlInput,
+    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
+    EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
+    FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, MenuFocus,
+    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PauseScreen,
+    PerformanceMetrics, PlaybackSettings, PluginKeyboardFocus, PluginUiEvent, PluginUiEvents,
+    PluginsPanel, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
+    SessionHudState, SourcesForm, StartMenuState, TextEntry, TextEntryTarget, TypingFocus,
+    UiInputCapture, ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS,
+    DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 #[cfg(test)]
@@ -1103,12 +1103,7 @@ fn build_app(
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
-        .add_systems(
-            PreUpdate,
-            update_control_input_state
-                .after(bevy::input::InputSystems)
-                .after(update_ui_input_capture),
-        )
+        .add_systems(PreUpdate, read_controls())
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
@@ -2887,6 +2882,10 @@ fn toggle_pause_menu(
             &mut active_plugin_text,
             &mut plugin_ui_events,
         );
+        // The box or list being typed into is behind the sheet from now on.
+        text_entry.commit_on_blur();
+        controls.blur_text();
+        menu_combobox.close();
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
@@ -4371,6 +4370,36 @@ mod tests {
             .press(pause_key);
         app.update();
         assert!(app.world().resource::<PauseMenuState>().paused);
+    }
+
+    #[test]
+    fn the_controls_key_leaves_the_box_behind_the_sheet() {
+        use spatial_viewer_ui::{ControlBindings, Input, TextEntryTarget};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_systems(Update, toggle_pause_menu);
+        let bindings = app.world().resource::<ControlBindings>();
+        let Some(Input::Key(key)) = bindings
+            .chords(Action::ShowControls)
+            .next()
+            .map(|chord| chord.input)
+        else {
+            panic!("the default controls binding is a keyboard key");
+        };
+        let world = app.world_mut();
+        let mut entry = world.resource_mut::<TextEntry>();
+        entry.begin(TextEntryTarget::TargetPole(2), "calm sea");
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world.resource::<PauseMenuState>().screen,
+            PauseScreen::Controls
+        );
+        let mut entry = world.resource_mut::<TextEntry>();
+        assert!(!entry.is_active());
+        let kept = vec![(2, "calm sea".to_owned())];
+        assert_eq!(entry.drain_submitted_poles(), kept);
     }
 
     #[test]

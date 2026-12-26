@@ -21,18 +21,19 @@ mod keys;
 mod router;
 
 pub use capture::{capture_binding, BindingEditor, BindingSlot};
+use router::Holders;
 pub use router::KeyRouter;
-pub(crate) use router::{KeyOwner, KeyQueue, KeyStroke};
+pub(crate) use router::{KeyOwner, KeyQueue, KeyStroke, Lane};
 
 use std::collections::{HashMap, HashSet};
 
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::schedule::ScheduleConfigs;
+use bevy::ecs::system::{ScheduleSystem, SystemParam};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 
 use crate::{ControlPanelState, TextEntry};
-use keys::TextUse;
 
 /// How many bindings each action can have.
 pub const SLOT_COUNT: usize = 2;
@@ -45,9 +46,10 @@ pub(crate) const DOUBLE_TAP_SECONDS: f64 = 0.3;
 
 /// Whether text is being typed somewhere (into a control panel field or a
 /// [`TextEntry`]), a binding is being captured, or a live window / sandboxed
-/// plugin surface holds the keyboard. Refreshed by [`update_typing_focus`] once
-/// the UI has handled this frame's presses, so [`ControlInput`] need not borrow
-/// the state it is read from, which the systems that end typing change.
+/// plugin surface holds the keyboard. Refreshed by [`update_typing_focus`] as
+/// the frame starts and once the UI has handled its presses, so
+/// [`ControlInput`] need not borrow the state it is read from, which the
+/// systems that end typing change.
 #[derive(Resource, Default)]
 pub struct TypingFocus {
     typing: bool,
@@ -65,6 +67,15 @@ pub struct TypingFocus {
 }
 
 impl TypingFocus {
+    fn lane(&self, is_menu_open: bool) -> Lane {
+        Lane::of(Holders {
+            window: self.window_keyboard,
+            text: self.text_typing,
+            plugin: self.plugin_keyboard,
+            menu: is_menu_open,
+        })
+    }
+
     /// Whether a sandboxed plugin surface currently holds keyboard navigation focus.
     pub fn plugin_keyboard(&self) -> bool {
         self.plugin_keyboard
@@ -1070,9 +1081,23 @@ impl Action {
     }
 
     /// Answers even while something is being typed: the key that ends the
-    /// typing.
+    /// typing, and those of panels when they type nothing, which the
+    /// [`KeyRouter`] decides.
     fn reads_while_typing(self) -> bool {
-        matches!(self, Self::PauseMenu)
+        matches!(self, Self::PauseMenu | Self::ShowControls) || Self::PANEL_KEYS.contains(&self)
+    }
+
+    /// Only changes what another input does. Its key may already be down when
+    /// that input comes: nothing happens until then.
+    fn qualifies(self) -> bool {
+        matches!(
+            self,
+            Self::MoveFaster
+                | Self::AddToSelection
+                | Self::StepThroughDepth
+                | Self::DiscoverRotateFine
+                | Self::DiscoverRangeSelect
+        )
     }
 
     /// Answers while a window in the world has the keyboard; every other
@@ -1824,6 +1849,15 @@ fn modal_open(ui_capture: Option<&crate::UiInputCapture>) -> bool {
     ui_capture.is_some_and(|capture| capture.menu_open)
 }
 
+/// Readies [`ControlInput`] for the frame, once it is settled who has each key:
+/// what was opened or closed since the last frame's end counts already.
+pub fn read_controls() -> ScheduleConfigs<ScheduleSystem> {
+    (update_typing_focus, update_control_input_state)
+        .chain()
+        .after(bevy::input::InputSystems)
+        .after(crate::update_ui_input_capture)
+}
+
 /// Records this frame's presses as taps and switches the toggling actions
 /// pressed. Runs after the input update and before anything reads
 /// [`ControlInput`].
@@ -1900,43 +1934,21 @@ impl InputReading<'_> {
             return false;
         }
         let in_world_panel = !self.modal_open && action.context().is_discover();
-        if action.context() == ActionContext::TextEntry
-            && (!self.focus.text_typing || self.focus.window_keyboard || self.focus.plugin_keyboard)
-        {
+        let lane = self.focus.lane(self.modal_open);
+        if action.context() == ActionContext::TextEntry && lane != Lane::Text {
             return false;
         }
-        let reads_anyway = if self.focus.window_keyboard {
-            action.reads_while_window_has_keyboard()
-        } else if self.focus.plugin_keyboard {
-            action.reads_while_plugin_has_keyboard()
-        } else {
-            action.reads_while_typing() || action.context() == ActionContext::TextEntry
-        };
-        let keys_stand_down = self.focus.typing && !reads_anyway;
         let held = Modifiers::held(self.keys);
-        // A panel key may be pressed while typing, if the press types nothing.
-        let types_nothing = |chord: Chord| {
-            let Input::Key(key) = chord.input else {
-                return false;
-            };
-            self.focus.text_typing
-                && Action::PANEL_KEYS.contains(&action)
-                && match keys::text_use(key) {
-                    TextUse::None => true,
-                    TextUse::Edits => false,
-                    TextUse::Types => {
-                        TextModifierState::default().blocks_character_input(Some(self.keys))
-                    }
-                }
-        };
         let is_taken = |chord: Chord| {
-            (keys_stand_down && chord.input.is_keyboard() && !types_nothing(chord))
+            (chord.input.is_keyboard() && !lane.allows(action))
                 || (in_world_panel && self.bindings.turns_camera(chord))
         };
+        let router = self.router;
+        let is_open = |key| router.is_none_or(|router| router.allows(key, action));
         self.bindings.chords(action).any(|chord| {
             !is_taken(chord)
                 && (!chord.double_tap || self.taps.doubled(chord.input))
-                && self.input(chord.input, phase)
+                && self.input(chord.input, phase, is_open)
                 // Modifiers start a press; letting go of one first still
                 // ends it.
                 && (phase == Phase::JustReleased
@@ -1950,23 +1962,23 @@ impl InputReading<'_> {
         })
     }
 
-    fn input(&self, input: Input, phase: Phase) -> bool {
+    /// Whether `input` is in `phase`, by a key that `is_open` to who asks.
+    fn input(&self, input: Input, phase: Phase, is_open: impl Fn(KeyCode) -> bool) -> bool {
+        let is_key = |key| {
+            is_open(key)
+                && match phase {
+                    Phase::Held => self.keys.pressed(key),
+                    Phase::JustPressed => self.keys.just_pressed(key),
+                    Phase::JustReleased => self.keys.just_released(key),
+                }
+        };
         match (input, phase) {
-            (Input::Key(key), _) if !self.router.is_none_or(|router| router.is_shortcut(key)) => {
-                false
-            }
-            (Input::Key(key), Phase::Held) => self.keys.pressed(key),
-            (Input::Key(key), Phase::JustPressed) => self.keys.just_pressed(key),
-            (Input::Key(key), Phase::JustReleased) => self.keys.just_released(key),
-            (Input::Modifier(modifier), Phase::Held) => self.keys.any_pressed(modifier.keys()),
-            (Input::Modifier(modifier), Phase::JustPressed) => {
-                self.keys.any_just_pressed(modifier.keys())
-            }
+            (Input::Key(key), _) => is_key(key),
             // Released once neither key is held any more.
             (Input::Modifier(modifier), Phase::JustReleased) => {
-                self.keys.any_just_released(modifier.keys())
-                    && !self.keys.any_pressed(modifier.keys())
+                modifier.keys().into_iter().any(is_key) && !self.keys.any_pressed(modifier.keys())
             }
+            (Input::Modifier(modifier), _) => modifier.keys().into_iter().any(is_key),
             (Input::Mouse(button), Phase::Held) => self.mouse.pressed(button),
             (Input::Mouse(button), Phase::JustPressed) => self.mouse.just_pressed(button),
             (Input::Mouse(button), Phase::JustReleased) => self.mouse.just_released(button),
@@ -2073,8 +2085,10 @@ impl ControlInput<'_> {
         if self.just_pressed(Action::StepRight) {
             events.push(PluginKeyNav::StepRight);
         }
-        let reading = self.reading();
-        let is_pressed = |key| reading.input(Input::Key(key), Phase::JustPressed);
+        let router = self.router.as_deref();
+        let is_pressed = |key| {
+            router.is_none_or(|router| router.is_shortcut(key)) && self.keys.just_pressed(key)
+        };
         if is_pressed(KeyCode::Enter) || is_pressed(KeyCode::NumpadEnter) {
             events.push(PluginKeyNav::Confirm);
         }
@@ -2564,53 +2578,6 @@ mod tests {
         );
     }
 
-    /// Rebound, a panel key still closes the box it opened, unless the press
-    /// belongs to the text: AltGr is Ctrl+Alt on some keyboards.
-    #[test]
-    fn a_rebound_panel_key_answers_while_typing_only_if_it_types_nothing() {
-        use KeyCode::{AltLeft, AltRight, ControlLeft};
-        let ctrl_alt = Modifiers::CTRL.with(Modifier::Alt);
-        let alt = Modifiers::NONE.with(Modifier::Alt);
-        let cases: [(Modifiers, KeyCode, &[KeyCode], bool); 8] = [
-            (Modifiers::NONE, KeyCode::F8, &[], true),
-            (Modifiers::NONE, KeyCode::PageUp, &[], true),
-            (Modifiers::NONE, KeyCode::KeyJ, &[], false),
-            (Modifiers::NONE, KeyCode::Home, &[], false),
-            (alt, KeyCode::KeyJ, &[AltLeft], true),
-            (alt, KeyCode::KeyJ, &[AltRight], false),
-            (ctrl_alt, KeyCode::KeyJ, &[ControlLeft, AltRight], false),
-            (ctrl_alt, KeyCode::F8, &[ControlLeft, AltRight], true),
-        ];
-        for (modifiers, key, held, expected) in cases {
-            let chord = with(modifiers, key);
-            let mut bindings = ControlBindings::default();
-            bindings
-                .set_slot(Action::ToggleSearch, 0, Some(chord))
-                .unwrap();
-            let mut pressed = ButtonInput::default();
-            held.iter().for_each(|&modifier| pressed.press(modifier));
-            pressed.press(key);
-            for typing in [true, false] {
-                let focus = TypingFocus {
-                    typing,
-                    text_typing: typing,
-                    ..default()
-                };
-                let answers = InputReading {
-                    bindings: &bindings,
-                    keys: &pressed,
-                    mouse: &ButtonInput::default(),
-                    focus: &focus,
-                    taps: &InputTaps::default(),
-                    router: None,
-                    modal_open: false,
-                }
-                .action(Action::ToggleSearch, Phase::JustPressed);
-                assert_eq!(answers, expected || !typing, "{} {held:?}", chord.name());
-            }
-        }
-    }
-
     /// Ctrl with the right button would take the press from the camera look.
     #[test]
     fn a_panel_key_is_never_a_mouse_button() {
@@ -2942,70 +2909,6 @@ mod tests {
         app.update();
         let snap = app.world().resource::<Snapshot>();
         assert!(!snap.sec_pressed && !snap.mid_pressed);
-    }
-
-    /// The panel keys answer in the scene and while text is typed, but not to
-    /// AltGr or a window that has the keyboard, and Ctrl+F twice in a row is
-    /// never the double-tapped F that fits the view.
-    #[test]
-    fn panel_keys_answer_while_typing_and_leave_the_bare_keys_alone() {
-        #[derive(Resource, Default)]
-        struct Pressed(Vec<Action>);
-        fn sample(input: ControlInput, mut out: ResMut<Pressed>) {
-            let read = Action::ALL.iter().copied();
-            out.0 = read.filter(|&action| input.just_pressed(action)).collect();
-        }
-
-        let mut app = App::new();
-        app.init_resource::<Time<Real>>()
-            .init_resource::<ControlBindings>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<TypingFocus>()
-            .init_resource::<ControlInputState>()
-            .init_resource::<Pressed>()
-            .add_systems(Update, (update_control_input_state, sample).chain());
-        let press = |app: &mut App, held: &[KeyCode], key: KeyCode| {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.reset_all();
-            held.iter().for_each(|&modifier| keys.press(modifier));
-            keys.clear();
-            keys.press(key);
-            app.update();
-            app.world().resource::<Pressed>().0.clone()
-        };
-        let ctrl = [KeyCode::ControlLeft];
-        for (key, action) in [
-            (KeyCode::KeyF, Action::ToggleSearch),
-            (KeyCode::KeyI, Action::ToggleDiscover),
-            (KeyCode::KeyO, Action::ToggleSources),
-            (KeyCode::KeyB, Action::ToggleBillboards),
-            (KeyCode::KeyG, Action::ToggleFolders),
-        ] {
-            for typing in [false, true] {
-                let mut focus = app.world_mut().resource_mut::<TypingFocus>();
-                (focus.typing, focus.text_typing) = (typing, typing);
-                let discover = |pressed: Vec<Action>| -> Vec<Action> {
-                    let world = pressed.into_iter();
-                    world
-                        .filter(|action| action.category() != ActionCategory::Discovery)
-                        .collect()
-                };
-                for _ in 0..2 {
-                    assert_eq!(discover(press(&mut app, &ctrl, key)), [action], "{typing}");
-                }
-            }
-            let alt_gr = [KeyCode::ControlLeft, KeyCode::AltRight];
-            assert!(!press(&mut app, &alt_gr, key).contains(&action), "{key:?}");
-            *app.world_mut().resource_mut::<TypingFocus>() = TypingFocus {
-                typing: true,
-                window_keyboard: true,
-                ..default()
-            };
-            assert!(!press(&mut app, &ctrl, key).contains(&action), "{key:?}");
-            *app.world_mut().resource_mut::<TypingFocus>() = TypingFocus::default();
-            assert!(!press(&mut app, &[], key).contains(&action), "{key:?}");
-        }
     }
 
     #[test]

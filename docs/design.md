@@ -486,12 +486,15 @@ Menus are used from the keyboard through one focus (`focus.rs` in
 box or slider spawned inside can then be reached and pressed: the press is the
 same `Interaction` a click makes, so a page handles it once. A dialog keeps the
 focus and returns it when it closes. Mark its Cancel or Back with `SafeAnswer`:
-the focus starts there, so a second Enter agrees to nothing. A control that reads
+the focus starts there, with its ring on even when the pointer opened the dialog,
+so a second Enter agrees to nothing. A control that reads
 the arrows itself, such as Discover's picture grid, carries `OwnKeys`.
 
 Each key press has one owner, decided when the key goes down and kept until it is
 let go (`input_bindings/router.rs`): a binding being captured, an option list, the
-text being typed, the focused control, or the shortcuts of the page or scene. Read
+text being typed, the focused control, or the shortcuts of what has the keyboard
+(`Lane`: the scene, a menu, text, a plugin or a window). A key that went down in a
+menu is never the scene's, even when it is still held as the menu closes. Read
 shortcuts through `ControlInput` and typed text through `TextShortcutInput`, which
 follow that; a system that reads `ButtonInput<KeyCode>` itself would act on keys
 that belong to something else.

@@ -3370,6 +3370,33 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn the_keyboard_ring_replaces_that_of_a_clicked_source_well() {
+        use crate::discovery_panel::preview::PreviewSourceWell;
+        let mut app = rv_preview_long_url(UVec2::new(1600, 1000));
+        let theme = app.world().resource::<crate::hud_style::HudTheme>();
+        let ring = crate::hud_style::ui_color(theme.focus.ring);
+        let ringed = |app: &mut App| -> Vec<Entity> {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &Outline)>()
+                .iter(world)
+                .filter(|(_, outline)| outline.color == ring)
+                .map(|(entity, _)| entity)
+                .collect()
+        };
+        let well = rv_one::<PreviewSourceWell>(&mut app);
+        rv_click(&mut app, well, 2);
+        assert_eq!(ringed(&mut app), [well]);
+        for step in 0..4 {
+            rv_tap(&mut app, KeyCode::Tab);
+            let rings = ringed(&mut app);
+            assert_eq!(rings.len(), 1, "Tab {step}: {rings:?}");
+            let focus = app.world().resource::<crate::MenuFocus>();
+            assert!(focus.shows(rings[0]), "Tab {step}");
+        }
+    }
+
+    #[test]
     fn preview_long_source_url_ends_in_ellipsis_and_keeps_full_address_for_hover_and_copy() {
         use crate::discovery_panel::preview::{
             PreviewCopyUrlButton, PreviewSourceUrlText, PreviewSourceWell,

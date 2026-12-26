@@ -35,8 +35,8 @@ use spatial_api::{
 };
 
 use crate::choice_control::{
-    combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, MenuCombobox,
-    COMBO_VISIBLE_ROWS,
+    choice_form, combo_bounds, popup_rect, popup_width, trigger_min_width, ChoiceForm, ComboList,
+    MenuCombobox, COMBO_VISIBLE_ROWS,
 };
 use crate::hud_chrome::{open_drawers, DockDrawers};
 use crate::hud_frame::{
@@ -530,8 +530,12 @@ impl ControlPanelState {
 
         // Every piece of state naming a control id is reconciled here, so
         // none can outlive the control it points at.
-        if matches!(&self.focus, FocusOwner::Dropdown(id) | FocusOwner::TextField(id) if panel.find(id).is_none())
-        {
+        let is_gone = match &self.focus {
+            FocusOwner::None => false,
+            FocusOwner::Dropdown(id) => !has_list(panel.find(id)),
+            FocusOwner::TextField(id) => !takes_text(panel.find(id)),
+        };
+        if is_gone {
             self.clear_focus();
         }
         if self
@@ -2278,6 +2282,24 @@ pub fn handle_control_dropdown_scroll(
         *scroll_accumulator -= rows as f32;
         state.scroll_dropdown(-rows);
     }
+}
+
+/// Whether `widget` has a value that can be typed.
+fn takes_text(widget: Option<&ControlWidget>) -> bool {
+    matches!(
+        widget,
+        Some(ControlWidget::Text { .. } | ControlWidget::Slider { .. })
+    )
+}
+
+/// Whether `widget` is a choice drawn as a key that opens a list.
+fn has_list(widget: Option<&ControlWidget>) -> bool {
+    let Some(ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. }) =
+        widget
+    else {
+        return false;
+    };
+    choice_form(options.len(), false) == ChoiceForm::Combobox
 }
 
 /// What the widget subtree has to be rebuilt for: the server's revision, which
@@ -6526,6 +6548,58 @@ mod tests {
             }
             last = found;
         }
+    }
+
+    #[test]
+    fn a_control_that_changes_form_keeps_its_value_from_what_was_open_on_it() {
+        let choice = |values: &[&str]| -> ControlWidget {
+            serde_json::from_value(serde_json::json!({
+                "kind": "select", "id": "layout", "label": "Layout", "value": "stale",
+                "options": values
+                    .iter()
+                    .map(|value| serde_json::json!({"value": value, "label": value}))
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let text: ControlWidget = serde_json::from_value(serde_json::json!({
+            "kind": "text", "id": "layout", "label": "Layout", "value": "stale",
+        }))
+        .unwrap();
+        let panel = |widget: ControlWidget| ControlPanel {
+            revision: 1,
+            widgets: vec![widget],
+            ..ControlPanel::default()
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, handle_control_buttons);
+        let row = app
+            .world_mut()
+            .spawn((Button, ViewerUiButton::SelectControlDropdownOption(0)))
+            .id();
+        let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+        state.apply_panel(panel(choice(&["a", "b", "stale"])), 0, 0);
+        state.toggle_dropdown("layout");
+        assert!(state.dropdown_active());
+        state.apply_panel(panel(choice(&["a", "b", "c", "stale"])), 0, 0);
+        assert!(state.dropdown_active(), "still a list");
+        state.apply_panel(panel(choice(&["a"])), 0, 0);
+        assert!(!state.dropdown_active() && !state.input_focused());
+        // Pressed in the frame its list went away.
+        app.world_mut().entity_mut(row).insert(Interaction::Pressed);
+        app.update();
+        let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+        let value = state.value("layout").map(ControlValue::as_text);
+        assert_eq!(value.as_deref(), Some("stale"));
+
+        state.apply_panel(panel(text), 0, 0);
+        state.focus_text("layout");
+        assert!(state.input_focused());
+        state.apply_panel(panel(choice(&["a"])), 0, 0);
+        assert!(!state.input_focused(), "nor is it typed into");
     }
 
     #[test]
