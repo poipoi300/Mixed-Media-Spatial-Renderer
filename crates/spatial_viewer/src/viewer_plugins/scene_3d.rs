@@ -1036,7 +1036,9 @@ pub(crate) fn offer_plugin_primitives(
     let Some((ray_origin, ray_dir)) = offers.ray() else {
         return;
     };
-    if plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref()) {
+    let suspended = plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref());
+    // Hidden since then, they are still not drawn the frame that ends.
+    if suspended || state.hidden_by_suspension {
         return;
     }
     let nearest = state
@@ -1926,6 +1928,30 @@ mod tests {
 
         let on_dark = contrasting_foreground_rgba([16, 20, 28, 255]);
         assert!(contrast_ratio_u8(on_dark, [16, 20, 28, 255]) > 10.0);
+    }
+
+    #[test]
+    fn a_primitive_that_is_not_drawn_takes_no_pointer() {
+        for hidden in [false, true] {
+            let mut app = crate::test_fixtures::scene_app_with(test_scene());
+            let mut state = PluginScene3dState::showing_sphere("p/m", 7, Vec3::ZERO, 1.0);
+            state.hidden_by_suspension = hidden;
+            app.add_plugins(crate::scene_pointer::ScenePointerPlugin)
+                .insert_resource(state)
+                .add_systems(
+                    PreUpdate,
+                    offer_plugin_primitives.in_set(ScenePointerSystems::Offer),
+                );
+            let size = UVec2::new(800, 600);
+            let cursor = Some(size.as_vec2() * 0.5);
+            crate::test_fixtures::spawn_primary_window(app.world_mut(), size, cursor);
+            crate::test_fixtures::camera_at(Transform::from_xyz(0.0, 0.0, 5.0))
+                .with_viewport(size)
+                .spawn(app.world_mut());
+            app.update();
+            let pointer = app.world().resource::<ScenePointer>();
+            assert_eq!(primitive_under(pointer.owner()).is_some(), !hidden);
+        }
     }
 
     #[test]
