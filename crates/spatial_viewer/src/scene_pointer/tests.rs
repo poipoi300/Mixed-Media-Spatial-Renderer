@@ -5,11 +5,14 @@ use bevy::input::mouse::{MouseMotion, MouseScrollUnit};
 use bevy::window::WindowEvent;
 
 use super::*;
-use spatial_viewer_ui::Action;
+use spatial_viewer_ui::{Action, AnimationSettings, BillboardControls};
 
 use crate::base_atlas::BaseBillboardAtlas;
-use crate::folder_labels::{FolderHandleKind, FolderHandles};
-use crate::folders::FolderScene;
+use crate::folder_labels::{place_folder_handles, FolderHandleKind, FolderHandles, FolderTag};
+use crate::folders::{
+    animate_folder_shells, sync_folder_shells, update_billboard_hover, DropTargets, FolderScene,
+    FolderShellAssets,
+};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{SelectionState, TranslateGizmo};
 use crate::test_fixtures::{
@@ -557,6 +560,64 @@ fn a_folder_s_cube_covers_what_is_behind_it_also_before_its_tag() {
     handles.place(key.clone(), FolderHandleKind::Label, tag_at, 2.0);
     view.place(Kind::Card, NEAR + 1.0);
     assert_eq!(spot(view.frame().owner()), Some(cube));
+}
+
+#[test]
+fn a_resting_pointer_stays_on_a_folder_or_off_it_as_the_folder_grows() {
+    let mut view = View::over(&[]);
+    let (folder, _) = view.place(Kind::FolderCube, NEAR);
+    let PointerTarget::Folder(key) = &folder else {
+        unreachable!("a cube is a folder's");
+    };
+    let world = view.app.world_mut();
+    // As Bevy's own plugin for it does.
+    world.register_required_components::<Mesh3d, Visibility>();
+    world.spawn(FolderTag::for_test(key.clone(), Vec2::new(1.2, 0.5)));
+    let mut meshes = world.remove_resource::<Assets<Mesh>>().unwrap();
+    let mut walls = Assets::default();
+    let assets = FolderShellAssets::new(&mut meshes, &mut walls, BILLBOARD_WORLD_SIZE);
+    view.app
+        .insert_resource(assets)
+        .insert_resource(AnimationSettings::new(true, 1.0, []))
+        .insert_resource(BillboardControls {
+            grow_on_hover: true,
+            ..BillboardControls::new(1, 0)
+        })
+        .init_resource::<DropTargets>()
+        .add_systems(
+            Update,
+            (
+                update_billboard_hover,
+                sync_folder_shells,
+                animate_folder_shells,
+                place_folder_handles,
+            )
+                .chain(),
+        );
+    let on_folder = |view: &mut View| {
+        view.frame()
+            .target()
+            .is_some_and(|hit| hit.target == folder)
+    };
+    // Down across the cube's lower edge and its tag, and along the tag.
+    let middle = View::SIZE.as_vec2() * 0.5;
+    let down = (0..36).map(|step| middle + Vec2::new(-120.0, 190.0 + 4.0 * step as f32));
+    let along = (0..60).map(|step| middle + Vec2::new(4.0 * step as f32 - 250.0, 260.0));
+    let mut spots = [0, 0];
+    for at in down.chain(along) {
+        view.point_at(Vec2::ZERO);
+        for _ in 0..3 {
+            view.frame();
+        }
+        view.point_at(at);
+        let first = on_folder(&mut view);
+        spots[usize::from(first)] += 1;
+        for frame in 1..6 {
+            let now = on_folder(&mut view);
+            assert_eq!(now, first, "in frame {frame} at {}", at - middle);
+        }
+    }
+    assert!(spots.iter().all(|spots| *spots > 5), "{spots:?}");
 }
 
 #[test]

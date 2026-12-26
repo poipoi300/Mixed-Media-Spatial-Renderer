@@ -247,6 +247,24 @@ impl FolderHandles {
 }
 
 #[cfg(test)]
+impl FolderTag {
+    /// An empty tag of `size`, with nothing to draw.
+    pub(crate) fn for_test(key: FolderKey, size: Vec2) -> impl Bundle {
+        let tag = Self {
+            key,
+            content: TagContent {
+                count: 0,
+                name: Vec::new(),
+            },
+            size,
+            image: default(),
+            material: default(),
+        };
+        (tag, Transform::default(), Visibility::Hidden)
+    }
+}
+
+#[cfg(test)]
 impl FolderHandles {
     /// Adds a square handle at `center`, upright in the world.
     pub(crate) fn place(
@@ -475,9 +493,13 @@ pub(crate) fn place_folder_handles(
         return;
     };
     let cube_size = scene.billboard_world_size;
-    let cubes: HashMap<&FolderKey, (Vec3, Vec3)> = shells
+    // Center, size as drawn, and how much of that size is hover growth.
+    let cubes: HashMap<&FolderKey, (Vec3, Vec3, f32)> = shells
         .iter()
-        .map(|(shell, transform)| (shell.key(), (transform.translation, transform.scale)))
+        .map(|(shell, transform)| {
+            let cube = (transform.translation, transform.scale, shell.growth());
+            (shell.key(), cube)
+        })
         .collect();
     let right = camera.rotation * Vec3::X;
     let up = camera.rotation * Vec3::Y;
@@ -486,18 +508,19 @@ pub(crate) fn place_folder_handles(
     };
     // The cube of a folder that shows, as drawn this frame.
     let cube = |key: &FolderKey| {
-        let &(center, size) = cubes.get(key)?;
+        let &(center, size, growth) = cubes.get(key)?;
         let shows = size.min_element() > cube_size * 0.05
             && scene.folders.get(key).is_some_and(|folder| folder.visible);
-        shows.then_some((center, size))
+        shows.then_some((center, size, growth))
     };
     let mut place = |transform: &mut Mut<Transform>,
                      visibility: &mut Mut<Visibility>,
                      key: &FolderKey,
                      kind: FolderHandleKind,
-                     center: Option<Vec3>,
+                     // Where it is drawn, and where it is for the pointer.
+                     centers: Option<(Vec3, Vec3)>,
                      size: Vec2| {
-        let Some(center) = center else {
+        let Some((center, pressed_at)) = centers else {
             visibility.set_if_neq(Visibility::Hidden);
             return;
         };
@@ -512,6 +535,7 @@ pub(crate) fn place_folder_handles(
             key: key.clone(),
             kind,
             transform: GlobalTransform::from(Transform {
+                translation: pressed_at,
                 scale: Vec3::ONE,
                 ..placed
             }),
@@ -521,21 +545,29 @@ pub(crate) fn place_folder_handles(
 
     for (tag, mut transform, mut visibility) in &mut tags {
         // Hangs from the corner, along the cube's bottom edge.
-        let center = cube(&tag.key)
-            .and_then(|(center, size)| screen_corner(camera, center, size, Vec2::new(-1.0, -1.0)))
-            .map(|corner| toward_camera(corner + right * tag.size.x * 0.5 - up * tag.size.y * 0.5));
+        let hang = |center, size| {
+            let corner = screen_corner(camera, center, size, Vec2::new(-1.0, -1.0))?;
+            let middle = corner + right * tag.size.x * 0.5 - up * tag.size.y * 0.5;
+            Some(toward_camera(middle))
+        };
+        // For the pointer it stays where it hangs from the cube at its own size.
+        // Moving away as the cube grows, it would let go of a pointer at its
+        // edge, come back, and take it again.
+        let centers = cube(&tag.key).and_then(|(center, size, growth)| {
+            Some((hang(center, size)?, hang(center, size / growth)?))
+        });
         place(
             &mut transform,
             &mut visibility,
             &tag.key,
             FolderHandleKind::Label,
-            center,
+            centers,
             tag.size,
         );
     }
     for (icon, mut transform, mut visibility) in &mut icons {
         let corner = cube(&icon.key)
-            .and_then(|(center, size)| screen_corner(camera, center, size, Vec2::new(1.0, 1.0)));
+            .and_then(|(center, size, _)| screen_corner(camera, center, size, Vec2::new(1.0, 1.0)));
         let size = corner.map_or(0.0, |corner| {
             (corner.distance(camera.translation) * CLOSE_ICON_SCREEN_FRACTION).clamp(
                 CLOSE_ICON_MIN_SIZE * cube_size,
@@ -547,7 +579,7 @@ pub(crate) fn place_folder_handles(
             &mut visibility,
             &icon.key,
             FolderHandleKind::Close,
-            corner.map(toward_camera),
+            corner.map(toward_camera).map(|center| (center, center)),
             Vec2::splat(size),
         );
     }

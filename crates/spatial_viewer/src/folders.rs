@@ -2517,6 +2517,11 @@ enum ShellAccent {
 pub(crate) struct DropTargets(pub(crate) HashSet<FolderKey>);
 
 impl FolderShell {
+    /// How much larger than the size its layout gives it the cube is drawn.
+    pub(crate) fn growth(&self) -> f32 {
+        self.growth
+    }
+
     pub(crate) fn key(&self) -> &FolderKey {
         &self.key
     }
