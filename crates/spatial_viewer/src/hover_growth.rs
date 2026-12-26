@@ -15,7 +15,8 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedNode, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
-    hud_gizmo_rect, Animation, AnimationSettings, BillboardFacingSettings, HudPanels, HudVisibility,
+    drawn_rect, hud_gizmo_rect, Animation, AnimationSettings, BillboardFacingSettings, HudPanels,
+    HudVisibility,
 };
 
 use crate::base_atlas::BaseBillboardAtlas;
@@ -189,8 +190,11 @@ impl CoveredView<'_, '_> {
                         .any(|ancestor| self.roots.contains(ancestor))
             })
             .map(|(_, node, pose, _)| {
+                // In physical pixels, as the window's size here is.
+                let drawn = drawn_rect(node, pose);
+                let to_physical = node.inverse_scale_factor().recip();
                 in_view(
-                    Rect::from_center_size(pose.translation, node.size()),
+                    Rect::from_corners(drawn.min * to_physical, drawn.max * to_physical),
                     physical,
                 )
             })
@@ -307,7 +311,8 @@ pub(crate) fn grow_hovered_pictures(
             .as_ref()
             .map(|(billboard, transform, _, own_size)| {
                 let half = billboard.content_half_extents(cube_size.0) * *own_size;
-                (transform.translation, half)
+                // Which keeps its turn through a small one of the camera's.
+                (transform.translation, half, Some(transform.rotation))
             })
             .or_else(|| {
                 resting_picture(
@@ -318,16 +323,19 @@ pub(crate) fn grow_hovered_pictures(
                     simulation.as_deref(),
                     atlas.as_deref(),
                 )
+                .map(|(center, half)| (center, half, None))
             });
         let room = view
             .zip(place)
-            .map_or(1.0, |((pose, perspective), (center, half))| {
-                let rotation = billboard_rotation(
-                    (pose.translation - center).normalize_or(*pose.back()),
-                    *pose.back(),
-                    *pose.up(),
-                    facing.axis,
-                );
+            .map_or(1.0, |((pose, perspective), (center, half, turned))| {
+                let rotation = turned.unwrap_or_else(|| {
+                    billboard_rotation(
+                        (pose.translation - center).normalize_or(*pose.back()),
+                        *pose.back(),
+                        *pose.up(),
+                        facing.axis,
+                    )
+                });
                 let to_view = pose.rotation.inverse();
                 let tan_half = (perspective.fov * 0.5).tan();
                 room_to_grow(
@@ -373,6 +381,7 @@ mod tests {
     use crate::image_loading::make_test_resident;
     use crate::test_fixtures;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::math::Affine2;
     use bevy::time::TimeUpdateStrategy;
     use spatial_viewer_ui::BillboardFacingAxis;
     use std::time::Duration;
@@ -677,5 +686,54 @@ mod tests {
                 .unwrap();
             assert_eq!(on_loaded, hit);
         }
+    }
+
+    #[test]
+    fn a_loaded_picture_that_did_not_turn_with_the_camera_stays_on_the_view() {
+        let (mut app, camera) = growing_app(true, false);
+        // Room to grow by 7%, for one that is level with the view.
+        let half = crate::BILLBOARD_WORLD_SIZE * 0.5;
+        let tan = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
+        let away = half * 1.07 / tan;
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation
+            .z = 1.0 + away;
+        let world = app.world_mut();
+        let mut pictures = world.query_filtered::<&mut Transform, With<MediaBillboard>>();
+        // Too little for `face_billboards_to_camera` to turn it back.
+        pictures.single_mut(world).unwrap().rotation = Quat::from_rotation_z(0.4f32.to_radians());
+        test_fixtures::advance_frames(&mut app, 60);
+        assert!(drawn_factor(&app) > 1.05, "{}", drawn_factor(&app));
+        let world = app.world_mut();
+        let drawn = *pictures.single(world).unwrap();
+        let top = drawn.transform_point(Vec3::new(half, half, 0.0)) - drawn.translation;
+        let reach = top.y / (away * tan);
+        assert!((0.999..1.0001).contains(&reach), "{reach}");
+    }
+
+    #[test]
+    fn a_panel_drawn_smaller_than_its_layout_covers_only_what_it_is_drawn_on() {
+        let mut app = test_fixtures::scene_app();
+        let window = UVec2::new(1000, 500);
+        test_fixtures::spawn_primary_window(app.world_mut(), window, None);
+        let drawer =
+            Affine2::from_scale_angle_translation(Vec2::splat(0.5), 0.0, Vec2::new(100.0, 125.0));
+        app.world_mut().spawn(HudPanels).with_child((
+            Interaction::None,
+            ComputedNode {
+                size: Vec2::new(400.0, 500.0),
+                ..default()
+            },
+            UiGlobalTransform::from(drawer),
+            InheritedVisibility::VISIBLE,
+        ));
+        let covered = app
+            .world_mut()
+            .run_system_once(|covered: CoveredView| covered.rects())
+            .unwrap();
+        // The left fifth of the window, and the upper half of it.
+        assert_eq!(covered[0], Rect::new(-1.0, 0.0, -0.6, 1.0));
     }
 }

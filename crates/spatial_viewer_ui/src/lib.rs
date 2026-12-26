@@ -2,8 +2,8 @@ mod animations_panel;
 mod camera_mode;
 mod choice_control;
 pub use choice_control::{
-    choice_form, combo_bounds, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim,
-    ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
+    choice_form, combo_bounds, drawn_rect, ChoiceForm, ComboChoices, ComboList, ComboOwner,
+    ComboScrim, ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
 mod components_page;
 mod context_menu;
