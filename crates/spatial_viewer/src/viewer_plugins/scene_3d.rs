@@ -1974,11 +1974,12 @@ mod tests {
 
         // Dragged, it keeps the pointer past its own shape.
         let button = crate::test_fixtures::mouse_button(&app, spatial_viewer_ui::Action::Select);
-        app.world_mut().write_message(MouseButtonInput {
-            button,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         crate::test_fixtures::set_primary_cursor(app.world_mut(), Some(Vec2::new(5.0, 5.0)));
         for _ in 0..3 {

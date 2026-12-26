@@ -19,8 +19,9 @@
 //! right-click is told as one on what is behind them. (The Discover panel only
 //! takes one where it has the pointer itself.)
 //!
-//! Each frame tells at most one press or release. When more happen in a slow
-//! frame, the next ones tell the others, each with its own time and place.
+//! A frame has at most one press or release, with the pointer where it was
+//! then: the viewer reads its input that way
+//! ([`InputFramesPlugin`]), here and everywhere else.
 //!
 //! Systems that act on the pointer only read the result: who is hovered, who
 //! was pressed, what the wheel turned over, who was right-clicked. None casts
@@ -51,13 +52,13 @@ mod tests;
 
 use bevy::camera::{Camera, RenderTarget};
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::ui::{ComputedNode, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::{
-    ContextMenuRootMarker, PauseMenuState, RenderResolutionSettings, UiInputCapture,
-    UiInputCaptureSystems, WorldRightClick,
+    ContextMenuRootMarker, InputFramesPlugin, PauseMenuState, RenderResolutionSettings,
+    UiInputCapture, UiInputCaptureSystems, WorldRightClick,
 };
 
 use crate::discover_world::DiscoverGalleryBillboard;
@@ -67,7 +68,7 @@ use crate::{cursor_to_render_target_position, FlyCamera};
 
 pub(crate) use look::{manage_right_drag_cursor, view_center, RightDragCursorState};
 pub(crate) use offers::{nearest_picture_hit, BillboardHit};
-use press::{Aim, Edge, Press, PressEdges, PressInput, PressPhase, PressedBy};
+use press::{Aim, Press, PressInput, PressPhase};
 
 /// Raw mouse motion (device pixels) a press must gather before it is a drag;
 /// below this it is a click.
@@ -104,11 +105,10 @@ pub(crate) struct ScenePointerPlugin;
 
 impl Plugin for ScenePointerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ScenePointer>()
+        app.add_plugins(InputFramesPlugin)
+            .init_resource::<ScenePointer>()
             .init_resource::<PointerOffers>()
             .init_resource::<RightDragCursorState>()
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
             .add_message::<WorldRightClick>()
             .configure_sets(
                 PreUpdate,
@@ -350,11 +350,10 @@ pub(crate) struct ScenePointer {
     aim: Aim,
     /// Where the window's cursor is, or the crosshair.
     free: Aim,
-    /// The view as last drawn.
-    view: GlobalTransform,
+    /// The camera as last drawn from.
+    view: Transform,
     owner: PointerOwner,
     press: Option<Press>,
-    edges: PressEdges,
     right_clicked: Option<PointerOwner>,
     /// This frame's wheel events, in notches, upward positive.
     wheel: Vec<f32>,
@@ -367,7 +366,6 @@ impl ScenePointer {
         self.owner = PointerOwner::Nobody;
         self.right_clicked = None;
         self.wheel.clear();
-        self.edges = PressEdges::default();
         if let Some(press) = &mut self.press {
             press.phase = PressPhase::Ended;
             press.clicks = false;
@@ -426,7 +424,7 @@ impl ScenePointer {
     pub(crate) fn pressed(&self) -> Option<&PointerOwner> {
         self.press
             .as_ref()
-            .filter(|press| press.phase == PressPhase::Began && press.by == PressedBy::Select)
+            .filter(|press| press.phase == PressPhase::Began && press.selects)
             .map(|press| &press.owner)
     }
 
@@ -510,11 +508,11 @@ impl ScenePointer {
             cursor,
             ..default()
         };
-        let mut press = Press::beginning(owner, aim, &GlobalTransform::IDENTITY);
+        let by = spatial_viewer_ui::Input::INTERFACE;
+        let mut press = Press::new(owner, by, aim, &Transform::IDENTITY);
         press.phase = PressPhase::Held;
+        press.travelled = if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 };
         self.press = Some(press);
-        let travelled = if dragging { DRAG_MOTION_THRESHOLD } else { 0.0 };
-        self.edges.hold_for_test(travelled);
     }
 }
 
@@ -525,7 +523,16 @@ struct PointerView<'w, 's> {
     passthrough: Option<Res<'w, LivePassthrough>>,
     right_drag: Res<'w, RightDragCursorState>,
     window: Query<'w, 's, (&'static Window, Option<&'static CursorOptions>), With<PrimaryWindow>>,
-    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<FlyCamera>>,
+    camera: Query<
+        'w,
+        's,
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static Transform,
+        ),
+        With<FlyCamera>,
+    >,
 }
 
 /// Logical pointer position on the view's window. While the window lets the
@@ -602,7 +609,6 @@ fn aim_scene_pointer(
     capture: Option<Res<UiInputCapture>>,
     interface: DrawnInterface,
     open_menus: OpenMenus,
-    input: PressInput,
     surfaces: Query<&GlobalTransform>,
     mut pointer: ResMut<ScenePointer>,
     mut offers: ResMut<PointerOffers>,
@@ -618,12 +624,12 @@ fn aim_scene_pointer(
     offers.offered.clear();
     offers.claim = None;
     offers.menu_on = None;
-    let (Ok((window, options)), Ok((camera, drawn_from))) =
+    let (Ok((window, options)), Ok((camera, drawn_from, pose))) =
         (view.window.single(), view.camera.single())
     else {
         return;
     };
-    pointer.view = *drawn_from;
+    pointer.view = *pose;
     let size = window.resolution.physical_size();
     let size = view
         .render_resolution
@@ -648,9 +654,7 @@ fn aim_scene_pointer(
         host_cursor
     };
     pointer.free = cursor.map_or_else(Aim::default, aim_at);
-    // One that has ended already, and only waits to be told so, is not
-    // followed any more.
-    if let Some(press) = pointer.press.as_mut().filter(|_| pointer.edges.is_told()) {
+    if let Some(press) = &mut pointer.press {
         if view.right_drag.has_pointer() {
             press.drift(host_cursor, &surfaces);
         } else {
@@ -684,19 +688,16 @@ fn aim_scene_pointer(
         return;
     }
     pointer.owner = PointerOwner::Space;
-    // Whoever holds a press keeps the pointer, so nothing is hit-tested until
-    // the next one.
-    if !pointer.holds() || input.pressed_now() {
+    // Whoever holds a press keeps the pointer, so nothing is hit-tested.
+    if !pointer.holds() {
         offers.cursor = pointer.free.cursor;
         offers.ray = pointer.free.ray;
     }
 }
 
-/// Picks who has the pointer, and tells the next press or release.
+/// Picks who has the pointer, and tells a press or release.
 fn resolve_scene_pointer(
-    time: Option<Res<Time<Real>>>,
     input: PressInput,
-    mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
     mut right_clicks: MessageReader<WorldRightClick>,
     offers: Res<PointerOffers>,
@@ -706,10 +707,6 @@ fn resolve_scene_pointer(
     mut pointer: ResMut<ScenePointer>,
 ) {
     let pointer = &mut *pointer;
-    let mut travelled: f32 = motion.read().map(|motion| motion.delta.length()).sum();
-    if right_drag.has_pointer() {
-        travelled = 0.0;
-    }
     pointer.wheel.clear();
     let notches = wheel.read().map(spatial_viewer_ui::wheel_notches);
     pointer.wheel.extend(notches);
@@ -720,7 +717,6 @@ fn resolve_scene_pointer(
         return;
     }
 
-    let now = time.as_deref().map_or(0.0, Time::elapsed_secs);
     let owner_among = |place: &PointerOwner, layers: fn(PointerLayer) -> bool| {
         if *place != PointerOwner::Space {
             return place.clone();
@@ -745,37 +741,18 @@ fn resolve_scene_pointer(
         None => owner_among(&place, |_| true),
     };
 
-    let begin = Press::beginning(hovered.clone(), pointer.free, &pointer.view);
-    // One that is still to be told is where the pointer is.
-    let held = pointer
-        .press
-        .as_ref()
-        .filter(|_| pointer.edges.is_told())
-        .map_or(begin.aim, |press| press.aim);
-    pointer.edges.read(&input, now, travelled, held, &begin);
-    match (pointer.edges.pop(), &mut pointer.press) {
-        (Some(Edge::Begin(press)), _) => pointer.press = Some(press),
-        (Some(Edge::End { aim, clicks }), Some(press)) => {
-            press.phase = PressPhase::Ended;
-            press.aim = aim;
-            press.clicks = clicks;
+    match &mut pointer.press {
+        Some(press) => press.go_on(&input, right_drag.pointer_travel()),
+        None => {
+            pointer.press = Press::beginning(&input, &hovered, pointer.free, &pointer.view);
         }
-        (None, Some(press)) => {
-            press.phase = PressPhase::Held;
-            press.travelled = pointer.edges.travelled();
-        }
-        (_, None) => {}
     }
 
     if right_clicked {
         pointer.right_clicked = Some(match (&offers.claim, &pointer.press) {
             (Some(claim), _) => PointerOwner::Target(claim.clone()),
             // What is dragged over the interface has no menu there.
-            (None, Some(press))
-                if press.phase != PressPhase::Began && place != PointerOwner::Interface =>
-            {
-                press.owner.clone()
-            }
+            (None, Some(press)) if place != PointerOwner::Interface => press.owner.clone(),
             (None, _) => owner_among(&place, |layer| layer == PointerLayer::Scene),
         });
     }

@@ -284,9 +284,10 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .clear();
-            app.world_mut().write_message(MouseMotion {
-                delta: Vec2::splat(60.),
-            });
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: Vec2::splat(60.),
+                }));
             let offset = edge.as_vec2() * 80. * FRAME_PIXEL;
             move_to(&mut app, rect.center() + offset);
             let sample = events

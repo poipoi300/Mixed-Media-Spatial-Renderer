@@ -1053,12 +1053,7 @@ pub fn handle_selection_and_drag(
             last_ray: view_ray,
             last_view: *camera_transform,
         }));
-        // If no wheel tick arrived on the grab frame itself, finish here; if
-        // one did, fall straight through so it adjusts distance immediately
-        // (`apply_fly_speed_wheel` runs after selection and sees the hold).
-        if pointer.wheel() == 0.0 {
-            return;
-        }
+        return;
     }
 
     if selection.press.is_none() {
@@ -2534,7 +2529,7 @@ mod tests {
     use crate::scene_pointer::{
         PointerSurface, RegionShape, ScenePointerPlugin, DRAG_MOTION_THRESHOLD,
     };
-    use crate::test_fixtures::{mouse_button, scroll, start_looking, stop_looking};
+    use crate::test_fixtures::{mouse_button, run_input, scroll, start_looking, stop_looking};
     use bevy::input::mouse::MouseMotion;
 
     /// A surface that moves by `grab`, and is `bounds` big.
@@ -2893,8 +2888,7 @@ mod tests {
             "free-drag release with snap_to_grid must snap placeable: got {snapped:?}, expected {expected_snap:?}"
         );
 
-        // Same-frame press + wheel tick on a Placeable must move it immediately
-        // instead of discarding the wheel tick on the grab frame.
+        // A wheel tick right after the press on a Placeable moves it.
         {
             use bevy::camera::RenderTargetInfo;
 
@@ -2933,6 +2927,7 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .press(select);
+            app.update();
             scroll(app.world_mut(), 1.0);
         }
         let speed_before_grab = app
@@ -2940,23 +2935,23 @@ mod tests {
             .resource::<spatial_viewer_ui::NavigationSettings>()
             .base_speed;
         app.update();
-        let same_frame_z = app
+        let next_frame_z = app
             .world()
             .get::<Transform>(placeable)
             .unwrap()
             .translation
             .z;
-        let expected_same_frame = -10.0 * DRAG_DISTANCE_SCROLL_FACTOR;
+        let expected = -10.0 * DRAG_DISTANCE_SCROLL_FACTOR;
         assert!(
-            (same_frame_z - expected_same_frame).abs() < 1e-4,
-            "same-frame grab + wheel must adjust distance immediately: got z={same_frame_z}, expected {expected_same_frame}"
+            (next_frame_z - expected).abs() < 1e-4,
+            "a wheel tick after the grab must adjust distance: got z={next_frame_z}, expected {expected}"
         );
         assert_eq!(
             app.world()
                 .resource::<spatial_viewer_ui::NavigationSettings>()
                 .base_speed,
             speed_before_grab,
-            "same-frame grab + wheel must not alter fly speed"
+            "a wheel tick after the grab must not alter fly speed"
         );
 
         // Same-frame empty-space press + wheel must NOT discard the wheel tick:
@@ -3815,7 +3810,7 @@ mod tests {
     fn simultaneous_left_hold_and_right_drag_from_rest_and_deferred_restore() {
         use bevy::camera::CameraProjection;
         use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
-        use bevy::window::{CursorGrabMode, CursorOptions};
+        use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions};
 
         for defer_restore in [false, true] {
             let mut app = crate::test_fixtures::scene_app();
@@ -3917,11 +3912,12 @@ mod tests {
             let look = mouse_button_for(&app, Action::Look);
 
             // 1. Fresh left press on stationary gallery bar (`dragging` starts false!).
-            app.world_mut().write_message(MouseButtonInput {
-                button: select,
-                state: ButtonState::Pressed,
-                window: window_entity,
-            });
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: select,
+                    state: ButtonState::Pressed,
+                    window: window_entity,
+                }));
             app.update();
             assert!(
                 matches!(
@@ -3946,15 +3942,23 @@ mod tests {
                 .get_mut::<Window>(window_entity)
                 .unwrap()
                 .set_cursor_position(Some(start_screen + first_look_delta));
-            app.world_mut().write_message(MouseButtonInput {
-                button: look,
-                state: ButtonState::Pressed,
-                window: window_entity,
-            });
-            app.world_mut().write_message(MouseMotion {
-                delta: first_look_delta,
-            });
-            app.update();
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: look,
+                    state: ButtonState::Pressed,
+                    window: window_entity,
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(CursorMoved {
+                    window: window_entity,
+                    position: start_screen + first_look_delta,
+                    delta: Some(first_look_delta),
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: first_look_delta,
+                }));
+            run_input(&mut app);
 
             let cam_after_first = *app.world().get::<Transform>(camera_entity).unwrap();
             let bar_after_first = *app.world().get::<Transform>(placeable).unwrap();
@@ -3993,15 +3997,17 @@ mod tests {
                     .rotation,
             )
             .0;
-            app.world_mut().write_message(MouseMotion {
-                delta: Vec2::new(14.0, 0.0),
-            });
-            app.world_mut().write_message(MouseButtonInput {
-                button: look,
-                state: ButtonState::Released,
-                window: window_entity,
-            });
-            app.update();
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                    delta: Vec2::new(14.0, 0.0),
+                }));
+            app.world_mut()
+                .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                    button: look,
+                    state: ButtonState::Released,
+                    window: window_entity,
+                }));
+            run_input(&mut app);
 
             let yaw_after_release = crate::camera_look::yaw_pitch_from_rotation(
                 app.world()
@@ -4258,15 +4264,17 @@ mod tests {
         let look = mouse_button(&app, Action::Look);
 
         // Start and establish an ordinary look-drag with NO selection held.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(20.0, 0.0),
-        });
-        app.update();
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button: look,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseMotion {
+                delta: Vec2::new(20.0, 0.0),
+            }));
+        run_input(&mut app);
         assert!(
             app.world()
                 .resource::<crate::RightDragCursorState>()
@@ -4276,11 +4284,12 @@ mod tests {
 
         // Release right button: cursor unlocks at center and must NOT queue a
         // deferred next-frame center warp.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(bevy::window::WindowEvent::from(MouseButtonInput {
+                button: look,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
         assert_eq!(
             app.world()
@@ -4990,9 +4999,9 @@ mod tests {
                 world.resource::<SelectionState>().holds_item(),
                 "the press takes the item"
             );
-            world.write_message(MouseMotion {
+            world.write_message(bevy::window::WindowEvent::from(MouseMotion {
                 delta: Vec2::splat(DRAG_MOTION_THRESHOLD),
-            });
+            }));
             hold
         }
 

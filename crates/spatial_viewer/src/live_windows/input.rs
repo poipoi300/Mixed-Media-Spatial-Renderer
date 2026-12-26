@@ -17,17 +17,19 @@
 
 use std::collections::HashMap;
 
-use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, NativeKey};
-use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::ecs::message::MessageCursor;
+use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
+use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper, WindowEvent};
 use desktop_windows::{
     Foreground, FrameProjection, Passthrough, PassthroughAim, PassthroughEvent, PointerButton,
     ScanCode, WindowId,
 };
 use spatial_viewer_ui::{
-    Action, ContextMenu, ControlInput, PauseMenuState, TextEntry, UiInputCapture, ViewerNotices,
+    Action, ContextMenu, ControlInput, InputFrames, PauseMenuState, TextEntry, UiInputCapture,
+    ViewerNotices,
 };
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
@@ -217,21 +219,21 @@ pub(super) fn route_live_window_right_clicks(
 /// leaves arranging, as a click on empty world does: it clears the
 /// selection. A release key gives the keyboard back.
 ///
-/// Bevy releases every key it holds on a frame the view loses the keyboard
-/// (which happens as a click mid-look reaches a window), after reading that
-/// frame's key events. So on such a frame the reported keys wait, and the
-/// next frame presses again every reported key still held.
+/// Bevy releases every key it holds when the view loses the keyboard (which
+/// happens as a click mid-look reaches a window), so those reported and still
+/// held are pressed again after that.
 pub(super) fn deliver_passthrough_input(
     passthrough: Res<LivePassthrough>,
     host: Query<Entity, With<PrimaryWindow>>,
     mut selection: ResMut<SelectionState>,
-    mut buttons: MessageWriter<MouseButtonInput>,
-    mut motion: MessageWriter<MouseMotion>,
-    mut keys: MessageWriter<KeyboardInput>,
-    mut focus_lost: MessageReader<KeyboardFocusLost>,
+    mut stream: ResMut<Messages<WindowEvent>>,
+    mut seen: Local<MessageCursor<WindowEvent>>,
     mut notices: ResMut<ViewerNotices>,
-    mut reported: Local<ReportedKeys>,
+    mut held: Local<HashMap<KeyCode, ScanCode>>,
 ) {
+    let lost_keyboard = seen
+        .read(&stream)
+        .any(|event| matches!(event, WindowEvent::KeyboardFocusLost(_)));
     let Some(session) = passthrough.session() else {
         return;
     };
@@ -253,7 +255,7 @@ pub(super) fn deliver_passthrough_input(
         let logical_key = Key::Unidentified(NativeKey::Xkb(key.0 + 8));
         #[cfg(not(target_os = "linux"))]
         let logical_key = Key::Unidentified(NativeKey::Windows(key.0 as u16));
-        KeyboardInput {
+        WindowEvent::from(KeyboardInput {
             key_code,
             // The character a key types depends on the application's keyboard
             // layout, which the viewer cannot read; its controls go by key code.
@@ -262,19 +264,11 @@ pub(super) fn deliver_passthrough_input(
             text: None,
             repeat: false,
             window,
-        }
+        })
     };
-    let reported = &mut *reported;
-    let mut key_events = Vec::new();
-    if std::mem::take(&mut reported.press_held_again) {
-        key_events.extend(
-            reported
-                .held
-                .iter()
-                .map(|(&key_code, &key)| key_event(key_code, key, true)),
-        );
+    if lost_keyboard {
+        stream.write_batch(held.iter().map(|(&code, &key)| key_event(code, key, true)));
     }
-    key_events.append(&mut reported.waiting);
     for event in session.take_events() {
         match event {
             PassthroughEvent::WindowPressed(_) => {
@@ -282,35 +276,29 @@ pub(super) fn deliver_passthrough_input(
             }
             PassthroughEvent::ReleaseKeyPressed => session.take_foreground(),
             PassthroughEvent::HostButton { button, pressed } => {
-                buttons.write(MouseButtonInput {
+                stream.write(WindowEvent::from(MouseButtonInput {
                     button: mouse_button(button),
                     state: state(pressed),
                     window,
-                });
+                }));
             }
             PassthroughEvent::Key { key, pressed } => {
                 let Some(key_code) = key_code(key) else {
                     continue;
                 };
                 if pressed {
-                    reported.held.insert(key_code, key);
+                    held.insert(key_code, key);
                 } else {
-                    reported.held.remove(&key_code);
+                    held.remove(&key_code);
                 }
-                key_events.push(key_event(key_code, key, pressed));
+                stream.write(key_event(key_code, key, pressed));
             }
             PassthroughEvent::PointerMotion { dx, dy } => {
-                motion.write(MouseMotion {
+                stream.write(WindowEvent::from(MouseMotion {
                     delta: Vec2::new(dx, dy),
-                });
+                }));
             }
         }
-    }
-    if focus_lost.read().count() > 0 {
-        reported.waiting = key_events;
-        reported.press_held_again = true;
-    } else {
-        keys.write_batch(key_events);
     }
 }
 
@@ -329,22 +317,12 @@ pub(super) fn forward_host_input_to_session(
     contents: Query<&GlobalTransform, With<LiveWindowContent>>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     host: Query<&Window, With<PrimaryWindow>>,
-    mut button_events: MessageReader<MouseButtonInput>,
-    mut wheel_events: MessageReader<MouseWheel>,
-    mut key_events: MessageReader<KeyboardInput>,
-    mut focus_lost: MessageReader<KeyboardFocusLost>,
+    input: Res<InputFrames>,
 ) {
     let passthrough = &mut *passthrough;
     let Some(session) = passthrough.session.as_ref() else {
-        button_events.clear();
-        wheel_events.clear();
-        key_events.clear();
-        focus_lost.clear();
         return;
     };
-    if focus_lost.read().count() > 0 {
-        session.release_host_input();
-    }
     // A button or the wheel on the interface, or on something of the viewer's
     // own that takes the pointer, is not for a window.
     let viewer_has_pointer = match pointer.owner() {
@@ -383,50 +361,47 @@ pub(super) fn forward_host_input_to_session(
         }
     }
 
-    for event in button_events.read() {
-        let Some(button) = pointer_button(event.button) else {
-            continue;
-        };
-        let pressed = event.state.is_pressed();
-        if pressed && viewer_has_pointer {
-            let window_has_keyboard =
-                matches!(session.foreground(), Foreground::Window(id) if id.is_embedded());
-            if window_has_keyboard && takes_keyboard_back(button) {
-                session.take_foreground();
-            }
-            continue;
-        }
-        session.forward_host_button(button, pressed);
-    }
-
-    if viewer_has_pointer {
-        wheel_events.clear();
-    } else {
-        for wheel in wheel_events.read() {
-            let discrete = matches!(wheel.unit, MouseScrollUnit::Line);
-            // Bevy/winit positive Y scrolls up; Wayland positive vertical axis
-            // scrolls down.
-            session.forward_host_wheel(-f64::from(wheel.x), -f64::from(wheel.y), discrete);
-        }
-    }
-
     let suppress_presses =
         spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
             || text_entry.is_active();
-    for key in key_events.read() {
-        // Wayland clients handle key repeat themselves; forwarding Bevy's
-        // host repeat events would double-repeat held keys.
-        if key.repeat {
-            continue;
-        }
-        let pressed = key.state.is_pressed();
-        // Always let releases through so keys never stick if a menu or text
-        // field opened while a key was held.
-        if pressed && suppress_presses {
-            continue;
-        }
-        if let Some(code) = scan_code(key.key_code) {
-            session.forward_host_key(code, pressed);
+    for event in input.events() {
+        match event {
+            WindowEvent::KeyboardFocusLost(_) => session.release_host_input(),
+            WindowEvent::MouseButtonInput(event) => {
+                let Some(button) = pointer_button(event.button) else {
+                    continue;
+                };
+                let pressed = event.state.is_pressed();
+                if pressed && viewer_has_pointer {
+                    let window_has_keyboard =
+                        matches!(session.foreground(), Foreground::Window(id) if id.is_embedded());
+                    if window_has_keyboard && takes_keyboard_back(button) {
+                        session.take_foreground();
+                    }
+                    continue;
+                }
+                session.forward_host_button(button, pressed);
+            }
+            WindowEvent::MouseWheel(wheel) if !viewer_has_pointer => {
+                let discrete = matches!(wheel.unit, MouseScrollUnit::Line);
+                // Bevy/winit positive Y scrolls up; Wayland positive vertical
+                // axis scrolls down.
+                session.forward_host_wheel(-f64::from(wheel.x), -f64::from(wheel.y), discrete);
+            }
+            // Wayland clients handle key repeat themselves; forwarding Bevy's
+            // host repeat events would double-repeat held keys.
+            WindowEvent::KeyboardInput(key) if !key.repeat => {
+                let pressed = key.state.is_pressed();
+                // Always let releases through so keys never stick if a menu or
+                // text field opened while a key was held.
+                if pressed && suppress_presses {
+                    continue;
+                }
+                if let Some(code) = scan_code(key.key_code) {
+                    session.forward_host_key(code, pressed);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -447,18 +422,6 @@ fn pointer_button(button: MouseButton) -> Option<PointerButton> {
         MouseButton::Forward => Some(PointerButton::Forward),
         MouseButton::Other(_) => None,
     }
-}
-
-/// The keys passthrough reported, for [`deliver_passthrough_input`].
-#[derive(Default)]
-pub(super) struct ReportedKeys {
-    /// Reported pressed and not yet released, by key code.
-    held: HashMap<KeyCode, ScanCode>,
-    /// Key events kept back from a frame on which the view lost the
-    /// keyboard.
-    waiting: Vec<KeyboardInput>,
-    /// Bevy released every key last frame: press the held ones again.
-    press_held_again: bool,
 }
 
 fn mouse_button(button: PointerButton) -> MouseButton {

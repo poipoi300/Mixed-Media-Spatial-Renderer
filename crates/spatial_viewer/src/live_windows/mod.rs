@@ -19,13 +19,13 @@ mod scan_codes;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::CameraUpdateSystems;
-use bevy::input::InputSystems;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::transform::TransformSystems;
 use desktop_windows::{FramePacing, WindowCapture, WindowId};
 use spatial_viewer_ui::{
-    update_typing_focus, ContextMenuPlugin, ContextMenuSystems, WindowKeyboardFocus, WindowPicker,
+    update_typing_focus, ContextMenuPlugin, ContextMenuSystems, InputFrameSystems,
+    WindowKeyboardFocus, WindowPicker,
 };
 
 use crate::manual_spacing::{handle_selection_and_drag, Placeable};
@@ -78,7 +78,7 @@ impl Plugin for LiveWindowsPlugin {
             )
             .add_systems(
                 PreUpdate,
-                input::deliver_passthrough_input.before(InputSystems),
+                input::deliver_passthrough_input.before(InputFrameSystems),
             )
             .add_systems(
                 Update,

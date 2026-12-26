@@ -2826,12 +2826,13 @@ mod tests {
     use crate::image_loading::{billboard_rotation, BillboardWorldSize, MediaBillboard};
     use crate::manual_spacing::HeldFacing;
     use crate::scene_pointer::ScenePointerPlugin;
-    use crate::test_fixtures::{mouse_button, set_primary_cursor};
+    use crate::test_fixtures::{mouse_button, run_input, set_primary_cursor};
     use crate::video_controls::ray_rect_hit;
     use bevy::input::mouse::MouseButtonInput;
     use bevy::input::{ButtonState, InputPlugin};
     use bevy::prelude::MouseButton as Pointer;
     use bevy::time::TimeUpdateStrategy;
+    use bevy::window::WindowEvent;
 
     /// The Discover panel, 10 units ahead of a camera with an 800 by 600
     /// view: its geometry, and the pose of its root.
@@ -4345,11 +4346,12 @@ mod tests {
             .query_filtered::<Entity, With<PrimaryWindow>>()
             .single(app.world())
             .unwrap();
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         {
             let world = app.world();
@@ -4390,18 +4392,20 @@ mod tests {
             .resource_mut::<Panel>()
             .world_commands
             .clear();
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Released,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Released,
+                window,
+            }));
         app.update();
         set_primary_cursor(app.world_mut(), Some(Vec2::new(400.0, 300.0)));
-        app.world_mut().write_message(MouseButtonInput {
-            button: Pointer::Left,
-            state: ButtonState::Pressed,
-            window,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: Pointer::Left,
+                state: ButtonState::Pressed,
+                window,
+            }));
         app.update();
         let world = app.world();
         assert!(world.resource::<DiscoverUiPointer>().cursor.is_none());
@@ -5464,11 +5468,11 @@ mod tests {
             .single(app.world())
             .unwrap();
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select,
                 state: bevy::input::ButtonState::Pressed,
                 window,
-            });
+            }));
         app.update();
         let activated = app
             .world_mut()
@@ -5510,11 +5514,12 @@ mod tests {
             .sensitivity = 0.01;
 
         // 1. Hold left mouse button while hovering over the Discover gallery surface.
-        app.world_mut().write_message(MouseButtonInput {
-            button: select_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: select_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
         assert!(
             app.world().resource::<UiInputCapture>().pointer_over_ui,
@@ -5526,15 +5531,17 @@ mod tests {
         );
 
         // 2. While STILL holding left click, press right click and drag the mouse.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(24.0, -12.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(24.0, -12.0),
+            }));
         app.update();
 
         let view = app.world().get::<Transform>(camera_entity).unwrap();
@@ -5551,11 +5558,12 @@ mod tests {
         );
 
         // 3. Release right click after look-drag: no WorldRightClick emitted.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
         assert_eq!(
             app.world().resource::<Messages<WorldRightClick>>().len(),
@@ -5581,11 +5589,12 @@ mod tests {
             "open context menu sets context_menu_open through ContextMenuPlugin"
         );
         let yaw_before = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
         assert!(
             app.world()
@@ -5593,9 +5602,10 @@ mod tests {
                 .is_open(),
             "raw right press alone must not prematurely act on an open context menu"
         );
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(20.0, 0.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(20.0, 0.0),
+            }));
         app.update();
         assert!(
             (camera_yaw(&app, camera_entity) - yaw_before).abs() > 0.04,
@@ -5607,31 +5617,35 @@ mod tests {
                 .is_open(),
             "crossing the look-drag threshold must dismiss the open context menu"
         );
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
         app.update();
 
         // 5. Sub-threshold jitter on a plain right-click never nudges the camera
         //    and cleanly emits WorldRightClick on release.
         let yaw_before_click = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(1.5, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(1.5, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert_eq!(
             camera_yaw(&app, camera_entity),
             yaw_before_click,
@@ -5660,21 +5674,24 @@ mod tests {
             );
         app.update();
         let yaw_before_flick = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(24.0, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(24.0, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert_eq!(
             app.world().resource::<Messages<WorldRightClick>>().len(),
             0,
@@ -5693,15 +5710,17 @@ mod tests {
 
         // 7. Releasing an already-established look-drag with motion arriving on
         //    the release frame applies that final delta and emits no click.
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Pressed,
-            window: window_entity,
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Pressed,
+                window: window_entity,
+            }));
         app.update();
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(18.0, 0.0),
-        });
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(18.0, 0.0),
+            }));
         app.update();
         assert!(
             app.world()
@@ -5710,15 +5729,17 @@ mod tests {
             "look-drag is established before release"
         );
         let yaw_before_established_release = camera_yaw(&app, camera_entity);
-        app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(16.0, 0.0),
-        });
-        app.world_mut().write_message(MouseButtonInput {
-            button: look_button,
-            state: ButtonState::Released,
-            window: window_entity,
-        });
-        app.update();
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(16.0, 0.0),
+            }));
+        app.world_mut()
+            .write_message(WindowEvent::from(MouseButtonInput {
+                button: look_button,
+                state: ButtonState::Released,
+                window: window_entity,
+            }));
+        run_input(&mut app);
         assert!(
             (camera_yaw(&app, camera_entity)
                 - yaw_before_established_release)
@@ -5783,11 +5804,11 @@ mod tests {
             .resource_mut::<PauseMenuState>()
             .open_discovery();
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Pressed,
                 window: window_entity,
-            });
+            }));
         app.update();
         assert!(
             app.world().resource::<Panel>().world_commands.is_empty(),
@@ -5796,22 +5817,22 @@ mod tests {
 
         // Close 2D overlay while still in 2D mode: return icon becomes clickable again!
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Released,
                 window: window_entity,
-            });
+            }));
         app.world_mut()
             .resource_mut::<PauseMenuState>()
             .close_discovery();
         app.update();
 
         app.world_mut()
-            .write_message(bevy::input::mouse::MouseButtonInput {
+            .write_message(WindowEvent::from(bevy::input::mouse::MouseButtonInput {
                 button: select_button,
                 state: bevy::input::ButtonState::Pressed,
                 window: window_entity,
-            });
+            }));
         app.update();
         assert!(
             matches!(
@@ -6186,11 +6207,12 @@ mod tests {
         let cursor = |app: &App| app.world().resource::<DiscoverUiPointer>().cursor;
         let select = |app: &mut App, state| {
             let button = mouse_button(app, spatial_viewer_ui::Action::Select);
-            app.world_mut().write_message(MouseButtonInput {
-                button,
-                state,
-                window,
-            });
+            app.world_mut()
+                .write_message(WindowEvent::from(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                }));
         };
 
         // Pressed on the panel, as on a slider, which something then covers.

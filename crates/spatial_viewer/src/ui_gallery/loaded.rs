@@ -4,8 +4,8 @@
 //! with panels of their own.
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
+use bevy::window::WindowEvent;
 use serde_json::json;
 use spatial_api::{
     ControlPanel, ControlValue, ControlValues, PluginResolveResponse, PluginRole,
@@ -38,7 +38,7 @@ const LONG_ERROR: &str = "The host answered 502 Bad Gateway while reading \
 /// Everything the second pass fills in that the first one leaves alone.
 #[derive(SystemParam)]
 pub struct Loaded<'w> {
-    keyboard: MessageWriter<'w, KeyboardInput>,
+    keyboard: MessageWriter<'w, WindowEvent>,
     components: Option<ResMut<'w, ComponentsPage>>,
     focus: ResMut<'w, MenuFocus>,
     folders: ResMut<'w, FolderControls>,
@@ -128,7 +128,8 @@ impl Loaded<'_> {
 
     /// Tab, as the keyboard sends it.
     pub(super) fn press_tab(&mut self) {
-        self.keyboard.write_batch(tab_key_events());
+        let events = tab_key_events().map(WindowEvent::from);
+        self.keyboard.write_batch(events);
     }
 }
 

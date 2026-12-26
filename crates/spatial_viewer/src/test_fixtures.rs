@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 use bevy::camera::{RenderTarget, RenderTargetInfo};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
-use bevy::window::{CursorOptions, PrimaryWindow, WindowResolution};
+use bevy::window::{CursorOptions, PrimaryWindow, WindowEvent, WindowResolution};
 use spatial_api::{PointStatus, ProjectionPage, SpatialApiClient};
 use spatial_geometry::{bounds_of, Bounds3};
 use spatial_viewer_ui::{
     Action, AnimationSettings, BillboardControls, BillboardFacingSettings, BillboardStats,
     ControlBindings, ControlInputState, ControlPanelState, FolderControls, HudVisibility,
-    MenuCombobox, NavigationSettings, NavigationTargets, PauseMenuState, PlaybackSettings,
-    PluginsPanel, RenderResolutionSettings, SelectionBox, StartMenuState, TextEntry, TypingFocus,
-    UiInputCapture, ViewSettings, ViewerNotices, WorldRightClick,
+    InputFrames, MenuCombobox, NavigationSettings, NavigationTargets, PauseMenuState,
+    PlaybackSettings, PluginsPanel, RenderResolutionSettings, SelectionBox, StartMenuState,
+    TextEntry, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices, WorldRightClick,
 };
 
 use crate::arrangement_history::ArrangementHistory;
@@ -297,23 +297,25 @@ pub(crate) fn key(app: &App, action: Action) -> KeyCode {
 
 /// Turns the wheel by `notches`, upward positive.
 pub(crate) fn scroll(world: &mut World, notches: f32) {
-    world.write_message(MouseWheel {
+    world.write_message(WindowEvent::from(MouseWheel {
         unit: bevy::input::mouse::MouseScrollUnit::Line,
         x: 0.0,
         y: notches,
         window: Entity::PLACEHOLDER,
-    });
+    }));
 }
 
-/// Starts looking around, from the next frame on: the look button goes down
+/// Starts looking around, from the next frame on: the look button is down
 /// and the mouse moves.
 pub(crate) fn start_looking(app: &mut App) {
     let look = mouse_button(app, Action::Look);
-    let world = app.world_mut();
-    world.resource_mut::<ButtonInput<MouseButton>>().press(look);
-    world.write_message(MouseMotion {
-        delta: Vec2::new(DRAG_MOTION_THRESHOLD, 0.0),
-    });
+    let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+    buttons.press(look);
+    app.update();
+    app.world_mut()
+        .write_message(WindowEvent::from(MouseMotion {
+            delta: Vec2::new(DRAG_MOTION_THRESHOLD, 0.0),
+        }));
 }
 
 /// Ends what [`start_looking`] started.
@@ -321,6 +323,16 @@ pub(crate) fn stop_looking(app: &mut App) {
     let look = mouse_button(app, Action::Look);
     let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
     buttons.release(look);
+}
+
+/// Runs frames until the viewer has had all the window's input so far.
+pub(crate) fn run_input(app: &mut App) {
+    loop {
+        app.update();
+        if !app.world().resource::<InputFrames>().is_waiting() {
+            return;
+        }
+    }
 }
 
 /// Lays interface nodes out as the viewer does, for tests of where they are.

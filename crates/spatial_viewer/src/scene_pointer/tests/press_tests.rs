@@ -1,23 +1,32 @@
 //! Presses and releases, and what those who drag something make of them.
 
+use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+use bevy::input::mouse::MouseButtonInput;
+use bevy::input::ButtonState;
 use bevy::time::TimeUpdateStrategy;
+use bevy::window::CursorMoved;
 use spatial_viewer_sandbox::PluginEvent;
-use spatial_viewer_ui::{BillboardControls, Chord, ControlBindings, Input, SelectionBox};
+use spatial_viewer_ui::{
+    BillboardControls, BillboardFacingAxis, BillboardFacingSettings, Chord, ControlBindings, Input,
+    InputFrames, Modifier, Modifiers, SelectionBox,
+};
 
 use super::*;
 use crate::audio_stream::AudioPlaybackState;
-use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable, PlaceableMoved};
+use crate::manual_spacing::{
+    handle_selection_and_drag, HeldFacing, ImagePointIndex, Placeable, PlaceableMoved,
+};
 use crate::test_fixtures::{key, start_looking, stop_looking};
-use crate::video_controls::{release_slider_drag, VideoControlsState};
+use crate::video_controls::{ray_plane_hit, release_slider_drag, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{handle_video_strip_input, strip_for_test};
 use crate::viewer_plugins::scene_3d::handle_plugin_3d_interactions;
 
 /// Off the middle of the view, which is where a look-drag has the cursor.
-const ASIDE: Vec2 = Vec2::new(900.0, 250.0);
+pub(super) const ASIDE: Vec2 = Vec2::new(900.0, 250.0);
 
 /// The pointer aside, with everyone there who drags something.
-fn view_with_draggers() -> View {
+pub(super) fn view_with_draggers() -> View {
     let mut view = View::over(&[]);
     view.app
         .init_resource::<VideoControlsState>()
@@ -56,8 +65,36 @@ fn spawn_placeable(view: &mut View, at: Vec3) -> Entity {
     item
 }
 
+/// The pose of the only picture, wherever it is shown.
+pub(super) fn picture_pose(world: &mut World) -> Transform {
+    let position = world.resource::<ExplorerScene>().image_points[0].position;
+    let mut pose = Transform::from_translation(position);
+    let mut cameras = world.query_filtered::<&Transform, With<FlyCamera>>();
+    let camera = cameras.single(world).unwrap();
+    let facing = world.resource::<BillboardFacingSettings>();
+    crate::folders::face_camera(&mut pose, camera, facing);
+    pose
+}
+
+/// Shows picture 1 alone, at `at`: loaded, or as a tile of the atlas.
+pub(super) fn spawn_picture(world: &mut World, at: Vec3, is_loaded: bool) {
+    let point = crate::test_fixtures::point(1, at);
+    world.insert_resource(ImagePointIndex::new(std::slice::from_ref(&point)));
+    world.resource_mut::<ExplorerScene>().image_points = vec![point.clone()];
+    if is_loaded {
+        let pose = picture_pose(world);
+        let (entity, _) = crate::image_loading::make_test_resident(world, point);
+        world
+            .entity_mut(entity)
+            .insert((pose, GlobalTransform::from(pose), Visibility::Visible));
+    } else {
+        let tile = BaseBillboardAtlas::showing_picture_at(at, BILLBOARD_WORLD_SIZE, true);
+        world.insert_resource(tile);
+    }
+}
+
 /// Everything a press drags that does not turn with the view.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Dragged {
     Arrow,
     SelectionBox,
@@ -215,7 +252,10 @@ fn a_held_press_has_no_pointer_while_the_user_looks_around() {
             assert_eq!(pointer.cursor(), None, "{context}");
             assert_eq!(pointer.render_position(), None, "{context}");
             assert_eq!((pointer.ray(), pointer.view_ray()), (None, None));
-            assert_eq!(point(pointer), on, "{context}");
+            let slip = point(pointer)
+                .zip(on)
+                .map_or(0.0, |(now, then)| now.distance(then));
+            assert!(slip < 1e-5, "{context}: it slipped by {slip}");
         }
         stop_looking(&mut view.app);
         view.frame();
@@ -256,73 +296,91 @@ fn the_crosshair_points_while_the_user_looks_around() {
     assert_eq!(pointer.cursor(), Some(View::SIZE.as_vec2() * 0.5));
 }
 
-#[test]
-fn every_press_and_release_is_told_in_its_order_and_place() {
-    const PRESS: bool = true;
-    const RELEASE: bool = false;
-    /// What the button did in each frame, the next one 100 pixels further
-    /// right and a second later; and what each told, in which frame's place.
-    type Case = (&'static [&'static [bool]], &'static [(&'static str, usize)]);
-    let cases: [Case; 4] = [
-        (
-            &[&[PRESS, RELEASE], &[], &[]],
-            &[("press", 0), ("click", 0), ("", 2)],
-        ),
-        (
-            &[&[PRESS], &[RELEASE, PRESS], &[], &[RELEASE], &[]],
-            &[
-                ("press", 0),
-                ("release", 1),
-                ("press", 1),
-                ("release", 3),
-                ("", 4),
-            ],
-        ),
-        (
-            &[&[PRESS, RELEASE, PRESS], &[RELEASE], &[], &[], &[]],
-            &[
-                ("press", 0),
-                ("click", 0),
-                ("press", 0),
-                ("release", 1),
-                ("", 4),
-            ],
-        ),
-        (
-            &[&[PRESS, RELEASE], &[PRESS, RELEASE], &[], &[], &[]],
-            &[
-                ("press", 0),
-                ("click", 0),
-                ("press", 1),
-                ("click", 1),
-                ("", 4),
-            ],
-        ),
-    ];
-    let place = |frame: usize| Vec2::new(300.0 + 100.0 * frame as f32, 400.0);
-    for (frames, told) in cases {
-        let mut view = View::over(&[]);
+/// A view that gets its input from the window, as events: any number of them
+/// in a frame, and the pointer already where the last one left it.
+pub(super) struct Live {
+    pub(super) view: View,
+    window: Entity,
+}
+
+impl Live {
+    pub(super) fn over(kinds: &[Kind]) -> Self {
+        Self::of(View::over(kinds))
+    }
+
+    pub(super) fn of(mut view: View) -> Self {
+        view.app.add_plugins(bevy::input::InputPlugin);
+        let world = view.app.world_mut();
+        let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+        let window = windows.single(world).unwrap();
         view.frame();
-        view.app.insert_resource(TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_secs(1),
-        ));
-        for (frame, turns) in frames.iter().enumerate() {
-            view.point_at(place(frame));
-            for down in *turns {
-                view.button(Action::Select, *down);
-            }
-            let pointer = view.frame();
-            let edge = match (pointer.pressed(), pointer.ended()) {
-                (Some(_), false) => "press",
-                (None, true) if pointer.clicked() => "click",
-                (None, true) => "release",
-                (None, false) => "",
-                (Some(_), true) => unreachable!("one a frame"),
-            };
-            let (expected, of) = told[frame];
-            assert_eq!(edge, expected, "frame {frame} of {frames:?}");
-            assert_eq!(pointer.cursor(), Some(place(of)), "{frame} of {frames:?}");
+        Self { view, window }
+    }
+
+    pub(super) fn send(&mut self, event: impl Into<WindowEvent>) {
+        self.view.app.world_mut().write_message(event.into());
+    }
+
+    pub(super) fn turn(&mut self, input: Input, down: bool) {
+        let window = self.window;
+        let state = if down {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        match input {
+            Input::Mouse(button) => self.send(MouseButtonInput {
+                button,
+                state,
+                window,
+            }),
+            Input::Key(key_code) => self.send(KeyboardInput {
+                key_code,
+                logical_key: Key::Unidentified(NativeKey::Unidentified),
+                state,
+                text: None,
+                repeat: false,
+                window,
+            }),
+            _ => unreachable!("a key or a button"),
         }
+    }
+
+    pub(super) fn cursor(&self) -> Vec2 {
+        let window = self.view.app.world().get::<Window>(self.window).unwrap();
+        window.cursor_position().unwrap()
+    }
+
+    pub(super) fn move_to(&mut self, position: Vec2) {
+        let delta = position - self.cursor();
+        self.view.point_at(position);
+        let window = self.window;
+        self.send(CursorMoved {
+            window,
+            position,
+            delta: Some(delta),
+        });
+        self.send(MouseMotion { delta });
+    }
+
+    pub(super) fn scroll(&mut self, notches: f32) {
+        scroll(self.view.app.world_mut(), notches);
+    }
+
+    /// Runs until all of it is told.
+    pub(super) fn frames(&mut self, mut each: impl FnMut(&mut View)) {
+        loop {
+            self.view.frame();
+            each(&mut self.view);
+            let input = self.view.app.world().resource::<InputFrames>();
+            if !input.is_waiting() {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn input(&self, action: Action) -> Input {
+        Input::Mouse(mouse_button(&self.view.app, action))
     }
 }
 
@@ -380,30 +438,141 @@ fn a_click_lets_go_before_the_next_press_takes_something() {
     for dragged in [Dragged::Slider, Dragged::Primitive] {
         let mut view = view_with_draggers();
         dragged.place(&mut view);
-        view.button(Action::Select, true);
-        view.button(Action::Select, false);
-        view.frame();
-        view.point_at(View::SIZE.as_vec2() * 0.5);
+        let middle = View::SIZE.as_vec2() * 0.5;
+        view.point_at(middle);
         view.place(Kind::LoadedPicture, NEAR);
-        view.button(Action::Select, true);
-        for (frame, picture_held) in [false, true, true].into_iter().enumerate() {
-            view.frame();
-            let context = format!("{dragged:?}, frame {frame}");
-            assert_eq!(dragged.dragged_to(&mut view), None, "{context}");
+        view.point_at(ASIDE);
+        let mut live = Live::of(view);
+        let select = live.input(Action::Select);
+        // All within one frame.
+        live.turn(select, true);
+        live.turn(select, false);
+        live.move_to(middle);
+        live.turn(select, true);
+        let mut held = Vec::new();
+        live.frames(|view| {
             let selection = view.app.world().resource::<SelectionState>();
-            assert_eq!(selection.holds_item(), picture_held, "{context}");
-        }
+            let picture = selection.holds_item();
+            held.push((picture, dragged.dragged_to(view).is_some()));
+        });
+        // A slider is held from its press on.
+        let slides = dragged == Dragged::Slider;
+        let expected = [(false, slides), (false, false), (true, false)];
+        assert_eq!(held, expected, "{dragged:?}");
     }
+}
+
+/// Where the placeable is that a view shows.
+fn item_at(view: &mut View) -> Vec3 {
+    let world = view.app.world_mut();
+    let mut items = world.query_filtered::<&Transform, With<Placeable>>();
+    items.single(world).unwrap().translation
+}
+
+#[test]
+fn clicks_and_drags_within_one_frame_are_what_they_were() {
+    let mut view = view_with_draggers();
+    let at = under_pointer(&mut view);
+    let item = spawn_placeable(&mut view, at);
+    let mut live = Live::of(view);
+    let select = live.input(Action::Select);
+    let clicks = |live: &mut Live| {
+        let mut clicks = 0;
+        live.frames(|view| {
+            let pointer = view.app.world().resource::<ScenePointer>();
+            clicks += usize::from(pointer.clicked());
+        });
+        clicks
+    };
+    for _ in 0..2 {
+        live.turn(select, true);
+        live.turn(select, false);
+    }
+    assert_eq!(clicks(&mut live), 2);
+    assert_eq!(item_at(&mut live.view), at);
+
+    live.turn(select, true);
+    live.move_to(ASIDE + Vec2::X * 120.0);
+    live.turn(select, false);
+    assert_eq!(clicks(&mut live), 0, "it is a drag");
+    let pose = GlobalTransform::from(*live.view.app.world().get::<Transform>(item).unwrap());
+    let (origin, toward) = live
+        .view
+        .app
+        .world()
+        .resource::<ScenePointer>()
+        .ray()
+        .unwrap();
+    let grabbed = ray_plane_hit(origin, toward, &pose).unwrap();
+    assert!(grabbed.length() < 1e-2, "it came along: {grabbed}");
+}
+
+#[test]
+fn a_press_ends_with_the_button_that_began_it() {
+    let mut live = Live::over(&[]);
+    let left = live.input(Action::Select);
+    let [control, _] = Modifier::Ctrl.keys().map(Input::Key);
+    let chord = Chord {
+        modifiers: Modifiers::CTRL,
+        ..Chord::plain(left)
+    };
+    let mut bindings = live.view.app.world_mut().resource_mut::<ControlBindings>();
+    bindings.set_slot(Action::Select, 0, Some(chord)).unwrap();
+    let holds = |live: &mut Live, input, down| {
+        live.turn(input, down);
+        live.view.frame().holds()
+    };
+    assert!(!holds(&mut live, control, true));
+    assert!(holds(&mut live, left, true));
+    assert!(holds(&mut live, control, false), "the button is still down");
+    // Neither does it take another binding for it to end.
+    let mut bindings = live.view.app.world_mut().resource_mut::<ControlBindings>();
+    bindings.set_slot(Action::Select, 0, None).unwrap();
+    assert!(live.view.frame().holds());
+    assert!(!holds(&mut live, left, false));
+    assert!(live.view.app.world().resource::<ScenePointer>().ended());
+}
+
+#[test]
+fn shift_and_the_wheel_stay_with_their_click() {
+    let mut view = view_with_draggers();
+    let at = under_pointer(&mut view);
+    spawn_picture(view.app.world_mut(), at, true);
+    let mut live = Live::of(view);
+    let select = live.input(Action::Select);
+    let shift = Input::Key(Modifier::Shift.keys()[0]);
+    let distance = |live: &mut Live| {
+        let pose = picture_pose(live.view.app.world_mut());
+        pose.translation.length()
+    };
+    let from = distance(&mut live);
+    let mut selection = live.view.app.world_mut().resource_mut::<SelectionState>();
+    selection.select_only([3], [], []);
+    // Turned before the press, the wheel is not for the picture.
+    live.scroll(5.0);
+    live.turn(shift, true);
+    live.turn(select, true);
+    live.turn(shift, false);
+    live.turn(select, false);
+    live.frames(|_| {});
+    let selection = live.view.app.world().resource::<SelectionState>();
+    assert!(selection.is_selected(3) && selection.is_selected(1));
+    assert!((distance(&mut live) - from).abs() < 1e-3);
+    // And during it, it is.
+    live.turn(select, true);
+    live.scroll(5.0);
+    live.turn(select, false);
+    live.scroll(-20.0);
+    live.frames(|_| {});
+    assert!(distance(&mut live) > from * 1.5);
 }
 
 #[test]
 fn a_drag_ends_and_settles_also_when_something_else_takes_the_pointer() {
     let ways_out: [fn(&mut View); 2] = [
-        // Let go, and pressed on the interface, within one frame.
         |view| {
             view.capture(|capture| capture.pointer_over_ui = true);
             view.button(Action::Select, false);
-            view.button(Action::Select, true);
         },
         |view| view.capture(|capture| capture.menu_open = true),
     ];

@@ -4,10 +4,11 @@
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use spatial_viewer_ui::{Action, ControlInput, PauseMenuState, UiInputCapture, WorldRightClick};
+use spatial_viewer_ui::{
+    Action, ControlInput, Input, PauseMenuState, UiInputCapture, WorldRightClick,
+};
 
 use super::{Press, ScenePointer};
-use crate::live_windows::LivePassthrough;
 
 /// Raw mouse motion (device pixels) a held right button must accumulate
 /// before it counts as a look-drag; below this it is a plain right click and
@@ -15,24 +16,20 @@ use crate::live_windows::LivePassthrough;
 const RIGHT_DRAG_MOTION_THRESHOLD: f32 = 4.0;
 
 /// Tracks a potential right-button look-drag so the cursor is hidden and
-/// pinned only once real drag motion happens — a plain right click never
+/// pinned only once real drag motion happens: a plain right click never
 /// touches the cursor.
 #[derive(Resource)]
 pub(crate) struct RightDragCursorState {
-    /// Cursor position (logical pixels) when the right button went down while
-    /// the scene was live; `None` while the button is up or a fullscreen modal
-    /// (`menu_open`) was open.
-    anchor: Option<Vec2>,
-    /// Raw motion magnitude accumulated since the press, before the drag threshold.
-    accumulated_motion: f32,
-    /// Raw motion vector buffered while below the drag threshold, flushed as
-    /// soon as the gesture classifies as a look-drag so no motion is lost and
-    /// sub-threshold plain clicks never nudge the camera.
-    pending_delta: Vec2,
-    /// Camera-look pointer delta classified for this frame (including a fast
-    /// flick that crosses the threshold on the release frame, or final motion
-    /// arriving on the release frame of an established look-drag).
+    /// What is held down to look around, over the live scene; `None` while
+    /// nothing is, or a fullscreen modal (`menu_open`) is open.
+    held: Option<Input>,
+    /// The mouse's motion since, until it is enough for a look-drag.
+    held_back: Vec2,
+    held_back_length: f32,
+    /// This frame's motion that turns the view.
     look_delta: Vec2,
+    /// How far the mouse moved the pointer this frame.
+    pointer_travel: f32,
     /// The pointer's place and motion are the view's this frame.
     has_pointer: bool,
     /// The threshold was crossed: the cursor is hidden and pinned to the
@@ -52,10 +49,11 @@ pub(crate) struct RightDragCursorState {
 impl Default for RightDragCursorState {
     fn default() -> Self {
         Self {
-            anchor: None,
-            accumulated_motion: 0.0,
-            pending_delta: Vec2::ZERO,
+            held: None,
+            held_back: Vec2::ZERO,
+            held_back_length: 0.0,
             look_delta: Vec2::ZERO,
+            pointer_travel: 0.0,
             has_pointer: false,
             dragging: false,
             pending_cursor_restore: None,
@@ -83,6 +81,11 @@ impl RightDragCursorState {
         self.look_delta
     }
 
+    /// How far the mouse moved the pointer this frame.
+    pub(super) fn pointer_travel(&self) -> f32 {
+        self.pointer_travel
+    }
+
     #[cfg(test)]
     pub(crate) fn set_defer_cursor_restore_for_test(&mut self, defer: bool) {
         self.defer_cursor_restore = defer;
@@ -93,10 +96,13 @@ impl RightDragCursorState {
 /// button is dragged anywhere over the live scene (including over HUD panels,
 /// live windows, open context menus, or the 3D Discover gallery), so hover
 /// effects follow the look crosshair, and shows it there again on release. A
-/// plain right click (no motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`, including
-/// release-frame motion) leaves the cursor untouched and emits
-/// [`WorldRightClick`]. Only fullscreen modal overlays (`menu_open`) suspend
-/// right-drag camera look.
+/// plain right click (no motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`) leaves
+/// the cursor untouched and emits [`WorldRightClick`], so surfaces open menus
+/// without capturing the look. Only fullscreen modal overlays (`menu_open`)
+/// suspend right-drag camera look.
+///
+/// All of a frame's motion came before its press or release
+/// ([`InputFrames`](spatial_viewer_ui::InputFrames)).
 pub(crate) fn manage_right_drag_cursor(
     input: ControlInput,
     mut mouse_motion: MessageReader<MouseMotion>,
@@ -105,12 +111,17 @@ pub(crate) fn manage_right_drag_cursor(
     pointer: Res<ScenePointer>,
     mut state: ResMut<RightDragCursorState>,
     mut right_clicks: MessageWriter<WorldRightClick>,
-    passthrough: Option<Res<LivePassthrough>>,
     mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
+    let state = &mut *state;
+    let (length, delta) = mouse_motion
+        .read()
+        .fold((0.0_f32, Vec2::ZERO), |(length, sum), motion| {
+            (length + motion.delta.length(), sum + motion.delta)
+        });
     state.look_delta = Vec2::ZERO;
     state.has_pointer = state.dragging || state.pending_cursor_restore.is_some();
-    let returns_to = pointer.press.as_ref().and_then(Press::returns_to);
+    state.pointer_travel = if state.has_pointer { 0.0 } else { length };
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
@@ -120,62 +131,47 @@ pub(crate) fn manage_right_drag_cursor(
     let menu_open =
         spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), ui_capture.as_deref());
     let center = view_center(&window);
-    let (frame_motion, frame_delta) = mouse_motion
-        .read()
-        .fold((0.0_f32, Vec2::ZERO), |(len, sum), motion| {
-            (len + motion.delta.length(), sum + motion.delta)
-        });
 
-    // Right-drag camera look is built-in everywhere while the scene is live —
-    // over the world, HUD panels, open context menus, live windows, and the 3D
-    // Discover gallery, even while left-clicking/holding on them. A click
-    // without a drag emits `WorldRightClick` on release so surfaces open menus
-    // without capturing look.
-    if input.just_pressed(Action::Look) && !menu_open {
-        state.anchor = returns_to.or_else(|| {
-            super::host_cursor_position(&window, Some(&cursor_options), passthrough.as_deref())
-        });
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-    }
-
-    let drag_active = state.anchor.is_some() && input.pressed(Action::Look) && !menu_open;
-    if drag_active {
-        if !state.dragging {
-            state.accumulated_motion += frame_motion;
-            state.pending_delta += frame_delta;
-            if state.accumulated_motion >= RIGHT_DRAG_MOTION_THRESHOLD {
-                state.dragging = true;
-                state.has_pointer = true;
-                state.look_delta = state.pending_delta;
-                state.pending_delta = Vec2::ZERO;
-                // Move to the center before flipping grab/visibility: bevy's
-                // window sync applies a cursor-position change before grab
-                // mode changes within the same frame, so `Locked` captures
-                // this position rather than wherever the threshold crossed.
-                window.set_cursor_position(Some(center));
-                cursor_options.visible = false;
-                // `Locked` holds the cursor where it is on every platform;
-                // `Confined` with a hidden cursor happens to clip to the
-                // window's center on Windows only.
-                cursor_options.grab_mode = CursorGrabMode::Locked;
-            }
-        } else {
-            state.look_delta = frame_delta;
+    let Some(held) = state.held else {
+        state.held = input.pressed_by(Action::Look).filter(|_| !menu_open);
+        state.held_back = Vec2::ZERO;
+        state.held_back_length = 0.0;
+        return;
+    };
+    if input.is_down(held) && !menu_open {
+        if state.dragging {
+            state.look_delta = delta;
             window.set_cursor_position(Some(center));
+            return;
+        }
+        state.held_back += delta;
+        state.held_back_length += length;
+        if state.held_back_length >= RIGHT_DRAG_MOTION_THRESHOLD {
+            state.dragging = true;
+            state.has_pointer = true;
+            state.pointer_travel = 0.0;
+            state.look_delta = state.held_back;
+            // Move to the center before flipping grab/visibility: bevy's
+            // window sync applies a cursor-position change before grab
+            // mode changes within the same frame, so `Locked` captures
+            // this position rather than wherever the threshold crossed.
+            window.set_cursor_position(Some(center));
+            cursor_options.visible = false;
+            // `Locked` holds the cursor where it is on every platform;
+            // `Confined` with a hidden cursor happens to clip to the
+            // window's center on Windows only.
+            cursor_options.grab_mode = CursorGrabMode::Locked;
         }
         return;
     }
 
-    if state.dragging {
-        if !menu_open {
-            state.look_delta = frame_delta;
-        }
+    state.held = None;
+    if std::mem::take(&mut state.dragging) {
         cursor_options.visible = true;
         cursor_options.grab_mode = CursorGrabMode::None;
         // What is held stayed at its place in the view, so the cursor goes
         // back onto it.
-        let restore_pos = returns_to;
+        let restore_pos = pointer.press.as_ref().and_then(Press::returns_to);
         if state.defer_cursor_restore {
             // On Windows, Bevy applies cursor position before grab mode in the
             // same frame, so an off-center drag anchor waits one frame until
@@ -183,33 +179,14 @@ pub(crate) fn manage_right_drag_cursor(
             // or anchor already at center) unlock at center naturally — do not
             // queue a next-frame center warp that would discard free pointer
             // movement after release.
-            if let Some(anchor) = restore_pos.filter(|pos| pos.distance_squared(center) > 0.25) {
-                state.pending_cursor_restore = Some(anchor);
-            }
+            state.pending_cursor_restore =
+                restore_pos.filter(|pos| pos.distance_squared(center) > 0.25);
         } else {
             window.set_cursor_position(Some(restore_pos.unwrap_or(center)));
         }
-    } else if !menu_open && state.anchor.is_some() && input.just_released(Action::Look) {
-        if state.accumulated_motion + frame_motion < RIGHT_DRAG_MOTION_THRESHOLD {
-            // Released before the drag threshold (including any motion arriving
-            // in the release frame): a click, not a look.
-            right_clicks.write(WorldRightClick);
-        } else {
-            // Fast flick crossed the drag threshold on the release frame:
-            // suppress `WorldRightClick` and apply the flick to camera look.
-            state.has_pointer = true;
-            state.look_delta = state.pending_delta + frame_delta;
-        }
-    }
-    if state.anchor.is_some()
-        || state.accumulated_motion != 0.0
-        || state.pending_delta != Vec2::ZERO
-        || state.dragging
-    {
-        state.anchor = None;
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-        state.dragging = false;
+    } else if !menu_open {
+        // A click, not a look.
+        right_clicks.write(WorldRightClick);
     }
 }
 

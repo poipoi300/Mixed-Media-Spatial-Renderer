@@ -1,74 +1,37 @@
-//! Presses on the scene: which button began one, when each press and release
-//! happens, and where a held one has the pointer.
-
-use std::collections::VecDeque;
+//! Presses on the scene: what began one, how it goes on and ends, and where a
+//! held one has the pointer.
+//!
+//! A frame has at most one press or release
+//! ([`InputFrames`](spatial_viewer_ui::InputFrames)), with the pointer where
+//! it was then.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use spatial_viewer_ui::{Action, ControlInput, UiPointerInput};
+use spatial_viewer_ui::{Action, ControlInput, Input, InputTime, UiPointerInput};
 
 use super::{PointerOwner, PointerTarget, Region, DRAG_MOTION_THRESHOLD};
 use crate::video_controls::ray_plane_hit;
 
 /// A motionless press held at least this long is a hold rather than a click.
-const CLICK_HOLD_SECONDS: f32 = 0.35;
+const CLICK_HOLD_SECONDS: f64 = 0.35;
 
-/// A button that presses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PressedBy {
-    /// The action that selects.
-    Select,
-    /// The left button where it does not select, which the interface uses.
-    LeftButton,
-}
-
-/// What a button did in a frame.
-#[derive(Clone, Copy, Debug)]
-struct ButtonFrame {
-    down: bool,
-    pressed: bool,
-    released: bool,
-}
-
-impl ButtonFrame {
-    /// How often it went up or down, having been down before or not. One
-    /// that is down without a press belongs to something past, such as a
-    /// menu that has closed since.
-    fn turns(self, was_down: bool) -> usize {
-        if !was_down && !self.pressed {
-            return 0;
-        }
-        usize::from(was_down != self.down) + 2 * usize::from(self.pressed && self.released)
-    }
-}
-
-/// The buttons that press.
+/// The keys and buttons that press.
 #[derive(SystemParam)]
 pub(super) struct PressInput<'w> {
     actions: ControlInput<'w>,
-    buttons: UiPointerInput<'w>,
+    pointer: UiPointerInput<'w>,
+    time: InputTime<'w>,
 }
 
 impl PressInput<'_> {
-    fn frame(&self, by: PressedBy) -> ButtonFrame {
-        match by {
-            PressedBy::Select => ButtonFrame {
-                down: self.actions.pressed(Action::Select),
-                pressed: self.actions.just_pressed(Action::Select),
-                released: self.actions.just_released(Action::Select),
-            },
-            PressedBy::LeftButton => ButtonFrame {
-                down: self.buttons.primary_pressed(),
-                pressed: self.buttons.primary_just_pressed(),
-                released: self.buttons.primary_just_released(),
-            },
-        }
-    }
-
-    pub(super) fn pressed_now(&self) -> bool {
-        [PressedBy::Select, PressedBy::LeftButton]
-            .into_iter()
-            .any(|by| self.frame(by).pressed)
+    /// What began a press this frame, and whether it selects: the interface's
+    /// button presses as well where something else selects.
+    fn began(&self) -> Option<(Input, bool)> {
+        let selects = self.actions.pressed_by(Action::Select);
+        let presses = self.pointer.primary_just_pressed();
+        selects
+            .map(|by| (by, true))
+            .or(presses.then_some((Input::INTERFACE, false)))
     }
 }
 
@@ -79,109 +42,6 @@ pub(super) struct Aim {
     pub(super) render_position: Option<Vec2>,
     pub(super) ray: Option<Ray3d>,
     pub(super) view_ray: Option<Vec3>,
-}
-
-/// The button that is down.
-#[derive(Clone, Copy, Debug)]
-struct Down {
-    by: PressedBy,
-    since: f32,
-    travelled: f32,
-}
-
-/// A press or a release, as it happened.
-#[derive(Clone, Debug)]
-pub(super) enum Edge {
-    Begin(Press),
-    End { aim: Aim, clicks: bool },
-}
-
-/// The presses and releases, in order. Everyone reads the pointer once a
-/// frame, so each frame tells one of them; the others wait.
-#[derive(Debug, Default)]
-pub(super) struct PressEdges {
-    down: Option<Down>,
-    waiting: VecDeque<Edge>,
-}
-
-impl PressEdges {
-    /// Takes in a frame, `now`, in which the pointer moved by `travelled`.
-    /// `held` is where the press held until now has the pointer, and `begin`
-    /// a press where the pointer is.
-    ///
-    /// While a button is down, another one begins nothing.
-    pub(super) fn read(
-        &mut self,
-        input: &PressInput,
-        now: f32,
-        travelled: f32,
-        held: Aim,
-        begin: &Press,
-    ) {
-        let mut ends_at = held;
-        let mut turn = |edges: &mut Self, by| match edges.down.take() {
-            Some(down) => edges.waiting.push_back(Edge::End {
-                aim: std::mem::replace(&mut ends_at, begin.aim),
-                clicks: down.travelled < DRAG_MOTION_THRESHOLD
-                    && now - down.since < CLICK_HOLD_SECONDS,
-            }),
-            None => {
-                edges.waiting.push_back(Edge::Begin(Press {
-                    by,
-                    ..begin.clone()
-                }));
-                edges.down = Some(Down {
-                    by,
-                    since: now,
-                    travelled: 0.0,
-                });
-            }
-        };
-        let mut turns = 0;
-        if let Some(down) = &mut self.down {
-            down.travelled += travelled;
-            let by = down.by;
-            turns = input.frame(by).turns(true);
-            for _ in 0..turns {
-                turn(self, by);
-            }
-        }
-        if self.down.is_none() && turns < 2 {
-            let next = [PressedBy::Select, PressedBy::LeftButton]
-                .into_iter()
-                .map(|by| (by, input.frame(by).turns(false)))
-                .find(|(_, turns)| *turns > 0);
-            if let Some((by, turns)) = next {
-                for _ in 0..turns {
-                    turn(self, by);
-                }
-            }
-        }
-    }
-
-    /// The next one to tell.
-    pub(super) fn pop(&mut self) -> Option<Edge> {
-        self.waiting.pop_front()
-    }
-
-    /// Everything that happened is told.
-    pub(super) fn is_told(&self) -> bool {
-        self.waiting.is_empty()
-    }
-
-    /// How far the pointer moved with the button down.
-    pub(super) fn travelled(&self) -> f32 {
-        self.down.map_or(0.0, |down| down.travelled)
-    }
-
-    #[cfg(test)]
-    pub(super) fn hold_for_test(&mut self, travelled: f32) {
-        self.down = Some(Down {
-            by: PressedBy::Select,
-            since: 0.0,
-            travelled,
-        });
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +55,11 @@ pub(super) enum PressPhase {
 #[derive(Clone, Debug)]
 pub(super) struct Press {
     pub(super) owner: PointerOwner,
-    pub(super) by: PressedBy,
+    /// The key or button that began it, which ends it, whatever else is
+    /// pressed or bound to select meanwhile.
+    by: Input,
+    pub(super) selects: bool,
+    since: f64,
     pub(super) phase: PressPhase,
     /// How far the pointer moved with it.
     pub(super) travelled: f32,
@@ -216,13 +80,28 @@ pub(super) struct Press {
 }
 
 impl Press {
-    /// One beginning where the pointer is, by a button still to be told.
-    pub(super) fn beginning(owner: PointerOwner, aim: Aim, view: &GlobalTransform) -> Self {
+    /// The one that begins this frame, if any, where the pointer is.
+    pub(super) fn beginning(
+        input: &PressInput,
+        owner: &PointerOwner,
+        aim: Aim,
+        view: &Transform,
+    ) -> Option<Self> {
+        let (by, selects) = input.began()?;
+        let mut press = Self::new(owner.clone(), by, aim, view);
+        press.selects = selects;
+        press.since = input.time.seconds();
+        Some(press)
+    }
+
+    pub(super) fn new(owner: PointerOwner, by: Input, aim: Aim, view: &Transform) -> Self {
         let at = owner.target().map_or(Vec3::ZERO, |hit| hit.point);
-        let square_on = Transform::from_translation(at).with_rotation(view.rotation());
+        let square_on = Transform::from_translation(at).with_rotation(view.rotation);
         Self {
             owner,
-            by: PressedBy::Select,
+            by,
+            selects: true,
+            since: 0.0,
             phase: PressPhase::Began,
             travelled: 0.0,
             clicks: false,
@@ -232,6 +111,17 @@ impl Press {
             offset: Vec2::ZERO,
             adrift: false,
             left_at: None,
+        }
+    }
+
+    /// Goes on for a frame in which the pointer moved by `travelled`, or ends.
+    pub(super) fn go_on(&mut self, input: &PressInput, travelled: f32) {
+        self.travelled += travelled;
+        self.phase = PressPhase::Held;
+        if !input.actions.is_down(self.by) {
+            self.phase = PressPhase::Ended;
+            self.clicks = self.travelled < DRAG_MOTION_THRESHOLD
+                && input.time.seconds() - self.since < CLICK_HOLD_SECONDS;
         }
     }
 

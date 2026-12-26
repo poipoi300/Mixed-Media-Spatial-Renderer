@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use bevy::ecs::schedule::ExecutorKind;
-use bevy::input::mouse::MouseScrollUnit;
+use bevy::input::mouse::{MouseMotion, MouseScrollUnit};
+use bevy::window::WindowEvent;
 
 use super::*;
 use spatial_viewer_ui::Action;
@@ -297,9 +298,11 @@ impl View {
     }
 
     fn move_mouse(&mut self, pixels: f32) {
-        self.app.world_mut().write_message(MouseMotion {
-            delta: Vec2::new(pixels, 0.0),
-        });
+        self.app
+            .world_mut()
+            .write_message(WindowEvent::from(MouseMotion {
+                delta: Vec2::new(pixels, 0.0),
+            }));
     }
 
     fn right_click(&mut self) -> Option<PointerOwner> {
@@ -691,12 +694,14 @@ fn a_trackpad_s_pixels_add_up_to_notches() {
         (MouseScrollUnit::Pixel, 56.0, 2.0),
         (MouseScrollUnit::Pixel, -7.0, -0.25),
     ] {
-        view.app.world_mut().write_message(MouseWheel {
-            unit,
-            x: 0.0,
-            y,
-            window: Entity::PLACEHOLDER,
-        });
+        view.app
+            .world_mut()
+            .write_message(WindowEvent::from(MouseWheel {
+                unit,
+                x: 0.0,
+                y,
+                window: Entity::PLACEHOLDER,
+            }));
         let pointer = view.frame();
         assert_eq!(pointer.wheel(), notches, "{y} in {unit:?}");
         assert_eq!(pointer.free_wheel(), [notches]);

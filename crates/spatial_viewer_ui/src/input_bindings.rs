@@ -17,9 +17,11 @@
 //! ([`BindingSource::SharedWith`]), so they follow whatever it is bound to.
 
 mod capture;
+mod frames;
 mod keys;
 
 pub use capture::{capture_binding, BindingEditor, BindingSlot};
+pub use frames::{InputFrameSystems, InputFrames, InputFramesPlugin, InputTime};
 
 use std::collections::{HashMap, HashSet};
 
@@ -279,7 +281,7 @@ pub struct Modifiers(u8);
 
 impl Modifiers {
     pub const NONE: Self = Self(0);
-    const CTRL: Self = Self(Modifier::Ctrl.bit());
+    pub const CTRL: Self = Self(Modifier::Ctrl.bit());
     const SHIFT: Self = Self(Modifier::Shift.bit());
     const CTRL_SHIFT: Self = Self(Modifier::Ctrl.bit() | Modifier::Shift.bit());
 
@@ -435,6 +437,9 @@ pub enum Input {
 }
 
 impl Input {
+    /// The button the interface is worked with, whatever selects.
+    pub const INTERFACE: Self = Self::Mouse(MouseButton::Left);
+
     /// Whether pressing one presses the other: they are the same, or one is
     /// a modifier and the other one of its keys.
     fn overlaps(self, other: Self) -> bool {
@@ -1858,7 +1863,7 @@ fn modal_open(ui_capture: Option<&crate::UiInputCapture>) -> bool {
 /// pressed. Runs after the input update and before anything reads
 /// [`ControlInput`].
 pub fn update_control_input_state(
-    real_time: Res<Time<Real>>,
+    time: InputTime,
     bindings: Res<ControlBindings>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1866,7 +1871,7 @@ pub fn update_control_input_state(
     ui_capture: Option<Res<crate::UiInputCapture>>,
     mut state: ResMut<ControlInputState>,
 ) {
-    let now = real_time.elapsed_secs_f64();
+    let now = time.seconds();
     let ControlInputState { taps, toggles } = &mut *state;
     for &key in keys.get_just_pressed() {
         taps.record(Input::Key(key), now);
@@ -1920,17 +1925,22 @@ impl InputReading<'_> {
     /// is typed, and [`ActionContext::TextEntry`] actions answer only while
     /// typing in a text field.
     fn action(&self, action: Action, phase: Phase) -> bool {
+        self.chord(action, phase).is_some()
+    }
+
+    /// The first chord of `action` in `phase`: see [`InputReading::action`].
+    fn chord(&self, action: Action, phase: Phase) -> Option<Chord> {
         if self.focus.capturing {
-            return false;
+            return None;
         }
         if self.modal_open && action.context() == ActionContext::World {
-            return false;
+            return None;
         }
         let in_world_panel = !self.modal_open && action.context().is_discover();
         if action.context() == ActionContext::TextEntry
             && (!self.focus.text_typing || self.focus.window_keyboard || self.focus.plugin_keyboard)
         {
-            return false;
+            return None;
         }
         let reads_anyway = if self.focus.window_keyboard {
             action.reads_while_window_has_keyboard()
@@ -1965,7 +1975,7 @@ impl InputReading<'_> {
                 || (keys_stand_down && chord.input.is_keyboard() && !types_nothing(chord))
                 || (in_world_panel && self.bindings.turns_camera(chord))
         };
-        self.bindings.chords(action).any(|chord| {
+        self.bindings.chords(action).find(|&chord| {
             !is_taken(chord)
                 && (!chord.double_tap || self.taps.doubled(chord.input))
                 && self.input(chord.input, phase)
@@ -2066,6 +2076,24 @@ impl ControlInput<'_> {
             }
             HoldMode::Hold => self.reading().action(action, Phase::JustReleased),
         }
+    }
+
+    /// The key or button that did `action` this frame, by being pressed.
+    pub fn pressed_by(&self, action: Action) -> Option<Input> {
+        let chord = self.reading().chord(action, Phase::JustPressed)?;
+        match chord.input {
+            Input::Modifier(modifier) => modifier
+                .keys()
+                .into_iter()
+                .find(|&key| self.keys.just_pressed(key))
+                .map(Input::Key),
+            input => Some(input),
+        }
+    }
+
+    /// Whether `input` itself is down, whatever it is bound to by now.
+    pub fn is_down(&self, input: Input) -> bool {
+        self.reading().input(input, Phase::Held)
     }
 
     /// Something is being typed: the keyboard belongs to it.
