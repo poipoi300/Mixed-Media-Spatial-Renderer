@@ -144,7 +144,9 @@ images differ ~100x in size, so a count cannot bound the memory that actually ru
 The Billboards panel shows the limit and current use. At render cleanup the
 viewer reads wgpu allocation counters for textures, buffers and acceleration
 structures. It reports active view attachments separately along with any
-additional process usage reported by Vulkan (including native DLSS costs).
+additional process usage. Linux NVIDIA builds read the selected GPU's
+per-process NVML counter to include native DLSS allocations. Vulkan heap
+usage is the fallback and may omit allocations made outside Vulkan.
 Non-picture allocations reduce the space available to the three picture
 tiers. The lowest-value pictures leave first, including the last one if
 necessary. Transfers and GPU retirement can span multiple frames. GPU

@@ -85,6 +85,87 @@ fn allocated_bytes(device: &RenderDevice) -> usize {
         + bytes(&hal.acceleration_structure_memory)
 }
 
+// NGX can allocate through CUDA, outside the Vulkan heap. On Linux use
+// the same per-process reading as nvidia-smi, matched to our Vulkan GPU.
+#[cfg(all(feature = "dlss", target_os = "linux"))]
+fn nvidia_process_usage(device: &RenderDevice) -> Option<usize> {
+    use ash::vk;
+    use nvml_wrapper::{enums::device::UsedGpuMemory, Nvml};
+    use std::sync::OnceLock;
+
+    static DRIVER: OnceLock<Option<Nvml>> = OnceLock::new();
+    // SAFETY: The HAL guard keeps the physical device and instance alive.
+    // The driver only writes the caller-owned output chain during this call.
+    let id = unsafe {
+        let selected = device.wgpu_device().as_hal::<wgpu::hal::api::Vulkan>()?;
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+        selected
+            .shared_instance()
+            .raw_instance()
+            .get_physical_device_properties2(selected.raw_physical_device(), &mut props);
+        if props.properties.vendor_id != 0x10de {
+            return None;
+        }
+        uuid::Uuid::from_bytes(ids.device_uuid)
+    };
+    let driver = DRIVER.get_or_init(|| Nvml::init().ok()).as_ref()?;
+    let gpu = driver.device_by_uuid(format!("GPU-{id}")).ok()?;
+    let current = gpu
+        .running_graphics_processes()
+        .ok()?
+        .into_iter()
+        .find(|p| p.pid == std::process::id())?;
+    match current.used_gpu_memory {
+        UsedGpuMemory::Used(bytes) => usize::try_from(bytes).ok(),
+        UsedGpuMemory::Unavailable => None,
+    }
+}
+
+fn process_usage(device: &RenderDevice) -> Option<usize> {
+    #[cfg(all(feature = "dlss", target_os = "linux"))]
+    if let Some(usage) = nvidia_process_usage(device) {
+        return Some(usage);
+    }
+    device_memory(device).map(|(usage, _)| usage)
+}
+
+#[derive(Default)]
+struct DriverSample {
+    external: usize,
+    started: Option<Instant>,
+    pending: Option<bevy::tasks::Task<usize>>,
+}
+
+impl DriverSample {
+    // Loading a driver library and enumerating processes can stall. Never
+    // wait on either in the render loop, or hold up the allocator ledger.
+    fn refresh(&mut self, device: &RenderDevice) -> usize {
+        if let Some(task) = &mut self.pending {
+            if let Some(bytes) =
+                futures_lite::future::block_on(futures_lite::future::poll_once(task))
+            {
+                self.external = bytes;
+                self.pending = None;
+            }
+        }
+        if self.pending.is_none()
+            && self
+                .started
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            let device = device.clone();
+            self.started = Some(Instant::now());
+            self.pending = Some(bevy::tasks::IoTaskPool::get().spawn(async move {
+                process_usage(&device)
+                    .unwrap_or(0)
+                    .saturating_sub(allocated_bytes(&device))
+            }));
+        }
+        self.external
+    }
+}
+
 /// The device reports actual block sizes, including padding, every mip and
 /// layer, upload buffers and allocations whose handles have already gone away.
 /// Only named view attachments are exempt. Other new resources are charged by
@@ -97,7 +178,7 @@ fn record_allocations(
     splat_targets: Option<Res<crate::splat::SplatTextures>>,
     splats: Option<Res<crate::splat::SplatRenderResources>>,
     mut seen: Local<std::collections::HashSet<bevy::render::render_resource::TextureId>>,
-    mut driver: Local<Option<(Instant, usize)>>,
+    mut driver: Local<DriverSample>,
 ) {
     let allocated = allocated_bytes(&device);
     if allocated == 0 {
@@ -165,12 +246,7 @@ fn record_allocations(
     }
     // Native DLSS and driver allocations live outside wgpu. Cache only the
     // difference so an eviction immediately reduces the displayed total.
-    if driver.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(500)) {
-        let external =
-            device_memory(&device).map_or(0, |(usage, _)| usage.saturating_sub(allocated));
-        *driver = Some((Instant::now(), external));
-    }
-    let total = allocated + driver.map_or(0, |(_, external)| external);
+    let total = allocated + driver.refresh(&device);
     *ledger.0.lock().unwrap() = Some(Allocation::split(allocated, targets, total));
 }
 
@@ -266,7 +342,7 @@ mod tests {
         let gpu = device.wgpu_device();
         let sample = || {
             gpu.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            (allocated_bytes(device), device_memory(device).unwrap().0)
+            (allocated_bytes(device), process_usage(device).unwrap())
         };
         let (before, driver_before) = sample();
         let pictures: Vec<_> = (0..16)

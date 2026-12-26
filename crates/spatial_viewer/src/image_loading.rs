@@ -10622,8 +10622,10 @@ mod tests {
         app.update();
         let state = app.world().resource::<ImageLoadingState>();
         assert!(state.loaded.is_empty());
-        assert!(state.texture_budget_bytes <= bytes - (28 << 20));
-        assert!(state.texture_budget_bytes > bytes - (32 << 20));
+        // The Hero partition also reserves the Base layer for this picture.
+        assert!(state.total_texture_budget_bytes <= bytes - (28 << 20));
+        assert!(state.total_texture_budget_bytes > bytes - (32 << 20));
+        assert!(state.texture_budget_bytes < state.total_texture_budget_bytes);
     }
 
     #[test]
