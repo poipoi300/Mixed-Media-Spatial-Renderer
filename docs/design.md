@@ -485,7 +485,13 @@ offline into `<id>.png`, a composite `sheet.png`, `index.html`, and
 UI/theme/viewer sources, shaders, fonts, icons, and `Cargo.lock`).
 `crates/spatial_viewer/src/ui_gallery.rs` builds its page list directly from
 `PauseScreen::ALL` and `DiscoveryWorkspace::ALL` with exhaustive matches, so
-adding a new screen or workspace fails to compile until registered. Running
+adding a new screen or workspace fails to compile until registered. Each page is
+captured with a small sample and again (`loaded-<id>.png`) over a viewer in full
+use: many layouts, long names, a selection, a search, running and failed jobs,
+errors and several plugins. `LayoutAudit` checks every capture for text that is
+cut off or overlaps, controls outside their panel and targets under 24 px that
+crowd another. It writes `audit.txt`, and the run fails on anything that is not
+in `KNOWN_FAULTS`. Running
 `cargo test` in `spatial_viewer` (or `./scripts/ui_gallery.sh`) checks
 `target/ui-gallery/stamp.json` and automatically regenerates the gallery under
 an isolated headless `sway` compositor whenever UI sources are stale (returning

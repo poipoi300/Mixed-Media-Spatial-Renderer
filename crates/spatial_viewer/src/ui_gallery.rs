@@ -5,9 +5,17 @@
 //! then writes `<id>.png`, a composite `sheet.png`, an interactive `index.html`,
 //! and `stamp.json` (keyed by [`spatial_viewer_ui::gallery_stamp::compute_ui_stamp`]).
 //!
+//! Each page is captured twice: with a small sample, and `loaded-`, over a
+//! viewer in full use. Every one is checked for text that is cut off or drawn
+//! over other text, controls outside their panel and targets too small to hit;
+//! `audit.txt` lists what was found, and anything not in [`KNOWN_FAULTS`]
+//! fails the run.
+//!
 //! Every [`PauseScreen`] and [`DiscoveryWorkspace`] variant is exhaustively
 //! matched here so adding a new UI screen without registering a gallery fixture
 //! fails to compile.
+
+mod loaded;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,8 +46,9 @@ use spatial_viewer_ui::discovery_panel::{
 use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
 use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
-    BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState, MenuInk,
-    PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState, ViewerNotices,
+    BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState,
+    LayoutAudit, LayoutFault, MenuInk, PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState,
+    ViewerNotices,
 };
 
 use crate::image_loading::{BillboardSurfaceAssets, MediaBillboard};
@@ -67,6 +76,47 @@ pub enum GalleryPage {
     Pause(PauseScreen),
     DiscoverWorkspace(DiscoveryWorkspace),
     DiscoverPreview,
+    /// The catalog's controls and the search open.
+    CatalogPanel,
+    /// The settings page with a control reached by Tab.
+    KeyboardFocus,
+    /// The plugins page asking to approve an install.
+    PluginPlan,
+}
+
+/// A page and what fills it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shot {
+    page: GalleryPage,
+    is_loaded: bool,
+}
+
+impl Shot {
+    /// Every page with the sample, then every page loaded: nothing unloads.
+    fn all() -> Vec<Self> {
+        let shots = |is_loaded| {
+            GalleryPage::all()
+                .into_iter()
+                .map(move |page| Self { page, is_loaded })
+        };
+        shots(false)
+            .chain(shots(true))
+            .chain([Self {
+                page: GalleryPage::PluginPlan,
+                is_loaded: true,
+            }])
+            .collect()
+    }
+
+    fn id(self) -> String {
+        let prefix = if self.is_loaded { "loaded-" } else { "" };
+        format!("{prefix}{}", self.page.id())
+    }
+
+    fn title(self) -> String {
+        let suffix = if self.is_loaded { " · loaded" } else { "" };
+        format!("{}{suffix}", self.page.title())
+    }
 }
 
 impl GalleryPage {
@@ -78,7 +128,13 @@ impl GalleryPage {
     /// fails to compile in the exhaustive matches below and includes the new
     /// screen in the gallery once registered.
     pub fn all() -> Vec<Self> {
-        let mut pages = vec![Self::HudLive, Self::Billboards, Self::BillboardMatches];
+        let mut pages = vec![
+            Self::HudLive,
+            Self::CatalogPanel,
+            Self::Billboards,
+            Self::BillboardMatches,
+            Self::KeyboardFocus,
+        ];
         for &screen in PauseScreen::ALL {
             match screen {
                 PauseScreen::Discover => {
@@ -101,6 +157,9 @@ impl GalleryPage {
             Self::Pause(screen) => pause_screen_id(screen),
             Self::DiscoverWorkspace(ws) => discover_workspace_id(ws),
             Self::DiscoverPreview => "discover-preview",
+            Self::CatalogPanel => "catalog-panel",
+            Self::KeyboardFocus => "keyboard-focus",
+            Self::PluginPlan => "plugin-plan",
         }
     }
 
@@ -124,13 +183,16 @@ impl GalleryPage {
             Self::DiscoverWorkspace(DiscoveryWorkspace::Pools) => "Discover · Pools & Search",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Review) => "Discover · Review Grid",
             Self::DiscoverPreview => "Discover · Preview Lightbox",
+            Self::CatalogPanel => "Catalog Panel & Search",
+            Self::KeyboardFocus => "Pause · Settings from the keyboard",
+            Self::PluginPlan => "Pause · Plugin Install",
         }
     }
 
     pub const fn group(self) -> &'static str {
         match self {
-            Self::HudLive | Self::Billboards | Self::BillboardMatches => "HUD",
-            Self::Pause(_) => "Pause",
+            Self::HudLive | Self::CatalogPanel | Self::Billboards | Self::BillboardMatches => "HUD",
+            Self::Pause(_) | Self::KeyboardFocus | Self::PluginPlan => "Pause",
             Self::DiscoverWorkspace(_) | Self::DiscoverPreview => "Discover",
         }
     }
@@ -184,7 +246,10 @@ enum Phase {
 #[derive(Resource)]
 pub struct UiGalleryRun {
     out_dir: PathBuf,
-    pages: Vec<GalleryPage>,
+    pages: Vec<Shot>,
+    /// What the audit found on each page so far.
+    faults: Vec<(String, LayoutFault)>,
+    is_loaded: bool,
     frame: u32,
     page_index: usize,
     phase: Phase,
@@ -200,7 +265,9 @@ impl UiGalleryRun {
     pub fn new(out_dir: PathBuf) -> Self {
         Self {
             out_dir,
-            pages: GalleryPage::all(),
+            pages: Shot::all(),
+            faults: Vec::new(),
+            is_loaded: false,
             frame: 0,
             page_index: 0,
             phase: Phase::Warmup,
@@ -242,6 +309,8 @@ pub fn drive(
     mut notices: ResMut<ViewerNotices>,
     mut images: ResMut<Assets<Image>>,
     mut scenery: Option<ResMut<ScenerySettings>>,
+    mut loaded: loaded::Loaded,
+    audit: LayoutAudit,
     mut exit: MessageWriter<AppExit>,
 ) {
     run.frame += 1;
@@ -290,7 +359,12 @@ pub fn drive(
                 finish_gallery(&mut run, &mut exit);
                 return;
             }
-            let page = run.pages[run.page_index];
+            let Shot { page, is_loaded } = run.pages[run.page_index];
+            if is_loaded && !run.is_loaded {
+                loaded.fill(&mut controls, &mut plugins_panel, &mut notices);
+                run.is_loaded = true;
+            }
+            loaded.open(page, &mut controls, &mut plugins_panel);
             billboards.billboards_pill_expanded = matches!(
                 page,
                 GalleryPage::Billboards | GalleryPage::BillboardMatches
@@ -309,10 +383,19 @@ pub fn drive(
             run.phase = Phase::Settling;
         }
         Phase::Settling => {
-            let page = run.pages[run.page_index];
+            let shot = run.pages[run.page_index];
             run.settle_frames += 1;
-            if run.settle_frames >= page.settle_frames() {
-                let path = run.out_dir.join(format!("{}.png", page.id()));
+            // Once the page is laid out: enough to reach its second section.
+            if shot.page == GalleryPage::KeyboardFocus && run.settle_frames == 3 {
+                for _ in 0..4 {
+                    loaded.press_tab();
+                }
+            }
+            if run.settle_frames >= shot.page.settle_frames() {
+                let faults = audit.faults();
+                run.faults
+                    .extend(faults.into_iter().map(|fault| (shot.id(), fault)));
+                let path = run.out_dir.join(format!("{}.png", shot.id()));
                 let index = run.page_index;
                 let done = Arc::clone(&run.capture_done);
                 let tiles = Arc::clone(&run.captured_tiles);
@@ -384,13 +467,26 @@ pub fn drive(
 
 fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) {
     match page {
-        GalleryPage::HudLive | GalleryPage::Billboards | GalleryPage::BillboardMatches => {
+        GalleryPage::HudLive
+        | GalleryPage::CatalogPanel
+        | GalleryPage::Billboards
+        | GalleryPage::BillboardMatches => {
             pause.resume();
         }
         GalleryPage::Pause(screen) => {
             pause.close_discovery();
             pause.paused = true;
             pause.screen = screen;
+        }
+        GalleryPage::KeyboardFocus => {
+            pause.close_discovery();
+            pause.paused = true;
+            pause.screen = PauseScreen::Settings;
+        }
+        GalleryPage::PluginPlan => {
+            pause.close_discovery();
+            pause.paused = true;
+            pause.screen = PauseScreen::Plugins;
         }
         GalleryPage::DiscoverWorkspace(ws) => {
             pause.open_discovery();
@@ -432,15 +528,21 @@ fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
         .pages
         .iter()
         .map(|page| GalleryPageEntry {
-            id: page.id().to_owned(),
-            title: page.title().to_owned(),
-            group: page.group().to_owned(),
+            id: page.id(),
+            title: page.title(),
+            group: page.page.group().to_owned(),
             file: format!("{}.png", page.id()),
         })
         .collect();
 
     if let Err(err) = write_index_html(&run.out_dir.join("index.html"), &entries) {
         eprintln!("ui-gallery: failed writing index.html: {err}");
+        exit.write(AppExit::from_code(1));
+        return;
+    }
+
+    if let Err(err) = write_audit(&run.out_dir.join("audit.txt"), &run.faults) {
+        eprintln!("ui-gallery: {err}");
         exit.write(AppExit::from_code(1));
         return;
     }
@@ -461,6 +563,36 @@ fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
         run.out_dir.display()
     );
     exit.write(AppExit::Success);
+}
+
+/// Page and control or text of the faults that are known and not fixed yet.
+const KNOWN_FAULTS: &[(&str, &str)] = &[
+    // The drawer shrinks to fit under a long notice in a small window, and its
+    // switches shrink with it.
+    ("loaded-billboards", "unnamed"),
+    ("loaded-billboard-matches", "unnamed"),
+];
+
+/// Writes down every fault, and fails on those nobody knows about.
+fn write_audit(path: &Path, faults: &[(String, LayoutFault)]) -> Result<(), String> {
+    let mut report = String::new();
+    let mut unknown = String::new();
+    for (page, fault) in faults {
+        let is_known = KNOWN_FAULTS
+            .iter()
+            .any(|(known_page, what)| known_page == page && fault.what.starts_with(what));
+        let mark = if is_known { "known" } else { "new" };
+        report.push_str(&format!("{mark}  {page}  {fault}\n"));
+        if !is_known {
+            unknown.push_str(&format!("\n  {page}: {fault}"));
+        }
+    }
+    fs::write(path, report).map_err(|err| format!("failed writing audit.txt: {err}"))?;
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("the layout audit found:{unknown}"))
+    }
 }
 
 fn write_contact_sheet(path: &Path, tiles: &[(usize, RgbImage)]) -> image::ImageResult<()> {

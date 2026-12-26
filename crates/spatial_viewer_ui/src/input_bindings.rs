@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::ButtonState;
 use bevy::prelude::*;
 
 use crate::{ControlPanelState, MenuFocus, TextEntry};
@@ -176,6 +177,19 @@ impl MenuKey {
             _ => return None,
         })
     }
+}
+
+/// Tab pressed and let go, as the keyboard sends it: the gallery shows the
+/// focus ring with it.
+pub fn tab_key_events() -> [KeyboardInput; 2] {
+    [ButtonState::Pressed, ButtonState::Released].map(|state| KeyboardInput {
+        key_code: KeyCode::Tab,
+        logical_key: Key::Tab,
+        state,
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
+    })
 }
 
 /// This frame's [`MenuKey`]s, with the repeats of a held arrow or Tab.
