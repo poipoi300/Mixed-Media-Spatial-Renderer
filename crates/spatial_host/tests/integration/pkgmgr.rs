@@ -1559,17 +1559,40 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
     needs.requires.push("ffmpeg".to_owned());
     remotes.repo("o", "app", None).publish(&needs);
 
+    struct AssetServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for AssetServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     // A prebuilt executable served over plain HTTP (the test fetcher allows it).
     let asset = worker_script(&Release::new("1.0.0"));
     let digest = hex::encode(Sha256::digest(asset.as_bytes()));
     let served = Arc::new(Mutex::new(asset.clone().into_bytes()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
     let body = served.clone();
-    thread::spawn(move || {
-        // Stop at the first failed accept: one that keeps failing would
-        // spin this thread (#53).
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let exited_flag = Arc::clone(&exited);
+    let thread = thread::spawn(move || {
+        // Stop on shutdown or the first failed accept: one that keeps failing
+        // would spin this thread (#53).
         for stream in listener.incoming().map_while(Result::ok) {
+            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let mut stream = stream;
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);
@@ -1581,7 +1604,13 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
             );
             let _ = stream.write_all(&bytes);
         }
+        exited_flag.store(true, std::sync::atomic::Ordering::Release);
     });
+    let asset_server = AssetServer {
+        addr,
+        stop,
+        thread: Some(thread),
+    };
     let mut prebuilt = Release::new("1.0.0");
     prebuilt.requires.push("ffmpeg".to_owned());
     prebuilt.asset = Some((format!("http://127.0.0.1:{port}/worker"), digest));
@@ -1655,6 +1684,11 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
     );
     harness.running(&id_of("o", "fast", None), "1.0.0");
     assert!(harness.builder.built.lock().unwrap().is_empty());
+    drop(asset_server);
+    assert!(
+        exited.load(std::sync::atomic::Ordering::Acquire),
+        "AssetServer::drop must stop and join its accept thread"
+    );
 }
 
 #[test]

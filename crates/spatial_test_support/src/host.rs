@@ -84,7 +84,7 @@ enum Backend {
     InProcess {
         server: Arc<Server>,
         done: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
+        thread: Option<JoinHandle<Vec<JoinHandle<()>>>>,
         on_shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     },
     Subprocess {
@@ -136,13 +136,16 @@ impl HostHarness {
         let stop = Arc::clone(&done);
         let handler = Arc::new(handler);
         let thread = thread::spawn(move || {
+            let mut handlers: Vec<JoinHandle<()>> = Vec::new();
             for request in listening.incoming_requests() {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                handlers.retain(|handle| !handle.is_finished());
                 let handler = Arc::clone(&handler);
-                thread::spawn(move || handler(request, address));
+                handlers.push(thread::spawn(move || handler(request, address)));
             }
+            handlers
         });
         let url = format!("http://{address}");
         Self {
@@ -345,12 +348,16 @@ impl Drop for HostHarness {
             on_shutdown,
         } = &mut self.backend
         {
+            done.store(true, Ordering::Release);
+            server.unblock();
+            let handlers = thread
+                .take()
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
             if let Some(shutdown) = on_shutdown.get_mut().ok().and_then(Option::take) {
                 shutdown();
             }
-            done.store(true, Ordering::Release);
-            server.unblock();
-            if let Some(handle) = thread.take() {
+            for handle in handlers {
                 let _ = handle.join();
             }
         }

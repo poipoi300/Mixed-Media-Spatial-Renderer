@@ -187,6 +187,42 @@ mod host_tests {
     }
 
     #[test]
+    fn in_process_harness_drop_joins_in_flight_request_handlers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let handler_finished = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&handler_finished);
+        let harness = HostHarness::in_process(
+            DEFAULT_TOKEN,
+            move || {
+                let _ = release_tx.send(());
+            },
+            move |req, _| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(crate::HANG_LIMIT);
+                thread::sleep(std::time::Duration::from_millis(30));
+                let _ = req.respond(tiny_http::Response::from_string("ok"));
+                finished_flag.store(true, Ordering::Release);
+            },
+        );
+        let client = harness.client.clone();
+        let url = format!("{}/hold", harness.url);
+        let caller = thread::spawn(move || client.get(&url).send().unwrap().text().unwrap());
+        crate::recv_within(&entered_rx, "request handler entered");
+        assert!(!handler_finished.load(Ordering::Acquire));
+        drop(harness);
+        assert!(
+            handler_finished.load(Ordering::Acquire),
+            "HostHarness::drop returned before in-flight request handler exited"
+        );
+        assert_eq!(caller.join().unwrap(), "ok");
+    }
+
+    #[test]
     fn stream_session_decodes_chunked_ndjson_and_drops_before_server_closes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
