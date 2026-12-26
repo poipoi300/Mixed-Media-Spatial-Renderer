@@ -26,7 +26,7 @@ use crate::hud_style::{
 use crate::menu_style::{key_node, MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::{
     update_ui_input_capture, Action, ControlBindings, ControlInput, ControlInputState, TypingFocus,
-    UiInputCapture,
+    UiInputCapture, UiInputCaptureSystems,
 };
 
 const MENU_WIDTH: f32 = 300.0;
@@ -271,7 +271,9 @@ impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<
             )
             .add_systems(
                 PreUpdate,
-                capture_pointer_for_context_menu::<C>.after(update_ui_input_capture),
+                capture_pointer_for_context_menu::<C>
+                    .in_set(UiInputCaptureSystems)
+                    .after(update_ui_input_capture),
             )
             .add_systems(
                 Update,

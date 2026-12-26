@@ -39,29 +39,25 @@ use bevy::render::render_resource::{
     AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
 };
 use bevy::shader::ShaderRef;
-use bevy::window::PrimaryWindow;
 use spatial_api::ProjectionPage;
 use spatial_geometry::{block_extent, SlotGrid};
 use spatial_viewer_ui::{
     Action, Animation, AnimationSettings, BillboardControls, BillboardFacingSettings, ControlInput,
-    FolderControls, FolderRequest, PauseMenuState, RenderResolutionSettings, TextEntry,
-    TextEntryTarget, UiInputCapture,
+    FolderControls, FolderRequest, PauseMenuState, TextEntry, TextEntryTarget,
 };
 
 use crate::arrangement_history::{step_arrangement, ArrangementHistory};
-use crate::base_atlas::{BaseBillboardAtlas, BaseHoverContext};
+use crate::base_atlas::BaseBillboardAtlas;
 use crate::catalog_load::CatalogLoadTask;
-use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardSurfaceAssets, BillboardWorldSize,
     ImageLoadingState, MediaBillboard,
 };
 use crate::image_morph::ImageMorph;
 use crate::live_windows::WindowArrangement;
-use crate::manual_spacing::{
-    cursor_world_ray, nearest_picture_hit, ImagePointIndex, SelectionState,
-};
+use crate::manual_spacing::{ImagePointIndex, SelectionState};
 use crate::point_cloud::PointCloud;
+use crate::scene_pointer::{PointerTarget, Region, ScenePointer};
 use crate::session_stream::SessionStreamTask;
 use crate::{ExplorerScene, FlyCamera};
 
@@ -713,6 +709,33 @@ fn is_unmapped_group_key(key: &str) -> bool {
     key == "__unmapped" || key.starts_with("__unmapped:")
 }
 
+#[cfg(test)]
+impl FolderScene {
+    /// One closed, empty folder: a cube of `side` around `center`.
+    pub(crate) fn closed_cube(key: FolderKey, center: Vec3, side: f32) -> Self {
+        Self {
+            by_key: HashMap::from([(key.clone(), 0)]),
+            folders: vec![Folder {
+                key,
+                open: false,
+                visible: true,
+                parent: None,
+                home: center,
+                center,
+                size: Vec3::splat(side),
+                members: Vec::new(),
+                previews: Vec::new(),
+                image_count: 0,
+                shared_coordinates: default(),
+                custom_name: None,
+                tag_override: None,
+                cells: default(),
+            }],
+            ..default()
+        }
+    }
+}
+
 impl FolderScene {
     /// Maps a cube-space position to its `(slot_hint, slot_fraction)` on the
     /// packed server slot grid, if this layout has mapped server groups.
@@ -852,52 +875,27 @@ impl FolderScene {
         stagger_from(self.folders[toggled].center, position, cube_size)
     }
 
-    /// The folder a press along the ray is on, given the nearest picture
-    /// the ray hits (image id and distance) and how far the nearest other
-    /// thing that takes presses is (a placeable).
+    /// The folder a press along the ray is on, and how far, given the nearest
+    /// picture the ray hits (image id and distance), with `center_of` for
+    /// each folder's live world center (scenery physics may float it).
     ///
     /// A closed folder is a solid cube: pressing it presses it, but one of
     /// its previews takes a press on itself, as any picture does. An open
     /// folder takes no press: whatever lies inside or
     /// behind it does, and its own handles close it or stand in for it (see
     /// [`crate::folder_labels`]).
-    #[cfg(test)]
-    pub(crate) fn pressed_folder(
-        &self,
-        ray_origin: Vec3,
-        ray_direction: Vec3,
-        picture_hit: Option<(usize, f32)>,
-        other_hit_distance: Option<f32>,
-    ) -> Option<&FolderKey> {
-        self.pressed_folder_at(
-            ray_origin,
-            ray_direction,
-            picture_hit,
-            other_hit_distance,
-            |folder| folder.center,
-        )
-    }
-
-    /// Like [`Self::pressed_folder`], using `center_of` for each folder's live
-    /// world center (for example, while scenery physics is floating folders).
     pub(crate) fn pressed_folder_at(
         &self,
         ray_origin: Vec3,
         ray_direction: Vec3,
         picture_hit: Option<(usize, f32)>,
-        other_hit_distance: Option<f32>,
         center_of: impl Fn(&Folder) -> Vec3,
-    ) -> Option<&FolderKey> {
+    ) -> Option<(&FolderKey, f32)> {
         // A preview is inside its own cube, which would otherwise always be
         // entered first.
         let preview_folder = picture_hit.and_then(|(image_id, _)| self.is_closed_preview(image_id));
-        let nearest_other = picture_hit
-            .map(|(_, distance)| distance)
-            .into_iter()
-            .chain(other_hit_distance)
-            .min_by(f32::total_cmp);
         let mut nearest: Option<(f32, Option<usize>)> =
-            nearest_other.map(|distance| (distance, None));
+            picture_hit.map(|(_, distance)| (distance, None));
         for (index, folder) in self.folders.iter().enumerate() {
             if !folder.visible || folder.open || preview_folder == Some(index) {
                 continue;
@@ -914,8 +912,8 @@ impl FolderScene {
                 nearest = Some((enter, Some(index)));
             }
         }
-        let index = nearest?.1?;
-        Some(&self.folders[index].key)
+        let (distance, index) = nearest?;
+        Some((&self.folders[index?].key, distance))
     }
 
     /// Where images the user dropped belong now: each in the smallest shown
@@ -2385,90 +2383,35 @@ pub(crate) fn animate_retiring_billboards(
     }
 }
 
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct HoverScene<'w> {
-    scene: Res<'w, ExplorerScene>,
-    morph: Res<'w, ImageMorph>,
-    handles: Res<'w, FolderHandles>,
-    simulation: Option<Res<'w, crate::scenery::Simulation>>,
-}
-
 /// Finds what the pointer is on, the way a press resolves it, and starts
 /// the images whose growth changed toward their new size (cubes follow
 /// [`BillboardHover::folder_growth`] by themselves).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_billboard_hover(
     mut commands: Commands,
     mut hover: ResMut<BillboardHover>,
-    hover_scene: HoverScene,
+    pointer: Res<ScenePointer>,
+    scene: Res<ExplorerScene>,
     loading: Res<ImageLoadingState>,
     billboard_controls: Res<BillboardControls>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
     selection: Res<SelectionState>,
-    render_resolution: Res<RenderResolutionSettings>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     motions: Query<(), With<BillboardMotion>>,
-    mut base_hover: BaseHoverContext,
+    mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
 ) {
-    let scene = &hover_scene.scene;
-    let morph = &hover_scene.morph;
-    let handles = &hover_scene.handles;
-    let simulation = hover_scene.simulation.as_deref();
-    let (hovered, hovered_folder) = (|| {
-        if pause_menu.paused || ui_capture.blocks_world_clicks() || selection.drag_active() {
-            return None;
-        }
-        let window = window.single().ok()?;
-        let (camera, camera_pose) = camera.single().ok()?;
-        let (ray_origin, ray_direction) =
-            cursor_world_ray(window, camera, camera_pose, &render_resolution)?;
-        let hero_hit = nearest_picture_hit(
-            ray_origin,
-            ray_direction,
-            scene.billboard_world_size,
-            &billboards,
-            morph,
-        );
-        let picture_hit = if morph.is_displacing() {
-            hero_hit
-        } else {
-            base_hover.combine_hit(hero_hit, ray_origin, ray_direction, camera_pose)
-        };
-        // As a press: a handle in front of every picture stands in for its
-        // folder, a tag for the folder itself and a close icon for nothing
-        // that grows.
-        let handle = handles
-            .hit(ray_origin, ray_direction)
-            .filter(|handle| picture_hit.is_none_or(|hit| handle.distance < hit.distance));
-        let on_handle = handle.is_some();
-        let folder = match handle {
-            Some(handle) => (handle.kind == FolderHandleKind::Label).then_some(handle.key),
-            None if morph.is_displacing() => None,
-            None => scene
+    let on = pointer.target().filter(|_| !selection.drag_active());
+    let (hovered, hovered_folder) = match on.map(|hit| (&hit.target, hit.region)) {
+        Some((PointerTarget::Picture(image_id), _)) => (Some(*image_id), None),
+        // The cube and the tag stand for the folder; the close icon for
+        // nothing that grows.
+        Some((PointerTarget::Folder(key), Region::Content | Region::Handle)) => (
+            None,
+            scene
                 .folders
-                .pressed_folder_at(
-                    ray_origin,
-                    ray_direction,
-                    picture_hit.map(|hit| (hit.image_id, hit.distance)),
-                    None,
-                    |folder| {
-                        simulation
-                            .and_then(|sim| sim.folder_position(scene, &folder.key))
-                            .unwrap_or(folder.center)
-                    },
-                )
-                .cloned(),
-        };
-        let closed_folder =
-            folder.filter(|key| scene.folders.get(key).is_some_and(|folder| !folder.open));
-        let on_folder = on_handle || closed_folder.is_some();
-        let image_id = picture_hit.filter(|_| !on_folder).map(|hit| hit.image_id);
-        Some((image_id, closed_folder))
-    })()
-    .unwrap_or_default();
+                .get(key)
+                .is_some_and(|folder| !folder.open)
+                .then(|| key.clone()),
+        ),
+        _ => (None, None),
+    };
     let grows = billboard_controls.grow_on_hover;
     if hovered_folder != hover.folder {
         hover.folder = hovered_folder;
@@ -2484,7 +2427,7 @@ pub(crate) fn update_billboard_hover(
             }
         }
     }
-    if let Some(atlas) = base_hover.atlas.as_deref_mut() {
+    if let Some(atlas) = base_atlas.as_deref_mut() {
         if let Some(old_id) = previous_hovered {
             if Some(old_id) != hovered {
                 atlas.set_hover_growth(old_id, 1.0);
@@ -3426,6 +3369,18 @@ mod tests {
         );
     }
 
+    /// The folder a press along the ray is on, with each where it stands.
+    fn pressed_folder(
+        folders: &FolderScene,
+        origin: Vec3,
+        toward: Vec3,
+        picture_hit: Option<(usize, f32)>,
+    ) -> Option<FolderKey> {
+        folders
+            .pressed_folder_at(origin, toward, picture_hit, |folder| folder.center)
+            .map(|(key, _)| key.clone())
+    }
+
     #[test]
     fn pressing_a_closed_folder_opens_it_and_an_open_one_takes_no_press() {
         let closed = lay_out_points(&projection(), &input(&[]));
@@ -3433,17 +3388,12 @@ mod tests {
         let origin = folder.center + Vec3::new(0.0, 0.0, 10.0 * CUBE);
         let toward = Vec3::NEG_Z;
         assert_eq!(
-            closed
-                .folders
-                .pressed_folder(origin, toward, None, None)
-                .cloned(),
+            pressed_folder(&closed.folders, origin, toward, None),
             Some(key("folder"))
         );
         // A picture in front of the folder takes the press.
         assert_eq!(
-            closed
-                .folders
-                .pressed_folder(origin, toward, Some((9, 1.0)), None),
+            pressed_folder(&closed.folders, origin, toward, Some((9, 1.0))),
             None
         );
         // So does one of its previews, inside it, though its cube is
@@ -3452,16 +3402,11 @@ mod tests {
         let inside = (enter + exit) * 0.5;
         let preview = folder.previews[0];
         assert_eq!(
-            closed
-                .folders
-                .pressed_folder(origin, toward, Some((preview, inside)), None),
+            pressed_folder(&closed.folders, origin, toward, Some((preview, inside))),
             None
         );
         assert_eq!(
-            closed
-                .folders
-                .pressed_folder(origin, toward, Some((9, inside)), None)
-                .cloned(),
+            pressed_folder(&closed.folders, origin, toward, Some((9, inside))),
             Some(key("folder"))
         );
 
@@ -3471,14 +3416,10 @@ mod tests {
         let (enter, exit) = ray_box_hit(origin, toward, folder.center, folder.size * 0.5).unwrap();
         let inside = (enter + exit) * 0.5;
         assert_eq!(
-            open.folders
-                .pressed_folder(origin, toward, Some((4, inside)), None),
+            pressed_folder(&open.folders, origin, toward, Some((4, inside))),
             None
         );
-        assert_eq!(
-            open.folders.pressed_folder(origin, toward, None, None),
-            None
-        );
+        assert_eq!(pressed_folder(&open.folders, origin, toward, None), None);
     }
 
     #[test]
@@ -3500,16 +3441,14 @@ mod tests {
         );
         let toward = Vec3::Z;
         assert_eq!(
-            folders.pressed_folder(origin, toward, None, None).cloned(),
+            pressed_folder(folders, origin, toward, None),
             Some(key("behind"))
         );
         // A picture far behind the open folder takes the press too.
         let alone = lay_out_points(&projection(), &input(&["folder"]));
         let origin = alone.folders.get(&key("folder")).unwrap().center - 10.0 * CUBE * toward;
         assert_eq!(
-            alone
-                .folders
-                .pressed_folder(origin, toward, Some((30, 1e4)), None),
+            pressed_folder(&alone.folders, origin, toward, Some((30, 1e4))),
             None
         );
     }
@@ -3602,10 +3541,7 @@ mod tests {
         let folders = &laid_out.folders;
         let target = folders.get(&nested).unwrap().center;
         let origin = target - Vec3::Z * 10.0 * CUBE;
-        assert_eq!(
-            folders.pressed_folder(origin, Vec3::Z, None, None).cloned(),
-            Some(nested)
-        );
+        assert_eq!(pressed_folder(folders, origin, Vec3::Z, None), Some(nested));
     }
 
     #[test]

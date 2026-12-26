@@ -110,7 +110,11 @@ so. A window closing on its own is not a step.
 
 In code, any entity with the `Placeable` component is such an item (the
 selection moves it by its transform); a window's root entity sits at the
-center of its bar and carries it, with the content hanging above.
+center of its bar and carries it, with the content hanging above. Its
+`PointerSurface` says where the pointer is on it: the bar is its handle, by
+which it is grabbed, and the content is the application's. The
+`scene_pointer` module decides once per frame who has the pointer, for
+windows as for everything else in the world.
 
 The screen is the first **place**: a persistent region of the room with its
 own transform. The catalog is meant to become another place later (and can

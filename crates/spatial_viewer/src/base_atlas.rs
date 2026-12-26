@@ -57,7 +57,6 @@ use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings};
 use crate::{
     image_loading::{BillboardPoint, MediaBillboard},
     image_morph::ImageMorph,
-    manual_spacing::{nearest_picture_hit, BillboardHit},
     media_decode::{
         base_tile_mip_byte_range, mid_tile_mip_byte_range, BillboardTextureEncoding,
         BillboardTextureFormat, EncodedBaseTile, EncodedMidTile, BASE_TILE_BC1_BYTES,
@@ -65,6 +64,7 @@ use crate::{
         MID_TILE_MIP_LEVELS, MID_TILE_RGBA8_BYTES, MID_TILE_SIDE,
     },
     point_cloud::ViewBounds,
+    scene_pointer::{nearest_picture_hit, BillboardHit},
     splat::SplatActive,
     tier_classifier::{BillboardTierStore, ClassifierView},
     FlyCamera,
@@ -4282,23 +4282,13 @@ impl BasePickContext<'_> {
         camera_transform: &GlobalTransform,
         billboard_size: f32,
         billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-        morph: &ImageMorph,
+        morph: Option<&ImageMorph>,
     ) -> Option<BillboardHit> {
         let hero_hit =
             nearest_picture_hit(ray_origin, ray_direction, billboard_size, billboards, morph);
-        if morph.is_displacing() {
+        if morph.is_some_and(ImageMorph::is_displacing) {
             return hero_hit;
         }
-        self.combine_hit(hero_hit, ray_origin, ray_direction, camera_transform)
-    }
-
-    pub(crate) fn combine_hit(
-        &self,
-        hero_hit: Option<BillboardHit>,
-        ray_origin: Vec3,
-        ray_direction: Vec3,
-        camera_transform: &GlobalTransform,
-    ) -> Option<BillboardHit> {
         combine_billboard_hit(
             self.atlas.as_deref(),
             self.facing.as_deref(),
@@ -4312,38 +4302,7 @@ impl BasePickContext<'_> {
     }
 }
 
-/// Mutable picking helper for hover (picks against Tier-0 and updates hover
-/// growth scale in O(1)).
-#[derive(SystemParam)]
-pub(crate) struct BaseHoverContext<'w> {
-    pub(crate) atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    facing: Option<Res<'w, BillboardFacingSettings>>,
-    controls: Option<Res<'w, spatial_viewer_ui::ControlPanelState>>,
-    view_bounds: Option<Res<'w, ViewBounds>>,
-}
-
-impl BaseHoverContext<'_> {
-    pub(crate) fn combine_hit(
-        &self,
-        hero_hit: Option<BillboardHit>,
-        ray_origin: Vec3,
-        ray_direction: Vec3,
-        camera_transform: &GlobalTransform,
-    ) -> Option<BillboardHit> {
-        combine_billboard_hit(
-            self.atlas.as_deref(),
-            self.facing.as_deref(),
-            self.controls.as_deref(),
-            self.view_bounds.as_deref(),
-            hero_hit,
-            ray_origin,
-            ray_direction,
-            camera_transform,
-        )
-    }
-}
-
-pub(crate) fn combine_billboard_hit(
+fn combine_billboard_hit(
     atlas: Option<&BaseBillboardAtlas>,
     facing: Option<&BillboardFacingSettings>,
     controls: Option<&spatial_viewer_ui::ControlPanelState>,

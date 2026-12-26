@@ -5482,7 +5482,6 @@ mod discover_layout_tests {
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(tile_center);
-            pointer.over_ui = true;
         }
         let win = set_primary_window_cursor(&mut app, tile_center);
         // Raw right-mouse press must NOT open the tile menu in 3D mode (camera look owns it).
@@ -5534,7 +5533,6 @@ mod discover_layout_tests {
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(vp_center);
-            pointer.over_ui = true;
         }
         let win = set_primary_window_cursor(&mut app, vp_center);
         app.world_mut().write_message(MouseButtonInput {
@@ -5691,8 +5689,6 @@ mod discover_layout_tests {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(button_center);
             pointer.pressed = None;
-            pointer.over_ui = false;
-            pointer.ui_click = false;
         }
         use bevy::input::{mouse::MouseButtonInput, ButtonState};
         let win = {
@@ -5714,7 +5710,6 @@ mod discover_layout_tests {
                 Some(Interaction::Pressed)
             );
             assert_eq!(pointer.pressed, Some(button), "pressed node is remembered");
-            assert!(pointer.over_ui, "an interactive button owns the pointer");
             let relative = world.get::<RelativeCursorPosition>(button).unwrap();
             assert!(relative.cursor_over);
             assert!(relative
@@ -5733,7 +5728,6 @@ mod discover_layout_tests {
                 Some(Interaction::Hovered)
             );
             assert_eq!(pointer.pressed, Some(button));
-            assert!(pointer.over_ui);
         }
 
         // Moving onto the panel's own background still keeps pointer ownership
@@ -5746,10 +5740,6 @@ mod discover_layout_tests {
         {
             let world = app.world();
             let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(
-                pointer.over_ui,
-                "panel background claims pointer so clicks don't leak into the world"
-            );
             assert_eq!(
                 pointer.pressed,
                 Some(button),
@@ -5776,27 +5766,15 @@ mod discover_layout_tests {
             None
         );
 
-        // Even at the outermost corner of the opaque gallery quad (outside any
-        // rounded/chamfered node bounds), a surface hit still claims `over_ui`
-        // so clicks and scroll cannot leak through to the scene behind it.
+        // At the outermost corner of the gallery quad, outside any node.
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(Vec2::new(0.5, 0.5));
         }
         app.update();
-        {
-            let world = app.world();
-            let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(
-                pointer.over_ui,
-                "opaque gallery quad corner still claims pointer ownership"
-            );
+        for node in [button, panel] {
             assert_eq!(
-                world.get::<Interaction>(button).copied(),
-                Some(Interaction::None)
-            );
-            assert_eq!(
-                world.get::<Interaction>(panel).copied(),
+                app.world().get::<Interaction>(node).copied(),
                 Some(Interaction::None)
             );
         }
@@ -5809,7 +5787,6 @@ mod discover_layout_tests {
         {
             let world = app.world();
             let pointer = world.resource::<crate::DiscoverUiPointer>();
-            assert!(!pointer.over_ui);
             assert_eq!(pointer.pressed, None);
             assert_eq!(
                 world.get::<Interaction>(panel).copied(),

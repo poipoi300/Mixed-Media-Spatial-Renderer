@@ -1910,12 +1910,6 @@ impl DiscoverInWorld {
 pub struct DiscoverUiPointer {
     /// UI cursor mapped from the gallery billboard UV, when the ray hits it.
     pub cursor: Option<Vec2>,
-    /// Whether this frame's pointer belongs to the in-world Discover UI.
-    pub over_ui: bool,
-    /// Whether the pointer is hovering the gallery's drag handle bar.
-    pub over_bar: bool,
-    /// The pointer is over a world card's icon and owns the click itself.
-    pub ui_click: bool,
     /// The UI node held by the current press across frames.
     pub pressed: Option<Entity>,
     /// The UI node released on this frame, so sliders consume release-frame motion.

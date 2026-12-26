@@ -3,7 +3,8 @@
 //! for one video, drawn as world-space quads so nearer content occludes
 //! them, but sized and positioned in screen space (see
 //! `video_strip_layout`). Which strips exist and what pressing them does is
-//! decided in `video_controls`; this module draws them and hit-tests them.
+//! decided in `video_controls`; this module draws them and handles the
+//! pointer on them.
 //!
 //! Every quad-shaped part is a unit quad scaled to its size in strip-local
 //! pixels, so hit tests only ever check a local `[-0.5, 0.5]` square and the
@@ -20,22 +21,18 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
-    Action, Animation, AnimationSettings, ContextMenu, ControlInput, HudVisibility, PauseMenuState,
-    PlaybackSettings, RenderResolutionSettings, UiInputCapture,
+    Animation, AnimationSettings, ContextMenu, HudVisibility, PlaybackSettings,
 };
 
-use crate::axis_gizmo::{cursor_over_axis_gizmo, render_label_text, LabelTextLine};
+use crate::axis_gizmo::{render_label_text, LabelTextLine};
 use crate::image_loading::MediaBillboard;
 use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
-use crate::manual_spacing::{
-    cursor_world_ray, nearest_billboard_hit, nearest_placeable_hit, PlaceablePoses, SelectionState,
-    TranslateGizmo,
-};
+use crate::manual_spacing::SelectionState;
 use crate::media_settings::{MediaSettings, VideoFileSettings};
+use crate::scene_pointer::{PointerSurface, PointerTarget, Region, ScenePointer};
 use crate::video_controls::{
-    format_video_time_label, ray_plane_hit, ray_rect_hit, video_duration_seconds,
-    video_strip_wanted, ScrubGrab, StripSlider, VideoControlsOwner, VideoControlsState,
-    VideoPlaybackControl, VideoStripStatus,
+    format_video_time_label, ray_plane_hit, video_duration_seconds, video_strip_wanted, ScrubGrab,
+    StripSlider, VideoControlsOwner, VideoControlsState, VideoPlaybackControl, VideoStripStatus,
 };
 use crate::video_strip_layout::{
     place_morph_strip, place_strip, place_strip_on_picture, SliderSpan, StripLayout,
@@ -106,7 +103,7 @@ pub(crate) enum VideoStripPart {
 impl VideoStripPart {
     /// Parts a press can land on. The panels are among them so a press
     /// between controls is still the strip's, never the video's behind it.
-    pub(crate) fn hit_testable(self) -> bool {
+    fn hit_testable(self) -> bool {
         matches!(
             self,
             Self::Panel
@@ -116,6 +113,15 @@ impl VideoStripPart {
                 | Self::SpeakerButton
                 | Self::VolumePopupPanel
         )
+    }
+
+    /// The part's own quad while presses can land on it.
+    pub(crate) fn pointer_surface(self) -> PointerSurface {
+        if self.hit_testable() {
+            PointerSurface::quad(Region::Control)
+        } else {
+            PointerSurface::default()
+        }
     }
 
     /// Parts that open the volume popup, or keep it open, while hovered.
@@ -227,19 +233,6 @@ impl VideoStripAssets {
     }
 }
 
-/// Every hit-testable strip part, with the video it belongs to. Parts of a
-/// hidden strip still have transforms, so visibility is part of the test.
-pub(crate) type VideoStripHitQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static VideoStripPart,
-        &'static VideoControlsOwner,
-        &'static GlobalTransform,
-        &'static InheritedVisibility,
-    ),
->;
-
 type StripCameraQuery<'w, 's> = Query<
     'w,
     's,
@@ -273,16 +266,6 @@ type StripPartQuery<'w, 's> = Query<
     Without<VideoStripRoot>,
 >;
 
-/// A cursor ray landing on a strip part.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StripHit {
-    pub owner: VideoControlsOwner,
-    pub part: VideoStripPart,
-    /// Normalized position on the hit part, x rightward and y upward.
-    pub normalized: Vec2,
-    pub distance: f32,
-}
-
 #[derive(SystemParam)]
 pub(crate) struct StripLabelAssets<'w> {
     font: Res<'w, VideoControlsFont>,
@@ -293,39 +276,20 @@ pub(crate) struct StripLabelAssets<'w> {
 
 /// Pointer input on strips: hovering one keeps it revealed, a press on a
 /// control acts on its video, and a live slider drag follows the pointer
-/// along that slider's plane, even past its ends. Only a strip that is
-/// actually visible under the pointer counts: the translate gizmo (drawn
-/// over everything) and any billboard in front of the strip take the
-/// pointer instead. Presses on a strip never reach selection
-/// (`handle_selection_and_drag` runs the same arbitration and stands down).
-#[allow(clippy::too_many_arguments)]
+/// along that slider's plane, even past its ends.
 pub(crate) fn handle_video_strip_input(
-    input: ControlInput,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
-    render_resolution: Res<RenderResolutionSettings>,
-    window_query: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    scene: Res<ExplorerScene>,
-    gizmo: Res<TranslateGizmo>,
-    parts: VideoStripHitQuery,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    placeables: PlaceablePoses,
+    pointer: Res<ScenePointer>,
+    parts: Query<(
+        &VideoStripPart,
+        &VideoControlsOwner,
+        &GlobalTransform,
+        &InheritedVisibility,
+    )>,
+    billboards: Query<&MediaBillboard>,
     mut playback: VideoPlaybackControl,
     mut morph: ResMut<ImageMorph>,
 ) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        return;
-    }
-    let Ok(window) = window_query.single() else {
-        return;
-    };
-    let Ok((camera, camera_global)) = camera_query.single() else {
-        return;
-    };
-    let Some((ray_origin, ray_direction)) =
-        cursor_world_ray(window, camera, camera_global, &render_resolution)
-    else {
+    let Some((ray_origin, ray_direction)) = pointer.ray() else {
         return;
     };
     let slider_position = |target: VideoControlsOwner, slider: StripSlider| {
@@ -357,34 +321,20 @@ pub(crate) fn handle_video_strip_input(
         return;
     }
 
-    // UI panels, the axis gizmo canvas and the translate gizmo own the
-    // pointer over them.
-    if ui_capture.blocks_world_clicks()
-        || cursor_over_axis_gizmo(window)
-        || gizmo.axis_under_ray(ray_origin, ray_direction).is_some()
-    {
-        return;
-    }
-    let billboard_distance = nearest_billboard_hit(
-        ray_origin,
-        ray_direction,
-        scene.billboard_world_size,
-        &billboards,
-    )
-    .map(|hit| hit.distance);
-    let placeable_distance =
-        nearest_placeable_hit(ray_origin, ray_direction, &placeables).map(|hit| hit.distance);
-    let occluder_distance = [billboard_distance, placeable_distance]
-        .into_iter()
-        .flatten()
-        .min_by(f32::total_cmp);
-    let Some(hit) = nearest_strip_hit(ray_origin, ray_direction, &parts, occluder_distance) else {
+    let Some(hit) = pointer.target() else {
         return;
     };
+    let PointerTarget::Surface(entity) = hit.target else {
+        return;
+    };
+    let Ok((&part, &owner, ..)) = parts.get(entity) else {
+        return;
+    };
+    let normalized = (hit.local + 0.5).clamp(Vec2::ZERO, Vec2::ONE);
     // A right-drag look sweeps strips under the look crosshair, where the
     // pointer is parked: that hovers them too.
-    let pressed = input.just_pressed(Action::Select);
-    let (controls, settings, key, id) = match hit.owner {
+    let pressed = pointer.pressed().is_some();
+    let (controls, settings, key, id) = match owner {
         VideoControlsOwner::Morph => {
             let Some(video) = morph.video_mut() else {
                 return;
@@ -397,12 +347,12 @@ pub(crate) fn handle_video_strip_input(
             )
         }
         VideoControlsOwner::Billboard(id) => {
-            let Some((billboard, ..)) = billboards.iter().find(|(b, ..)| b.image_id == id) else {
+            let Some(billboard) = billboards.iter().find(|b| b.image_id == id) else {
                 return;
             };
             if pressed
                 && matches!(
-                    hit.part,
+                    part,
                     VideoStripPart::PlayPauseButton
                         | VideoStripPart::TimelineKnob
                         | VideoStripPart::TimelineTrack
@@ -418,26 +368,26 @@ pub(crate) fn handle_video_strip_input(
         }
     };
     controls.reveal(id);
-    if hit.part.opens_volume_popup() {
+    if part.opens_volume_popup() {
         controls.hover_volume(id);
     }
     if !pressed {
         return;
     }
-    match hit.part {
+    match part {
         VideoStripPart::PlayPauseButton => controls.toggle_playing(id),
         VideoStripPart::TimelineTrack => controls.begin_scrub(
             id,
-            ScrubGrab::Track(along_slider(StripSlider::Timeline, hit.normalized)),
+            ScrubGrab::Track(along_slider(StripSlider::Timeline, normalized)),
         ),
         VideoStripPart::TimelineKnob => {
-            if let Some(grabbed_at) = slider_position(hit.owner, StripSlider::Timeline) {
+            if let Some(grabbed_at) = slider_position(owner, StripSlider::Timeline) {
                 controls.begin_scrub(id, ScrubGrab::Knob(grabbed_at));
             }
         }
         VideoStripPart::SpeakerButton => settings.update(key, VideoFileSettings::toggle_mute),
         VideoStripPart::VolumePopupPanel => {
-            if let Some(position) = slider_position(hit.owner, StripSlider::Volume) {
+            if let Some(position) = slider_position(owner, StripSlider::Volume) {
                 controls.begin_volume_drag(id, key, position, settings);
             }
         }
@@ -628,34 +578,6 @@ pub(crate) fn update_video_strip_labels(
     }
 }
 
-/// Nearest strip part under the ray, unless something at
-/// `occluder_distance` sits in front of it — strips are depth-tested, so a
-/// strip hidden behind a billboard must not take the pointer either.
-pub(crate) fn nearest_strip_hit(
-    ray_origin: Vec3,
-    ray_direction: Vec3,
-    parts: &VideoStripHitQuery,
-    occluder_distance: Option<f32>,
-) -> Option<StripHit> {
-    parts
-        .iter()
-        .filter(|(part, _, _, visibility)| part.hit_testable() && visibility.get())
-        .filter_map(|(part, owner, transform, _)| {
-            let (distance, local) =
-                ray_rect_hit(ray_origin, ray_direction, transform, Vec2::splat(0.5))?;
-            if occluder_distance.is_some_and(|occluder| occluder < distance) {
-                return None;
-            }
-            Some(StripHit {
-                owner: *owner,
-                part: *part,
-                normalized: (local + 0.5).clamp(Vec2::ZERO, Vec2::ONE),
-                distance,
-            })
-        })
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
-}
-
 /// Normalized position on a slider's unit quad where the ray crosses its
 /// plane, unbounded by the quad itself so a drag keeps tracking past either
 /// end (clamped to [0, 1] instead of being lost).
@@ -792,6 +714,7 @@ fn spawn_video_strip(
                 part_transform(part, &layout, status, label_size),
                 part.visibility(status),
                 part,
+                part.pointer_surface(),
                 owner,
             )
         };
@@ -803,6 +726,7 @@ fn spawn_video_strip(
             part_transform(part, &layout, status, label_size),
             part.visibility(status),
             part,
+            part.pointer_surface(),
             owner,
         )
     };

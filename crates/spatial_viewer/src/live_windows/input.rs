@@ -15,7 +15,6 @@
 //! reports the keys, which reach the viewer's input the same way, and a
 //! click on the window under the crosshair still reaches that window.
 
-use bevy::ecs::system::SystemParam;
 use std::collections::HashMap;
 
 use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, NativeKey};
@@ -28,74 +27,38 @@ use desktop_windows::{
     ScanCode, WindowId,
 };
 use spatial_viewer_ui::{
-    Action, ContextMenu, ControlInput, PauseMenuState, RenderResolutionSettings, TextEntry,
-    UiInputCapture, ViewerNotices,
+    Action, ContextMenu, ControlInput, PauseMenuState, TextEntry, UiInputCapture, ViewerNotices,
 };
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
 use super::scan_codes::{key_code, scan_code};
-use super::{LiveScreen, LiveWindow, LiveWindowBar, LiveWindowContent};
-use crate::base_atlas::BasePickContext;
-use crate::billboard_menu::WorldRightClick;
-use crate::discover_world::{DiscoverCardSurface, DiscoverGalleryBar, DiscoverGallerySurface};
-use crate::image_loading::MediaBillboard;
-use crate::image_morph::ImageMorph;
+use super::{LiveScreen, LiveWindow, LiveWindowContent};
 use crate::manual_spacing::SelectionState;
-use crate::video_controls::ray_rect_hit;
-use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
-use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, RightDragCursorState};
+use crate::scene_pointer::{
+    PointerHit, PointerOffers, PointerOwner, PointerTarget, Region, RightDragCursorState,
+    ScenePointer,
+};
+use crate::FlyCamera;
 
-/// Every part quad is a unit square scaled to size.
-const UNIT_HALF_EXTENTS: Vec2 = Vec2::splat(0.5);
 /// The buttons that stay the viewer's over a window's content.
 const VIEWER_BUTTONS: [PointerButton; 1] = [PointerButton::Secondary];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum WindowPart {
-    Content,
-    Bar,
+/// The window whose content has the pointer, and whether it takes input.
+/// View-only content takes none but still hides the world behind it.
+fn window_content(pointer: &ScenePointer, windows: &Query<&LiveWindow>) -> Option<(Entity, bool)> {
+    let hit = pointer
+        .target()
+        .filter(|hit| hit.region == Region::Content)?;
+    let PointerTarget::Surface(entity) = hit.target else {
+        return None;
+    };
+    let window = windows.get(entity).ok()?;
+    Some((entity, Passthrough::check_target(window.id).is_ok()))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct WindowHit {
-    window: Entity,
-    part: WindowPart,
-    distance: f32,
-    accepts_input: bool,
-}
-
-#[derive(Resource, Default)]
-pub(crate) struct LiveWindowPointer {
-    /// The window part under the pointer this frame, unless the interface
-    /// or a nearer picture has it.
-    hovered: Option<WindowHit>,
-}
-
-impl LiveWindowPointer {
-    pub(super) fn forget(&mut self, window: Entity) {
-        if self.hovered.is_some_and(|hit| hit.window == window) {
-            self.hovered = None;
-        }
-    }
-
-    /// The window's bar is under the pointer.
-    pub(super) fn bar_hovered(&self, window: Entity) -> bool {
-        self.hovered
-            .is_some_and(|hit| hit.window == window && hit.part == WindowPart::Bar)
-    }
-
-    /// Any window's content is under the pointer. View-only content takes no
-    /// input but still hides the world behind it from clicks.
-    fn content_covers_pointer(&self) -> bool {
-        self.hovered
-            .is_some_and(|hit| hit.part == WindowPart::Content)
-    }
-
-    fn content_hovered(&self) -> Option<Entity> {
-        self.hovered
-            .filter(|hit| hit.part == WindowPart::Content && hit.accepts_input)
-            .map(|hit| hit.window)
-    }
+/// The window whose content has the pointer and takes input.
+fn interactive_content(pointer: &ScenePointer, windows: &Query<&LiveWindow>) -> Option<Entity> {
+    window_content(pointer, windows).and_then(|(window, takes_input)| takes_input.then_some(window))
 }
 
 /// Passthrough for the view's window, once it could start.
@@ -112,7 +75,7 @@ pub(crate) struct LivePassthrough {
 }
 
 impl LivePassthrough {
-    pub(super) fn session(&self) -> Option<&Passthrough> {
+    pub(crate) fn session(&self) -> Option<&Passthrough> {
         self.session.as_ref()
     }
 
@@ -120,11 +83,6 @@ impl LivePassthrough {
         self.host_holds_input
     }
 }
-
-/// The pointer over the view this frame, in logical window coordinates,
-/// also while the view lets it through and its window has none.
-#[derive(Resource, Default)]
-pub(crate) struct ViewPointer(pub(crate) Option<Vec2>);
 
 /// Starts passthrough once the view's window exists. Without it, windows are
 /// still shown, but take no input.
@@ -152,272 +110,47 @@ pub(super) fn start_passthrough(
     }
 }
 
-#[derive(SystemParam)]
-pub(super) struct PointerRay<'w, 's> {
-    render_resolution: Res<'w, RenderResolutionSettings>,
-    passthrough: Res<'w, LivePassthrough>,
-    right_drag: Res<'w, RightDragCursorState>,
-    window: Query<'w, 's, (&'static Window, &'static CursorOptions), With<PrimaryWindow>>,
-    camera: Query<
-        'w,
-        's,
-        (
-            &'static Camera,
-            &'static GlobalTransform,
-            &'static Transform,
-        ),
-        With<FlyCamera>,
-    >,
-}
-
-/// Logical pointer position on the host window, falling back to the
-/// passthrough system pointer while the viewer window lets clicks through
-/// to a live window.
-fn host_cursor_position(
-    window: &Window,
-    cursor_options: Option<&CursorOptions>,
-    passthrough: Option<&LivePassthrough>,
-) -> Option<Vec2> {
-    if cursor_options.is_none_or(|options| options.hit_test) {
-        return window.cursor_position();
-    }
-    let [x, y] = passthrough?.session()?.pointer_on_host()?;
-    let cursor = Vec2::new(x as f32, y as f32) / window.scale_factor();
-    Rect::from_corners(Vec2::ZERO, window.size())
-        .contains(cursor)
-        .then_some(cursor)
-}
-
-/// Logical pointer position on the host window, falling back to the
-/// passthrough system pointer while the viewer window lets clicks through
-/// to a live window, and pinning to the center crosshair while look-dragging
-/// (including on compositors like Wayland where locking does not warp the
-/// cursor).
-pub(crate) fn view_cursor_position(
-    window: &Window,
-    cursor_options: Option<&CursorOptions>,
-    passthrough: Option<&LivePassthrough>,
-    right_drag: Option<&RightDragCursorState>,
-) -> Option<Vec2> {
-    if right_drag.is_some_and(|drag| drag.look_dragging()) {
-        return Some(crate::view_center(window));
-    }
-    host_cursor_position(window, cursor_options, passthrough)
-}
-
-impl PointerRay<'_, '_> {
-    /// The pointer over the view, in logical window coordinates. While the
-    /// view lets the pointer through, its window gets no pointer events, so
-    /// the system's pointer is read instead. While look-dragging, the
-    /// crosshair sits at the view center even on compositors (Wayland) where
-    /// the window cannot warp the cursor to center itself.
-    fn cursor(&self) -> Option<Vec2> {
-        let (window, cursor_options) = self.window.single().ok()?;
-        view_cursor_position(
-            window,
-            Some(cursor_options),
-            Some(&self.passthrough),
-            Some(&self.right_drag),
-        )
-    }
-
-    /// While the view lets the pointer through: the pointer in physical
-    /// pixels of the view's window, as the interface lays itself out.
-    fn passed_through_physical_cursor(&self) -> Option<Vec2> {
-        let (window, cursor_options) = self.window.single().ok()?;
-        if cursor_options.hit_test {
-            return None;
-        }
-        Some(self.cursor()? * window.scale_factor())
-    }
-
-    fn ray_through(&self, camera_pose: &GlobalTransform) -> Option<(Vec3, Vec3)> {
-        let (window, _) = self.window.single().ok()?;
-        let (camera, _, _) = self.camera.single().ok()?;
-        let render_position = cursor_to_render_target_position(
-            window,
-            self.cursor()?,
-            self.render_resolution
-                .target_size(window.resolution.physical_size()),
-        )?;
-        let ray = camera
-            .viewport_to_world(camera_pose, render_position)
-            .ok()?;
-        Some((ray.origin, *ray.direction))
-    }
-
-    /// The cursor ray through the camera pose the world was last drawn
-    /// from, the space hit tests share with every part's global transform.
-    fn drawn(&self) -> Option<(Vec3, Vec3)> {
-        self.ray_through(self.drawn_camera_pose()?)
-    }
-
-    fn drawn_camera_pose(&self) -> Option<&GlobalTransform> {
-        let (_, pose, _) = self.camera.single().ok()?;
-        Some(pose)
-    }
-
-    /// The cursor ray through the camera's pose this frame, for moving
-    /// things with the pointer without trailing a moving view.
-    pub(super) fn current(&self) -> Option<(Vec3, Vec3)> {
-        let (_, _, transform) = self.camera.single().ok()?;
-        self.ray_through(&GlobalTransform::from(*transform))
+/// Gives the pointer to the window that holds it by a press on its content,
+/// which the view may not have seen.
+pub(super) fn claim_held_pointer(
+    passthrough: Res<LivePassthrough>,
+    mut offers: ResMut<PointerOffers>,
+) {
+    let (Some(session), Some(window)) = (passthrough.session(), passthrough.aimed) else {
+        return;
+    };
+    if session.window_holds_pointer() {
+        offers.claim(PointerHit {
+            target: PointerTarget::Surface(window),
+            region: Region::Content,
+            distance: 0.0,
+            point: Vec3::ZERO,
+            local: Vec2::ZERO,
+        });
     }
 }
 
-type PartQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static GlobalTransform,
-        &'static InheritedVisibility,
-        Option<&'static LiveWindowContent>,
-        Option<&'static LiveWindowBar>,
-    ),
-    Or<(With<LiveWindowContent>, With<LiveWindowBar>)>,
->;
-
-type InterfaceNodes<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static ComputedNode,
-        &'static GlobalTransform,
-        &'static InheritedVisibility,
-    ),
-    With<Interaction>,
->;
-
-type DiscoverPartQuery<'w, 's> = Query<
-    'w,
-    's,
-    (&'static GlobalTransform, &'static InheritedVisibility),
-    Or<(
-        With<DiscoverGallerySurface>,
-        With<DiscoverGalleryBar>,
-        With<DiscoverCardSurface>,
-    )>,
->;
-
-/// Finds the window part under the pointer, before anything in the world
-/// reads this frame's clicks. Content claims the pointer for its
-/// application; a bar leaves presses to the selection and only keeps its
-/// right-clicks from the picture menu.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn track_live_window_pointer(
-    pause_menu: Res<PauseMenuState>,
-    scene: Res<ExplorerScene>,
-    gizmo: Option<Res<crate::manual_spacing::TranslateGizmo>>,
-    ray: PointerRay,
-    parts: PartQuery,
-    discover_parts: DiscoverPartQuery,
+/// Tells passthrough where the pointer is, and the interface whether a
+/// window has it.
+pub(super) fn follow_scene_pointer(
+    passthrough: Res<LivePassthrough>,
+    right_drag: Res<RightDragCursorState>,
+    host: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
+    pointer: Res<ScenePointer>,
     windows: Query<&LiveWindow>,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    base_pick: BasePickContext,
-    morph: Res<ImageMorph>,
-    video_strips: VideoStripHitQuery,
-    interface: InterfaceNodes,
-    mut pointer: ResMut<LiveWindowPointer>,
-    mut view_pointer: ResMut<ViewPointer>,
     mut capture: ResMut<UiInputCapture>,
 ) {
-    view_pointer.0 = ray.cursor();
-    // The interface finds what is under the pointer from the window's
-    // pointer events, which stop while the view lets the pointer through.
-    if !capture.pointer_over_ui {
-        if let Some(cursor) = ray.passed_through_physical_cursor() {
-            capture.pointer_over_ui = interface.iter().any(|(node, transform, visible)| {
-                visible.get()
-                    && Rect::from_center_size(transform.translation().truncate(), node.size())
-                        .contains(cursor)
-            });
-        }
-    }
-    pointer.hovered = None;
-    if !spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
-        && !capture.pointer_over_ui
-        && !capture.pointer_over_discover_bar
-    {
-        if let (Some((origin, direction)), Some(camera_pose)) =
-            (ray.drawn(), ray.drawn_camera_pose())
-        {
-            // A visible translate gizmo draws over the whole scene and owns
-            // presses on its arrows even when a live window sits behind it.
-            let over_gizmo = gizmo
-                .as_deref()
-                .and_then(|gizmo| gizmo.axis_under_ray(origin, direction))
-                .is_some();
-            if !over_gizmo {
-                let nearest_window = parts
-                    .iter()
-                    .filter(|(_, visibility, _, _)| visibility.get())
-                    .filter_map(|(transform, _, content, bar)| {
-                        let (distance, _) =
-                            ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)?;
-                        let (window, part) = match (content, bar) {
-                            (Some(content), _) => (content.window, WindowPart::Content),
-                            (None, Some(bar)) => (bar.window, WindowPart::Bar),
-                            (None, None) => return None,
-                        };
-                        Some(WindowHit {
-                            window,
-                            part,
-                            distance,
-                            accepts_input: windows
-                                .get(window)
-                                .is_ok_and(|live| Passthrough::check_target(live.id).is_ok()),
-                        })
-                    })
-                    .min_by(|left, right| left.distance.total_cmp(&right.distance));
-                // A picture, video strip or Discover gallery surface/bar in
-                // front of the window keeps the pointer (even when Discover
-                // itself yielded to a closer picture or strip).
-                pointer.hovered = nearest_window.filter(|hit| {
-                    let nearest_picture = base_pick
-                        .nearest_shown_picture(
-                            origin,
-                            direction,
-                            camera_pose,
-                            scene.billboard_world_size,
-                            &billboards,
-                            &morph,
-                        )
-                        .map(|hit| hit.distance);
-                    let nearest_strip = nearest_strip_hit(origin, direction, &video_strips, None)
-                        .map(|hit| hit.distance);
-                    let nearest_discover = discover_parts
-                        .iter()
-                        .filter(|(_, visibility)| visibility.get())
-                        .filter_map(|(transform, _)| {
-                            ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)
-                                .map(|(distance, _)| distance)
-                        })
-                        .min_by(f32::total_cmp);
-                    [nearest_picture, nearest_strip, nearest_discover]
-                        .into_iter()
-                        .flatten()
-                        .all(|other| hit.distance < other)
-                });
-            }
-        }
-    }
     let mut window_holds_pointer = false;
-    if let (Some(session), Ok((window, cursor_options))) =
-        (ray.passthrough.session(), ray.window.single())
-    {
+    if let (Some(session), Ok((window, cursor_options))) = (passthrough.session(), host.single()) {
         window_holds_pointer = session.window_holds_pointer();
-        if !window_holds_pointer
-            && !pointer
-                .hovered
-                .is_some_and(|hit| hit.part == WindowPart::Content && hit.accepts_input)
-        {
+        if !window_holds_pointer && interactive_content(&pointer, &windows).is_none() {
             // An embedded aim from the last frame must not receive this
             // frame's pointer events once the pointer leaves interactive
             // content (onto Discover, a bar, a gizmo arrow, or a view-only window).
             let _ = session.aim(None);
         }
         let size = window.resolution.physical_size();
-        let physical_pos = if ray.right_drag.look_dragging() {
+        let physical_pos = if right_drag.look_dragging() {
             Some([f64::from(size.x) * 0.5, f64::from(size.y) * 0.5])
         } else {
             cursor_options
@@ -433,53 +166,47 @@ pub(super) fn track_live_window_pointer(
             f64::from(window.scale_factor()),
         );
     }
-    capture.pointer_over_live_window = window_holds_pointer || pointer.content_covers_pointer();
-    capture.pointer_over_live_window_bar = pointer
-        .hovered
-        .is_some_and(|hit| hit.part == WindowPart::Bar);
+    let over_window = window_holds_pointer || window_content(&pointer, &windows).is_some();
+    if capture.pointer_over_live_window != over_window {
+        capture.pointer_over_live_window = over_window;
+    }
 }
 
 /// Passes a plain right-click on content on to the application, and opens a
 /// bar's menu on a right-click there.
 pub(super) fn route_live_window_right_clicks(
-    pause_menu: Res<PauseMenuState>,
-    capture: Res<UiInputCapture>,
-    ray: PointerRay,
-    mut right_clicks: MessageReader<WorldRightClick>,
-    pointer: Res<LiveWindowPointer>,
+    passthrough: Res<LivePassthrough>,
+    pointer: Res<ScenePointer>,
     windows: Query<&LiveWindow>,
     screens: Query<&LiveScreen>,
     mut menu: ResMut<ContextMenu<LiveWindowMenuCommand>>,
     mut menu_target: ResMut<LiveWindowMenuTarget>,
 ) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
-        || capture.context_menu_open
-    {
-        // Those presses belong to the menu.
-        right_clicks.clear();
+    let Some(hit) = pointer.right_clicked().and_then(PointerOwner::target) else {
         return;
-    }
-    for _ in right_clicks.read() {
-        let Some(hit) = pointer.hovered else {
-            continue;
-        };
-        match hit.part {
-            WindowPart::Content if hit.accepts_input => {
-                if let Some(session) = ray.passthrough.session() {
-                    session.click(PointerButton::Secondary);
-                }
+    };
+    let PointerTarget::Surface(window) = hit.target else {
+        return;
+    };
+    let Ok(live) = windows.get(window) else {
+        return;
+    };
+    match hit.region {
+        Region::Content => {
+            let session = passthrough.session();
+            if let Some(session) = session.filter(|_| Passthrough::check_target(live.id).is_ok()) {
+                session.click(PointerButton::Secondary);
             }
-            WindowPart::Content => {}
-            WindowPart::Bar => {
-                let (Ok(live), Some(cursor)) = (windows.get(hit.window), ray.cursor()) else {
-                    continue;
-                };
-                let docked = screens
-                    .iter()
-                    .any(|screen| screen.members.contains(&hit.window));
-                menu_target.0 = Some(hit.window);
-                menu.open(cursor, window_menu_model(&live.title, docked));
-            }
+        }
+        _ => {
+            let Some(cursor) = pointer.cursor() else {
+                return;
+            };
+            let docked = screens
+                .iter()
+                .any(|screen| screen.members.contains(&window));
+            menu_target.0 = Some(window);
+            menu.open(cursor, window_menu_model(&live.title, docked));
         }
     }
 }
@@ -594,11 +321,11 @@ pub(super) fn deliver_passthrough_input(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_host_input_to_session(
     mut passthrough: ResMut<LivePassthrough>,
-    pointer: Res<LiveWindowPointer>,
+    pointer: Res<ScenePointer>,
     pause_menu: Res<PauseMenuState>,
     capture: Res<UiInputCapture>,
     text_entry: Res<TextEntry>,
-    windows: AimWindows,
+    windows: Query<&LiveWindow>,
     contents: Query<&GlobalTransform, With<LiveWindowContent>>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     host: Query<&Window, With<PrimaryWindow>>,
@@ -618,39 +345,40 @@ pub(super) fn forward_host_input_to_session(
     if focus_lost.read().count() > 0 {
         session.release_host_input();
     }
-    let menus_open =
-        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
-            || capture.context_menu_open;
+    // A button or the wheel on the interface, or on something of the viewer's
+    // own that takes the pointer, is not for a window.
+    let viewer_has_pointer = match pointer.owner() {
+        PointerOwner::Nobody | PointerOwner::Interface => true,
+        PointerOwner::Space => false,
+        PointerOwner::Target(hit) => match hit.target {
+            PointerTarget::Surface(surface) => !windows.contains(surface),
+            _ => false,
+        },
+    };
 
     // Ensure embedded aim is up to date on the very first frame the pointer
     // enters a session window so fast clicks land immediately.
-    if !menus_open && !capture.pointer_over_ui && !session.window_holds_pointer() {
-        if let Some(hovered) = pointer.content_hovered() {
-            if passthrough.aimed != Some(hovered) {
-                if let (Ok((_, live)), Ok(content), Ok((camera, camera_pose)), Ok(host_window)) = (
-                    windows.get(hovered),
-                    contents.get(
-                        windows
-                            .get(hovered)
-                            .map(|(_, w)| w.content)
-                            .unwrap_or(Entity::PLACEHOLDER),
+    let hovered =
+        interactive_content(&pointer, &windows).filter(|_| !session.window_holds_pointer());
+    if let Some(hovered) = hovered.filter(|hovered| passthrough.aimed != Some(*hovered)) {
+        if let (Ok(live), Ok((camera, camera_pose)), Ok(host_window)) =
+            (windows.get(hovered), camera.single(), host.single())
+        {
+            if let Some(content) = contents
+                .get(live.content)
+                .ok()
+                .filter(|_| live.id.is_embedded())
+            {
+                let _ = session.aim(Some(PassthroughAim {
+                    window: live.id,
+                    projection: frame_projection(
+                        camera.clip_from_view(),
+                        camera_pose,
+                        content,
+                        host_window.resolution.physical_size(),
                     ),
-                    camera.single(),
-                    host.single(),
-                ) {
-                    if live.id.is_embedded() {
-                        let _ = session.aim(Some(PassthroughAim {
-                            window: live.id,
-                            projection: frame_projection(
-                                camera.clip_from_view(),
-                                camera_pose,
-                                content,
-                                host_window.resolution.physical_size(),
-                            ),
-                        }));
-                        passthrough.aimed = Some(hovered);
-                    }
-                }
+                }));
+                passthrough.aimed = Some(hovered);
             }
         }
     }
@@ -660,7 +388,7 @@ pub(super) fn forward_host_input_to_session(
             continue;
         };
         let pressed = event.state.is_pressed();
-        if pressed && (menus_open || capture.pointer_over_ui || capture.pointer_over_discover_bar) {
+        if pressed && viewer_has_pointer {
             if matches!(session.foreground(), Foreground::Window(id) if id.is_embedded()) {
                 session.take_foreground();
             }
@@ -669,7 +397,7 @@ pub(super) fn forward_host_input_to_session(
         session.forward_host_button(button, pressed);
     }
 
-    if menus_open || capture.pointer_over_ui || capture.pointer_over_discover_bar {
+    if viewer_has_pointer {
         wheel_events.clear();
     } else {
         for wheel in wheel_events.read() {
@@ -734,8 +462,6 @@ fn mouse_button(button: PointerButton) -> MouseButton {
     }
 }
 
-type AimWindows<'w, 's> = Query<'w, 's, (Entity, &'static LiveWindow)>;
-
 /// Decides where the pointer goes for the frame about to be drawn: through
 /// to the window whose content it is over, or to the view. Runs once
 /// everything has moved, so the window is lined up with what is drawn.
@@ -749,12 +475,11 @@ type AimWindows<'w, 's> = Query<'w, 's, (Entity, &'static LiveWindow)>;
 pub(super) fn aim_live_window_pointer(
     mut passthrough: ResMut<LivePassthrough>,
     input: ControlInput,
-    pointer: Res<LiveWindowPointer>,
+    pointer: Res<ScenePointer>,
     pause_menu: Res<PauseMenuState>,
     capture: Res<UiInputCapture>,
-    selection: Res<SelectionState>,
     buttons: Res<ButtonInput<MouseButton>>,
-    windows: AimWindows,
+    windows: Query<&LiveWindow>,
     contents: Query<&GlobalTransform, With<LiveWindowContent>>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     mut host: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
@@ -768,7 +493,7 @@ pub(super) fn aim_live_window_pointer(
     };
     let guests: Vec<WindowId> = windows
         .iter()
-        .map(|(_, window)| window.id)
+        .map(|window| window.id)
         .filter(|id| Passthrough::check_target(*id).is_ok())
         .collect();
     if guests != passthrough.guests {
@@ -792,14 +517,14 @@ pub(super) fn aim_live_window_pointer(
         && !session.holding_back()
         && buttons.get_pressed().next().is_none()
         && !menus_open
-        && !selection.pressing();
+        && !pointer.holds();
     let pointed_at = (free || (looking && in_front))
-        .then(|| pointer.content_hovered())
+        .then(|| interactive_content(&pointer, &windows))
         .flatten();
     let target = kept.or(pointed_at);
     let through = kept.is_some() || (free && pointed_at.is_some());
     let aim = target.and_then(|entity| {
-        let (_, window) = windows.get(entity).ok()?;
+        let window = windows.get(entity).ok()?;
         let content = contents.get(window.content).ok()?;
         let (camera, camera_pose) = camera.single().ok()?;
         Some(PassthroughAim {
@@ -854,123 +579,6 @@ fn frame_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_atlas::BaseBillboardAtlas;
-
-    #[test]
-    fn view_only_content_takes_no_input_but_hides_the_world() {
-        for (accepts_input, routed) in [(true, true), (false, false)] {
-            let window = Entity::from_raw_u32(7).unwrap();
-            let pointer = LiveWindowPointer {
-                hovered: Some(WindowHit {
-                    window,
-                    part: WindowPart::Content,
-                    distance: 1.0,
-                    accepts_input,
-                }),
-            };
-            assert!(pointer.content_covers_pointer());
-            assert_eq!(pointer.content_hovered().is_some(), routed);
-        }
-        assert!(!LiveWindowPointer::default().content_covers_pointer());
-    }
-
-    /// Something in the world that is not a loaded billboard.
-    #[derive(Clone, Copy, Debug)]
-    enum Shown {
-        BaseTile,
-        MidTile,
-        MorphItem,
-        VideoStrip,
-    }
-
-    /// A live window 10 units ahead of the pointer and `shown` at `distance`,
-    /// after the pointer was tracked.
-    fn app_with_window_and(shown: Shown, distance: f32) -> App {
-        use crate::video_controls::VideoControlsOwner;
-        use crate::video_strip::VideoStripPart;
-
-        let mut app = crate::test_fixtures::bare_app();
-        app.init_resource::<PauseMenuState>()
-            .insert_resource(crate::test_fixtures::empty_scene())
-            .init_resource::<RenderResolutionSettings>()
-            .init_resource::<LivePassthrough>()
-            .init_resource::<RightDragCursorState>()
-            .init_resource::<LiveWindowPointer>()
-            .init_resource::<ViewPointer>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<ImageMorph>()
-            .add_systems(Update, track_live_window_pointer);
-        crate::test_fixtures::spawn_primary_window(
-            app.world_mut(),
-            UVec2::new(800, 600),
-            Some(Vec2::new(400.0, 300.0)),
-        );
-        crate::test_fixtures::camera_at(Transform::IDENTITY)
-            .with_viewport(UVec2::new(800, 600))
-            .spawn(app.world_mut());
-        let quad_at = |distance: f32| {
-            let pose = Transform::from_xyz(0.0, 0.0, -distance).with_scale(Vec3::splat(4.0));
-            (GlobalTransform::from(pose), InheritedVisibility::VISIBLE)
-        };
-        let window = app.world_mut().spawn_empty().id();
-        app.world_mut()
-            .spawn((LiveWindowContent::for_test(window), quad_at(10.0)));
-
-        let position = Vec3::NEG_Z * distance;
-        let world_size = crate::BILLBOARD_WORLD_SIZE;
-        match shown {
-            Shown::BaseTile | Shown::MidTile => {
-                let mid = matches!(shown, Shown::MidTile);
-                app.insert_resource(BaseBillboardAtlas::showing_picture_at(
-                    position, world_size, mid,
-                ));
-            }
-            Shown::MorphItem => {
-                let mut points = crate::image_morph::tests::scattered(1);
-                points[0].position = position;
-                app.insert_resource(ImageMorph::displacing(&points, Transform::IDENTITY));
-            }
-            Shown::VideoStrip => {
-                app.world_mut().spawn((
-                    VideoStripPart::Panel,
-                    VideoControlsOwner::Billboard(1),
-                    quad_at(distance),
-                ));
-            }
-        }
-        app.update();
-        app
-    }
-
-    fn assert_keeps_the_pointer_from_a_window_behind_it(shown: Shown) {
-        for (distance, window_has_it) in [(5.0, false), (15.0, true)] {
-            let app = app_with_window_and(shown, distance);
-            let hovered = app.world().resource::<LiveWindowPointer>().hovered;
-            assert_eq!(hovered.is_some(), window_has_it, "{shown:?} at {distance}");
-            let capture = app.world().resource::<UiInputCapture>();
-            assert_eq!(capture.pointer_over_live_window, window_has_it);
-        }
-    }
-
-    #[test]
-    fn a_base_tile_in_front_of_a_window_keeps_the_pointer() {
-        assert_keeps_the_pointer_from_a_window_behind_it(Shown::BaseTile);
-    }
-
-    #[test]
-    fn a_mid_tile_in_front_of_a_window_keeps_the_pointer() {
-        assert_keeps_the_pointer_from_a_window_behind_it(Shown::MidTile);
-    }
-
-    #[test]
-    fn a_morphing_picture_in_front_of_a_window_keeps_the_pointer() {
-        assert_keeps_the_pointer_from_a_window_behind_it(Shown::MorphItem);
-    }
-
-    #[test]
-    fn a_video_strip_in_front_of_a_window_keeps_the_pointer() {
-        assert_keeps_the_pointer_from_a_window_behind_it(Shown::VideoStrip);
-    }
 
     fn project(projection: &FrameProjection, frame: [f64; 2]) -> [f64; 2] {
         let m = projection.host_from_frame;

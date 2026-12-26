@@ -466,7 +466,10 @@ fn app_with_plugin(folder: &Folder) -> (App, ModuleKey) {
         tiers
     })
     .insert_resource(ImageLoadingState::new(points, 1 << 30, 1, 0))
-    .add_plugins(ViewerPluginsPlugin::headless_sync());
+    .add_plugins((
+        crate::scene_pointer::ScenePointerPlugin,
+        ViewerPluginsPlugin::headless_sync(),
+    ));
     add_systems(&mut app);
     app.world_mut().resource_mut::<ImageMorph>().thumbnails =
         Thumbnails::with_cache_file(folder.0.join("thumbnails.bin"));
@@ -694,12 +697,12 @@ fn reaches_picture(app: &mut App, image_id: usize, aside: Vec2) -> bool {
             move |billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
                   morph: Res<ImageMorph>| {
                 let mut depth = 0.0;
-                while let Some(hit) = crate::manual_spacing::nearest_picture_hit(
+                while let Some(hit) = crate::scene_pointer::nearest_picture_hit(
                     origin + place.forward() * depth,
                     *place.forward(),
                     BILLBOARD_WORLD_SIZE,
                     &billboards,
-                    &morph,
+                    Some(&morph),
                 ) {
                     depth += hit.distance;
                     if hit.image_id == image_id || depth > 0.1 {

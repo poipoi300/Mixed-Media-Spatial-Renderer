@@ -232,6 +232,25 @@ impl FolderHandles {
     }
 }
 
+#[cfg(test)]
+impl FolderHandles {
+    /// Adds a square handle at `center`, upright in the world.
+    pub(crate) fn place(
+        &mut self,
+        key: FolderKey,
+        kind: FolderHandleKind,
+        center: Vec3,
+        side: f32,
+    ) {
+        self.placed.push(PlacedHandle {
+            key,
+            kind,
+            transform: GlobalTransform::from_translation(center),
+            half_size: Vec2::splat(side * 0.5),
+        });
+    }
+}
+
 /// How far the camera is from a folder's cube, in world units: zero inside.
 fn distance_to_box(point: Vec3, center: Vec3, size: Vec3) -> f32 {
     ((point - center).abs() - size * 0.5)

@@ -11,8 +11,11 @@ use bevy::{
 };
 use image::{Rgba, RgbaImage};
 use spatial_viewer_ui::{
-    hud_gizmo_rect, Action, AxisGizmoFace, AxisGizmoState, ControlInput, HudVisibility,
-    PauseMenuState, UiInputCapture, HUD_GIZMO_MAX,
+    hud_gizmo_rect, AxisGizmoFace, AxisGizmoState, HudVisibility, HUD_GIZMO_MAX,
+};
+
+use crate::scene_pointer::{
+    PointerHit, PointerLayer, PointerOffers, PointerTarget, Region, ScenePointer,
 };
 
 use super::{label_font::LabelFont, BillboardLabelFont, FlyCamera, PRESENTATION_RENDER_LAYER};
@@ -587,8 +590,7 @@ pub fn sync_axis_gizmo_labels(
 pub fn update_axis_gizmo_label_hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
-    pause_menu: Res<PauseMenuState>,
-    capture: Res<UiInputCapture>,
+    pointer: Res<ScenePointer>,
     mut labels: Query<(
         Entity,
         &Transform,
@@ -597,13 +599,7 @@ pub fn update_axis_gizmo_label_hover(
         &mut MeshMaterial3d<StandardMaterial>,
     )>,
 ) {
-    let ray = if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
-        || capture.pointer_taken()
-    {
-        None
-    } else {
-        gizmo_cursor_ray(&windows, &camera)
-    };
+    let ray = gizmo_cursor_ray(&pointer, &windows, &camera);
 
     // Hit-tested against the *normal* size even while hovered: if the hover
     // box itself were used, growing it could sweep over a neighboring
@@ -650,20 +646,15 @@ pub fn update_axis_gizmo_label_hover(
 }
 
 pub fn handle_axis_gizmo_clicks(
-    input: ControlInput,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
-    pause_menu: Res<PauseMenuState>,
-    capture: Res<UiInputCapture>,
+    pointer: Res<ScenePointer>,
     mut axis_gizmo: ResMut<AxisGizmoState>,
 ) {
-    if pause_menu.paused || capture.blocks_world_clicks() {
+    if pointer.pressed().is_none() {
         return;
     }
-    if !input.just_pressed(Action::Select) {
-        return;
-    }
-    let Some(ray) = gizmo_cursor_ray(&windows, &camera) else {
+    let Some(ray) = gizmo_cursor_ray(&pointer, &windows, &camera) else {
         return;
     };
     let origin = ray.origin;
@@ -682,51 +673,54 @@ pub fn handle_axis_gizmo_clicks(
 pub fn update_axis_gizmo_hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
-    pause_menu: Res<PauseMenuState>,
-    capture: Res<UiInputCapture>,
+    pointer: Res<ScenePointer>,
     mut axis_gizmo: ResMut<AxisGizmoState>,
 ) {
-    let hovered = if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
-        || capture.pointer_taken()
-    {
-        None
-    } else {
-        hovered_gizmo_face(&windows, &camera)
-    };
+    let hovered = gizmo_cursor_ray(&pointer, &windows, &camera)
+        .and_then(|ray| axis_gizmo_face_from_ray(ray.origin, ray.direction.as_vec3()));
     if axis_gizmo.hovered() != hovered {
         axis_gizmo.set_hovered(hovered);
     }
 }
 
-fn hovered_gizmo_face(
-    windows: &Query<&Window, With<PrimaryWindow>>,
-    camera: &Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
-) -> Option<AxisGizmoFace> {
-    let ray = gizmo_cursor_ray(windows, camera)?;
-    axis_gizmo_face_from_ray(ray.origin, ray.direction.as_vec3())
+/// Offers the gizmo's corner of the view while it is drawn, the gaps around
+/// its sphere included, so a press that just misses it hits nothing.
+pub(crate) fn offer_axis_gizmo(
+    mut offers: ResMut<PointerOffers>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<&Camera, With<AxisGizmoCamera>>,
+) {
+    let (Some(cursor), Ok(window)) = (offers.cursor(), windows.single()) else {
+        return;
+    };
+    if !camera.iter().any(|camera| camera.is_active) || cursor_in_canvas(window, cursor).is_none() {
+        return;
+    }
+    offers.offer(
+        PointerLayer::Corner,
+        PointerHit {
+            target: PointerTarget::AxisGizmo,
+            region: Region::Control,
+            distance: 0.0,
+            point: Vec3::ZERO,
+            local: Vec2::ZERO,
+        },
+    );
 }
 
-/// Whether the cursor currently sits inside the axis gizmo's screen canvas.
-/// World click handlers use this so a click meant for the gizmo can never
-/// also hit billboards or video controls rendered behind it.
-pub(crate) fn cursor_over_axis_gizmo(window: &Window) -> bool {
-    window
-        .cursor_position()
-        .and_then(|cursor| cursor_in_canvas(window, cursor))
-        .is_some()
-}
-
+/// The pointer's ray in the gizmo's own little scene, while the gizmo has
+/// the pointer.
 fn gizmo_cursor_ray(
+    pointer: &ScenePointer,
     windows: &Query<&Window, With<PrimaryWindow>>,
     camera: &Query<(&Camera, &GlobalTransform), With<AxisGizmoCamera>>,
 ) -> Option<Ray3d> {
+    pointer
+        .target()
+        .filter(|hit| hit.target == PointerTarget::AxisGizmo)?;
     let window = windows.single().ok()?;
-    let cursor_position = window.cursor_position()?;
     let (camera, camera_transform) = camera.single().ok()?;
-    if !camera.is_active {
-        return None;
-    }
-    let local_cursor = cursor_in_canvas(window, cursor_position)?;
+    let local_cursor = cursor_in_canvas(window, pointer.cursor()?)?;
     camera
         .viewport_to_world(camera_transform, local_cursor)
         .ok()
@@ -1286,6 +1280,15 @@ fn axis_gizmo_canvas_translation(window_size: Vec2, layout: AxisGizmoCanvasLayou
         window_size.y * 0.5 - layout.top_left.y - layout.size,
         GIZMO_CANVAS_Z,
     )
+}
+
+/// Shows the gizmo in a window of `window_size`, and gives the middle of its
+/// corner.
+#[cfg(test)]
+pub(crate) fn show_for_test(world: &mut World, window_size: Vec2) -> Vec2 {
+    world.spawn((AxisGizmoCamera, Camera::default()));
+    let layout = axis_gizmo_canvas_layout(window_size).expect("the window has room for it");
+    layout.top_left + Vec2::splat(layout.size * 0.5)
 }
 
 fn cursor_in_canvas(window: &Window, cursor_position: Vec2) -> Option<Vec2> {

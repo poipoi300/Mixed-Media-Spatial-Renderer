@@ -9,7 +9,6 @@ use spatial_viewer_ui::{
     PauseMenuState,
 };
 
-use super::input::LiveWindowPointer;
 use super::keyboard::LiveWindowKeyboard;
 use super::placement::{dock, undock, ViewPose};
 use super::{remove_window, window_geometry, LiveScreen, LiveWindow, LiveWindowAssets};
@@ -76,7 +75,6 @@ fn delete_selected_windows(
     windows: Query<(), With<LiveWindow>>,
     mut screens: Query<&mut LiveScreen>,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
 ) {
     if pause_menu.paused || selection.pressing() || !input.just_pressed(Action::DeleteFolder) {
         return;
@@ -86,13 +84,7 @@ fn delete_selected_windows(
         .filter(|entity| windows.contains(*entity))
         .collect();
     for &window in &deleted {
-        remove_window(
-            window,
-            &mut commands,
-            &mut screens,
-            &mut keyboard,
-            &mut pointer,
-        );
+        remove_window(window, &mut commands, &mut screens, &mut keyboard);
     }
     selection.deselect_placeables(deleted);
 }
@@ -108,7 +100,6 @@ fn apply_live_window_menu_commands(
     mut flight: ResMut<CameraFlight>,
     mut screens: Query<&mut LiveScreen>,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
 ) {
     for command in menu.take_activated() {
         let Some(window) = target.0 else {
@@ -149,13 +140,9 @@ fn apply_live_window_menu_commands(
                     &assets,
                 );
             }
-            LiveWindowMenuCommand::Delete => remove_window(
-                window,
-                &mut commands,
-                &mut screens,
-                &mut keyboard,
-                &mut pointer,
-            ),
+            LiveWindowMenuCommand::Delete => {
+                remove_window(window, &mut commands, &mut screens, &mut keyboard)
+            }
         }
     }
 }

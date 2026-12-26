@@ -25,14 +25,16 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::transform::TransformSystems;
 use desktop_windows::{FramePacing, WindowCapture, WindowId};
 use spatial_viewer_ui::{
-    update_typing_focus, update_ui_input_capture, ContextMenuPlugin, ContextMenuSystems,
-    WindowKeyboardFocus, WindowPicker,
+    update_typing_focus, ContextMenuPlugin, ContextMenuSystems, WindowKeyboardFocus, WindowPicker,
 };
 
 use crate::manual_spacing::{handle_selection_and_drag, HeldFacing, Placeable};
+use crate::scene_pointer::{
+    PointerSurface, Region, RegionShape, ScenePointer, ScenePointerSystems,
+};
 use crate::BILLBOARD_WORLD_SIZE;
 pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
-pub(crate) use input::{view_cursor_position, LivePassthrough, ViewPointer};
+pub(crate) use input::LivePassthrough;
 use menu::LiveWindowMenuCommand;
 
 /// World size of one window pixel, the same for every window so they keep
@@ -61,25 +63,25 @@ impl Plugin for LiveWindowsPlugin {
             .init_resource::<WindowKeyboardFocus>()
             .init_resource::<placement::ListedWindows>()
             .init_resource::<placement::PendingSessionLaunches>()
-            .init_resource::<input::LiveWindowPointer>()
             .init_resource::<input::LivePassthrough>()
-            .init_resource::<ViewPointer>()
             .init_resource::<keyboard::LiveWindowKeyboard>()
             .init_resource::<LiveWindowFrameBytes>()
             .init_resource::<menu::LiveWindowMenuTarget>()
             .init_resource::<WindowArrangement>()
             .add_plugins(ContextMenuPlugin::<LiveWindowMenuCommand>::default())
             .add_systems(Startup, create_live_window_assets)
-            // After the UI's own pointer snapshot, which this adds to.
             .add_systems(
                 PreUpdate,
                 (
-                    input::start_passthrough,
-                    input::track_live_window_pointer,
-                    input::forward_host_input_to_session,
-                )
-                    .chain()
-                    .after(update_ui_input_capture),
+                    input::start_passthrough.before(ScenePointerSystems::Aim),
+                    input::claim_held_pointer.in_set(ScenePointerSystems::Offer),
+                    (
+                        input::follow_scene_pointer,
+                        input::forward_host_input_to_session,
+                    )
+                        .chain()
+                        .in_set(ScenePointerSystems::Deliver),
+                ),
             )
             .add_systems(
                 PreUpdate,
@@ -147,22 +149,11 @@ pub(crate) struct LiveWindow {
 
 /// The quad showing a window's frames.
 #[derive(Component)]
-pub(crate) struct LiveWindowContent {
-    window: Entity,
-}
-
-#[cfg(test)]
-impl LiveWindowContent {
-    pub(crate) fn for_test(window: Entity) -> Self {
-        Self { window }
-    }
-}
+struct LiveWindowContent;
 
 /// The bar under a window, which moves it and opens its menu.
 #[derive(Component)]
-pub(crate) struct LiveWindowBar {
-    window: Entity,
-}
+struct LiveWindowBar;
 
 /// The frame drawn around the window that has the keyboard.
 #[derive(Component)]
@@ -259,11 +250,19 @@ impl FramedSurfaceGeometry {
         Vec2::new(0.0, self.bar_drop)
     }
 
-    /// The bar, by which the surface is grabbed, and the whole surface.
+    /// Where the pointer is the surface's: the bar moves it, and the content
+    /// is its own.
+    pub(crate) fn pointer_surface(&self) -> PointerSurface {
+        let quad = |center, size| RegionShape::Rect(Rect::from_center_size(center, size));
+        PointerSurface::default()
+            .with(Region::Handle, quad(Vec2::ZERO, self.bar))
+            .with(Region::Content, quad(self.content_center(), self.content))
+    }
+
+    /// The whole surface, as the selection takes it.
     pub(crate) fn placeable(&self) -> Placeable {
         let half_width = self.content.x.max(self.bar.x) * 0.5;
         Placeable {
-            grab: Rect::from_center_size(Vec2::ZERO, self.bar),
             bounds: Rect::new(
                 -half_width,
                 -self.bar.y * 0.5,
@@ -318,7 +317,7 @@ fn apply_window_geometry(
     entity: Entity,
     window: &LiveWindow,
     chrome: &mut ChromeTransforms,
-    placeables: &mut Query<&mut Placeable, With<LiveWindow>>,
+    items: &mut Query<(&mut Placeable, &mut PointerSurface), With<LiveWindow>>,
 ) {
     let geometry = window_geometry(window.frame_size);
     for (part, pose) in [
@@ -330,8 +329,9 @@ fn apply_window_geometry(
             *transform = pose;
         }
     }
-    if let Ok(mut placeable) = placeables.get_mut(entity) {
+    if let Ok((mut placeable, mut surface)) = items.get_mut(entity) {
         *placeable = geometry.placeable();
+        *surface = geometry.pointer_surface();
     }
 }
 
@@ -355,7 +355,7 @@ fn spawn_live_window(
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(material.clone()),
             geometry.content_pose(),
-            LiveWindowContent { window: root },
+            LiveWindowContent,
         ))
         .id();
     let bar = commands
@@ -363,7 +363,7 @@ fn spawn_live_window(
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(assets.bar.clone()),
             geometry.bar_pose(),
-            LiveWindowBar { window: root },
+            LiveWindowBar,
         ))
         .id();
     let outline = commands
@@ -381,6 +381,7 @@ fn spawn_live_window(
             transform,
             Visibility::default(),
             geometry.placeable(),
+            geometry.pointer_surface(),
             Name::new(format!("live window {}", started.title)),
             LiveWindow {
                 id: started.id,
@@ -407,7 +408,6 @@ fn remove_window(
     commands: &mut Commands,
     screens: &mut Query<&mut LiveScreen>,
     keyboard: &mut keyboard::LiveWindowKeyboard,
-    pointer: &mut input::LiveWindowPointer,
 ) {
     for mut screen in screens.iter_mut() {
         screen.members.retain(|member| *member != window);
@@ -415,7 +415,6 @@ fn remove_window(
     if keyboard.focused == Some(window) {
         keyboard.focused = None;
     }
-    pointer.forget(window);
     commands.entity(window).despawn();
 }
 
@@ -428,22 +427,15 @@ fn show_live_window_frames(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut windows: Query<(Entity, &mut LiveWindow)>,
     mut chrome: ChromeTransforms,
-    mut placeables: Query<&mut Placeable, With<LiveWindow>>,
+    mut items: Query<(&mut Placeable, &mut PointerSurface), With<LiveWindow>>,
     mut screens: Query<&mut LiveScreen>,
     mut keyboard: ResMut<keyboard::LiveWindowKeyboard>,
-    mut pointer: ResMut<input::LiveWindowPointer>,
     mut arrangement: ResMut<WindowArrangement>,
 ) {
     for (entity, mut window) in &mut windows {
         if let Some(end) = window.capture.ended() {
             info!("live window {:?} ended: {end:?}", window.title);
-            remove_window(
-                entity,
-                &mut commands,
-                &mut screens,
-                &mut keyboard,
-                &mut pointer,
-            );
+            remove_window(entity, &mut commands, &mut screens, &mut keyboard);
             arrangement.adopt_this_frame();
             continue;
         }
@@ -470,7 +462,7 @@ fn show_live_window_frames(
         }
         if size != window.frame_size {
             window.frame_size = size;
-            apply_window_geometry(entity, &window, &mut chrome, &mut placeables);
+            apply_window_geometry(entity, &window, &mut chrome, &mut items);
         }
     }
 }
@@ -512,7 +504,7 @@ fn pace_live_windows(
 /// Lights the hovered bar and outlines the window with the keyboard.
 fn style_live_window_chrome(
     assets: Res<LiveWindowAssets>,
-    pointer: Res<input::LiveWindowPointer>,
+    pointer: Res<ScenePointer>,
     keyboard: Res<keyboard::LiveWindowKeyboard>,
     windows: Query<(Entity, &LiveWindow)>,
     mut bars: Query<&mut MeshMaterial3d<StandardMaterial>, With<LiveWindowBar>>,
@@ -520,7 +512,8 @@ fn style_live_window_chrome(
 ) {
     for (entity, window) in &windows {
         if let Ok(mut material) = bars.get_mut(window.bar) {
-            let handle = if pointer.bar_hovered(entity) {
+            let hit = pointer.on(entity);
+            let handle = if hit.is_some_and(|hit| hit.region == Region::Handle) {
                 &assets.bar_hovered
             } else {
                 &assets.bar
@@ -584,10 +577,13 @@ mod tests {
     fn a_window_is_grabbed_by_its_bar_and_bounded_by_bar_and_content() {
         let geometry = window_geometry(UVec2::new(1600, 900));
         let placeable = geometry.placeable();
-        assert_eq!(placeable.grab.size(), geometry.bar);
-        assert!(placeable.grab.contains(Vec2::ZERO));
-        assert!(
-            !placeable.grab.contains(geometry.content_center()),
+        let surface = geometry.pointer_surface();
+        let bar = surface.rect_of(Region::Handle).unwrap();
+        assert_eq!(bar.size(), geometry.bar);
+        assert_eq!(surface.region_at(Vec2::ZERO), Some(Region::Handle));
+        assert_eq!(
+            surface.region_at(geometry.content_center()),
+            Some(Region::Content),
             "the content is the application's, not a handle"
         );
         assert!((placeable.bounds.height() - geometry.footprint.y).abs() < 1e-5);

@@ -1287,7 +1287,9 @@ impl Plugin for PluginSurfacesPlugin {
             .init_resource::<PluginUiRuntimeState>()
             .add_systems(
                 PreUpdate,
-                update_plugin_surface_pointer_capture.after(crate::update_ui_input_capture),
+                update_plugin_surface_pointer_capture
+                    .in_set(crate::UiInputCaptureSystems)
+                    .after(crate::update_ui_input_capture),
             )
             .add_systems(
                 Update,
@@ -2034,7 +2036,7 @@ pub fn handle_plugin_ui_interactions(
     // Report pointer ownership across panels, canvases, and every child interactive widget.
     // Preserve 3D plugin surface pointer capture set during `PreUpdate`
     // (`update_plugin_surface_pointer_capture` resets it fresh each frame before
-    // `track_plugin_3d_pointer` runs).
+    // the scene's pointer is resolved).
     let over_plugin_surface = widgets
         .interactive
         .iter()

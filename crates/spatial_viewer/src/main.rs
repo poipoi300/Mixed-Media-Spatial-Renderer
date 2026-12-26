@@ -8,7 +8,6 @@ use bevy::camera::RenderTarget;
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::Rectangle;
 use bevy::prelude::*;
 use bevy::render::{
@@ -21,7 +20,7 @@ use bevy::render::{
     RenderPlugin,
 };
 use bevy::sprite_render::AlphaMode2d;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResizeConstraints};
+use bevy::window::{PrimaryWindow, WindowResizeConstraints};
 use spatial_api::{ProjectionPage, ProjectionRequest, SpatialApiClient};
 use spatial_geometry::{bounds_of, estimate_smallest_axis_gap, median_position, Bounds3};
 use spatial_viewer_ui::hud_style::{HudStylePlugin, USER_THEME_FILE_NAME};
@@ -126,6 +125,7 @@ mod plugins_client;
 mod point_cloud;
 mod run_environment;
 mod scene_obstacles;
+mod scene_pointer;
 mod scenery;
 mod scores;
 mod search;
@@ -164,7 +164,6 @@ use base_tile_loader::{flush_tile_cache_on_exit, receive_base_tiles, BaseTileLoa
 use bevy::render::storage::ShaderStorageBuffer;
 use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
-    WorldRightClick,
 };
 use broken_files::show_broken_files;
 use catalog_load::{
@@ -207,6 +206,7 @@ use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
     PointCloudMaterial, PointCloudPlugin, PointCloudRenderBridge, ViewBounds,
 };
+use scene_pointer::{RightDragCursorState, ScenePointer};
 use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
 };
@@ -338,10 +338,6 @@ const CAMERA_VELOCITY_RESPONSE_PER_SECOND: f32 = 6.5;
 /// The steepest the fly camera looks up or down, in radians.
 const MAX_CAMERA_PITCH: f32 = 1.48;
 const CAMERA_STOP_EPSILON: f32 = 0.0001;
-/// Raw mouse motion (device pixels) a held right button must accumulate
-/// before it counts as a look-drag; below this it is a plain right click and
-/// the cursor is left alone.
-const RIGHT_DRAG_MOTION_THRESHOLD: f32 = 4.0;
 /// Fraction of the coordinate spacing an arrow-key teleport candidate must
 /// advance along the travel axis, so the currently focused image (and its
 /// duplicate-spread jitter) is never picked as its own neighbor.
@@ -495,83 +491,6 @@ fn media_decode_task_pool_options(decode_budget: usize) -> TaskPoolOptions {
     }
 }
 pub(crate) const PRESENTATION_RENDER_LAYER: usize = 2;
-
-/// Tracks a potential right-button look-drag so the cursor is hidden and
-/// pinned only once real drag motion happens — a plain right click never
-/// touches the cursor.
-#[derive(Resource)]
-pub(crate) struct RightDragCursorState {
-    /// Cursor position (logical pixels) when the right button went down while
-    /// the scene was live; `None` while the button is up or a fullscreen modal
-    /// (`menu_open`) was open.
-    anchor: Option<Vec2>,
-    /// Raw motion magnitude accumulated since the press, before the drag threshold.
-    accumulated_motion: f32,
-    /// Raw motion vector buffered while below the drag threshold, flushed as
-    /// soon as the gesture classifies as a look-drag so no motion is lost and
-    /// sub-threshold plain clicks never nudge the camera.
-    pending_delta: Vec2,
-    /// Camera-look pointer delta classified for this frame (including a fast
-    /// flick that crosses the threshold on the release frame, or final motion
-    /// arriving on the release frame of an established look-drag).
-    look_delta: Vec2,
-    /// The threshold was crossed: the cursor is hidden and pinned to the
-    /// center of the view, under the look crosshair, until release.
-    dragging: bool,
-    /// Cursor position queued to be applied one frame after `CursorGrabMode::None`
-    /// on Windows, where Bevy applies `Window::set_cursor_position` before
-    /// `CursorOptions::grab_mode` in the same frame and winit's Win32 lock still
-    /// confines the physical pointer to one pixel until unlock completes.
-    pending_cursor_restore: Option<Vec2>,
-    /// Defer cursor restoration until the frame after unlock (true on Windows,
-    /// false on Wayland/Linux/macOS where locked-cursor position hints must be
-    /// submitted on the unlock frame).
-    defer_cursor_restore: bool,
-}
-
-impl Default for RightDragCursorState {
-    fn default() -> Self {
-        Self {
-            anchor: None,
-            accumulated_motion: 0.0,
-            pending_delta: Vec2::ZERO,
-            look_delta: Vec2::ZERO,
-            dragging: false,
-            pending_cursor_restore: None,
-            defer_cursor_restore: cfg!(target_os = "windows"),
-        }
-    }
-}
-
-impl RightDragCursorState {
-    /// The view is being dragged around: the pointer holds still at the
-    /// center of the view while the scene sweeps under it.
-    pub(crate) fn look_dragging(&self) -> bool {
-        self.dragging
-    }
-
-    /// True while the cursor is pinned for look-drag or waiting one frame for
-    /// a deferred post-unlock restore, so active selection drags stay anchored
-    /// instead of reading the center-warped pointer.
-    pub(crate) fn cursor_locked_or_restoring(&self) -> bool {
-        self.dragging || self.pending_cursor_restore.is_some()
-    }
-
-    /// Classified camera-look motion delta for this frame.
-    pub(crate) fn look_delta(&self) -> Vec2 {
-        self.look_delta
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_look_dragging_for_test(&mut self, dragging: bool) {
-        self.dragging = dragging;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_defer_cursor_restore_for_test(&mut self, defer: bool) {
-        self.defer_cursor_restore = defer;
-    }
-}
 
 /// Frees a large value off the main thread; deallocating tens of thousands
 /// of small allocations is itself a frame-visible cost.
@@ -972,7 +891,6 @@ fn build_app(
         .insert_resource(ControlsSheetState::with_session_viewport(session_viewport))
         .init_resource::<TextEntry>()
         .init_resource::<TypingFocus>()
-        .init_resource::<RightDragCursorState>()
         .init_resource::<CameraFlight>()
         .init_resource::<FolderHandles>()
         .init_resource::<FolderRename>()
@@ -987,7 +905,6 @@ fn build_app(
         .init_resource::<ScoreRimAssets>()
         .insert_resource(FolderControls::with_display(arrangements.folder_display()))
         .insert_resource(arrangements)
-        .add_message::<WorldRightClick>()
         .init_resource::<BillboardMenuTarget>()
         .init_non_send_resource::<ClipboardHandle>()
         .add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default())
@@ -1066,6 +983,7 @@ fn build_app(
         .init_resource::<CameraMotionTracker>()
         .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
+        .add_plugins(scene_pointer::ScenePointerPlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(discover_world::DiscoverWorldPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1083,17 +1001,10 @@ fn build_app(
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
         // command's effect shows the frame it is picked.
-        .configure_sets(
-            Update,
-            (
-                ContextMenuSystems::Input.after(show_look_crosshair),
-                spatial_viewer_ui::PluginUiInputSystems.after(manage_right_drag_cursor),
-            ),
-        )
+        .configure_sets(Update, ContextMenuSystems::Input.after(show_look_crosshair))
         .add_systems(
             Update,
             billboard_menu_systems()
-                .after(manage_right_drag_cursor)
                 .after(ContextMenuSystems::Input)
                 .before(handle_axis_gizmo_clicks)
                 .before(ContextMenuSystems::Render),
@@ -1123,13 +1034,13 @@ fn build_app(
         )
         .add_systems(PreUpdate, pace_gpu_uploads)
         .add_systems(Update, enable_gpu_upload_budget_after_startup)
-        // Sampled after bevy_ui focus so every Update system shares one
-        // consistent picture of whether the pointer belongs to the UI.
+        // Sampled after bevy_ui focus, so the scene's pointer is resolved
+        // knowing whether it belongs to the UI.
         .add_systems(
             PreUpdate,
             update_ui_input_capture
-                .after(bevy::ui::UiSystems::Focus)
-                .after(spatial_viewer_ui::discovery_panel::apply_discover_pointer),
+                .in_set(spatial_viewer_ui::UiInputCaptureSystems)
+                .after(bevy::ui::UiSystems::Focus),
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
@@ -1250,7 +1161,6 @@ fn build_app(
                     // A wheel event can arrive with the pause shortcut.
                     fit_hud_right_column,
                     toggle_hud,
-                    manage_right_drag_cursor,
                     show_look_crosshair,
                     handle_axis_gizmo_clicks,
                     update_axis_gizmo_hover,
@@ -3109,15 +3019,6 @@ fn navigation_request_target(
     }
 }
 
-/// Whether this frame's wheel changes the fly speed. While the control panel
-/// owns the keyboard (a dropdown open, or a text field focused) the wheel
-/// scrolls that control. While a manual-spacing drag is live it adjusts the
-/// dragged selection's distance. Over a HUD panel it scrolls the panel, and
-/// over a window in the world it scrolls the window.
-fn wheel_sets_fly_speed(typing: bool, dragging: bool, ui_capture: &UiInputCapture) -> bool {
-    !(typing || dragging || ui_capture.pointer_taken())
-}
-
 fn fly_camera_controls(
     input: FlyCameraInput,
     mut navigation_settings: ResMut<NavigationSettings>,
@@ -3196,157 +3097,23 @@ fn fly_camera_controls(
     transform.translation += camera.velocity * input.time.delta_secs();
 }
 
-/// Applies mouse-wheel ticks to fly speed after `handle_selection_and_drag`
-/// has resolved whether this frame's press grabbed a world item, so same-frame
-/// item grabs adjust hold distance without altering fly speed while non-grab
-/// presses (empty space, gizmo) still preserve fly-speed wheel ticks.
+/// Changes the fly speed with the wheel, where nothing under the pointer
+/// scrolls. While the control panel owns the keyboard (a dropdown open, or a
+/// text field focused) the wheel scrolls that control. Runs after
+/// `handle_selection_and_drag`, so a wheel tick arriving with a press that
+/// grabs an item already moves the item instead.
 pub(crate) fn apply_fly_speed_wheel(
-    mut mouse_wheel: MessageReader<MouseWheel>,
+    pointer: Res<ScenePointer>,
     controls: ControlInput,
     mut navigation_settings: ResMut<NavigationSettings>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
     selection: Res<SelectionState>,
 ) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture))
-        || !wheel_sets_fly_speed(controls.typing(), selection.holds_item(), &ui_capture)
-    {
-        mouse_wheel.clear();
+    if controls.typing() || selection.holds_item() {
         return;
     }
-    for wheel in mouse_wheel.read() {
-        navigation_settings.apply_scroll_delta(wheel.y);
+    for &notches in pointer.free_wheel() {
+        navigation_settings.apply_scroll_delta(notches);
     }
-}
-
-/// Hides the cursor and pins it to the center of the view while the right
-/// button is dragged anywhere over the live scene (including over HUD panels,
-/// live windows, open context menus, or the 3D Discover gallery), so hover
-/// effects follow the look crosshair, and shows it there again on release. A
-/// plain right click (no motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`, including
-/// release-frame motion) leaves the cursor untouched and emits
-/// [`WorldRightClick`]. Only fullscreen modal overlays (`menu_open`) suspend
-/// right-drag camera look.
-fn manage_right_drag_cursor(
-    input: ControlInput,
-    mut mouse_motion: MessageReader<MouseMotion>,
-    ui_capture: Res<UiInputCapture>,
-    pause_menu: Res<PauseMenuState>,
-    selection: Option<Res<SelectionState>>,
-    mut state: ResMut<RightDragCursorState>,
-    mut right_clicks: MessageWriter<WorldRightClick>,
-    view_pointer: Res<live_windows::ViewPointer>,
-    mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
-) {
-    state.look_delta = Vec2::ZERO;
-    let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
-        return;
-    };
-    if let Some(restore_pos) = state.pending_cursor_restore.take() {
-        window.set_cursor_position(Some(restore_pos));
-    }
-    let menu_open =
-        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture));
-    let center = view_center(&window);
-    let (frame_motion, frame_delta) = mouse_motion
-        .read()
-        .fold((0.0_f32, Vec2::ZERO), |(len, sum), motion| {
-            (len + motion.delta.length(), sum + motion.delta)
-        });
-
-    // Right-drag camera look is built-in everywhere while the scene is live —
-    // over the world, HUD panels, open context menus, live windows, and the 3D
-    // Discover gallery, even while left-clicking/holding on them. A click
-    // without a drag emits `WorldRightClick` on release so surfaces open menus
-    // without capturing look.
-    if input.just_pressed(Action::Look) && !menu_open {
-        state.anchor = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor)
-            .or_else(|| window.cursor_position())
-            .or(view_pointer.0);
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-    }
-
-    let drag_active = state.anchor.is_some() && input.pressed(Action::Look) && !menu_open;
-    if drag_active {
-        if !state.dragging {
-            state.accumulated_motion += frame_motion;
-            state.pending_delta += frame_delta;
-            if state.accumulated_motion >= RIGHT_DRAG_MOTION_THRESHOLD {
-                state.dragging = true;
-                state.look_delta = state.pending_delta;
-                state.pending_delta = Vec2::ZERO;
-                // Move to the center before flipping grab/visibility: bevy's
-                // window sync applies a cursor-position change before grab
-                // mode changes within the same frame, so `Locked` captures
-                // this position rather than wherever the threshold crossed.
-                window.set_cursor_position(Some(center));
-                cursor_options.visible = false;
-                // `Locked` holds the cursor where it is on every platform;
-                // `Confined` with a hidden cursor happens to clip to the
-                // window's center on Windows only.
-                cursor_options.grab_mode = CursorGrabMode::Locked;
-            }
-        } else {
-            state.look_delta = frame_delta;
-            window.set_cursor_position(Some(center));
-        }
-        return;
-    }
-
-    if state.dragging {
-        if !menu_open {
-            state.look_delta = frame_delta;
-        }
-        cursor_options.visible = true;
-        cursor_options.grab_mode = CursorGrabMode::None;
-        // While carrying a selection drag, the carried item stayed at its
-        // pre-look screen position, so restore the cursor right back onto the
-        // grabbed handle instead of detaching it at center.
-        let restore_pos = selection
-            .as_deref()
-            .and_then(SelectionState::drag_cursor_anchor);
-        if state.defer_cursor_restore {
-            // On Windows, Bevy applies cursor position before grab mode in the
-            // same frame, so an off-center drag anchor waits one frame until
-            // native unlock finishes. Ordinary look releases (no item carried,
-            // or anchor already at center) unlock at center naturally — do not
-            // queue a next-frame center warp that would discard free pointer
-            // movement after release.
-            if let Some(anchor) = restore_pos.filter(|pos| pos.distance_squared(center) > 0.25) {
-                state.pending_cursor_restore = Some(anchor);
-            }
-        } else {
-            window.set_cursor_position(Some(restore_pos.unwrap_or(center)));
-        }
-    } else if !menu_open && state.anchor.is_some() && input.just_released(Action::Look) {
-        if state.accumulated_motion + frame_motion < RIGHT_DRAG_MOTION_THRESHOLD {
-            // Released before the drag threshold (including any motion arriving
-            // in the release frame): a click, not a look.
-            right_clicks.write(WorldRightClick);
-        } else {
-            // Fast flick crossed the drag threshold on the release frame:
-            // suppress `WorldRightClick` and apply the flick to camera look.
-            state.look_delta = state.pending_delta + frame_delta;
-        }
-    }
-    if state.anchor.is_some()
-        || state.accumulated_motion != 0.0
-        || state.pending_delta != Vec2::ZERO
-        || state.dragging
-    {
-        state.anchor = None;
-        state.accumulated_motion = 0.0;
-        state.pending_delta = Vec2::ZERO;
-        state.dragging = false;
-    }
-}
-
-/// The center of the window, in logical pixels.
-pub(crate) fn view_center(window: &Window) -> Vec2 {
-    Vec2::new(window.width(), window.height()) * 0.5
 }
 
 /// Shows the look crosshair for exactly as long as the view is dragged, and
@@ -4786,24 +4553,6 @@ mod tests {
     }
 
     /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.
-    #[test]
-    fn the_wheel_sets_fly_speed_only_over_the_world() {
-        let world = UiInputCapture::default();
-        assert!(wheel_sets_fly_speed(false, false, &world));
-        let over_panel = UiInputCapture {
-            pointer_over_ui: true,
-            ..default()
-        };
-        assert!(!wheel_sets_fly_speed(false, false, &over_panel));
-        let over_window = UiInputCapture {
-            pointer_over_live_window: true,
-            ..default()
-        };
-        assert!(!wheel_sets_fly_speed(false, false, &over_window));
-        assert!(!wheel_sets_fly_speed(true, false, &world));
-        assert!(!wheel_sets_fly_speed(false, true, &world));
-    }
-
     #[test]
     fn texture_sharpness_updates_only_the_scene_camera_live() {
         let mut app = crate::test_fixtures::bare_app();

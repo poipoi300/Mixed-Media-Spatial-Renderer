@@ -2212,8 +2212,11 @@ mod tests {
 
     fn build_headless_viewer_plugins_app() -> App {
         let mut app = crate::test_fixtures::scene_app_with(make_sample_scene());
-        app.add_plugins(PluginSurfacesPlugin);
-        app.add_plugins(ViewerPluginsPlugin::headless_sync());
+        app.add_plugins((
+            crate::scene_pointer::ScenePointerPlugin,
+            PluginSurfacesPlugin,
+            ViewerPluginsPlugin::headless_sync(),
+        ));
 
         crate::test_fixtures::camera_at(
             Transform::from_xyz(0.0, 8.0, 24.0).looking_at(Vec3::ZERO, Vec3::Y),

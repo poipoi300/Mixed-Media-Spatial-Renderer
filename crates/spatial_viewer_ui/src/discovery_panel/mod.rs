@@ -875,9 +875,6 @@ pub fn apply_discover_pointer(
         } else if !mouse_held {
             pointer.pressed = None;
         }
-        if !active && !pointer.ui_click && pointer.pressed.is_none() && pointer.released.is_none() {
-            pointer.over_ui = false;
-        }
     }
 
     let Some(pointer) = pointer.as_deref_mut() else {
@@ -981,11 +978,6 @@ pub fn apply_discover_pointer(
             pointer.pressed = None;
         }
     }
-    // A winning surface ray hit always claims pointer ownership across the
-    // whole gallery quad, even in the cut corners the scene shows through, so
-    // clicks and scroll never leak to pictures or fly speed behind it.
-    pointer.over_ui = true;
-
     for (index, hit) in hovered.iter().enumerate() {
         if !hit.has_interaction {
             continue;

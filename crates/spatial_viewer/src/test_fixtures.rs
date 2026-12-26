@@ -14,15 +14,14 @@ use bevy::window::{CursorOptions, PrimaryWindow, WindowResolution};
 use spatial_api::{PointStatus, ProjectionPage, SpatialApiClient};
 use spatial_geometry::{bounds_of, Bounds3};
 use spatial_viewer_ui::{
-    AnimationSettings, BillboardControls, BillboardFacingSettings, BillboardStats, ControlBindings,
-    ControlInputState, ControlPanelState, FolderControls, HudVisibility, MenuCombobox,
-    NavigationSettings, NavigationTargets, PauseMenuState, PlaybackSettings, PluginsPanel,
-    RenderResolutionSettings, SelectionBox, StartMenuState, TextEntry, TypingFocus, UiInputCapture,
-    ViewSettings, ViewerNotices,
+    Action, AnimationSettings, BillboardControls, BillboardFacingSettings, BillboardStats,
+    ControlBindings, ControlInputState, ControlPanelState, FolderControls, HudVisibility,
+    MenuCombobox, NavigationSettings, NavigationTargets, PauseMenuState, PlaybackSettings,
+    PluginsPanel, RenderResolutionSettings, SelectionBox, StartMenuState, TextEntry, TypingFocus,
+    UiInputCapture, ViewSettings, ViewerNotices, WorldRightClick,
 };
 
 use crate::arrangement_history::ArrangementHistory;
-use crate::billboard_menu::WorldRightClick;
 use crate::catalog_load::CatalogLoadTask;
 use crate::fit_view::CameraFlight;
 use crate::folder_labels::FolderHandles;
@@ -34,10 +33,10 @@ use crate::manual_spacing::{ImagePointIndex, PlaceableMoved, SelectionState, Tra
 use crate::media_probe::MediaProbes;
 use crate::media_settings::MediaSettings;
 use crate::point_cloud::PointCloud;
+use crate::scene_pointer::{RightDragCursorState, ScenePointer, DRAG_MOTION_THRESHOLD};
 use crate::tier_classifier::BillboardTierStore;
 use crate::{
-    ExplorerScene, FlyCamera, RightDragCursorState, ViewBounds, BILLBOARD_WORLD_SIZE,
-    CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+    ExplorerScene, FlyCamera, ViewBounds, BILLBOARD_WORLD_SIZE, CAMERA_VELOCITY_RESPONSE_PER_SECOND,
 };
 
 /// Generous hang ceiling shared by frame-polling tests; long enough that slow
@@ -280,6 +279,46 @@ pub(crate) fn set_primary_cursor(world: &mut World, cursor: Option<Vec2>) {
         .set_cursor_position(cursor);
 }
 
+/// The mouse button `action` is on.
+pub(crate) fn mouse_button(app: &App, action: Action) -> MouseButton {
+    app.world()
+        .resource::<ControlBindings>()
+        .chords(action)
+        .find_map(|chord| match chord.input {
+            spatial_viewer_ui::Input::Mouse(button) => Some(button),
+            _ => None,
+        })
+        .expect("a mouse button does it")
+}
+
+/// Turns the wheel by `notches`, upward positive.
+pub(crate) fn scroll(world: &mut World, notches: f32) {
+    world.write_message(MouseWheel {
+        unit: bevy::input::mouse::MouseScrollUnit::Line,
+        x: 0.0,
+        y: notches,
+        window: Entity::PLACEHOLDER,
+    });
+}
+
+/// Starts looking around, from the next frame on: the look button goes down
+/// and the mouse moves.
+pub(crate) fn start_looking(app: &mut App) {
+    let look = mouse_button(app, Action::Look);
+    let world = app.world_mut();
+    world.resource_mut::<ButtonInput<MouseButton>>().press(look);
+    world.write_message(MouseMotion {
+        delta: Vec2::new(DRAG_MOTION_THRESHOLD, 0.0),
+    });
+}
+
+/// Ends what [`start_looking`] started.
+pub(crate) fn stop_looking(app: &mut App) {
+    let look = mouse_button(app, Action::Look);
+    let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+    buttons.release(look);
+}
+
 /// Starts a bare Bevy [`App`] for isolated non-scene unit tests or custom plugin stacks.
 pub(crate) fn bare_app() -> App {
     App::new()
@@ -340,6 +379,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .init_resource::<ViewBounds>()
         .init_resource::<TranslateGizmo>()
         .init_resource::<RightDragCursorState>()
+        .init_resource::<ScenePointer>()
         .init_resource::<MediaProbes>()
         .insert_resource(MediaSettings::in_memory())
         .insert_resource(ItemActions::new(false))
@@ -461,7 +501,7 @@ fn is_test_only_file(rel: &str) -> bool {
 
 /// Strips comments and string/char literals, replacing their interiors with
 /// spaces while preserving newlines so line numbers remain exact.
-fn mask_comments_and_strings(source: &str) -> String {
+pub(crate) fn mask_comments_and_strings(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -589,7 +629,7 @@ fn mask_comments_and_strings(source: &str) -> String {
 }
 
 /// Returns byte ranges of `masked` that belong to test code.
-fn test_code_ranges(rel: &str, masked: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn test_code_ranges(rel: &str, masked: &str) -> Vec<std::ops::Range<usize>> {
     if is_test_only_file(rel) {
         return std::iter::once(0..masked.len()).collect();
     }
@@ -785,7 +825,7 @@ fn audit_source(rel: &str, source: &str) -> Vec<Violation> {
     violations
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     if !dir.exists() {
         return;
     }

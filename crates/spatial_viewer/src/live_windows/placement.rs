@@ -15,13 +15,13 @@ use desktop_windows::{
 };
 use spatial_viewer_ui::{ViewerNotices, WindowPicker, WindowPickerEntry, WindowPlacement};
 
-use super::input::PointerRay;
 use super::{
     spawn_live_window, window_geometry, FramedSurfaceGeometry, LiveScreen, LiveScreenPanel,
     LiveWindow, LiveWindowAssets, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
     WINDOW_PIXEL_WORLD_SIZE,
 };
 use crate::manual_spacing::{PlaceableMoved, SelectionState};
+use crate::scene_pointer::ScenePointer;
 use crate::video_controls::ray_rect_hit;
 use crate::FlyCamera;
 
@@ -474,7 +474,7 @@ pub(super) fn follow_placeable_moves(
     mut commands: Commands,
     mut moves: MessageReader<PlaceableMoved>,
     assets: Res<LiveWindowAssets>,
-    ray: PointerRay,
+    pointer: Res<ScenePointer>,
     view: ViewPose,
     windows: Query<(&LiveWindow, &Transform)>,
     panels: Query<(&LiveScreenPanel, &GlobalTransform)>,
@@ -492,9 +492,10 @@ pub(super) fn follow_placeable_moves(
                 entity: window,
                 followed_pointer: true,
             } => {
-                let (Ok((live, _)), Some((origin, direction)), Some(view)) =
-                    (windows.get(window), ray.current(), view.geometry())
-                else {
+                let (Ok((live, _)), Some(view)) = (windows.get(window), view.geometry()) else {
+                    continue;
+                };
+                let Some((origin, direction)) = pointer.ray_from(&view.transform) else {
                     continue;
                 };
                 let Some(slot) = drop_slot(

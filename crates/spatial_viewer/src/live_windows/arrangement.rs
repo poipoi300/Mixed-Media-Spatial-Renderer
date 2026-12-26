@@ -16,7 +16,6 @@ use bevy::prelude::*;
 use desktop_windows::{list_windows, WindowId, WindowInfo};
 use spatial_viewer_ui::ViewerNotices;
 
-use super::input::LiveWindowPointer;
 use super::keyboard::LiveWindowKeyboard;
 use super::placement::{spawn_screen, start_window};
 use super::{remove_window, spawn_live_window, LiveScreen, LiveWindow, LiveWindowAssets};
@@ -180,7 +179,6 @@ pub(super) fn restore_window_arrangement(
     mut screens: Query<&mut LiveScreen>,
     mut screen_poses: ScreenPoses,
     mut keyboard: ResMut<LiveWindowKeyboard>,
-    mut pointer: ResMut<LiveWindowPointer>,
 ) {
     let Some(target) = arrangement.restore.take() else {
         return;
@@ -193,13 +191,7 @@ pub(super) fn restore_window_arrangement(
     present.retain(|id, entity| {
         let kept = target.windows.iter().any(|placed| placed.id == *id);
         if !kept {
-            remove_window(
-                *entity,
-                &mut commands,
-                &mut screens,
-                &mut keyboard,
-                &mut pointer,
-            );
+            remove_window(*entity, &mut commands, &mut screens, &mut keyboard);
         }
         kept
     });

@@ -66,20 +66,16 @@ use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::{Cone, Cuboid, Rectangle};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardFacingAxis, BillboardFacingSettings, ControlInput,
-    ControlPanelState, NavigationTargets, PauseMenuState, RenderResolutionSettings, SelectionBox,
-    UiInputCapture,
+    NavigationTargets, PauseMenuState, SelectionBox,
 };
 
-use crate::axis_gizmo::cursor_over_axis_gizmo;
-use crate::base_atlas::{combine_billboard_hit, BaseAtlasChunkEntity, BaseBillboardAtlas};
+use crate::base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas};
 use crate::catalog_load::CatalogLoadTask;
-use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::folders::{
     settle_drops, DropTargets, FolderKey, FolderScene, FolderShell, FolderViewState,
     ManualPlacement,
@@ -88,19 +84,14 @@ use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard,
 };
 use crate::image_morph::ImageMorph;
-use crate::point_cloud::{PointCloud, ViewBounds};
+use crate::point_cloud::PointCloud;
+use crate::scene_pointer::{
+    PointerHit, PointerLayer, PointerOffers, PointerOwner, PointerTarget, Region,
+    RightDragCursorState, ScenePointer,
+};
 use crate::tier_classifier::BillboardTierStore;
-use crate::video_controls::{ray_plane_hit, ray_rect_hit};
-use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
-use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
+use crate::{ExplorerScene, FlyCamera, SceneRenderTarget};
 
-/// Raw mouse motion (device pixels) a held left button must accumulate over
-/// an item before the press counts as a drag; below this it is a plain click
-/// that only changes the selection. Matches the right-drag look threshold.
-const SELECTION_DRAG_MOTION_THRESHOLD: f32 = 4.0;
-/// A motionless press held at least this long is a hold rather than a
-/// click, so releasing it leaves the selection as the press made it.
-const CLICK_HOLD_SECONDS: f32 = 0.35;
 /// Distance multiplier per scroll-wheel notch while dragging: up pushes the
 /// selection away from the player, down pulls it closer.
 const DRAG_DISTANCE_SCROLL_FACTOR: f32 = 1.12;
@@ -147,16 +138,16 @@ const PLACEABLE_HIGHLIGHT_RIM: f32 = crate::BILLBOARD_WORLD_SIZE * HIGHLIGHT_RIM
 /// what holds it (the screen's panel).
 const PLACEABLE_HIGHLIGHT_DEPTH: f32 = 0.006;
 
-/// A world item the selection tools take whole: a press on its grab area
-/// selects it as one on a picture does, drags, the gizmo and the wheel move
-/// it, and it is highlighted, boxed and framed like a picture. The selection
-/// moves it by writing its `Transform`, so it must have no parent; what it
-/// is made of hangs under it as children.
+/// A world item the selection tools take whole: a press on a
+/// [`Region::Handle`] of its [`PointerSurface`](crate::scene_pointer) selects
+/// it as one on a picture does, drags, the gizmo and the wheel move it, and it
+/// is highlighted, boxed and framed like a picture. The selection moves it by
+/// writing its `Transform`, so it must have no parent; what it is made of
+/// hangs under it as children.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placeable {
-    /// The area a press grabs it by, in its own plane (local XY, front +Z).
-    pub(crate) grab: Rect,
-    /// All of it, in the same plane: what is highlighted, boxed and fitted.
+    /// All of it, in its own plane (local XY, front +Z): what is highlighted,
+    /// boxed and fitted.
     pub(crate) bounds: Rect,
     pub(crate) facing: HeldFacing,
 }
@@ -217,34 +208,6 @@ pub(crate) type PlaceablePoses<'w, 's> = Query<
     ),
 >;
 
-/// A cursor ray landing on a placeable's grab area.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PlaceableHit {
-    pub(crate) entity: Entity,
-    pub(crate) distance: f32,
-    /// Grab point in the placeable's local XY plane (`z = 0`).
-    pub(crate) local: Vec2,
-}
-
-/// The nearest shown placeable whose grab area is under the cursor ray.
-pub(crate) fn nearest_placeable_hit(
-    ray_origin: Vec3,
-    ray_direction: Vec3,
-    placeables: &PlaceablePoses,
-) -> Option<PlaceableHit> {
-    placeables
-        .iter()
-        .filter(|(_, _, _, visibility)| visibility.get())
-        .filter_map(|(entity, placeable, pose, _)| {
-            let local = ray_plane_hit(ray_origin, ray_direction, pose)?;
-            placeable.grab.contains(local).then(|| PlaceableHit {
-                entity,
-                distance: pose.transform_point(local.extend(0.0)).distance(ray_origin),
-                local,
-            })
-        })
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
-}
 /// Minimum on-screen length (render-target pixels) an arrow must project to
 /// before axis dragging responds; below this the axis points so directly
 /// at or away from the viewer that no meaningful drag direction exists.
@@ -298,10 +261,6 @@ enum PressKind {
     /// free-moves the selection around the player, glued to the cursor ray.
     Item {
         grabbed: Grabbed,
-        /// Real-time seconds when the press began, telling a click from a
-        /// hold.
-        pressed_at_seconds: f32,
-        accumulated_motion: f32,
         dragging: bool,
         /// Cursor ray direction, in the view's frame, when the drag began.
         /// Each frame's rotation is the delta between total-from-anchor
@@ -341,7 +300,6 @@ enum PressKind {
         before_images: HashSet<usize>,
         before_folders: HashSet<FolderKey>,
         before_placeables: HashSet<Entity>,
-        accumulated_motion: f32,
         dragging: bool,
     },
     /// A press on a translate-gizmo arrow: the selection translates rigidly
@@ -399,10 +357,6 @@ impl SelectionState {
 
     pub(crate) fn is_placeable_selected(&self, entity: Entity) -> bool {
         self.placeables.contains(&entity)
-    }
-
-    pub(crate) fn is_dragging(&self) -> bool {
-        self.press.is_some()
     }
 
     /// The selected image, when nothing else is selected.
@@ -572,7 +526,6 @@ impl SelectionState {
                 before_images: HashSet::new(),
                 before_folders: HashSet::new(),
                 before_placeables: HashSet::new(),
-                accumulated_motion: 0.0,
                 dragging: false,
             })
         });
@@ -721,13 +674,6 @@ pub struct TranslateGizmo {
 }
 
 impl TranslateGizmo {
-    /// The arrow under the ray while the gizmo is shown. The gizmo draws
-    /// over the whole scene, so every press handler asks this first.
-    pub(crate) fn axis_under_ray(&self, ray_origin: Vec3, ray_direction: Vec3) -> Option<usize> {
-        self.root?;
-        hit_translate_gizmo_axis(self.origin, self.scale, ray_origin, ray_direction)
-    }
-
     #[cfg(test)]
     pub(crate) fn set_for_test(&mut self, root: Entity, origin: Vec3, scale: f32) {
         self.root = Some(root);
@@ -815,8 +761,6 @@ pub struct SelectionDragStores<'w> {
     simulation: Option<Res<'w, crate::scenery::Simulation>>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     tiers: ResMut<'w, BillboardTierStore>,
-    control_panel: Option<Res<'w, ControlPanelState>>,
-    view_bounds: Option<Res<'w, ViewBounds>>,
 }
 
 /// Every placeable's transform and bounds, which the selection writes to move it.
@@ -867,7 +811,6 @@ pub struct SelectionDragQueries<'w, 's> {
     billboard_transforms:
         Query<'w, 's, (&'static MediaBillboard, &'static mut Transform), Without<FlyCamera>>,
     shells: FolderShellQuery<'w, 's>,
-    video_strips: VideoStripHitQuery<'w, 's>,
     placeable_poses: PlaceablePoses<'w, 's>,
     placeable_transforms: PlaceableTransforms<'w, 's>,
     base_chunk_aabbs: Query<'w, 's, &'static mut Aabb, With<BaseAtlasChunkEntity>>,
@@ -922,122 +865,6 @@ pub(crate) fn forget_vanished_placeables(
     }
 }
 
-/// The scene target of a press after the UI and translate gizmo get first refusal.
-enum SelectionHit {
-    VideoStrip,
-    Folder {
-        key: FolderKey,
-        handle: Option<FolderHandleKind>,
-    },
-    Placeable {
-        entity: Entity,
-        local: Vec2,
-    },
-    Billboard(usize),
-    Empty,
-}
-
-fn selection_hit(
-    ray: Ray3d,
-    camera_pose: &GlobalTransform,
-    facing: &BillboardFacingSettings,
-    handles: &FolderHandles,
-    stores: &SelectionDragStores,
-    queries: &SelectionDragQueries,
-) -> SelectionHit {
-    let (ray_origin, ray_direction) = (ray.origin, *ray.direction);
-    let hero_hit = nearest_picture_hit(
-        ray_origin,
-        ray_direction,
-        stores.scene.billboard_world_size,
-        &queries.billboards,
-        &stores.morph,
-    );
-    let billboard_hit = if stores.morph.is_displacing() {
-        hero_hit
-    } else {
-        combine_billboard_hit(
-            stores.base_atlas.as_deref(),
-            Some(facing),
-            stores.control_panel.as_deref(),
-            stores.view_bounds.as_deref(),
-            hero_hit,
-            ray_origin,
-            ray_direction,
-            camera_pose,
-        )
-    };
-    let placeable_hit = nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
-        .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
-    // Presses on a visible video control strip belong to playback, which
-    // already acted on them this frame, and never touch the selection. A
-    // placeable handle (Discover gallery bar or live-window bar) in front of
-    // a video strip occludes it.
-    let occluder_distance = match (
-        billboard_hit.map(|hit| hit.distance),
-        placeable_hit.map(|hit| hit.distance),
-    ) {
-        (Some(b), Some(p)) => Some(b.min(p)),
-        (Some(b), None) => Some(b),
-        (None, Some(p)) => Some(p),
-        (None, None) => None,
-    };
-    if nearest_strip_hit(
-        ray_origin,
-        ray_direction,
-        &queries.video_strips,
-        occluder_distance,
-    )
-    .is_some()
-    {
-        return SelectionHit::VideoStrip;
-    }
-    // A folder's handle in front of every picture and placeable stands in
-    // for the folder, or closes it.
-    let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
-        billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
-            && placeable_hit.is_none_or(|hit| handle.distance < hit.distance)
-    });
-    if let Some(handle) = handle {
-        return SelectionHit::Folder {
-            key: handle.key,
-            handle: Some(handle.kind),
-        };
-    }
-    // Folders cannot be seen while a morph has their images.
-    let pressed_folder = if stores.morph.is_displacing() {
-        None
-    } else {
-        stores
-            .scene
-            .folders
-            .pressed_folder_at(
-                ray_origin,
-                ray_direction,
-                billboard_hit.map(|hit| (hit.image_id, hit.distance)),
-                placeable_hit.map(|hit| hit.distance),
-                |folder| {
-                    stores
-                        .simulation
-                        .as_deref()
-                        .and_then(|sim| sim.folder_position(&stores.scene, &folder.key))
-                        .unwrap_or(folder.center)
-                },
-            )
-            .cloned()
-    };
-    match (pressed_folder, placeable_hit, billboard_hit) {
-        (Some(key), _, _) => SelectionHit::Folder { key, handle: None },
-        // Only nearer than any picture, as filtered above.
-        (None, Some(hit), _) => SelectionHit::Placeable {
-            entity: hit.entity,
-            local: hit.local,
-        },
-        (None, None, Some(hit)) => SelectionHit::Billboard(hit.image_id),
-        (None, None, None) => SelectionHit::Empty,
-    }
-}
-
 /// Left-click selection and drag-to-move. A press over a billboard selects
 /// it following the conventions in the module docs (Shift extends), a press
 /// over empty world clears the selection, and holding the press past
@@ -1045,31 +872,26 @@ fn selection_hit(
 /// glued to the cursor's world ray, with player flight carrying the
 /// selection and the scroll wheel controlling its distance. A press on a
 /// translate-gizmo arrow instead starts a world-axis-constrained drag (grid
-/// stepped when "Snap drag to grid" is on). Presses on a video control strip
-/// never reach here: screen strips are UI and world strips are hit-tested
-/// first.
+/// stepped when "Snap drag to grid" is on). A press on anything else, a
+/// video's control strip for one, is that thing's own.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_selection_and_drag(
     real_time: Res<Time<Real>>,
     input: ControlInput,
-    mut mouse_motion: MessageReader<MouseMotion>,
-    mut mouse_wheel: MessageReader<MouseWheel>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
-    right_drag: Option<Res<crate::RightDragCursorState>>,
-    render_resolution: Res<RenderResolutionSettings>,
+    pointer: Res<ScenePointer>,
+    right_drag: Option<Res<RightDragCursorState>>,
     facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
     gizmo: Res<TranslateGizmo>,
-    handles: Res<FolderHandles>,
     mut selection_box: ResMut<SelectionBox>,
     mut selection: ResMut<SelectionState>,
     mut stores: SelectionDragStores,
     mut queries: SelectionDragQueries,
 ) {
-    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        mouse_motion.clear();
-        mouse_wheel.clear();
+    // Nothing is pressed, or a menu took the press over: what was held is let
+    // go of where it is. Avoids mutably dereferencing `SelectionState` on
+    // every idle frame.
+    if !pointer.holds() && !pointer.ended() {
         if selection.press.is_some() {
             selection.press = None;
         }
@@ -1079,14 +901,7 @@ pub fn handle_selection_and_drag(
         return;
     }
 
-    // Fast path when idle: avoid mutably dereferencing `SelectionState` on
-    // every frame when Select is not held and no press is active.
-    if !input.pressed(Action::Select) {
-        if selection.press.is_none() {
-            mouse_motion.clear();
-            mouse_wheel.clear();
-            return;
-        }
+    if pointer.ended() {
         let selection = &mut *selection;
         if let Some(press) = selection.press.take() {
             if let PressKind::Box {
@@ -1099,22 +914,16 @@ pub fn handle_selection_and_drag(
                 if !dragging {
                     selection.press_empty(extend);
                 }
-                mouse_motion.clear();
-                mouse_wheel.clear();
                 return;
             }
             let moving = selection.moving(&stores.scene.folders);
             let snap = billboard_controls.snap_to_grid;
             let followed_pointer = matches!(press.kind, PressKind::Item { .. });
             if let PressKind::Item {
-                grabbed,
-                pressed_at_seconds,
-                dragging,
-                ..
+                grabbed, dragging, ..
             } = press.kind
             {
-                let held = real_time.elapsed_secs() - pressed_at_seconds >= CLICK_HOLD_SECONDS;
-                if !dragging && !held {
+                if !dragging && pointer.clicked() {
                     selection.release_click(
                         grabbed,
                         &mut stores.folder_view,
@@ -1178,147 +987,111 @@ pub fn handle_selection_and_drag(
                 );
             }
         }
-        mouse_motion.clear();
-        mouse_wheel.clear();
         return;
     }
 
     let selection = &mut *selection;
 
-    if input.just_pressed(Action::Select) {
-        mouse_motion.clear();
-        // A click the UI owns or a click inside the axis gizmo canvas must
-        // neither select nor clear.
-        if ui_capture.blocks_world_clicks() {
-            mouse_wheel.clear();
-            return;
-        }
-        let Ok(window) = queries.window.single() else {
-            mouse_wheel.clear();
+    if let Some(owner) = pointer.pressed() {
+        let Ok((_, _, camera_transform)) = queries.camera.single() else {
             return;
         };
-        if cursor_over_axis_gizmo(window) {
-            mouse_wheel.clear();
-            return;
-        }
-        let Ok((camera, camera_global, camera_transform)) = queries.camera.single() else {
-            mouse_wheel.clear();
-            return;
-        };
-        let Some(pointer) = GesturePointer::at(window) else {
-            mouse_wheel.clear();
-            return;
-        };
-        let Some((render_position, ray)) =
-            pointer.world_ray(camera, camera_global, &render_resolution)
-        else {
-            mouse_wheel.clear();
-            return;
-        };
-        // The translate gizmo draws over everything around the selection,
-        // so its arrows win the press over strips and billboards alike.
-        // Hit-tested with the same (lagged) camera pose the gizmo was
-        // rendered with.
-        if !selection.is_empty() {
-            if let Some(axis_index) = gizmo.axis_under_ray(ray.origin, *ray.direction) {
-                selection.press = Some(PressState::new(PressKind::GizmoAxis {
-                    axis_index,
-                    origin: gizmo.origin,
-                    last_cursor: render_position,
-                    raw_offset: 0.0,
-                    applied_offset: 0.0,
-                }));
-                mouse_wheel.clear();
-                return;
-            }
-        }
         let extend = input.pressed(Action::AddToSelection);
-        let grabbed = match selection_hit(ray, camera_global, &facing, &handles, &stores, &queries)
-        {
-            SelectionHit::VideoStrip => {
-                mouse_wheel.clear();
-                return;
-            }
-            SelectionHit::Folder { key, .. } if extend => {
-                selection.toggle_folder(key);
-                mouse_wheel.clear();
-                return;
-            }
-            // A tag selects its folder, ready to drag, and never opens it.
-            SelectionHit::Folder {
-                key,
-                handle: Some(FolderHandleKind::Label),
-            } => {
-                if !selection.is_folder_selected(&key) {
-                    selection.select_only_folder(key.clone());
-                }
-                Grabbed::Folder {
-                    key,
-                    click_toggles: false,
-                }
-            }
-            SelectionHit::Folder { key, handle: None } if selection.is_folder_selected(&key) => {
-                Grabbed::Folder {
-                    key,
-                    click_toggles: true,
-                }
-            }
-            SelectionHit::Folder { key, .. } => {
-                stores.folder_view.toggle(&key, real_time.elapsed_secs());
-                mouse_wheel.clear();
-                return;
-            }
-            SelectionHit::Placeable { entity, local } => Grabbed::Placeable {
-                entity,
-                grab_local: local,
-                release: selection.press_placeable(entity, extend),
-            },
-            SelectionHit::Billboard(image_id) => Grabbed::Billboard {
-                image_id,
-                release: selection.press_billboard(image_id, extend),
-            },
-            SelectionHit::Empty => {
+        let hit = match owner {
+            PointerOwner::Nobody | PointerOwner::Interface => return,
+            PointerOwner::Space => {
+                let Some(start) = pointer.cursor() else {
+                    return;
+                };
                 selection.press = Some(PressState::new(PressKind::Box {
-                    start: pointer.logical_position,
+                    start,
                     extend,
                     before_images: selection.selected.clone(),
                     before_folders: selection.folders.clone(),
                     before_placeables: selection.placeables.clone(),
-                    accumulated_motion: 0.0,
                     dragging: false,
                 }));
-                mouse_wheel.clear();
                 return;
             }
+            PointerOwner::Target(hit) => hit,
         };
-        let Some(view_ray) = pointer.view_ray(camera, &render_resolution) else {
-            mouse_wheel.clear();
+        let grabbed = match (&hit.target, hit.region) {
+            (PointerTarget::TranslateGizmo(axis_index), _) => {
+                let Some(cursor) = pointer.render_position() else {
+                    return;
+                };
+                selection.press = Some(PressState::new(PressKind::GizmoAxis {
+                    axis_index: *axis_index,
+                    origin: gizmo.origin,
+                    last_cursor: cursor,
+                    raw_offset: 0.0,
+                    applied_offset: 0.0,
+                }));
+                return;
+            }
+            (PointerTarget::Folder(key), _) if extend => {
+                selection.toggle_folder(key.clone());
+                return;
+            }
+            // A tag selects its folder, ready to drag, and never opens it.
+            (PointerTarget::Folder(key), Region::Handle) => {
+                if !selection.is_folder_selected(key) {
+                    selection.select_only_folder(key.clone());
+                }
+                Grabbed::Folder {
+                    key: key.clone(),
+                    click_toggles: false,
+                }
+            }
+            (PointerTarget::Folder(key), Region::Content) if selection.is_folder_selected(key) => {
+                Grabbed::Folder {
+                    key: key.clone(),
+                    click_toggles: true,
+                }
+            }
+            (PointerTarget::Folder(key), _) => {
+                stores.folder_view.toggle(key, real_time.elapsed_secs());
+                return;
+            }
+            (PointerTarget::Surface(entity), Region::Handle)
+                if queries.placeable_poses.contains(*entity) =>
+            {
+                Grabbed::Placeable {
+                    entity: *entity,
+                    grab_local: hit.local,
+                    release: selection.press_placeable(*entity, extend),
+                }
+            }
+            (PointerTarget::Picture(image_id), _) => Grabbed::Billboard {
+                image_id: *image_id,
+                release: selection.press_billboard(*image_id, extend),
+            },
+            // Its owner's.
+            _ => return,
+        };
+        let Some(view_ray) = pointer.view_ray() else {
             return;
         };
         selection.press = Some(PressState::new(PressKind::Item {
             grabbed,
-            pressed_at_seconds: real_time.elapsed_secs(),
-            accumulated_motion: 0.0,
             dragging: false,
             anchor_ray: view_ray,
             last_ray: view_ray,
             last_view: *camera_transform,
-            last_pointer_logical: Some(pointer.logical_position),
+            last_pointer_logical: pointer.cursor(),
             was_look_dragging: right_drag
                 .as_deref()
-                .is_some_and(crate::RightDragCursorState::cursor_locked_or_restoring),
+                .is_some_and(RightDragCursorState::cursor_locked_or_restoring),
         }));
         // If no wheel tick arrived on the grab frame itself, finish here; if
         // one did, fall straight through so it adjusts distance immediately
         // (`apply_fly_speed_wheel` runs after selection and sees the hold).
-        if mouse_wheel.is_empty() {
+        if pointer.wheel() == 0.0 {
             return;
         }
     }
 
     if selection.press.is_none() {
-        mouse_motion.clear();
-        mouse_wheel.clear();
         return;
     }
     if let Some(PressState {
@@ -1326,19 +1099,12 @@ pub fn handle_selection_and_drag(
         ..
     }) = selection.press
     {
-        let motion: f32 = mouse_motion
-            .read()
-            .map(|motion| motion.delta.length())
-            .sum();
-        mouse_wheel.clear();
-        box_select(selection, motion, &stores, &queries, &mut selection_box);
+        box_select(selection, &pointer, &stores, &queries, &mut selection_box);
         return;
     }
     if selection.is_held_by(&stores.morph)
         || selection.held_by_physics(stores.simulation.as_deref())
     {
-        mouse_motion.clear();
-        mouse_wheel.clear();
         return;
     }
     let moving = selection.moving(&stores.scene.folders);
@@ -1351,12 +1117,10 @@ pub fn handle_selection_and_drag(
     let camera_position = camera_transform.translation;
     let fresh_camera_pose = GlobalTransform::from(*camera_transform);
     let pose = DragPose::of(camera_transform, facing.axis);
-    let pointer = queries.window.single().ok().and_then(GesturePointer::at);
 
     match &mut press.kind {
         PressKind::Item {
             grabbed,
-            accumulated_motion,
             dragging,
             anchor_ray,
             last_ray,
@@ -1367,14 +1131,10 @@ pub fn handle_selection_and_drag(
         } => {
             let look_dragging = right_drag
                 .as_deref()
-                .is_some_and(crate::RightDragCursorState::cursor_locked_or_restoring);
-            let scroll_steps: f32 = mouse_wheel.read().map(|wheel| wheel.y).sum();
+                .is_some_and(RightDragCursorState::cursor_locked_or_restoring);
+            let scroll_steps = pointer.wheel();
             if !*dragging {
-                *accumulated_motion += mouse_motion
-                    .read()
-                    .map(|motion| motion.delta.length())
-                    .sum::<f32>();
-                if scroll_steps == 0.0 && *accumulated_motion < SELECTION_DRAG_MOTION_THRESHOLD {
+                if scroll_steps == 0.0 && !pointer.drags() {
                     // Flight or camera look before the drag threshold is crossed
                     // must not later count as a carry displacement or turn, so
                     // keep the anchors fresh while still below the threshold.
@@ -1388,18 +1148,12 @@ pub fn handle_selection_and_drag(
                 return;
             }
 
-            // The mouse's contribution comes from the cursor ray, not
-            // motion deltas.
-            mouse_motion.clear();
             let distance_scale = DRAG_DISTANCE_SCROLL_FACTOR.powf(scroll_steps);
             let view = *camera_transform;
             let view_before = std::mem::replace(last_view, view);
             // A look-drag locks and warps the cursor to the screen's center,
             // so what is held keeps its place in the view until it ends.
-            let view_ray = pointer
-                .as_ref()
-                .filter(|_| !look_dragging)
-                .and_then(|pointer| pointer.view_ray(camera, &render_resolution));
+            let view_ray = pointer.view_ray().filter(|_| !look_dragging);
             let after_look = std::mem::replace(was_look_dragging, look_dragging);
             // The arc the cursor ray swept in the view since last frame.
             let swept = match view_ray {
@@ -1416,9 +1170,7 @@ pub fn handle_selection_and_drag(
                         *anchor_ray = *last_ray;
                     }
                     let swept = cursor_drag_rotation(*anchor_ray, *last_ray, ray);
-                    if let Some(pointer) = pointer {
-                        *last_pointer_logical = Some(pointer.logical_position);
-                    }
+                    *last_pointer_logical = pointer.cursor();
                     swept
                 }
                 // A still cursor (or one outside the window) contributes
@@ -1674,14 +1426,10 @@ pub fn handle_selection_and_drag(
             raw_offset,
             applied_offset,
         } => {
-            mouse_motion.clear();
-            mouse_wheel.clear();
             if moving.is_empty() {
                 return;
             }
-            let Some(cursor_position) =
-                pointer.and_then(|pointer| pointer.render_position(&render_resolution))
-            else {
+            let Some(cursor_position) = pointer.render_position() else {
                 return;
             };
             let cursor_delta = cursor_position - *last_cursor;
@@ -2003,7 +1751,7 @@ pub(crate) fn update_drop_targets(
 /// whole.
 fn box_select(
     selection: &mut SelectionState,
-    motion: f32,
+    pointer: &ScenePointer,
     stores: &SelectionDragStores,
     queries: &SelectionDragQueries,
     selection_box: &mut SelectionBox,
@@ -2016,7 +1764,6 @@ fn box_select(
                 before_images,
                 before_folders,
                 before_placeables,
-                accumulated_motion,
                 dragging,
             },
         ..
@@ -2024,22 +1771,19 @@ fn box_select(
     else {
         return;
     };
-    if !*dragging {
-        *accumulated_motion += motion;
-        if *accumulated_motion < SELECTION_DRAG_MOTION_THRESHOLD {
-            return;
-        }
-        *dragging = true;
+    if !*dragging && !pointer.drags() {
+        return;
     }
+    *dragging = true;
     let (Ok(window), Ok((camera, camera_pose, _))) =
         (queries.window.single(), queries.camera.single())
     else {
         return;
     };
-    let Some(pointer) = GesturePointer::at(window) else {
+    let Some(cursor) = pointer.cursor() else {
         return;
     };
-    let rect = Rect::from_corners(*start, pointer.logical_position);
+    let rect = Rect::from_corners(*start, cursor);
     selection_box.rect = Some(rect);
     let Some(viewport_size) = camera.logical_viewport_size() else {
         return;
@@ -2362,6 +2106,35 @@ fn hit_translate_gizmo_axis(
     best.map(|(axis_index, _)| axis_index)
 }
 
+/// Offers the gizmo's arrow under the pointer while the gizmo is shown.
+pub(crate) fn offer_translate_gizmo(
+    mut offers: ResMut<PointerOffers>,
+    gizmo: Option<Res<TranslateGizmo>>,
+    selection: Option<Res<SelectionState>>,
+) {
+    let (Some((ray_origin, ray_direction)), Some(gizmo), Some(selection)) =
+        (offers.ray(), gizmo, selection)
+    else {
+        return;
+    };
+    if gizmo.root.is_none() || selection.is_empty() {
+        return;
+    }
+    let axis = hit_translate_gizmo_axis(gizmo.origin, gizmo.scale, ray_origin, ray_direction);
+    if let Some(axis) = axis {
+        offers.offer(
+            PointerLayer::Gizmo,
+            PointerHit {
+                target: PointerTarget::TranslateGizmo(axis),
+                region: Region::Handle,
+                distance: gizmo.origin.distance(ray_origin),
+                point: gizmo.origin,
+                local: Vec2::ZERO,
+            },
+        );
+    }
+}
+
 type GizmoCameraQuery<'w, 's> = Query<
     'w,
     's,
@@ -2667,130 +2440,6 @@ fn scale_offset_depth(offset: Vec3, distance_scale: f32, min_distance: f32) -> V
     offset * (scaled_depth / depth)
 }
 
-/// A cursor ray landing on a billboard.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BillboardHit {
-    pub image_id: usize,
-    /// World distance from the ray origin, for occlusion against other
-    /// hit-testable geometry.
-    pub distance: f32,
-}
-
-/// Nearest visible billboard (image or video) whose picture is under the
-/// cursor ray. The see-through letterbox padding around a picture is not
-/// part of it, so it neither takes the pointer nor shields what lies behind.
-pub(crate) fn nearest_billboard_hit(
-    ray_origin: Vec3,
-    ray_direction: Vec3,
-    billboard_size: f32,
-    billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-) -> Option<BillboardHit> {
-    billboards
-        .iter()
-        .filter(|(_, _, visibility)| **visibility != Visibility::Hidden)
-        .filter_map(|(billboard, transform, _)| {
-            let half_extents = billboard.content_half_extents(billboard_size);
-            let (distance, _) = ray_rect_hit(ray_origin, ray_direction, transform, half_extents)?;
-            Some(BillboardHit {
-                image_id: billboard.image_id,
-                distance,
-            })
-        })
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
-}
-
-/// As [`nearest_billboard_hit`], but among all items while a morph shows them,
-/// loaded or not.
-pub(crate) fn nearest_picture_hit(
-    ray_origin: Vec3,
-    ray_direction: Vec3,
-    billboard_size: f32,
-    billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    morph: &ImageMorph,
-) -> Option<BillboardHit> {
-    // A loaded one may have grown past its place in the morph.
-    let loaded = nearest_billboard_hit(ray_origin, ray_direction, billboard_size, billboards);
-    let morphed = morph.nearest_hit(ray_origin, ray_direction);
-    [loaded, morphed]
-        .into_iter()
-        .flatten()
-        .min_by(|left, right| left.distance.total_cmp(&right.distance))
-}
-
-/// World-space cursor ray through `camera_pose`. Hit tests pass the camera's
-/// propagated `GlobalTransform` so the ray lives in the same (one frame
-/// lagged) space as the billboards' own global transforms. A drag instead
-/// solves in the view's frame ([`GesturePointer::view_ray`]) and places what
-/// it holds by the camera's fresh `Transform`, because following the lagged
-/// pose made the selection visibly stutter one frame behind any view movement.
-pub(crate) fn cursor_world_ray(
-    window: &Window,
-    camera: &Camera,
-    camera_pose: &GlobalTransform,
-    render_resolution: &RenderResolutionSettings,
-) -> Option<(Vec3, Vec3)> {
-    let cursor = window.cursor_position()?;
-    cursor_world_ray_at(window, cursor, camera, camera_pose, render_resolution)
-}
-
-pub(crate) fn cursor_world_ray_at(
-    window: &Window,
-    logical_position: Vec2,
-    camera: &Camera,
-    camera_pose: &GlobalTransform,
-    render_resolution: &RenderResolutionSettings,
-) -> Option<(Vec3, Vec3)> {
-    let (_, ray) = GesturePointer {
-        window,
-        logical_position,
-    }
-    .world_ray(camera, camera_pose, render_resolution)?;
-    Some((ray.origin, *ray.direction))
-}
-
-/// A gesture's cursor sample in logical window pixels. Box selection uses
-/// it directly, while ray and gizmo calculations use render-target pixels.
-struct GesturePointer<'a> {
-    window: &'a Window,
-    logical_position: Vec2,
-}
-
-impl<'a> GesturePointer<'a> {
-    fn at(window: &'a Window) -> Option<Self> {
-        Some(Self {
-            window,
-            logical_position: window.cursor_position()?,
-        })
-    }
-
-    fn render_position(&self, resolution: &RenderResolutionSettings) -> Option<Vec2> {
-        cursor_to_render_target_position(
-            self.window,
-            self.logical_position,
-            resolution.target_size(self.window.resolution.physical_size()),
-        )
-    }
-
-    /// The cursor ray's direction in the view's own frame, which is the same
-    /// whatever the pose of the camera.
-    fn view_ray(&self, camera: &Camera, resolution: &RenderResolutionSettings) -> Option<Vec3> {
-        let (_, ray) = self.world_ray(camera, &GlobalTransform::IDENTITY, resolution)?;
-        Some(*ray.direction)
-    }
-
-    /// The ray and the render-target position it came from.
-    fn world_ray(
-        &self,
-        camera: &Camera,
-        camera_pose: &GlobalTransform,
-        resolution: &RenderResolutionSettings,
-    ) -> Option<(Vec2, Ray3d)> {
-        let position = self.render_position(resolution)?;
-        let ray = camera.viewport_to_world(camera_pose, position).ok()?;
-        Some((position, ray))
-    }
-}
-
 /// On-screen direction (render-target pixels, unit length) of `axis` seen
 /// from the camera at `anchor`, and how many world units one pixel of cursor
 /// travel along it is worth. `None` when the axis projects to almost nothing
@@ -2962,6 +2611,58 @@ fn placeable_highlight_pose(placeable: &Placeable) -> Transform {
 mod tests {
     use super::*;
     use crate::fly_camera_rotation;
+    use crate::scene_pointer::{
+        PointerSurface, RegionShape, ScenePointerPlugin, DRAG_MOTION_THRESHOLD,
+    };
+    use crate::test_fixtures::{mouse_button, scroll, start_looking, stop_looking};
+    use bevy::input::mouse::MouseMotion;
+
+    /// A surface that moves by `grab`, and is `bounds` big.
+    fn graspable(grab: Rect, bounds: Rect) -> (Placeable, PointerSurface) {
+        (
+            Placeable {
+                bounds,
+                facing: HeldFacing::Viewer,
+            },
+            PointerSurface::default().with(Region::Handle, RegionShape::Rect(grab)),
+        )
+    }
+
+    /// Holds `grabbed` since an earlier frame, when the pointer was at `ray`.
+    fn hold_item(
+        app: &mut App,
+        grabbed: Grabbed,
+        dragging: bool,
+        ray: Vec3,
+        last_pointer_logical: Option<Vec2>,
+    ) {
+        let world = app.world_mut();
+        let last_view = *world
+            .query_filtered::<&Transform, With<FlyCamera>>()
+            .single(world)
+            .unwrap();
+        let target = match &grabbed {
+            Grabbed::Billboard { image_id, .. } => PointerTarget::Picture(*image_id),
+            Grabbed::Folder { key, .. } => PointerTarget::Folder(key.clone()),
+            Grabbed::Placeable { entity, .. } => PointerTarget::Surface(*entity),
+        };
+        world
+            .resource_mut::<ScenePointer>()
+            .hold_for_test(target, dragging);
+        world.resource_mut::<SelectionState>().press = Some(PressState::new(PressKind::Item {
+            grabbed,
+            dragging,
+            anchor_ray: ray,
+            last_ray: ray,
+            last_view,
+            last_pointer_logical,
+            was_look_dragging: false,
+        }));
+        let select = mouse_button(app, Action::Select);
+        let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        buttons.press(select);
+        buttons.clear();
+    }
 
     #[test]
     fn cursor_drag_rotation_keeps_grabbed_item_under_cursor() {
@@ -3052,9 +2753,8 @@ mod tests {
     }
 
     #[test]
-    fn a_placeable_is_grabbed_by_its_grab_area_and_bounded_by_its_bounds() {
+    fn a_placeable_and_its_highlight_cover_its_bounds() {
         let placeable = Placeable {
-            grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 0.5)),
             bounds: Rect::new(-3.0, -0.25, 3.0, 4.0),
             facing: HeldFacing::Viewer,
         };
@@ -3093,21 +2793,11 @@ mod tests {
         let mut point = crate::image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::NEG_Z * 50.0;
         let points = vec![point.clone()];
-        let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app_with(
+            crate::test_fixtures::scene_with_points(points.clone()),
+        );
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
@@ -3116,68 +2806,30 @@ mod tests {
                 score_strength: 0.0,
                 ..BillboardControls::new(1, 0)
             })
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(crate::test_fixtures::empty_scene())
-            .insert_resource(ImagePointIndex::new(&points))
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app.world_mut().spawn((
             crate::test_fixtures::fly_camera(),
             Camera::default(),
             Transform::IDENTITY,
         ));
-        app.world_mut()
-            .resource_mut::<ExplorerScene>()
-            .image_points
-            .clone_from(&points);
         let (billboard, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
-        let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-        buttons.press(select);
-        buttons.clear();
 
         let mut moved_with = |morph: ImageMorph| {
             let before = app.world().get::<Transform>(billboard).unwrap().translation;
             app.insert_resource(morph);
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.selected.insert(1);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Billboard {
+            hold_item(
+                &mut app,
+                Grabbed::Billboard {
                     image_id: 1,
                     release: ClickRelease::Deselect,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: 0.0,
-                dragging: true,
-                anchor_ray: Vec3::NEG_Z,
-                last_ray: Vec3::NEG_Z,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
-            app.world_mut().write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: 1.0,
-                window: Entity::PLACEHOLDER,
-            });
+                true,
+                Vec3::NEG_Z,
+                None,
+            );
+            scroll(app.world_mut(), 1.0);
             app.update();
             app.world().get::<Transform>(billboard).unwrap().translation != before
         };
@@ -3191,21 +2843,11 @@ mod tests {
         let mut point = crate::image_morph::tests::scattered(1).remove(0);
         point.position = Vec3::new(0.0, 0.0, -20.0);
         let points = vec![point.clone()];
-        let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app_with(
+            crate::test_fixtures::scene_with_points(points.clone()),
+        );
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
@@ -3214,20 +2856,7 @@ mod tests {
                 score_strength: 0.0,
                 ..BillboardControls::new(1, 0)
             })
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(crate::test_fixtures::empty_scene())
-            .insert_resource(ImagePointIndex::new(&points))
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
             .insert_resource(spatial_viewer_ui::NavigationSettings::new(10.0, 10.0))
-            .init_resource::<BillboardTierStore>()
             .add_systems(
                 Update,
                 (handle_selection_and_drag, crate::apply_fly_speed_wheel).chain(),
@@ -3237,67 +2866,39 @@ mod tests {
             Camera::default(),
             Transform::IDENTITY,
         ));
-        app.world_mut()
-            .resource_mut::<ExplorerScene>()
-            .image_points
-            .clone_from(&points);
         let (billboard, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
         let start = Vec3::new(0.0, 0.0, -20.0);
         let placeable_bounds = Rect::from_center_size(Vec2::ZERO, Vec2::splat(4.68));
         let placeable = app
             .world_mut()
             .spawn((
-                Placeable {
-                    grab: placeable_bounds,
-                    bounds: placeable_bounds,
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(placeable_bounds, placeable_bounds),
                 Transform::from_translation(start),
                 GlobalTransform::from_translation(start),
                 InheritedVisibility::VISIBLE,
             ))
             .id();
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
+        let select = mouse_button(&app, Action::Select);
 
         // A scroll event that arrived while idle must not leak into a later hold.
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: 3.0,
-            window: Entity::PLACEHOLDER,
-        });
+        scroll(app.world_mut(), 3.0);
         app.update();
 
         // Hold the placeable with zero mouse motion and verify no stale scroll jumps it.
         {
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.placeables.insert(placeable);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: placeable,
                     grab_local: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: 0.0,
-                dragging: false,
-                anchor_ray: Vec3::NEG_Z,
-                last_ray: Vec3::NEG_Z,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
+                false,
+                Vec3::NEG_Z,
+                None,
+            );
         }
         assert!(app.world().resource::<SelectionState>().holds_item());
         app.update();
@@ -3309,12 +2910,7 @@ mod tests {
 
         // Scrolling while holding (still 0px mouse motion, dragging=false) adjusts
         // the placeable's distance immediately by DRAG_DISTANCE_SCROLL_FACTOR^y.
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: 2.0,
-            window: Entity::PLACEHOLDER,
-        });
+        scroll(app.world_mut(), 2.0);
         app.update();
         let placeable_after = app.world().get::<Transform>(placeable).unwrap().translation;
 
@@ -3323,27 +2919,18 @@ mod tests {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.clear();
             selection.selected.insert(1);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Billboard {
+            hold_item(
+                &mut app,
+                Grabbed::Billboard {
                     image_id: 1,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: 0.0,
-                dragging: false,
-                anchor_ray: Vec3::NEG_Z,
-                last_ray: Vec3::NEG_Z,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
+                false,
+                Vec3::NEG_Z,
+                None,
+            );
         }
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: 2.0,
-            window: Entity::PLACEHOLDER,
-        });
+        scroll(app.world_mut(), 2.0);
         app.update();
         let billboard_after = app.world().get::<Transform>(billboard).unwrap().translation;
 
@@ -3366,23 +2953,19 @@ mod tests {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.clear();
             selection.placeables.insert(placeable);
-            let mut press = PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: placeable,
                     grab_local: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: 10.0,
-                dragging: true,
-                anchor_ray: Vec3::NEG_Z,
-                last_ray: Vec3::NEG_Z,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            });
-            press.moved_any = true;
-            selection.press = Some(press);
+                true,
+                Vec3::NEG_Z,
+                None,
+            );
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.press.as_mut().unwrap().moved_any = true;
             app.world_mut()
                 .get_mut::<Transform>(placeable)
                 .unwrap()
@@ -3437,12 +3020,7 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .press(select);
-            app.world_mut().write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: 1.0,
-                window: Entity::PLACEHOLDER,
-            });
+            scroll(app.world_mut(), 1.0);
         }
         let speed_before_grab = app
             .world()
@@ -3473,7 +3051,7 @@ mod tests {
         {
             let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
             buttons.release(select);
-            buttons.clear_just_released(select);
+            buttons.clear();
         }
         app.update();
         {
@@ -3487,12 +3065,7 @@ mod tests {
             world
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .press(select);
-            world.write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: 2.0,
-                window: Entity::PLACEHOLDER,
-            });
+            scroll(world, 2.0);
         }
         app.update();
         let speed_after_empty = app
@@ -3508,7 +3081,7 @@ mod tests {
         {
             let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
             buttons.release(select);
-            buttons.clear_just_released(select);
+            buttons.clear();
         }
         app.update();
         {
@@ -3538,12 +3111,7 @@ mod tests {
             world
                 .resource_mut::<ButtonInput<MouseButton>>()
                 .press(select);
-            world.write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: 2.0,
-                window: Entity::PLACEHOLDER,
-            });
+            scroll(world, 2.0);
         }
         app.update();
         assert!(
@@ -3757,38 +3325,12 @@ mod tests {
     fn a_dragged_placeable_faces_the_viewer_level_with_the_view() {
         use bevy::camera::{Projection, RenderTargetInfo, Viewport};
 
-        let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(crate::test_fixtures::empty_scene())
-            .insert_resource(ImagePointIndex::new(&[]))
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         let window_entity = crate::test_fixtures::spawn_primary_window(
@@ -3842,45 +3384,28 @@ mod tests {
                         .with_rotation(initial_rotation),
                 ),
                 InheritedVisibility::VISIBLE,
-                Placeable {
-                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(3.0, 0.3)),
-                    bounds: Rect::new(-5.0, -0.15, 5.0, 6.0),
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(
+                    Rect::from_center_size(Vec2::ZERO, Vec2::new(3.0, 0.3)),
+                    Rect::new(-5.0, -0.15, 5.0, 6.0),
+                ),
             ))
             .id();
 
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
         let anchor_dir = Vec3::new(0.0, -0.2, -1.0).normalize();
         {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.placeables.insert(placeable);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: placeable,
                     grab_local: Vec2::ZERO,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir,
-                last_ray: anchor_dir,
-                last_view: Transform::from_rotation(initial_rotation),
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir,
+                None,
+            );
         }
 
         // Drag right, up, left, diagonally, and back to center while the camera
@@ -3965,39 +3490,12 @@ mod tests {
     fn off_center_placeable_grab_stays_glued_and_look_drag_does_not_snap() {
         use bevy::camera::CameraProjection;
 
-        let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(crate::test_fixtures::empty_scene())
-            .insert_resource(ImagePointIndex::new(&[]))
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         let window_entity = crate::test_fixtures::spawn_primary_window(
@@ -4045,23 +3543,13 @@ mod tests {
                 Transform::from_translation(initial_translation),
                 GlobalTransform::from(Transform::from_translation(initial_translation)),
                 InheritedVisibility::VISIBLE,
-                Placeable {
-                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(bar_half_width * 2.0, 0.3)),
-                    bounds: Rect::new(-5.0, -0.15, 5.0, 6.0),
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(
+                    Rect::from_center_size(Vec2::ZERO, Vec2::new(bar_half_width * 2.0, 0.3)),
+                    Rect::new(-5.0, -0.15, 5.0, 6.0),
+                ),
             ))
             .id();
 
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
         let start_screen = camera_component
             .world_to_viewport(&camera_pose, grabbed_world_start)
             .expect("start point in view");
@@ -4073,24 +3561,17 @@ mod tests {
         {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.placeables.insert(placeable);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: placeable,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir,
-                last_ray: anchor_dir,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir,
+                None,
+            );
         }
 
         // Sweep across the screen (~20+ degrees horizontally and diagonally).
@@ -4131,9 +3612,7 @@ mod tests {
 
         // Engage right-drag camera look (which warps cursor to screen center)
         // while still holding left-click drag: must NOT snap placeable to center!
-        app.world_mut()
-            .resource_mut::<crate::RightDragCursorState>()
-            .set_look_dragging_for_test(true);
+        start_looking(&mut app);
         app.world_mut()
             .get_mut::<Window>(window_entity)
             .unwrap()
@@ -4191,9 +3670,7 @@ mod tests {
             restored_cursor.distance(target_cursor) < 1.0,
             "the grabbed bar point projects back to the pre-look cursor anchor ({restored_cursor:?} vs {target_cursor:?})"
         );
-        app.world_mut()
-            .resource_mut::<crate::RightDragCursorState>()
-            .set_look_dragging_for_test(false);
+        stop_looking(&mut app);
         app.world_mut()
             .get_mut::<Window>(window_entity)
             .unwrap()
@@ -4231,9 +3708,7 @@ mod tests {
             .get_mut::<Transform>(placeable)
             .unwrap()
             .rotation = sideways_rot;
-        app.world_mut()
-            .resource_mut::<crate::RightDragCursorState>()
-            .set_look_dragging_for_test(true);
+        start_looking(&mut app);
         let pitched_cam = fly_camera_rotation(0.4, 0.35);
         *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
             Transform::from_rotation(pitched_cam);
@@ -4269,42 +3744,14 @@ mod tests {
         let billboard_image_id = point.image_id;
         let points = vec![point.clone()];
 
-        let mut app = crate::test_fixtures::bare_app();
         let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points.clone_from(&points);
-        let index = ImagePointIndex::new(&points);
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(scene)
-            .insert_resource(index)
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         let window_entity = crate::test_fixtures::spawn_primary_window(
@@ -4351,11 +3798,10 @@ mod tests {
                 grabbed_transform,
                 GlobalTransform::from(grabbed_transform),
                 InheritedVisibility::VISIBLE,
-                Placeable {
-                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
-                    bounds: Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(
+                    Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
+                    Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
+                ),
             ))
             .id();
         let other_placeable = app
@@ -4364,25 +3810,15 @@ mod tests {
                 Transform::from_translation(p_other_start),
                 GlobalTransform::from(Transform::from_translation(p_other_start)),
                 InheritedVisibility::VISIBLE,
-                Placeable {
-                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
-                    bounds: Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(
+                    Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
+                    Rect::from_center_size(Vec2::ZERO, Vec2::ONE),
+                ),
             ))
             .id();
         let (billboard_entity, _) =
             crate::image_loading::make_test_resident(app.world_mut(), point);
 
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
         let start_screen = camera_component
             .world_to_viewport(&camera_pose, grabbed_world_start)
             .expect("grabbed point visible");
@@ -4396,24 +3832,17 @@ mod tests {
             selection.placeables.insert(grabbed_entity);
             selection.placeables.insert(other_placeable);
             selection.selected.insert(billboard_image_id);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: grabbed_entity,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir,
-                last_ray: anchor_dir,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: None,
-                was_look_dragging: false,
-            }));
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir,
+                None,
+            );
         }
 
         // Sweep ~30 degrees across the view.
@@ -4479,54 +3908,26 @@ mod tests {
         use bevy::window::{CursorGrabMode, CursorOptions};
 
         for defer_restore in [false, true] {
-            let mut app = crate::test_fixtures::bare_app();
-            app.add_plugins((MinimalPlugins, InputPlugin))
+            let mut app = crate::test_fixtures::scene_app();
+            app.add_plugins((InputPlugin, ScenePointerPlugin))
                 .insert_resource(frames_of_16_ms())
-                .add_message::<MouseMotion>()
-                .add_message::<MouseWheel>()
-                .add_message::<PlaceableMoved>()
-                .add_message::<spatial_viewer_ui::WorldRightClick>()
-                .init_resource::<spatial_viewer_ui::ControlBindings>()
-                .init_resource::<spatial_viewer_ui::ControlInputState>()
-                .init_resource::<spatial_viewer_ui::TypingFocus>()
-                .init_resource::<Assets<Image>>()
-                .init_resource::<PauseMenuState>()
-                .init_resource::<UiInputCapture>()
-                .init_resource::<crate::RightDragCursorState>()
-                .init_resource::<crate::live_windows::ViewPointer>()
                 .insert_resource(spatial_viewer_ui::NavigationSettings::new(20.0, 20.0))
                 .init_resource::<spatial_viewer_ui::AxisGizmoState>()
-                .init_resource::<RenderResolutionSettings>()
                 .insert_resource(BillboardFacingSettings {
                     axis: BillboardFacingAxis::All,
                 })
-                .insert_resource(BillboardControls::new(1, 0))
-                .init_resource::<TranslateGizmo>()
-                .init_resource::<FolderHandles>()
-                .init_resource::<SelectionBox>()
-                .init_resource::<SelectionState>()
-                .insert_resource(crate::test_fixtures::empty_scene())
-                .insert_resource(ImagePointIndex::new(&[]))
-                .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-                .init_resource::<PointCloud>()
-                .insert_resource(NavigationTargets::from_positions([]))
-                .init_resource::<CatalogLoadTask>()
-                .init_resource::<FolderViewState>()
-                .init_resource::<ImageMorph>()
-                .init_resource::<BillboardTierStore>()
                 .add_systems(
                     PreUpdate,
                     (
-                        spatial_viewer_ui::update_ui_input_capture,
+                        spatial_viewer_ui::update_ui_input_capture
+                            .in_set(spatial_viewer_ui::UiInputCaptureSystems),
                         spatial_viewer_ui::update_control_input_state
                             .after(bevy::input::InputSystems),
-                    )
-                        .chain(),
+                    ),
                 )
                 .add_systems(
                     Update,
                     (
-                        crate::manage_right_drag_cursor,
                         crate::show_look_crosshair,
                         crate::fly_camera_controls,
                         handle_selection_and_drag,
@@ -4579,14 +3980,10 @@ mod tests {
                     Transform::from_translation(initial_translation),
                     GlobalTransform::from(Transform::from_translation(initial_translation)),
                     InheritedVisibility::VISIBLE,
-                    Placeable {
-                        grab: Rect::from_center_size(
-                            Vec2::ZERO,
-                            Vec2::new(bar_half_width * 2.0, 0.3),
-                        ),
-                        bounds: Rect::new(-5.0, -0.15, 5.0, 6.0),
-                        facing: HeldFacing::Viewer,
-                    },
+                    graspable(
+                        Rect::from_center_size(Vec2::ZERO, Vec2::new(bar_half_width * 2.0, 0.3)),
+                        Rect::new(-5.0, -0.15, 5.0, 6.0),
+                    ),
                 ))
                 .id();
 
@@ -4790,42 +4187,14 @@ mod tests {
         let billboard_image_id = point.image_id;
         let points = vec![point.clone()];
 
-        let mut app = crate::test_fixtures::bare_app();
         let mut scene = crate::test_fixtures::empty_scene();
         scene.image_points.clone_from(&points);
-        let index = ImagePointIndex::new(&points);
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(scene)
-            .insert_resource(index)
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         let projection = PerspectiveProjection {
@@ -4858,7 +4227,7 @@ mod tests {
         let start_screen = camera_component
             .world_to_viewport(&camera_pose, grabbed_world_start)
             .expect("grabbed point in view");
-        let window_entity = crate::test_fixtures::spawn_primary_window(
+        crate::test_fixtures::spawn_primary_window(
             app.world_mut(),
             UVec2::new(1280, 720),
             Some(start_screen),
@@ -4870,47 +4239,30 @@ mod tests {
                 Transform::from_translation(p_placeable_start),
                 GlobalTransform::from(Transform::from_translation(p_placeable_start)),
                 InheritedVisibility::VISIBLE,
-                Placeable {
-                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 0.3)),
-                    bounds: Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 2.0)),
-                    facing: HeldFacing::Viewer,
-                },
+                graspable(
+                    Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 0.3)),
+                    Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 2.0)),
+                ),
             ))
             .id();
         let (billboard, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
 
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("a mouse button selects");
         let anchor_dir = grabbed_world_start.normalize();
         {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.placeables.insert(placeable);
             selection.selected.insert(billboard_image_id);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: placeable,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir,
-                last_ray: anchor_dir,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: Some(start_screen),
-                was_look_dragging: false,
-            }));
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir,
+                Some(start_screen),
+            );
         }
 
         let spacing_before = p_placeable_start.distance(p_billboard_start);
@@ -4918,12 +4270,7 @@ mod tests {
         // One inward wheel step must stop at `min_distance` for the nearest
         // member without pulling the billboard inside 4.68, while keeping
         // rigid spacing and keeping the grabbed point on the cursor ray.
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: -1.0,
-            window: window_entity,
-        });
+        scroll(app.world_mut(), -1.0);
         app.update();
 
         let p_after_in = *app.world().get::<Transform>(placeable).unwrap();
@@ -4944,12 +4291,7 @@ mod tests {
         );
 
         // One outward wheel step pushes the mixed selection smoothly away.
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: 1.0,
-            window: window_entity,
-        });
+        scroll(app.world_mut(), 1.0);
         app.update();
 
         let p_after_out = *app.world().get::<Transform>(placeable).unwrap();
@@ -4970,28 +4312,17 @@ mod tests {
         use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
         use bevy::window::{CursorGrabMode, CursorOptions};
 
-        let mut app = crate::test_fixtures::bare_app();
-        app.add_plugins((MinimalPlugins, InputPlugin))
+        let mut app = crate::test_fixtures::scene_app();
+        app.add_plugins((InputPlugin, ScenePointerPlugin))
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<spatial_viewer_ui::WorldRightClick>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<SelectionState>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<crate::live_windows::ViewPointer>()
             .add_systems(
                 PreUpdate,
                 (
-                    spatial_viewer_ui::update_ui_input_capture,
+                    spatial_viewer_ui::update_ui_input_capture
+                        .in_set(spatial_viewer_ui::UiInputCaptureSystems),
                     spatial_viewer_ui::update_control_input_state.after(bevy::input::InputSystems),
-                )
-                    .chain(),
-            )
-            .add_systems(Update, crate::manage_right_drag_cursor);
+                ),
+            );
         app.world_mut()
             .resource_mut::<crate::RightDragCursorState>()
             .set_defer_cursor_restore_for_test(true);
@@ -5002,15 +4333,7 @@ mod tests {
             Some(Vec2::new(300.0, 200.0)),
         );
 
-        let look = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Look)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("look mouse binding");
+        let look = mouse_button(&app, Action::Look);
 
         // Start and establish an ordinary look-drag with NO selection held.
         app.world_mut().write_message(MouseButtonInput {
@@ -5104,43 +4427,15 @@ mod tests {
             let billboard_image_id = point.image_id;
             let points = vec![point.clone()];
 
-            let mut app = crate::test_fixtures::bare_app();
             let mut scene = crate::test_fixtures::empty_scene();
             scene.billboard_world_size = min_distance;
             scene.image_points.clone_from(&points);
-            let index = ImagePointIndex::new(&points);
-            app.add_plugins(MinimalPlugins)
+            let mut app = crate::test_fixtures::scene_app_with(scene);
+            app.add_plugins(ScenePointerPlugin)
                 .insert_resource(frames_of_16_ms())
-                .add_message::<MouseMotion>()
-                .add_message::<MouseWheel>()
-                .add_message::<PlaceableMoved>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ButtonInput<MouseButton>>()
-                .init_resource::<spatial_viewer_ui::ControlBindings>()
-                .init_resource::<spatial_viewer_ui::ControlInputState>()
-                .init_resource::<spatial_viewer_ui::TypingFocus>()
-                .init_resource::<Assets<Image>>()
-                .init_resource::<PauseMenuState>()
-                .init_resource::<UiInputCapture>()
-                .init_resource::<crate::RightDragCursorState>()
-                .init_resource::<RenderResolutionSettings>()
                 .insert_resource(BillboardFacingSettings {
                     axis: BillboardFacingAxis::All,
                 })
-                .insert_resource(BillboardControls::new(1, 0))
-                .init_resource::<TranslateGizmo>()
-                .init_resource::<FolderHandles>()
-                .init_resource::<SelectionBox>()
-                .init_resource::<SelectionState>()
-                .insert_resource(scene)
-                .insert_resource(index)
-                .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-                .init_resource::<PointCloud>()
-                .insert_resource(NavigationTargets::from_positions([]))
-                .init_resource::<CatalogLoadTask>()
-                .init_resource::<FolderViewState>()
-                .init_resource::<ImageMorph>()
-                .init_resource::<BillboardTierStore>()
                 .add_systems(Update, handle_selection_and_drag);
 
             let projection = PerspectiveProjection {
@@ -5186,11 +4481,10 @@ mod tests {
                     placeable_transform,
                     GlobalTransform::from(placeable_transform),
                     InheritedVisibility::VISIBLE,
-                    Placeable {
-                        grab: Rect::from_center_size(Vec2::new(0.0, -0.5), Vec2::new(2.0, 0.3)),
+                    graspable(
+                        Rect::from_center_size(Vec2::new(0.0, -0.5), Vec2::new(2.0, 0.3)),
                         bounds,
-                        facing: HeldFacing::Viewer,
-                    },
+                    ),
                 ))
                 .id();
             let billboard = if clamped_by_billboard {
@@ -5199,15 +4493,6 @@ mod tests {
                 None
             };
 
-            let select = app
-                .world()
-                .resource::<spatial_viewer_ui::ControlBindings>()
-                .chords(Action::Select)
-                .find_map(|chord| match chord.input {
-                    spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                    _ => None,
-                })
-                .expect("a mouse button selects");
             let anchor_dir = grabbed_world_start.normalize();
             {
                 let mut selection = app.world_mut().resource_mut::<SelectionState>();
@@ -5215,24 +4500,17 @@ mod tests {
                 if clamped_by_billboard {
                     selection.selected.insert(billboard_image_id);
                 }
-                selection.press = Some(PressState::new(PressKind::Item {
-                    grabbed: Grabbed::Placeable {
+                hold_item(
+                    &mut app,
+                    Grabbed::Placeable {
                         entity: placeable,
                         grab_local,
                         release: ClickRelease::Keep,
                     },
-                    pressed_at_seconds: 0.0,
-                    accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                    dragging: true,
-                    anchor_ray: anchor_dir,
-                    last_ray: anchor_dir,
-                    last_view: Transform::IDENTITY,
-                    last_pointer_logical: Some(start_screen),
-                    was_look_dragging: false,
-                }));
-                let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-                buttons.press(select);
-                buttons.clear();
+                    true,
+                    anchor_dir,
+                    Some(start_screen),
+                );
             }
 
             let spacing_before = p_placeable_start.distance(p_billboard_start);
@@ -5245,12 +4523,7 @@ mod tests {
                 .get_mut::<Window>(window_entity)
                 .unwrap()
                 .set_cursor_position(Some(target_screen));
-            app.world_mut().write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: -1.0,
-                window: window_entity,
-            });
+            scroll(app.world_mut(), -1.0);
             settle_hold(&mut app);
 
             let p_after = *app.world().get::<Transform>(placeable).unwrap();
@@ -5356,43 +4629,15 @@ mod tests {
         let bb_id = pt.image_id;
         let pts = vec![pt.clone()];
 
-        let mut app = crate::test_fixtures::bare_app();
         let mut scene = crate::test_fixtures::empty_scene();
         scene.billboard_world_size = min_distance;
         scene.image_points.clone_from(&pts);
-        let index = ImagePointIndex::new(&pts);
-        app.add_plugins(MinimalPlugins)
+        let mut app = crate::test_fixtures::scene_app_with(scene);
+        app.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(scene)
-            .insert_resource(index)
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         let projection = PerspectiveProjection {
@@ -5448,38 +4693,22 @@ mod tests {
             .id();
         let (bb_entity, _) = crate::image_loading::make_test_resident(app.world_mut(), pt);
 
-        let select = app
-            .world()
-            .resource::<spatial_viewer_ui::ControlBindings>()
-            .chords(Action::Select)
-            .find_map(|chord| match chord.input {
-                spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                _ => None,
-            })
-            .expect("select mouse binding");
         let anchor_dir_0 = grab_world_0.normalize();
         {
             let mut selection = app.world_mut().resource_mut::<SelectionState>();
             selection.placeables.insert(gallery_entity);
             selection.selected.insert(bb_id);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app,
+                Grabbed::Placeable {
                     entity: gallery_entity,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir_0,
-                last_ray: anchor_dir_0,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: Some(start_screen),
-                was_look_dragging: false,
-            }));
-            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir_0,
+                Some(start_screen),
+            );
         }
 
         let spacing_0 = gallery_start_pos.distance(billboard_start_pos);
@@ -5487,12 +4716,7 @@ mod tests {
             .get_mut::<Window>(window_entity)
             .unwrap()
             .set_cursor_position(Some(target_screen));
-        app.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: -1.0,
-            window: window_entity,
-        });
+        scroll(app.world_mut(), -1.0);
         settle_hold(&mut app);
 
         let g_after = *app.world().get::<Transform>(gallery_entity).unwrap();
@@ -5538,43 +4762,15 @@ mod tests {
         pts2[1].position = bb_b_pos;
         let (bb_a_id, bb_b_id) = (pts2[0].image_id, pts2[1].image_id);
 
-        let mut app2 = crate::test_fixtures::bare_app();
         let mut scene2 = crate::test_fixtures::empty_scene();
         scene2.billboard_world_size = min_distance;
         scene2.image_points.clone_from(&pts2);
-        let index2 = ImagePointIndex::new(&pts2);
-        app2.add_plugins(MinimalPlugins)
+        let mut app2 = crate::test_fixtures::scene_app_with(scene2);
+        app2.add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(scene2)
-            .insert_resource(index2)
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
 
         app2.world_mut().spawn((
@@ -5611,24 +4807,17 @@ mod tests {
             selection.placeables.insert(gallery2);
             selection.selected.insert(bb_a_id);
             selection.selected.insert(bb_b_id);
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app2,
+                Grabbed::Placeable {
                     entity: gallery2,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir_0,
-                last_ray: anchor_dir_0,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: Some(start_screen),
-                was_look_dragging: false,
-            }));
-            let mut buttons = app2.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir_0,
+                Some(start_screen),
+            );
         }
 
         let spacing_ab_0 = bb_a_pos.distance(bb_b_pos);
@@ -5636,12 +4825,7 @@ mod tests {
             .get_mut::<Window>(window2_entity)
             .unwrap()
             .set_cursor_position(Some(target_screen));
-        app2.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: -1.0,
-            window: window2_entity,
-        });
+        scroll(app2.world_mut(), -1.0);
         app2.update();
 
         let g2 = *app2.world().get::<Transform>(gallery2).unwrap();
@@ -5681,44 +4865,16 @@ mod tests {
             pt.position = swing_inv
                 * (dir_after * offset_along + Vec3::new(0.0, 0.2 * (idx as f32 - 5.5), 0.0));
         }
-        let mut app12 = crate::test_fixtures::bare_app();
         let mut scene12 = crate::test_fixtures::empty_scene();
         scene12.billboard_world_size = min_distance;
         scene12.image_points.clone_from(&pts12);
-        let index12 = ImagePointIndex::new(&pts12);
+        let mut app12 = crate::test_fixtures::scene_app_with(scene12);
         app12
-            .add_plugins(MinimalPlugins)
+            .add_plugins(ScenePointerPlugin)
             .insert_resource(frames_of_16_ms())
-            .add_message::<MouseMotion>()
-            .add_message::<MouseWheel>()
-            .add_message::<PlaceableMoved>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<spatial_viewer_ui::ControlBindings>()
-            .init_resource::<spatial_viewer_ui::ControlInputState>()
-            .init_resource::<spatial_viewer_ui::TypingFocus>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<PauseMenuState>()
-            .init_resource::<UiInputCapture>()
-            .init_resource::<crate::RightDragCursorState>()
-            .init_resource::<RenderResolutionSettings>()
             .insert_resource(BillboardFacingSettings {
                 axis: BillboardFacingAxis::All,
             })
-            .insert_resource(BillboardControls::new(1, 0))
-            .init_resource::<TranslateGizmo>()
-            .init_resource::<FolderHandles>()
-            .init_resource::<SelectionBox>()
-            .init_resource::<SelectionState>()
-            .insert_resource(scene12)
-            .insert_resource(index12)
-            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
-            .init_resource::<PointCloud>()
-            .insert_resource(NavigationTargets::from_positions([]))
-            .init_resource::<CatalogLoadTask>()
-            .init_resource::<FolderViewState>()
-            .init_resource::<ImageMorph>()
-            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app12.world_mut().spawn((
             crate::test_fixtures::fly_camera(),
@@ -5756,36 +4912,24 @@ mod tests {
             for &(_, id, _) in &bb12_entities {
                 selection.selected.insert(id);
             }
-            selection.press = Some(PressState::new(PressKind::Item {
-                grabbed: Grabbed::Placeable {
+            hold_item(
+                &mut app12,
+                Grabbed::Placeable {
                     entity: gallery12,
                     grab_local,
                     release: ClickRelease::Keep,
                 },
-                pressed_at_seconds: 0.0,
-                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
-                dragging: true,
-                anchor_ray: anchor_dir_0,
-                last_ray: anchor_dir_0,
-                last_view: Transform::IDENTITY,
-                last_pointer_logical: Some(start_screen),
-                was_look_dragging: false,
-            }));
-            let mut buttons = app12.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            buttons.press(select);
-            buttons.clear();
+                true,
+                anchor_dir_0,
+                Some(start_screen),
+            );
         }
         app12
             .world_mut()
             .get_mut::<Window>(window12_entity)
             .unwrap()
             .set_cursor_position(Some(target_screen));
-        app12.world_mut().write_message(MouseWheel {
-            unit: bevy::input::mouse::MouseScrollUnit::Line,
-            x: 0.0,
-            y: 1.0,
-            window: window12_entity,
-        });
+        scroll(app12.world_mut(), 1.0);
         app12.update();
         for (ent, _, floor) in bb12_entities {
             let tf = *app12.world().get::<Transform>(ent).unwrap();
@@ -5855,21 +4999,26 @@ mod tests {
         /// drag, with the pointer still over the spot.
         fn grab(
             view: Transform,
-            item: Placeable,
+            item: (Placeable, PointerSurface),
             pose: Transform,
             spot: Vec2,
             axis: BillboardFacingAxis,
         ) -> Self {
             let mut app = crate::test_fixtures::scene_app();
-            app.insert_resource(frames_of_16_ms())
+            app.add_plugins(ScenePointerPlugin)
+                .insert_resource(frames_of_16_ms())
                 .insert_resource(BillboardFacingSettings { axis })
                 .add_systems(
                     Update,
                     (handle_selection_and_drag, turn_billboards_to_view).chain(),
-                )
-                .edit_schedule(Update, |schedule| {
-                    schedule.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
-                });
+                );
+            let single = bevy::ecs::schedule::ExecutorKind::SingleThreaded;
+            app.edit_schedule(PreUpdate, |schedule| {
+                schedule.set_executor_kind(single);
+            })
+            .edit_schedule(Update, |schedule| {
+                schedule.set_executor_kind(single);
+            });
             // Real time starts counting from the second update.
             app.update();
 
@@ -5902,16 +5051,7 @@ mod tests {
                 .on_screen(pose.transform_point(spot.extend(0.0)))
                 .expect("the spot is in view");
             hold.point_at(start);
-            let select = hold
-                .app
-                .world()
-                .resource::<spatial_viewer_ui::ControlBindings>()
-                .chords(Action::Select)
-                .find_map(|chord| match chord.input {
-                    spatial_viewer_ui::Input::Mouse(button) => Some(button),
-                    _ => None,
-                })
-                .expect("a mouse button selects");
+            let select = mouse_button(&hold.app, Action::Select);
             let world = hold.app.world_mut();
             world
                 .resource_mut::<ButtonInput<MouseButton>>()
@@ -5924,7 +5064,7 @@ mod tests {
                 "the press takes the item"
             );
             world.write_message(MouseMotion {
-                delta: Vec2::splat(SELECTION_DRAG_MOTION_THRESHOLD),
+                delta: Vec2::splat(DRAG_MOTION_THRESHOLD),
             });
             hold
         }
@@ -5948,20 +5088,15 @@ mod tests {
         }
 
         fn look_dragging(&mut self, dragging: bool) {
-            self.app
-                .world_mut()
-                .resource_mut::<crate::RightDragCursorState>()
-                .set_look_dragging_for_test(dragging);
+            if dragging {
+                start_looking(&mut self.app);
+            } else {
+                stop_looking(&mut self.app);
+            }
         }
 
         fn scroll(&mut self, notches: f32) {
-            let window = self.window;
-            self.app.world_mut().write_message(MouseWheel {
-                unit: bevy::input::mouse::MouseScrollUnit::Line,
-                x: 0.0,
-                y: notches,
-                window,
-            });
+            scroll(self.app.world_mut(), notches);
         }
 
         fn on_screen(&self, point: Vec3) -> Option<Vec2> {
@@ -5996,6 +5131,11 @@ mod tests {
 
         fn update(&mut self) -> Transform {
             self.app.update();
+            let mut buttons = self
+                .app
+                .world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>();
+            buttons.clear();
             self.seen()
         }
 
@@ -6025,12 +5165,11 @@ mod tests {
     }
 
     /// A framed surface's shape: a bar at its origin and its content above.
-    fn framed(half_width: f32, height: f32) -> Placeable {
-        Placeable {
-            grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(half_width, 0.3)),
-            bounds: Rect::new(-half_width, -0.15, half_width, height),
-            facing: HeldFacing::Viewer,
-        }
+    fn framed(half_width: f32, height: f32) -> (Placeable, PointerSurface) {
+        graspable(
+            Rect::from_center_size(Vec2::ZERO, Vec2::new(half_width, 0.3)),
+            Rect::new(-half_width, -0.15, half_width, height),
+        )
     }
 
     /// A view from anywhere, to anywhere: rolled, upside down, and one time
@@ -6081,9 +5220,9 @@ mod tests {
         let mut sweep = Sweep(0x9E37_79B9_7F4A_7C15);
         for case in 0..30 {
             let view = any_view(&mut sweep, case);
-            let item = framed(sweep.between(1.0, 6.0), sweep.between(0.8, 6.0));
+            let (item, surface) = framed(sweep.between(1.0, 6.0), sweep.between(0.8, 6.0));
             let scale = sweep.between(0.4, 2.0);
-            let spot = item.grab.half_size()
+            let spot = surface.rect_of(Region::Handle).unwrap().half_size()
                 * Vec2::new(sweep.between(-0.95, 0.95), sweep.between(-0.9, 0.9));
             let to_middle = (item.bounds.center() - spot) * scale;
             // Somewhere in the middle of the view, from close up to far off.
@@ -6103,7 +5242,13 @@ mod tests {
                 rotation,
                 scale: Vec3::splat(scale),
             };
-            let mut hold = Hold::grab(view, item, view * seen, spot, BillboardFacingAxis::All);
+            let mut hold = Hold::grab(
+                view,
+                (item, surface),
+                view * seen,
+                spot,
+                BillboardFacingAxis::All,
+            );
             let context = format!("case {case}");
 
             let facing = |hold: &Hold, when: &str| {
@@ -6222,7 +5367,7 @@ mod tests {
             Transform::from_translation(handle).with_rotation(fly_camera_rotation(0.7, 0.9));
         let mut hold = Hold::grab(
             view,
-            geometry.placeable(),
+            (geometry.placeable(), geometry.pointer_surface()),
             upright,
             Vec2::ZERO,
             BillboardFacingAxis::All,
@@ -6251,15 +5396,12 @@ mod tests {
             let view =
                 Transform::from_xyz(2.0, 1.0, 5.0).with_rotation(fly_camera_rotation(0.4, 0.2));
             let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::new(4.0, 3.0));
-            let card = Placeable {
-                grab: bounds,
-                bounds,
-                facing: HeldFacing::Billboard,
-            };
+            let (mut card, surface) = graspable(bounds, bounds);
+            card.facing = HeldFacing::Billboard;
             let mut pose = Transform::from_translation(view.transform_point(Vec3::NEG_Z * 9.0));
             let facing = BillboardFacingSettings { axis };
             crate::folders::face_camera(&mut pose, &view, &facing);
-            let mut hold = Hold::grab(view, card, pose, Vec2::new(1.8, -1.3), axis);
+            let mut hold = Hold::grab(view, (card, surface), pose, Vec2::new(1.8, -1.3), axis);
             for step in 0..60 {
                 let across = 0.5 + 0.4 * (step as f32 * 0.21).sin();
                 let down = 0.5 + 0.35 * (step as f32 * 0.13).cos();

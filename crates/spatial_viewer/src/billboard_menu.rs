@@ -23,34 +23,28 @@ use std::{
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use spatial_api::{ActionTargetScope, ProjectionPoint};
 use spatial_viewer_ui::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuSection,
-    FolderControls, PauseMenuState, RenderResolutionSettings, UiInputCapture,
+    FolderControls, PauseMenuState, UiInputCapture,
 };
 
 use crate::arrangement_history::ArrangementHistory;
-use crate::base_atlas::BasePickContext;
+use crate::base_atlas::BaseBillboardAtlas;
 use crate::broken_files::FileProblem;
-use crate::discover_world::DiscoverCardSurface;
-use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::item_actions::{drive_item_actions, ItemActionCommand, ItemActionParams, ItemActions};
-use crate::manual_spacing::cursor_world_ray;
 use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
+use crate::scene_pointer::{PointerOwner, PointerTarget, ScenePointer};
 use crate::scenery::Simulation;
 use crate::ui_gallery::UiGalleryRun;
-use crate::video_controls::{
-    format_seconds_mmss, ray_rect_hit, VideoControlsOwner, VideoControlsState,
-};
+use crate::video_controls::{format_seconds_mmss, VideoControlsOwner, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
-use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
-use crate::{ExplorerScene, FlyCamera};
+use crate::ExplorerScene;
 use spatial_viewer_ui::scenery::{ScenerySettings, SceneryTool};
 
 const VIDEO_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -59,8 +53,6 @@ const SUBTITLE_DELAY_STEP_MS: i32 = 100;
 /// Delays past this are a wrong file, not a sync fix.
 const MAX_DELAY_MS: i32 = 10_000;
 const SCREENSHOT_DIRECTORY_NAME: &str = "Mixed Media Spatial Renderer";
-
-pub(crate) use spatial_viewer_ui::WorldRightClick;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
@@ -254,136 +246,73 @@ fn find_point<'a>(
         .find(|point| point.image_id == image_id && point.point_key.as_deref() == key)
 }
 
-fn right_click_blocked_by_surface(ui_capture: &UiInputCapture) -> bool {
-    ui_capture.blocks_world_clicks()
-        || ui_capture.pointer_over_live_window_bar
-        || ui_capture.pointer_over_discover_bar
-}
-
-/// Opens the menu of what is under a right-click: a folder, as a left press
-/// there would find it (its cube while closed, its name, badge or close
-/// icons at any time); else a video's control strip, failing that the
-/// nearest picture under the pointer, and failing that the empty space
-/// there.
+/// Opens the menu of what was right-clicked: a folder (its cube while closed,
+/// its name, badge or close icons at any time), a picture, a video by its
+/// control strip, or the empty space there.
 #[allow(clippy::too_many_arguments)]
 fn open_billboard_menu(
-    mut right_clicks: MessageReader<WorldRightClick>,
-    ui_capture: Res<UiInputCapture>,
-    render_resolution: Res<RenderResolutionSettings>,
+    pointer: Res<ScenePointer>,
     scene: Res<ExplorerScene>,
-    window_query: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    strip_parts: VideoStripHitQuery,
+    strip_parts: Query<&VideoControlsOwner>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    discover_cards: Query<(&GlobalTransform, &InheritedVisibility), With<DiscoverCardSurface>>,
-    handles: Res<FolderHandles>,
     history: Res<ArrangementHistory>,
     folder_controls: Res<FolderControls>,
     mut media: BillboardMenuMedia,
     mut target: ResMut<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
-    base_pick: BasePickContext,
+    base_atlas: Option<Res<BaseBillboardAtlas>>,
 ) {
-    if right_clicks.read().count() == 0 {
-        return;
-    }
-    // A window or interactive plugin surface in the world takes its own right clicks.
-    if right_click_blocked_by_surface(&ui_capture) {
-        return;
-    }
-    let Ok(window) = window_query.single() else {
-        return;
-    };
-    let (Some(cursor), Ok((camera, camera_global))) =
-        (window.cursor_position(), camera_query.single())
+    let (Some(owner), Some(cursor), Some((ray_origin, ray_direction))) =
+        (pointer.right_clicked(), pointer.cursor(), pointer.ray())
     else {
         return;
     };
-    let Some((ray_origin, ray_direction)) =
-        cursor_world_ray(window, camera, camera_global, &render_resolution)
-    else {
-        return;
+    let on = match owner {
+        PointerOwner::Nobody | PointerOwner::Interface => return,
+        PointerOwner::Space => None,
+        PointerOwner::Target(hit) => Some(&hit.target),
     };
-    let billboard_hit = base_pick.nearest_shown_picture(
-        ray_origin,
-        ray_direction,
-        camera_global,
-        scene.billboard_world_size,
-        &billboards,
-        &media.morph,
-    );
-    let card_distance = discover_cards
-        .iter()
-        .filter(|(_, visibility)| visibility.get())
-        .filter_map(|(transform, _)| {
-            ray_rect_hit(ray_origin, ray_direction, transform, Vec2::splat(0.5))
-                .map(|(distance, _)| distance)
-        })
-        .min_by(f32::total_cmp)
-        .filter(|distance| billboard_hit.is_none_or(|picture| *distance < picture.distance));
-    let occluder_distance = match (billboard_hit.map(|hit| hit.distance), card_distance) {
-        (Some(b), Some(c)) => Some(b.min(c)),
-        (Some(b), None) => Some(b),
-        (None, Some(c)) => Some(c),
-        (None, None) => None,
-    };
-    let strip = nearest_strip_hit(ray_origin, ray_direction, &strip_parts, occluder_distance)
-        .map(|hit| hit.owner);
-    let image_id = match strip {
-        Some(VideoControlsOwner::Morph) => {
-            if let Some(video) = media.morph.video() {
-                target.0 = Some(MenuTarget::Morph(video.clip.settings_key.clone()));
-                menu.open(cursor, morph_menu_model(video, &media.settings));
-            }
+    let image_id = match on {
+        None => None,
+        Some(PointerTarget::Picture(image_id)) => Some(*image_id),
+        Some(PointerTarget::Folder(key)) => {
+            let Some(folder) = scene.folders.get(key) else {
+                return;
+            };
+            target.0 = Some(MenuTarget::Folder(folder.key.clone()));
+            media.actions.remember_anchor(cursor);
+            let mut model = folder_menu_model(
+                folder,
+                folder_controls.display.tags,
+                media.scenery.as_deref(),
+                media.simulation.as_deref(),
+            );
+            model.sections.extend(media.actions.sections_for(
+                ActionTargetScope::Folder,
+                None,
+                &scene.projection.cap_table,
+            ));
+            menu.open(cursor, model);
             return;
         }
-        Some(VideoControlsOwner::Billboard(id)) => Some(id),
-        None => billboard_hit.map(|hit| hit.image_id),
+        Some(PointerTarget::Surface(entity)) => match strip_parts.get(*entity) {
+            Ok(VideoControlsOwner::Billboard(image_id)) => Some(*image_id),
+            Ok(VideoControlsOwner::Morph) => {
+                if let Some(video) = media.morph.video() {
+                    target.0 = Some(MenuTarget::Morph(video.clip.settings_key.clone()));
+                    menu.open(cursor, morph_menu_model(video, &media.settings));
+                }
+                return;
+            }
+            // A window, the gallery or a card: its owner's, or nobody's.
+            Err(_) => return,
+        },
+        Some(
+            PointerTarget::PluginPrimitive { .. }
+            | PointerTarget::AxisGizmo
+            | PointerTarget::TranslateGizmo(_),
+        ) => return,
     };
-    let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
-        billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
-            && card_distance.is_none_or(|distance| handle.distance < distance)
-    });
-    let pressed_folder = match &handle {
-        Some(handle) => Some(&handle.key),
-        None if media.morph.is_displacing() => None,
-        None => scene.folders.pressed_folder_at(
-            ray_origin,
-            ray_direction,
-            billboard_hit.map(|hit| (hit.image_id, hit.distance)),
-            card_distance,
-            |folder| {
-                media
-                    .simulation
-                    .as_deref()
-                    .and_then(|sim| sim.folder_position(&scene, &folder.key))
-                    .unwrap_or(folder.center)
-            },
-        ),
-    };
-    if let Some(folder) = pressed_folder.and_then(|key| scene.folders.get(key)) {
-        target.0 = Some(MenuTarget::Folder(folder.key.clone()));
-        media.actions.remember_anchor(cursor);
-        let mut model = folder_menu_model(
-            folder,
-            folder_controls.display.tags,
-            media.scenery.as_deref(),
-            media.simulation.as_deref(),
-        );
-        model.sections.extend(media.actions.sections_for(
-            ActionTargetScope::Folder,
-            None,
-            &scene.projection.cap_table,
-        ));
-        menu.open(cursor, model);
-        return;
-    }
-    if strip.is_none() && card_distance.is_some() {
-        // A foreground popped-out Discover card occludes background catalog
-        // items and empty space on right-click without blocking empty space
-        // beside composite placeable drag handles (such as the Discover bar).
-        return;
-    }
     let item = image_id.and_then(|image_id| {
         let loaded = billboards.iter().map(|(billboard, _, _)| billboard);
         find_item(
@@ -391,7 +320,7 @@ fn open_billboard_menu(
             loaded,
             &scene,
             &media.morph,
-            base_pick.atlas.as_deref(),
+            base_atlas.as_deref(),
         )
     });
     let Some(item) = item else {
@@ -1701,39 +1630,6 @@ mod tests {
     }
 
     #[test]
-    fn right_click_menu_yields_to_plugin_surfaces_and_live_windows() {
-        assert!(!right_click_blocked_by_surface(&UiInputCapture::default()));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            pointer_over_ui: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            menu_open: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            context_menu_open: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            pointer_over_plugin_surface: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            pointer_over_live_window: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            pointer_over_live_window_bar: true,
-            ..default()
-        }));
-        assert!(right_click_blocked_by_surface(&UiInputCapture {
-            pointer_over_discover_bar: true,
-            ..default()
-        }));
-    }
-
-    #[test]
     fn refresh_billboard_menu_stays_open_for_tier0_only_billboard_and_closes_on_revision_change() {
         let mut app = crate::test_fixtures::bare_app();
         let point = crate::test_fixtures::point_with(7, Vec3::new(0.0, 0.0, -5.0), |point| {
@@ -1840,9 +1736,12 @@ mod tests {
     fn foreground_placeable_blocks_right_click_menu_for_billboard_behind_it() {
         use crate::image_loading::BillboardSurfaceAssets;
         use crate::manual_spacing::{HeldFacing, Placeable};
+        use crate::scene_pointer::{PointerSurface, Region, RegionShape, ScenePointerPlugin};
+        use spatial_viewer_ui::WorldRightClick;
 
         let mut app = crate::test_fixtures::scene_app();
-        app.init_resource::<BillboardMenuTarget>()
+        app.add_plugins(ScenePointerPlugin)
+            .init_resource::<BillboardMenuTarget>()
             .init_resource::<ContextMenu<BillboardMenuCommand>>()
             .add_systems(Update, open_billboard_menu);
 
@@ -1885,7 +1784,7 @@ mod tests {
         let card = app
             .world_mut()
             .spawn((
-                DiscoverCardSurface,
+                PointerSurface::quad(Region::Handle),
                 card_pose,
                 GlobalTransform::from(card_pose),
                 InheritedVisibility::VISIBLE,
@@ -1910,10 +1809,10 @@ mod tests {
         let composite_pose = Transform::from_xyz(0.0, 0.0, 4.0);
         app.world_mut().spawn((
             Placeable {
-                grab: narrow_bar,
                 bounds: composite_bounds,
                 facing: HeldFacing::Viewer,
             },
+            PointerSurface::default().with(Region::Handle, RegionShape::Rect(narrow_bar)),
             composite_pose,
             GlobalTransform::from(composite_pose),
             InheritedVisibility::VISIBLE,
@@ -1934,11 +1833,8 @@ mod tests {
             BillboardMenuCommand::Discover,
             BillboardMenuCommand::FindSimilar,
         ] {
-            let mut app = crate::test_fixtures::bare_app();
-            app.add_plugins(MinimalPlugins)
-                .add_message::<FolderCommand>()
-                .add_message::<WorldRightClick>()
-                .init_resource::<ButtonInput<KeyCode>>()
+            let mut app = crate::test_fixtures::scene_app();
+            app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<spatial_viewer_ui::ControlBindings>()
                 .init_resource::<spatial_viewer_ui::ControlInputState>()

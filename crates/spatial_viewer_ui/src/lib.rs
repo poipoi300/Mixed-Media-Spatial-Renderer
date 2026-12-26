@@ -741,13 +741,15 @@ pub struct PauseMenuState {
 pub struct WorldRightClick;
 
 /// Snapshot of where this frame's pointer input belongs, sampled after
-/// `bevy_ui` focus runs and before any gameplay click handler. World-space
-/// click/drag systems consult this instead of re-deriving UI state so a click
-/// consumed by the UI (buttons, panels, open menus) can never also reach the
-/// 3D scene — including on the exact frame a menu closes.
+/// `bevy_ui` focus runs and before any gameplay click handler. The scene
+/// decides who has its pointer from this, so a click consumed by the UI
+/// (buttons, panels, open menus) can never also reach the 3D scene —
+/// including on the exact frame a menu closes.
 #[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UiInputCapture {
-    /// The cursor is over an interactive or panel UI node this frame.
+    /// The cursor is over an interactive or panel UI node this frame, or over
+    /// a control in the scene that acts as one (the Discover panel in the
+    /// world), which adds itself after this snapshot is taken.
     pub pointer_over_ui: bool,
     /// The pause or start menu was open when this frame's input was sampled;
     /// stays true for the whole frame even if a button press closes the menu
@@ -761,42 +763,19 @@ pub struct UiInputCapture {
     /// there), which takes the pointer for its application the way a panel
     /// does. Set after this snapshot is taken, by whoever owns those windows.
     pub pointer_over_live_window: bool,
-    /// The cursor is over a window's bar: presses there are the world's (the
-    /// bar is the window's handle), but its right-click opens the window's
-    /// menu. Set with `pointer_over_live_window`.
-    pub pointer_over_live_window_bar: bool,
-    /// The cursor is over the in-world Discover gallery's drag handle bar:
-    /// left presses belong to the viewer's selection tools, while live windows
-    /// and picture menus behind the bar must yield.
-    pub pointer_over_discover_bar: bool,
     /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
-    /// interactive 3D primitive). Included in [`Self::pointer_taken`] and
-    /// [`Self::wants_pointer`] so world-space tools yield automatically.
+    /// interactive 3D primitive).
     pub pointer_over_plugin_surface: bool,
     /// True while right-drag camera look has crossed its drag threshold and is
     /// actively turning the camera. Updated by the viewer's look-drag system.
     pub look_dragging: bool,
 }
 
-impl UiInputCapture {
-    /// True when a click at the current cursor position belongs to the UI
-    /// rather than the 3D world.
-    pub fn blocks_world_clicks(&self) -> bool {
-        self.pointer_taken() || self.menu_open || self.context_menu_open
-    }
-
-    /// The cursor is over something that takes the pointer from the scene:
-    /// a panel, a window in the world, or a sandboxed plugin surface.
-    pub fn pointer_taken(&self) -> bool {
-        self.pointer_over_ui || self.pointer_over_live_window || self.pointer_over_plugin_surface
-    }
-
-    /// Alias of [`Self::pointer_taken`]: true when UI, a live window, or a
-    /// plugin surface wants pointer ownership this frame.
-    pub fn wants_pointer(&self) -> bool {
-        self.pointer_taken()
-    }
-}
+/// The systems of `PreUpdate` that take the [`UiInputCapture`] snapshot of the
+/// interface drawn over the scene. Whoever has the pointer in the scene is
+/// decided after them.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UiInputCaptureSystems;
 
 /// Runs in `PreUpdate` after `UiSystems::Focus` so every `Update` system sees
 /// a consistent snapshot of this frame's UI pointer ownership.
@@ -808,49 +787,33 @@ pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
     in_world: Option<Res<DiscoverInWorld>>,
-    discover_pointer: Option<Res<DiscoverUiPointer>>,
-    interactions: Query<&Interaction>,
+    interactions: Query<(&Interaction, Option<&ComputedUiTargetCamera>)>,
     changed_interactions: Query<(), Changed<Interaction>>,
     mut removed_interactions: RemovedComponents<Interaction>,
-    mut cached_over_ui: Local<Option<bool>>,
+    mut cached: Local<Option<(Option<Entity>, bool)>>,
 ) {
-    // In-world Discover maps its pointer from the gallery content surface: the
-    // pointer belongs to the Discover UI anywhere on the panel, while the drag
-    // handle bar below it leaves the pointer to the viewer's selection tools.
-    // A popped-out card's return icon (`pointer.ui_click`) also claims the
-    // pointer even after the user switches Discover to 2D overlay mode.
-    let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
-    let world_pointer = discover_pointer
+    // The Discover panel in the world is drawn by its own camera. It is part
+    // of the scene, and whether the pointer is on it is for the scene to say.
+    let world_camera = in_world
         .as_deref()
-        .filter(|pointer| {
-            pointer.ui_click
-                || (in_world_enabled && pause_menu.discovering() && pointer.cursor.is_some())
-        })
-        .map(|pointer| pointer.over_ui);
-    let pointer_over_ui = match world_pointer {
-        Some(over) => over,
-        None => {
-            let any_removed = removed_interactions.read().next().is_some();
-            if cached_over_ui.is_none() || !changed_interactions.is_empty() || any_removed {
-                let over = interactions
-                    .iter()
-                    .any(|interaction| *interaction != Interaction::None);
-                *cached_over_ui = Some(over);
-                over
-            } else {
-                cached_over_ui.unwrap_or(false)
-            }
-        }
-    };
-    let pointer_over_discover_bar = in_world_enabled
-        && pause_menu.discovering()
-        && discover_pointer
-            .as_deref()
-            .is_some_and(|pointer| pointer.over_bar);
+        .filter(|world| world.enabled)
+        .and_then(|world| world.camera);
+    let any_removed = removed_interactions.read().next().is_some();
+    let kept = cached.filter(|(camera, _)| {
+        *camera == world_camera && changed_interactions.is_empty() && !any_removed
+    });
+    let (_, pointer_over_ui) = *cached.insert(kept.unwrap_or_else(|| {
+        let over = interactions.iter().any(|(interaction, target)| {
+            *interaction != Interaction::None
+                && (world_camera.is_none()
+                    || target.and_then(ComputedUiTargetCamera::get) != world_camera)
+        });
+        (world_camera, over)
+    }));
     // The catalog options screen only opens with the pause menu, while 2D
     // Discover opens as a fullscreen modal without pausing; either one pauses
     // world navigation and right-drag camera look. Per-frame overlay flags
-    // (`context_menu_open`, `pointer_over_live_window*`,
+    // (`context_menu_open`, `pointer_over_live_window`,
     // `pointer_over_plugin_surface`, `look_dragging`) reset here every frame
     // before their owners re-assert them.
     let discover_modal_open = discover_modal_open(&pause_menu, in_world.as_deref());
@@ -859,8 +822,6 @@ pub fn update_ui_input_capture(
         menu_open: pause_menu.paused || discover_modal_open,
         context_menu_open: false,
         pointer_over_live_window: false,
-        pointer_over_live_window_bar: false,
-        pointer_over_discover_bar,
         pointer_over_plugin_surface: false,
         look_dragging: false,
     };
@@ -5986,17 +5947,6 @@ mod tests {
         assert_eq!(combo_z, Some(60));
         assert_eq!(tip_z, 61);
         assert!(tip_z < 100, "strictly below ContextMenu (100)");
-    }
-
-    #[test]
-    fn ui_input_capture_honors_pointer_over_plugin_surface() {
-        let capture = UiInputCapture {
-            pointer_over_plugin_surface: true,
-            ..default()
-        };
-        assert!(capture.pointer_taken());
-        assert!(capture.wants_pointer());
-        assert!(capture.blocks_world_clicks());
     }
 
     #[test]

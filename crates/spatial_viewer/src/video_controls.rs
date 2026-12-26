@@ -43,28 +43,26 @@ use std::sync::Arc;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::{CursorMoved, PrimaryWindow};
-use spatial_viewer_ui::{
-    Action, AudioSettings, ControlInput, PauseMenuState, PlaybackSettings,
-    RenderResolutionSettings, UiInputCapture,
-};
+use bevy::window::CursorMoved;
+use spatial_viewer_ui::{Action, AudioSettings, ControlInput, PauseMenuState, PlaybackSettings};
 
 use crate::audio_stream::{
     AudioClock, AudioClockSample, AudioPlaybackState, SoundChoice, SoundTrack,
 };
-use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::components::Components;
 use crate::folders::BillboardHover;
 use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
 use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
-use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
+use crate::manual_spacing::SelectionState;
 use crate::media_probe::{MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, VideoFileSettings};
+use crate::scene_pointer::{
+    PointerHit, PointerOwner, PointerTarget, RightDragCursorState, ScenePointer,
+};
 use crate::tier_classifier::BillboardTierStore;
 use crate::video_stream::{PlaybackPosition, VideoPlaybackState};
-use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::video_texture::{VideoFrameTexture, VideoFrameUploads};
-use crate::{ExplorerScene, FlyCamera, RightDragCursorState};
+use crate::ExplorerScene;
 
 /// How long a strip stays revealed after the pointer last moved over its
 /// video. Only pointer motion reveals, so flying past videos with a still
@@ -944,12 +942,11 @@ pub(crate) fn clear_stale_video_controls(
 /// Ends a slider drag once the left button is released (or the pause menu
 /// opens), before the strip reads this frame's pointer.
 pub(crate) fn release_slider_drag(
-    input: ControlInput,
-    pause_menu: Res<PauseMenuState>,
+    pointer: Res<ScenePointer>,
     mut controls_state: ResMut<VideoControlsState>,
     mut morph: ResMut<ImageMorph>,
 ) {
-    if pause_menu.paused || !input.pressed(Action::Select) {
+    if !pointer.holds() {
         controls_state.end_slider_drag();
         if let Some(video) = morph.video_mut() {
             video.controls.end_slider_drag();
@@ -958,68 +955,40 @@ pub(crate) fn release_slider_drag(
 }
 
 /// Counts down hover reveals and reveals the video under a moving pointer,
-/// or under the look crosshair while the view is dragged. Only the nearest
-/// billboard under the pointer counts, so an image in front of a video
-/// shields it, and a strip in front of a video shields it too: hovering a
-/// strip is handled by the strip.
-#[allow(clippy::too_many_arguments)]
+/// or under the look crosshair while the view is dragged. Hovering a strip
+/// is handled by the strip.
 pub(crate) fn reveal_hovered_videos(
     time: Res<Time>,
     right_drag: Res<RightDragCursorState>,
     mut cursor_moved: MessageReader<CursorMoved>,
-    pause_menu: Res<PauseMenuState>,
-    ui_capture: Res<UiInputCapture>,
-    render_resolution: Res<RenderResolutionSettings>,
-    scene: Res<ExplorerScene>,
+    pointer: Res<ScenePointer>,
     mut controls_state: ResMut<VideoControlsState>,
-    window_query: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
-    billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
-    strip_parts: VideoStripHitQuery,
+    billboards: Query<&MediaBillboard>,
     mut morph: ResMut<ImageMorph>,
 ) {
     controls_state.tick_reveals(time.delta_secs());
     // A look drag sweeps the scene under the parked pointer, which moves it
     // over the scene as much as moving the pointer does.
-    let pointer_moved = cursor_moved.read().count() > 0 || right_drag.look_dragging();
-    if !pointer_moved || pause_menu.paused || ui_capture.blocks_world_clicks() {
+    if cursor_moved.read().count() == 0 && !right_drag.look_dragging() {
         return;
     }
-    let Ok(window) = window_query.single() else {
-        return;
-    };
-    if cursor_over_axis_gizmo(window) {
-        return;
-    }
-    let Ok((camera, camera_global)) = camera_query.single() else {
-        return;
-    };
-    let Some((ray_origin, ray_direction)) =
-        cursor_world_ray(window, camera, camera_global, &render_resolution)
-    else {
-        return;
+    let picture = match pointer.owner() {
+        PointerOwner::Space => None,
+        PointerOwner::Target(PointerHit {
+            target: PointerTarget::Picture(image_id),
+            ..
+        }) => Some(*image_id),
+        _ => return,
     };
     if let Some(video) = morph.video_mut() {
         video.controls.reveal(MORPH_CHANNEL);
         return;
     }
-    let Some(hit) = nearest_billboard_hit(
-        ray_origin,
-        ray_direction,
-        scene.billboard_world_size,
-        &billboards,
-    ) else {
-        return;
-    };
-    if nearest_strip_hit(ray_origin, ray_direction, &strip_parts, Some(hit.distance)).is_some() {
-        return;
-    }
-    let image_id = hit.image_id;
-    let is_video = billboards
+    let video = billboards
         .iter()
-        .any(|(billboard, _, _)| billboard.image_id == image_id && billboard.is_video);
-    if is_video {
-        controls_state.reveal(image_id);
+        .find(|billboard| billboard.is_video && Some(billboard.image_id) == picture);
+    if let Some(video) = video {
+        controls_state.reveal(video.image_id);
     }
 }
 

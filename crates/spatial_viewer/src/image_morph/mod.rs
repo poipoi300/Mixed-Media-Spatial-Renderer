@@ -47,10 +47,9 @@ use crate::{
     billboard_menu::apply_billboard_menu_commands,
     folders::{animate_retiring_billboards, face_camera, BillboardGrowth},
     image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard},
-    manual_spacing::{
-        BillboardHit, ImagePointIndex, SelectionState, HIGHLIGHT_COLOR, HIGHLIGHT_RIM_FRACTION,
-    },
+    manual_spacing::{ImagePointIndex, SelectionState, HIGHLIGHT_COLOR, HIGHLIGHT_RIM_FRACTION},
     point_cloud::{update_view_bounds, ViewBounds},
+    scene_pointer::BillboardHit,
     session_stream::report_session_viewport,
     splat::SplatActive,
     tier_classifier::BillboardTierStore,
