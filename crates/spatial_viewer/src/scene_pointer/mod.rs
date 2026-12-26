@@ -240,6 +240,17 @@ impl PointerSurface {
         self.0.is_empty()
     }
 
+    /// Every region and the box around it, topmost first.
+    pub(crate) fn boxes(&self) -> impl Iterator<Item = (Region, Rect)> + '_ {
+        self.0.iter().map(|(region, shape)| match *shape {
+            RegionShape::Rect(rect) => (*region, rect),
+            RegionShape::Disc { center, radius } => (
+                *region,
+                Rect::from_center_half_size(center, Vec2::splat(radius)),
+            ),
+        })
+    }
+
     /// The rectangle of its first `region`, if that is one.
     pub(crate) fn rect_of(&self, region: Region) -> Option<Rect> {
         self.0.iter().find_map(|(of, shape)| match *shape {

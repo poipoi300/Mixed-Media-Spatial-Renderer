@@ -1,0 +1,46 @@
+title = "The first view of 40,000 items, and many of them at once"
+
+[fixture]
+items = 40000
+
+[[steps]]
+wait = "loading.items == 40000"
+
+[[steps]]
+settle = "view"
+why = "The rest of the catalog may go on loading"
+
+[[steps]]
+capture = "first-view"
+
+[[steps]]
+check = "loading.failed == 0 and loading.loaded < 4000 and not loading.quiet"
+why = "The view is there long before the whole catalog is"
+
+[[steps]]
+sharp = "picture:item-00001.jpg"
+in = "first-view"
+why = "What is in front of the camera comes first, and sharp"
+
+[[steps]]
+capture = "still"
+frames = 5
+
+[[steps]]
+steady = "still"
+why = "Nothing blinks while the rest loads"
+
+[[steps]]
+fly = "s"
+until = "loading.in_view > 200"
+
+[[steps]]
+wait = "loading.missing == 0"
+why = "What comes into view is textured while more is loading"
+
+[[steps]]
+capture = "from-afar"
+
+[[steps]]
+check = "loading.failed == 0 and not loading.quiet"
+why = "And it still is: this looks at a catalog that loads"

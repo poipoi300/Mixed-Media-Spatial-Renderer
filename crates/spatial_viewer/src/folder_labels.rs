@@ -210,6 +210,20 @@ struct PlacedHandle {
 }
 
 impl FolderHandles {
+    /// Every handle's folder, kind and corners, from the top left clockwise.
+    pub(crate) fn quads(
+        &self,
+    ) -> impl Iterator<Item = (&FolderKey, FolderHandleKind, [Vec3; 4])> + '_ {
+        self.placed.iter().map(|handle| {
+            let half = handle.half_size;
+            let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)].map(|(x, y)| {
+                let corner = Vec3::new(x * half.x, y * half.y, 0.0);
+                handle.transform.transform_point(corner)
+            });
+            (&handle.key, handle.kind, corners)
+        })
+    }
+
     /// The nearest handle along the ray. A close icon is round.
     pub(crate) fn hit(&self, ray_origin: Vec3, ray_direction: Vec3) -> Option<FolderHandleHit> {
         self.placed

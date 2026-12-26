@@ -1,0 +1,87 @@
+title = "Flying around the Discover panel"
+
+[fixture]
+pictures = 6
+review = 6
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover images"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+remember = "before"
+
+[[steps]]
+capture = "still"
+frames = 5
+
+[[steps]]
+steady = "still"
+why = "Nothing blinks while nothing moves"
+
+[[steps]]
+fly = "d"
+until = "distance(camera.at, before.camera.at) > 4"
+
+[[steps]]
+look = [-260, 0]
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "from-the-side"
+
+[[steps]]
+sharp = "tile-picture:thistle"
+in = "from-the-side"
+why = "Tiles stay sharp at an angle"
+
+[[steps]]
+fly = "s"
+until = "thing('discover').distance > 12"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "from-afar"
+
+[[steps]]
+reachable = "discover-bar"
+why = "The bar can be grabbed from here too"
+
+[[steps]]
+sharp = "tile-picture:thistle"
+in = "from-afar"
+
+[[steps]]
+fly = "w"
+frames = 12
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "closer"
+frames = 5
+
+[[steps]]
+steady = "closer"
+why = "Nothing blinks where the flight ended"
+
+[[steps]]
+check = "distance(thing('discover').at, thing('discover', before).at) < 0.01"
+why = "The panel stays where it was put"

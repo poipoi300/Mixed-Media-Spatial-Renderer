@@ -1,0 +1,86 @@
+title = "A card pops out of Discover and goes back"
+
+[fixture]
+pictures = 4
+review = 6
+
+[[steps]]
+settle = true
+
+[[steps]]
+click = "ToggleControlPanelPill"
+
+[[steps]]
+click = "Discover images"
+
+[[steps]]
+wait = "shown('discover')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "gallery"
+
+[[steps]]
+reachable = "tile-picture:thistle"
+
+[[steps]]
+double_click = "tile:thistle"
+at = [0.5, 0.6]
+
+[[steps]]
+wait = "shown('card:thistle')"
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "out"
+
+[[steps]]
+whole = "card:thistle"
+why = "It pops out entirely in view"
+
+[[steps]]
+sharp = "card:thistle"
+in = "out"
+why = "A card shows the original, not a thumbnail"
+
+[[steps]]
+reachable = "card-bar:thistle"
+
+[[steps]]
+check = "thing('card:thistle').distance < thing('discover').distance"
+why = "It stands in front of the panel"
+
+[[steps]]
+capture = "still"
+frames = 5
+
+[[steps]]
+steady = "still"
+why = "Nothing blinks where the card and the panel overlap"
+
+[[steps]]
+click = "card-return:thistle"
+
+[[steps]]
+wait = "not shown('card:thistle')"
+frames = 120
+
+[[steps]]
+settle = true
+
+[[steps]]
+capture = "back"
+
+[[steps]]
+sharp = "tile-picture:summit"
+in = "back"
+why = "The tiles are as sharp as before; thistle's own now has its buttons over the picture"
+
+[[steps]]
+check = "panels.discover and pointer.owner == 'discover'"
+why = "The pointer is back on the panel the card was in front of"

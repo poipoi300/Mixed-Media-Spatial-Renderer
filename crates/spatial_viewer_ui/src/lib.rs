@@ -1050,7 +1050,7 @@ pub struct StartMenuState {
     reset_layout_requested: bool,
 }
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, Debug)]
 pub enum ViewerUiButton {
     SetSpeedFromSlider,
     ToggleNavigationPill,

@@ -160,6 +160,12 @@ impl PendingResize {
     }
 }
 
+impl LiveWindow {
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+}
+
 /// The quad showing a window's frames.
 #[derive(Component)]
 struct LiveWindowContent;
