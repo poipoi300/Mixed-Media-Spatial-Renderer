@@ -662,6 +662,7 @@ fn decode_single_mid_tile(
 
 #[derive(SystemParam)]
 pub(crate) struct MidReceiveSceneContext<'w, 's> {
+    commands: Commands<'w, 's>,
     scene: Option<Res<'w, ExplorerScene>>,
     point_index: Option<Res<'w, ImagePointIndex>>,
     video_times: OptionalVideoStillTimes<'w>,
@@ -681,7 +682,6 @@ pub(crate) struct MidReceiveSceneContext<'w, 's> {
 /// per-frame GPU upload byte budget, exact arrival victim revalidation, and
 /// atlas pipeline readiness before hiding [`PointCloud`].
 pub(crate) fn receive_mid_tiles(
-    mut commands: Commands,
     mut loader: ResMut<MidTileLoader>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
     mut atlas: ResMut<BaseBillboardAtlas>,
@@ -1097,7 +1097,7 @@ pub(crate) fn receive_mid_tiles(
         atlas.clear_mid_growth_wait();
     }
     if uploaded_bytes != 0 {
-        commands.trigger(crate::frame_pacing::Draw);
+        scene_ctx.commands.trigger(crate::frame_pacing::Draw);
     }
     loader.last_upload_count = uploaded;
     loader.last_upload_bytes = uploaded_bytes;

@@ -681,6 +681,7 @@ type ActiveBillboard = (Without<FlyCamera>, Without<RetiringBillboard>);
 
 #[derive(SystemParam)]
 pub(super) struct Display<'w, 's> {
+    commands: Commands<'w, 's>,
     index: Res<'w, ImagePointIndex>,
     loading: ResMut<'w, ImageLoadingState>,
     cloud: ResMut<'w, PointCloud>,
@@ -720,7 +721,6 @@ impl Display<'_, '_> {
 }
 
 pub(super) fn simulate(
-    mut commands: Commands,
     mut simulation: ResMut<Simulation>,
     mut surface: ResMut<Surface>,
     mut display: Display,
@@ -857,7 +857,7 @@ pub(super) fn simulate(
             }
         }
         if moving {
-            commands.trigger(crate::frame_pacing::Draw);
+            display.commands.trigger(crate::frame_pacing::Draw);
         }
     }
     let description = if !enabled {
