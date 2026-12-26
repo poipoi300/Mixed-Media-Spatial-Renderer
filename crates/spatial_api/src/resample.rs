@@ -318,6 +318,49 @@ fn horizontal(src: &[Pixel], weights: &[f32], span: &TapSpan) -> Pixel {
     maximum(lo, minimum(hi, sum))
 }
 
+// Interior 2:1 spans have 14 taps. The two outer weights are zero,
+// and the four central samples define the anti-ringing bounds. Keep
+// the original addition order even though the weights are symmetric.
+#[inline(always)]
+fn half(weights: &[f32; 12], sample: impl Fn(usize) -> Pixel) -> Pixel {
+    let mut sum = [0.0; 4];
+    for (i, &weight) in weights.iter().enumerate() {
+        accumulate(&mut sum, sample(i), weight);
+    }
+    let lo = minimum(minimum(sample(4), sample(5)), minimum(sample(6), sample(7)));
+    let hi = maximum(maximum(sample(4), sample(5)), maximum(sample(6), sample(7)));
+    maximum(lo, minimum(hi, sum))
+}
+
+impl FilterTable {
+    fn weights_for(&self, span: &TapSpan) -> &[f32] {
+        &self.weights[span.weight_offset..span.weight_offset + span.len as usize]
+    }
+
+    fn horizontal_row(&self, src: &[Pixel], dst: &mut [Pixel]) {
+        if src.len() == dst.len() {
+            dst.copy_from_slice(src);
+            return;
+        }
+        let general = |out: &mut [Pixel], spans: &[TapSpan]| {
+            for (pixel, span) in out.iter_mut().zip(spans) {
+                let samples = &src[span.start as usize..(span.start + span.len) as usize];
+                *pixel = horizontal(samples, self.weights_for(span), span);
+            }
+        };
+        if src.len() != 2 * dst.len() || dst.len() < 7 {
+            return general(dst, &self.spans);
+        }
+        let end = dst.len() - 3;
+        general(&mut dst[..3], &self.spans[..3]);
+        general(&mut dst[end..], &self.spans[end..]);
+        let weights = self.weights_for(&self.spans[3])[1..13].try_into().unwrap();
+        for (pixel, samples) in dst[3..end].iter_mut().zip(src[1..].windows(12).step_by(2)) {
+            *pixel = half(weights, |i| samples[i]);
+        }
+    }
+}
+
 #[inline]
 fn encode_pixel(encoder: &SrgbEncoder, pixel: Pixel) -> [u8; 4] {
     let [r, g, b, a] = pixel;
@@ -379,26 +422,28 @@ fn downsample_rows_linear_antiring_dyn(
             }
             let slot = (loaded_until as usize) % ring_len;
             let dst_row = &mut ring[slot * dst_w_usize..(slot + 1) * dst_w_usize];
-            if src_w == dst_w {
-                dst_row.copy_from_slice(&src_row);
-            } else {
-                for (dx, h_span) in horiz.spans.iter().enumerate() {
-                    let h_weights = &horiz.weights
-                        [h_span.weight_offset..h_span.weight_offset + h_span.len as usize];
-                    let src_slice =
-                        &src_row[h_span.start as usize..(h_span.start + h_span.len) as usize];
-                    dst_row[dx] = horizontal(src_slice, h_weights, h_span);
-                }
-            }
+            horiz.horizontal_row(&src_row, dst_row);
             loaded_until += 1;
         }
 
+        let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
+        let v_weights = vert.weights_for(v_span);
+        if src_h == 2 * dst_h && v_span.len == 14 {
+            let weights = v_weights[1..13].try_into().unwrap();
+            let rows: [_; 12] = std::array::from_fn(|i| {
+                let slot = (v_span.start as usize + 1 + i) % ring_len;
+                &ring[slot * dst_w_usize..(slot + 1) * dst_w_usize]
+            });
+            for (dx, pixel) in out_row.chunks_exact_mut(4).enumerate() {
+                let filtered = half(weights, |i| rows[i][dx]);
+                pixel.copy_from_slice(&encode_pixel(encoder, filtered));
+            }
+            continue;
+        }
         acc.fill([0.0f32; 4]);
         lo.fill([f32::INFINITY; 4]);
         hi.fill([f32::NEG_INFINITY; 4]);
 
-        let v_weights =
-            &vert.weights[v_span.weight_offset..v_span.weight_offset + v_span.len as usize];
         for (rel, &wy) in v_weights.iter().enumerate() {
             let sy = v_span.start + rel as u32;
             let slot = (sy as usize) % ring_len;
@@ -417,7 +462,6 @@ fn downsample_rows_linear_antiring_dyn(
                 }
             }
         }
-        let out_row = &mut out[dy * dst_w_usize * 4..(dy + 1) * dst_w_usize * 4];
         for (dx, pixel) in out_row.chunks_exact_mut(4).enumerate() {
             pixel.copy_from_slice(&encode_pixel(
                 encoder,
