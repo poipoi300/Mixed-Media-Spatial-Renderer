@@ -429,3 +429,21 @@ fn redo_supersedes_a_late_undo_even_if_the_old_image_is_still_visible() {
         .pending
         .is_none());
 }
+
+#[test]
+fn restoring_an_unanswered_size_clears_its_old_edge() {
+    let (mut app, a) = fixture(false);
+    let b = second_window(&mut app);
+    let size = UVec2::new(900, 300);
+    resize(&mut app, a, size, false);
+    app.world_mut()
+        .get_mut::<Transform>(b)
+        .unwrap()
+        .translation
+        .x = 3.;
+    app.update();
+    undo(&mut app);
+    let restored = *app.world().get::<Transform>(a).unwrap();
+    deliver(&mut app, a, size);
+    assert_eq!(*app.world().get::<Transform>(a).unwrap(), restored);
+}

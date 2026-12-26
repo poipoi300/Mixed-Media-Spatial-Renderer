@@ -394,26 +394,26 @@ pub(super) fn restore_window_arrangement(
             continue;
         };
         if let Ok((_, mut window, mut transform)) = windows.get_mut(entity) {
-            if window
-                .pending
-                .map_or(window.frame_size, |pending| pending.size)
-                != placed.size
-                && window.capture.resize_limits().is_some()
-            {
-                match window.capture.request_resize(placed.size.to_array(), false) {
-                    // Redo may arrive before this restore has drawn. Compare
-                    // it against the request in flight, not the stale image.
-                    Ok(size) => {
-                        window.pending = Some(super::PendingResize {
-                            waiting_since: Some(clock.elapsed()),
-                            size: UVec2::from_array(size),
-                            edge: None,
-                        })
-                    }
-                    Err(error) => {
-                        notices.post(format!("Could not resize {}: {error}", placed.title))
+            // A restore supplies the final pose, even when it repeats a
+            // request that the drag has already sent. A late reply must
+            // never shift this pose by applying the old edge again.
+            let outstanding = window.pending.take();
+            if outstanding.is_some() || window.frame_size != placed.size {
+                if window.capture.resize_limits().is_some() {
+                    match window.capture.request_resize(placed.size.to_array(), false) {
+                        Ok(size) => {
+                            window.pending = Some(super::PendingResize {
+                                waiting_since: Some(clock.elapsed()),
+                                size: UVec2::from_array(size),
+                                edge: None,
+                            });
+                        }
+                        Err(error) => {
+                            notices.post(format!("Could not resize {}: {error}", placed.title))
+                        }
                     }
                 }
+                arrangement.adopt_window(placed.id);
             }
             if let WindowAnchor::Pinned(pose) = placed.anchor {
                 *transform = pose;
