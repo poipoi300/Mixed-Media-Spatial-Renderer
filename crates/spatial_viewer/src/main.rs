@@ -222,7 +222,9 @@ use session_stream::{
 use sources_store::load_last_sources;
 use tier_classifier::{BillboardTierStore, CameraMotionTracker};
 use tile_cache::TileCacheConfig;
-use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
+use trajectories::{
+    handle_trajectory_actions, sync_trajectory_overlay, Autopilot, TrajectoryPaths,
+};
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
     handle_video_keyboard, release_slider_drag, remember_playback_positions,
@@ -2993,6 +2995,7 @@ fn apply_navigation_ui_requests(
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
     simulation: Option<Res<scenery::Simulation>>,
+    mut autopilot: Autopilot,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     if !navigation.has_navigation_request() {
@@ -3025,6 +3028,7 @@ fn apply_navigation_ui_requests(
     transform.translation = target + direction.normalize() * distance;
     transform.rotation = level_looking_along(-direction, transform.rotation);
     camera.placed();
+    autopilot.disengage();
 }
 
 fn navigation_request_target(
@@ -3217,6 +3221,7 @@ fn teleport_on_arrow_keys(
     morph: Res<ImageMorph>,
     simulation: Option<Res<scenery::Simulation>>,
     bounds: Res<ViewBounds>,
+    mut autopilot: Autopilot,
     mut query: FlyCameraTransformQuery,
     mut last_teleport: Local<Option<TeleportAnchor>>,
 ) {
@@ -3295,6 +3300,7 @@ fn teleport_on_arrow_keys(
     // over from the anchor to the target unchanged.
     transform.translation = camera_position + (target - anchor);
     camera.velocity = Vec3::ZERO;
+    autopilot.disengage();
     *last_teleport = Some(TeleportAnchor {
         camera_position: transform.translation,
         target,
@@ -3329,6 +3335,7 @@ fn teleport_front_distance(scene: &ExplorerScene) -> f32 {
 
 fn apply_axis_gizmo_requests(
     mut axis_gizmo: ResMut<AxisGizmoState>,
+    mut autopilot: Autopilot,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     if !axis_gizmo.has_pending_request() {
@@ -3353,6 +3360,7 @@ fn apply_axis_gizmo_requests(
     // the camera to orbit some scene-derived center.
     transform.look_to(-direction, up);
     camera.placed();
+    autopilot.disengage();
 }
 
 type SliceBillboards<'w, 's> = Query<

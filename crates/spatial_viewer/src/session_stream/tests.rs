@@ -116,8 +116,8 @@ fn session_app() -> App {
     app.insert_resource(ArrangementStore::in_memory())
         .init_resource::<ViewSettings>()
         .init_resource::<ViewerNotices>()
-        .init_resource::<TrajectoryPaths>()
-        .init_resource::<CameraFlight>()
+        .init_resource::<crate::trajectories::TrajectoryPaths>()
+        .init_resource::<crate::fit_view::CameraFlight>()
         .init_resource::<SessionHudState>()
         .add_systems(
             Update,

@@ -1,11 +1,11 @@
 //! Scene-space paths and camera navigation along their waypoints.
 
-use bevy::{math::primitives::Cuboid, prelude::*};
+use bevy::{ecs::system::SystemParam, math::primitives::Cuboid, prelude::*};
 use spatial_api::TrajectoryPath;
-use spatial_viewer_ui::{Action, ControlInput, ControlPanelState, PauseMenuState};
+use spatial_viewer_ui::{Action, ControlPanelState, PauseMenuState};
 
 use crate::{
-    fit_view::{fly_to_fit, level_view, manual_camera_input, CameraFlight},
+    fit_view::{fly_to_fit, level_view, CameraByHand, CameraFlight},
     session_stream::{cube_to_world, SessionStreamTask},
     ExplorerScene, FlyCamera,
 };
@@ -67,6 +67,22 @@ impl TrajectoryPaths {
     }
 }
 
+/// What moves the camera without the user: a flight, and playing a path as
+/// one flight after another.
+#[derive(SystemParam)]
+pub(crate) struct Autopilot<'w> {
+    pub flight: ResMut<'w, CameraFlight>,
+    pub paths: ResMut<'w, TrajectoryPaths>,
+}
+
+impl Autopilot<'_> {
+    /// Leaves the camera to whatever just placed it.
+    pub(crate) fn disengage(&mut self) {
+        self.paths.playing = false;
+        self.flight.cancel();
+    }
+}
+
 fn active_path(paths: &[TrajectoryPath]) -> Option<(usize, &TrajectoryPath)> {
     paths
         .iter()
@@ -78,14 +94,12 @@ fn active_path(paths: &[TrajectoryPath]) -> Option<(usize, &TrajectoryPath)> {
 
 pub(crate) fn handle_trajectory_actions(
     session: Option<Res<SessionStreamTask>>,
-    input: ControlInput,
-    mode: Res<spatial_viewer_ui::CameraMode>,
+    by_hand: CameraByHand,
     pause: Res<PauseMenuState>,
     ui_capture: Option<Res<spatial_viewer_ui::UiInputCapture>>,
     scene: Res<ExplorerScene>,
     mut controls: ResMut<ControlPanelState>,
-    mut paths: ResMut<TrajectoryPaths>,
-    mut flight: ResMut<CameraFlight>,
+    autopilot: Autopilot,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
 ) {
     if session.is_none()
@@ -93,12 +107,17 @@ pub(crate) fn handle_trajectory_actions(
     {
         return;
     }
+    let CameraByHand { input, .. } = &by_hand;
+    let Autopilot {
+        mut flight,
+        mut paths,
+    } = autopilot;
     if input.just_pressed(Action::TrajectoryBookmark)
         && controls.panel().find("record_waypoint").is_some()
     {
         controls.submit(Some("record_waypoint".to_owned()));
     }
-    if manual_camera_input(&input, *mode) {
+    if by_hand.moves() {
         if paths.playing {
             paths.playing = false;
             flight.cancel();
@@ -413,6 +432,38 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_the_axis_gizmo_takes_the_camera_from_a_flight_and_playback() {
+        use spatial_viewer_ui::{AxisGizmoFace, AxisGizmoState};
+
+        let mut app = crate::test_fixtures::scene_app();
+        app.init_resource::<AxisGizmoState>().add_systems(
+            Update,
+            (
+                crate::apply_axis_gizmo_requests,
+                crate::fit_view::fly_camera_to_fit,
+            )
+                .chain(),
+        );
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
+        crate::fit_view::fly_to_pose(
+            &mut app.world_mut().resource_mut::<CameraFlight>(),
+            &Transform::IDENTITY,
+            Vec3::X * 50.0,
+            Quat::from_rotation_y(2.0),
+        );
+        app.world_mut().resource_mut::<TrajectoryPaths>().playing = true;
+        app.world_mut()
+            .resource_mut::<AxisGizmoState>()
+            .request_face(AxisGizmoFace::PositiveX);
+        app.update();
+        assert!(!app.world().resource::<CameraFlight>().is_active());
+        assert!(!app.world().resource::<TrajectoryPaths>().playing);
+        let shown = app.world().get::<Transform>(camera).unwrap();
+        assert!(shown.forward().distance(Vec3::NEG_X) < 1e-3, "{shown:?}");
+    }
+
+    #[test]
     fn rail_actions_step_play_pause_and_submit_a_bookmark() {
         let mut app = crate::test_fixtures::bare_app();
         let mut paths = TrajectoryPaths::default();
@@ -448,6 +499,7 @@ mod tests {
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
+            .init_resource::<crate::RightDragCursorState>()
             .insert_resource(spatial_viewer_ui::CameraMode::FreeLook)
             .add_systems(Update, handle_trajectory_actions);
         crate::test_fixtures::camera_at(Transform::default())

@@ -55,7 +55,7 @@ use crate::{
     discovery_previews::DiscoveryPreviewLoader,
     download_folder::probed_media,
     drop_in_background,
-    fit_view::{manual_camera_input, CameraFlight},
+    fit_view::CameraByHand,
     folders::{FolderLayoutInput, FolderViewState, PointKeys},
     image_loading::ImageLoadingState,
     indexed_projection::{DeltaReport, ProjectionIndex},
@@ -66,7 +66,6 @@ use crate::{
     plugins_client::PluginsClient,
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
-    trajectories::TrajectoryPaths,
     ExplorerScene, FlyCamera,
 };
 
@@ -1793,8 +1792,6 @@ pub(crate) struct SessionSceneState<'w> {
     catalog: ResMut<'w, CatalogLoadTask>,
     arrangements: ResMut<'w, ArrangementStore>,
     folder_view: ResMut<'w, FolderViewState>,
-    trajectories: ResMut<'w, TrajectoryPaths>,
-    flight: ResMut<'w, CameraFlight>,
     view_settings: Res<'w, ViewSettings>,
     notices: ResMut<'w, ViewerNotices>,
     sources_form: Option<Res<'w, SourcesForm>>,
@@ -1900,8 +1897,8 @@ pub(crate) fn poll_session_stream(
         controls.reset_session();
         changes.panel.get_or_insert_with(ControlPanel::default);
         changes.trajectories.get_or_insert_with(Vec::new);
-        state.trajectories.reset();
-        state.flight.cancel();
+        queries.autopilot.paths.reset();
+        queries.autopilot.flight.cancel();
     }
     let panel_or_load_changed = changes.panel.is_some() || changes.flush_projection;
     if let Some(notice) = session.take_notice() {
@@ -2015,7 +2012,7 @@ pub(crate) fn poll_session_stream(
     }
 
     if let Some(trajectories) = changes.trajectories {
-        state.trajectories.set_paths(trajectories);
+        queries.autopilot.paths.set_paths(trajectories);
     }
     if let Some(page) = changes.page {
         // A relayout in flight holds the old projection. This layout already
@@ -2614,8 +2611,7 @@ pub(crate) fn report_session_viewport(
     loading: Res<ImageLoadingState>,
     atlas_telemetry: SessionAtlasTelemetry,
     camera: Query<(&Transform, &FlyCamera)>,
-    input: ControlInput,
-    mode: Res<spatial_viewer_ui::CameraMode>,
+    by_hand: CameraByHand,
     pause: Res<PauseMenuState>,
     mut winit: Option<ResMut<WinitSettings>>,
     mut hud: ResMut<SessionHudState>,
@@ -2631,10 +2627,9 @@ pub(crate) fn report_session_viewport(
     };
     let now = time.elapsed();
     let active = !pause.paused;
-    let moving =
-        session
-            .cadence
-            .update_motion(now, camera, active, manual_camera_input(&input, *mode));
+    let moving = session
+        .cadence
+        .update_motion(now, camera, active, by_hand.moves());
     let budget = loading.total_texture_budget_bytes();
     let committed_vram_bytes = loading
         .committed_vram_bytes()
@@ -2735,7 +2730,8 @@ pub(crate) fn report_session_viewport(
     }
     let camera_reports = session.supports_viewport();
     let reactive = session.supports_reactive_sessions();
-    let manual = camera_reports && active && input.just_pressed(Action::SessionGenerateHere);
+    let manual =
+        camera_reports && active && by_hand.input.just_pressed(Action::SessionGenerateHere);
     let dwell = camera_reports && session.cadence.dwell_due(now);
     let reactive_dwell =
         camera_reports && reactive && active && !moving && session.cadence.reactive_dwell_due(now);

@@ -358,6 +358,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .init_resource::<SelectionState>()
         .init_resource::<ArrangementHistory>()
         .init_resource::<CameraFlight>()
+        .init_resource::<crate::trajectories::TrajectoryPaths>()
         .init_resource::<ImageMorph>()
         .init_resource::<BillboardTierStore>()
         .init_resource::<PointCloud>()

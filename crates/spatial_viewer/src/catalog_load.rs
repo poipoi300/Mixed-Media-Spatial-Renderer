@@ -66,6 +66,7 @@ use crate::point_cloud::{
 use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
 use crate::sources_store::{assign_entry_ids, legacy_url_catalogs, local_roots, save_last_sources};
+use crate::trajectories::Autopilot;
 use crate::{
     billboard_axis_labels, drop_in_background, initial_camera_distance, navigation_speed,
     place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
@@ -574,6 +575,7 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     /// Whether a toggled folder's images leave in a stagger.
     animations: Res<'w, AnimationSettings>,
     camera_mode: Res<'w, CameraMode>,
+    pub(crate) autopilot: Autopilot<'w>,
     pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
     pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
@@ -1855,6 +1857,7 @@ pub(crate) fn place_player(
     navigation.status.effective_speed = navigation.base_speed;
 
     let (mut transform, mut camera) = queries.camera.single_mut().ok()?;
+    queries.autopilot.disengage();
     match placement {
         PlayerPlacement::Initial => {
             if let Some(point) = scene.image_points.first() {
@@ -2421,7 +2424,21 @@ pub(crate) mod tests {
                     test_snapshot(&[(0, [100.0, 20.0, 30.0])], true),
                     &input,
                 ));
+                crate::fit_view::fly_to_pose(
+                    &mut app
+                        .world_mut()
+                        .resource_mut::<crate::fit_view::CameraFlight>(),
+                    &Transform::IDENTITY,
+                    Vec3::X,
+                    Quat::IDENTITY,
+                );
                 app.update();
+                assert!(
+                    !app.world()
+                        .resource::<crate::fit_view::CameraFlight>()
+                        .is_active(),
+                    "a flight would carry the placed view away"
+                );
                 let placed = *app.world().get::<Transform>(camera).unwrap();
                 assert_eq!(
                     is_level(placed.rotation),

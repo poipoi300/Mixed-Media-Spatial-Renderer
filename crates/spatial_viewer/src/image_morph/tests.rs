@@ -655,6 +655,8 @@ fn navigation_follows_what_is_shown(app: &mut App) {
     app.world_mut()
         .run_system_once(crate::teleport_on_arrow_keys)
         .unwrap();
+    // The step replaces the flight, which would carry the camera on.
+    assert!(!app.world().resource::<CameraFlight>().is_active());
     let step = camera(app).translation - before.translation;
     let focus = before.translation + before.forward() * BILLBOARD_WORLD_SIZE * 1.5;
     let nearest = |to: Vec3| {

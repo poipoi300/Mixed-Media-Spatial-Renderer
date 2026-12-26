@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use spatial_viewer_ui::{
     Action, Animation, AnimationSettings, CameraMode, ControlInput, PauseMenuState, UiInputCapture,
@@ -14,6 +15,7 @@ use crate::folders::BillboardHover;
 use crate::image_loading::{billboard_rotation, content_half_extents, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
+use crate::scene_pointer::RightDragCursorState;
 use crate::{ExplorerScene, FlyCamera};
 use spatial_viewer_ui::BillboardFacingAxis;
 
@@ -22,14 +24,13 @@ const FLIGHT_SECONDS: f32 = 0.35;
 /// an upside down view does not whirl it around.
 const LEVELLING_SECONDS_PER_RADIAN: f32 = 0.15;
 /// Flying by hand ends a flight.
-const FLIGHT_ENDING_ACTIONS: [Action; 7] = [
+const FLIGHT_ENDING_ACTIONS: [Action; 6] = [
     Action::MoveForward,
     Action::MoveBack,
     Action::MoveLeft,
     Action::MoveRight,
     Action::MoveUp,
     Action::MoveDown,
-    Action::Look,
 ];
 /// Closest a fit brings the camera to what it frames, in cubes.
 const MIN_FIT_DISTANCE_CUBES: f32 = 0.6;
@@ -133,28 +134,42 @@ impl CameraFlight {
     }
 }
 
-/// The user flies or turns the camera. A level horizon answers to neither the
-/// roll keys nor the level key.
-fn flies_by_hand(input: &ControlInput, mode: CameraMode) -> bool {
-    FLIGHT_ENDING_ACTIONS
-        .iter()
-        .any(|&action| input.pressed(action))
-        || (mode != CameraMode::LevelHorizon
-            && (input.pressed(Action::RollLeft)
-                || input.pressed(Action::RollRight)
-                || input.just_pressed(Action::LevelHorizon)))
+/// What the user does to the camera this frame.
+#[derive(SystemParam)]
+pub(crate) struct CameraByHand<'w> {
+    pub input: ControlInput<'w>,
+    look: Res<'w, RightDragCursorState>,
+    pub mode: Res<'w, CameraMode>,
 }
 
-pub(crate) fn manual_camera_input(input: &ControlInput, mode: CameraMode) -> bool {
-    flies_by_hand(input, mode)
-        || [
-            Action::StepRight,
-            Action::StepLeft,
-            Action::StepUp,
-            Action::StepDown,
-        ]
-        .into_iter()
-        .any(|action| input.just_pressed(action))
+impl CameraByHand<'_> {
+    /// The user flies or turns the camera. A level horizon answers to neither
+    /// the roll keys nor the level key.
+    fn flies(&self) -> bool {
+        FLIGHT_ENDING_ACTIONS
+            .iter()
+            .any(|&action| self.input.pressed(action))
+            // The motion rather than the button, which a flick can press and
+            // release within a frame.
+            || self.look.look_delta() != Vec2::ZERO
+            || (*self.mode != CameraMode::LevelHorizon
+                && (self.input.pressed(Action::RollLeft)
+                    || self.input.pressed(Action::RollRight)
+                    || self.input.just_pressed(Action::LevelHorizon)))
+    }
+
+    /// The user flies, turns or steps the camera.
+    pub(crate) fn moves(&self) -> bool {
+        self.flies()
+            || [
+                Action::StepRight,
+                Action::StepLeft,
+                Action::StepUp,
+                Action::StepDown,
+            ]
+            .into_iter()
+            .any(|action| self.input.just_pressed(action))
+    }
 }
 
 /// Starts a flight that fits the selection to the view when the fit key is
@@ -411,8 +426,7 @@ pub(crate) fn fly_camera_to_fit(
     animations: Res<AnimationSettings>,
     pause_menu: Option<Res<PauseMenuState>>,
     ui_capture: Option<Res<UiInputCapture>>,
-    input: ControlInput,
-    mode: Res<CameraMode>,
+    by_hand: CameraByHand,
     mut flight: ResMut<CameraFlight>,
     mut camera: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
@@ -425,12 +439,12 @@ pub(crate) fn fly_camera_to_fit(
     let Ok((mut transform, mut fly_camera)) = camera.single_mut() else {
         return;
     };
-    if flies_by_hand(&input, *mode) {
+    if by_hand.flies() {
         flight.flight = None;
         return;
     }
     fly_camera.halt();
-    active.settle_in(*mode);
+    active.settle_in(*by_hand.mode);
     active.elapsed += animations.animation_seconds(real_time.delta_secs());
     let progress = if animations.plays(Animation::CameraFlights) {
         (active.elapsed / active.duration()).min(1.0)
@@ -597,6 +611,7 @@ mod tests {
                 .init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<CameraFlight>()
+                .init_resource::<RightDragCursorState>()
                 .add_systems(Update, fly_camera_to_fit);
             crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
             fly_to_pose(
@@ -614,6 +629,46 @@ mod tests {
                 !ends,
                 "{action:?} in {mode:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_look_flick_within_one_frame_ends_a_flight_and_a_right_click_does_not() {
+        use bevy::input::mouse::{MouseButtonInput, MouseMotion};
+        use bevy::input::{ButtonState, InputPlugin};
+
+        for (motion, ends) in [(30.0, true), (0.0, false)] {
+            let mut app = crate::test_fixtures::scene_app();
+            app.add_plugins((InputPlugin, crate::scene_pointer::ScenePointerPlugin))
+                .add_systems(Update, fly_camera_to_fit);
+            app.world_mut().resource_mut::<PauseMenuState>().resume();
+            let window = crate::test_fixtures::spawn_primary_window(
+                app.world_mut(),
+                UVec2::new(800, 600),
+                Some(Vec2::new(400.0, 300.0)),
+            );
+            crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
+            app.update();
+            fly_to_pose(
+                &mut app.world_mut().resource_mut::<CameraFlight>(),
+                &Transform::IDENTITY,
+                Vec3::X,
+                fly_camera_rotation(1.0, 0.0),
+            );
+            let button = crate::test_fixtures::mouse_button(&app, Action::Look);
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(MouseButtonInput {
+                    button,
+                    state,
+                    window,
+                });
+            }
+            app.world_mut().write_message(MouseMotion {
+                delta: Vec2::new(motion, 0.0),
+            });
+            app.update();
+            let flies = app.world().resource::<CameraFlight>().is_active();
+            assert_eq!(flies, !ends, "after {motion} px");
         }
     }
 
@@ -646,6 +701,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<CameraFlight>()
             .init_resource::<CameraMode>()
+            .init_resource::<RightDragCursorState>()
             .add_systems(Update, fly_camera_to_fit);
         let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
@@ -780,6 +836,7 @@ mod tests {
             })
             .init_resource::<CameraFlight>()
             .init_resource::<CameraMode>()
+            .init_resource::<RightDragCursorState>()
             .add_systems(Update, fly_camera_to_fit);
         let camera = crate::test_fixtures::camera_at(Transform::IDENTITY).spawn(app.world_mut());
         fly_to_pose(
