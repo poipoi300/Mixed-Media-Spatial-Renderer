@@ -2526,7 +2526,7 @@ pub fn sync_selection_highlights(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fly_camera_rotation;
+    use crate::camera_look::fly_camera_rotation;
     use crate::scene_pointer::{
         PointerSurface, RegionShape, ScenePointerPlugin, DRAG_MOTION_THRESHOLD,
     };
@@ -3271,10 +3271,7 @@ mod tests {
         let camera_entity = app
             .world_mut()
             .spawn((
-                crate::test_fixtures::fly_camera_with(|camera| {
-                    camera.yaw = 0.25;
-                    camera.pitch = -0.1;
-                }),
+                crate::test_fixtures::fly_camera(),
                 camera,
                 Projection::Perspective(PerspectiveProjection {
                     aspect_ratio: 1280.0 / 720.0,
@@ -3989,7 +3986,13 @@ mod tests {
             );
 
             // 3. Release right button WITH final release-frame motion while holding left click.
-            let yaw_before_release = app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+            let yaw_before_release = crate::camera_look::yaw_pitch_from_rotation(
+                app.world()
+                    .get::<Transform>(camera_entity)
+                    .unwrap()
+                    .rotation,
+            )
+            .0;
             app.world_mut().write_message(MouseMotion {
                 delta: Vec2::new(14.0, 0.0),
             });
@@ -4000,7 +4003,13 @@ mod tests {
             });
             app.update();
 
-            let yaw_after_release = app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+            let yaw_after_release = crate::camera_look::yaw_pitch_from_rotation(
+                app.world()
+                    .get::<Transform>(camera_entity)
+                    .unwrap()
+                    .rotation,
+            )
+            .0;
             assert!(
                 (yaw_after_release - yaw_before_release).abs() > 0.08,
                 "releasing an established look-drag must still apply release-frame motion (defer={defer_restore})"
@@ -5273,8 +5282,10 @@ mod tests {
         );
         // Underneath it, looking up as far as the camera goes, at a gallery
         // left standing upright in the world.
-        let view = Transform::from_xyz(3.0, -8.0, 1.0)
-            .with_rotation(fly_camera_rotation(0.7, crate::MAX_CAMERA_PITCH));
+        let view = Transform::from_xyz(3.0, -8.0, 1.0).with_rotation(fly_camera_rotation(
+            0.7,
+            crate::camera_look::MAX_CAMERA_PITCH,
+        ));
         let handle = view.transform_point(Vec3::new(0.0, 0.0, -9.0));
         let upright =
             Transform::from_translation(handle).with_rotation(fly_camera_rotation(0.7, 0.9));

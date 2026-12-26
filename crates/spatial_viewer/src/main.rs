@@ -52,9 +52,9 @@ use spatial_viewer_ui::{
     update_selection_box, update_session_hud, update_start_button_colors, update_start_panels,
     update_start_text, update_typing_focus, update_ui_input_capture, update_viewer_notices,
     update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
-    Action, ActivePluginTextInput, AnimationSettings, AudioSettings, AxisGizmoState,
+    Action, ActivePluginTextInput, Animation, AnimationSettings, AudioSettings, AxisGizmoState,
     BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
-    BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
+    BillboardStats, BindingEditor, CameraMode, ContextMenuPlugin, ContextMenuSystems, ControlInput,
     ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
     EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
     FolderControls, FontSettings, HudVisibility, LookCrosshair, MenuCombobox, MenuFocus,
@@ -78,6 +78,7 @@ mod base_tile_loader;
 mod benchmark;
 mod billboard_menu;
 mod broken_files;
+mod camera_look;
 mod catalog_load;
 mod catalog_session;
 mod cli;
@@ -168,6 +169,7 @@ use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
 };
 use broken_files::show_broken_files;
+use camera_look::{level_looking_along, LookInput, Steering};
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
     poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
@@ -329,16 +331,32 @@ impl ExplorerScene {
 #[derive(Component)]
 #[require(MipBias)]
 struct FlyCamera {
-    yaw: f32,
-    pitch: f32,
     sensitivity: f32,
     velocity: Vec3,
     velocity_response: f32,
+    steering: Steering,
+}
+
+impl Default for FlyCamera {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.0025,
+            velocity: Vec3::ZERO,
+            velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+            steering: Steering::default(),
+        }
+    }
+}
+
+impl FlyCamera {
+    /// Forgets all motion, for a camera moved by something else.
+    fn stop(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.steering.stop();
+    }
 }
 
 const CAMERA_VELOCITY_RESPONSE_PER_SECOND: f32 = 6.5;
-/// The steepest the fly camera looks up or down, in radians.
-const MAX_CAMERA_PITCH: f32 = 1.48;
 const CAMERA_STOP_EPSILON: f32 = 0.0001;
 /// Fraction of the coordinate spacing an arrow-key teleport candidate must
 /// advance along the travel axis, so the currently focused image (and its
@@ -523,6 +541,8 @@ type FlyCameraTransformQuery<'w, 's> =
 struct FlyCameraInput<'w> {
     time: Res<'w, Time>,
     controls: ControlInput<'w>,
+    mode: Res<'w, CameraMode>,
+    animations: Res<'w, AnimationSettings>,
 }
 
 type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, With<FlyCamera>>;
@@ -708,7 +728,7 @@ fn build_app(
         ArrangementStore::load()
     };
     // Nor the user's control bindings: the harness presses the default keys.
-    let (controls_store, control_bindings) = if measuring {
+    let (controls_store, control_bindings, camera_mode) = if measuring {
         ControlsStore::in_memory()
     } else {
         ControlsStore::load()
@@ -887,6 +907,7 @@ fn build_app(
         .init_resource::<LastPickedFolder>()
         .init_resource::<UiInputCapture>()
         .insert_resource(control_bindings)
+        .insert_resource(camera_mode)
         .insert_resource(controls_store)
         .init_resource::<ControlInputState>()
         .init_resource::<BindingEditor>()
@@ -1112,6 +1133,7 @@ fn build_app(
                     )
                         .chain(),
                     (
+                        spatial_viewer_ui::handle_camera_mode_buttons,
                         handle_controls_sheet_buttons,
                         // After the sheet's buttons, so the click that begins
                         // a capture is not taken for the binding.
@@ -1370,6 +1392,7 @@ fn build_app(
                 update_perf_graph_bars,
                 update_rename_prompt,
                 update_controls_sheet,
+                spatial_viewer_ui::update_camera_mode_ui,
                 update_hud_panels,
                 update_selection_box,
             )
@@ -1762,13 +1785,7 @@ fn setup_scene(
     let dense_center = median_position(&image_positions);
     let distance = scene.initial_view_distance;
     let mut camera_transform = Transform::default();
-    let mut fly_camera = FlyCamera {
-        yaw: 0.0,
-        pitch: 0.0,
-        sensitivity: 0.0025,
-        velocity: Vec3::ZERO,
-        velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-    };
+    let mut fly_camera = FlyCamera::default();
     if !scene.projection.points.is_empty() {
         place_camera_at_initial_view(
             &mut camera_transform,
@@ -1779,8 +1796,7 @@ fn setup_scene(
         initial_player_placement.positioned = true;
         initial_player_placement.record_placed(
             camera_transform.translation,
-            fly_camera.yaw,
-            fly_camera.pitch,
+            camera_transform.rotation,
             scene.camera_speed,
         );
     }
@@ -2691,20 +2707,16 @@ fn sync_render_target_presentation(
     }
 }
 
-/// Puts the camera at `translation`, looking along `yaw` and `pitch`, at
-/// rest.
+/// Puts the camera at `translation`, turned by `rotation`, at rest.
 fn place_camera_at_pose(
     transform: &mut Transform,
     camera: &mut FlyCamera,
     translation: Vec3,
-    yaw: f32,
-    pitch: f32,
+    rotation: Quat,
 ) {
     transform.translation = translation;
-    transform.rotation = fly_camera_rotation(yaw, pitch);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    transform.rotation = rotation;
+    camera.stop();
 }
 
 fn place_camera_at_initial_view(
@@ -2715,10 +2727,7 @@ fn place_camera_at_initial_view(
 ) {
     transform.translation = center + Vec3::new(distance, distance * 0.45, distance);
     transform.look_at(center, Vec3::Y);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    camera.stop();
 }
 
 /// `cell` is the distance between neighbouring layout cubes.
@@ -2780,7 +2789,7 @@ fn toggle_pause_menu(
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
         if let Ok(mut camera) = query.single_mut() {
-            camera.velocity = Vec3::ZERO;
+            camera.stop();
         }
     };
     let blur_plugin_focus = |plugin_focus: &mut Option<ResMut<PluginKeyboardFocus>>,
@@ -3008,11 +3017,8 @@ fn apply_navigation_ui_requests(
         .max(scene.billboard_world_size * 1.5)
         .max(1.0);
     transform.translation = target + direction.normalize() * distance;
-    transform.look_at(target, Vec3::Y);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    transform.rotation = level_looking_along(-direction, transform.rotation);
+    camera.stop();
 }
 
 fn navigation_request_target(
@@ -3048,7 +3054,7 @@ fn fly_camera_controls(
     };
 
     if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        camera.velocity = Vec3::ZERO;
+        camera.stop();
         return;
     }
 
@@ -3059,12 +3065,21 @@ fn fly_camera_controls(
     // Camera look motion is classified by `manage_right_drag_cursor` so
     // live-scene look (everywhere except fullscreen modals) and `WorldRightClick`
     // share one exact gesture classification with no sub-threshold camera nudge.
-    let look_delta = right_drag.look_delta();
-    if look_delta != Vec2::ZERO {
-        camera.yaw -= look_delta.x * camera.sensitivity;
-        camera.pitch -= look_delta.y * camera.sensitivity;
-        camera.pitch = camera.pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
-        transform.rotation = fly_camera_rotation(camera.yaw, camera.pitch);
+    let held = |action| f32::from(u8::from(!panel_focused && input.controls.pressed(action)));
+    let look = LookInput {
+        turn: right_drag.look_delta() * camera.sensitivity,
+        roll: held(Action::RollLeft) - held(Action::RollRight),
+        level: !panel_focused && input.controls.just_pressed(Action::LevelHorizon),
+        instant: !input.animations.plays(Animation::CameraFlights),
+    };
+    let rotation = camera.steering.step(
+        transform.rotation,
+        look,
+        *input.mode,
+        input.time.delta_secs(),
+    );
+    if rotation != transform.rotation {
+        transform.rotation = rotation;
         axis_gizmo.clear_selection();
     }
 
@@ -3331,10 +3346,7 @@ fn apply_axis_gizmo_requests(
     // it is: rotate in place to face `direction` rather than repositioning
     // the camera to orbit some scene-derived center.
     transform.look_to(-direction, up);
-    let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-    camera.yaw = yaw;
-    camera.pitch = pitch;
-    camera.velocity = Vec3::ZERO;
+    camera.stop();
 }
 
 type SliceBillboards<'w, 's> = Query<
@@ -3490,17 +3502,6 @@ fn inertial_velocity(
     current_velocity.lerp(target_velocity, blend.clamp(0.0, 1.0))
 }
 
-fn yaw_pitch_from_rotation(rotation: Quat) -> (f32, f32) {
-    let forward = rotation.mul_vec3(Vec3::NEG_Z);
-    let yaw = (-forward.x).atan2(-forward.z);
-    let pitch = forward.y.clamp(-1.0, 1.0).asin();
-    (yaw, pitch)
-}
-
-fn fly_camera_rotation(yaw: f32, pitch: f32) -> Quat {
-    Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch)
-}
-
 /// Axis names used to prefix a billboard's coordinate labels; `None` where
 /// the server named no axis.
 fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabels {
@@ -3510,6 +3511,7 @@ fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera_look::{fly_camera_rotation, yaw_pitch_from_rotation};
     use spatial_viewer_ui::AxisGizmoFace;
 
     #[test]

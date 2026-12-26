@@ -1893,9 +1893,14 @@ fn camera_pose_changed(prev: &CameraPose, next: &CameraPose) -> bool {
     if prev_pos.distance_squared(next_pos) > CAMERA_POS_EPSILON_SQ {
         return true;
     }
-    let prev_fwd = Vec3::from_array(prev.forward).normalize_or_zero();
-    let next_fwd = Vec3::from_array(next.forward).normalize_or_zero();
-    if prev_fwd.dot(next_fwd) < CAMERA_ROT_DOT_THRESHOLD {
+    // The view direction, and the roll around it.
+    let turned = [(prev.forward, next.forward), (prev.up, next.up)]
+        .into_iter()
+        .any(|(prev, next)| {
+            let prev = Vec3::from_array(prev).normalize_or_zero();
+            prev.dot(Vec3::from_array(next).normalize_or_zero()) < CAMERA_ROT_DOT_THRESHOLD
+        });
+    if turned {
         return true;
     }
     (prev.fov_y_radians - next.fov_y_radians).abs() > 1e-3
@@ -2256,6 +2261,24 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn plugins_hear_of_a_roll_without_a_turn() {
+        let pose = |rotation: Quat| CameraPose {
+            position_world: [0.0; 3],
+            position_cube: [0.0; 3],
+            forward: (rotation * Vec3::NEG_Z).to_array(),
+            up: (rotation * Vec3::Y).to_array(),
+            fov_y_radians: 1.0,
+            viewport_px: [1280.0, 720.0],
+        };
+        let still = pose(Quat::IDENTITY);
+        assert!(!camera_pose_changed(&still, &still));
+        assert!(camera_pose_changed(
+            &still,
+            &pose(Quat::from_rotation_z(0.1))
+        ));
     }
 
     #[test]

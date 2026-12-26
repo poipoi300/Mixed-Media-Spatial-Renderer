@@ -211,9 +211,6 @@ pub fn sweep_camera_for_headless_benchmark(
         if dist_to_center > core_radius && headless.trajectory_elapsed_s < 4.5 {
             let heading = normalized_or_forward(to_center);
             transform.look_to(heading, Vec3::Y);
-            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-            fly_camera.yaw = yaw;
-            fly_camera.pitch = pitch;
             let speed = extent * 0.35;
             fly_camera.velocity = heading * speed;
             transform.translation += heading * (speed * dt).min(dist_to_center);
@@ -248,9 +245,6 @@ pub fn sweep_camera_for_headless_benchmark(
             )
             .normalize_or(Vec3::NEG_Z);
             transform.look_to(look_dir, Vec3::Y);
-            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-            fly_camera.yaw = yaw;
-            fly_camera.pitch = pitch;
         }
         return;
     }
@@ -271,9 +265,6 @@ pub fn sweep_camera_for_headless_benchmark(
     // would exercise none of them the way real navigation does.
     let heading = normalized_or_forward(to_target);
     transform.look_to(heading, Vec3::Y);
-    let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-    fly_camera.yaw = yaw;
-    fly_camera.pitch = pitch;
 
     let speed = extent * HEADLESS_SWEEP_EXTENTS_PER_SECOND;
     // The loader reads the camera's velocity for its lookahead, so it must
@@ -363,8 +354,8 @@ pub fn drive_headless_screenshot(
     // pose plus exactly `frames` steps -- independent of how long loading took.
     if let Some(sweep) = headless.sweep {
         if headless.frames_swept < sweep.frames {
-            if let Ok((mut transform, mut fly_camera)) = camera.single_mut() {
-                sweep.step(&mut transform, &mut fly_camera);
+            if let Ok((mut transform, _)) = camera.single_mut() {
+                sweep.step(&mut transform);
             }
             headless.frames_swept += 1;
             return;
@@ -476,11 +467,10 @@ impl ScreenshotSweep {
         Some(Self { motion, frames })
     }
 
-    fn step(&self, transform: &mut Transform, fly_camera: &mut FlyCamera) {
+    fn step(&self, transform: &mut Transform) {
         match self.motion {
             SweepMotion::Yaw(radians) => {
-                fly_camera.yaw += radians;
-                transform.rotation = crate::fly_camera_rotation(fly_camera.yaw, fly_camera.pitch);
+                transform.rotate_y(radians);
             }
             SweepMotion::Strafe(units) => {
                 let right = transform.rotation * Vec3::X;

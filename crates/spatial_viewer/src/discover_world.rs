@@ -2927,6 +2927,12 @@ mod tests {
         );
     }
 
+    /// The camera's yaw, in radians.
+    fn camera_yaw(app: &App, camera: Entity) -> f32 {
+        let view = app.world().get::<Transform>(camera).unwrap();
+        crate::camera_look::yaw_pitch_from_rotation(view.rotation).0
+    }
+
     fn lifecycle_app() -> App {
         let mut app = crate::test_fixtures::bare_app();
         app.init_resource::<ScenePointer>()
@@ -4980,7 +4986,9 @@ mod tests {
 
     #[test]
     fn gallery_pose_matches_camera_rotation_regardless_of_billboard_facing_axis() {
-        let camera_rot = crate::fly_camera_rotation(0.8, -0.2);
+        // Rolled, as a free look camera may be.
+        let camera_rot =
+            crate::camera_look::fly_camera_rotation(0.8, -0.2) * Quat::from_rotation_z(0.9);
         let camera = Transform::from_xyz(3.0, 2.0, 5.0).with_rotation(camera_rot);
         let perspective = PerspectiveProjection {
             fov: 45.0_f32.to_radians(),
@@ -5387,12 +5395,11 @@ mod tests {
         });
         app.update();
 
-        let fly = app.world().get::<FlyCamera>(camera_entity).unwrap();
+        let view = app.world().get::<Transform>(camera_entity).unwrap();
+        let (yaw, pitch) = crate::camera_look::yaw_pitch_from_rotation(view.rotation);
         assert!(
-            fly.yaw.abs() > 0.1 && fly.pitch.abs() > 0.05,
-            "right-drag must rotate camera while holding left click over Discover gallery (yaw={}, pitch={})",
-            fly.yaw,
-            fly.pitch
+            yaw.abs() > 0.1 && pitch.abs() > 0.05,
+            "right-drag must rotate camera while holding left click over Discover gallery (yaw={yaw}, pitch={pitch})",
         );
         assert!(
             app.world()
@@ -5431,7 +5438,7 @@ mod tests {
             app.world().resource::<UiInputCapture>().context_menu_open,
             "open context menu sets context_menu_open through ContextMenuPlugin"
         );
-        let yaw_before = app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+        let yaw_before = camera_yaw(&app, camera_entity);
         app.world_mut().write_message(MouseButtonInput {
             button: look_button,
             state: ButtonState::Pressed,
@@ -5449,7 +5456,7 @@ mod tests {
         });
         app.update();
         assert!(
-            (app.world().get::<FlyCamera>(camera_entity).unwrap().yaw - yaw_before).abs() > 0.04,
+            (camera_yaw(&app, camera_entity) - yaw_before).abs() > 0.04,
             "right-drag camera look must still engage while a real context menu is open"
         );
         assert!(
@@ -5467,7 +5474,7 @@ mod tests {
 
         // 5. Sub-threshold jitter on a plain right-click never nudges the camera
         //    and cleanly emits WorldRightClick on release.
-        let yaw_before_click = app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+        let yaw_before_click = camera_yaw(&app, camera_entity);
         app.world_mut().write_message(MouseButtonInput {
             button: look_button,
             state: ButtonState::Pressed,
@@ -5484,7 +5491,7 @@ mod tests {
         });
         app.update();
         assert_eq!(
-            app.world().get::<FlyCamera>(camera_entity).unwrap().yaw,
+            camera_yaw(&app, camera_entity),
             yaw_before_click,
             "sub-threshold motion on a plain right-click must not nudge the camera"
         );
@@ -5510,7 +5517,7 @@ mod tests {
                 },
             );
         app.update();
-        let yaw_before_flick = app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+        let yaw_before_flick = camera_yaw(&app, camera_entity);
         app.world_mut().write_message(MouseButtonInput {
             button: look_button,
             state: ButtonState::Pressed,
@@ -5532,8 +5539,7 @@ mod tests {
             "release-frame motion past the drag threshold must suppress WorldRightClick"
         );
         assert!(
-            (app.world().get::<FlyCamera>(camera_entity).unwrap().yaw - yaw_before_flick).abs()
-                > 0.04,
+            (camera_yaw(&app, camera_entity) - yaw_before_flick).abs() > 0.04,
             "a release-frame flick past the drag threshold must still rotate the camera"
         );
         assert!(
@@ -5561,8 +5567,7 @@ mod tests {
                 .look_dragging(),
             "look-drag is established before release"
         );
-        let yaw_before_established_release =
-            app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+        let yaw_before_established_release = camera_yaw(&app, camera_entity);
         app.world_mut().write_message(MouseMotion {
             delta: Vec2::new(16.0, 0.0),
         });
@@ -5573,7 +5578,7 @@ mod tests {
         });
         app.update();
         assert!(
-            (app.world().get::<FlyCamera>(camera_entity).unwrap().yaw
+            (camera_yaw(&app, camera_entity)
                 - yaw_before_established_release)
                 .abs()
                 > 0.08,
@@ -6510,7 +6515,7 @@ mod tests {
             (Vec3::splat(3000.0), 0.01),
         ] {
             let camera = Transform::from_translation(origin)
-                .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+                .with_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3));
             let perspective = wide_perspective(aspect);
             let ahead = |depth: f32| camera.translation + camera.forward() * depth;
             let distance = gallery_spawn_distance(&geometry, Some(&perspective));
@@ -6640,7 +6645,7 @@ mod tests {
         let perspective = wide_perspective(16.0 / 9.0);
         for origin in [Vec3::ZERO, Vec3::new(20_000.0, -6_000.0, 15_000.0)] {
             let camera = Transform::from_translation(origin)
-                .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+                .with_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3));
             for (depth, tilt) in [(0.1, 0.0), (0.1001, 0.0), (0.5, 60.0_f32), (-0.2, -80.0)] {
                 let center = origin + camera.forward() * depth;
                 let rotation = camera.rotation * Quat::from_rotation_y(tilt.to_radians());
@@ -6701,7 +6706,7 @@ mod tests {
         let moved = first.with_translation(first.translation + Vec3::new(9.0, 1.0, -30.0));
         *app.world_mut().get_mut::<Transform>(entity).unwrap() = moved;
         let camera = Transform::from_xyz(40.0, 2.0, 10.0)
-            .with_rotation(crate::fly_camera_rotation(2.0, 0.1));
+            .with_rotation(crate::camera_look::fly_camera_rotation(2.0, 0.1));
         let perspective = wide_perspective(16.0 / 9.0);
         set_camera(&mut app, camera, &perspective);
         for _ in 0..3 {
@@ -6749,7 +6754,7 @@ mod tests {
         let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
         let perspective = wide_perspective(16.0 / 9.0);
         let camera = Transform::from_xyz(300.0, -40.0, 90.0)
-            .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+            .with_rotation(crate::camera_look::fly_camera_rotation(0.7, -0.3));
         let ahead = |depth: f32| camera.translation + camera.forward() * depth;
         let popped_out = |picture: Option<Vec3>| {
             let mut app = lifecycle_app();

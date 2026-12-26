@@ -1,4 +1,4 @@
-//! The user's control bindings, kept between sessions in `controls.json` in
+//! The user's control bindings and camera mode, kept between sessions in `controls.json` in
 //! the per-user state directory.
 //!
 //! Only how they differ from the defaults is kept, so a later viewer's new
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use spatial_viewer_ui::{Action, Chord, ControlBindings, Slots, SLOT_COUNT};
+use spatial_viewer_ui::{Action, CameraMode, Chord, ControlBindings, Slots, SLOT_COUNT};
 
 use crate::catalog_session::user_state_directory;
 use crate::media_settings::{read_state_file, SettingsWriter};
@@ -28,11 +28,15 @@ struct SavedControls {
     bindings: BTreeMap<String, Vec<Option<String>>>,
     /// The held actions the user made toggle.
     toggled: Vec<String>,
+    /// The camera mode's [`CameraMode::key`], unless it is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera: Option<String>,
 }
 
 impl SavedControls {
-    fn of(bindings: &ControlBindings) -> Self {
+    fn of(bindings: &ControlBindings, camera: CameraMode) -> Self {
         Self {
+            camera: (camera != CameraMode::default()).then(|| camera.key().to_owned()),
             bindings: bindings
                 .changed_slots()
                 .map(|(action, slots)| {
@@ -48,6 +52,13 @@ impl SavedControls {
                 .map(|action| action.key().to_owned())
                 .collect(),
         }
+    }
+
+    fn camera_mode(&self) -> CameraMode {
+        self.camera
+            .as_deref()
+            .and_then(CameraMode::from_key)
+            .unwrap_or_default()
     }
 
     /// The bindings saved, over the defaults. An action whose chords do
@@ -77,10 +88,10 @@ pub(crate) struct ControlsStore {
 }
 
 impl ControlsStore {
-    /// The saved bindings, or the defaults when there are none. A file that
+    /// The saved bindings and camera mode, or the defaults when there are none. A file that
     /// cannot be read is moved aside rather than overwritten by the next
     /// save.
-    pub(crate) fn load() -> (Self, ControlBindings) {
+    pub(crate) fn load() -> (Self, ControlBindings, CameraMode) {
         let file = user_state_directory().map(|directory| directory.join(CONTROLS_FILE_NAME));
         let (saved, file) = match file {
             Some(file) => match read_state_file::<SavedControls>(&file, "control bindings") {
@@ -89,13 +100,17 @@ impl ControlsStore {
             },
             None => (SavedControls::default(), None),
         };
-        (Self::with_file(file), saved.bindings())
+        (Self::with_file(file), saved.bindings(), saved.camera_mode())
     }
 
     /// The defaults, kept in memory only, for runs (benchmarks, the
     /// performance harness) that must neither follow nor change the user's.
-    pub(crate) fn in_memory() -> (Self, ControlBindings) {
-        (Self::with_file(None), ControlBindings::default())
+    pub(crate) fn in_memory() -> (Self, ControlBindings, CameraMode) {
+        (
+            Self::with_file(None),
+            ControlBindings::default(),
+            CameraMode::default(),
+        )
     }
 
     fn with_file(file: Option<PathBuf>) -> Self {
@@ -106,19 +121,23 @@ impl ControlsStore {
     }
 }
 
-/// Saves the bindings whenever the controls sheet changes them.
+/// Saves the bindings and camera mode whenever the controls sheet changes
+/// them.
 pub(crate) fn keep_control_bindings(
     bindings: Res<ControlBindings>,
+    camera: Res<CameraMode>,
     mut store: ResMut<ControlsStore>,
 ) {
     let failed = store.writer.take_failure();
-    if !failed && (!bindings.is_changed() || bindings.is_added()) {
+    let changed = (bindings.is_changed() && !bindings.is_added())
+        || (camera.is_changed() && !camera.is_added());
+    if !failed && !changed {
         return;
     }
     let Some(file) = store.file.clone() else {
         return;
     };
-    match serde_json::to_string_pretty(&SavedControls::of(&bindings)) {
+    match serde_json::to_string_pretty(&SavedControls::of(&bindings, *camera)) {
         // Waited for: a change is one click, and the next may be the last
         // before the app closes.
         Ok(contents) => store.writer.write(file, contents, true),
@@ -133,7 +152,7 @@ mod tests {
     #[test]
     fn only_changes_are_saved_and_they_read_back() {
         assert_eq!(
-            SavedControls::of(&ControlBindings::default()),
+            SavedControls::of(&ControlBindings::default(), CameraMode::default()),
             SavedControls::default()
         );
         let mut bindings = ControlBindings::default();
@@ -142,7 +161,7 @@ mod tests {
         bindings.set_slot(Action::Redo, 1, None).unwrap();
         bindings.switch_hold_mode(Action::MoveFaster);
 
-        let saved = SavedControls::of(&bindings);
+        let saved = SavedControls::of(&bindings, CameraMode::FreeLook);
         assert_eq!(saved.bindings.len(), 2);
         assert_eq!(
             saved.bindings["Redo"],
@@ -152,6 +171,7 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         let read: SavedControls = serde_json::from_str(&json).unwrap();
         assert_eq!(read.bindings(), bindings);
+        assert_eq!(read.camera_mode(), CameraMode::FreeLook);
     }
 
     #[test]
@@ -163,10 +183,12 @@ mod tests {
                     "MoveDown": ["KeyQ", "Warp+KeyX"],
                     "MoveUp": ["KeyE"]
                 },
-                "toggled": ["Sprint", "MoveFaster"]
+                "toggled": ["Sprint", "MoveFaster"],
+                "camera": "orbit"
             }"#,
         )
         .unwrap();
+        assert_eq!(saved.camera_mode(), CameraMode::LevelHorizon);
         let bindings = saved.bindings();
         assert_eq!(bindings.label(Action::MoveDown), "C (hold)");
         assert_eq!(bindings.label(Action::MoveUp), "E (hold)");
@@ -191,7 +213,7 @@ mod tests {
             .set_slot(Action::TextSelectWord, 1, double_click)
             .unwrap();
 
-        let saved = SavedControls::of(&bindings);
+        let saved = SavedControls::of(&bindings, CameraMode::default());
         assert_eq!(
             saved.bindings["TextSelectWord"],
             vec![None, Some("Double+MouseLeft".to_owned())]

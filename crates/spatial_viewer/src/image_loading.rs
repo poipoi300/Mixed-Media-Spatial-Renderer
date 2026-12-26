@@ -326,6 +326,9 @@ pub fn pace_gpu_uploads(
 pub const BILLBOARD_VIDEO_TEXTURE_SIDE: u32 = 1024;
 const BILLBOARD_CAMERA_MOVE_THRESHOLD_SQUARED: f32 = 0.0025;
 const BILLBOARD_CAMERA_ROTATION_DOT_THRESHOLD: f32 = 0.999_98;
+/// Radians the view may roll before billboards follow. Far less than it may
+/// turn: a picture out of line with the screen's edges shows at once.
+const BILLBOARD_CAMERA_ROLL_THRESHOLD: f32 = 0.0004;
 /// How far ahead of the camera quality and priority decisions look, in
 /// seconds of travel at the current velocity. Sized to cover a decode plus
 /// its GPU upload so an image the camera is flying toward is decoded once,
@@ -5198,7 +5201,9 @@ fn billboard_facing_snapshot_changed(
     {
         return true;
     }
-    previous.rotation.dot(current.rotation).abs() < BILLBOARD_CAMERA_ROTATION_DOT_THRESHOLD
+    let turn = previous.rotation.inverse() * current.rotation;
+    turn.w.abs() < BILLBOARD_CAMERA_ROTATION_DOT_THRESHOLD
+        || 2.0 * turn.z.abs() > BILLBOARD_CAMERA_ROLL_THRESHOLD
 }
 
 /// Builds one "Axis label: value" line per axis that has both a dimension
@@ -9321,6 +9326,30 @@ mod tests {
             let rotation = billboard_rotation(to_camera.normalize(), Vec3::Z, Vec3::Y, axis);
 
             assert_vec3_close(rotation.mul_vec3(Vec3::Z), expected_normal);
+        }
+    }
+
+    #[test]
+    fn billboards_follow_a_roll_too_small_to_follow_as_a_turn() {
+        let facing = |rotation| BillboardFacingSnapshot {
+            position: Vec3::ZERO,
+            rotation,
+            axis: BillboardFacingAxis::All,
+        };
+        let start = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.3);
+        let small = 0.005;
+        for (moved, follows) in [
+            (Quat::IDENTITY, false),
+            (Quat::from_rotation_y(small), false),
+            (Quat::from_rotation_x(small), false),
+            (Quat::from_rotation_z(small), true),
+            (Quat::from_rotation_z(-small), true),
+        ] {
+            assert_eq!(
+                billboard_facing_snapshot_changed(facing(start), facing(start * moved)),
+                follows,
+                "{moved:?}"
+            );
         }
     }
 

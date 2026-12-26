@@ -19,6 +19,7 @@ use spatial_api::{
 };
 use spatial_viewer_ui::{FolderControls, FolderDisplay, NavigationSettings, ViewSettings};
 
+use crate::camera_look::LookAngles;
 use crate::catalog_load::{CatalogLoadTask, InitialPlayerPlacement, PlacedCamera};
 use crate::catalog_session::user_state_directory;
 use crate::folders::{ArrangedContents, FolderKey, ManualArrangement, ManualPlacement};
@@ -196,14 +197,41 @@ impl StoreFile {
 }
 
 /// Where the camera was left in one view: its position relative to the
-/// layout's origin (where a load starts), where it looked, and how fast it
-/// flew.
+/// layout's origin (where a load starts), the angles it looked along, and
+/// how fast it flew.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SavedCamera {
     pub position: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    /// The tilt of the horizon, left out while level.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll: f32,
     pub base_speed: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl SavedCamera {
+    pub(crate) fn new(position: Vec3, rotation: Quat, base_speed: f32) -> Self {
+        let LookAngles { yaw, pitch, roll } = LookAngles::of(rotation);
+        Self {
+            position: position.to_array(),
+            yaw,
+            pitch,
+            roll,
+            base_speed,
+        }
+    }
+
+    pub(crate) fn rotation(&self) -> Quat {
+        let Self {
+            yaw, pitch, roll, ..
+        } = *self;
+        LookAngles { yaw, pitch, roll }.rotation()
+    }
 }
 
 #[cfg(test)]
@@ -1184,7 +1212,7 @@ impl ArrangementStore {
         if let Some(camera) = self.unlogged_camera.take() {
             info!(
                 "The camera rests at --camera {}",
-                crate::cli::camera_argument(camera.position, camera.yaw, camera.pitch)
+                crate::cli::camera_argument(camera.position, camera.rotation())
             );
         }
         let Some(file) = self.file.clone() else {
@@ -1212,11 +1240,11 @@ pub(crate) fn remember_camera_pose(
     mut placement: ResMut<InitialPlayerPlacement>,
     scene: Res<ExplorerScene>,
     navigation: Res<NavigationSettings>,
-    camera: Query<(&Transform, &FlyCamera)>,
+    camera: Query<&Transform, With<FlyCamera>>,
     mut store: ResMut<ArrangementStore>,
     mut last_frame: Local<Option<SavedCamera>>,
 ) {
-    let Ok((transform, camera)) = camera.single() else {
+    let Ok(transform) = camera.single() else {
         return;
     };
     if !view_settings.remember_camera || !placement.settled() || scene.projection.points.is_empty()
@@ -1226,8 +1254,7 @@ pub(crate) fn remember_camera_pose(
     }
     let current = PlacedCamera {
         translation: transform.translation,
-        yaw: camera.yaw,
-        pitch: camera.pitch,
+        rotation: transform.rotation,
         base_speed: navigation.base_speed,
     };
     if placement.placed == Some(current) {
@@ -1235,12 +1262,11 @@ pub(crate) fn remember_camera_pose(
         return;
     }
     placement.placed = None;
-    let pose = SavedCamera {
-        position: (transform.translation - scene.folders.origin).to_array(),
-        yaw: camera.yaw,
-        pitch: camera.pitch,
-        base_speed: navigation.base_speed,
-    };
+    let pose = SavedCamera::new(
+        transform.translation - scene.folders.origin,
+        transform.rotation,
+        navigation.base_speed,
+    );
     if *last_frame == Some(pose) {
         store.remember_camera(pose);
     }
@@ -1310,6 +1336,7 @@ mod tests {
             position: [x, 0.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.0,
             base_speed: 1.0,
         }
     }
@@ -1516,6 +1543,7 @@ mod tests {
             position: [1.0, 2.0, -3.0],
             yaw: 0.5,
             pitch: -0.25,
+            roll: 0.0,
             base_speed: 4.0,
         };
         let file = StoreFile::new(

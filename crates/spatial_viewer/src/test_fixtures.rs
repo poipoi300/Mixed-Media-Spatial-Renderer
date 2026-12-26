@@ -35,9 +35,7 @@ use crate::media_settings::MediaSettings;
 use crate::point_cloud::PointCloud;
 use crate::scene_pointer::{RightDragCursorState, ScenePointer, DRAG_MOTION_THRESHOLD};
 use crate::tier_classifier::BillboardTierStore;
-use crate::{
-    ExplorerScene, FlyCamera, ViewBounds, BILLBOARD_WORLD_SIZE, CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-};
+use crate::{ExplorerScene, FlyCamera, ViewBounds, BILLBOARD_WORLD_SIZE};
 
 /// Generous hang ceiling shared by frame-polling tests; long enough that slow
 /// or heavily loaded machines never fail a live event wait.
@@ -169,13 +167,7 @@ pub(crate) fn scene_with(edit: impl FnOnce(&mut ExplorerScene)) -> ExplorerScene
 
 /// Default stationary [`FlyCamera`] facing `-Z`.
 pub(crate) fn fly_camera() -> FlyCamera {
-    FlyCamera {
-        yaw: 0.0,
-        pitch: 0.0,
-        sensitivity: 0.0025,
-        velocity: Vec3::ZERO,
-        velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
-    }
+    FlyCamera::default()
 }
 
 /// Builds a [`FlyCamera`] from default fields and applies `edit`.
@@ -356,6 +348,7 @@ pub(crate) fn scene_app_with(scene: ExplorerScene) -> App {
         .insert_resource(BillboardControls::new(1, 0))
         .init_resource::<BillboardStats>()
         .init_resource::<AnimationSettings>()
+        .init_resource::<spatial_viewer_ui::CameraMode>()
         .insert_resource(navigation)
         .init_resource::<FolderControls>()
         .init_resource::<FolderViewState>()

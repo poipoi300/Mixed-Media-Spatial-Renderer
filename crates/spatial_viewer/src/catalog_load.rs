@@ -383,8 +383,7 @@ pub(crate) fn prepare_loaded_catalog(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PlacedCamera {
     pub translation: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
+    pub rotation: Quat,
     pub base_speed: f32,
 }
 
@@ -408,12 +407,11 @@ pub(crate) struct InitialPlayerPlacement {
 }
 
 /// A camera pose given on the command line: the position relative to the
-/// layout origin, like `SavedCamera`, and the look angles in radians.
+/// layout origin, like `SavedCamera`, and its rotation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CameraPin {
     pub position: [f32; 3],
-    pub yaw: f32,
-    pub pitch: f32,
+    pub rotation: Quat,
 }
 
 impl InitialPlayerPlacement {
@@ -450,17 +448,10 @@ impl InitialPlayerPlacement {
         self.pending_pin = self.pin;
     }
 
-    pub(crate) fn record_placed(
-        &mut self,
-        translation: Vec3,
-        yaw: f32,
-        pitch: f32,
-        base_speed: f32,
-    ) {
+    pub(crate) fn record_placed(&mut self, translation: Vec3, rotation: Quat, base_speed: f32) {
         self.placed = Some(PlacedCamera {
             translation,
-            yaw,
-            pitch,
+            rotation,
             base_speed,
         });
     }
@@ -476,8 +467,8 @@ impl InitialPlayerPlacement {
             return None;
         }
         if self.positioned
-            && camera.is_some_and(|(transform, camera)| {
-                !self.untouched(transform.translation, camera.yaw, camera.pitch, base_speed)
+            && camera.is_some_and(|(transform, _)| {
+                !self.untouched(transform.translation, transform.rotation, base_speed)
             })
         {
             self.remembered = None;
@@ -507,19 +498,12 @@ impl InitialPlayerPlacement {
 
     /// True before the view has placed the camera, or while the camera still
     /// sits at the exact automatically placed pose.
-    pub(crate) fn untouched(
-        &self,
-        translation: Vec3,
-        yaw: f32,
-        pitch: f32,
-        base_speed: f32,
-    ) -> bool {
+    pub(crate) fn untouched(&self, translation: Vec3, rotation: Quat, base_speed: f32) -> bool {
         !self.positioned
             || self.placed
                 == Some(PlacedCamera {
                     translation,
-                    yaw,
-                    pitch,
+                    rotation,
                     base_speed,
                 })
     }
@@ -1880,28 +1864,22 @@ pub(crate) fn place_player(
                 );
             }
         }
-        PlayerPlacement::Remembered(SavedCamera {
-            position,
-            yaw,
-            pitch,
-            ..
-        })
-        | PlayerPlacement::Pinned(CameraPin {
-            position,
-            yaw,
-            pitch,
-        }) => place_camera_at_pose(
+        PlayerPlacement::Remembered(saved) => place_camera_at_pose(
             &mut transform,
             &mut camera,
-            scene.folders.origin + Vec3::from_array(position),
-            yaw,
-            pitch,
+            scene.folders.origin + Vec3::from_array(saved.position),
+            saved.rotation(),
+        ),
+        PlayerPlacement::Pinned(pin) => place_camera_at_pose(
+            &mut transform,
+            &mut camera,
+            scene.folders.origin + Vec3::from_array(pin.position),
+            pin.rotation,
         ),
     }
     Some(PlacedCamera {
         translation: transform.translation,
-        yaw: camera.yaw,
-        pitch: camera.pitch,
+        rotation: transform.rotation,
         base_speed: navigation.base_speed,
     })
 }
@@ -2348,6 +2326,7 @@ pub(crate) mod tests {
             position: [3.0, -2.0, 40.0],
             yaw: 0.7,
             pitch: -0.3,
+            roll: 0.0,
             base_speed: 9.0,
         };
         app.world_mut()
@@ -2373,8 +2352,7 @@ pub(crate) mod tests {
                 .distance(origin + Vec3::new(3.0, -2.0, 40.0))
                 < 1e-4
         );
-        let fly_camera = app.world().get::<FlyCamera>(camera).unwrap();
-        assert_eq!((fly_camera.yaw, fly_camera.pitch), (0.7, -0.3));
+        assert_eq!(transform.rotation, saved.rotation());
         assert_eq!(app.world().resource::<NavigationSettings>().base_speed, 9.0);
         let placement = app.world().resource::<InitialPlayerPlacement>();
         assert!(placement.settled());
@@ -2382,8 +2360,8 @@ pub(crate) mod tests {
 
     const PIN: CameraPin = CameraPin {
         position: [1.0, 2.0, 3.0],
-        yaw: 0.5,
-        pitch: -0.2,
+        // Half a radian to the left.
+        rotation: Quat::from_xyzw(0.0, 0.247_404, 0.0, 0.968_912_4),
     };
 
     #[test]
@@ -2394,6 +2372,7 @@ pub(crate) mod tests {
             position: [3.0, -2.0, 40.0],
             yaw: 0.7,
             pitch: -0.3,
+            roll: 0.0,
             base_speed: 9.0,
         });
         app.insert_resource(placement);
@@ -2417,8 +2396,7 @@ pub(crate) mod tests {
                 .distance(scene.folders.origin + Vec3::new(1.0, 2.0, 3.0))
                 < 1e-4
         );
-        let fly_camera = app.world().get::<FlyCamera>(camera).unwrap();
-        assert_eq!((fly_camera.yaw, fly_camera.pitch), (0.5, -0.2));
+        assert_eq!(transform.rotation, PIN.rotation);
         assert_eq!(
             app.world().resource::<NavigationSettings>().base_speed,
             scene.camera_speed
@@ -2471,7 +2449,7 @@ pub(crate) mod tests {
             placement.for_projection(true, false, None, 1.0),
             Some(PlayerPlacement::Initial)
         );
-        placement.record_placed(Vec3::ZERO, 0.0, 0.0, 1.0);
+        placement.record_placed(Vec3::ZERO, Quat::IDENTITY, 1.0);
         let moved = Transform::from_xyz(5.0, 0.0, 0.0);
         let camera = test_fixtures::fly_camera();
         assert_eq!(

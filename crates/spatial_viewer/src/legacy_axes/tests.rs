@@ -60,6 +60,7 @@ fn camera() -> SavedCamera {
         position: [4.0, 5.0, 6.0],
         yaw: 0.5,
         pitch: 0.25,
+        roll: 0.0,
         base_speed: 2.0,
     }
 }

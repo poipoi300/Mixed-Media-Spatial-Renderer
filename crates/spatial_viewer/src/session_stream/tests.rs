@@ -875,6 +875,7 @@ fn saved_camera_waits_for_completion_and_respects_user_movement() {
             position: [5000.0, 2.0, 3.0],
             yaw: 0.4,
             pitch: 0.1,
+            roll: 0.0,
             base_speed: 8.0,
         };
         app.world_mut()
@@ -2685,6 +2686,7 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         position: [12.0, 4.5, -7.25],
         yaw: 0.75,
         pitch: -0.25,
+        roll: 0.0,
         base_speed: 6.0,
     };
     let numbered_key = ArrangementStore::view_key(
@@ -2758,14 +2760,15 @@ fn delayed_legacy_axes_restores_camera_when_default_pose_is_untouched() {
         Some(legacy_cam)
     );
     let origin = app.world().resource::<ExplorerScene>().folders.origin;
-    let mut query = app.world_mut().query::<(&Transform, &FlyCamera)>();
-    let (transform, camera) = query.single(app.world()).unwrap();
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&Transform, With<FlyCamera>>();
+    let transform = query.single(app.world()).unwrap();
     assert_eq!(
         transform.translation,
         origin + Vec3::from_array(legacy_cam.position)
     );
-    assert_eq!(camera.yaw, legacy_cam.yaw);
-    assert_eq!(camera.pitch, legacy_cam.pitch);
+    assert_eq!(transform.rotation, legacy_cam.rotation());
     assert_eq!(
         app.world().resource::<NavigationSettings>().base_speed,
         legacy_cam.base_speed
@@ -2784,12 +2787,14 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
         position: [1.1, 1.1, 1.1],
         yaw: 0.2,
         pitch: -0.1,
+        roll: 0.0,
         base_speed: 3.0,
     };
     let exact_cam = SavedCamera {
         position: [8.0, 2.0, -4.0],
         yaw: 1.0,
         pitch: 0.1,
+        roll: 0.0,
         base_speed: 5.0,
     };
     let source = crate::sources_store::local_root_entry(FOLDER);
@@ -2883,18 +2888,18 @@ fn remember_camera_pose_skips_nonzero_origin_rounding_echo_and_honors_user_move(
             .folders
             .origin = origin;
         {
-            let mut query = app.world_mut().query::<(&mut Transform, &mut FlyCamera)>();
-            let (mut transform, mut camera) = query.single_mut(app.world_mut()).unwrap();
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut transform = query.single_mut(app.world_mut()).unwrap();
             transform.translation = placed_translation;
-            camera.yaw = partial_cam.yaw;
-            camera.pitch = partial_cam.pitch;
+            transform.rotation = partial_cam.rotation();
         }
         app.world_mut()
             .resource_mut::<crate::catalog_load::InitialPlayerPlacement>()
             .record_placed(
                 placed_translation,
-                partial_cam.yaw,
-                partial_cam.pitch,
+                partial_cam.rotation(),
                 partial_cam.base_speed,
             );
         for _ in 0..3 {
@@ -3028,6 +3033,7 @@ fn delayed_legacy_axes_with_remember_camera_off_keeps_moved_camera_on_snapshot()
                 position: [1.0, 2.0, 3.0],
                 yaw: 0.4,
                 pitch: -0.2,
+                roll: 0.0,
                 base_speed: 4.0,
             },
         );

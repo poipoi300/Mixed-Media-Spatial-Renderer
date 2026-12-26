@@ -6,6 +6,9 @@
 //! reachable.
 
 use anyhow::{bail, Context, Result};
+use bevy::math::Quat;
+#[cfg(test)]
+use bevy::math::Vec3;
 use spatial_api::ControlValues;
 use spatial_viewer_ui::scenery::{Background, Preset, ScenerySettings};
 use spatial_viewer_ui::{
@@ -15,9 +18,9 @@ use spatial_viewer_ui::{
     MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
+use crate::camera_look::LookAngles;
 use crate::catalog_load::CameraPin;
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
-use crate::MAX_CAMERA_PITCH;
 
 #[derive(Debug, Clone)]
 enum SceneChoice {
@@ -506,36 +509,44 @@ fn read_token_file(path: &std::path::Path, source: &str) -> Result<String> {
 }
 
 /// A pose as `--camera` takes it: the position relative to the layout
-/// origin, then yaw and pitch in degrees.
-pub(crate) fn camera_argument(position: [f32; 3], yaw: f32, pitch: f32) -> String {
+/// origin, then yaw and pitch in degrees, and roll when there is any.
+pub(crate) fn camera_argument(position: [f32; 3], rotation: Quat) -> String {
     let [x, y, z] = position;
-    format!("{x},{y},{z},{},{}", yaw.to_degrees(), pitch.to_degrees())
+    let LookAngles { yaw, pitch, roll } = LookAngles::of(rotation);
+    let (yaw, pitch) = (yaw.to_degrees(), pitch.to_degrees());
+    if roll == 0.0 {
+        format!("{x},{y},{z},{yaw},{pitch}")
+    } else {
+        format!("{x},{y},{z},{yaw},{pitch},{}", roll.to_degrees())
+    }
 }
 
-/// `X,Y,Z,YAW,PITCH`: a position relative to the layout origin and look
-/// angles in degrees.
+/// `X,Y,Z,YAW,PITCH[,ROLL]`: a position relative to the layout origin and
+/// look angles in degrees.
 fn parse_camera(raw: &str) -> Result<CameraPin> {
-    let usage = "--camera takes X,Y,Z,YAW,PITCH: a position and two angles in degrees";
+    let usage = "--camera takes X,Y,Z,YAW,PITCH[,ROLL]: a position and angles in degrees";
     let values = raw
         .split(',')
         .map(|part| part.trim().parse::<f32>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!("{usage}: {error} in '{raw}'"))?;
-    let [x, y, z, yaw, pitch] = values[..] else {
-        bail!("{usage}; got {} values in '{raw}'", values.len());
+    let (x, y, z, yaw, pitch, roll) = match values[..] {
+        [x, y, z, yaw, pitch] => (x, y, z, yaw, pitch, 0.0),
+        [x, y, z, yaw, pitch, roll] => (x, y, z, yaw, pitch, roll),
+        _ => bail!("{usage}; got {} values in '{raw}'", values.len()),
     };
     if !values.iter().all(|value| value.is_finite()) {
         bail!("{usage}; '{raw}' is not finite");
     }
-    // Clamped like a look-drag, so a logged pose at the limit replays even
-    // when its degrees round past it.
-    let pitch = pitch
-        .to_radians()
-        .clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
+    let angles = LookAngles {
+        yaw: yaw.to_radians(),
+        // Past straight up the view would be upside down.
+        pitch: pitch.clamp(-90.0, 90.0).to_radians(),
+        roll: roll.to_radians(),
+    };
     Ok(CameraPin {
         position: [x, y, z],
-        yaw: yaw.to_radians(),
-        pitch,
+        rotation: angles.rotation(),
     })
 }
 
@@ -613,7 +624,7 @@ GRAPHICS OPTIONS (also available in Pause -> Settings -> Graphics):
     --solari              Request ray-traced terrain (integrated GPUs use raster)
 
 CAPTURE OPTIONS (for repeatable screenshots):
-    --camera <X,Y,Z,YAW,PITCH>
+    --camera <X,Y,Z,YAW,PITCH[,ROLL]>
                           Place the camera here whenever a view finishes loading,
                           instead of where it was left; flying during the load
                           cancels it for that view. X,Y,Z are relative to the layout
@@ -706,12 +717,13 @@ mod tests {
         let args = parse(&["--camera", "1, -2, 3.5,90,-30"]).unwrap();
         let pin = args.camera.unwrap();
         assert_eq!(pin.position, [1.0, -2.0, 3.5]);
-        assert!((pin.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert!((pin.pitch + std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        let angles = LookAngles::of(pin.rotation);
+        assert!((angles.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((angles.pitch + std::f32::consts::FRAC_PI_6).abs() < 1e-5);
         assert_eq!(parse(&[]).unwrap().camera, None);
         for bad in [
             "1,2,3,4",
-            "1,2,3,4,5,6",
+            "1,2,3,4,5,6,7",
             "1,2,x,4,5",
             "1,2,inf,4,5",
             "1,2,3,nan,5",
@@ -720,22 +732,23 @@ mod tests {
             assert!(parse(&["--camera", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--camera"]).is_err());
-        for (degrees, radians) in [(90.0, MAX_CAMERA_PITCH), (-84.8, -MAX_CAMERA_PITCH)] {
-            let pin = parse_camera(&format!("0,0,0,0,{degrees}")).unwrap();
-            assert_eq!(pin.pitch, radians);
-        }
+        let past_up = parse_camera("0,0,0,0,120").unwrap();
+        assert!((past_up.rotation * Vec3::NEG_Z).distance(Vec3::Y) < 1e-5);
     }
 
     #[test]
     fn a_logged_pose_is_a_camera_argument_for_the_same_pose() {
-        for (position, yaw, pitch) in [
-            ([21.184984, -9.533243, 0.1], 1.2, -0.4),
-            ([0.0, 1.0, 2.0], -3.0, MAX_CAMERA_PITCH),
+        for (position, yaw, pitch, roll) in [
+            ([21.184984, -9.533243, 0.1], 1.2, -0.4, 0.0),
+            ([0.0, 1.0, 2.0], -3.0, 1.48, 0.0),
+            ([0.0, 1.0, 2.0], -3.0, 1.55, -2.0),
         ] {
-            let pin = parse_camera(&camera_argument(position, yaw, pitch)).unwrap();
+            let rotation = LookAngles { yaw, pitch, roll }.rotation();
+            let argument = camera_argument(position, rotation);
+            assert_eq!(argument.split(',').count(), if roll == 0.0 { 5 } else { 6 });
+            let pin = parse_camera(&argument).unwrap();
             assert_eq!(pin.position, position);
-            assert!((pin.yaw - yaw).abs() < 1e-6);
-            assert!((pin.pitch - pitch).abs() < 1e-6);
+            assert!(crate::camera_look::angle_between(pin.rotation, rotation) < 1e-3);
         }
     }
 

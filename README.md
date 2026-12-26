@@ -310,11 +310,18 @@ Release the right button without dragging to open a menu or trigger the
 surface's secondary action. Fullscreen menus and the 2D Discover overlay
 pause camera look.
 
+**Camera**, at the top of the Controls page, sets how looking around works:
+*Level horizon* stops just short of straight up and down, *Free look* turns any
+way without a limit and can tilt the horizon, and *Free look, self-levelling*
+eases it back when you stop turning.
+
 | Default input | Action |
 |---|---|
 | `W` `A` `S` `D` | Fly forward, strafe left, fly backward, strafe right |
 | `Space` / `C` | Move up / down relative to the view |
 | `Shift` | Triple movement speed |
+| `Q` / `E` | With a free look camera, roll left / right |
+| `R` | With a free look camera, level the horizon |
 | Mouse wheel | Change base speed, or push and pull a selection while dragging |
 | Arrow keys | Jump to the nearest image along the axis closest to screen-right or screen-up |
 | Right `Shift` + up / down | Jump forward / backward through the scene |
@@ -520,7 +527,7 @@ To start in a spiral with **Shapes** enabled, pass
 | `--gravity VALUE` | Enable physics with gravity from −20 to 40 world units/s² |
 | `--solari` | Request ray-traced terrain lighting |
 | `--renderer KIND` | Choose `billboards` (default) or experimental `splats` |
-| `--camera X,Y,Z,YAW,PITCH` | Set the camera pose for each loaded view, with angles in degrees |
+| `--camera X,Y,Z,YAW,PITCH[,ROLL]` | Set the camera pose for each loaded view, with angles in degrees |
 | `--scenery-time SECONDS` | Freeze the scenery clock for repeatable captures |
 | `--screenshot PATH` | Capture the loaded scene and exit |
 | `--ui-gallery DIR` | Capture UI pages offline, without an API server |

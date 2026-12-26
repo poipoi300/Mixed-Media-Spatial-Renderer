@@ -5,7 +5,7 @@ use spatial_api::TrajectoryPath;
 use spatial_viewer_ui::{Action, ControlInput, ControlPanelState, PauseMenuState};
 
 use crate::{
-    fit_view::{fly_to_fit, manual_camera_input, CameraFlight},
+    fit_view::{fly_to_fit, level_view, manual_camera_input, CameraFlight},
     session_stream::{cube_to_world, SessionStreamTask},
     ExplorerScene, FlyCamera,
 };
@@ -127,8 +127,9 @@ pub(crate) fn handle_trajectory_actions(
     };
     if let Some(point) = paths.step(step.unwrap_or(true)) {
         let center = cube_to_world(point, &scene);
-        let right = camera.right() * (0.5 * scene.billboard_world_size);
-        let up = camera.up() * (0.5 * scene.billboard_world_size);
+        let settled = level_view(camera);
+        let right = settled.right() * (0.5 * scene.billboard_world_size);
+        let up = settled.up() * (0.5 * scene.billboard_world_size);
         let frame = [
             center - right - up,
             center + right - up,

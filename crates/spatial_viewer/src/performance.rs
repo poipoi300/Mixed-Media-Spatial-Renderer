@@ -956,10 +956,7 @@ fn drive_timeline(
                     };
                     transform.translation = scene.bounds.center;
                     transform.look_to(facing.direction(), Vec3::Y);
-                    let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
-                    fly_camera.yaw = yaw;
-                    fly_camera.pitch = pitch;
-                    fly_camera.velocity = Vec3::ZERO;
+                    fly_camera.stop();
                     action.status = ActionStatus::Checking {
                         deadline: elapsed + grace,
                         baseline: None,
@@ -1143,9 +1140,7 @@ fn place_patrol_camera(
     path: &PatrolPath,
     progress: f32,
 ) {
-    fly_camera.yaw = 0.0;
-    fly_camera.pitch = 0.0;
-    fly_camera.velocity = Vec3::ZERO;
+    fly_camera.stop();
     transform.translation = path.position(progress);
     transform.rotation = Quat::IDENTITY;
 }

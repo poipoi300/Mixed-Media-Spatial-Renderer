@@ -1961,18 +1961,13 @@ pub(crate) fn poll_session_stream(
         }
     }
     let live_camera_untouched = reset_placement
-        || queries
-            .camera
-            .single()
-            .ok()
-            .is_none_or(|(transform, camera)| {
-                menu.initial_player_placement.untouched(
-                    transform.translation,
-                    camera.yaw,
-                    camera.pitch,
-                    navigation.base_speed,
-                )
-            });
+        || queries.camera.single().ok().is_none_or(|(transform, _)| {
+            menu.initial_player_placement.untouched(
+                transform.translation,
+                transform.rotation,
+                navigation.base_speed,
+            )
+        });
     let camera_unchanged = !state.view_settings.remember_camera || live_camera_untouched;
     let mut migrated_live = false;
     let reload_origin = if reset_placement {

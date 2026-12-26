@@ -1,5 +1,6 @@
 //! Fitting the view to the selection, or to everything: the camera flies,
-//! without turning, to where what it fits reaches the edges of the screen.
+//! without turning but for leveling its horizon, to where what it fits
+//! reaches the edges of the screen.
 
 use std::collections::HashMap;
 
@@ -8,14 +9,18 @@ use spatial_viewer_ui::{
     Action, Animation, AnimationSettings, ControlInput, PauseMenuState, UiInputCapture,
 };
 
+use crate::camera_look::{angle_between, is_level, level_rotation, turn_between};
 use crate::folders::BillboardHover;
 use crate::image_loading::{billboard_rotation, content_half_extents, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
-use crate::{fly_camera_rotation, yaw_pitch_from_rotation, ExplorerScene, FlyCamera};
+use crate::{ExplorerScene, FlyCamera};
 use spatial_viewer_ui::BillboardFacingAxis;
 
 const FLIGHT_SECONDS: f32 = 0.35;
+/// What leveling the horizon adds to a flight, per radian of tilt, so righting
+/// an upside down view does not whirl it around.
+const LEVELLING_SECONDS_PER_RADIAN: f32 = 0.15;
 /// Flying by hand ends a flight.
 const FLIGHT_ENDING_ACTIONS: [Action; 7] = [
     Action::MoveForward,
@@ -50,7 +55,13 @@ enum Path {
 impl Flight {
     fn duration(&self) -> f32 {
         match self.path {
-            Path::Straight { .. } => FLIGHT_SECONDS,
+            Path::Straight { turn: None } => FLIGHT_SECONDS,
+            Path::Straight {
+                turn: Some((from, _)),
+            } => {
+                let tilt = angle_between(from, level_rotation(from));
+                FLIGHT_SECONDS + tilt * LEVELLING_SECONDS_PER_RADIAN
+            }
             Path::Orbit { from, to, .. } => from.angle_between(to).clamp(0.5, 2.5),
         }
     }
@@ -61,7 +72,7 @@ impl Flight {
                 let t = 1.0 - (1.0 - progress).powi(3);
                 (
                     self.from.lerp(self.to, t),
-                    turn.map(|(from, to)| from.slerp(to, t)),
+                    turn.map(|(from, to)| turn_between(from, to, t)),
                 )
             }
             Path::Orbit { center, from, to } => {
@@ -71,7 +82,7 @@ impl Flight {
                 // Interpolate the offsets in camera space so even a half
                 // turn keeps the subject in view and never cuts through it.
                 let t = progress * progress * (3. - 2. * progress);
-                let rotation = from.slerp(to, t);
+                let rotation = turn_between(from, to, t);
                 let start = from.inverse() * (self.from - center);
                 let end = to.inverse() * (self.to - center);
                 (center + rotation * start.lerp(end, t), Some(rotation))
@@ -102,10 +113,11 @@ impl CameraFlight {
         self.flight = None;
     }
 
-    /// Whether a flight without a turn is under way to within `reach` of `to`.
+    /// Whether a flight that is no orbit is under way to within `reach` of
+    /// `to`.
     fn flies_to(&self, to: Vec3, reach: f32) -> bool {
         self.flight.as_ref().is_some_and(|flight| {
-            matches!(flight.path, Path::Straight { turn: None }) && flight.to.distance(to) <= reach
+            matches!(flight.path, Path::Straight { .. }) && flight.to.distance(to) <= reach
         })
     }
 }
@@ -148,6 +160,7 @@ pub(crate) fn fit_selection_to_view(
     let Ok((camera_transform, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
+    let settled = level_view(camera_transform);
     let cube_size = scene.billboard_world_size;
     let shown = |point: &crate::image_loading::BillboardPoint| {
         simulation
@@ -157,8 +170,7 @@ pub(crate) fn fit_selection_to_view(
     };
     // Each picture where it rests, square to the view, as it turns to face
     // the camera once it is centered in it.
-    let picture =
-        |center: Vec3, half: Vec2| billboard_view_corners(center, camera_transform.rotation, half);
+    let picture = |center: Vec3, half: Vec2| billboard_view_corners(center, settled.rotation, half);
     let picture_corners: Vec<Vec3> = if everything {
         // Every picture the scene shows full size, loaded or not, as large
         // as its cube.
@@ -228,7 +240,7 @@ pub(crate) fn fit_selection_to_view(
     // With nothing selected, both taps of a double-tap fit everything. The
     // second lets the first one's flight finish rather than start it over.
     if everything
-        && fit_destination(camera_transform, perspective, &corners, cube_size)
+        && fit_destination(&settled, perspective, &corners, cube_size)
             .is_some_and(|to| flight.flies_to(to, cube_size * 0.01))
     {
         return;
@@ -325,7 +337,12 @@ fn fit_destination(
     Some(center - camera_transform.forward() * distance)
 }
 
-/// Starts a flight, without turning, to where `corners` fill the view.
+/// The view a flight to a fit ends in: `camera` where it is, its horizon level.
+pub(crate) fn level_view(camera: &Transform) -> Transform {
+    camera.with_rotation(level_rotation(camera.rotation))
+}
+
+/// Starts a flight to where `corners` fill the view as [`level_view`] has it.
 pub(crate) fn fly_to_fit(
     flight: &mut CameraFlight,
     camera_transform: &Transform,
@@ -333,13 +350,16 @@ pub(crate) fn fly_to_fit(
     corners: &[Vec3],
     cube_size: f32,
 ) {
-    let Some(to) = fit_destination(camera_transform, perspective, corners, cube_size) else {
+    let settled = level_view(camera_transform);
+    let Some(to) = fit_destination(&settled, perspective, corners, cube_size) else {
         return;
     };
+    let turn = (!is_level(camera_transform.rotation))
+        .then_some((camera_transform.rotation, settled.rotation));
     flight.flight = Some(Flight {
         from: camera_transform.translation,
         to,
-        path: Path::Straight { turn: None },
+        path: Path::Straight { turn },
         elapsed: 0.0,
     });
 }
@@ -390,7 +410,7 @@ pub(crate) fn fly_camera_to_fit(
         flight.flight = None;
         return;
     }
-    fly_camera.velocity = Vec3::ZERO;
+    fly_camera.stop();
     active.elapsed += animations.animation_seconds(real_time.delta_secs());
     let progress = if animations.plays(Animation::CameraFlights) {
         (active.elapsed / active.duration()).min(1.0)
@@ -400,12 +420,7 @@ pub(crate) fn fly_camera_to_fit(
     let (translation, rotation) = active.sample(progress);
     transform.translation = translation;
     if let Some(rotation) = rotation {
-        // Mouse look runs before the next flight tick. An interrupted turn
-        // must resume at the orientation already on screen.
-        let (yaw, pitch) = yaw_pitch_from_rotation(rotation);
-        fly_camera.yaw = yaw;
-        fly_camera.pitch = pitch;
-        transform.rotation = fly_camera_rotation(yaw, pitch);
+        transform.rotation = rotation;
     }
     if progress >= 1.0 {
         flight.flight = None;
@@ -460,6 +475,7 @@ impl CameraFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera_look::{fly_camera_rotation, LookAngles};
 
     #[test]
     fn changing_horizon_views_keeps_the_collection_in_frame() {
@@ -487,7 +503,55 @@ mod tests {
     }
 
     #[test]
-    fn interrupting_a_turn_resumes_look_from_the_displayed_pose() {
+    fn fitting_a_picture_from_any_view_ends_level_without_spinning() {
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        for (pitch, roll) in [
+            (0.2, 0.7),
+            (1.5, -2.0),
+            (-1.57, 0.4),
+            (0.0, 3.1),
+            (-1.0, 0.0),
+        ] {
+            let angles = LookAngles {
+                yaw: 0.6,
+                pitch,
+                roll,
+            };
+            let camera = Transform::from_xyz(3.0, -2.0, 7.0).with_rotation(angles.rotation());
+            let settled = level_view(&camera);
+            let place = camera.translation + camera.forward() * 9.0;
+            let corners = billboard_view_corners(place, settled.rotation, Vec2::splat(1.0));
+            let mut flight = CameraFlight::default();
+            fly_to_fit(&mut flight, &camera, &perspective, &corners, 2.0);
+            let flight = flight.flight.unwrap();
+            let shown: Vec<Quat> = (0..=60)
+                .map(|frame| {
+                    let (_, turned) = flight.sample(frame as f32 / 60.0);
+                    turned.unwrap_or(camera.rotation)
+                })
+                .collect();
+            assert!(is_level(shown[60]), "ends tilted from {angles:?}");
+            let turned: f32 = shown
+                .windows(2)
+                .map(|pair| angle_between(pair[0], pair[1]))
+                .sum();
+            let shortest = angle_between(camera.rotation, shown[60]);
+            assert!(
+                turned <= shortest * 1.05 + 0.02,
+                "turns {turned} for {shortest} from {angles:?}"
+            );
+            // The picture ends in the middle of the view.
+            let ahead = (place - flight.to).normalize();
+            assert!(ahead.dot(shown[60] * Vec3::NEG_Z) > 0.9999);
+        }
+    }
+
+    #[test]
+    fn a_turn_keeps_the_horizon_level_all_the_way() {
         use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
 
         let mut clock = Time::<Real>::default();
@@ -512,13 +576,8 @@ mod tests {
         app.update();
         assert!(app.world().resource::<CameraFlight>().is_active());
         let shown = app.world().get::<Transform>(camera).unwrap();
-        let input = app.world().get::<FlyCamera>(camera).unwrap();
-        let resumed = fly_camera_rotation(input.yaw, input.pitch);
-        assert!(shown.forward().dot(resumed * Vec3::NEG_Z) > 0.99999);
-        assert!(
-            shown.up().dot(resumed * Vec3::Y) > 0.99999,
-            "horizon rolls when look resumes"
-        );
+        assert!(shown.rotation != Quat::IDENTITY);
+        assert!(is_level(shown.rotation), "the horizon tilts mid-turn");
     }
 
     #[test]

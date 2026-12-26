@@ -1847,6 +1847,7 @@ mod tests {
                 })
                 .init_resource::<UiInputCapture>()
                 .init_resource::<crate::RightDragCursorState>()
+                .init_resource::<spatial_viewer_ui::CameraMode>()
                 .insert_resource(spatial_viewer_ui::NavigationSettings::new(20.0, 20.0))
                 .init_resource::<spatial_viewer_ui::AxisGizmoState>()
                 .init_resource::<crate::manual_spacing::SelectionState>()
