@@ -543,14 +543,20 @@ mod tests {
             backends: Backends::PRIMARY,
             ..Default::default()
         });
-        let adapter = block_on(instance.request_adapter(&Default::default())).ok()?;
+        let adapter = block_on(instance.request_adapter(&Default::default()))
+            .map_err(|e| eprintln!("Skipping video GPU test without an adapter: {e}"))
+            .ok()?;
         storage_limit(
             adapter.get_downlevel_capabilities().flags,
             adapter
                 .get_texture_format_features(TextureFormat::Rgba8Unorm)
                 .allowed_usages,
             &adapter.limits(),
-        )?;
+        )
+        .or_else(|| {
+            eprintln!("Skipping video GPU test on an adapter without video compute support");
+            None
+        })?;
         Some(block_on(adapter.request_device(&Default::default())).unwrap())
     }
 
@@ -571,19 +577,37 @@ mod tests {
         let handle = bevy::prelude::Assets::<Image>::default().reserve_handle();
         let id = handle.id();
         converter.allocate(&device, &mut [(id, size)], |_, _, _| {});
-        for fmt in ["yuv420p", "yuv420p10le"] {
+        for fmt in [
+            "yuv420p",
+            "yuv420p10le",
+            "yuv422p",
+            "yuv422p10le",
+            "yuv444p",
+            "yuv444p10le",
+            "nv12",
+            "p010le",
+        ] {
             let mut planes = Planes::parse(fmt, "left").unwrap();
             assert!(planes.color("tv", "bt709"));
             let mut bytes = Vec::new();
             let luma = (0..17 * 9).map(|i| if i % 2 == 0 { 54u8 } else { 193 });
-            for code in luma
-                .chain(std::iter::repeat_n(110, 9 * 5))
-                .chain(std::iter::repeat_n(145, 9 * 5))
-            {
+            let [sx, sy] = planes.subsample;
+            let width = size.x.div_ceil(sx);
+            let samples = width * size.y.div_ceil(sy);
+            let u = (0..samples).map(|i| 110 + (i % width / 2) as u8);
+            let v = (0..samples).map(|i| 145 - (i / width) as u8);
+            let chroma: Vec<_> = if planes.interleaved == 1 {
+                u.zip(v).flat_map(|(u, v)| [u, v]).collect()
+            } else {
+                u.chain(v).collect()
+            };
+            for code in luma.chain(chroma) {
                 if planes.bytes == 1 {
                     bytes.push(code);
                 } else {
-                    bytes.extend_from_slice(&(u16::from(code) * 4 + 1).to_le_bytes());
+                    bytes.extend_from_slice(
+                        &((u16::from(code) * 4 + 1) << planes.shift).to_le_bytes(),
+                    );
                 }
             }
             let mut child = Command::new("ffmpeg")
